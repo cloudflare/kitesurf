@@ -333,7 +333,7 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn host_fn_value(&mut self, vm: &mut Vm, slot: u32) -> Value {
-        if self.shared.borrow().method_receivers.contains_key(&slot) {
+        if self.shared.borrow().has_method_receiver(slot) {
             return host_object_for_slot(vm, &self.shared, slot, true);
         }
         let Some(value) = self.value(slot) else {
@@ -474,7 +474,7 @@ impl V8HostCallbacks for V8Host {
             let state = self.shared.borrow();
             state.lookup(state.global_handle)
         } else if this.is_undefined() {
-            self.shared.borrow().method_receivers.get(&fn_slot).cloned()
+            self.shared.borrow().method_receiver(fn_slot)
         } else {
             None
         };
@@ -765,6 +765,9 @@ impl V8HostCallbacks for V8Host {
     }
 
     fn get_proto(&mut self, vm: &mut Vm, slot: u32) -> Result<Option<ObjectId>, JsError> {
+        if !self.shared.borrow().has_live_handle(slot) {
+            return Ok(None);
+        }
         let closed = {
             let shared = self.shared.borrow();
             shared.wind_objs.get(&slot).copied().and_then(|id| {

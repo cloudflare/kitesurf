@@ -341,7 +341,9 @@ fn intrinsic_to_wind(vm: &mut Vm, shared: &SharedRef, position: u32) -> Option<V
 /// Returns the wrapper of a page object that crossed before.
 fn known_host_object(vm: &Vm, shared: &SharedRef, raw: u32) -> Option<Value> {
     let state = shared.borrow();
-    state.entries.get(raw as usize)?.as_ref()?;
+    if !state.has_live_handle(raw) {
+        return None;
+    }
     let id = state.wind_objs.get(&raw).copied()?;
     if !vm.heap.is_live(id) {
         return None;
@@ -513,19 +515,22 @@ fn proxy_for_value(
     kind: wind::heap::ObjectKind,
 ) -> JsValue {
     let bits = value.to_bits();
-    let dead = {
+    let found = {
         let state = shared.borrow();
-        if let Some(slot) = state.proxy_by_value.get(&bits) {
-            if let Some(existing) = slot.weak.deref() {
-                return existing;
-            }
-            true
-        } else {
-            false
-        }
+        state
+            .proxy_by_value
+            .get(&bits)
+            .map(|slot| (slot.id, super::glue::deref(&slot.weak)))
     };
-    if dead {
-        shared.borrow_mut().proxy_by_value.remove(&bits);
+    match found {
+        Some((id, Some(existing))) => {
+            shared.borrow().touch_proxy(id);
+            return existing;
+        }
+        Some((_, None)) => {
+            shared.borrow_mut().proxy_by_value.remove(&bits);
+        }
+        None => {}
     }
     let handler = ensure_proxy_handler(shared);
     let callable = wind::vm::is_callable(vm, value);

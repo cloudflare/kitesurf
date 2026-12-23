@@ -368,6 +368,30 @@ mod tests {
     }
 
     #[test]
+    fn ephemeron_edge_places_the_value_handle_under_the_key_pin() {
+        let key_pin = 7;
+        let value_handle = 99;
+        let g = condense(
+            vec![(key_pin, 0)],
+            &[vec![1], Vec::new()],
+            vec![Vec::new(), vec![value_handle]],
+        );
+        let pin = g
+            .pins
+            .iter()
+            .find_map(|&(raw, scc)| (raw == key_pin).then_some(scc))
+            .expect("key pin");
+        let mut under = Vec::new();
+        let mut stack = vec![pin];
+        while let Some(scc) = stack.pop() {
+            under.extend(g.handles[scc].iter().copied());
+            stack.extend(g.children[scc].iter().copied());
+        }
+        under.sort_unstable();
+        assert_eq!(under, vec![value_handle]);
+    }
+
+    #[test]
     fn host_wind_cycle_exports_graph_and_sweeps_host_handle() {
         let mut heap = Heap::new();
         let a = heap.alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));

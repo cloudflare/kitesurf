@@ -9,6 +9,8 @@
 mod prng;
 #[path = "wind_v8_host/handles.rs"]
 mod handles;
+#[path = "wind_v8_host/gray.rs"]
+mod gray;
 #[path = "wind_v8_host/realm.rs"]
 mod realm;
 #[path = "wind_v8_host/convert.rs"]

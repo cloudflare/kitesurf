@@ -14,6 +14,14 @@ const __ksOwnDescriptor = Object.getOwnPropertyDescriptor;
 const __ksSymbol = Symbol;
 const __ksSymbolMatchAll = Symbol.matchAll;
 const __ksSymbolDescriptionGetter = __ksOwnDescriptor(__ksSymbol.prototype, "description").get;
+const __ksWeakRefCtor = WeakRef;
+const __ksWeakRefDeref = WeakRef.prototype.deref;
+function __ks_bridge_new_weak_ref(value) {
+  return __ksReflectConstruct(__ksWeakRefCtor, [value]);
+}
+function __ks_bridge_deref(weak) {
+  return __ksCapturedApply(__ksWeakRefDeref, weak, []);
+}
 function __ks_bridge_args0() {
   return [];
 }

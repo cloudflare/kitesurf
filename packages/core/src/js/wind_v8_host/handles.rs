@@ -20,14 +20,113 @@ use wind::vm::Vm;
 use super::buffers::{BinaryIntrinsics, BinaryState};
 use super::classes::V8Classes;
 use super::convert::name_to_v8;
-use super::glue::{ObjectIds, V8Kind, classify, object_id};
+use super::glue::{self, ObjectIds, V8Kind, classify, object_id};
+use super::gray::GrayState;
 use crate::js::wind_bridge::BridgeCaches;
 
 pub(crate) type SharedRef = Rc<RefCell<Shared>>;
 
+pub(super) const DEAD_COMP: u32 = u32::MAX; // marker for a dead weak entry
+
+enum Held {
+    Strong(JsValue),
+    Weak {
+        weak: js_sys::WeakRef<JsValue>,
+        comp: u32,
+    },
+}
+
 /// One V8 value held behind a Wind host handle.
 pub(crate) struct HandleEntry {
-    pub value: JsValue,
+    held: RefCell<Held>,
+}
+
+impl HandleEntry {
+    fn strong(value: JsValue) -> Self {
+        Self {
+            held: RefCell::new(Held::Strong(value)),
+        }
+    }
+
+    pub(super) fn strong_value(&self) -> Option<JsValue> {
+        match &*self.held.borrow() {
+            Held::Strong(value) => Some(value.clone()),
+            Held::Weak { .. } => None,
+        }
+    }
+
+    pub(super) fn is_weak(&self) -> bool {
+        matches!(&*self.held.borrow(), Held::Weak { .. })
+    }
+
+    pub(super) fn weak_comp(&self) -> Option<u32> {
+        match &*self.held.borrow() {
+            Held::Weak { comp, .. } => Some(*comp),
+            Held::Strong(_) => None,
+        }
+    }
+
+    pub(super) fn demote(&self, comp: u32) -> bool {
+        let mut held = self.held.borrow_mut();
+        let weak = match &*held {
+            Held::Strong(value) => {
+                if !value.is_object() && !value.is_function() {
+                    return false;
+                }
+                glue::new_weak_ref(value)
+            }
+            Held::Weak { .. } => return false,
+        };
+        *held = Held::Weak { weak, comp };
+        true
+    }
+
+    pub(super) fn strengthen(&self, comp: u32) -> bool {
+        let target = {
+            let held = self.held.borrow();
+            let Held::Weak {
+                weak,
+                comp: entry_comp,
+            } = &*held
+            else {
+                return false;
+            };
+            if *entry_comp != comp {
+                return false;
+            }
+            glue::deref(weak)
+        };
+        let mut held = self.held.borrow_mut();
+        match target {
+            Some(value) => {
+                *held = Held::Strong(value);
+                false
+            }
+            None => {
+                if let Held::Weak {
+                    comp: entry_comp, ..
+                } = &mut *held
+                {
+                    *entry_comp = DEAD_COMP;
+                }
+                true
+            }
+        }
+    }
+
+    fn alive_value(&self) -> Option<JsValue> {
+        match &*self.held.borrow() {
+            Held::Strong(value) => Some(value.clone()),
+            Held::Weak { weak, .. } => glue::deref(weak),
+        }
+    }
+
+    pub(super) fn weak_mark(&self) -> Option<bool> {
+        match &*self.held.borrow() {
+            Held::Strong(_) => None,
+            Held::Weak { comp, .. } => Some(*comp == DEAD_COMP),
+        }
+    }
 }
 
 /// One Wind value exposed to V8 through a Proxy.
@@ -91,7 +190,7 @@ impl Finalizer {
 pub(crate) struct Shared {
     pub _hash_seed: u64,
     pub global_handle: u32,
-    pub entries: Vec<Option<HandleEntry>>,
+    pub(super) entries: Vec<Option<HandleEntry>>,
     pub free: Vec<u32>,
     pub objects: ObjectIds,
     keys: Vec<Rc<str>>,
@@ -101,6 +200,7 @@ pub(crate) struct Shared {
     pub wind_objs: HashMap<u32, ObjectId>,
     pub(crate) binary: BinaryState,
     pub proxy_handles: Vec<Option<ProxyEntry>>,
+    proxy_free: Vec<u32>,
     pub proxy_by_target: ObjectIds,
     pub proxy_ids: ObjectIds,
     pub proxy_by_value: HashMap<u64, ProxySlot>,
@@ -109,8 +209,9 @@ pub(crate) struct Shared {
     finalizer: Option<Finalizer>,
     pub wind_sym_to_v8: HashMap<u32, JsValue>,
     pub v8_sym_to_wind: js_sys::Map<JsValue, JsValue>,
-    pub method_receivers: HashMap<u32, JsValue>,
+    pub(super) method_receivers: HashMap<u32, HandleEntry>,
     methods: js_sys::WeakMap<JsValue, JsValue>,
+    pub(super) gray: GrayState,
     pub v8_pins: u64,
     pub boa_pins: u64,
     pub released_v8: u64,
@@ -288,6 +389,7 @@ impl Shared {
             wind_objs: HashMap::new(),
             binary: BinaryState::new(snap.binary),
             proxy_handles: vec![None],
+            proxy_free: Vec::new(),
             proxy_by_target: js_sys::WeakMap::new_typed(),
             proxy_ids: js_sys::WeakMap::new_typed(),
             proxy_by_value: HashMap::new(),
@@ -298,6 +400,7 @@ impl Shared {
             v8_sym_to_wind: super::convert::well_known_symbol_ids(),
             method_receivers: HashMap::new(),
             methods: js_sys::WeakMap::new_typed(),
+            gray: GrayState::new(),
             v8_pins: 0,
             boa_pins: 0,
             released_v8: 0,
@@ -363,7 +466,7 @@ impl Shared {
     /// Returns the stable handle raw value wrapping `value`.
     pub(crate) fn intern(&mut self, value: &JsValue) -> u32 {
         if let Some(raw) = object_id(&self.objects, value) {
-            if self.entries.get(raw as usize).is_some_and(Option::is_some) {
+            if self.touch_existing(raw) {
                 return raw;
             }
         }
@@ -377,9 +480,7 @@ impl Shared {
 
     fn pin(&mut self, value: &JsValue) -> u32 {
         let raw = self.alloc_slot();
-        self.entries[raw as usize] = Some(HandleEntry {
-            value: value.clone(),
-        });
+        self.entries[raw as usize] = Some(HandleEntry::strong(value.clone()));
         self.v8_pins += 1;
         raw
     }
@@ -396,20 +497,25 @@ impl Shared {
             cached.unchecked_into()
         };
         if let Some(raw) = pairs.get(value).as_f64() {
-            return raw as u32;
+            let raw = raw as u32;
+            if self.touch_existing(raw) {
+                return raw;
+            }
         }
         let raw = self.pin(value);
-        self.method_receivers.insert(raw, receiver.clone());
+        self.method_receivers
+            .insert(raw, HandleEntry::strong(receiver.clone()));
         pairs.set(value, &JsValue::from_f64(f64::from(raw)));
         raw
     }
 
     /// Returns the V8 value for `raw`, if the slot is live.
     pub(crate) fn lookup(&self, raw: u32) -> Option<JsValue> {
-        self.entries
-            .get(raw as usize)?
-            .as_ref()
-            .map(|entry| entry.value.clone())
+        let entry = self.entries.get(raw as usize)?.as_ref()?;
+        if !self.touch_entry(entry) {
+            return None;
+        }
+        entry.strong_value()
     }
 
     /// Releases a V8 handle slot swept by wind's collector.
@@ -421,12 +527,17 @@ impl Shared {
             return;
         }
         if let Some(entry) = self.entries[slot].take() {
+            let value = entry.alive_value();
             if let Some(receiver) = self.method_receivers.remove(&raw) {
-                let pairs: js_sys::WeakMap<JsValue, JsValue> =
-                    self.methods.get(&receiver).unchecked_into();
-                pairs.delete(&entry.value);
-            } else if entry.value.is_object() || entry.value.is_function() {
-                self.objects.delete(&entry.value);
+                if let (Some(value), Some(receiver)) = (value, receiver.alive_value()) {
+                    let pairs: js_sys::WeakMap<JsValue, JsValue> =
+                        self.methods.get(&receiver).unchecked_into();
+                    pairs.delete(&value);
+                }
+            } else if let Some(value) = value {
+                if value.is_object() || value.is_function() {
+                    self.objects.delete(&value);
+                }
             }
             self.free.push(raw);
             self.v8_pins = self.v8_pins.saturating_sub(1);
@@ -484,12 +595,19 @@ impl Shared {
         proxy: &JsValue,
     ) -> u32 {
         BRIDGE_EVER_MINTED.with(|cell| cell.set(true));
-        let id = self.proxy_handles.len() as u32;
-        self.proxy_handles.push(Some(ProxyEntry { value, root }));
+        let id = match self.proxy_free.pop() {
+            Some(id) => id,
+            None => {
+                let id = self.proxy_handles.len() as u32;
+                self.proxy_handles.push(None);
+                id
+            }
+        };
+        self.proxy_handles[id as usize] = Some(ProxyEntry { value, root });
         let id_js = JsValue::from_f64(f64::from(id));
         self.proxy_by_target.set(target, &id_js);
         self.proxy_ids.set(proxy, &id_js);
-        let weak: js_sys::WeakRef<JsValue> = js_sys::WeakRef::new(proxy);
+        let weak: js_sys::WeakRef<JsValue> = glue::new_weak_ref(proxy);
         self.proxy_by_value
             .insert(value.to_bits(), ProxySlot { id, weak });
         self.boa_pins += 1;
@@ -505,12 +623,16 @@ impl Shared {
     }
 
     pub(super) fn classify(&self, value: &JsValue) -> V8Kind {
-        classify(
+        let kind = classify(
             &self.proxy_ids,
             self.v8_classes.positions(),
             &self.objects,
             value,
-        )
+        );
+        if let V8Kind::Proxy(id) = kind {
+            self.touch_proxy(id);
+        }
+        kind
     }
 
     /// Returns the position of a V8 intrinsic in `V8Classes`.
@@ -520,10 +642,9 @@ impl Shared {
 
     /// Returns the Wind value stored behind a proxy id.
     pub(crate) fn proxy_value(&self, id: u32) -> Option<Value> {
-        self.proxy_handles
-            .get(id as usize)?
-            .as_ref()
-            .map(|entry| entry.value)
+        let value = self.proxy_handles.get(id as usize)?.as_ref()?.value;
+        self.touch_proxy(id);
+        Some(value)
     }
 
     /// Returns the live and released pin counters.
@@ -537,29 +658,35 @@ impl Shared {
     }
 }
 
+fn take_proxy_root(state: &mut Shared, id: u32) -> Option<u32> {
+    let slot = state.proxy_handles.get_mut(id as usize)?;
+    let entry = slot.take()?;
+    let bits = entry.value.to_bits();
+    if state
+        .proxy_by_value
+        .get(&bits)
+        .is_some_and(|proxy| proxy.id == id)
+    {
+        state.proxy_by_value.remove(&bits);
+    }
+    state.gray.remove_proxy(id);
+    state.proxy_free.push(id); // the finalizer for this id already ran
+    state.boa_pins = state.boa_pins.saturating_sub(1);
+    state.released_boa += 1;
+    Some(entry.root)
+}
+
 /// Releases one finalized V8 proxy and drops its Wind value root.
 fn release_proxy(shared: &SharedRef, id: u32) {
-    let root = {
-        let Ok(mut state) = shared.try_borrow_mut() else {
+    let root = match shared.try_borrow_mut() {
+        Ok(mut state) => match take_proxy_root(&mut state, id) {
+            Some(root) => root,
+            None => return,
+        },
+        Err(_) => {
+            super::gray::queue_pending_proxy_release(shared, id);
             return;
-        };
-        let Some(slot) = state.proxy_handles.get_mut(id as usize) else {
-            return;
-        };
-        let Some(entry) = slot.take() else {
-            return;
-        };
-        let bits = entry.value.to_bits();
-        if state
-            .proxy_by_value
-            .get(&bits)
-            .is_some_and(|proxy| proxy.id == id)
-        {
-            state.proxy_by_value.remove(&bits);
         }
-        state.boa_pins = state.boa_pins.saturating_sub(1);
-        state.released_boa += 1;
-        entry.root
     };
     let removed = with_active_vm(shared, false, |vm| {
         vm.host_roots.remove(root);
@@ -573,8 +700,23 @@ fn release_proxy(shared: &SharedRef, id: u32) {
     }
 }
 
+fn drain_pending_proxy_releases(vm: &mut Vm, shared: &SharedRef) {
+    let ids = super::gray::take_pending_proxy_releases(shared);
+    for id in ids {
+        match shared.try_borrow_mut() {
+            Ok(mut state) => {
+                if let Some(root) = take_proxy_root(&mut state, id) {
+                    vm.host_roots.remove(root);
+                }
+            }
+            Err(_) => super::gray::queue_pending_proxy_release(shared, id),
+        }
+    }
+}
+
 /// Drops finalized proxy root slots from the VM's host roots.
 pub(crate) fn drain_pending_proxy_drops(vm: &mut Vm, shared: &SharedRef) {
+    drain_pending_proxy_releases(vm, shared);
     let dropped = {
         let Ok(mut state) = shared.try_borrow_mut() else {
             return;

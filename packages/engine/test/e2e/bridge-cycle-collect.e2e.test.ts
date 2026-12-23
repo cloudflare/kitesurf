@@ -15,6 +15,8 @@ type BridgeStats = {
   ccSkipped: number;
   ccCarried: number;
   ccWeakened: number;
+  ccWeakV8: number;
+  ccRevoked: number;
   ccDeadReads: number;
 };
 
@@ -47,6 +49,8 @@ async function bridge(page: Page): Promise<BridgeStats> {
     ccSkipped: counter(pins, "ccSkipped"),
     ccCarried: counter(pins, "ccCarried"),
     ccWeakened: counter(pins, "ccWeakened"),
+    ccWeakV8: counter(pins, "ccWeakV8"),
+    ccRevoked: counter(pins, "ccRevoked"),
     ccDeadReads: counter(pins, "ccDeadReads"),
   };
 }
@@ -93,6 +97,207 @@ test("the collector weakens an unheld boa<->V8 cycle", async ({ page }) => {
   await kitesurf(page, "Kitesurf.boaForceCollect");
   const after = await bridge(page);
   expect(after.ccWeakened - before.ccWeakened).toBeGreaterThanOrEqual(CYCLES);
+  expect(after.ccWeakV8).toBeGreaterThanOrEqual(CYCLES);
+});
+
+test("reading a kept cycle makes its component strong again", async ({ page }) => {
+  await setContent(page, PAGE);
+  await page.evaluate((n: number) => {
+    const kept: unknown = Reflect.get(window, "v8kept");
+    const host = document.getElementById("host");
+    if (!Array.isArray(kept) || !host) throw new Error("page fixture is missing");
+    for (let i = 0; i < n; i++) {
+      const el = document.createElement("div");
+      Object.assign(el, { __fiber: { stateNode: el, i } });
+      host.appendChild(el);
+      host.removeChild(el);
+      kept.push(el);
+    }
+  }, 20);
+  await collectBoa(page);
+  const before = await bridge(page);
+  expect(before.ccWeakV8).toBeGreaterThan(0);
+  const ok = await page.evaluate(() => {
+    const kept: unknown = Reflect.get(window, "v8kept");
+    if (!Array.isArray(kept)) return false;
+    const el: unknown = kept[0];
+    if (typeof el !== "object" || el === null) return false;
+    const fiber: unknown = Reflect.get(el, "__fiber");
+    return (
+      typeof fiber === "object" &&
+      fiber !== null &&
+      Reflect.get(fiber, "stateNode") === el &&
+      Reflect.get(fiber, "i") === 0
+    );
+  });
+  expect(ok).toBe(true);
+  const after = await bridge(page);
+  expect(after.ccRevoked).toBeGreaterThan(before.ccRevoked);
+  expect(after.ccDeadReads).toBe(0);
+});
+
+test("a replaced WeakRef.prototype.deref does not break the collector", async ({ page }) => {
+  await setContent(page, PAGE);
+  const before = await bridge(page);
+  await page.evaluate((n: number) => {
+    const original = WeakRef.prototype.deref;
+    let calls = 0;
+    Reflect.set(WeakRef.prototype, "deref", function (this: WeakRef<object>) {
+      calls++;
+      return original.call(this);
+    });
+    Reflect.set(globalThis, "__savedWeakRefDeref", original);
+    Reflect.set(globalThis, "__derefCalls", () => calls);
+    const kept: unknown = Reflect.get(window, "v8kept");
+    const host = document.getElementById("host");
+    if (!Array.isArray(kept) || !host) throw new Error("page fixture is missing");
+    for (let i = 0; i < n; i++) {
+      const el = document.createElement("div");
+      Object.assign(el, { __fiber: { stateNode: el, i } });
+      kept.push(el);
+    }
+  }, 100);
+  await collectBoa(page);
+  const after = await bridge(page);
+  expect(after.ccWeakened - before.ccWeakened).toBeGreaterThanOrEqual(100);
+  const observed = await page.evaluate(() => {
+    const get: unknown = Reflect.get(globalThis, "__derefCalls");
+    return typeof get === "function" ? (get as () => number)() : -1;
+  });
+  expect(observed).toBe(0);
+  const ok = await page.evaluate(() => {
+    const kept: unknown = Reflect.get(window, "v8kept");
+    if (!Array.isArray(kept)) return false;
+    return kept.every((el: unknown, i: number) => {
+      if (typeof el !== "object" || el === null) return false;
+      const fiber: unknown = Reflect.get(el, "__fiber");
+      return (
+        typeof fiber === "object" &&
+        fiber !== null &&
+        Reflect.get(fiber, "stateNode") === el &&
+        Reflect.get(fiber, "i") === i
+      );
+    });
+  });
+  expect(ok).toBe(true);
+  expect((await bridge(page)).ccDeadReads).toBe(0);
+  await page.evaluate(() => {
+    const saved: unknown = Reflect.get(globalThis, "__savedWeakRefDeref");
+    if (typeof saved === "function") Reflect.set(WeakRef.prototype, "deref", saved);
+    Reflect.deleteProperty(globalThis, "__savedWeakRefDeref");
+  });
+});
+
+test("a Wind WeakRef target in a cycle stays intact after collection", async ({ page }) => {
+  await setContent(page, PAGE);
+  await page.evaluate(() => {
+    const host = document.getElementById("host");
+    if (!host) throw new Error("#host is missing");
+    const el = document.createElement("div");
+    el.id = "weak-target";
+    const fiber = { stateNode: el, i: 7 };
+    Object.assign(el, { __fiber: fiber });
+    host.appendChild(el);
+    host.removeChild(el);
+    Reflect.set(globalThis, "__windWeak", new WeakRef(fiber));
+  });
+  await collectBoa(page);
+  const ok = await page.evaluate(() => {
+    const ref: unknown = Reflect.get(globalThis, "__windWeak");
+    if (!(ref instanceof WeakRef)) return false;
+    const fiber = ref.deref();
+    if (typeof fiber !== "object" || fiber === null) return false;
+    const el: unknown = Reflect.get(fiber, "stateNode");
+    return (
+      el instanceof HTMLDivElement &&
+      el.id === "weak-target" &&
+      Reflect.get(fiber, "i") === 7
+    );
+  });
+  expect(ok).toBe(true);
+  expect((await bridge(page)).ccDeadReads).toBe(0);
+});
+
+test("nodes reached through a global stay intact after collection", async ({ page }) => {
+  await setContent(page, PAGE);
+  await collectBoa(page);
+  await page.evaluate(() => {
+    const held: unknown[] = [];
+    Reflect.set(globalThis, "__windKept", held);
+    const host = document.getElementById("host");
+    if (!host) throw new Error("#host is missing");
+    for (let i = 0; i < 50; i++) {
+      const el = document.createElement("div");
+      el.id = "r" + i;
+      Object.assign(el, { __fiber: { stateNode: el, i } });
+      host.appendChild(el);
+      host.removeChild(el);
+      held.push(el);
+    }
+  });
+  await collectBoa(page);
+  for (let round = 0; round < 20; round++) {
+    await page.evaluate(() => {
+      Reflect.set(globalThis, "__s", "x".repeat(1 << 20) + Math.random());
+    });
+  }
+  await collectBoa(page);
+  const ok = await page.evaluate(() => {
+    const held: unknown = Reflect.get(globalThis, "__windKept");
+    if (!Array.isArray(held)) return false;
+    return held.every((el: unknown, i: number) => {
+      if (!(el instanceof HTMLDivElement)) return false;
+      const fiber: unknown = Reflect.get(el, "__fiber");
+      return (
+        typeof fiber === "object" &&
+        fiber !== null &&
+        Reflect.get(fiber, "stateNode") === el &&
+        Reflect.get(fiber, "i") === i
+      );
+    });
+  });
+  expect(ok).toBe(true);
+  expect((await bridge(page)).ccDeadReads).toBe(0);
+});
+
+// A let of an evaluated script stays a Wind binding. One in an inline script is copied to window.
+test("nodes held only by Wind stay strong after collection", async ({ page }) => {
+  await setContent(page, PAGE);
+  await page.evaluate("let __windOwn = []; 0");
+  await collectBoa(page);
+  const before = await bridge(page);
+  await page.evaluate(`(() => {
+    const held = __windOwn;
+    const host = document.getElementById("host");
+    if (!host) throw new Error("#host is missing");
+    for (let i = 0; i < 50; i++) {
+      const el = document.createElement("div");
+      el.id = "w" + i;
+      Object.assign(el, { __fiber: { stateNode: el, i } });
+      host.appendChild(el);
+      host.removeChild(el);
+      held.push(el);
+    }
+  })()`);
+  await collectBoa(page);
+  const after = await bridge(page);
+  expect(after.ccWeakened - before.ccWeakened).toBe(0);
+  const ok = await page.evaluate(`(() => {
+    const held = __windOwn;
+    if (!Array.isArray(held)) return false;
+    return held.every((el, i) => {
+      if (!(el instanceof HTMLDivElement)) return false;
+      const fiber = Reflect.get(el, "__fiber");
+      return (
+        typeof fiber === "object" &&
+        fiber !== null &&
+        Reflect.get(fiber, "stateNode") === el &&
+        Reflect.get(fiber, "i") === i
+      );
+    });
+  })()`);
+  expect(ok).toBe(true);
+  expect((await bridge(page)).ccDeadReads).toBe(0);
 });
 
 test("a cycle V8 still holds by its node survives collection", async ({ page }) => {

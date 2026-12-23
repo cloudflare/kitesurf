@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use js_sys::{Array, WeakMap, WeakRef};
+use js_sys::{Array, WeakMap};
 use rustc_hash::FxHasher;
 use wasm_bindgen::JsValue;
 use wind::gc::RootScope;
@@ -21,20 +21,13 @@ use crate::js::wind_cc::{export_gray_graph, GrayGraph};
 
 const CC_MAX_IDLE_SHIFT: u32 = 4;
 
-struct WeakPin {
-    weak: WeakRef<JsValue>,
-}
-
 #[derive(Default)]
 struct Collector {
-    comps: Vec<Vec<(usize, u64)>>,
-    weak: HashMap<(usize, u64), WeakPin>,
     keepers: Option<WeakMap<JsValue, JsValue>>,
     runs: u64,
     weakened: u64,
     revoked: u64,
     dead_reads: u64,
-    dead_v8: u64,
     last_gray_pins: usize,
     last_ms: f64,
     idle_sig: Option<[u64; 10]>,
@@ -51,19 +44,36 @@ thread_local! {
     static CC: RefCell<Collector> = RefCell::new(Collector::default());
 }
 
+pub(super) fn record_revocation() {
+    CC.with(|cell| cell.borrow_mut().revoked += 1);
+}
+
+pub(super) fn record_dead_read() {
+    CC.with(|cell| cell.borrow_mut().dead_reads += 1);
+}
+
 struct RealmGraph {
     shared: SharedRef,
     shared_id: usize,
     graph: GrayGraph,
     pin_wrappers: HashMap<u64, JsValue>,
+    pin_proxies: HashMap<u64, u32>,
 }
 
-fn proxy_pins(shared: &SharedRef) -> (Vec<ObjectId>, HashMap<u64, JsValue>, HashSet<u64>) {
+type ProxyPins = (
+    Vec<ObjectId>,
+    HashMap<u64, JsValue>,
+    HashSet<u64>,
+    HashMap<u64, u32>,
+);
+
+fn proxy_pins(shared: &SharedRef) -> ProxyPins {
     let state = shared.borrow();
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     let mut wrappers = HashMap::new();
     let mut bits = HashSet::new();
+    let mut pin_proxies = HashMap::new();
     for (index, slot) in state.proxy_handles.iter().enumerate() {
         let Some(entry) = slot.as_ref() else {
             continue;
@@ -84,7 +94,8 @@ fn proxy_pins(shared: &SharedRef) -> (Vec<ObjectId>, HashMap<u64, JsValue>, Hash
         if proxy.id != index as u32 {
             continue;
         }
-        let Some(wrapper) = proxy.weak.deref() else {
+        pin_proxies.insert(raw, index as u32);
+        let Some(wrapper) = super::glue::deref(&proxy.weak) else {
             continue;
         };
         if wrapper.is_object() || wrapper.is_function() {
@@ -92,13 +103,13 @@ fn proxy_pins(shared: &SharedRef) -> (Vec<ObjectId>, HashMap<u64, JsValue>, Hash
         }
     }
     ids.sort_unstable_by_key(|id| id.raw());
-    (ids, wrappers, bits)
+    (ids, wrappers, bits, pin_proxies)
 }
 
 fn export_realm(handle: &RealmHandle) -> Option<RealmGraph> {
     let shared = handle.shared.clone();
     let shared_id = Rc::as_ptr(&shared) as usize;
-    let (external, pin_wrappers, proxy_bits) = proxy_pins(&shared);
+    let (external, pin_wrappers, proxy_bits, pin_proxies) = proxy_pins(&shared);
     let mut lease = VmLease::take(&shared)?;
     let vm = lease.vm();
     let all_roots = vm.collect_roots();
@@ -132,6 +143,7 @@ fn export_realm(handle: &RealmHandle) -> Option<RealmGraph> {
         shared_id,
         graph,
         pin_wrappers,
+        pin_proxies,
     })
 }
 
@@ -154,7 +166,7 @@ fn graph_signature(realms: &[RealmGraph]) -> u64 {
 
 fn wrapper_signature(handles: &[RealmHandle]) -> u64 {
     let mut hasher = FxHasher::default();
-    let mut ordered: Vec<(usize, Vec<(u64, u32)>)> = handles
+    let mut ordered: Vec<_> = handles
         .iter()
         .map(|handle| {
             let state = handle.shared.borrow();
@@ -169,12 +181,13 @@ fn wrapper_signature(handles: &[RealmHandle]) -> u64 {
                 })
                 .collect();
             entries.sort_unstable();
-            (id, entries)
+            (id, state.released_boa, entries)
         })
         .collect();
-    ordered.sort_by_key(|(id, _)| *id);
-    for (id, entries) in ordered {
+    ordered.sort_by_key(|(id, _, _)| *id);
+    for (id, released, entries) in ordered {
         id.hash(&mut hasher);
+        released.hash(&mut hasher);
         entries.hash(&mut hasher);
     }
     hasher.finish()
@@ -183,6 +196,7 @@ fn wrapper_signature(handles: &[RealmHandle]) -> u64 {
 fn idle_signature(handles: &[RealmHandle]) -> [u64; 10] {
     let mut pins = [0u64; 5];
     let mut heap = [0u64; 3];
+    let mut weak = 0u64;
     for handle in handles {
         let shared = &handle.shared;
         {
@@ -197,6 +211,7 @@ fn idle_signature(handles: &[RealmHandle]) -> [u64; 10] {
                 .iter()
                 .filter(|slot| slot.is_some())
                 .count() as u64;
+            weak += u64::from(state.gray.any_weak());
         }
         if let Some(lease) = VmLease::take(shared) {
             let vm = lease.vm_ref();
@@ -205,34 +220,16 @@ fn idle_signature(handles: &[RealmHandle]) -> [u64; 10] {
             heap[2] += vm.heap.gc_threshold() as u64;
         }
     }
-    let (revoked, weak) = CC.with(|cell| {
-        let state = cell.borrow();
-        (state.revoked, state.weak.len() as u64)
-    });
+    let revoked = CC.with(|cell| cell.borrow().revoked);
     [
         pins[0], pins[1], pins[2], pins[3], pins[4], heap[0], heap[1], revoked, weak, heap[2],
     ]
 }
 
-fn revoke_all(state: &mut Collector) {
-    let comps = std::mem::take(&mut state.comps);
-    let mut dead = 0u64;
-    for handles in comps {
-        if handles.is_empty() {
-            continue;
-        }
-        for key in handles {
-            if let Some(pin) = state.weak.remove(&key) {
-                if pin.weak.deref().is_none() {
-                    dead += 1;
-                }
-            }
-        }
-        state.revoked += 1;
+fn revoke_all(handles: &[RealmHandle]) {
+    for handle in handles {
+        handle.shared.borrow().revoke_all();
     }
-    state.dead_v8 = dead;
-    state.weak.clear();
-    state.keepers = None;
 }
 
 fn finish_epoch(
@@ -266,44 +263,50 @@ fn finish_epoch(
     })
 }
 
-fn build_keepers(realms: &[RealmGraph]) -> Collector {
+struct PendingRealm {
+    shared: SharedRef,
+    groups: Vec<usize>,
+    values: Vec<Vec<(u32, Vec<JsValue>)>>,
+    pins: Vec<(u64, usize)>,
+    pin_proxies: HashMap<u64, u32>,
+}
+
+/// One V8 value that keeps a component's own values and its children's keepers alive.
+fn hold_all(own: &[(u32, Vec<JsValue>)], kids: &[JsValue]) -> Option<JsValue> {
+    let own_values = own.iter().flat_map(|(_, values)| values);
+    match (own_values.clone().next(), kids) {
+        (None, []) => None,
+        (None, [kid]) => Some(kid.clone()),
+        _ => {
+            let held = Array::new();
+            for value in own_values.chain(kids) {
+                held.push(value);
+            }
+            Some(held.into())
+        }
+    }
+}
+
+fn build_keepers(realms: &[RealmGraph]) -> (WeakMap<JsValue, JsValue>, u64) {
     let keepers: WeakMap<JsValue, JsValue> = WeakMap::new_typed();
-    let mut builder = Collector::default();
-    let mut comp_of: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut done: HashSet<(usize, u64)> = HashSet::new();
+    let mut plans = Vec::with_capacity(realms.len());
     for realm in realms {
-        let shared_id = realm.shared_id;
         let graph = &realm.graph;
         let mut keeper: Vec<Option<JsValue>> = Vec::with_capacity(graph.handles.len());
-        let mut values: Vec<Vec<(u64, JsValue)>> = Vec::with_capacity(graph.handles.len());
+        let mut values: Vec<Vec<(u32, Vec<JsValue>)>> = Vec::with_capacity(graph.handles.len());
         for s in 0..graph.handles.len() {
-            let own: Vec<(u64, JsValue)> = graph.handles[s]
+            let own: Vec<(u32, Vec<JsValue>)> = graph.handles[s]
                 .iter()
                 .filter_map(|&raw| {
-                    let value = realm.shared.borrow().lookup(raw as u32)?;
-                    Some((raw, value))
+                    let values = realm.shared.borrow().strong_handle_values(raw as u32);
+                    (!values.is_empty()).then_some((raw as u32, values))
                 })
-                .filter(|(_, value)| value.is_object() || value.is_function())
                 .collect();
             let kids: Vec<JsValue> = graph.children[s]
                 .iter()
                 .filter_map(|&child| keeper.get(child).and_then(Option::as_ref).cloned())
                 .collect();
-            let held = match (own.len(), kids.len()) {
-                (0, 0) => None,
-                (0, 1) => Some(kids[0].clone()),
-                _ => {
-                    let arr = Array::new();
-                    for (_, value) in &own {
-                        arr.push(value);
-                    }
-                    for kid in &kids {
-                        arr.push(kid);
-                    }
-                    Some(arr.into())
-                }
-            };
-            keeper.push(held);
+            keeper.push(hold_all(&own, &kids));
             values.push(own);
         }
         for &(pin, s) in &graph.pins {
@@ -317,28 +320,50 @@ fn build_keepers(realms: &[RealmGraph]) -> Collector {
                 let _ = keepers.set(wrapper, held);
             }
         }
+        plans.push(PendingRealm {
+            shared: realm.shared.clone(),
+            groups: graph.group.clone(),
+            values,
+            pins: graph.pins.clone(),
+            pin_proxies: realm.pin_proxies.clone(),
+        });
+    }
+    let mut weakened = 0u64;
+    for PendingRealm {
+        shared,
+        groups,
+        values,
+        pins,
+        pin_proxies,
+    } in plans
+    {
+        let state = shared.borrow();
+        let mut comp_of: HashMap<usize, u32> = HashMap::new();
+        let mut done: HashSet<u32> = HashSet::new();
         for (s, own) in values.into_iter().enumerate() {
-            let group = graph.group.get(s).copied().unwrap_or(s);
-            for (raw, value) in own {
-                let key = (shared_id, raw);
-                if !done.insert(key) {
+            let group = groups.get(s).copied().unwrap_or(s);
+            for (raw, _) in own {
+                if !done.insert(raw) {
                     continue;
                 }
-                let weak: WeakRef<JsValue> = WeakRef::new(&value);
-                let component = *comp_of.entry((shared_id, group)).or_insert_with(|| {
-                    builder.comps.push(Vec::new());
-                    builder.comps.len() - 1
-                });
-                builder.comps[component].push(key);
-                builder.weak.insert(key, WeakPin { weak });
+                let comp = *comp_of
+                    .entry(group)
+                    .or_insert_with(|| state.gray.add_component());
+                weakened += state.demote_handle(raw, comp);
             }
         }
+        for &(pin, s) in &pins {
+            let group = groups.get(s).copied().unwrap_or(s);
+            let Some(&comp) = comp_of.get(&group) else {
+                continue;
+            };
+            let Some(&proxy_id) = pin_proxies.get(&pin) else {
+                continue;
+            };
+            state.gray.set_proxy_comp(proxy_id, comp);
+        }
     }
-    for handles in &builder.comps {
-        builder.weakened += handles.len() as u64;
-    }
-    builder.keepers = Some(keepers);
-    builder
+    (keepers, weakened)
 }
 
 pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
@@ -353,7 +378,9 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
             .iter()
             .any(Option::is_some)
     });
-    let active = CC.with(|cell| !cell.borrow().weak.is_empty());
+    let active = handles
+        .iter()
+        .any(|handle| handle.shared.borrow().gray.any_weak());
     if !bridged && !active {
         return 0.0;
     }
@@ -402,32 +429,36 @@ pub(crate) fn cycle_collect(idle_skip: bool) -> f64 {
     if carried {
         return finish_epoch(started, gray_sig, wrapper_sig, gray_pins, &handles);
     }
-    CC.with(|cell| revoke_all(&mut cell.borrow_mut()));
-    let built = build_keepers(&realms);
+    revoke_all(&handles);
+    CC.with(|cell| cell.borrow_mut().keepers = None);
+    let (keepers, weakened) = build_keepers(&realms);
     CC.with(|cell| {
         let mut state = cell.borrow_mut();
-        state.comps = built.comps;
-        state.weak = built.weak;
-        state.keepers = built.keepers;
-        state.weakened += built.weakened;
-        state.dead_v8 = 0;
+        state.keepers = Some(keepers);
+        state.weakened += weakened;
     });
     finish_epoch(started, gray_sig, wrapper_sig, gray_pins, &handles)
 }
 
 pub(crate) fn cycle_stats() -> String {
-    if super::runtime::cycle_handles().is_none() {
+    let Some(handles) = super::runtime::cycle_handles() else {
         return empty_cycle_stats();
+    };
+    let mut weak = 0u64;
+    let mut dead = 0u64;
+    for handle in &handles {
+        let (live_weak, dead_weak) = handle.shared.borrow().weak_counts();
+        weak += live_weak;
+        dead += dead_weak;
     }
     CC.with(|cell| {
         let state = cell.borrow();
-        let live = state.weak.len() as u64;
         format!(
             "{{\"ccRuns\":{},\"ccGrayPins\":{},\"ccWeakV8\":{},\"ccDeadV8\":{},\"ccWeakened\":{},\"ccRevoked\":{},\"ccDeadReads\":{},\"ccLastMs\":{},\"ccSkipped\":{},\"ccCarried\":{}}}",
             state.runs,
             state.last_gray_pins,
-            live,
-            state.dead_v8,
+            weak,
+            dead,
             state.weakened,
             state.revoked,
             state.dead_reads,

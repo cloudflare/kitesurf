@@ -508,13 +508,20 @@ fn start_wind_wait(
         let reject_w = convert_in(vm, shared, &reject_js);
         (promise, resolve_w, reject_w)
     };
+    let base = vm.enter_roots();
+    for root in [value, resolve_w, reject_w] {
+        vm.root_temp(root);
+    }
     let then_atom = vm.atoms.intern("then");
-    let then_w = wind::vm::get_property(vm, host, value, then_atom)
-        .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-    vm.native_objects.push(value);
-    vm.call_value(then_w, value, &[resolve_w, reject_w], host)
-        .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-    let _ = drain_in(vm, host, value);
+    let subscribed = wind::vm::get_property(vm, host, value, then_atom).and_then(|then_w| {
+        vm.root_temp(then_w);
+        vm.call_value(then_w, value, &[resolve_w, reject_w], host)
+    });
+    if subscribed.is_ok() {
+        let _ = drain_in(vm, host, value);
+    }
+    vm.exit_roots(base);
+    subscribed.map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
     Ok(WindWait { promise })
 }
 

@@ -6,8 +6,8 @@
 //! several through wasm-bindgen's own imports.
 
 use js_sys::{Array, Function, Reflect, WeakMap};
-use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
+use wasm_bindgen::{JsCast, JsValue};
 
 use crate::js::wind_bridge::HostPropInfo;
 
@@ -48,6 +48,8 @@ extern "C" {
     fn __ks_bridge_mark_proxy(proxy: &JsValue);
     fn __ks_bridge_new_symbol(description: &JsValue) -> JsValue;
     fn __ks_bridge_symbol_description(symbol: &JsValue) -> JsValue;
+    fn __ks_bridge_new_weak_ref(value: &JsValue) -> JsValue;
+    fn __ks_bridge_deref(weak: &JsValue) -> JsValue;
     fn __ks_bridge_match_all_symbol() -> JsValue;
     #[wasm_bindgen(catch)]
     fn __ks_bridge_call(
@@ -232,6 +234,17 @@ pub(super) fn symbol_description(symbol: &JsValue) -> JsValue {
 /// Returns the captured `Symbol.matchAll` symbol.
 pub(super) fn match_all_symbol() -> JsValue {
     __ks_bridge_match_all_symbol()
+}
+
+/// Creates a V8 WeakRef with the captured constructor.
+pub(super) fn new_weak_ref(value: &JsValue) -> js_sys::WeakRef<JsValue> {
+    __ks_bridge_new_weak_ref(value).unchecked_into()
+}
+
+/// Derefs a V8 WeakRef with the captured method, never the page's prototype.
+pub(super) fn deref(weak: &js_sys::WeakRef<JsValue>) -> Option<JsValue> {
+    let value = __ks_bridge_deref(weak.unchecked_ref());
+    (!value.is_undefined()).then_some(value)
 }
 
 /// Returns the number of `value`, or `None` for an unknown object and for a primitive.
