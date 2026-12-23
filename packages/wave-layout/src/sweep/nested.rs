@@ -147,6 +147,7 @@ impl Sweep<'_, '_> {
             DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::InlineBlock
         ) || own.is_multicol()
             || own.writing_mode.is_vertical()
+            || own.direction == Direction::Rtl
             || own.has_size_containment()
             || own.skips_contents()
             || own.aspect_ratio.is_some()
@@ -191,9 +192,18 @@ pub(super) struct Work<'a> {
     levels: Vec<Level<'a>>,
     fragments: FragmentTree,
     cache: LayoutCache,
-    memo: FxHashMap<(BoxId, Given), ItemSize>,
-    counts: FxHashMap<BoxId, usize>,
+    memo: FxHashMap<(BoxId, Given), Answer>,
+    depth: usize,
+    trial: bool,
+    incomplete: bool,
+    counts: FxHashMap<BoxId, Count>,
     sorted: Sorted,
+}
+
+#[derive(Default)]
+struct Count {
+    layouts: usize,
+    flex: bool,
 }
 
 #[derive(Default)]
@@ -271,7 +281,7 @@ struct Level<'a> {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Given {
     inline: u32,
-    block: Option<u32>,
+    block: Height,
     pct_inline: Option<u32>,
     pct_block: Option<u32>,
     grown: bool,
@@ -279,11 +289,28 @@ struct Given {
     content_sized: bool,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Height {
+    Auto,
+    Assigned(u32),
+    Any,
+}
+
 impl Given {
+    fn any_height(self) -> Self {
+        Self {
+            block: Height::Any,
+            pct_block: None,
+            grown: false,
+            definite: false,
+            ..self
+        }
+    }
+
     fn new(id: BoxId, space: &ConstraintSpace, inline: f32, block: Option<f32>) -> Self {
         Self {
             inline: inline.to_bits(),
-            block: block.map(f32::to_bits),
+            block: block.map_or(Height::Auto, |h| Height::Assigned(h.to_bits())),
             pct_inline: space.pct_inline.map(f32::to_bits),
             pct_block: space.pct_block.map(f32::to_bits),
             grown: space.grown_box == Some(id),
@@ -293,13 +320,19 @@ impl Given {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Answer {
+    size: ItemSize,
+    reads_height: bool,
+}
+
 struct Nested {
     records: Range<u32>,
     start: Mark,
     end: Mark,
     given: Given,
-    size: ItemSize,
-    reads_height: bool,
+    answer: Answer,
+    complete: bool,
     order: usize,
 }
 
@@ -365,40 +398,64 @@ impl Items<'_, '_, '_> {
         let given = Given::new(child.id, &space, inline, block);
         let key = (child.id, given);
         let sweep = &mut self.sweep;
-        if let Some(last) = &self.live[i] {
+        let final_place = place && !sweep.work.trial;
+        if let Some(last) = self.live[i].as_ref().filter(|r| r.complete || !final_place) {
             if last.given == given {
                 if !place {
                     sweep.records.stats.hits += 1;
                 }
-                return last.size;
+                if place && !last.complete {
+                    sweep.work.incomplete = true;
+                }
+                return last.answer.size;
             }
             if let Some(height) = block.filter(|_| {
-                !last.reads_height
-                    && given.inline == last.given.inline
-                    && given.pct_inline == last.given.pct_inline
+                !last.answer.reads_height && given.any_height() == last.given.any_height()
             }) {
-                let mut size = last.size;
+                sweep.work.incomplete |= place && !last.complete;
+                let mut size = last.answer.size;
                 let used = resolve(child.style, self.container.inline, None);
                 size.block = height + used.edges_y;
                 sweep.records.stats.reused += 1;
                 return size;
             }
         }
-        if !place {
-            if let Some(&size) = sweep.work.memo.get(&key) {
+        // A trial needs the size, not another copy of a descendant that has already closed.
+        // Only the final placement can rebuild a range missing from a memoized answer.
+        if !final_place {
+            if let Some(answer) = sweep.work.memo.get(&key) {
                 sweep.records.stats.hits += 1;
-                return size;
+                sweep.work.incomplete |= place;
+                return answer.size;
+            }
+            if let Some(height) = block {
+                if let Some(answer) = sweep.work.memo.get(&(child.id, given.any_height())) {
+                    sweep.records.stats.reused += 1;
+                    sweep.work.incomplete |= place;
+                    let mut size = answer.size;
+                    size.block = height + resolve(child.style, self.container.inline, None).edges_y;
+                    return size;
+                }
             }
         }
         if let Some(last) = self.live[i].take() {
             sweep.records.discard(last);
         }
         let start = sweep.records.mark();
-        *sweep.work.counts.entry(child.id).or_default() += 1;
+        sweep.work.counts.entry(child.id).or_default().layouts += 1;
         let mut used = resolve(child.style, self.container.inline, space.pct_block);
         used.width = inline;
         used.height = block;
-        let result = sweep.item(child, self.parent, used);
+        if block.is_some() {
+            used.min_height = 0.0;
+            used.max_height = f32::INFINITY;
+        }
+        let trial = std::mem::replace(&mut sweep.work.trial, !final_place);
+        let pending = std::mem::take(&mut sweep.work.incomplete);
+        let result = sweep.item(child, self.parent, used, &space);
+        let complete = !std::mem::replace(&mut sweep.work.incomplete, pending);
+        sweep.work.trial = trial;
+        sweep.work.incomplete |= place && !complete;
         let (size, reads_height) = match result {
             Ok(record) => {
                 let root = sweep.records.blocks.get(record).expect("completed item");
@@ -408,7 +465,8 @@ impl Items<'_, '_, '_> {
                     first: baseline(root.first_baseline),
                     last: baseline(root.last_baseline),
                 };
-                (size, self.notices_height(i, true))
+                let reads = child.node.kind == BoxKind::Flex || self.notices_height(i, true);
+                (size, reads)
             }
             Err(reason) => {
                 *sweep.records.stats.leaves.entry(reason).or_default() += 1;
@@ -419,16 +477,23 @@ impl Items<'_, '_, '_> {
             }
         };
         let end = self.sweep.records.mark();
+        let answer = Answer { size, reads_height };
         self.live[i] = Some(Nested {
             records: start.block..end.block,
             start,
             end,
             given,
-            size,
-            reads_height,
+            answer,
+            complete,
             order: child.order,
         });
-        self.sweep.work.memo.insert(key, size);
+        let memo = &mut self.sweep.work.memo;
+        if !reads_height {
+            memo.insert((child.id, given.any_height()), answer);
+        }
+        if reads_height || block.is_none() {
+            memo.insert(key, answer);
+        }
         size
     }
 
@@ -455,6 +520,9 @@ impl Items<'_, '_, '_> {
         for (i, rect) in kernel.rects.iter().enumerate() {
             let (inline, block) = kernel.constraint(self.container, i);
             self.answer(i, inline, block, true);
+            if self.sweep.work.incomplete {
+                return;
+            }
             let range = self.live[i].as_ref().expect("placed item");
             let records = &mut self.sweep.records.blocks;
             let root = records.get_mut(range.records.start).expect("item root");
@@ -468,14 +536,20 @@ impl Items<'_, '_, '_> {
 }
 
 impl<'a> Sweep<'a, '_> {
-    fn item(&mut self, child: Child<'a>, parent: u32, used: Used) -> Result<u32, &'static str> {
+    fn item(
+        &mut self,
+        child: Child<'a>,
+        parent: u32,
+        used: Used,
+        space: &ConstraintSpace,
+    ) -> Result<u32, &'static str> {
         let node = child.node.node_id.ok_or("anonymous")?;
         let el = self.doc.element(node).ok_or("text")?;
         let style = self.styles.of(el).ok_or("style")?;
         match child.node.kind {
             BoxKind::Block => self.nested(node, style, parent, used),
             BoxKind::Replaced => Err("replaced"),
-            BoxKind::Flex => Err("flex"),
+            BoxKind::Flex => self.flex(child.id, parent, used, space),
             BoxKind::Grid => Err("grid"),
             BoxKind::Table => Err("table"),
             _ => Err("other"),
@@ -489,7 +563,7 @@ impl<'a> Sweep<'a, '_> {
         style: u32,
     ) -> Option<(u32, Island)> {
         let own = &self.styles.get(style).style;
-        if self.depth != 0 || own.display != DisplayMode::Flex || self.has_floats() {
+        if own.display != DisplayMode::Flex || self.has_floats() {
             return None;
         }
         let layout = self.islands.layout;
@@ -508,15 +582,9 @@ impl<'a> Sweep<'a, '_> {
         space.fixed_block = None;
         let x = parent.used.edge_left + used.margin_left + used.shift.0;
         let result = self.flex(id, parent.record, used, &space);
-        let stats = &mut self.records.stats;
-        for (_, count) in self.work.counts.drain() {
-            stats.items += 1;
-            stats.layouts += count;
-            stats.max = stats.max.max(count);
-            stats.twice += usize::from(count == 2);
-            stats.more += usize::from(count > 2);
+        if self.work.depth == 0 {
+            self.finish_questions();
         }
-        self.work.memo.clear();
         let record = result.ok()?;
         let root = self.records.blocks.get_mut(record)?;
         root.x = x;
@@ -531,6 +599,23 @@ impl<'a> Sweep<'a, '_> {
         Some((record, island))
     }
 
+    fn finish_questions(&mut self) {
+        let stats = &mut self.records.stats;
+        for (_, entry) in self.work.counts.drain() {
+            stats.flex += usize::from(entry.flex);
+            let count = entry.layouts;
+            if count == 0 {
+                continue;
+            }
+            stats.items += 1;
+            stats.layouts += count;
+            stats.max = stats.max.max(count);
+            stats.twice += usize::from(count == 2);
+            stats.more += usize::from(count > 2);
+        }
+        self.work.memo.clear();
+    }
+
     fn flex(
         &mut self,
         id: BoxId,
@@ -538,6 +623,9 @@ impl<'a> Sweep<'a, '_> {
         used: Used,
         space: &ConstraintSpace,
     ) -> Result<u32, &'static str> {
+        if self.work.depth >= 64 {
+            return Err("depth");
+        }
         let boxes = self.islands.layout.boxes;
         let own = boxes.get(id).ok_or("missing")?;
         let node = own.node_id.ok_or("anonymous")?;
@@ -572,6 +660,7 @@ impl<'a> Sweep<'a, '_> {
         let mark = self.records.mark();
         let record = self.push_island_at(parent, node, &Island::default());
         let start = self.records.mark();
+        self.work.depth += 1;
         let mut items = Items {
             sweep: self,
             children: &level.children,
@@ -598,12 +687,13 @@ impl<'a> Sweep<'a, '_> {
                 }
             }
         }
+        self.work.depth -= 1;
         self.work.levels.push(level);
         let Ok(size) = result else {
             self.records.rollback(mark);
             return Err("kernel");
         };
-        self.records.stats.flex += 1;
+        self.work.counts.entry(id).or_default().flex = true;
         let end = self.records.blocks.len();
         let root = self.records.blocks.get_mut(record).expect("flex root");
         root.flags = 0;
