@@ -32,6 +32,8 @@ pub(super) struct Breaks {
     bottoms: Vec<f32>,
     pub(super) first_top: Option<f32>,
     pub(super) end: f32,
+    /// The margin after the last box. It takes part in the height, but no column starts in it.
+    pub(super) end_margin: f32,
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) overflow: Overflow,
     /// Block margins between boxes. The rest of a margin does not continue in the next column.

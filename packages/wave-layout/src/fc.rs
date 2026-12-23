@@ -37,7 +37,7 @@ use crate::geometry::{
 };
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{
-    BoxStyle, DisplayMode, FloatSide, ListStyleType, OverflowMode, PositionKind,
+    BoxStyle, DisplayMode, ListStyleType, OverflowMode, PositionKind,
 };
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
@@ -1279,18 +1279,5 @@ impl ScrollEnd {
 }
 
 fn inline_establishes_bfc(style: &BoxStyle) -> bool {
-    overflow_establishes_bfc(style.overflow_x)
-        || overflow_establishes_bfc(style.overflow_y)
-        || style.float != FloatSide::None
-        || style.has_contain_cb()
-        || matches!(
-            style.display,
-            DisplayMode::InlineBlock
-                | DisplayMode::FlowRoot
-                | DisplayMode::TableCell
-                | DisplayMode::Flex
-                | DisplayMode::InlineFlex
-                | DisplayMode::Grid
-                | DisplayMode::InlineGrid
-        )
+    block::establishes_bfc(style, style.is_multicol())
 }

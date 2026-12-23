@@ -36,7 +36,8 @@ impl Page {
     /// `Replace` does what `textContent` does: the old text goes, and a new node takes its place
     /// if there is any new text.
     pub(super) fn edit(&mut self, element: NodeId, edit: Edit, value: &str) {
-        let text = self.doc.children(element).first().copied();
+        let mut children = self.doc.children(element).into_iter();
+        let text = children.find(|&child| self.doc.text(child).is_some());
         match (edit, text) {
             (Edit::Set, Some(text)) => assert!(self.doc.set_text(text, value)),
             (Edit::Append, Some(text)) => assert!(self.doc.append_text_in_place(text, value)),
@@ -495,10 +496,17 @@ fn a_copy_of_text_in_columns_does_not_look_at_the_text_of_other_columns() {
             steps = lookup_steps::during(|| page.layout());
         });
         assert!(visits.copied >= count, "{visits:?}");
+        let tree = page.engine.fragments();
         for paragraph in page.select("section p") {
             let text = first_text(&page.doc, paragraph).expect("text");
-            let slices = page.engine.fragments().inline_fragments_for_node(text);
-            assert_eq!(slices.count(), 2, "one in each column");
+            let slices = tree.inline_fragments_for_node(text).count();
+            let parts = tree.fragments_for_node(paragraph);
+            // Text without lines is only where it starts until something shapes it.
+            let is_far = matches!(
+                tree.get(parts[0]).expect("part").payload(),
+                FragmentPayload::EvictedInline { .. }
+            );
+            assert_eq!(slices, if is_far { 1 } else { 2 }, "one in each column");
         }
         page.assert_fresh(&format!("{count} sections"));
         steps

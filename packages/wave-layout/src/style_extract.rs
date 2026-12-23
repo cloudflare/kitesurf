@@ -30,14 +30,14 @@ use style::values::computed::{
     DirectionProperty, Display as StyloDisplay, FlexBasis, FlexDirection as StyloFlexDirection,
     FlexWrap as StyloFlexWrap, Float, FontFamily, FontKerning, FontStyle as StyloFontStyle,
     FontVariantLigatures, GridAutoFlow, GridLine as StyloGridLine, GridTemplateAreas,
-    GridTemplateComponent, Image, ImplicitGridTracks, Inset, Isolation, Length, LengthPercentage,
-    LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition, Margin, MaxSize,
-    NonNegativeLengthOrNumber, Overflow as StyloOverflow, OverflowWrap as StyloOverflowWrap,
-    Perspective, PointerEvents, PositionProperty, Rotate, Scale, Size,
-    TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextTransform,
-    TextOrientation as StyloTextOrientation, TextWrapMode, TrackList as StyloTrackList,
-    TransformOperation, Translate, Visibility, WhiteSpaceCollapse, WillChange,
-    WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
+    GridTemplateComponent, Hyphens, Image, ImplicitGridTracks, Inset, Isolation, Length,
+    LengthPercentage, LineBreak as StyloLineBreak, LineClamp, LineHeight, ListStylePosition,
+    Margin, MaxSize, NonNegativeLengthOrNumber, Overflow as StyloOverflow,
+    OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
+    Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextAlignLast,
+    TextTransform, TextOrientation as StyloTextOrientation, TextWrapMode,
+    TrackList as StyloTrackList, TransformOperation, Translate, Visibility, WhiteSpaceCollapse,
+    WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
 };
 use style::values::computed::ColumnWrap as StyloColumnWrap;
 use style::values::computed::basic_shape::ClipPath;
@@ -375,6 +375,8 @@ pub enum TrackSize {
         px: f32,
         pct: f32,
     },
+    /// A `min()`, `max()` or `clamp()` that depends on a percentage.
+    Math(LengthPct),
     Fr(f32),
     #[default]
     Auto,
@@ -771,11 +773,17 @@ pub struct BoxStyle {
     pub font_kerning: bool,
     pub font_ligatures: bool,
     pub text_align: TextAlign,
+    /// How the last line and lines with a forced break are aligned, unless that is `auto`.
+    pub text_align_last: Option<TextAlign>,
     pub white_space: WhiteSpaceMode,
     pub text_indent: LengthPct,
+    pub text_indent_hanging: bool,
+    pub text_indent_each_line: bool,
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreakStrictnessMode,
+    /// `hyphens: none`, which also turns off the breaks at soft hyphens.
+    pub hyphens_none: bool,
     pub orphans: u8,
     pub widows: u8,
     pub vertical_align: VerticalAlign,
@@ -861,11 +869,15 @@ impl Default for BoxStyle {
             font_kerning: true,
             font_ligatures: true,
             text_align: TextAlign::Start,
+            text_align_last: None,
             white_space: WhiteSpaceMode::Normal,
             text_indent: LengthPct::Px(0.0),
+            text_indent_hanging: false,
+            text_indent_each_line: false,
             word_break: WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreakStrictnessMode::Auto,
+            hyphens_none: false,
             orphans: 2,
             widows: 2,
             vertical_align: VerticalAlign::Baseline,
@@ -1519,11 +1531,15 @@ impl BoxStyle {
             h.u32(*value);
         }
         h.hash(&self.text_align);
+        h.hash(&self.text_align_last);
         h.white_space(self.white_space);
         h.lp(self.text_indent);
+        h.bool(self.text_indent_hanging);
+        h.bool(self.text_indent_each_line);
         h.word_break(self.word_break);
         h.overflow_wrap(self.overflow_wrap);
         h.line_break(self.line_break);
+        h.bool(self.hyphens_none);
         h.u8(self.orphans);
         h.u8(self.widows);
         h.vertical_align(self.vertical_align);
@@ -1624,11 +1640,15 @@ impl BoxStyle {
             font_kerning: parent.font_kerning,
             font_ligatures: parent.font_ligatures,
             text_align: parent.text_align,
+            text_align_last: parent.text_align_last,
             white_space: parent.white_space,
             text_indent: parent.text_indent,
+            text_indent_hanging: parent.text_indent_hanging,
+            text_indent_each_line: parent.text_indent_each_line,
             word_break: parent.word_break,
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
+            hyphens_none: parent.hyphens_none,
             orphans: parent.orphans,
             widows: parent.widows,
             direction: parent.direction,
@@ -1834,6 +1854,10 @@ impl StyleHasher {
             TrackSize::FitContent(limit) => {
                 self.u8(8);
                 self.lp(*limit);
+            }
+            TrackSize::Math(math) => {
+                self.u8(9);
+                self.lp(*math);
             }
         }
     }
@@ -2744,8 +2768,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         font_kerning: !matches!(font.font_kerning, FontKerning::None),
         font_ligatures: font_ligatures(font.font_variant_ligatures),
         text_align: text_align(*cv.get_text_align()),
+        text_align_last: text_align_last(text.text_align_last),
         white_space: white_space_value,
         text_indent: length_pct(&text.text_indent.length),
+        text_indent_hanging: text.text_indent.hanging,
+        text_indent_each_line: text.text_indent.each_line,
         word_break: word_break(text.word_break),
         overflow_wrap: if matches!(text.word_break, StyloWordBreak::BreakWord) {
             OverflowWrap::Anywhere
@@ -2753,13 +2780,16 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             overflow_wrap(text.overflow_wrap)
         },
         line_break: line_break(text.line_break),
+        hyphens_none: matches!(text.hyphens, Hyphens::None),
         orphans: inherited_box.orphans.clamp(1, 255) as u8,
         widows: inherited_box.widows.clamp(1, 255) as u8,
         vertical_align: vertical_align(box_style.alignment_baseline, &box_style.baseline_shift),
         tab_size,
         tab_size_is_length,
-        letter_spacing: text.letter_spacing.0.resolve(Length::new(font_size)).px(),
-        word_spacing: text.word_spacing.resolve(Length::new(font_size)).px(),
+        letter_spacing: clamp_used_length(
+            text.letter_spacing.0.resolve(Length::new(font_size)).px(),
+        ),
+        word_spacing: clamp_used_length(text.word_spacing.resolve(Length::new(font_size)).px()),
         visibility_hidden: !matches!(inherited_box.visibility, Visibility::Visible),
         pointer_events_none: matches!(inherited_ui.pointer_events, PointerEvents::None),
         list_style_type: list_style_type(&list.list_style_type.0),
@@ -4418,13 +4448,7 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
             LengthPct::Px(px) => TrackSize::Px(px),
             LengthPct::Percent(pct) => TrackSize::Percent(pct),
             LengthPct::Calc { px, pct } => TrackSize::Calc { px, pct },
-            LengthPct::MinConstPct { px, .. } | LengthPct::MaxConstPct { px, .. } => {
-                TrackSize::Px(px)
-            }
-            LengthPct::CalcExpr(index) => {
-                let (px, pct) = calc_expr_parts(index);
-                TrackSize::Calc { px, pct }
-            }
+            math => TrackSize::Math(math),
         },
         TrackBreadth::Flex(flex) => TrackSize::Fr(flex.0),
         TrackBreadth::Auto => TrackSize::Auto,
@@ -4434,6 +4458,18 @@ fn track_breadth(value: &TrackBreadth<LengthPercentage>) -> TrackSize {
 }
 
 map_fn!(grid_line(value: &StyloGridLine) -> GridLine; _ if value.is_auto() => GridLine::Auto, _ if value.is_span => GridLine::Span(value.line_num.clamp(0, u16::MAX as i32) as u16), _ if value.line_num != 0 => GridLine::Line(value.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16), _ => GridLine::Auto);
+
+fn text_align_last(value: TextAlignLast) -> Option<TextAlign> {
+    match value {
+        TextAlignLast::Start => Some(TextAlign::Start),
+        TextAlignLast::End => Some(TextAlign::End),
+        TextAlignLast::Left => Some(TextAlign::Left),
+        TextAlignLast::Right => Some(TextAlign::Right),
+        TextAlignLast::Center => Some(TextAlign::Center),
+        TextAlignLast::Justify => Some(TextAlign::Justify),
+        TextAlignLast::Auto | TextAlignLast::MatchParent => None,
+    }
+}
 
 /// How the text of an element treats its white space. This is all that maps between the text of a
 /// node and its runs, and far cheaper to read than a whole `BoxStyle`.

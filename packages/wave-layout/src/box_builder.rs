@@ -331,6 +331,37 @@ impl Builder<'_> {
         (all, reset)
     }
 
+    /// Put the children from `mark` on in a block. Out of line to keep the recursive frames small.
+    #[inline(never)]
+    fn wrap_children(&mut self, mark: usize, style: StyleId) {
+        let parent = self.tree.style_by_id(style);
+        let block = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
+        let block = self.tree.push_style(block);
+        let node = BoxNode::new(BoxKind::Block, None, block);
+        let wrapper = self.tree.alloc_box(node);
+        for child in self.child_stack.drain(mark..) {
+            self.tree.append_child(wrapper, child);
+        }
+        self.child_stack.push(wrapper);
+    }
+
+    /// The style of a `<wbr>`, which is only a chance to break, whatever its own style says.
+    #[inline(never)]
+    fn break_chance_style(&mut self, style: StyleId) -> StyleId {
+        let own = self.tree.style_by_id(style);
+        let is_plain = own.display == DisplayMode::Inline
+            && own.position == PositionKind::Static
+            && own.float == FloatSide::None;
+        if is_plain {
+            return style;
+        }
+        let mut plain = own.clone();
+        plain.display = DisplayMode::Inline;
+        plain.position = PositionKind::Static;
+        plain.float = FloatSide::None;
+        self.tree.push_style(plain)
+    }
+
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
         let inlinize = self.is_ruby_level_element(node, style);
@@ -391,12 +422,17 @@ impl Builder<'_> {
                 }
                 return;
             }
+            let mark = self.child_stack.len();
             for_each_flat_child(doc, node, |child| {
                 if Some(child) == summary {
                     return;
                 }
                 self.build_node(child, style, kind, inlinize);
             });
+            // The content of the element is one item of a flex or grid container.
+            if matches!(kind, BoxKind::Flex | BoxKind::Grid) && self.child_stack.len() > mark {
+                self.wrap_children(mark, style);
+            }
             return;
         }
         let optgroup = doc
@@ -635,9 +671,13 @@ impl Builder<'_> {
                 style = self.tree.push_style(listbox);
             }
         }
-        let display = self.tree.style_by_id(style).display;
+        let mut display = self.tree.style_by_id(style).display;
         if display == DisplayMode::None || is_unused_embed(self.doc, node, el) {
             return;
+        }
+        if &*el.local_name == "wbr" && el.ns.is_html() {
+            style = self.break_chance_style(style);
+            display = DisplayMode::Inline;
         }
         if self.tree.style_by_id(style).content_image()
             && box_kind_for_element(self.doc, node, el, display, rows.is_some())
@@ -725,7 +765,10 @@ impl Builder<'_> {
             self.push_list_marker(node, style);
         }
         let outer_legend = std::mem::replace(&mut self.legend, legend);
-        self.build_children(node, style, kind);
+        // A text field shows its value, which is laid out apart from the boxes.
+        if el.local_name != local_name!("textarea") {
+            self.build_children(node, style, kind);
+        }
         self.legend = outer_legend;
         self.push_pseudo(node, PseudoElement::After);
         if holds_placeholder_line(kind)
@@ -857,7 +900,10 @@ impl Builder<'_> {
                 return id;
             }
             let style = element_box_style(el, computed);
-            let id = self.tree.push_style(style);
+            // Elements that were styled one at a time have equal styles at other addresses.
+            let hash = style.hash64();
+            let known = self.tree.find_style_with_hash(&style, hash);
+            let id = known.unwrap_or_else(|| self.tree.push_style_hashed(style, hash));
             self.tree.cache_computed_style(key, id);
             id
         }) {
@@ -972,12 +1018,12 @@ impl Builder<'_> {
     }
 
     fn inline_makes_line(&self, id: BoxId, node: &BoxNode) -> bool {
-        let is_br = node.node_id.is_some_and(|nid| {
+        let is_break = node.node_id.is_some_and(|nid| {
             self.doc
                 .element(nid)
-                .is_some_and(|el| &*el.local_name == "br")
+                .is_some_and(|el| matches!(&*el.local_name, "br" | "wbr"))
         });
-        is_br
+        is_break
             || self
                 .tree
                 .children(id)
@@ -2139,10 +2185,9 @@ fn date_time_intrinsic(kind: &str, style: &BoxStyle, fonts: Option<&FontRegistry
 }
 
 /// The file control's two labels and button frame scale with the control font size.
-fn file_input_intrinsic(style: &BoxStyle) -> (f32, f32) {
-    let (_, height) = crate::fc::inline::file_button_metrics(style.font_size);
-    let height = height.max(style.line_height.unwrap_or(0.0));
-    ((19.45 * style.font_size).ceil(), height)
+fn file_input_intrinsic(style: &BoxStyle, fonts: Option<&FontRegistry>) -> (f32, f32) {
+    let (ascent, descent) = crate::fc::inline::file_line_metrics(fonts, style);
+    ((19.45 * style.font_size).ceil(), ascent + descent)
 }
 
 fn text_input_intrinsic(
@@ -2302,7 +2347,7 @@ fn apply_default_form_control(
         ("input", "date" | "time" | "week" | "month" | "datetime-local") => {
             date_time_intrinsic(input_type.as_str(), style, fonts)
         }
-        ("input", "file") => file_input_intrinsic(style),
+        ("input", "file") => file_input_intrinsic(style, fonts),
         ("input", "color") => COLOR_SIZE,
         ("input", _) => text_input_intrinsic(doc, node, style, fonts),
         ("textarea", _) => textarea_intrinsic(doc, node, style, fonts),
@@ -3073,6 +3118,14 @@ mod tests {
             while let Some(current) = stack.pop() {
                 text.extend(tree.text(current, &doc));
                 stack.extend(tree.children(current));
+                // The box of an element with only text has no boxes for it.
+                let own = tree.get(current).filter(|b| b.is_inline_dom_direct());
+                let texts = own.and_then(|b| b.node_id).into_iter();
+                text.extend(
+                    texts
+                        .flat_map(|node| doc.children(node))
+                        .filter_map(|id| doc.text(id)),
+                );
             }
             text
         };

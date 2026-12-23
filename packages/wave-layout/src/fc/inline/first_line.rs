@@ -379,7 +379,7 @@ pub(super) fn first_line_cutoff(s: &InlineScratch, start: usize, end: usize) -> 
         match item {
             Item::Text(text) => {
                 for part in text.parts(&s.parts_pool) {
-                    if !part.bidi_only {
+                    if !part.bidi_only && !part.soft_hyphen {
                         end_offset =
                             end_offset.max(part.text_base.saturating_add(part.run.source_end));
                     }
@@ -389,7 +389,10 @@ pub(super) fn first_line_cutoff(s: &InlineScratch, start: usize, end: usize) -> 
             _ => {}
         }
     }
-    end_offset
+    // A line that breaks at a soft hyphen also has the character that allowed the break.
+    let rest = s.collapsed_buf.get(end_offset as usize..);
+    let ends_at_hyphen = rest.is_some_and(|rest| rest.starts_with('\u{ad}'));
+    end_offset + if ends_at_hyphen { 2 } else { 0 }
 }
 
 pub(super) fn split_first_line_text(

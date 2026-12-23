@@ -413,6 +413,7 @@ struct CapPlan {
     width: f32,
     height: f32,
     y: f32,
+    offset: (f32, f32),
     frag: Option<FragmentId>,
 }
 struct Run<'a, 'b, 'c> {
@@ -534,10 +535,13 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 _ => {}
             }
         }
-        for pass in 0..2 {
-            for idx in 0..st.cells.len() {
+        // A cell shares its width between columns by what the cells over fewer of them ask for.
+        let mut spanning: Vec<usize> = (0..st.cells.len()).filter(|&idx| st.cells[idx].col_span > 1).collect();
+        spanning.sort_by_key(|&idx| st.cells[idx].col_span);
+        let single = (0..st.cells.len()).filter(|&idx| st.cells[idx].col_span == 1);
+        {
+            for idx in single.chain(spanning) {
                 let cell = st.cells[idx];
-                if (cell.col_span == 1) != (pass == 0) { continue; }
                 if !cell_column_visible(st, &cell) { continue; }
                 let Some(style) = style_of(boxes, cell.box_id) else { continue };
                 // A percentage has no size to refer to yet.
@@ -553,13 +557,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 // A limit in percent has no size to refer to yet and does not count.
                 let min_bound = min_inline.resolve(None).map(|v| box_border_size(style, v.max(0.0), inset)).unwrap_or(inset).max(inset);
                 let max_bound = max_inline.resolve(None).map(|v| box_border_size(style, v.max(0.0), inset)).unwrap_or(f32::INFINITY).max(min_bound);
-                let mut min = (content.min_content.max(0.0) + inset).max(min_bound).min(max_bound);
+                let min = (content.min_content.max(0.0) + inset).max(min_bound).min(max_bound);
                 let mut max = (content.max_content.max(content.min_content).max(0.0) + inset).max(min_bound).min(max_bound).max(min);
                 let percent = match inline_style { LengthPctAuto::Percent(percent) => Some(percent), _ => None };
                 let width = matches!(inline_style, LengthPctAuto::Px(_)).then(|| inline_style.resolve(None)).flatten()
                     .map(|w| box_border_size(style, w.max(0.0), inset).max(min_bound).min(max_bound));
                 if let Some(w) = width {
-                    if !cell_has_content(boxes, cell.box_id) { min = min.max(w); }
                     max = w;
                 }
                 max = max.max(min);
@@ -573,9 +576,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 let end = (cell.col + cell.col_span).min(st.cols);
                 let span_gap = gap * end.saturating_sub(cell.col).saturating_sub(1) as f32;
                 if cell.col < end {
-                    distribute(&mut out.min[cell.col..end], (min - span_gap).max(0.0));
-                    distribute(&mut out.max[cell.col..end], (max - span_gap).max(0.0));
                     if let Some(percent) = percent { out.ask_percent_across(cell.col..end, percent); }
+                    out.ask_across(cell.col..end, (min - span_gap).max(0.0), (max - span_gap).max(0.0), width.is_some());
                 }
             }
         }
@@ -739,7 +741,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.abs_block_y = abs_y;
         self.ctx.layout_child(id, &child, &mut self.exclusions)
     }
-    fn plan_captions(&mut self, caps: &[BoxId], content: f32) -> Vec<CapPlan> {
+    /// Relative offsets count from the content box of the table, the rest from its border box.
+    fn plan_captions(&mut self, caps: &[BoxId], content: f32, table: (f32, Option<f32>)) -> Vec<CapPlan> {
         let boxes = self.boxes;
         let mut laid = Vec::with_capacity(caps.len());
         for (id, style) in caps.iter().filter_map(|id| style_of(boxes, *id).map(|s| (*id, s))) {
@@ -750,7 +753,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 Some(v) => box_border_size(style, v.max(0.0), inset),
                 None => auto_w.max(inset),
             };
-            laid.push(CapPlan { id, margin: m, padding: p, border: b, width, height: 0.0, y: 0.0, frag: None });
+            let offset = relative_offset_dir(style, Some(table.0), table.1, style.direction);
+            laid.push(CapPlan { id, margin: m, padding: p, border: b, width, height: 0.0, y: 0.0, offset, frag: None });
         }
         laid
     }
@@ -834,14 +838,6 @@ fn relative_offset_dir(style: &BoxStyle, cb_inline: Option<f32>, cb_block: Optio
 #[rustfmt::skip]
 fn width_is_definite(value: LengthPctAuto) -> bool {
     matches!(value, LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. })
-}
-#[rustfmt::skip]
-fn cell_has_content(boxes: &BoxTree, box_id: BoxId) -> bool {
-    if boxes.get(box_id).is_some_and(|n| n.is_inline_dom_direct()) { return true; }
-    boxes.children(box_id).any(|child| boxes.get(child).is_some_and(|n| {
-        let s = boxes.style_by_id(n.style_id);
-        !matches!(s.position, PositionKind::Absolute | PositionKind::Fixed)
-    }))
 }
 #[rustfmt::skip]
 pub(super) fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
@@ -1056,9 +1052,7 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     let table_id = effective_table(boxes, box_id);
     let Some(table) = boxes.get(table_id) else { return IntrinsicSizes::default() };
     let table_style = boxes.style_by_id(table.style_id);
-    let st = collect_structure(boxes, doc, table_id);
     let collapse = table_style.border_collapse == BorderCollapse::Collapse;
-    let collapsed = collapse.then(|| Collapsed::build(boxes, doc, table_id, &st));
     let table_mode = table_style.writing_mode;
     let table_dir = table_style.direction;
     let owned_style;
@@ -1072,6 +1066,10 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     let mut owned_space = table_layout_space(space, table_mode, table_dir);
     owned_space.ignore_preferred_inline = false;
     let space = &owned_space;
+    let definite = width_is_definite(table_style.width) && !(table_style.width.has_percentage() && space.pct_inline.is_none());
+    let fixed_layout = table_style.table_layout == TableLayoutMode::Fixed && definite;
+    let st = collect_structure(boxes, doc, table_id, fixed_layout);
+    let collapsed = collapse.then(|| Collapsed::build(boxes, doc, table_id, &st));
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, percent_basis: 0.0, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
     let (border, padding, _, _) = table_edges(table_style, collapsed.as_ref(), basis);
@@ -1081,10 +1079,8 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         BoxSizing::ContentBox => v.max(0.0),
     };
     let explicit = if ignore_preferred_inline || table_style.width.has_percentage() { None } else { table_style.width.resolve(Some(basis)).filter(|v| v.is_finite()) };
-    let definite = width_is_definite(table_style.width) && !(table_style.width.has_percentage() && space.pct_inline.is_none());
     let sx = if collapse { 0.0 } else { table_style.border_spacing.0 };
     let spacing = sx * if st.cols == 0 { 2.0 } else { st.cols as f32 + 1.0 };
-    let fixed_layout = table_style.table_layout == TableLayoutMode::Fixed && definite;
     let (mut min, mut max) = if fixed_layout {
         let content = explicit.map(to_content).unwrap_or(basis);
         let grid_avail = (content - spacing).max(0.0);
@@ -1093,7 +1089,8 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         (sum, sum)
     } else {
         let cols = run.columns(&st, collapsed.as_ref(), sx);
-        (cols.min_sum() + spacing, cols.max_sum() + spacing)
+        let widest = if percentages_widen(boxes, box_id) { cols.max_sum() } else { cols.content_sum() };
+        (cols.min_sum() + spacing, widest + spacing)
     };
     let mut caption_min = 0.0f32;
     let mut caption_max = 0.0f32;
@@ -1132,6 +1129,37 @@ fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
     }
     false
 }
+
+/// Whether the percentages of columns count in the content width of a table. A cell or an item
+/// around it would take the width for its own, which can be without a bound.
+fn percentages_widen(boxes: &BoxTree, table: BoxId) -> bool {
+    let position_of = |id| boxes.style(id).map_or(PositionKind::Static, |s| s.position);
+    let mut position = position_of(table);
+    let mut current = boxes.get(table).and_then(|node| node.parent);
+    while let Some(id) = current {
+        let Some(node) = boxes.get(id) else {
+            return true;
+        };
+        let own = position_of(id);
+        let holds = match position {
+            PositionKind::Absolute => own != PositionKind::Static,
+            PositionKind::Fixed => false,
+            _ => true,
+        };
+        if holds {
+            if matches!(
+                node.kind,
+                BoxKind::TableCell | BoxKind::Flex | BoxKind::Grid
+            ) {
+                return false;
+            }
+            position = own;
+        }
+        current = node.parent;
+    }
+    true
+}
+
 #[rustfmt::skip]
 fn effective_table(boxes: &BoxTree, box_id: BoxId) -> BoxId {
     if !boxes.get(box_id).is_some_and(|n| n.kind == BoxKind::AnonymousTableWrapper) { return box_id; }
@@ -1176,7 +1204,13 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let original_space = space;
     let owned_space = table_layout_space(original_space, table_mode, table_dir);
     let space = &owned_space;
-    let st = collect_structure(boxes, doc, table_id);
+    let is_item = table_is_flex_or_grid_item(boxes, box_id);
+    let imposed_width = space.used_inline.filter(|_| {
+        matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || is_item
+    });
+    let definite_width = imposed_width.is_some() || width_is_definite(style.width);
+    let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
+    let st = collect_structure(boxes, doc, table_id, fixed_layout);
     let collapse = style.border_collapse == BorderCollapse::Collapse;
     let collapsed = collapse.then(|| Collapsed::build(boxes, doc, table_id, &st));
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, percent_basis: 0.0, exclusions: ExclusionSpace::new() };
@@ -1184,7 +1218,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let pb_block = border[0] + border[2] + padding[0] + padding[2];
-    let used_block = space.used_block.filter(|_| matches!(style.height, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }));
+    let used_block = space.used_block.filter(|_| {
+        matches!(style.height, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || is_item
+    });
     // The parent already applied percentage limits to the height it imposed.
     let own_limit = |value: LengthPctAuto| if used_block.is_some() && value.has_percentage() { LengthPctAuto::Auto } else { value };
     let min_h = own_limit(style.min_height).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
@@ -1198,10 +1234,6 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         None => block_basis.map(|v| box_border_size(style, v.max(0.0), pb_block)).map(|v| v.max(min_h).min(max_h)),
     };
     let avail = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
-    let imposed_width = space.used_inline.filter(|_| {
-        matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || table_is_flex_or_grid_item(boxes, box_id)
-    });
-    let definite_width = imposed_width.is_some() || width_is_definite(style.width);
     let probe_cols = run.columns(&st, collapsed.as_ref(), sx);
     let spacing = sx * (st.cols as f32 + 1.0);
     let grid_min = probe_cols.min_sum() + spacing;
@@ -1215,12 +1247,18 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         caption_min = caption_min.max(m.min_content.max(0.0) + extra);
         caption_max = caption_max.max(m.max_content.max(0.0) + extra);
     }
-    let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
     let caption_cap = if st.cells.is_empty() { caption_max } else { caption_min };
     let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
     let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
+    // The parent took the borders of the style off, which collapsed ones differ from.
+    let imposed_edges = if collapse && is_item {
+        let (own, own_padding) = (edges(style.border), padding_edges(style, basis));
+        own[1] + own[3] + own_padding[1] + own_padding[3]
+    } else {
+        bp
+    };
     let width = match imposed_width {
-        Some(used) => (used.max(0.0) + bp).max(min_b),
+        Some(used) => (used.max(0.0) + imposed_edges).max(min_b),
         None => match style.width.resolve(Some(basis)) {
             Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
             None => max_b.min(avail.max(min_b)).max(min_b),
@@ -1228,7 +1266,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     };
     let min_w = style.min_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(bp).max(bp);
     let max_w = style.max_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(f32::INFINITY).max(min_w);
-    let border_box_width = width.max(min_w).min(max_w).max(bp);
+    let border_box_width = width.max(min_w).min(max_w.max(min_b)).max(bp);
     let content_width = (border_box_width - bp).max(0.0);
     let grid_avail = (content_width - spacing).max(0.0);
     let widths = if fixed_layout {
@@ -1276,16 +1314,16 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let (left, top_inset) = (border[3] + padding[3], border[0] + padding[0]);
     let total = |caps: &[CapPlan]| caps.iter().map(|c| c.margin[0] + c.height + c.margin[2]).sum::<f32>();
     run.percent_basis = border_box_width;
-    let mut top_caps = run.plan_captions(&st.top_caps, border_box_width);
+    let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
+    let mut top_caps = run.plan_captions(&st.top_caps, border_box_width, (content_width, table_block));
     run.layout_captions(&mut top_caps, 0.0);
     let top_total = total(&top_caps);
-    let mut bottom_caps = run.plan_captions(&st.bottom_caps, border_box_width);
+    let mut bottom_caps = run.plan_captions(&st.bottom_caps, border_box_width, (content_width, table_block));
     run.layout_captions(&mut bottom_caps, 0.0);
     let bottom_total = total(&bottom_caps);
     let grid_border_top = top_total;
     let grid_top = grid_border_top + top_inset;
     let grid_x = left + sx;
-    let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
     let offsets = run.row_offsets(&st, style, table_block);
     run.percent_basis = content_width;
     let mut laid = run.plan_cells(&st, collapsed.as_ref(), &widths, sx);
@@ -1296,7 +1334,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     }
     let mut probe_heights = vec![0.0f32; st.rows.len()];
     for (i, &(rid, _)) in st.rows.iter().enumerate() {
-        let h = rid.and_then(|id| style_of(boxes, id)).and_then(|s| s.height.resolve(block_basis));
+        let h = rid.and_then(|id| style_of(boxes, id)).and_then(|s| specified_px(s.height));
         probe_heights[i] = h.unwrap_or(0.0).max(0.0);
     }
     run.apply_group_heights(&st, &mut probe_heights, &mut vec![false; st.rows.len()], sy, block_basis);
@@ -1329,9 +1367,14 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     }
     let mut rows = vec![0.0f32; st.rows.len()];
     let mut row_definite = vec![false; st.rows.len()];
+    // The shares of the table that rows ask for, which are given out once all rows have a height.
+    let mut row_percent = vec![0.0f32; st.rows.len()];
     for (i, &(rid, _)) in st.rows.iter().enumerate() {
         if st.collapsed_rows.get(i).copied().unwrap_or(false) { continue; }
-        if let Some(h) = rid.and_then(|id| style_of(boxes, id)).and_then(|s| s.height.resolve(block_basis)).filter(|v| v.is_finite()) {
+        let height = rid.and_then(|id| style_of(boxes, id)).map_or(LengthPctAuto::Auto, |s| s.height);
+        if let LengthPctAuto::Percent(percent) = height {
+            row_percent[i] = percent.max(0.0);
+        } else if let Some(h) = height.resolve(block_basis).filter(|v| v.is_finite()) {
             rows[i] = rows[i].max(h.max(0.0));
             row_definite[i] = true;
         }
@@ -1341,6 +1384,11 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         rows[cell.cell.row] = rows[cell.cell.row].max(cell.natural);
         let Some(cs) = style_of(boxes, cell.cell.box_id) else { continue };
         let block_style = if vertical { cs.width } else { cs.height };
+        if let LengthPctAuto::Percent(percent) = block_style {
+            let slot = &mut row_percent[cell.cell.row];
+            *slot = slot.max(percent);
+            continue;
+        }
         let Some(h) = block_style.resolve(block_basis).filter(|v| v.is_finite()) else { continue };
         let inset = if vertical {
             cell.padding[1] + cell.padding[3] + cell.border[1] + cell.border[3]
@@ -1371,7 +1419,19 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     // A height or a maximum height never makes a table shorter than its rows.
     let target_grid_border = desired_grid.max(min_h).min(max_h.max(min_h)).max(base_grid_border);
     if target_grid_border > base_grid_border + 1e-4 && !rows.is_empty() {
-        distribute_row_extra(&mut rows, &row_definite, target_grid_border - base_grid_border);
+        let mut extra = target_grid_border - base_grid_border;
+        if explicit_border_h.is_some() {
+            let share_basis = target_grid_border - pb_block - 2.0 * sy;
+            let missing: Vec<f32> = rows.iter().zip(&row_percent).map(|(row, percent)| (percent * share_basis - row).max(0.0)).collect();
+            let asked: f32 = missing.iter().sum();
+            if asked > 0.0 {
+                let given = asked.min(extra);
+                for (row, missing) in rows.iter_mut().zip(&missing) { *row += missing * given / asked; }
+                for (definite, percent) in row_definite.iter_mut().zip(&row_percent) { *definite |= *percent > 0.0; }
+                extra -= given;
+            }
+        }
+        distribute_row_extra(&mut rows, &row_definite, extra);
         for slot in &mut row_definite { *slot = true; }
     }
     for i in 0..st.rows.len() {
@@ -1485,7 +1545,14 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let cell_dir = style_of(boxes, cell.box_id).map_or(table_dir, |s| s.direction);
                 let cell_pb = cell_block_edges(laid[idx].padding, laid[idx].border, cell_mode, cell_dir);
                 let cell_content_h = (h - cell_pb).max(0.0);
-                let definite = row_definite.get(r).copied().unwrap_or(false);
+                // Percentages in a cell need a height on the table or on that cell. One on its row
+                // does not count.
+                let has_own_block = style_of(boxes, cell.box_id).is_some_and(|s| {
+                    let own = if vertical { s.width } else { s.height };
+                    own.resolve(block_basis).is_some()
+                });
+                let is_set = has_own_block || !style.height.is_auto() && explicit_border_h.is_some();
+                let definite = is_set || (space.quirks_mode && row_definite.get(r).copied().unwrap_or(false));
                 let mut child = if vertical {
                     let p = laid[idx].padding;
                     let b = laid[idx].border;
@@ -1651,10 +1718,51 @@ fn column_span(boxes: &BoxTree, doc: Option<&Document>, id: BoxId, at: usize) ->
         .map_or(1, |(doc, node)| parse_table_span(doc, node, "span"));
     usize::from(span).min(MAX_COLUMNS.saturating_sub(at)).max(1)
 }
+/// Take out the columns in which no cell starts, unless a `<col>` gives them a width. They have no
+/// width and no border spacing.
+fn merge_unused_columns(boxes: &BoxTree, st: &mut Structure) {
+    let mut is_used = vec![false; st.cols];
+    let has_width = |id| style_of(boxes, id).is_some_and(|style| !style.width.is_auto());
+    let sized = st.col_specs.iter().filter(|(_, id)| has_width(*id));
+    let columns = st.cells.iter().map(|cell| cell.col);
+    for column in columns.chain(sized.map(|spec| spec.0)) {
+        if let Some(slot) = is_used.get_mut(column) {
+            *slot = true;
+        }
+    }
+    if is_used.iter().all(|&used| used) {
+        return;
+    }
+    let mut place = Vec::with_capacity(st.cols + 1);
+    let mut count = 0;
+    for &used in &is_used {
+        place.push(count);
+        count += usize::from(used);
+    }
+    place.push(count);
+    let last = st.cols;
+    for cell in &mut st.cells {
+        let end = place[(cell.col + cell.col_span).min(last)];
+        cell.col = place[cell.col];
+        cell.col_span = end - cell.col;
+    }
+    st.col_specs.retain(|spec| is_used[spec.0]);
+    for spec in &mut st.col_specs {
+        spec.0 = place[spec.0];
+    }
+    let mut used = is_used.iter();
+    st.col_ids.retain(|_| used.next() == Some(&true));
+    for group in &mut st.col_groups {
+        (group.0, group.1) = (place[group.0], place[group.1]);
+    }
+    st.cols = count;
+}
+
 #[rustfmt::skip]
-fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId) -> Structure {
+fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId, is_fixed: bool) -> Structure {
     let mut st = Structure::default();
     let mut ordered = Vec::new();
+    let (mut has_head, mut has_foot) = (false, false);
     let mut col_cursor = 0usize;
     for child in boxes.children(table) {
         let Some(node) = boxes.get(child) else { continue };
@@ -1690,9 +1798,16 @@ fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId) -> S
                     st.col_groups.push((group_start, col_cursor, child));
                 }
             }
-            BoxKind::TableHeaderGroup => ordered.push((0u8, child)),
-            BoxKind::TableFooterGroup => ordered.push((2u8, child)),
-            BoxKind::TableRowGroup | BoxKind::TableRow => ordered.push((1u8, child)),
+            // Only the first header and footer move. Later ones stay where they are.
+            BoxKind::TableHeaderGroup if !has_head => {
+                has_head = true;
+                ordered.push((0u8, child));
+            }
+            BoxKind::TableFooterGroup if !has_foot => {
+                has_foot = true;
+                ordered.push((2u8, child));
+            }
+            BoxKind::TableHeaderGroup | BoxKind::TableFooterGroup | BoxKind::TableRowGroup | BoxKind::TableRow => ordered.push((1u8, child)),
             _ => {}
         }
     }
@@ -1733,6 +1848,7 @@ fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId) -> S
     let mut occ = OccGrid::default();
     for (row, rid, limit) in placements { add_row_cells(boxes, &mut st, &mut occ, row, rid, limit); }
     st.cols = st.cols.max(col_cursor);
+    if !is_fixed { merge_unused_columns(boxes, &mut st); }
     let mut collapsed_cols = vec![false; st.cols];
     for c in 0..st.cols {
         if box_visibility_collapse(boxes, doc, st.col_ids.get(c).copied().flatten()) {
@@ -1801,13 +1917,6 @@ fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize
     for r in row..row + rs { occ.mark(r, col, col_end); }
     st.cols = st.cols.max(col_end);
     st.cells.push(Cell { box_id: id, row, col, row_span: rs, col_span: col_end - col });
-}
-#[rustfmt::skip]
-fn distribute(cols: &mut [f32], required: f32) {
-    let sum: f32 = cols.iter().sum();
-    if cols.is_empty() || required <= sum { return; }
-    let share = (required - sum) / cols.len() as f32;
-    for col in cols { *col += share; }
 }
 #[rustfmt::skip]
 fn table_edges(style: &BoxStyle, col: Option<&Collapsed>, basis: f32) -> (E4, E4, f32, f32) {
@@ -2054,7 +2163,7 @@ fn table_padding_rect(border: E4, width: f32, height: f32) -> PhysicalRect {
 fn place_captions(ctx: &mut Ctx<'_>, parent: FragmentId, caps: &[CapPlan], left: f32, y_offset: f32) {
     for cap in caps {
         let Some(frag) = cap.frag else { continue };
-        place_fragment(ctx, frag, rect(left + cap.margin[3], cap.y + y_offset, cap.width, cap.height), cap.padding, cap.border, cap.margin);
+        place_fragment(ctx, frag, rect(left + cap.margin[3] + cap.offset.0, cap.y + y_offset + cap.offset.1, cap.width, cap.height), cap.padding, cap.border, cap.margin);
         ctx.fragments.append_child(parent, frag);
     }
 }
@@ -2358,7 +2467,24 @@ fn apply_cell_vertical_align(
 ) {
     let used = match va {
         VerticalAlign::Middle | VerticalAlign::Bottom => {
-            in_flow_content_height(ctx, boxes, frag, mode)
+            let in_flow = in_flow_content_height(ctx, boxes, frag, mode);
+            // Without a height of its own the cell was as high as its content, with all floats.
+            let style = ctx
+                .fragments
+                .get(frag)
+                .and_then(|cell| style_of(boxes, cell.box_id));
+            let is_auto = style.is_some_and(|style| {
+                if mode.is_vertical() {
+                    style.width.is_auto()
+                } else {
+                    style.height.is_auto()
+                }
+            });
+            if is_auto {
+                in_flow.max(natural - pb_block)
+            } else {
+                in_flow
+            }
         }
         _ => (natural - pb_block).max(0.0),
     };
@@ -2366,12 +2492,50 @@ fn apply_cell_vertical_align(
         VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_) => {
             row_baseline - cell_baseline
         }
-        VerticalAlign::Middle => (content_h - used) / 2.0,
-        VerticalAlign::Bottom => content_h - used,
+        // Content that is higher than the cell stays at its top.
+        VerticalAlign::Middle => (content_h - used).max(0.0) / 2.0,
+        VerticalAlign::Bottom => (content_h - used).max(0.0),
         _ => 0.0,
     };
     if delta.abs() > 1e-4 {
-        ctx.fragments.shift_lines_and_items(frag, delta, mode);
+        shift_cell_content(ctx, boxes, frag, delta, mode);
+    }
+}
+/// Move the content of a cell. The box of the cell stays, and so does a positioned box in it that
+/// an inset places against that box.
+fn shift_cell_content(
+    ctx: &mut Ctx<'_>,
+    boxes: &BoxTree,
+    frag: FragmentId,
+    delta: f32,
+    mode: WritingMode,
+) {
+    let is_vertical = mode.is_vertical();
+    let is_pinned = |child: &FragmentId| {
+        let holder = ctx.fragments.get(*child);
+        let style = holder.and_then(|fragment| style_of(boxes, fragment.box_id));
+        style.is_some_and(|style| {
+            let [top, right, bottom, left] = style.inset;
+            let (start, end) = if is_vertical {
+                (left, right)
+            } else {
+                (top, bottom)
+            };
+            matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+                && !(start.is_auto() && end.is_auto())
+        })
+    };
+    let pinned: Vec<_> = ctx
+        .fragments
+        .children(frag)
+        .filter(is_pinned)
+        .filter_map(|child| Some((child, ctx.fragments.get(child)?.border_rect)))
+        .collect();
+    ctx.fragments.shift_lines_and_items(frag, delta, mode);
+    for (child, place) in pinned {
+        if let Some(fragment) = ctx.fragments.get_mut(child) {
+            fragment.border_rect = place;
+        }
     }
 }
 fn in_flow_content_height(
@@ -2385,7 +2549,14 @@ fn in_flow_content_height(
     };
     if mode.is_vertical() {
         let content = fragment.content_rect(ctx.fragments);
-        let (mut lo, mut hi) = (content.x, content.x + content.width);
+        // Only the side where the content starts counts. The other one is where it may move to.
+        let start = content.x
+            + if mode.starts_right() {
+                content.width
+            } else {
+                0.0
+            };
+        let (mut lo, mut hi) = (start, start);
         for line in ctx.fragments.lines_for(fragment) {
             lo = lo.min(line.rect.x);
             hi = hi.max(line.rect.x + line.rect.width);
@@ -2405,15 +2576,13 @@ fn in_flow_content_height(
             }
             let margin = child_frag.margin(ctx.fragments);
             lo = lo.min(child_frag.border_rect.x - margin.left);
-            let mut extent = child_frag.border_rect.x + child_frag.border_rect.width + margin.right;
-            if !child_frag.clips_overflow() {
-                extent = extent.max(
-                    child_frag.border_rect.x + child_frag.scroll_overflow(ctx.fragments).width,
-                );
-            }
-            hi = hi.max(extent);
+            hi = hi.max(child_frag.border_rect.x + child_frag.border_rect.width + margin.right);
         }
-        return (hi - lo).max(0.0);
+        return if mode.starts_right() {
+            start - lo
+        } else {
+            hi - start
+        };
     }
     let top = fragment.content_rect(ctx.fragments).y;
     let evicted = ctx.fragments.evicted_layout(frag);
@@ -2443,12 +2612,8 @@ fn in_flow_content_height(
             continue;
         }
         let margin = child_frag.margin(ctx.fragments);
-        let mut extent = child_frag.border_rect.y + child_frag.border_rect.height + margin.bottom;
-        if !child_frag.clips_overflow() {
-            extent = extent
-                .max(child_frag.border_rect.y + child_frag.scroll_overflow(ctx.fragments).height);
-        }
-        bottom = bottom.max(extent);
+        bottom =
+            bottom.max(child_frag.border_rect.y + child_frag.border_rect.height + margin.bottom);
     }
     (bottom - top).max(0.0)
 }
@@ -2655,9 +2820,9 @@ mod tests {
         let d = cell(&mut tree, r2, px(0.0, 20.0), 1, 1);
         let (frags, root) = layout(&tree, table);
         rect_is(abs_rect(&frags, root, a), (0.0, 0.0, 600.0, 10.0));
-        rect_is(abs_rect(&frags, root, b), (0.0, 10.0, 180.0, 80.0));
-        rect_is(abs_rect(&frags, root, c), (180.0, 10.0, 420.0, 40.0));
-        rect_is(abs_rect(&frags, root, d), (180.0, 50.0, 420.0, 40.0));
+        rect_is(abs_rect(&frags, root, b), (0.0, 10.0, 150.0, 80.0));
+        rect_is(abs_rect(&frags, root, c), (150.0, 10.0, 450.0, 40.0));
+        rect_is(abs_rect(&frags, root, d), (150.0, 50.0, 450.0, 40.0));
     }
     #[test]
     fn collapsed_drops_padding_and_resolves_widest_borders() {
@@ -2899,7 +3064,7 @@ mod tests {
         let s = space();
         let mut ctx = LayoutCtx::new(None, &tree, &mut text, &mut fragments, &mut cache);
         let sizes = measure_table(&mut ctx, table, &s);
-        close(sizes.min_content, 30.0);
+        close(sizes.min_content, 0.0);
         close(sizes.max_content, 30.0);
 
         let mut tree = BoxTree::new();
@@ -2966,7 +3131,10 @@ mod tests {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(50.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
-        cell(&mut tree, r, px(100.0, 10.0), 1, 1);
+        let empty = cell(&mut tree, r, px(100.0, 10.0), 1, 1);
+        let (frags, root) = layout(&tree, table);
+        close(find(&frags, root, table).border_rect.width, 50.0);
+        add(&mut tree, Some(empty), BoxKind::Block, px(100.0, 10.0));
         let (frags, root) = layout(&tree, table);
         close(find(&frags, root, table).border_rect.width, 100.0);
     }

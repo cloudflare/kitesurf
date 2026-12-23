@@ -174,6 +174,8 @@ const FLAG_ANCHOR_ZERO_Y: u32 = 1 << 18;
 const FLAG_BASELINE_IN_CHILDREN: u32 = 1 << 19;
 const FLAG_CONTENT_MOVED: u32 = 1 << 20;
 const FLAG_OWNS_RARE: u32 = 1 << 21;
+/// Behind the ellipsis of its line, so neither it nor anything in it shows.
+const FLAG_CUT_OFF: u32 = 1 << 22;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -356,7 +358,7 @@ impl Fragment {
 
     #[inline]
     pub fn visibility_hidden(&self) -> bool {
-        self.flags & FLAG_VISIBILITY_HIDDEN != 0
+        self.flags & (FLAG_VISIBILITY_HIDDEN | FLAG_CUT_OFF) != 0
     }
 
     #[inline]
@@ -366,7 +368,12 @@ impl Fragment {
 
     #[inline]
     pub fn skips_contents(&self) -> bool {
-        self.flags & FLAG_SKIPS_CONTENTS != 0
+        self.flags & (FLAG_SKIPS_CONTENTS | FLAG_CUT_OFF) != 0
+    }
+
+    #[inline]
+    pub fn set_cut_off(&mut self, value: bool) {
+        self.set_flag(FLAG_CUT_OFF, value);
     }
 
     #[inline]
@@ -828,6 +835,7 @@ pub struct FragmentTree {
     subgrid_baselines:
         FxHashMap<FragmentId, Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
     root: Option<FragmentId>,
+    viewport: PhysicalSize,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
@@ -2364,6 +2372,13 @@ impl FragmentTree {
     }
     pub fn set_root(&mut self, id: FragmentId) {
         self.root = Some(id);
+    }
+    pub(crate) fn set_viewport(&mut self, size: PhysicalSize) {
+        self.viewport = size;
+    }
+    /// The size of the viewport that the page was laid out for.
+    pub fn viewport(&self) -> PhysicalSize {
+        self.viewport
     }
     pub fn root(&self) -> Option<FragmentId> {
         self.root

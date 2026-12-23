@@ -19,7 +19,7 @@ pub(super) enum BaselineSource {
     Children,
 }
 
-fn is_table(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
+pub(super) fn is_table(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
     let kind = ctx.boxes.get(id).map(|node| node.kind);
     matches!(kind, Some(BoxKind::Table | BoxKind::AnonymousTableWrapper))
 }

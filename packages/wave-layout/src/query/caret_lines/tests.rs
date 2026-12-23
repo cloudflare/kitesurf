@@ -137,7 +137,8 @@ fn the_next_line_is_the_one_that_a_walk_through_the_page_finds() {
             cases.extend([0.0, 130.0, 230.0].map(|goal| (line, goal)));
         }
     });
-    assert!(cases.len() > 36, "only {} cases", cases.len());
+    // The last paragraph is so far down that it has no lines.
+    assert!(cases.len() >= 36, "only {} cases", cases.len());
     let mut ends = 0;
     for is_forward in [true, false] {
         let mode = WritingMode::HorizontalTb;

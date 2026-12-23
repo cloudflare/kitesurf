@@ -14,12 +14,13 @@ use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
 };
-use crate::style_extract::{BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, PositionKind};
+use crate::style_extract::{AlignValue, BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
+mod align;
 mod order;
 
 pub(crate) use order::{attach_in_tree_order, PlacedOof};
@@ -109,7 +110,14 @@ fn resolve_replaced_size_inner(
             }),
             h,
         ),
-        (None, None) if !shrink && fills_available(style, meta) => (0.0, 0.0),
+        // A percentage of an unknown width leaves the default width, and `auto` leaves none.
+        (None, None) if !shrink && fills_available(style, meta) => match ratio {
+            Some(ratio) if is_percent_length(style.width) => (
+                DEFAULT_REPLACED_WIDTH,
+                ratio_content_h_from_w(ratio, DEFAULT_REPLACED_WIDTH, extra_w, extra_h, border_box),
+            ),
+            _ => (0.0, 0.0),
+        },
         (None, None) => (natural.width, natural.height),
     };
     if shrink {
@@ -305,7 +313,13 @@ pub fn measure_replaced(
     let meta = control_metadata(ctx, node);
     let local_space;
     // A percentage of the size that is being measured counts as `auto`.
-    let space = if has_percent_inline_size(style, space.writing_mode) {
+    let min_inline = if space.writing_mode.is_vertical() {
+        style.min_height
+    } else {
+        style.min_width
+    };
+    let is_cyclic = has_percent_inline_size(style, space.writing_mode);
+    let space = if is_cyclic || is_percent_length(min_inline) {
         local_space = ConstraintSpace {
             pct_inline: None,
             ..space.clone()
@@ -562,10 +576,10 @@ pub(crate) fn place_oof_candidates(
             resolve_length(bottom, Some(cb_h)),
         ];
         let static_pos = candidate.static_pos;
-        let origin = candidate
+        let known_origin = candidate
             .origin
-            .and_then(|origin| ctx.fragments.offset_within(origin, cb_fragment))
-            .unwrap_or_default();
+            .and_then(|origin| ctx.fragments.offset_within(origin, cb_fragment));
+        let origin = known_origin.unwrap_or_default();
         let h_center = if h_insets[0].is_none() && h_insets[1].is_none() {
             static_pos.x_center.map(|center| center + origin.x - cb.x)
         } else {
@@ -600,8 +614,22 @@ pub(crate) fn place_oof_candidates(
             block: !mode.is_vertical(),
             static_end: static_pos.y_end,
         };
-        let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing);
-        let spec_h = resolve_size(height_lp, Some(cb_h), extra_h, style.box_sizing);
+        let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
+            .unwrap_or(f32::INFINITY)
+            .max(min_w);
+        let min_h = resolve_size(style.min_height, Some(cb_h), extra_h, style.box_sizing)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let max_h = resolve_size(style.max_height, Some(cb_h), extra_h, style.box_sizing)
+            .unwrap_or(f32::INFINITY)
+            .max(min_h);
+        let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing)
+            .map(|w| w.clamp(min_w, max_w));
+        let spec_h = resolve_size(height_lp, Some(cb_h), extra_h, style.box_sizing)
+            .map(|h| h.clamp(min_h, max_h));
         let ratio = effective_ratio(style, &meta);
         let border_box = ratio_border_box(style);
         let (pref_w, pref_h) = match ratio {
@@ -622,41 +650,73 @@ pub(crate) fn place_oof_candidates(
         let is_table = matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
         let mut content_w = pref_w;
         let mut content_h = pref_h;
-        // Only `auto` stretches between insets; the content keywords keep their own size.
-        if !is_table && width_lp.is_auto() && anchors.stretches(true) {
-            content_w = content_w
-                .or_else(|| stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w));
+        let cb_mode = boxes
+            .style(cb_box)
+            .map_or(WritingMode::HorizontalTb, |style| style.writing_mode);
+        let align_h = align::between_insets(style, cb_mode, &anchors, true);
+        let align_v = align::between_insets(style, cb_mode, &anchors, false);
+        // Controls stretch like blocks. Other replaced boxes have the size that they have in the
+        // flow.
+        let is_replaced = kind == BoxKind::Replaced && !meta.is_form_control;
+        if is_replaced {
+            let room = PhysicalSize {
+                width: room_between(cb_w, h_insets),
+                height: room_between(cb_h, v_insets),
+            };
+            let size = replaced_size_in(style, &meta, (cb_w, cb_h), room, (width_lp, height_lp));
+            content_w = Some((size.width - extra_w).max(0.0));
+            content_h = Some((size.height - extra_h).max(0.0));
         }
-        if !is_table && height_lp.is_auto() && anchors.stretches(false) {
-            content_h = content_h
-                .or_else(|| stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h));
+        let can_stretch = |align: Option<align::Alignment>, own: AlignValue, horizontal: bool| {
+            !is_table
+                && align.is_none()
+                && anchors.stretches(horizontal)
+                && (!is_replaced || own == AlignValue::Stretch)
+        };
+        let (own_h, own_v) = if cb_mode.is_vertical() {
+            (style.align_self, style.justify_self)
+        } else {
+            (style.justify_self, style.align_self)
+        };
+        let stretched_w = stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w);
+        let stretched_h = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h);
+        // Only `auto` stretches between insets; the content keywords keep their own size.
+        if width_lp.is_auto() && can_stretch(align_h, own_h, true) {
+            content_w = if is_replaced {
+                stretched_w.or(content_w)
+            } else {
+                content_w.or(stretched_w)
+            };
+        } else if width_lp == LengthPctAuto::Stretch && !is_table {
+            let insets = h_insets.map(|inset| inset.or(Some(0.0)));
+            content_w = stretch_content(cb_w, insets, margin[3], margin[1], extra_w);
+        }
+        if height_lp.is_auto() && can_stretch(align_v, own_v, false) {
+            content_h = if is_replaced {
+                stretched_h.or(content_h)
+            } else {
+                content_h.or(stretched_h)
+            };
+        } else if height_lp == LengthPctAuto::Stretch && !is_table {
+            let insets = v_insets.map(|inset| inset.or(Some(0.0)));
+            content_h = stretch_content(cb_h, insets, margin[0], margin[2], extra_h);
         }
         let both_auto = width_lp.is_auto() && height_lp.is_auto();
-        if ratio.is_some() && both_auto {
+        if ratio.is_some() && both_auto && !is_replaced {
             if mode.is_vertical() {
-                if let Some(h) = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h) {
+                if let Some(h) = stretched_h.filter(|_| align_v.is_none()) {
                     content_h = Some(h);
                     content_w = None;
                 }
-            } else if let Some(w) = stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w) {
+            } else if let Some(w) = stretched_w.filter(|_| align_h.is_none()) {
                 content_w = Some(w);
                 content_h = None;
             }
         }
-        let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
-            .unwrap_or(f32::INFINITY)
-            .max(min_w);
-        let min_h = resolve_size(style.min_height, Some(cb_h), extra_h, style.box_sizing)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let max_h = resolve_size(style.max_height, Some(cb_h), extra_h, style.box_sizing)
-            .unwrap_or(f32::INFINITY)
-            .max(min_h);
+        // The ratio carries a limit over only if no axis has a size of its own.
+        let has_own_size = is_replaced || spec_w.is_some() || spec_h.is_some();
         let (eff_min_w, eff_max_w, eff_min_h, eff_max_h) = match ratio {
-            Some(r) => {
+            Some(r) if !has_own_size => {
                 let min_w_from_h = if min_h > 0.0 {
                     ratio_content_w_from_h(r, min_h, extra_w, extra_h, border_box)
                 } else {
@@ -680,7 +740,7 @@ pub(crate) fn place_oof_candidates(
                     max_h_eff.max(min_h_eff),
                 )
             }
-            None => (min_w, max_w, min_h, max_h),
+            _ => (min_w, max_w, min_h, max_h),
         };
         if let Some(w) = content_w {
             content_w = Some(w.clamp(eff_min_w, eff_max_w));
@@ -762,7 +822,15 @@ pub(crate) fn place_oof_candidates(
             && spec_h.is_none();
         let height_definite = content_h.is_some() && !ratio_auto_block;
         let used_content_h = if ratio_auto_block { None } else { content_h };
-        let space = child_constraint_space(cb, style, content_w, used_content_h, height_definite);
+        let mut space =
+            child_constraint_space(cb, style, content_w, used_content_h, height_definite);
+        // The limits of the box count from the containing block. Nothing in the box reads this
+        // height, as the box has no definite one.
+        let cb_block = if mode.is_vertical() { cb_w } else { cb_h };
+        space.pct_block = space.pct_block.or(Some(cb_block));
+        // Its place is not known yet, so all text in it gets lines. A start that is not infinite
+        // lets that text go again once it is far from the screen, and lets edits stay in place.
+        space.keep_inline_band = (f32::MIN, f32::INFINITY);
         let oof_before = ctx.oof_candidates.len();
         let frag_id = ctx.layout_child(candidate.box_id, &space, &mut ExclusionSpace::new());
         if cb_is_fixed_cb && ctx.oof_candidates.len() > oof_before {
@@ -794,10 +862,29 @@ pub(crate) fn place_oof_candidates(
         let viewport_fixed = candidate.is_fixed && ctx.boxes.root() == Some(cb_box);
         let (hm_start, hm_end, h_pos) = solve_axis(&horizontal, width);
         let (vm_start, vm_end, v_pos) = solve_axis(&vertical, height);
-        let (ancestor_x, ancestor_y) =
-            oof_ancestor_offset(ctx, candidate.box_id, cb_fragment, &mut ancestor_offsets);
+        // The way up from the origin already goes through the positioned boxes around this one.
+        let (ancestor_x, ancestor_y) = match known_origin {
+            Some(_) => (0.0, 0.0),
+            None => oof_ancestor_offset(ctx, candidate.box_id, cb_fragment, &mut ancestor_offsets),
+        };
         let mut x = cb.x + h_pos;
         let mut y = cb.y + v_pos;
+        let starts_at_end = |horizontal| align::Sides {
+            container: axis_start_is_physical_end(cb_mode, cb_direction, horizontal),
+            own: axis_start_is_physical_end(mode, style.direction, horizontal),
+        };
+        if let Some(align) = align_h {
+            let outer = hm_start + width + hm_end;
+            if let Some(start) = align.start(&horizontal, outer, starts_at_end(true), true) {
+                x = cb.x + start + hm_start;
+            }
+        }
+        if let Some(align) = align_v {
+            let outer = vm_start + height + vm_end;
+            if let Some(start) = align.start(&vertical, outer, starts_at_end(false), false) {
+                y = cb.y + start + vm_start;
+            }
+        }
         if h_insets[0].is_none() && h_insets[1].is_none() {
             x += ancestor_x;
         }
@@ -1727,7 +1814,13 @@ pub(super) fn child_constraint_space(
     let mut space =
         ConstraintSpace::for_viewport(cb.width, cb.height, mode, style.direction, false);
     space.available = crate::geometry::LogicalSize { inline, block };
-    space.pct_inline = Some(inline);
+    // Percentages in the padding of the box count from its containing block.
+    let cb_inline = if mode.is_vertical() {
+        cb.height
+    } else {
+        cb.width
+    };
+    space.pct_inline = Some(cb_inline.max(0.0));
     space.pct_block = block_definite.then_some(block);
     space.fixed_inline = Some(inline);
     space.fixed_block = block_definite.then_some(block);
@@ -1739,6 +1832,29 @@ pub(super) fn child_constraint_space(
     space.used_block = block_definite.then_some(block);
     space.is_new_bfc = true;
     space
+}
+
+/// The room that insets leave on an axis. One that is `auto` takes nothing.
+fn room_between(cb: f32, insets: [Option<f32>; 2]) -> f32 {
+    (cb - insets[0].unwrap_or(0.0) - insets[1].unwrap_or(0.0)).max(0.0)
+}
+
+/// The border box of a replaced element with the used sizes `size`, in a containing block `cb` of
+/// which its insets leave `room`.
+#[inline(never)]
+fn replaced_size_in(
+    style: &BoxStyle,
+    meta: &BoxMetadata,
+    cb: (f32, f32),
+    room: PhysicalSize,
+    size: (LengthPctAuto, LengthPctAuto),
+) -> PhysicalSize {
+    let mode = style.writing_mode;
+    let mut space = ConstraintSpace::for_viewport(cb.0, cb.1, mode, style.direction, false);
+    space.available = room.to_logical(mode);
+    let mut own = style.clone();
+    (own.width, own.height) = size;
+    resolve_replaced_size(&own, meta, &space)
 }
 
 fn stretch_content(

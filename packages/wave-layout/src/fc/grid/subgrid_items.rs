@@ -208,6 +208,7 @@ fn edge_item(id: BoxId, map: AxisMap, track: usize, value: f32) -> Item {
         frame_b: 0.0,
         frame_i: 0.0,
         inherited_rows: false,
+        own_col: None,
         tried: None,
     }
 }
@@ -309,8 +310,8 @@ fn root_range(
 fn map_child_axes(frame: &SubgridFrame, child_style: &BoxStyle, area: Area) -> ChildAxes {
     let child_mode = child_style.writing_mode;
     let child_dir = child_style.direction;
-    let child_sub_c = matches!(child_style.grid_template_columns, GridTrackList::Subgrid);
-    let child_sub_r = matches!(child_style.grid_template_rows, GridTrackList::Subgrid);
+    let child_sub_c = is_subgrid_in(child_style, Axis::Columns);
+    let child_sub_r = is_subgrid_in(child_style, Axis::Rows);
     let (pc, rev_c) = map_axis(frame.mode, frame.dir, child_mode, child_dir, Axis::Columns);
     let (pr, rev_r) = map_axis(frame.mode, frame.dir, child_mode, child_dir, Axis::Rows);
     let parent_map_c = if pc == Axis::Columns {
@@ -730,6 +731,7 @@ fn build_contribution_item(
         measure_block,
     );
     drop(names);
+    let own_content = (c.min_i, c.max_i);
     let mut contribution = Contribution::default();
     let mut root_x = frame.root_col_range.map_or(0, |(start, _)| start);
     let mut root_col_span = frame.root_col_range.map_or(1, |(_, span)| span);
@@ -805,6 +807,21 @@ fn build_contribution_item(
         contribution.zero_min_b = contribution.zero_min_b.map(|v| (v + inset_b).max(0.0));
     }
     let of_rows = |value: f32| if has_row { value } else { 0.0 };
+    let list = &parent_style.grid_template_columns;
+    let has_own_columns = !has_col
+        && axes.parent_map_c.is_none()
+        && !matches!(list, GridTrackList::Subgrid)
+        && frame.mode.is_vertical() == root.space.writing_mode.is_vertical();
+    let own_col = has_own_columns.then(|| {
+        let available = (root.space.available.inline - inset_i).max(0.0);
+        let tracks = expanded_tracks(list, Some(available), None, None, frame.gap_c);
+        let track = tracks.get(area.x).unwrap_or(&TrackSize::Auto);
+        OwnColumn {
+            min: min_func(track, Some(available)),
+            max: max_func(track, Some(available)),
+            content: own_content,
+        }
+    });
     Some(Item {
         id: child_id,
         col: Placement {
@@ -826,6 +843,7 @@ fn build_contribution_item(
         frame_b: of_rows(item_inset_b_start(frame, root_y, root_row_span)),
         frame_i: if has_col { inset_i } else { 0.0 },
         inherited_rows: frame.subgrid_rows,
+        own_col,
         tried: None,
     })
 }
@@ -900,6 +918,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
                 frame_b: 0.0,
                 frame_i: 0.0,
                 inherited_rows: false,
+                own_col: None,
                 tried: None,
             },
         ));
@@ -923,8 +942,8 @@ fn handle_direct_items(
         if is_oof(child_style) {
             continue;
         }
-        let sub_c = matches!(child_style.grid_template_columns, GridTrackList::Subgrid);
-        let sub_r = matches!(child_style.grid_template_rows, GridTrackList::Subgrid);
+        let sub_c = is_subgrid_in(child_style, Axis::Columns);
+        let sub_r = is_subgrid_in(child_style, Axis::Rows);
         if !sub_c && !sub_r {
             continue;
         }
@@ -954,8 +973,7 @@ pub(super) fn collect_subgrid_items(
     let has_subgrid = items.iter().any(|item| {
         boxes.get(item.id).is_some_and(|node| {
             let s = boxes.style_by_id(node.style_id);
-            matches!(s.grid_template_columns, GridTrackList::Subgrid)
-                || matches!(s.grid_template_rows, GridTrackList::Subgrid)
+            is_subgrid_in(s, Axis::Columns) || is_subgrid_in(s, Axis::Rows)
         })
     });
     if !has_subgrid {

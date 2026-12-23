@@ -15,23 +15,11 @@ pub(super) struct ParentMetrics {
     pub font_size: f32,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum LineEdge {
-    #[default]
-    None,
-    Top,
-    Bottom,
-}
-
-/// How far a box's baseline sits below its line's root baseline.
-/// `top` and `bottom` align against the finished line, so they start a new reference that the
-/// box's descendants shift from.
-#[derive(Clone, Copy, Default, PartialEq)]
+/// How far a box's baseline sits below that of its alignment group. Group 0 is the line itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct BaselineShift {
     shift: f32,
-    /// Leading-inclusive extent of the `top` or `bottom` aligned box on that side.
-    metric: f32,
-    edge: LineEdge,
+    group: u32,
 }
 
 /// Leading-inclusive extents of an inline box above and below its baseline.
@@ -42,8 +30,240 @@ pub(super) struct BoxExtents {
     pub line_height: f32,
 }
 
+/// What the edge of a group touches: an edge of the line, or of the text of the parent box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edge {
+    Top,
+    Bottom,
+    /// The parent's ascent.
+    TextTop(f32),
+    /// The parent's descent.
+    TextBottom(f32),
+}
+
+/// A box that is aligned by an edge, with everything in it that is aligned to its baseline. All of
+/// that moves as one, so the edge is that of the box in it which reaches farthest.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AlignGroup {
+    edge: Edge,
+    parent: BaselineShift,
+    /// The closest group around it that is at an edge of the line, or 0. To the groups in it that
+    /// are at such an edge as well, that group is the line.
+    line: u32,
+}
+
+/// A group on the current line.
+#[derive(Clone, Copy, Debug, Default)]
+struct Placed {
+    is_used: bool,
+    extents: Option<(f32, f32)>,
+    /// The tallest groups in it that are at its top and at its bottom.
+    at_edges: (f32, f32),
+    /// How far the baseline of the group sits below that of the line.
+    offset: f32,
+}
+
+/// The groups of an inline formatting context, and the extents of its current line.
+#[derive(Default)]
+pub(super) struct Alignment {
+    groups: Vec<AlignGroup>,
+    placed: Vec<Placed>,
+    used: Vec<u32>,
+    line: Option<(f32, f32)>,
+}
+
+impl Alignment {
+    pub fn clear(&mut self) {
+        self.groups.clear();
+        self.placed.clear();
+        self.used.clear();
+    }
+
+    pub fn groups(&self) -> &[AlignGroup] {
+        &self.groups
+    }
+
+    pub fn restore(&mut self, groups: &[AlignGroup]) {
+        self.groups.extend_from_slice(groups);
+    }
+
+    /// The shift of a child box aligned in a box with the shift `base`.
+    pub fn child(
+        &mut self,
+        base: BaselineShift,
+        valign: VerticalAlign,
+        extents: BoxExtents,
+        parent: impl FnOnce() -> ParentMetrics,
+    ) -> BaselineShift {
+        let edge = match valign {
+            VerticalAlign::Top => Edge::Top,
+            VerticalAlign::Bottom => Edge::Bottom,
+            VerticalAlign::TextTop => Edge::TextTop(parent().ascent),
+            VerticalAlign::TextBottom => Edge::TextBottom(parent().descent),
+            _ => return base.child(valign, extents, parent),
+        };
+        self.open(edge, base)
+    }
+
+    /// The shift of a box without any content that is aligned on its own. Its size is not known
+    /// yet, so one that needs no other box for its place gets that place from `BaselineShift`.
+    pub fn atomic(&mut self, base: BaselineShift, valign: VerticalAlign) -> BaselineShift {
+        match valign {
+            VerticalAlign::Top => self.open(Edge::Top, base),
+            VerticalAlign::Bottom => self.open(Edge::Bottom, base),
+            _ => base,
+        }
+    }
+
+    fn open(&mut self, edge: Edge, parent: BaselineShift) -> BaselineShift {
+        let line = parent.index().map_or(0, |index| {
+            let around = self.groups[index];
+            if around.edge.is_of_line() {
+                parent.group
+            } else {
+                around.line
+            }
+        });
+        self.groups.push(AlignGroup { edge, parent, line });
+        BaselineShift {
+            shift: 0.0,
+            group: u32::try_from(self.groups.len()).unwrap_or(0),
+        }
+    }
+
+    /// Start a line whose own box has the extents `strut`.
+    pub fn start_line(&mut self, strut: Option<(f32, f32)>) {
+        self.line = strut;
+        self.placed.resize(self.groups.len(), Placed::default());
+        for id in self.used.drain(..) {
+            self.placed[id as usize] = Placed::default();
+        }
+    }
+
+    pub fn add(&mut self, base: BaselineShift, over: f32, under: f32) {
+        let extents = (over - base.shift, under + base.shift);
+        let Some(index) = base.index() else {
+            grow(&mut self.line, extents);
+            return;
+        };
+        self.mark_used(index);
+        grow(&mut self.placed[index].extents, extents);
+    }
+
+    /// Groups that sit in another one count for the extents of that one, too.
+    fn mark_used(&mut self, index: usize) {
+        let mut next = Some(index);
+        while let Some(index) = next.filter(|&index| !self.placed[index].is_used) {
+            self.placed[index].is_used = true;
+            self.used.push(index as u32);
+            next = self.groups[index].around().index();
+        }
+    }
+
+    /// The ascent and descent of the line once the groups at its edges fit as well.
+    pub fn finish_line(&mut self) -> (f32, f32) {
+        let mut at_edges = (0.0f32, 0.0f32);
+        // A group is opened after the one around it, so its index is higher.
+        self.used.sort_unstable();
+        for position in (0..self.used.len()).rev() {
+            let index = self.used[position] as usize;
+            let group = self.groups[index];
+            let AlignGroup { edge, parent, .. } = group;
+            let placed = &mut self.placed[index];
+            let (over, under) = fit(placed.extents, placed.at_edges);
+            placed.extents = Some((over, under));
+            let line = group.around().index();
+            let at_edges = match line {
+                Some(line) => &mut self.placed[line].at_edges,
+                None => &mut at_edges,
+            };
+            match edge {
+                Edge::Top => at_edges.0 = at_edges.0.max(over + under),
+                Edge::Bottom => at_edges.1 = at_edges.1.max(over + under),
+                Edge::TextTop(ascent) => {
+                    self.add(parent.shifted(over - ascent), over, under);
+                }
+                Edge::TextBottom(descent) => {
+                    self.add(parent.shifted(descent - under), over, under);
+                }
+            }
+        }
+        fit(self.line, at_edges)
+    }
+
+    /// Place the groups of a finished line that has these extents.
+    pub fn place(&mut self, line_ascent: f32, line_descent: f32) {
+        for position in 0..self.used.len() {
+            let index = self.used[position] as usize;
+            let group = self.groups[index];
+            let AlignGroup { edge, parent, .. } = group;
+            let (over, under) = self.placed[index].extents.unwrap_or_default();
+            let line = group.around().index().map(|line| self.placed[line]);
+            let (at, (ascent, descent)) = line.map_or((0.0, (line_ascent, line_descent)), |line| {
+                (line.offset, line.extents.unwrap_or_default())
+            });
+            self.placed[index].offset = match edge {
+                Edge::Top => at + over - ascent,
+                Edge::Bottom => at + descent - under,
+                Edge::TextTop(ascent) => self.resolve(parent) + over - ascent,
+                Edge::TextBottom(descent) => self.resolve(parent) + descent - under,
+            };
+        }
+    }
+
+    /// The offset from the baseline of the line that was placed last.
+    pub fn resolve(&self, base: BaselineShift) -> f32 {
+        let group = base.index().and_then(|index| self.placed.get(index));
+        group.map_or(0.0, |group| group.offset) + base.shift
+    }
+}
+
+impl Edge {
+    fn is_of_line(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
+impl AlignGroup {
+    /// What the group is placed in.
+    fn around(self) -> BaselineShift {
+        if self.edge.is_of_line() {
+            return BaselineShift {
+                shift: 0.0,
+                group: self.line,
+            };
+        }
+        self.parent
+    }
+}
+
+/// The extents of a line, once groups of these heights fit at its top and at its bottom.
+fn fit(extents: Option<(f32, f32)>, (top, bottom): (f32, f32)) -> (f32, f32) {
+    let (mut over, mut under) = extents.unwrap_or_default();
+    under = under.max(top - over);
+    over = over.max(bottom - under);
+    (over, under)
+}
+
+fn grow(extents: &mut Option<(f32, f32)>, (over, under): (f32, f32)) {
+    let grown = extents.map_or((over, under), |(a, d)| (a.max(over), d.max(under)));
+    *extents = Some(grown);
+}
+
 impl BaselineShift {
-    /// The shift of a child box aligned in a box that has this shift.
+    fn index(self) -> Option<usize> {
+        (self.group as usize).checked_sub(1)
+    }
+
+    fn shifted(self, by: f32) -> Self {
+        Self {
+            shift: self.shift + by,
+            ..self
+        }
+    }
+
+    /// The shift of a child box that has no boxes in it which could move it. `Alignment` opens a
+    /// group for one at an edge of the line, so that adds nothing here.
     pub fn child(
         self,
         valign: VerticalAlign,
@@ -55,8 +275,8 @@ impl BaselineShift {
             under,
             line_height,
         } = extents;
-        let own = match valign {
-            VerticalAlign::Baseline => 0.0,
+        self.shifted(match valign {
+            VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => 0.0,
             VerticalAlign::Sub => parent().font_size / 5.0 + 1.0,
             VerticalAlign::Super => -(parent().font_size / 3.0 + 1.0),
             VerticalAlign::Length(px) => -px,
@@ -65,68 +285,6 @@ impl BaselineShift {
             VerticalAlign::Middle => (over - under - parent().x_height) * 0.5,
             VerticalAlign::TextTop => over - parent().ascent,
             VerticalAlign::TextBottom => parent().descent - under,
-            VerticalAlign::Top => return Self::at_line_edge(LineEdge::Top, over),
-            VerticalAlign::Bottom => return Self::at_line_edge(LineEdge::Bottom, under),
-        };
-        Self {
-            shift: self.shift + own,
-            ..self
-        }
-    }
-
-    fn at_line_edge(edge: LineEdge, metric: f32) -> Self {
-        Self {
-            shift: 0.0,
-            metric,
-            edge,
-        }
-    }
-
-    /// The offset from the root baseline of a line with these extents.
-    pub fn resolve(self, line_ascent: f32, line_descent: f32) -> f32 {
-        match self.edge {
-            LineEdge::None => self.shift,
-            LineEdge::Top => self.shift + self.metric - line_ascent,
-            LineEdge::Bottom => self.shift + line_descent - self.metric,
-        }
-    }
-}
-
-/// Extents of a line, grown by each box on it.
-#[derive(Default)]
-pub(super) struct LineExtents {
-    baseline: Option<(f32, f32)>,
-    top: f32,
-    bottom: f32,
-}
-
-impl LineExtents {
-    pub fn new(root: Option<(f32, f32)>) -> Self {
-        Self {
-            baseline: root,
-            ..Self::default()
-        }
-    }
-
-    pub fn add(&mut self, base: BaselineShift, over: f32, under: f32) {
-        match base.edge {
-            LineEdge::None => {
-                let (over, under) = (over - base.shift, under + base.shift);
-                let grown = self
-                    .baseline
-                    .map_or((over, under), |(a, d)| (a.max(over), d.max(under)));
-                self.baseline = Some(grown);
-            }
-            LineEdge::Top => self.top = self.top.max(base.metric + under + base.shift),
-            LineEdge::Bottom => self.bottom = self.bottom.max(base.metric + over - base.shift),
-        }
-    }
-
-    /// The ascent and descent once the `top` and `bottom` aligned boxes fit as well.
-    pub fn finish(self) -> (f32, f32) {
-        let (mut ascent, mut descent) = self.baseline.unwrap_or_default();
-        descent = descent.max(self.top - ascent);
-        ascent = ascent.max(self.bottom - descent);
-        (ascent, descent)
+        })
     }
 }

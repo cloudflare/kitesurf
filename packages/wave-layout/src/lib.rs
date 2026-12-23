@@ -407,6 +407,10 @@ impl LayoutEngine {
         self.cache.prepared.end_pass();
         self.fragments.drop_undo_log();
         self.fragments.set_root(root_frag);
+        self.fragments.set_viewport(PhysicalSize {
+            width: viewport.width,
+            height: viewport.height,
+        });
         round_grid::round_tree(
             &mut self.fragments,
             &self.boxes,

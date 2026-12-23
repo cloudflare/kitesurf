@@ -168,7 +168,8 @@ fn a_letter_lays_out_and_repaints_the_field_only() {
     }
     assert_eq!(LAYOUT_PASSES.get(), passes);
     let info = dom.read_scroll_info(field).expect("scroll info");
-    assert_eq!(info.scroll_height, 90.0);
+    // `scroll_height` is what goes past the box.
+    assert_eq!(info.client_height + info.scroll_height, 90.0);
 }
 
 #[test]

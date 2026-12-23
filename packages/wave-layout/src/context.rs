@@ -433,6 +433,9 @@ pub struct ConstraintSpace {
     /// Whether `pct_block` reaches past an auto-height parent. Quirks mode allows that for
     /// percentages only.
     pub quirk_pct_block: bool,
+    /// The box that `used_block` makes this high without giving percentages in it a height to
+    /// refer to.
+    pub(crate) grown_box: Option<BoxId>,
     /// `pct_block` came from a table cell's own height and stops at this box's children.
     pub pct_block_from_cell: bool,
     pub orthogonal: bool,
@@ -482,6 +485,7 @@ impl ConstraintSpace {
             definite_block: false,
             stretch_collapses: (false, false),
             quirk_pct_block: false,
+            grown_box: None,
             pct_block_from_cell: false,
             orthogonal: false,
             ignore_preferred_inline: false,
@@ -566,6 +570,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_bool(self.content_sized.is_some());
+        hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);

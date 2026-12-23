@@ -67,12 +67,13 @@ fn a_caret_goes_down_through_text_without_lines() {
             dom.resolve_node_id(texts[0]).expect("text")
         };
         let offset = SPACE + 5;
-        let (mut caret, mut goal) = ((text_in(0), offset), None);
-        for row in 1..200 {
+        let texts: Vec<_> = (0..200).map(text_in).collect();
+        let (mut caret, mut goal) = ((texts[0], offset), None);
+        for (row, &text) in texts.iter().enumerate().skip(1) {
             let mut doc = dom.doc_for_test().borrow_mut();
             let next = caret_on_line_of(&mut doc, caret, LineStep::Next, goal);
             let (found, at) = next.expect("a next row");
-            assert_eq!(found, (text_in(row), offset), "row {row}");
+            assert_eq!(found, (text, offset), "row {row}");
             (caret, goal) = (found, Some(at));
         }
     }

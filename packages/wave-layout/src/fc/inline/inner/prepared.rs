@@ -8,6 +8,7 @@
 use std::mem::size_of;
 
 use super::*;
+use crate::fc::inline::baseline::AlignGroup;
 
 /// How much content outlives a pass. Compact contents hold more boxes per byte, so this keeps
 /// at least the number of boxes the old limit did.
@@ -359,6 +360,7 @@ struct ContentRare {
     source_offsets: Box<[(u32, u32)]>,
     owners: Box<[(NodeId, RelativeOwner)]>,
     breakable: Box<[(u32, Clusters)]>,
+    align_groups: Box<[AlignGroup]>,
 }
 
 impl ContentRare {
@@ -369,6 +371,7 @@ impl ContentRare {
             + self.source_offsets.len() * size_of::<(u32, u32)>()
             + self.owners.len() * size_of::<(NodeId, RelativeOwner)>()
             + self.breakable.len() * size_of::<(u32, Clusters)>()
+            + self.align_groups.len() * size_of::<AlignGroup>()
     }
 }
 
@@ -740,13 +743,15 @@ pub(super) fn prepare(
         || !s.para_bidi.is_empty()
         || !s.para_base.is_empty()
         || !s.relative_owners.is_empty()
-        || !s.breakable.is_empty();
+        || !s.breakable.is_empty()
+        || !s.alignment.groups().is_empty();
     let data = has_data.then(|| {
         let has_rare = !s.generated_texts.is_empty()
             || !s.text_pieces.is_empty()
             || !s.source_offsets.is_empty()
             || !s.relative_owners.is_empty()
-            || !s.breakable.is_empty();
+            || !s.breakable.is_empty()
+            || !s.alignment.groups().is_empty();
         let rare = has_rare.then(|| {
             Box::new(ContentRare {
                 generated: s.generated_texts.as_slice().into(),
@@ -759,6 +764,7 @@ pub(super) fn prepare(
                     .collect::<Vec<_>>()
                     .into_boxed_slice(),
                 breakable: s.breakable.as_slice().into(),
+                align_groups: s.alignment.groups().into(),
             })
         });
         Box::new(ContentData {
@@ -813,5 +819,6 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
                 .map(|(node, owner)| (*node, owner.clone())),
         );
         s.breakable.extend_from_slice(&rare.breakable);
+        s.alignment.restore(&rare.align_groups);
     }
 }

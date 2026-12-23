@@ -75,6 +75,8 @@ struct Cfg<'a> {
     style: &'a BoxStyle, space: &'a ConstraintSpace, is_row: bool, main_reverse: bool,
     cross_reverse: bool, content_inline: f32, content_block: Option<f32>,
     content_origin_block: f32, main_gap: f32,
+    /// The container itself is only grown, so percentages of its items have no height to refer to.
+    is_grown: bool,
 }
 
 fn measure_space(
@@ -148,7 +150,10 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
         } else { None };
         let preferred = flex_basis.or(explicit);
-        let (lo_min, hi_max) = (min_w.unwrap_or(0.0), max_w.unwrap_or(f32::INFINITY).max(min_w.unwrap_or(0.0)));
+        let is_table = matches!(node.kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
+        let table_floor = if is_table { intrinsic.min_content.max(0.0) } else { 0.0 };
+        let lo_min = min_w.unwrap_or(0.0).max(table_floor);
+        let hi_max = max_w.unwrap_or(f32::INFINITY).max(lo_min);
         let lo = preferred.unwrap_or(intrinsic.min_content.max(0.0)).max(lo_min).min(hi_max);
         let hi = preferred.unwrap_or(intrinsic.max_content.max(0.0)).max(lo).max(lo_min).min(hi_max);
         let (outer_lo, outer_hi) = (lo + inline_pb + inline_m, hi + inline_pb + inline_m);
@@ -393,6 +398,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let cfg = Cfg {
         style, space, is_row, main_reverse, cross_reverse, content_inline,
         content_block: content_block_explicit, content_origin_block, main_gap,
+        is_grown: space.grown_box == Some(box_id),
     };
     let mut scratch = ctx.take_flex_scratch();
     let FlexScratch { child_ids, items, lines } = &mut scratch;
@@ -431,7 +437,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     };
     if !container_main_definite { for line in lines.iter_mut() { line.main_size = column_block; } }
     if !is_row {
-        assign_column_offsets(items, &lines[..], style.justify_content, column_block, main_gap, main_reverse, style.writing_mode, style.direction);
+        assign_column_offsets(items, &lines[..], (style.justify_content, style.justify_content_safe()), column_block, main_gap, main_reverse, style.writing_mode, style.direction);
     }
     let mut waiting = if is_row { Vec::new() } else { settle_trials(ctx, &cfg, items) };
     // The only line of a row with a height is as high as the row. How high a stretched item would
@@ -497,7 +503,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
                 let mut cs = final_space(ctx, &cfg, item, inline, block, known);
                 cs.abs_block_y = base_abs;
-                if !is_row && known && !item.keeps_own { cs.definite_block = true; }
+                if !is_row && known && !item.keeps_own { cs.definite_block = cs.grown_box.is_none(); }
                 ensure_frag(ctx, item, &cs, &mut exclusions);
             }
             let raw = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, false)).unwrap_or(item.border_cross);
@@ -505,24 +511,24 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let raw_last = item.frag.and_then(|frag| ctx.measure_fragment(frag).block_baseline(mode, true)).unwrap_or(item.border_cross);
             item.last_baseline = (if is_row && cross_reverse { item.border_cross - raw_last } else { raw_last }).max(0.0);
         }
-        let (mut outer, mut baseline, mut descent, mut has_baseline) = (0.0f32, 0.0f32, 0.0f32, false);
-        let (mut last_baseline, mut last_descent, mut has_last_baseline) = (0.0f32, 0.0f32, false);
+        let (mut outer, mut baseline, mut descent, mut has_baseline) = (0.0f32, 0.0f32, f32::NEG_INFINITY, false);
+        let (mut last_baseline, mut last_descent, mut has_last_baseline) = (0.0f32, f32::NEG_INFINITY, false);
         for item in &items[line.start..line.end] {
             let total = item.border_cross + margin_sum(item.cross_margin);
             outer = outer.max(total);
             let align = effective_align(item.align_self, style.align_items);
-            if !aligns_by_baseline(item, align) { continue; }
+            if !is_row || !aligns_by_baseline(item, align) { continue; }
             let margin_start = item.cross_margin[0].unwrap_or(0.0);
             if align == AlignValue::Baseline {
                 has_baseline = true;
                 let base = margin_start + item.baseline;
                 baseline = baseline.max(base);
-                descent = descent.max((total - base).max(0.0));
+                descent = descent.max(total - base);
             } else {
                 has_last_baseline = true;
                 let base = margin_start + item.last_baseline;
                 last_baseline = last_baseline.max(base);
-                last_descent = last_descent.max((total - base).max(0.0));
+                last_descent = last_descent.max(total - base);
             }
         }
         let mut line_cross = outer;
@@ -542,7 +548,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     }
     let container_cross = if is_row { content_block } else { content_inline };
     let cross_ctx = AxisCtx { is_inline: !is_row, reverse: cross_reverse, mode: style.writing_mode, dir: style.direction, item_mode: style.writing_mode, item_dir: style.direction };
-    align_lines(lines, style.align_content, container_cross, cross_gap, style.flex_wrap, cross_ctx);
+    align_lines(lines, (style.align_content, style.align_content_safe()), container_cross, cross_gap, style.flex_wrap, cross_ctx);
     for line in lines.iter() {
         for item in &mut items[line.start..line.end] {
             let align = effective_align(item.align_self, style.align_items);
@@ -569,7 +575,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let known = if is_row { true } else { content_block_explicit.is_some() || item.main_definite || (item.target - item.base).abs() > EPS };
             let (inline, block) = if is_row { (item.target, item.cross) } else { (item.cross, item.target) };
             let mut cs = final_space(ctx, &cfg, item, inline, block, known);
-            cs.definite_block = known && !item.keeps_own;
+            cs.definite_block = known && !item.keeps_own && cs.grown_box.is_none();
             cs.abs_block_y = base_abs;
             let frag = ctx.layout_child(item.box_id, &cs, &mut exclusions);
             item.frag = Some(frag);
@@ -607,7 +613,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         let share_main = if auto_main > 0 && free_main > 0.0 { free_main / auto_main as f32 } else { 0.0 };
         if auto_main > 0 && free_main > 0.0 { free_main = 0.0; }
         let main_ctx = AxisCtx { is_inline: is_row, reverse: main_reverse, mode: style.writing_mode, dir: style.direction, item_mode: style.writing_mode, item_dir: style.direction };
-        let (justify_offset, justify_extra) = justify(style.justify_content, free_main, line.end - line.start, main_ctx);
+        let (justify_offset, justify_extra) = justify((style.justify_content, style.justify_content_safe()), free_main, line.end - line.start, main_ctx);
         let mut cursor = justify_offset;
         for item in &mut items[line.start..line.end] {
             let (main_start, main_end) = (item.main_margin[0].unwrap_or(share_main), item.main_margin[1].unwrap_or(share_main));
@@ -627,7 +633,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 _ => (0.0, 0.0, false),
             };
             let local = if auto_cross > 0 { 0.0 } else {
-                align_offset(align, free_cross, line_base, cross_start, item_base, has_base, cross_ctx)
+                let is_safe = ctx.boxes.style(item.box_id).is_some_and(|own| aligns_safely(own, style));
+                align_offset((align, is_safe), free_cross, line_base, cross_start, item_base, has_base, cross_ctx)
             };
             let cross_coord = line.origin + local + cross_start;
             let main_logical = if main_reverse { container_main_size - (main_coord + item.border_main) } else { main_coord };
@@ -755,7 +762,8 @@ mod helpers {
             measure.pct_inline = None;
             measure.fixed_inline = None;
         }
-        let (main_basis, cross_basis) = if cfg.is_row { (Some(cfg.content_inline), cfg.content_block) } else { (cfg.content_block, Some(cfg.content_inline)) };
+        let percent_block = cfg.content_block.filter(|_| !cfg.is_grown);
+        let (main_basis, cross_basis) = if cfg.is_row { (Some(cfg.content_inline), percent_block) } else { (percent_block, Some(cfg.content_inline)) };
         let vertical = mode.is_vertical();
         let (inline_style, block_style) = if vertical { (style.height, style.width) } else { (style.width, style.height) };
         let (min_inline_style, max_inline_style) = if vertical { (style.min_height, style.max_height) } else { (style.min_width, style.max_width) };
@@ -768,16 +776,16 @@ mod helpers {
         let main_prop = resolve_box(main_style, main_basis, main_pb, sizing);
         let basis_prop = resolve_box(style.flex_basis, main_basis, main_pb, sizing);
         let cross_prop = if cross_style == LengthPctAuto::Stretch { cross_basis.map(|basis| (basis - cross_pb - margin_sum(cross_margin)).max(0.0)) }
-        else if is_table { non_pct_box(cross_style, cross_basis, cross_pb, sizing) } else { resolve_box(cross_style, cross_basis, cross_pb, sizing) };
+        else { resolve_box(cross_style, cross_basis, cross_pb, sizing) };
         let mut min_main = resolve_box(min_main_style, main_basis, main_pb, sizing).unwrap_or(0.0);
         let max_main = resolve_box(max_main_style, main_basis, main_pb, sizing).unwrap_or(f32::INFINITY).max(min_main);
-        let min_cross = resolve_box(min_cross_style, cross_basis, cross_pb, sizing).unwrap_or(0.0);
+        let mut min_cross = resolve_box(min_cross_style, cross_basis, cross_pb, sizing).unwrap_or(0.0);
         let max_cross = resolve_box(max_cross_style, cross_basis, cross_pb, sizing).unwrap_or(f32::INFINITY).max(min_cross);
         let ratio = style.aspect_ratio.or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
         let cross_auto = cross_style.is_auto();
         let align = effective_align(style.align_self, cfg.style.align_items);
         let has_auto_cross = cross_margin[0].is_none() || cross_margin[1].is_none();
-        let stretched_cross = if cfg.is_row { stretched_row_cross(cfg.style, style, cross_basis, cross_pb, cross_margin) } else { None };
+        let stretched_cross = if cfg.is_row { stretched_row_cross(cfg.style, style, cfg.content_block, cross_pb, cross_margin) } else { None };
         if let Some(cross) = stretched_cross {
             measure.pct_block = Some(cross);
             measure.fixed_block = Some(cross);
@@ -792,7 +800,7 @@ mod helpers {
             let size = probe_orthogonal_size(ctx, child, cfg, inline_size);
             let main_axis_is_inline = cfg.is_row != mode.is_vertical();
             let (main, cross) = if main_axis_is_inline { (size.width, size.height) } else { (size.height, size.width) };
-            (true, main, cross)
+            (true, (main - main_pb).max(0.0), (cross - cross_pb).max(0.0))
         } else { (false, 0.0, 0.0) };
         let main_overflow_visible = if cfg.is_row {
             matches!(style.overflow_x, OverflowMode::Visible | OverflowMode::Clip)
@@ -849,11 +857,13 @@ mod helpers {
         else if cfg.is_row && fills_available && main_style.is_auto() { (cfg.content_inline - main_pb - margin_sum(main_margin)).max(0.0) }
         else if cfg.is_row {
             let sizes = ctx.measure_intrinsic(child, &measure);
-            match main_style {
+            let has_keyword = matches!(style.flex_basis, LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
+            let keyword = if has_keyword { style.flex_basis } else { main_style };
+            match keyword {
                 LengthPctAuto::MinContent => sizes.min_content,
                 LengthPctAuto::MaxContent => sizes.max_content,
                 LengthPctAuto::FitContent => sizes.max_content.min(cfg.content_inline).max(sizes.min_content),
-                LengthPctAuto::CalcSize { .. } => main_style.calc_size_basis(sizes.min_content, sizes.max_content, cfg.content_inline, Some(cfg.content_inline)).unwrap_or(sizes.max_content),
+                LengthPctAuto::CalcSize { .. } => keyword.calc_size_basis(sizes.min_content, sizes.max_content, cfg.content_inline, Some(cfg.content_inline)).unwrap_or(sizes.max_content),
                 _ => sizes.max_content,
             }.max(0.0)
         }
@@ -892,6 +902,15 @@ mod helpers {
         if is_table && !cfg.is_row && !ortho && ratio.is_none() {
             let content = column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried);
             min_main = min_main.max(content);
+        }
+        // Nor does any of them make a table narrower than its columns.
+        if is_table && !ortho {
+            let content = ctx.measure_intrinsic(child, &measure_space_cfg(cfg)).min_content.max(0.0);
+            if cfg.is_row {
+                min_main = min_main.max(content);
+            } else {
+                min_cross = min_cross.max(content);
+            }
         }
         let hyp = clamp_size(base, min_main, max_main);
         if !cfg.is_row { *running_col_y += hyp + main_pb + margin_sum(main_margin) + cfg.main_gap; }
@@ -1075,7 +1094,13 @@ mod helpers {
 
     pub(super) fn final_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, item: &Item, inline: f32, block: f32, known: bool) -> ConstraintSpace {
         let (block, known) = if item.keeps_own { (0.0, false) } else { (block, known) };
-        item_child_space(ctx, cfg, item.box_id, inline, block, known)
+        let mut space = item_child_space(ctx, cfg, item.box_id, inline, block, known);
+        // An item that grows only because of `min-height` on the container has no definite height.
+        // A flex basis in percent has nothing to refer to there either.
+        let has_basis = item.main_definite && ctx.boxes.style(item.box_id).is_some_and(|style| !style.flex_basis.has_percentage());
+        let is_grown = known && !cfg.is_row && (cfg.content_block.is_none() || cfg.is_grown) && !has_basis;
+        space.grown_box = is_grown.then_some(item.box_id);
+        space
     }
 
     pub(super) fn build_lines(items: &[Item], wrap: FlexWrap, definite: bool, container_main: f32, gap: f32, lines: &mut Vec<Line>) {
@@ -1257,7 +1282,7 @@ mod helpers {
         !matches!(axis_side(align, ctx), Some(AlignSide::End))
     }
 
-    pub(super) fn assign_column_offsets(items: &mut [Item], lines: &[Line], justify_content: AlignValue, container_main: f32, gap: f32, main_reverse: bool, mode: WritingMode, dir: Direction) {
+    pub(super) fn assign_column_offsets(items: &mut [Item], lines: &[Line], justify_content: (AlignValue, bool), container_main: f32, gap: f32, main_reverse: bool, mode: WritingMode, dir: Direction) {
         let ctx = AxisCtx { is_inline: false, reverse: main_reverse, mode, dir, item_mode: mode, item_dir: dir };
         for line in lines {
             let count = line.end - line.start;
@@ -1280,12 +1305,23 @@ mod helpers {
         }
     }
 
-    pub(super) fn align_lines(lines: &mut [Line], align: AlignValue, container_cross: f32, gap: f32, wrap: FlexWrap, ctx: AxisCtx) {
+    /// Whether an alignment falls back to the start when there is no room.
+    fn is_safe_without_room((align, is_safe): (AlignValue, bool)) -> bool {
+        is_safe || matches!(align, AlignValue::SpaceAround | AlignValue::SpaceEvenly)
+    }
+
+    pub(super) fn aligns_safely(own: &BoxStyle, container: &BoxStyle) -> bool {
+        if own.align_self == AlignValue::Auto { container.align_items_safe() } else { own.align_self_safe() }
+    }
+
+    pub(super) fn align_lines(lines: &mut [Line], rule: (AlignValue, bool), container_cross: f32, gap: f32, wrap: FlexWrap, ctx: AxisCtx) {
+        let align = rule.0;
         if lines.is_empty() { return; }
         if wrap == FlexWrap::NoWrap { lines[0].origin = 0.0; return; }
         let free = container_cross - (lines.iter().map(|l| l.cross).sum::<f32>() + gap * (lines.len() - 1) as f32);
         let (mut offset, mut extra) = (0.0f32, 0.0f32);
         match align {
+            _ if free < 0.0 && is_safe_without_room(rule) => offset = side_offset(AlignSide::Start, ctx.reverse, free),
             AlignValue::Normal | AlignValue::Stretch => if free > 0.0 { let share = free / lines.len() as f32; for l in lines.iter_mut() { l.cross += share; } },
             AlignValue::Center => offset = free / 2.0,
             AlignValue::SpaceBetween if free > 0.0 && lines.len() > 1 => extra = free / (lines.len() - 1) as f32,
@@ -1299,8 +1335,10 @@ mod helpers {
         for line in lines.iter_mut() { line.origin = cursor; cursor += line.cross + gap + extra; }
     }
 
-    pub(super) fn justify(align: AlignValue, free: f32, count: usize, ctx: AxisCtx) -> (f32, f32) {
+    pub(super) fn justify(rule: (AlignValue, bool), free: f32, count: usize, ctx: AxisCtx) -> (f32, f32) {
+        let align = rule.0;
         match align {
+            _ if free < 0.0 && is_safe_without_room(rule) => (side_offset(AlignSide::Start, ctx.reverse, free), 0.0),
             AlignValue::Center => (free / 2.0, 0.0),
             AlignValue::SpaceBetween if free > 0.0 && count > 1 => (0.0, free / (count - 1) as f32),
             AlignValue::SpaceAround if free > 0.0 => { let extra = free / count as f32; (extra / 2.0, extra) }
@@ -1310,10 +1348,11 @@ mod helpers {
             _ => (side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free), 0.0),
         }
     }
-    pub(super) fn align_offset(align: AlignValue, free: f32, line_baseline: f32, margin_start: f32, baseline: f32, has_baseline: bool, ctx: AxisCtx) -> f32 {
+    pub(super) fn align_offset((align, is_safe): (AlignValue, bool), free: f32, line_baseline: f32, margin_start: f32, baseline: f32, has_baseline: bool, ctx: AxisCtx) -> f32 {
         match align {
-            AlignValue::Center => free / 2.0,
             AlignValue::Baseline | AlignValue::LastBaseline if has_baseline => line_baseline - margin_start - baseline,
+            _ if is_safe && free < 0.0 => side_offset(AlignSide::Start, ctx.reverse, free),
+            AlignValue::Center => free / 2.0,
             _ => side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free),
         }
     }
@@ -1449,9 +1488,9 @@ mod helpers {
         let free_main = main_size - (main_border + main_m[0] + main_m[1]);
         let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
         let main_ctx = AxisCtx { is_inline: cfg.is_row, reverse: cfg.main_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
-        let (justify_offset, _) = justify(style.justify_content, free_main, 1, main_ctx);
+        let (justify_offset, _) = justify((style.justify_content, style.justify_content_safe()), free_main, 1, main_ctx);
         let cross_ctx = AxisCtx { is_inline: !cfg.is_row, reverse: cfg.cross_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
-        let cross_offset = align_offset(align, free_cross, 0.0, 0.0, 0.0, false, cross_ctx);
+        let cross_offset = align_offset((align, aligns_safely(s, style)), free_cross, 0.0, 0.0, 0.0, false, cross_ctx);
         let main_coord = justify_offset;
         let cross_coord = cross_offset;
         let main_logical = if cfg.main_reverse { main_size - (main_coord + main_border) } else { main_coord };

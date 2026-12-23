@@ -216,6 +216,14 @@ mod inner {
             self.floats = [0.0; 2];
         }
 
+        /// Add inline content that was measured beside the floats before it. `run` is how wide
+        /// the floats are that share a line with what comes next.
+        fn add_lines(&mut self, sizes: IntrinsicSizes, run: f32) {
+            self.min = self.min.max(sizes.min_content);
+            self.max = self.max.max(sizes.max_content);
+            self.floats = [run, 0.0];
+        }
+
         fn clear(&mut self, side: ClearSide) {
             self.max = self.max.max(self.floats[0] + self.floats[1]);
             if side != ClearSide::Right { self.floats[0] = 0.0; }
@@ -305,6 +313,13 @@ mod inner {
                 let outer_pb = logical_inline_extent(&child_edges);
                 let margin = child_edges.logical.margin;
                 let margins = [margin.inline_start.unwrap_or(0.0), margin.inline_end.unwrap_or(0.0)];
+                let floats = accum.floats[0] + accum.floats[1];
+                if floats > 0.0 && child_node.kind == BoxKind::AnonymousBlock && ctx.has_only_inline_children(child) {
+                    let (sizes, run) = crate::fc::inline::measure_beside_floats(ctx, child, &child_space, floats);
+                    // Content without a width keeps the floats around it on one line.
+                    if run != floats || sizes.max_content > floats { accum.add_lines(sizes, run); }
+                    continue;
+                }
                 let (min, max) = if child_style.writing_mode.is_vertical() != mode.is_vertical() {
                     let block = orthogonal_inline_contribution(ctx, child, child_style, &child_space);
                     (block, block)
@@ -325,6 +340,23 @@ mod inner {
             (accum.min, accum.max) = (inline, inline);
         }
         finalize_intrinsic(node_style, space.pct_inline, pb_inline, accum, mode, space.ignore_preferred_inline)
+    }
+
+    /// The height that the parent sets for a box. One that comes from a cell ends at its children.
+    fn definite_basis(space: &ConstraintSpace, kind: BoxKind) -> Option<f32> {
+        let applies = kind == BoxKind::TableCell || !space.pct_block_from_cell;
+        space.pct_block.or(space.fixed_block).filter(|_| space.definite_block && applies)
+    }
+
+    /// What percentage heights in a box refer to. `own` is the height that the box has itself.
+    #[inline(never)]
+    fn percent_basis(space: &ConstraintSpace, kind: BoxKind, own: Option<f32>, quirks_body: Option<f32>) -> Option<f32> {
+        let definite = definite_basis(space, kind);
+        // The height of a cell is only a minimum, and percentages in it refer to the used one.
+        let of_cell = definite.filter(|_| kind == BoxKind::TableCell);
+        let given = space.pct_block.or(space.fixed_block);
+        let inherited = given.filter(|_| space.quirks_mode && !space.pct_block_from_cell);
+        of_cell.or(own).or(definite).or(quirks_body).or(inherited)
     }
 
     /// Lay out a block box in `space` and return its allocated fragment id.
@@ -417,6 +449,8 @@ mod inner {
             (style.writing_mode, style.direction)
         };
         let cb_dir = if is_root_box { box_dir } else { space.direction };
+        // A margin that leaves the box moves it only along the block axis of its container.
+        let has_same_axis = is_root_box || space.writing_mode == mode;
         let mut local_space;
         let space = if space.writing_mode != mode || space.direction != cb_dir {
             local_space = reproject_space(space, mode, cb_dir);
@@ -556,14 +590,12 @@ mod inner {
         let mut local_exclusions = ExclusionSpace::new();
         let exclusions: &mut ExclusionSpace = if establishes { &mut local_exclusions } else { parent_exclusions };
         let (content_origin_x, content_origin_y) = (border[3] + padding[3], border[0] + padding[0]);
-        let from_cell = space.pct_block_from_cell;
-        let quirks_inherited = if space.quirks_mode && !from_cell { space.pct_block.or(space.fixed_block) } else { None };
-        let definite_from_space = if space.definite_block && !from_cell { space.pct_block.or(space.fixed_block) } else { None };
         let look_through = if node.kind == BoxKind::AnonymousBlock { block_basis } else { None };
         // Percentages reach past every auto height, up to the space that the body fills.
         let quirks_body = (body_fill && space.used_block.is_none())
             .then(|| (space.available.block - margin_block_start_initial - margin_block_end_initial - pb_block).max(0.0));
-        let child_pct_block = explicit_content.or(look_through).or(definite_from_space).or(quirks_body).or(quirks_inherited);
+        let percent_content = explicit_content.filter(|_| space.grown_box != Some(box_id));
+        let child_pct_block = percent_basis(space, node.kind, percent_content.or(look_through), quirks_body);
         let margin = logical_to_physical_margins(LogicalMargins {
             inline_start: Some(margin_inline_start), inline_end: Some(margin_inline_end),
             block_start: Some(margin_block_start_initial), block_end: Some(margin_block_end_initial),
@@ -591,8 +623,8 @@ mod inner {
             // Sticky boxes in it take the size of their scroll container like that.
             if let Some(fragment) = ctx.fragments.get_mut(fragment_id) { fragment.border_rect = PhysicalRect::default(); }
         }
-        let collapse_top = !establishes && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
-        let collapse_bottom = !establishes && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
+        let collapse_top = !establishes && has_same_axis && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0;
+        let collapse_bottom = !establishes && has_same_axis && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0;
         let (bfc_inline_offset, bfc_block_offset, bfc_container_inline) = if establishes {
             (0.0, 0.0, layout_inline)
         } else {
@@ -647,7 +679,7 @@ mod inner {
             marker: ctx.line_marker(box_id),
             ctx, exclusions, space, content_inline: layout_inline, content_phys: provisional_phys,
             span_inline: multicol_spec.map(|_| content_inline).or(space.span_inline.filter(|_| !establishes && !style.is_fixed_cb())),
-            definite_content_block: explicit_content.or(look_through).or(html_fill_content), child_pct_block,
+            definite_content_block: percent_content.or(look_through).or(html_fill_content), child_pct_block,
             multicol_block: multicol_spec.and(column_block),
             mode, dir: box_dir, content_origin_x, content_origin_y,
             logical_padding: own_padding,
@@ -656,7 +688,7 @@ mod inner {
             container_frag: fragment_id, cursor: 0.0, pending,
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
-            quirk_pct_block: explicit_content.or(definite_from_space).is_none(),
+            quirk_pct_block: explicit_content.or(definite_basis(space, node.kind)).is_none(),
             pct_block_from_cell: node.kind == BoxKind::TableCell,
             open_strut,
             parent_margin_bottom: margin_block_end_initial,
@@ -666,6 +698,7 @@ mod inner {
             ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
             max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
             has_solid_child: false,
+            cleared_end: false,
             waiting: Vec::new(),
             skip_child: None,
             fieldset_content: if is_fieldset { crate::fc::fieldset::content_container(boxes, box_id) } else { None },
@@ -675,7 +708,7 @@ mod inner {
         let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], explicit_content, max_h));
         let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
-        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_bottom_allowed, collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
+        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_top_open, cleared_end, collapse_bottom_allowed, mut collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
         if ctx.boxes.has_ruby() && prev_gap > 0.0 {
             ctx.fragments.set_inline_bottom_gap(fragment_id, prev_gap);
         }
@@ -686,7 +719,7 @@ mod inner {
             cursor += legend_inset;
             has_solid_child = true;
         }
-        let pending = if quirks_edges && node.kind == BoxKind::TableCell {
+        let mut pending = if quirks_edges && node.kind == BoxKind::TableCell {
             quirky_cell_end(ctx, boxes, box_id, layout_inline, mode, box_dir)
         } else {
             pending
@@ -694,10 +727,16 @@ mod inner {
         let used_height_zero = explicit_content.unwrap_or(0.0).max(min_h).min(max_h).max(0.0) <= 0.0;
         let self_collapsing_parent = !establishes
             && edges.logical.border.block_start == 0.0 && edges.logical.padding.block_start == 0.0 && edges.logical.border.block_end == 0.0 && edges.logical.padding.block_end == 0.0
-            && used_height_zero && cursor <= 0.0 && !has_solid_child
+            && used_height_zero && cursor <= 0.0 && !has_solid_child && !cleared_end
             && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::InlineBlock | DisplayMode::FlowRoot);
-        let collapse_bottom_allowed = collapse_bottom_allowed && block_auto && explicit_content.is_none()
-            && min_h <= cursor.max(0.0) + 1e-4;
+        // Margins that went through all children join the ones at the top edge.
+        if collapse_top_open && !self_collapsing_parent {
+            collapsed_top.combine(std::mem::take(&mut pending));
+        }
+        let has_open_end = collapse_bottom_allowed && !cleared_end;
+        let content_end = cursor.max(0.0);
+        let is_within_limits = min_h <= content_end + 1e-4 && content_end <= max_h + 1e-4;
+        let collapse_bottom_allowed = has_open_end && block_auto && explicit_content.is_none() && is_within_limits;
         let (auto_content, effective_margin_top, effective_margin_bottom) = if self_collapsing_parent {
             let mut combined = collapsed_top;
             combined.combine(pending);
@@ -715,7 +754,7 @@ mod inner {
             } else {
                 parent_margin_bottom
             };
-            let auto = if collapse_bottom_allowed { cursor.max(0.0) } else { (cursor + pending.sum()).max(0.0) };
+            let auto = if has_open_end { content_end } else { (cursor + pending.sum()).max(0.0) };
             (auto, top, bottom)
         };
         let auto_min = if style.has_size_containment() {
@@ -756,6 +795,7 @@ mod inner {
                 fill,
                 spec,
                 explicit_content.map(|height| (height - legend_inset).max(0.0)),
+                pending.sum(),
                 (min_h - legend_inset).max(0.0),
                 (max_h - legend_inset).max(0.0),
                 content_origin_x,
@@ -919,6 +959,8 @@ mod inner {
         baseline_in_children: bool,
         ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
         has_solid_child: bool,
+        /// Whether the last children collapse through and one of them has clearance.
+        cleared_end: bool,
         waiting: Vec<Waiting>,
         skip_child: Option<BoxId>,
         /// The box that fills the height a fieldset has below its legend.
@@ -1043,7 +1085,8 @@ mod inner {
             // Logical until the size of this box is known.
             let static_pos = OofStaticPosition {
                 x: self.border_start.inline + inline_offset,
-                y: self.border_start.block + self.logical_padding.block_start + self.cursor + self.pending.sum(),
+                y: self.border_start.block + self.logical_padding.block_start + self.cursor
+                    + if self.collapse_top_open { 0.0 } else { self.pending.sum() },
                 ..OofStaticPosition::default()
             };
             self.ctx.oof_candidates.push(OofCandidate::new(child, static_pos, style.position == PositionKind::Fixed));
@@ -1055,6 +1098,7 @@ mod inner {
             space.direction = self.dir;
             space.stretch_collapses = self.stretch_collapses;
             space.quirk_pct_block = self.quirk_pct_block;
+            space.grown_box = None;
             space.pct_block_from_cell = self.pct_block_from_cell;
             space.orthogonal = false;
             space.ignore_preferred_inline = false;
@@ -1307,7 +1351,7 @@ mod inner {
         /// Lines close the block's top edge. Returns whether that moved floats the lines avoid.
         #[inline(never)]
         fn settle_before_lines(&mut self, style: &BoxStyle, fragment: FragmentId, plan: &InFlowPlan) -> bool {
-            let has_lines = self.ctx.fragments.get(fragment).is_some_and(|f| !is_self_collapsing(style, &f.border_rect, &plan.edges));
+            let has_lines = self.ctx.fragments.get(fragment).is_some_and(|f| !is_self_collapsing(style, self.mode, &f.border_rect, &plan.edges));
             has_lines && self.exclusions.settle(plan.top_strut.sum())
         }
 
@@ -1519,8 +1563,9 @@ mod inner {
                 border_top = self.exclusions.clearance_offset_before(clear_start, clear_end, self.bfc_block_offset + border_top, *floats_before) - self.bfc_block_offset;
             }
             let has_clearance = clears_open || border_top > pre_clear_top;
-            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && !child_bfc && !child_is_solid && is_self_collapsing(style, &border_rect, edges);
+            let self_collapsing = matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && !child_bfc && !child_is_solid && is_self_collapsing(style, self.mode, &border_rect, edges);
             if !self_collapsing { self.has_solid_child = true; }
+            self.cleared_end = self_collapsing && (has_clearance || self.cleared_end);
             let mut placed_border_top = border_top;
             // How far the child's margins move this block when they collapse through its top edge.
             let mut closed_strut = self.open_strut;
@@ -1792,8 +1837,8 @@ mod inner {
         }).unwrap_or_default()
     }
 
-    fn is_self_collapsing(style: &BoxStyle, border_rect: &PhysicalRect, edges: &ResolvedEdges) -> bool {
-        let block_size = if style.writing_mode.is_vertical() { border_rect.width } else { border_rect.height };
+    fn is_self_collapsing(style: &BoxStyle, parent_mode: WritingMode, border_rect: &PhysicalRect, edges: &ResolvedEdges) -> bool {
+        let block_size = if parent_mode.is_vertical() { border_rect.width } else { border_rect.height };
         block_size <= 0.0
             && edges.logical.border.block_start == 0.0 && edges.logical.border.block_end == 0.0
             && edges.logical.padding.block_start == 0.0 && edges.logical.padding.block_end == 0.0

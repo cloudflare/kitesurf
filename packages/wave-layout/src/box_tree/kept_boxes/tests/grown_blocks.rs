@@ -180,6 +180,7 @@ fn a_new_line_in_the_middle_places_the_rows_again_and_copies_none() {
 fn a_log_that_drops_its_first_line_does_not_grow_forever() {
     let mut page = chat(CHATS[0], 200);
     let log = page.only("#log");
+    let first_styles = page.engine.boxes().style_count();
     for _ in 0..3_000 {
         let new = page.create("div", "msg", "<b>name</b><p class='t'>new</p>");
         assert!(page.doc.append_child(log, new));
@@ -192,7 +193,10 @@ fn a_log_that_drops_its_first_line_does_not_grow_forever() {
     let styles = page.engine.boxes().style_count();
     assert!(boxes <= 4_000, "{boxes} boxes for 200 messages");
     assert!(fragments <= 6_000, "{fragments} fragments for 200 messages");
-    assert!(styles <= 100, "{styles} styles for 200 messages");
+    assert!(
+        styles <= first_styles,
+        "{styles} styles after {first_styles}"
+    );
     page.assert_same_as_fresh("after many lines");
 }
 

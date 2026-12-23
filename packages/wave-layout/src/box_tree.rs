@@ -655,7 +655,11 @@ impl BoxTree {
         marker
             && matches!(
                 self.style_by_id(node.style_id).list_style_type,
-                ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square
+                ListStyleType::Disc
+                    | ListStyleType::Circle
+                    | ListStyleType::Square
+                    | ListStyleType::DisclosureOpen
+                    | ListStyleType::DisclosureClosed
             )
     }
 

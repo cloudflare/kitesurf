@@ -123,7 +123,9 @@ fn next_stop(stops: &[Stop], from: &Stop, goal: f32) -> Option<(Stop, f32)> {
     };
     let ahead = stops.iter().filter(|stop| stop.middle() > from.far);
     let nearest = ahead.clone().min_by(by_place)?;
-    let beside = ahead.filter(|stop| stop.near < nearest.middle());
+    // A line without height starts in its own middle.
+    let is_beside = |stop: &&Stop| stop.near < nearest.middle() || stop.near == nearest.near;
+    let beside = ahead.filter(is_beside);
     let best = beside.min_by(|a, b| {
         let order = a.distance_to(goal).total_cmp(&b.distance_to(goal));
         order.then(by_place(a, b))
@@ -230,6 +232,9 @@ impl LayoutEngine {
         let Some(fragment) = fragment.filter(|fragment| !fragment.visibility_hidden()) else {
             return Vec::new();
         };
+        if tree.stand_in_owner(holder).is_some() {
+            return Vec::new();
+        }
         if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
             return Vec::from_iter(self.stop_of_box(walk, holder, fragment, from));
         }

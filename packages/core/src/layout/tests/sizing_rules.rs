@@ -309,3 +309,43 @@ fn a_fieldset_lays_out_its_content_below_the_legend() {
          e1: 7 292 200 20",
     );
 }
+
+const WIDE: &str = "<style>i{width:40px;height:20px}div{width:60px;white-space:nowrap}</style>";
+
+#[test]
+fn a_line_may_break_at_a_wbr_and_after_an_inside_marker() {
+    let html = format!(
+        "{WIDE}<div id=a><i></i><wbr><i id=a2></i></div><div><i></i><i id=b2></i></div>\
+         <div id=c><wbr></div>\
+         <p id=d style='margin:0;width:50px;display:list-item;list-style:disc inside'>\
+         <i id=d2></i></p>"
+    );
+    assert_boxes(
+        &html,
+        "a: 0 0 60 40
+         a2: 0 20 40 20
+         b2: 40 40 40 20
+         c: 0 60 60 20
+         d: 0 80 50 40
+         d2: 0 100 40 20",
+    );
+}
+
+#[test]
+fn boxes_behind_an_ellipsis_keep_their_places() {
+    let html = format!(
+        "{WIDE}<style>div{{overflow:hidden;text-overflow:ellipsis}}</style>\
+         <div><i></i><i id=a></i><i id=b></i></div>\
+         <div><i id=c style='width:90px'></i><i id=d></i></div>\
+         <div dir=rtl><i id=e></i><i id=f></i></div>"
+    );
+    assert_boxes(
+        &html,
+        "a: 40 0 40 20
+         b: 80 0 40 20
+         c: 0 20 90 20
+         d: 90 20 40 20
+         e: 20 40 40 20
+         f: -20 40 40 20",
+    );
+}

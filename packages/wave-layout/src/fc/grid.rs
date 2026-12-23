@@ -17,6 +17,7 @@ use crate::context::{
 use crate::fc::block::{
     ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins,
 };
+use crate::fc::inline_block_baseline::is_table;
 use crate::fc::probe::Trial;
 use crate::fc::LayoutCtx;
 use crate::fragment::{DetailedGridInfo, FragmentInit, FragmentPayload};
@@ -140,6 +141,9 @@ struct Item {
     frame_b: f32,
     frame_i: f32,
     inherited_rows: bool,
+    /// Sizes of the column that the item has in its subgrid, and its own smallest and largest
+    /// width, if that column is not one of the root grid.
+    own_col: Option<OwnColumn>,
     tried: Option<Tried>,
 }
 /// The layout of an item at the height of its content, which is there to size its rows. The trial
@@ -1382,7 +1386,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             margin_extra_b = [gap_extra_at(&gaps.rows, l0), gap_extra_at(&gaps.rows, l1)];
         }
         let same_frame = child_mode == mode && child_dir == dir;
-        let sub_c = (child_style.grid_template_columns == GridTrackList::Subgrid).then(|| {
+        let sub_c = is_subgrid_in(child_style, Axis::Columns).then(|| {
             let (axis, reversed) = map_axis(mode, dir, child_mode, child_dir, Axis::Columns);
             let slice = match axis {
                 Axis::Columns => {
@@ -1402,7 +1406,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             let extra = [extra[0], if same_frame { 0.0 } else { extra[1] }];
             reverse_subgrid(without_edge_gaps(slice, extra), reversed)
         });
-        let sub_r = (child_style.grid_template_rows == GridTrackList::Subgrid).then(|| {
+        let sub_r = is_subgrid_in(child_style, Axis::Rows).then(|| {
             let (axis, reversed) = map_axis(mode, dir, child_mode, child_dir, Axis::Rows);
             let slice = match axis {
                 Axis::Columns => {
@@ -1901,6 +1905,7 @@ fn collect(
             frame_b: 0.0,
             frame_i: 0.0,
             inherited_rows: false,
+            own_col: None,
             tried: None,
         };
         all.push((child_style.order, order, oof, item));
@@ -2030,7 +2035,7 @@ fn child_subgrid_space(
     let (tracks, gutter) = parent_tracks(space, row_axis, col_gap, row_gap);
     let (rs, rspan) = row_place;
     let row_sub = row_subgrid_space(child_style, space, rs, rspan, tracks, gutter);
-    let col_sub = matches!(child_style.grid_template_columns, GridTrackList::Subgrid);
+    let col_sub = is_subgrid_in(child_style, Axis::Columns);
     if row_sub.is_none() && !col_sub {
         return None;
     }
@@ -2062,7 +2067,7 @@ fn row_subgrid_space(
     tracks: &[f32],
     gutter: f32,
 ) -> Option<ConstraintSpace> {
-    if !matches!(child_style.grid_template_rows, GridTrackList::Subgrid) {
+    if !is_subgrid_in(child_style, Axis::Rows) {
         return None;
     }
     let span = row_span.max(1);
@@ -2265,6 +2270,9 @@ fn contribution(
             (minc, maxc)
         }
     };
+    if is_table(ctx, id) {
+        (minc, maxc) = (minc.max(intrinsic_i_min), maxc.max(intrinsic_i_min));
+    }
     let ratio = crate::fc::replaced_oof::effective_ratio(s, ctx.boxes.meta(id))
         .filter(|v| v.is_finite() && *v > 0.0);
     let inset_b = pb.block_start + pb.block_end;
@@ -2744,7 +2752,10 @@ fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
     match track {
         TrackSize::Px(px) => Some(*px),
         TrackSize::Percent(pct) => basis.map(|basis| (basis * pct).max(0.0)),
-        TrackSize::Calc { px, pct } => Some((px + basis.unwrap_or(0.0) * pct).max(0.0)),
+        TrackSize::Calc { px, pct } if *pct == 0.0 || basis.is_some() => {
+            Some((px + basis.unwrap_or(0.0) * pct).max(0.0))
+        }
+        TrackSize::Math(math) => basis.map(|basis| math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, _) => fixed_track_px(min, basis),
         _ => None,
     }
@@ -2754,6 +2765,7 @@ fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
         TrackSize::Px(px) => Some((*px).max(0.0)),
         TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
         TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
+        TrackSize::Math(math) => Some(math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, max) => {
             let min_px = auto_repeat_px(min, basis);
             match auto_repeat_px(max, basis) {
@@ -2816,10 +2828,21 @@ fn track_pct(t: &TrackSize) -> bool {
     match t {
         TrackSize::Percent(v) => *v != 0.0,
         TrackSize::Calc { pct, .. } => *pct != 0.0,
+        TrackSize::Math(_) => true,
         TrackSize::MinMax(a, b) => track_pct(a) || track_pct(b),
         _ => false,
     }
 }
+/// Whether an item takes over tracks of its grid. `subgrid` means nothing on other boxes.
+fn is_subgrid_in(style: &BoxStyle, axis: Axis) -> bool {
+    let list = match axis {
+        Axis::Columns => &style.grid_template_columns,
+        Axis::Rows => &style.grid_template_rows,
+    };
+    matches!(style.display, DisplayMode::Grid | DisplayMode::InlineGrid)
+        && matches!(list, GridTrackList::Subgrid)
+}
+
 fn expanded_tracks(
     list: &GridTrackList,
     pct_basis: Option<f32>,
@@ -3525,6 +3548,33 @@ fn inherited_track(value: f32) -> Track {
         ..fixed(0.0)
     }
 }
+/// The column of an item in a subgrid that only takes over the rows of its grid.
+#[derive(Clone, Copy)]
+struct OwnColumn {
+    min: Sizing,
+    max: Sizing,
+    /// The smallest and the largest width of the item.
+    content: (f32, f32),
+}
+
+impl OwnColumn {
+    fn width(self, available: f32) -> f32 {
+        let (least, most) = self.content;
+        let base = match self.min {
+            Sizing::Fixed(size) => size.max(0.0),
+            Sizing::MaxContent => most.max(least),
+            _ => least,
+        };
+        match self.max {
+            Sizing::Fixed(size) => size.max(0.0),
+            Sizing::MaxContent => most.max(base),
+            Sizing::MinContent => base.max(least),
+            Sizing::Fr(_) => available.max(base),
+            _ => most.min(available).max(base),
+        }
+    }
+}
+
 fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
@@ -3536,6 +3586,9 @@ fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
                 Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
             }
         }
+        TrackSize::Math(math) => b.map_or(Sizing::Auto, |basis| {
+            Sizing::Fixed(finite(math.resolve(basis)))
+        }),
         TrackSize::Fr(_) | TrackSize::Auto | TrackSize::FitContent(_) => Sizing::Auto,
         TrackSize::MinContent => Sizing::MinContent,
         TrackSize::MaxContent => Sizing::MaxContent,
@@ -3553,6 +3606,9 @@ fn max_func(s: &TrackSize, b: Option<f32>) -> Sizing {
                 Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
             }
         }
+        TrackSize::Math(math) => b.map_or(Sizing::Auto, |basis| {
+            Sizing::Fixed(finite(math.resolve(basis)))
+        }),
         TrackSize::Fr(v) => Sizing::Fr(finite(*v)),
         TrackSize::Auto => Sizing::Auto,
         TrackSize::MinContent => Sizing::MinContent,
@@ -4138,7 +4194,13 @@ fn trial_space(
         };
         rowless_inline_size(item, style, mode, pb, axis)
     } else {
-        wi
+        let limit = |value: LengthPctAuto| {
+            let limit = value.resolve(basis).filter(|v| v.is_finite());
+            limit.map(|v| content_size(style, v.max(0.0), ii))
+        };
+        let most = limit(axis_max(style, mode, Axis::Columns)).unwrap_or(f32::INFINITY);
+        wi.min(most)
+            .max(limit(axis_min(style, mode, Axis::Columns)).unwrap_or(0.0))
     };
     let mut cs = space.clone();
     cs.writing_mode = style.writing_mode;
@@ -4256,6 +4318,7 @@ fn measure_auto_row_heights(
             .filter(|v| v.is_finite() && *v > 0.0);
         let ratio = ratio.filter(|_| !replaced);
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
+        let ai = item.own_col.map_or(ai, |column| column.width(ai));
         let m = logical_margins(s.margin, Some(ai), mode, dir);
         let auto_inline = axis_value(s, mode, Axis::Columns).is_auto();
         let stretched_fixed = rows_are_fixed(item, rows)
@@ -4272,7 +4335,7 @@ fn measure_auto_row_heights(
         if matches!(guard, Some(None)) {
             continue;
         }
-        let sub_col = s.grid_template_columns == GridTrackList::Subgrid;
+        let sub_col = is_subgrid_in(s, Axis::Columns);
         let sub_c = sub_col.then(|| subgrid_slice(cols, item.x, item.col.span, gap_c));
         let auto_inline_stretches = auto_inline
             && effective(
@@ -4842,20 +4905,26 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         ctx.settle(tried.trial?, keeps_height && is_in_place)
     });
     let frag = kept.unwrap_or_else(|| ctx.layout_child(i.id, &cs, &mut ExclusionSpace::new()));
-    let grid_size = ctx
+    // A table is never smaller than its content, whatever size it gets here.
+    let is_grid = ctx
         .boxes
         .get(i.id)
-        .is_some_and(|node| node.kind == BoxKind::Grid)
-        .then(|| {
-            ctx.fragments.get(frag).map(|f| {
-                PhysicalSize {
-                    width: f.border_rect.width,
-                    height: f.border_rect.height,
-                }
-                .to_logical(mode)
-            })
+        .is_some_and(|node| node.kind == BoxKind::Grid);
+    let laid = || {
+        let rect = ctx.fragments.get(frag)?.border_rect;
+        let (width, height) = (rect.width, rect.height);
+        Some(PhysicalSize { width, height }.to_logical(mode))
+    };
+    let grid_size = if is_grid {
+        laid()
+    } else if is_table(ctx, i.id) {
+        laid().map(|size| LogicalSize {
+            inline: size.inline.max(wi + ii),
+            block: size.block.max(hb + ib),
         })
-        .flatten();
+    } else {
+        None
+    };
     drop(names);
     let block = hb + ib;
     let fallback = if central_baseline {
@@ -6128,7 +6197,9 @@ fn fixed_row_tracks(defs: &[TrackSize], basis: Option<f32>) -> Vec<Option<f32>> 
     defs.iter()
         .map(|track| match track {
             TrackSize::Px(value) => Some((*value).max(0.0)),
-            TrackSize::Percent(_) | TrackSize::Calc { .. } => fixed_track_px(track, basis),
+            TrackSize::Percent(_) | TrackSize::Calc { .. } | TrackSize::Math(_) => {
+                fixed_track_px(track, basis)
+            }
             _ => None,
         })
         .collect()
@@ -6174,6 +6245,10 @@ fn definite_row_sizes(
             TrackSize::Calc { px, pct } => {
                 let avail = available?;
                 sizes[i] = (px + avail * pct).max(0.0);
+                fixed += sizes[i];
+            }
+            TrackSize::Math(math) => {
+                sizes[i] = math.resolve(available?).max(0.0);
                 fixed += sizes[i];
             }
             TrackSize::Fr(v) => flex += v.max(0.0),
@@ -6388,7 +6463,10 @@ mod tests {
     use crate::style_extract::{DisplayMode, LengthPct};
     use wave_text::TextContext;
 
-    fn add_box(t: &mut BoxTree, p: Option<BoxId>, kind: BoxKind, s: BoxStyle) -> BoxId {
+    fn add_box(t: &mut BoxTree, p: Option<BoxId>, kind: BoxKind, mut s: BoxStyle) -> BoxId {
+        if kind == BoxKind::Grid {
+            s.display = DisplayMode::Grid;
+        }
         let id = t.alloc_box_with_style(kind, None, s);
         if let Some(p) = p {
             t.append_child(p, id);
@@ -7411,6 +7489,7 @@ mod tests {
                 frame_b: 0.0,
                 frame_i: 0.0,
                 inherited_rows: false,
+                own_col: None,
                 tried: None,
             },
             Item {
@@ -7437,6 +7516,7 @@ mod tests {
                 frame_b: 0.0,
                 frame_i: 0.0,
                 inherited_rows: false,
+                own_col: None,
                 tried: None,
             },
         ];

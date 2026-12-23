@@ -1228,6 +1228,15 @@ fn sticky_axis_port(
     } else {
         context.scroll.get(container)
     };
+    if tree.root() == Some(container) {
+        // The page scrolls in the viewport, and the box of its root is as high as all of it.
+        let viewport = tree.viewport();
+        return Some(if horizontal {
+            (offset.x, viewport.width)
+        } else {
+            (offset.y, viewport.height)
+        });
+    }
     if horizontal {
         let start = base.x + border.left + padding.left + offset.x;
         let size =

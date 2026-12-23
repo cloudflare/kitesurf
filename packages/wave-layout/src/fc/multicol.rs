@@ -96,7 +96,7 @@ fn choose_column_height(
             height
         };
     }
-    let natural = breaks.end.max(0.0);
+    let natural = (breaks.end + breaks.end_margin).max(0.0);
     let upper = cap(natural.min(max_height.max(min_height)));
     if fill == ColumnFill::Auto {
         return upper;
@@ -110,7 +110,7 @@ fn balance_height(breaks: &Breaks, count: usize, upper: f32) -> f32 {
     }
     let upper = upper.max(0.0);
     let ideal = breaks
-        .even_height(0.0, breaks.end, count)
+        .even_height(0.0, breaks.end + breaks.end_margin, count)
         .max(breaks.tallest)
         .clamp(0.0, upper);
     if columns_needed_strict(breaks, ideal) <= count {
@@ -286,6 +286,7 @@ fn place_segment_columns(
     axis: BlockAxis,
     seg_origin_flow: f32,
     seg_output: f32,
+    end_margin: f32,
     inline_size: f32,
     inline_reversed: bool,
     fill: ColumnFill,
@@ -301,6 +302,7 @@ fn place_segment_columns(
     let mut breaks = Breaks::default();
     collect_breaks(boxes, tree, &remaining, axis, seg_origin_flow, &mut breaks);
     sort_breaks(&mut breaks);
+    breaks.end_margin = end_margin.max(0.0);
     let set_height = rows.height.or(definite);
     let mut height = choose_column_height(
         &breaks,
@@ -647,6 +649,7 @@ pub(crate) fn layout_columns(
     fill: ColumnFill,
     spec: ColumnSpec,
     definite_height: Option<f32>,
+    end_margin: f32,
     min_height: f32,
     max_height: f32,
     content_origin_x: f32,
@@ -720,6 +723,10 @@ pub(crate) fn layout_columns(
                     .filter_map(|&id| tree.get(id))
                     .map(|f| axis.flow(f.border_rect) + axis.extent(f.border_rect))
                     .fold(tall_cursor, f32::max);
+                let end_margin = match segments.peek() {
+                    Some(Segment::Spanner(spanner)) => spanner.top - tall_end,
+                    _ => end_margin,
+                };
                 let row_height = rows.height.filter(|_| rows.wraps);
                 if let Some(height) = row_height.filter(|&h| output_block - row_start >= h - EPS) {
                     output_block = output_block.max(row_start + height + rows.gap);
@@ -743,6 +750,7 @@ pub(crate) fn layout_columns(
                     axis,
                     tall_cursor,
                     seg_output,
+                    end_margin,
                     inline_size,
                     inline_reversed,
                     fill,

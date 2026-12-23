@@ -62,9 +62,11 @@ fn a_size_html_does_not_accept_falls_back_to_the_default() {
 }
 
 #[test]
-fn a_text_field_shrinks_into_its_container_borders_included() {
+fn a_text_field_keeps_its_width_in_a_narrow_container() {
     let dom = laid_out(FIELDS);
-    assert_eq!(width(&dom, "#boxed"), 200.0);
+    let [ten, forty, boxed] = ["#ten", "#forty", "#boxed"].map(|id| width(&dom, id));
+    let sixty = forty + (forty - ten) / 30.0 * 20.0;
+    assert!((boxed - sixty).abs() < 1.0, "{boxed} {sixty}");
 }
 
 // Layout reads the attribute outside the style diff, so a change needs its own damage: the

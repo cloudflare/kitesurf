@@ -185,18 +185,14 @@ fn marker_page(list_style: &str, blocks: usize) -> DomHandle {
 }
 
 #[test]
-fn an_inside_marker_stays_on_the_line_of_its_content() {
-    for blocks in [4usize, 5, 6, 7] {
+fn a_line_can_break_after_an_inside_marker() {
+    for (blocks, lines) in [(4usize, 1), (5, 1), (6, 2), (7, 1)] {
         let dom = marker_page("", blocks);
         let li = dom.query_selector("#li").expect("li") as u32;
         let rects = dom.test_client_rects(li);
         let content = rect(&dom, "#c");
-        assert_eq!(
-            rects.len(),
-            1,
-            "{blocks}: the item is on one line: {rects:?}"
-        );
-        let (_, y, _, h) = rects[0];
+        assert_eq!(rects.len(), lines, "{blocks} blocks before it: {rects:?}");
+        let (_, y, _, h) = rects[lines - 1];
         let inside = content.1 >= y - 0.02 && content.1 + content.3 <= y + h + 0.02;
         assert!(
             inside,

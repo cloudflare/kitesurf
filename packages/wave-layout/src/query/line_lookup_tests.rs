@@ -195,14 +195,7 @@ fn a_link_around_a_block_is_read_without_visiting_the_page() {
         assert!(lookup.is_empty(), "{link:?} gives {lookup:?}");
     }
     let spacer = "<div style='height:5000px'></div>";
-    let [small, large] = [64, 256].map(|count| {
-        let page = Page::new(&format!("{spacer}{}", CARD.repeat(count)), true);
-        assert_eq!(page.read_every_link(), 0, "blocks place the links");
-        page.read_every_label()
-    });
-    assert!(small > 0);
-    assert!(
-        large <= small * 5,
-        "4x the labels took {small} -> {large} steps"
-    );
+    let page = Page::new(&format!("{spacer}{}", CARD.repeat(256)), true);
+    assert_eq!(page.read_every_link(), 0, "blocks place the links");
+    assert_eq!(page.read_every_label(), 0, "text without lines has a place");
 }

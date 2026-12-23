@@ -51,6 +51,25 @@ impl Columns {
         }
     }
 
+    /// Widen the columns under a cell that spans them. They share its width like those of a table.
+    /// If each has a width or a percentage, only `min` or the set width of the cell widens them.
+    pub fn ask_across(&mut self, span: std::ops::Range<usize>, min: f32, max: f32, is_fixed: bool) {
+        let part = Self {
+            min: self.min[span.clone()].to_vec(),
+            max: self.max[span.clone()].to_vec(),
+            fixed: self.fixed[span.clone()].to_vec(),
+            percent: self.percent[span.clone()].to_vec(),
+        };
+        let has_auto = (0..part.min.len()).any(|i| part.percent[i].is_none() && !part.fixed[i]);
+        let mins = part.widths(min);
+        let maxes = (has_auto || is_fixed).then(|| part.widths(max));
+        for (offset, column) in span.enumerate() {
+            self.min[column] = self.min[column].max(mins[offset]);
+            let asked = maxes.as_ref().map_or(0.0, |widths| widths[offset]);
+            self.max[column] = self.max[column].max(asked).max(self.min[column]);
+        }
+    }
+
     /// Percentages past the whole table are lost, the last columns first.
     pub fn finish(&mut self) {
         let mut left = 1.0f32;
@@ -65,6 +84,11 @@ impl Columns {
 
     pub fn min_sum(&self) -> f32 {
         self.min.iter().sum()
+    }
+
+    /// The width of the content, without the room that percentages ask for.
+    pub fn content_sum(&self) -> f32 {
+        self.max.iter().sum()
     }
 
     /// The width at which no column is narrower than its content or its percentage asks.
@@ -87,7 +111,7 @@ impl Columns {
                 UNBOUNDED
             });
         }
-        widest.max(self.max.iter().sum()).min(UNBOUNDED)
+        widest.max(self.content_sum()).min(UNBOUNDED)
     }
 
     /// Share `available` out: first to the percentages, then to the set lengths, then to the rest.
