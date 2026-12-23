@@ -15,8 +15,8 @@ use super::generated::{GeneratedText, PieceText, HAS_AFTER, HAS_BEFORE};
 use crate::box_tree::StyleId;
 use crate::fc::keyword_limits::is_content_size;
 use crate::style_extract::{
-    extract_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
-    ListStyleType, OverflowMode, PositionKind,
+    extract_box_style, update_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide,
+    LengthPctAuto, ListStyleType, OverflowMode, PositionKind, StylePtrs,
 };
 
 /// What an element is to the block around it.
@@ -100,6 +100,8 @@ pub(super) struct Styles<'a> {
     generated: Option<GeneratedText<'a>>,
     /// Styles of anonymous boxes, by the style they inherit from and their box tree style.
     anonymous: FxHashMap<(u32, StyleId), u32>,
+    /// The computed style pointers and style id of the last extracted style, when it was not adjusted.
+    last_extract: Option<(StylePtrs, u32)>,
 }
 
 impl<'a> Styles<'a> {
@@ -112,6 +114,7 @@ impl<'a> Styles<'a> {
             pseudo_infos: FxHashMap::default(),
             generated: None,
             anonymous: FxHashMap::default(),
+            last_extract: None,
         }
     }
 
@@ -226,7 +229,23 @@ impl<'a> Styles<'a> {
             id
         };
         if id == next {
-            let mut style = extract_box_style(computed);
+            let ptrs = StylePtrs::of(computed);
+            let cached = self.last_extract;
+            let mut style = match cached {
+                Some((prev_ptrs, prev_id)) => match prev_ptrs.changes(&ptrs) {
+                    Some(0) => self.list[prev_id as usize].style.clone(),
+                    Some(changes) => {
+                        let mut style = self.list[prev_id as usize].style.clone();
+                        if update_box_style(computed, &mut style, changes) {
+                            style
+                        } else {
+                            extract_box_style(computed)
+                        }
+                    }
+                    None => extract_box_style(computed),
+                },
+                None => extract_box_style(computed),
+            };
             let flows = !matches!(
                 style.display,
                 DisplayMode::Flex
@@ -234,7 +253,8 @@ impl<'a> Styles<'a> {
                     | DisplayMode::Grid
                     | DisplayMode::InlineGrid
             );
-            if flows && el.ns.is_html() && &*el.local_name == "button" {
+            let adjusted = flows && el.ns.is_html() && &*el.local_name == "button";
+            if adjusted {
                 style.align_content = AlignValue::Center;
                 if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
                     std::sync::Arc::make_mut(rare).align_content_unsafe = false;
@@ -266,6 +286,7 @@ impl<'a> Styles<'a> {
                 text: None,
                 style,
             });
+            self.last_extract = if adjusted { None } else { Some((ptrs, id)) };
         } else if self.list[id as usize].tag != el.local_name {
             let entry = &mut self.list[id as usize];
             entry.tag = el.local_name.clone();
