@@ -26,7 +26,7 @@ pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
 use super::{PositionedRecord, Records, Sweep, Top, NO_BASELINE, NO_RECORD};
 use crate::sweep::lines::{copy_ranges, AtomicRange, ExclusionRange};
-use crate::fc::inline::AtomicSpec;
+use crate::fc::inline::{AtomicSpec, Lines};
 use crate::context::FloatExclusion;
 use crate::sweep::replaced;
 use crate::box_tree::BoxKind;
@@ -427,6 +427,7 @@ pub(in crate::sweep) struct Work<'a> {
     memo: FxHashMap<(BoxId, Given), Answer>,
     /// Old-engine answers for live boxes, keyed by the box and the bits of its constraints.
     live_memo: FxHashMap<(BoxId, u64), Island>,
+    pub(in crate::sweep) cell_lines: FxHashMap<BoxId, CellLine>,
     intrinsic: FxHashMap<grid::IntrinsicKey, (f32, f32)>,
     widths: crate::sweep::intrinsic::Cache,
     depth: usize,
@@ -639,6 +640,15 @@ impl Given {
             content_sized: space.content_sized == Some(id),
         }
     }
+}
+
+/// One line of a table cell that the quick path measured, kept for the trial layout.
+#[derive(Clone, Copy)]
+pub(in crate::sweep) struct CellLine {
+    pub(in crate::sweep) first: NodeId,
+    pub(in crate::sweep) max_content: f32,
+    pub(in crate::sweep) lines: Lines,
+    pub(in crate::sweep) wrap: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -865,6 +875,13 @@ impl<'a> Sweep<'a, '_> {
                             used.edges_y += (b[0] + b[2]) - (border[0] + border[2]);
                         }
                     }
+                    if child.node.kind == BoxKind::TableCell {
+                        if let Some(line) = self.work.cell_lines.get(&child.id).copied() {
+                            if let Some(record) = self.plain_cell(node, style, parent, used, line) {
+                                return Ok(record);
+                            }
+                        }
+                    }
                     self.block_item(node, style, parent, used, space)
                 }
                 BoxKind::Replaced => self.replaced_item(node, style, parent, used, space),
@@ -899,6 +916,66 @@ impl<'a> Sweep<'a, '_> {
             };
         *self.records.stats.leaves.entry(reason).or_default() += 1;
         self.leaf(child, parent, space)
+    }
+
+    fn plain_cell(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+        line: CellLine,
+    ) -> Option<u32> {
+        let lines = line.lines;
+        if line.max_content > used.width || lines.count != 1 || lines.height <= 0.0 {
+            return None;
+        }
+        let record = self.records.blocks.len();
+        let entry = self.styles.get(style);
+        let hash = entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let y = used.edge_top;
+        let baseline = y + lines.first.1;
+        let content = used
+            .height
+            .unwrap_or(lines.height)
+            .max(used.min_height)
+            .min(used.max_height)
+            .max(0.0);
+        let height = content + used.edges_y;
+        self.records.blocks.push(BlockRecord {
+            node,
+            parent,
+            end: record + 1,
+            flags: 0,
+            x: used.margin_left + used.shift.0,
+            y: 0.0,
+            width: used.width + used.edges_x,
+            height,
+            first_baseline: baseline,
+            last_baseline: baseline,
+            margin_top: used.margin_top,
+            margin_bottom: used.margin_bottom,
+            reach_top: 0.0f32.min(y),
+            reach_bottom: (y + lines.height).max(0.0).max(height),
+            key: [hash as u32, (hash >> 32) as u32],
+        });
+        let widths = if line.wrap {
+            lines.widths
+        } else {
+            [used.width, used.width]
+        };
+        self.records.paragraphs.push(ParagraphRecord {
+            block: record,
+            first: line.first,
+            lines: 1,
+            y,
+            height: lines.height,
+            first_baseline: lines.first.0 + lines.first.1,
+            last_baseline: lines.last.0 + lines.last.1,
+            widths,
+        });
+        self.records.stats.handled += 1;
+        Some(record)
     }
 
     pub(in crate::sweep) fn flow_container(

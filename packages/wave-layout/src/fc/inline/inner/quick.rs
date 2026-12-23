@@ -1736,7 +1736,8 @@ fn break_lines(
             if wrap && shown && index > start && over {
                 let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
                 if prev_break_after && !closes_content {
-                    let (at, open_height) = open_edge.map_or((index, plan_height), |(i, _, h)| (i, h));
+                    let (at, open_height) =
+                        open_edge.map_or((index, plan_height), |(i, _, h)| (i, h));
                     index = edge_gap(items, at).0;
                     plan_height = open_height;
                     if threshold < hi {
@@ -1744,7 +1745,11 @@ fn break_lines(
                     }
                     break;
                 }
-                let previous = if closes_content { content_break } else { last_break };
+                let previous = if closes_content {
+                    content_break
+                } else {
+                    last_break
+                };
                 if let Some((brk_index, _, _, brk_height, brk_shown)) =
                     wrap_at_previous_break(previous, start, index)
                 {
@@ -1806,6 +1811,35 @@ fn break_lines(
     lines.count = count;
     lines.widths = if wrap { [lo, hi] } else { [inline, inline] };
     lines
+}
+
+/// The lines of the current items at `inline`, without walking the text again.
+pub(super) fn line_from_items(
+    quick: &mut Quick,
+    style: &BoxStyle,
+    block_qs: u32,
+    inline: f32,
+) -> Lines {
+    let (extents, indent) = {
+        let qs = &quick.style_list[block_qs as usize];
+        (
+            qs.extents,
+            match style.text_indent {
+                LengthPct::Px(px) => px,
+                _ => 0.0,
+            },
+        )
+    };
+    let strut_height = extents.line_height.max(0.0);
+    break_lines(
+        &mut quick.alignment,
+        &quick.items,
+        inline,
+        indent,
+        strut_height,
+        style.white_space.allows_wrap(),
+        (extents.over, extents.under, extents.line_height),
+    )
 }
 
 /// Try the quick path. `None` means that the full path must run.

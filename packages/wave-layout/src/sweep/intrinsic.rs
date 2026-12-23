@@ -6,11 +6,12 @@
 
 use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
+use style::values::computed::UnicodeBidi;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
 use super::replaced;
-use super::styles::{is_special, Styles};
+use super::styles::{is_special, nested_key, Styles};
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
@@ -19,9 +20,11 @@ use crate::fc::block::{
     is_oof, logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
     reproject_space, resolve_edges, IntrinsicAccum,
 };
-use crate::fc::inline::{LineFinder, WidthsRequest};
+use crate::fc::inline::{computed_unicode_bidi, LineFinder, Lines, WidthsRequest};
 use crate::geometry::{Direction, IntrinsicSizes, WritingMode};
-use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto};
+use crate::style_extract::{
+    AlignValue, BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, OverflowWrap,
+};
 
 const MAX_DEPTH: u32 = 64;
 
@@ -93,6 +96,7 @@ struct Walk<'a, 's, 'f, 'c> {
     run: Vec<NodeId>,
     inline_stack: Vec<NodeId>,
     depth: u32,
+    cell_line: Option<Lines>,
 }
 
 struct BlockInfo<'a> {
@@ -120,7 +124,18 @@ pub(super) fn widths<'a>(
     node: NodeId,
     space: &ConstraintSpace,
 ) -> Result<IntrinsicSizes, Reason> {
-    Walk {
+    widths_line(doc, styles, finder, cache, node, space).0
+}
+
+fn widths_line<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'_>,
+    cache: &mut Cache,
+    node: NodeId,
+    space: &ConstraintSpace,
+) -> (Result<IntrinsicSizes, Reason>, Option<Lines>) {
+    let mut walk = Walk {
         doc,
         styles,
         finder,
@@ -128,8 +143,10 @@ pub(super) fn widths<'a>(
         run: Vec::new(),
         inline_stack: Vec::new(),
         depth: 0,
-    }
-    .at(node, space)
+        cell_line: None,
+    };
+    let result = walk.at(node, space);
+    (result, walk.cell_line)
 }
 
 /// Content-box min-content and max-content inline widths of a table cell, as
@@ -142,7 +159,7 @@ pub(super) fn cell_widths<'a>(
     cache: &mut Cache,
     node: NodeId,
     space: &ConstraintSpace,
-) -> Result<IntrinsicSizes, Reason> {
+) -> Result<(IntrinsicSizes, Option<(Lines, NodeId)>), Reason> {
     if space.quirks_mode {
         return Err(Reason::Unsupported);
     }
@@ -181,13 +198,22 @@ pub(super) fn cell_widths<'a>(
         _ => return Err(Reason::Width),
     };
     let (mut inline, mut block) = (false, false);
+    let mut only_text = None;
+    let mut child_count = 0usize;
     let mut next = flat::first_child(doc, node, flat);
     while let Some(child) = next {
         next = flat::after(doc, node, child, flat);
-        if doc.text(child).is_some() {
+        child_count += 1;
+        if let Some(text) = doc.text(child) {
+            let visible = !text.is_empty()
+                && !text
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c));
+            only_text = (child_count == 1 && visible).then_some(child);
             inline = true;
             continue;
         }
+        only_text = None;
         let Some(child_el) = doc.element(child) else {
             continue;
         };
@@ -247,7 +273,29 @@ pub(super) fn cell_widths<'a>(
     }
     let mut own = space.clone();
     own.ignore_preferred_inline |= ignore;
-    widths(doc, styles, finder, cache, node, &own)
+    let (result, line) = widths_line(doc, styles, finder, cache, node, &own);
+    let sizes = result?;
+    let line = line.filter(|line| {
+        line.count == 1
+            && {
+                let entry = styles.get(style_id);
+                let style = &entry.style;
+                !entry.flat
+                    && nested_key(style).is_none()
+                    && matches!(
+                        style.align_content,
+                        AlignValue::Normal | AlignValue::LastBaseline
+                    )
+                    && !matches!(style.overflow_wrap, OverflowWrap::BreakWord)
+            }
+            && !flat::is_details_island(doc, node)
+            && !flat::is_closed(doc, node)
+            && matches!(
+                computed_unicode_bidi(Some(doc), Some(node)),
+                UnicodeBidi::Normal | UnicodeBidi::Isolate
+            )
+    });
+    Ok((sizes, line.zip(only_text)))
 }
 
 impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
@@ -493,10 +541,21 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             doc,
             styles,
             finder,
+            cell_line,
             ..
         } = self;
+        let text_style = {
+            let entry = styles.get_mut(block.style_id);
+            match entry.text {
+                Some(text) => text,
+                None => {
+                    let text = finder.text_style(&entry.style);
+                    entry.text = Some(text);
+                    text
+                }
+            }
+        };
         let style = &styles.get(block.style_id).style;
-        let text_style = finder.text_style(style);
         let request = WidthsRequest {
             doc,
             style,
@@ -507,7 +566,10 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             answer: &mut answer,
             is_atomic: &mut is_atomic,
         };
-        let sizes = finder.widths(request).ok_or(Reason::Paragraph)?;
+        let (sizes, line) = finder.widths(request).ok_or(Reason::Paragraph)?;
+        if line.is_some() {
+            *cell_line = line;
+        }
         nodes.clear();
         let min = sizes.min_content.max(0.0);
         let max = sizes.max_content.max(sizes.min_content).max(0.0);

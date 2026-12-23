@@ -6,12 +6,12 @@
 //! captions are asked through `Items::answer`; rows and groups get records of their own from the
 //! kernel's rectangles. The records are written in one pass in document order by `emit`.
 
-use super::{Adapter, Child, Given, ItemSize, Items, Nested};
+use super::{Adapter, CellLine, Child, Given, ItemSize, Items, Nested};
 use crate::box_tree::BoxTree;
 use crate::context::{ConstraintSpace, ExclusionSpace};
-use crate::fc::table::{edges, padding_edges, table_edges, CellPlan, Run};
+use crate::fc::table::{cell_border, edges, padding_edges, spanned_size, table_edges, CellPlan, Run};
 use crate::geometry::{PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, VerticalAlign};
+use crate::style_extract::{BoxStyle, LengthPctAuto, VerticalAlign};
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::table::{
     ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, TableOut, TableParts,
@@ -29,6 +29,7 @@ pub(super) struct Scratch {
     /// The height of each item from its question without a block size, for vertical-align.
     natural: Vec<f32>,
     emit: Emit,
+    laid: Vec<CellPlan>,
     chosen: Option<f32>,
     refused: Option<&'static str>,
 }
@@ -113,6 +114,7 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
     fn intrinsic(&mut self, item: usize) -> (f32, f32) {
         let id = self.parts.items[item];
         let node = self.items.children[item].node.node_id;
+        let wrap = self.items.children[item].style.white_space.allows_wrap();
         let fast = {
             let sweep = &mut *self.items.sweep;
             node.and_then(|node| {
@@ -126,6 +128,20 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                         &self.parent,
                     )
                     .ok()
+                    .map(|(sizes, line)| {
+                        if let Some((lines, first)) = line {
+                            sweep.work.cell_lines.insert(
+                                id,
+                                CellLine {
+                                    first,
+                                    max_content: sizes.max_content,
+                                    lines,
+                                    wrap,
+                                },
+                            );
+                        }
+                        sizes
+                    })
                 } else {
                     Some(sweep.intrinsic_widths(node, &self.parent))
                 }
@@ -224,20 +240,36 @@ impl Adapter for Scratch {
         parent.fixed_inline = Some(ask.available);
         parent.available.inline = ask.available;
         let zeros = vec![0.0f32; parts.structure.cols];
-        let laid = {
+        let mut laid = std::mem::take(&mut self.laid);
+        laid.clear();
+        {
             let boxes = items.sweep.islands.layout.boxes;
-            let mut ctx = items.sweep.context();
-            let mut run = Run {
-                ctx: &mut ctx,
-                boxes,
-                space: &parent,
-                table_mode: WritingMode::HorizontalTb,
-                table_dir: style.direction,
-                percent_basis: caption_basis,
-                exclusions: ExclusionSpace::new(),
-            };
-            run.plan_cells(&parts.structure, parts.collapsed.as_ref(), &zeros, sx)
-        };
+            for cell in &parts.structure.cells {
+                let Some(cell_style) = boxes.style(cell.box_id) else {
+                    continue;
+                };
+                let width = spanned_size(
+                    &zeros,
+                    &parts.structure.collapsed_cols,
+                    cell.col,
+                    cell.col_span,
+                    sx,
+                );
+                let border = cell_border(cell_style, parts.collapsed.as_ref(), cell);
+                let padding = padding_edges(cell_style, caption_basis);
+                laid.push(CellPlan {
+                    cell: *cell,
+                    natural: 0.0,
+                    content: 0.0,
+                    line: None,
+                    padding,
+                    border,
+                    width,
+                    force_content: !matches!(cell_style.width, LengthPctAuto::Px(_)),
+                    frag: None,
+                });
+            }
+        }
         let count = parts.items.len();
         self.last.clear();
         self.last.resize(count, None);
@@ -258,6 +290,7 @@ impl Adapter for Scratch {
         };
         if let Err(reason) = result {
             self.refused = Some(refusal_name(reason));
+            self.laid = laid;
             return None;
         }
         // Final placement of the cells and captions: the same question, now with its records.
@@ -312,6 +345,7 @@ impl Adapter for Scratch {
         );
         self.chosen = Some(self.out.inline_size);
         self.parts = Some(parts);
+        self.laid = laid;
         Some(ItemSize {
             block: self.out.block_size,
             first: self.out.first_baseline,

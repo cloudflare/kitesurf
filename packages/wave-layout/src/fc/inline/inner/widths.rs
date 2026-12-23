@@ -8,6 +8,7 @@ use wave_dom::Document;
 use wave_text::TextContext;
 
 use super::*;
+use super::plain::Lines;
 use super::quick::{self, Kind, Para, Quick};
 use crate::fragment::{FragmentTree, LayoutCache};
 /// What `LineFinder::widths` is asked for one paragraph.
@@ -42,7 +43,7 @@ pub(super) fn widths(
     boxes: &mut BoxTree,
     para: Para<'_>,
     full: Full<'_, '_>,
-) -> Option<IntrinsicSizes> {
+) -> Option<(IntrinsicSizes, Option<Lines>)> {
     let quick_para = Para {
         doc: para.doc,
         style: para.style,
@@ -54,8 +55,8 @@ pub(super) fn widths(
         pieces: &[],
         buffer: "",
     };
-    if let Some(sizes) = quick_widths(quick, text, boxes, quick_para) {
-        return Some(sizes);
+    if let Some(result) = quick_widths(quick, text, boxes, quick_para) {
+        return Some(result);
     }
     full_widths(
         text,
@@ -66,6 +67,7 @@ pub(super) fn widths(
         para.nodes,
         full,
     )
+    .map(|sizes| (sizes, None))
 }
 
 fn quick_widths(
@@ -73,7 +75,7 @@ fn quick_widths(
     text: &mut TextContext,
     boxes: &mut BoxTree,
     para: Para<'_>,
-) -> Option<IntrinsicSizes> {
+) -> Option<(IntrinsicSizes, Option<Lines>)> {
     let Para {
         doc,
         style,
@@ -83,7 +85,7 @@ fn quick_widths(
         inline,
         ..
     } = para;
-    if let Err(reason) = quick::ensure_style(
+    let block_qs = match quick::ensure_style(
         quick,
         boxes,
         style_addr,
@@ -91,9 +93,12 @@ fn quick_widths(
         &text.fonts,
         quick::R_BLOCK_STYLE,
     ) {
-        quick.fail(doc, nodes, reason);
-        return None;
-    }
+        Ok(index) => index,
+        Err(reason) => {
+            quick.fail(doc, nodes, reason);
+            return None;
+        }
+    };
     let text_qs = match quick::ensure_style(
         quick,
         boxes,
@@ -195,10 +200,13 @@ fn quick_widths(
     min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
     let line = (line - trailing).max(0.0);
     let max = max.max(line).max(min);
-    Some(IntrinsicSizes {
+    let sizes = IntrinsicSizes {
         min_content: ceil_to_layout_unit(min),
         max_content: ceil_to_layout_unit(max),
-    })
+    };
+    let line = (style.display == DisplayMode::TableCell)
+        .then(|| quick::line_from_items(quick, style, block_qs, f32::INFINITY));
+    Some((sizes, line))
 }
 
 fn full_widths(

@@ -495,7 +495,7 @@ impl<'t> LineFinder<'t> {
     pub(crate) fn widths(
         &mut self,
         request: super::widths::Request<'_, '_>,
-    ) -> Option<IntrinsicSizes> {
+    ) -> Option<(IntrinsicSizes, Option<Lines>)> {
         let super::widths::Request {
             doc,
             style,
