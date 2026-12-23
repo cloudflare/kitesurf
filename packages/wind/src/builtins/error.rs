@@ -167,27 +167,21 @@ fn build(
     })
 }
 
-fn error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "Error", error_ctor)
+macro_rules! error_ctor {
+    ($name:ident, $label:literal) => {
+        fn $name(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+            build(vm, host, this, args, $label, $name)
+        }
+    };
 }
-fn type_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "TypeError", type_error_ctor)
-}
-fn range_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "RangeError", range_error_ctor)
-}
-fn reference_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "ReferenceError", reference_error_ctor)
-}
-fn syntax_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "SyntaxError", syntax_error_ctor)
-}
-fn eval_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "EvalError", eval_error_ctor)
-}
-fn uri_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    build(vm, host, this, args, "URIError", uri_error_ctor)
-}
+
+error_ctor!(error_ctor, "Error");
+error_ctor!(type_error_ctor, "TypeError");
+error_ctor!(range_error_ctor, "RangeError");
+error_ctor!(reference_error_ctor, "ReferenceError");
+error_ctor!(syntax_error_ctor, "SyntaxError");
+error_ctor!(eval_error_ctor, "EvalError");
+error_ctor!(uri_error_ctor, "URIError");
 
 fn iterable_array(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     if value.is_nullish() {
@@ -254,21 +248,6 @@ fn aggregate_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     })
 }
 
-fn suppressed_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    with_roots(vm, |vm| {
-        let error_arg = arg(args, 0);
-        let suppressed_arg = arg(args, 1);
-        vm.root_temp(error_arg);
-        vm.root_temp(suppressed_arg);
-        let (id, value) = make_error(vm, host, this, ("SuppressedError", suppressed_error_ctor), arg(args, 2), arg(args, 3))?;
-        let error_atom = atom(vm, "error");
-        let suppressed_atom = atom(vm, "suppressed");
-        let _ = define_data(vm, id, error_atom, error_arg, HIDDEN)?;
-        let _ = define_data(vm, id, suppressed_atom, suppressed_arg, HIDDEN)?;
-        Ok(value)
-    })
-}
-
 fn error_is_error(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let marked = arg(args, 0).as_object().is_some_and(|id| has_error_data(vm, id));
     Ok(if marked { TRUE } else { FALSE })
@@ -321,7 +300,25 @@ fn install_ctor(
     value
 }
 
-/// Installs the `Error` family, `AggregateError`, `SuppressedError`, and `isError`.
+fn install_subclass(
+    vm: &mut Vm,
+    host: Host<'_>,
+    error_proto: ObjectId,
+    parent: Option<ObjectId>,
+    message_atom: Atom,
+    message: Value,
+    (label, func, length, proto): (&str, NativeFnPtr, u32, Option<ObjectId>),
+) -> Value {
+    let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(error_proto)));
+    let ctor_value = install_ctor(vm, host, label, func, proto, length);
+    let _ = define_data(vm, proto, message_atom, message, HIDDEN);
+    if let Some(parent) = parent {
+        let _ = crate::builtins::reflect::object_set_proto(vm, host, ctor_value, Some(parent));
+    }
+    ctor_value
+}
+
+/// Installs the `Error` family, `AggregateError`, and `isError`.
 pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let current = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
     let outcome = with_roots(vm, |vm| -> R<()> {
@@ -352,34 +349,20 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
                 .union(PropertyFlags::CONFIGURABLE);
             let _ = define_data(vm, ctor_id, limit_atom, limit, flags);
         }
-        let sense: &[(&str, NativeFnPtr, Option<ObjectId>)] = &[
-            ("TypeError", type_error_ctor, current.type_error_proto.or(vm.intrinsics.type_error_proto)),
-            ("RangeError", range_error_ctor, current.range_error_proto.or(vm.intrinsics.range_error_proto)),
-            ("ReferenceError", reference_error_ctor, current.reference_error_proto.or(vm.intrinsics.reference_error_proto)),
-            ("SyntaxError", syntax_error_ctor, current.syntax_error_proto.or(vm.intrinsics.syntax_error_proto)),
-            ("EvalError", eval_error_ctor, current.eval_error_proto.or(vm.intrinsics.eval_error_proto)),
-            ("URIError", uri_error_ctor, current.uri_error_proto.or(vm.intrinsics.uri_error_proto)),
-        ];
         let error_ctor_id = error_ctor.as_object();
-        for &(label, func, proto) in sense {
-            let proto = proto.unwrap_or_else(|| super::alloc_proto(vm, Some(error_proto)));
-            let ctor_value = install_ctor(vm, &mut host, label, func, proto, 1);
-            let _ = define_data(vm, proto, message_atom, empty, HIDDEN);
-            if let Some(error_id) = error_ctor_id {
-                let _ = crate::builtins::reflect::object_set_proto(vm, &mut host, ctor_value, Some(error_id));
-            }
-        }
-        let aggregate_proto = super::alloc_proto(vm, Some(error_proto));
-        let aggregate = install_ctor(vm, &mut host, "AggregateError", aggregate_error_ctor, aggregate_proto, 2);
-        let _ = define_data(vm, aggregate_proto, message_atom, empty, HIDDEN);
-        if let Some(error_id) = error_ctor_id {
-            let _ = crate::builtins::reflect::object_set_proto(vm, &mut host, aggregate, Some(error_id));
-        }
-        let suppressed_proto = super::alloc_proto(vm, Some(error_proto));
-        let suppressed = install_ctor(vm, &mut host, "SuppressedError", suppressed_error_ctor, suppressed_proto, 3);
-        let _ = define_data(vm, suppressed_proto, message_atom, empty, HIDDEN);
-        if let Some(error_id) = error_ctor_id {
-            let _ = crate::builtins::reflect::object_set_proto(vm, &mut host, suppressed, Some(error_id));
+        let subclasses: &[(&str, NativeFnPtr, u32, Option<ObjectId>)] = &[
+            ("TypeError", type_error_ctor, 1, current.type_error_proto.or(vm.intrinsics.type_error_proto)),
+            ("RangeError", range_error_ctor, 1, current.range_error_proto.or(vm.intrinsics.range_error_proto)),
+            ("ReferenceError", reference_error_ctor, 1, current.reference_error_proto.or(vm.intrinsics.reference_error_proto)),
+            ("SyntaxError", syntax_error_ctor, 1, current.syntax_error_proto.or(vm.intrinsics.syntax_error_proto)),
+            ("EvalError", eval_error_ctor, 1, current.eval_error_proto.or(vm.intrinsics.eval_error_proto)),
+            ("URIError", uri_error_ctor, 1, current.uri_error_proto.or(vm.intrinsics.uri_error_proto)),
+            ("AggregateError", aggregate_error_ctor, 2, None),
+        ];
+        for &spec in subclasses {
+            install_subclass(
+                vm, &mut host, error_proto, error_ctor_id, message_atom, empty, spec,
+            );
         }
         Ok(())
     });
