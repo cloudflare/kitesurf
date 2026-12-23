@@ -103,7 +103,7 @@ rust_test(
 
 rust_test(
     name = "wind_gc_zeal_test",
-    size = "medium",
+    size = "large",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(
         normal = True,
