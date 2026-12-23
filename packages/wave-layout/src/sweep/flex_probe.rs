@@ -89,7 +89,12 @@ impl ItemSizes for Answers<'_, '_> {
                 space.fixed_inline = None;
             }
         }
-        let sizes = self.ctx.measure_intrinsic(child.id, &space);
+        let sizes = if !self.cfg.is_row && kind == Intrinsic::Preferred {
+            self.ctx
+                .measure_for_width(child.id, &space, child.style.width)
+        } else {
+            self.ctx.measure_intrinsic(child.id, &space)
+        };
         (sizes.min_content, sizes.max_content)
     }
 
@@ -107,6 +112,19 @@ impl ItemSizes for Answers<'_, '_> {
         if is_oof(child.style) {
             space = child_space(&self.cfg, inline, 0.0, false);
         } else if self.cfg.is_row {
+            if block.is_none()
+                && (is_table(child.node.kind)
+                    || matches!(child.node.kind, BoxKind::Grid | BoxKind::Flex))
+                && [
+                    child.style.height,
+                    child.style.min_height,
+                    child.style.max_height,
+                ]
+                .iter()
+                .any(|v| v.has_percentage())
+            {
+                space.pct_block = self.cfg.content_block;
+            }
             space.definite_block = block.is_some() && child.style.height.is_auto();
         } else if block.is_none() {
             if !child.style.height.is_auto()
@@ -194,12 +212,22 @@ fn receives_height(old: OldLayout<'_>, node: &BoxNode, style: &BoxStyle) -> bool
     if style.height.resolve(None).is_some() {
         return true;
     }
+    if is_oof(style) {
+        return style.height.has_percentage()
+            || (!style.inset[0].is_auto() && !style.inset[2].is_auto());
+    }
     let Some(parent) = node.parent.and_then(|id| old.boxes.get(id)) else {
         return false;
     };
     let p = old.boxes.style_by_id(parent.style_id);
+    if parent.kind == BoxKind::Grid {
+        return style.height.is_auto()
+            && effective_align(style.align_self, p.align_items) == AlignValue::Stretch
+            && !style.margin[0].is_auto()
+            && !style.margin[2].is_auto();
+    }
     if parent.kind != BoxKind::Flex {
-        return false;
+        return style.height.has_percentage() && p.height.resolve(None).is_some();
     }
     if matches!(
         p.flex_direction,

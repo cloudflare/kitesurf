@@ -14,8 +14,7 @@ use crate::fc::flex::helpers::{
 use crate::fc::flex::{Item, Line, EPS};
 use crate::geometry::{Direction, PhysicalRect};
 use crate::style_extract::{
-    AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPct, LengthPctAuto, OverflowMode,
-    PositionKind,
+    AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode, PositionKind,
 };
 use crate::BoxId;
 
@@ -56,7 +55,6 @@ pub(super) enum Refusal {
     Sticky,
     Percentage,
     Ratio,
-    Keyword,
     Missing,
     Containment,
 }
@@ -87,6 +85,33 @@ fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
         return Err(Refusal::Sticky);
     }
     Ok(())
+}
+
+fn intrinsic_keyword(value: LengthPctAuto) -> bool {
+    matches!(
+        value,
+        LengthPctAuto::MinContent
+            | LengthPctAuto::MaxContent
+            | LengthPctAuto::FitContent
+            | LengthPctAuto::CalcSize { .. }
+    )
+}
+
+fn keyword_size(
+    value: LengthPctAuto,
+    (min, max): (f32, f32),
+    available: f32,
+    fallback: f32,
+) -> f32 {
+    match value {
+        LengthPctAuto::MinContent => min,
+        LengthPctAuto::MaxContent => max,
+        LengthPctAuto::FitContent => max.min(available).max(min),
+        LengthPctAuto::CalcSize { .. } => value
+            .calc_size_basis(min, max, available, Some(available))
+            .unwrap_or(fallback),
+        _ => fallback,
+    }
 }
 
 fn stretch(item: &Item, style: &BoxStyle) -> bool {
@@ -143,7 +168,17 @@ impl Container<'_> {
         let max_main = main(main_max).unwrap_or(f32::INFINITY).max(min_main);
         let mut min_cross = cross(cross_min).unwrap_or(0.0);
         let max_cross = cross(cross_max).unwrap_or(f32::INFINITY).max(min_cross);
-        let cross_prop = cross(cross_style);
+        let cross_prop = if cross_style == LengthPctAuto::Stretch {
+            cross_basis.map(|basis| (basis - cross_pb - margin_sum(cross_margin)).max(0.0))
+        } else {
+            cross(cross_style)
+        };
+        let keyword = if intrinsic_keyword(s.flex_basis) {
+            s.flex_basis
+        } else {
+            main_style
+        };
+        let intrinsic_min = intrinsic_keyword(main_min);
         let auto_min =
             main_min.is_auto() && matches!(overflow, OverflowMode::Visible | OverflowMode::Clip);
         let stretched = if self.row() {
@@ -168,12 +203,21 @@ impl Container<'_> {
             } else {
                 None
             };
-            let max = if basis.is_some() {
+            let max = if basis.is_some() && !intrinsic_min {
                 0.0
-            } else if let Some((_, max)) = content.filter(|_| !info.replaced && !info.table) {
-                max
             } else {
-                sizes.intrinsic(i, stretched, Intrinsic::Preferred).1
+                let preferred_sizes = content
+                    .filter(|_| !info.replaced && !info.table && main_style.is_auto())
+                    .unwrap_or_else(|| sizes.intrinsic(i, stretched, Intrinsic::Preferred));
+                if intrinsic_min {
+                    min_main = min_main.max(keyword_size(
+                        main_min,
+                        preferred_sizes,
+                        self.inline,
+                        preferred_sizes.1,
+                    ));
+                }
+                keyword_size(keyword, preferred_sizes, self.inline, preferred_sizes.1)
             };
             (content.map_or(0.0, |v| v.0), max)
         } else {
@@ -188,13 +232,17 @@ impl Container<'_> {
                 (self.inline - cross_pb - margin_sum(cross_margin)).max(0.0)
             } else {
                 let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
-                max.max(0.0).min(self.inline.max(min.max(0.0)))
+                let fit = max.max(0.0).min(self.inline.max(min.max(0.0)));
+                keyword_size(cross_style, (min, max), self.inline, fit).max(0.0)
             };
             cross_pre = clamp_size(width, min_cross, max_cross);
-            if basis.is_none() || needs_min || (info.table && ratio.is_none()) {
+            if basis.is_none() || needs_min || intrinsic_min || (info.table && ratio.is_none()) {
                 let size = sizes.at(i, cross_pre, None);
                 *measured = Some(size);
                 let content = (size.block - main_pb).max(0.0);
+                if intrinsic_min {
+                    min_main = min_main.max(content);
+                }
                 (content, content)
             } else {
                 (0.0, 0.0)
@@ -265,21 +313,6 @@ impl Container<'_> {
             } else {
                 Ok(())
             };
-        }
-        if self.block.is_none()
-            && ((!self.row() && s.flex_basis.has_percentage())
-                || [s.height, s.min_height, s.max_height, s.inset[0], s.inset[2]]
-                    .into_iter()
-                    .any(LengthPctAuto::has_percentage))
-        {
-            return Err(Refusal::Percentage);
-        }
-        if [s.width, s.min_width, s.height, s.min_height, s.flex_basis]
-            .into_iter()
-            .any(|v| !v.is_auto() && v.resolve(Some(self.inline)).is_none())
-            || s.height == LengthPctAuto::Stretch
-        {
-            return Err(Refusal::Keyword);
         }
         Ok(())
     }
@@ -398,10 +431,9 @@ impl Container<'_> {
             return Err(Refusal::Direction);
         }
         if self.block.is_none()
-            && (!matches!(style.row_gap, LengthPct::Px(_))
-                || [style.height, style.min_height, style.max_height]
-                    .into_iter()
-                    .any(LengthPctAuto::has_percentage))
+            && [style.height, style.min_height, style.max_height]
+                .into_iter()
+                .any(LengthPctAuto::has_percentage)
         {
             return Err(Refusal::Percentage);
         }
