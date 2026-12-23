@@ -110,7 +110,7 @@ pub(crate) fn record_doc_pdf_page(
     doc.layout
         .set_inline_keep_extent(Some((shown_top as f32, shown_bottom as f32)));
     if lay_out_for_width(doc, page.width) {
-        if let Some(cache) = buffer.cache.as_mut().map(|cache| &mut **cache) {
+        if let Some(cache) = buffer.cache.as_deref_mut() {
             *cache = wave_paint::stacking::PlanStyleCache::default();
         }
     }
@@ -139,7 +139,7 @@ pub(crate) fn record_doc_pdf_page(
                 width: part.columns.1 - part.columns.0,
                 height: (part.rows.1 - part.rows.0) as f32,
             };
-            doc.paint_page_part(scene, clip, cache.as_mut().map(|cache| &mut **cache));
+            doc.paint_page_part(scene, clip, cache.as_deref_mut());
         }
     } else {
         let clip = PhysicalRect {
@@ -148,7 +148,7 @@ pub(crate) fn record_doc_pdf_page(
             width: page.width as f32,
             height: page.height() as f32,
         };
-        doc.paint_page(scene, clip, cache.as_mut().map(|cache| &mut **cache));
+        doc.paint_page(scene, clip, cache);
     }
     scene.set_viewport(page.width, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
