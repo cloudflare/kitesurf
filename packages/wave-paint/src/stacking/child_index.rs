@@ -4,7 +4,6 @@
 
 //! Per-parent child subtree bounds for cutting the stacking walk by viewport.
 use rustc_hash::FxHashMap;
-use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use crate::box_styles::BoxStyles;
 use super::{
@@ -12,52 +11,106 @@ use super::{
 };
 
 const INDEX_CHILD_THRESHOLD: usize = 4;
+
 pub(super) struct ParentIndex {
-    pub(super) spans: Vec<(Piece, f32, f32)>,
+    ids: Vec<Piece>,
     prefix_max_bottom: Vec<f32>,
     suffix_min_top: Vec<f32>,
+    /// Slots whose subtree moves or reaches on its own, visited whatever the band is.
+    unbounded: Vec<u32>,
 }
+
 impl ParentIndex {
     fn new(spans: Vec<(Piece, f32, f32)>) -> Self {
-        let mut prefix = Vec::with_capacity(spans.len());
-        let mut max_bottom = f32::NEG_INFINITY;
-        for span in &spans {
-            max_bottom = max_bottom.max(span.2);
-            prefix.push(max_bottom);
+        let mut ids = Vec::with_capacity(spans.len());
+        let mut prefix_max_bottom = Vec::with_capacity(spans.len());
+        let mut suffix_min_top = Vec::with_capacity(spans.len());
+        let mut unbounded = Vec::new();
+        for (slot, (id, top, bottom)) in spans.into_iter().enumerate() {
+            ids.push(id);
+            if top.is_finite() && bottom.is_finite() {
+                prefix_max_bottom.push(bottom);
+                suffix_min_top.push(top);
+            } else {
+                unbounded.push(slot as u32);
+                prefix_max_bottom.push(f32::NEG_INFINITY);
+                suffix_min_top.push(f32::INFINITY);
+            }
         }
-        let mut suffix = vec![f32::INFINITY; spans.len()];
+        let mut max_bottom = f32::NEG_INFINITY;
+        for value in &mut prefix_max_bottom {
+            max_bottom = max_bottom.max(*value);
+            *value = max_bottom;
+        }
         let mut min_top = f32::INFINITY;
-        for (slot, span) in spans.iter().enumerate().rev() {
-            min_top = min_top.min(span.1);
-            suffix[slot] = min_top;
+        for value in suffix_min_top.iter_mut().rev() {
+            min_top = min_top.min(*value);
+            *value = min_top;
         }
         Self {
-            spans,
-            prefix_max_bottom: prefix,
-            suffix_min_top: suffix,
+            ids,
+            prefix_max_bottom,
+            suffix_min_top,
+            unbounded,
         }
     }
-    pub(super) fn range(&self, top: f32, bottom: f32) -> Option<(usize, usize)> {
+
+    /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
+    /// unbounded ones always included.
+    pub(super) fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(Piece)) {
         let lo = self.prefix_max_bottom.partition_point(|&v| v < top);
         let hi = self.suffix_min_top.partition_point(|&v| v <= bottom);
-        (lo < hi).then_some((lo, hi - 1))
+        let mut bounded = hi;
+        let mut moving = self.unbounded.len();
+        loop {
+            let next_bounded = (bounded > lo).then(|| bounded - 1);
+            let next_moving = moving.checked_sub(1).map(|i| self.unbounded[i] as usize);
+            let slot = match (next_bounded, next_moving) {
+                (None, None) => break,
+                (Some(slot), None) => {
+                    bounded -= 1;
+                    slot
+                }
+                (None, Some(slot)) => {
+                    moving -= 1;
+                    slot
+                }
+                (Some(slot), Some(moving_slot)) => match moving_slot.cmp(&slot) {
+                    std::cmp::Ordering::Greater => {
+                        moving -= 1;
+                        moving_slot
+                    }
+                    std::cmp::Ordering::Less => {
+                        bounded -= 1;
+                        slot
+                    }
+                    std::cmp::Ordering::Equal => {
+                        moving -= 1;
+                        bounded -= 1;
+                        slot
+                    }
+                },
+            };
+            visit(self.ids[slot]);
+        }
     }
 }
+
 #[derive(Default)]
 pub(super) struct ChildIndex {
     pub(super) parents: FxHashMap<Piece, ParentIndex>,
 }
+
 struct Walk<'a> {
     view: LayoutView<'a>,
     styles: Option<BoxStyles<'a>>,
-    scroll: &'a ScrollState,
     cache: &'a mut PlanStyleCache,
 }
+
 impl ChildIndex {
     pub(super) fn build(
         view: LayoutView,
         styles: Option<BoxStyles<'_>>,
-        scroll: &ScrollState,
         cache: &mut PlanStyleCache,
     ) -> Self {
         let mut index = Self::default();
@@ -67,7 +120,6 @@ impl ChildIndex {
         let mut walk = Walk {
             view,
             styles,
-            scroll,
             cache,
         };
         let root_y = view.border_box(root).map_or(0.0, |Rounded(b)| b.y);
@@ -90,11 +142,9 @@ impl ChildIndex {
             }
             let Some(frame) = stack.pop() else { break };
             if let Some(parent) = stack.last_mut() {
-                parent.spans.push((
-                    frame.id,
-                    frame.top - parent.y - parent.child_scroll,
-                    frame.bottom - parent.y - parent.child_scroll,
-                ));
+                parent
+                    .spans
+                    .push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
                 parent.top = parent.top.min(frame.top);
                 parent.bottom = parent.bottom.max(frame.bottom);
             }
@@ -107,16 +157,17 @@ impl ChildIndex {
         index
     }
 }
+
 struct Frame {
     id: Piece,
     y: f32,
-    child_scroll: f32,
     transformed: bool,
     top: f32,
     bottom: f32,
     spans: Vec<(Piece, f32, f32)>,
     next: Option<Piece>,
 }
+
 impl Frame {
     fn new(walk: &mut Walk, id: Piece, y: f32, ancestor_transformed: bool) -> Option<Self> {
         let facts = walk.view.facts(id)?;
@@ -138,15 +189,9 @@ impl Frame {
         } else {
             (y + dy, y + dy + height)
         };
-        let child_scroll = if facts.clips_overflow && Some(id) != walk.view.root_piece() {
-            walk.view.scroll_offset_in(walk.scroll, id).y
-        } else {
-            0.0
-        };
         Some(Self {
             id,
             y,
-            child_scroll,
             transformed,
             top,
             bottom,
@@ -155,6 +200,7 @@ impl Frame {
         })
     }
 }
+
 fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {
     let styles = walk.styles?;
     let (positioned, clips_overflow) = (walk.view.is_positioned(id), walk.view.clips_overflow(id));
@@ -173,6 +219,7 @@ fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {
         }),
     }
 }
+
 fn cached(
     cache: &mut PlanStyleCache,
     id: Piece,

@@ -295,14 +295,17 @@ fn collect_hit_participants(
     let children: Vec<FragmentId> = match parent_offset.scrolled {
         Some((_, oy)) => {
             let local = walk.point.1 - oy;
-            tree.child_index()
-                .get(parent)
-                .and_then(|index| {
-                    index
-                        .range(local as f32 - 8.0, local as f32 + 8.0)
-                        .map(|(lo, hi)| index.spans[lo..=hi].iter().map(|span| span.0).collect())
-                })
-                .unwrap_or_else(|| tree.children(parent).collect())
+            match tree.child_index().get(parent) {
+                Some(index) => {
+                    let mut children = Vec::new();
+                    index.visit_rev(local as f32 - 8.0, local as f32 + 8.0, |id| {
+                        children.push(id);
+                    });
+                    children.reverse();
+                    children
+                }
+                None => tree.children(parent).collect(),
+            }
         }
         None => tree.children(parent).collect(),
     };

@@ -6,7 +6,7 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::fragment::{FragmentTree, Fragment};
+use crate::fragment::{Fragment, FragmentTree};
 use crate::geometry::PhysicalRect;
 use crate::FragmentId;
 
@@ -14,36 +14,86 @@ pub(crate) const INDEX_CHILD_THRESHOLD: usize = 4;
 
 #[derive(Debug)]
 pub struct ParentIndex {
-    pub spans: Vec<(FragmentId, f32, f32)>,
+    ids: Vec<FragmentId>,
     prefix_max_bottom: Vec<f32>,
     suffix_min_top: Vec<f32>,
+    /// Slots whose subtree moves on its own, visited whatever the band is.
+    unbounded: Vec<u32>,
 }
 
 impl ParentIndex {
     fn new(spans: Vec<(FragmentId, f32, f32)>) -> Self {
-        let mut prefix = Vec::with_capacity(spans.len());
-        let mut max_bottom = f32::NEG_INFINITY;
-        for span in &spans {
-            max_bottom = max_bottom.max(span.2);
-            prefix.push(max_bottom);
+        let mut ids = Vec::with_capacity(spans.len());
+        let mut prefix_max_bottom = Vec::with_capacity(spans.len());
+        let mut suffix_min_top = Vec::with_capacity(spans.len());
+        let mut unbounded = Vec::new();
+        for (slot, (id, top, bottom)) in spans.into_iter().enumerate() {
+            ids.push(id);
+            if top.is_finite() && bottom.is_finite() {
+                prefix_max_bottom.push(bottom);
+                suffix_min_top.push(top);
+            } else {
+                unbounded.push(slot as u32);
+                prefix_max_bottom.push(f32::NEG_INFINITY);
+                suffix_min_top.push(f32::INFINITY);
+            }
         }
-        let mut suffix = vec![f32::INFINITY; spans.len()];
+        let mut max_bottom = f32::NEG_INFINITY;
+        for value in &mut prefix_max_bottom {
+            max_bottom = max_bottom.max(*value);
+            *value = max_bottom;
+        }
         let mut min_top = f32::INFINITY;
-        for (slot, span) in spans.iter().enumerate().rev() {
-            min_top = min_top.min(span.1);
-            suffix[slot] = min_top;
+        for value in suffix_min_top.iter_mut().rev() {
+            min_top = min_top.min(*value);
+            *value = min_top;
         }
         Self {
-            spans,
-            prefix_max_bottom: prefix,
-            suffix_min_top: suffix,
+            ids,
+            prefix_max_bottom,
+            suffix_min_top,
+            unbounded,
         }
     }
 
-    pub fn range(&self, top: f32, bottom: f32) -> Option<(usize, usize)> {
+    /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
+    /// unbounded ones always included.
+    pub fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(FragmentId)) {
         let lo = self.prefix_max_bottom.partition_point(|&v| v < top);
         let hi = self.suffix_min_top.partition_point(|&v| v <= bottom);
-        (lo < hi).then_some((lo, hi - 1))
+        let mut bounded = hi;
+        let mut moving = self.unbounded.len();
+        loop {
+            let next_bounded = (bounded > lo).then(|| bounded - 1);
+            let next_moving = moving.checked_sub(1).map(|i| self.unbounded[i] as usize);
+            let slot = match (next_bounded, next_moving) {
+                (None, None) => break,
+                (Some(slot), None) => {
+                    bounded -= 1;
+                    slot
+                }
+                (None, Some(slot)) => {
+                    moving -= 1;
+                    slot
+                }
+                (Some(slot), Some(moving_slot)) => match moving_slot.cmp(&slot) {
+                    std::cmp::Ordering::Greater => {
+                        moving -= 1;
+                        moving_slot
+                    }
+                    std::cmp::Ordering::Less => {
+                        bounded -= 1;
+                        slot
+                    }
+                    std::cmp::Ordering::Equal => {
+                        moving -= 1;
+                        bounded -= 1;
+                        slot
+                    }
+                },
+            };
+            visit(self.ids[slot]);
+        }
     }
 }
 
@@ -72,24 +122,21 @@ impl ChildIndex {
                 let child = top.next?;
                 top.next = tree.get(child).and_then(|f| f.next_sibling);
                 let y = top.y + tree.get(child).map_or(0.0, |f| f.border_rect.y);
-                Some((child, y, top.unbounded))
+                Some((child, y, top.transformed))
             });
-            if let Some((child, y, unbounded)) = next {
-                if let Some(frame) = Frame::new(tree, child, y, unbounded) {
+            if let Some((child, y, transformed)) = next {
+                if let Some(frame) = Frame::new(tree, child, y, transformed) {
                     stack.push(frame);
                 }
                 continue;
             }
             let Some(frame) = stack.pop() else { break };
             if let Some(parent) = stack.last_mut() {
-                parent.spans.push((
-                    frame.id,
-                    frame.top - parent.y - parent.child_scroll,
-                    frame.bottom - parent.y - parent.child_scroll,
-                ));
+                parent
+                    .spans
+                    .push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
                 parent.top = parent.top.min(frame.top);
                 parent.bottom = parent.bottom.max(frame.bottom);
-                parent.unbounded |= frame.unbounded;
             }
             if frame.spans.len() >= INDEX_CHILD_THRESHOLD {
                 index
@@ -104,8 +151,7 @@ impl ChildIndex {
 struct Frame {
     id: FragmentId,
     y: f32,
-    child_scroll: f32,
-    unbounded: bool,
+    transformed: bool,
     top: f32,
     bottom: f32,
     spans: Vec<(FragmentId, f32, f32)>,
@@ -113,17 +159,22 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(tree: &FragmentTree, id: FragmentId, y: f32, ancestor_unbounded: bool) -> Option<Self> {
+    fn new(
+        tree: &FragmentTree,
+        id: FragmentId,
+        y: f32,
+        ancestor_transformed: bool,
+    ) -> Option<Self> {
         let fragment: &Fragment = tree.get(id)?;
-        let moving = fragment.is_positioned()
+        let transformed = ancestor_transformed || tree.transform(id).is_some();
+        // Positioned and clipped boxes stay at their layout offset on scroll; their children
+        // follow the query shift. Only fixed, sticky and transformed subtrees move on their own.
+        let moving = transformed
             || fragment.is_fixed_position()
             || matches!(
                 fragment.payload(),
                 crate::fragment::FragmentPayload::Sticky(_)
-            )
-            || tree.transform(id).is_some()
-            || fragment.clips_overflow();
-        let unbounded = ancestor_unbounded || moving;
+            );
         let ink = fragment.ink_overflow(tree);
         let border = fragment.border_rect;
         let (dy, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
@@ -133,25 +184,16 @@ impl Frame {
         } else {
             (ink.y, ink.height)
         };
-        let finite = dy.is_finite() && height.is_finite();
-        let unbounded = unbounded || !finite;
+        let unbounded = moving || !dy.is_finite() || !height.is_finite();
         let (top, bottom) = if unbounded {
             (f32::NEG_INFINITY, f32::INFINITY)
         } else {
             (y + dy, y + dy + height)
         };
-        let child_scroll = if fragment.clips_overflow() && Some(id) != tree.root() {
-            // A scrolled box moves its children without a new layout, so never skip them.
-            0.0
-        } else {
-            0.0
-        };
-        let _ = child_scroll;
         Some(Self {
             id,
             y,
-            child_scroll,
-            unbounded,
+            transformed,
             top,
             bottom,
             spans: Vec::new(),

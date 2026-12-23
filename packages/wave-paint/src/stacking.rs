@@ -4,6 +4,7 @@
 
 //! CSS 2.2 Appendix E stacking plan construction for fragment trees.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use rustc_hash::FxHashMap;
@@ -218,7 +219,7 @@ fn build_stacking_plan_with_context(
     let mut cache = cache;
     if let Some(cache) = &mut cache {
         if cache.index.is_none() {
-            let index = ChildIndex::build(view, styles, scroll, cache);
+            let index = ChildIndex::build(view, styles, cache);
             cache.index = Some(index);
         }
     }
@@ -234,19 +235,20 @@ fn build_stacking_plan_with_context(
         cache,
     );
     let mut plan = StackingPlan::default();
-    let mut scratch = PlanScratch::default();
-    scratch.state.clear();
-    scratch.state.reserve(view.len());
-    builder.prepare_root(root, &mut scratch);
-    builder.emit_context(
-        root,
-        root_origin,
-        None,
-        PaintPhase::BackgroundAndBorders,
-        &mut plan,
-        &mut scratch,
-    );
-    builder.finish_scopes(&mut plan);
+    PLAN_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.begin();
+        builder.prepare_root(root, &mut scratch);
+        builder.emit_context(
+            root,
+            root_origin,
+            None,
+            PaintPhase::BackgroundAndBorders,
+            &mut plan,
+            &mut scratch,
+        );
+        builder.finish_scopes(&mut plan);
+    });
     plan
 }
 
@@ -354,6 +356,22 @@ struct ScheduledOutline {
 }
 
 impl PlanScratch {
+    /// Start a frame: tables are epoch-stamped, so only the small frame lists are reset.
+    fn begin(&mut self) {
+        self.pending.clear();
+        self.frames_scratch.clear();
+        self.outline_entries.clear();
+        for buckets in &mut self.groups {
+            buckets.clear();
+        }
+        self.free_groups.clear();
+        self.free_groups.extend(0..self.groups.len());
+        for buckets in &mut self.bucket_pool {
+            buckets.clear();
+        }
+        self.state.begin();
+    }
+
     fn take_buckets(&mut self) -> ContextBuckets {
         let mut buckets = self.bucket_pool.pop().unwrap_or_default();
         buckets.clear();
@@ -387,6 +405,11 @@ impl PlanScratch {
         self.groups[index] = buckets;
         self.free_groups.push(index);
     }
+}
+
+std::thread_local! {
+    /// One frame's plan scratch, kept so the dense tables are not allocated and cleared again.
+    static PLAN_SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
 }
 
 #[derive(Clone, Copy)]
@@ -482,20 +505,28 @@ struct FrameNode {
     prev: Option<u32>,
 }
 
+const ORIGIN_SET: u8 = 8;
+
+#[derive(Clone, Copy, Default)]
+struct FragmentSlot {
+    stamp: u32,
+    flags: u8,
+    legacy: u8,
+    style_facts: u16,
+    pseudo_origin: u32,
+    base_head: u32,
+    clip_info: u32,
+    clip_parent: Option<Piece>,
+    origin: PhysicalPoint,
+}
+
 #[derive(Default)]
 struct FragmentState {
-    origins: Vec<PhysicalPoint>,
-    origin_set: Vec<u64>,
-    clip_info: Vec<u32>,
+    /// One record per fragment, valid only when its stamp is the current frame's epoch.
+    slots: Vec<FragmentSlot>,
+    epoch: u32,
     clip_infos: Vec<ClipInfo>,
-    legacy_states: Vec<u8>,
     legacy_rects: FxHashMap<Piece, PhysicalRect>,
-    clip_parent: Vec<Option<Piece>>,
-    flags: Vec<u8>,
-    style_facts: Vec<u16>,
-    pseudo_origins: Vec<u32>,
-    /// `None` until an entry of the fragment, or of one inside it, is painted.
-    base_head: Vec<u32>,
     frame_nodes: Vec<FrameNode>,
 }
 
@@ -510,40 +541,40 @@ fn dense_slot<T: Clone + Default>(vec: &mut Vec<T>, index: usize) -> &mut T {
 }
 
 impl FragmentState {
-    fn clear(&mut self) {
-        self.origins.clear();
-        self.origin_set.clear();
-        self.clip_info.clear();
+    fn begin(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.clear();
+            self.epoch = 1;
+        }
         self.clip_infos.clear();
-        self.legacy_states.clear();
         self.legacy_rects.clear();
-        self.clip_parent.clear();
-        self.flags.clear();
-        self.style_facts.clear();
-        self.pseudo_origins.clear();
-        self.base_head.clear();
         self.frame_nodes.clear();
     }
 
-    fn reserve(&mut self, fragments: usize) {
-        self.origins.reserve(fragments);
-        self.origin_set.reserve(fragments.div_ceil(64));
-        self.clip_info.reserve(fragments);
-        self.legacy_states.reserve(fragments);
-        self.clip_parent.reserve(fragments);
-        self.flags.reserve(fragments);
-        self.style_facts.reserve(fragments);
-        self.pseudo_origins.reserve(fragments);
-        self.base_head.reserve(fragments);
+    fn get(&self, id: Piece) -> Option<&FragmentSlot> {
+        let slot = self.slots.get(id.index() as usize)?;
+        (slot.stamp == self.epoch).then_some(slot)
+    }
+
+    fn slot(&mut self, id: Piece) -> &mut FragmentSlot {
+        let index = id.index() as usize;
+        if self.slots.len() <= index {
+            self.slots.resize(index + 1, FragmentSlot::default());
+        }
+        let slot = &mut self.slots[index];
+        if slot.stamp != self.epoch {
+            *slot = FragmentSlot {
+                stamp: self.epoch,
+                ..Default::default()
+            };
+        }
+        slot
     }
 
     fn origin(&self, id: Piece) -> Option<PhysicalPoint> {
-        let index = id.index() as usize;
-        let word = self.origin_set.get(index >> 6).copied().unwrap_or(0);
-        if word & (1u64 << (index & 63)) == 0 {
-            return None;
-        }
-        self.origins.get(index).copied()
+        let slot = self.get(id)?;
+        (slot.flags & ORIGIN_SET != 0).then_some(slot.origin)
     }
 
     fn record_origin(&mut self, id: Piece, origin: PhysicalPoint) {
@@ -553,21 +584,13 @@ impl FragmentState {
     }
 
     fn set_origin(&mut self, id: Piece, origin: PhysicalPoint) {
-        let index = id.index() as usize;
-        *dense_slot(&mut self.origins, index) = origin;
-        let word_index = index >> 6;
-        if self.origin_set.len() <= word_index {
-            self.origin_set.resize(word_index + 1, 0);
-        }
-        self.origin_set[word_index] |= 1u64 << (index & 63);
+        let slot = self.slot(id);
+        slot.origin = origin;
+        slot.flags |= ORIGIN_SET;
     }
 
     fn clip_info(&self, id: Piece) -> Option<ClipInfo> {
-        let slot = self
-            .clip_info
-            .get(id.index() as usize)
-            .copied()
-            .unwrap_or(0);
+        let slot = self.get(id)?.clip_info;
         if slot == 0 {
             return None;
         }
@@ -575,20 +598,16 @@ impl FragmentState {
     }
 
     fn set_clip_info(&mut self, id: Piece, info: ClipInfo) {
-        let index = id.index() as usize;
-        if self.clip_info.get(index).copied().unwrap_or(0) != 0 {
+        if self.get(id).is_some_and(|slot| slot.clip_info != 0) {
             return;
         }
         self.clip_infos.push(info);
         let slot = self.clip_infos.len() as u32;
-        *dense_slot(&mut self.clip_info, index) = slot;
+        self.slot(id).clip_info = slot;
     }
 
     fn legacy_clip_state(&self, id: Piece) -> u8 {
-        self.legacy_states
-            .get(id.index() as usize)
-            .copied()
-            .unwrap_or(LEGACY_UNRESOLVED)
+        self.get(id).map_or(LEGACY_UNRESOLVED, |slot| slot.legacy)
     }
 
     fn legacy_clip_rect(&self, id: Piece) -> Option<PhysicalRect> {
@@ -596,26 +615,25 @@ impl FragmentState {
     }
 
     fn set_legacy_clip(&mut self, id: Piece, rect: Option<PhysicalRect>) {
-        let index = id.index() as usize;
         match rect {
             Some(rect) => {
-                *dense_slot(&mut self.legacy_states, index) = LEGACY_PRESENT;
+                self.slot(id).legacy = LEGACY_PRESENT;
                 self.legacy_rects.insert(id, rect);
             }
-            None => *dense_slot(&mut self.legacy_states, index) = LEGACY_ABSENT,
+            None => self.slot(id).legacy = LEGACY_ABSENT,
         }
     }
 
     fn clip_parent(&self, id: Piece) -> Option<Piece> {
-        self.clip_parent.get(id.index() as usize).copied().flatten()
+        self.get(id).and_then(|slot| slot.clip_parent)
     }
 
     fn set_clip_parent(&mut self, id: Piece, parent: Option<Piece>) {
-        *dense_slot(&mut self.clip_parent, id.index() as usize) = parent;
+        self.slot(id).clip_parent = parent;
     }
 
     fn flags(&self, id: Piece) -> Option<(bool, bool)> {
-        let raw = self.flags.get(id.index() as usize).copied().unwrap_or(0);
+        let raw = self.get(id)?.flags;
         if raw & FLAG_RECORDED == 0 {
             return None;
         }
@@ -624,29 +642,21 @@ impl FragmentState {
 
     fn set_flags(&mut self, id: Piece, flags: (bool, bool)) {
         let raw = FLAG_RECORDED | u8::from(flags.0) | (u8::from(flags.1) << 1);
-        *dense_slot(&mut self.flags, id.index() as usize) = raw;
+        let slot = self.slot(id);
+        slot.flags = (slot.flags & ORIGIN_SET) | raw;
     }
 
     fn style_facts(&self, id: Piece) -> Option<u16> {
-        let raw = self
-            .style_facts
-            .get(id.index() as usize)
-            .copied()
-            .unwrap_or(0);
+        let raw = self.get(id)?.style_facts;
         (raw != 0).then_some(raw)
     }
 
     fn set_style_facts(&mut self, id: Piece, facts: u16) {
-        *dense_slot(&mut self.style_facts, id.index() as usize) = facts;
+        self.slot(id).style_facts = facts;
     }
 
     fn pseudo_origin(&self, id: Piece) -> Option<Option<NodeId>> {
-        let raw = self
-            .pseudo_origins
-            .get(id.index() as usize)
-            .copied()
-            .unwrap_or(PSEUDO_UNKNOWN);
-        match raw {
+        match self.get(id)?.pseudo_origin {
             PSEUDO_UNKNOWN => None,
             PSEUDO_NONE => Some(None),
             raw => Some(NodeId::from_raw(raw)),
@@ -658,16 +668,11 @@ impl FragmentState {
             Some(node) => node.raw(),
             None => PSEUDO_NONE,
         };
-        *dense_slot(&mut self.pseudo_origins, id.index() as usize) = raw;
+        self.slot(id).pseudo_origin = raw;
     }
 
     fn base_head(&self, id: Piece) -> Option<FrameHead> {
-        let raw = self
-            .base_head
-            .get(id.index() as usize)
-            .copied()
-            .unwrap_or(BASE_UNKNOWN);
-        match raw {
+        match self.get(id)?.base_head {
             BASE_UNKNOWN => None,
             BASE_NONE => Some(None),
             index => Some(Some(index - BASE_FIRST)),
@@ -679,7 +684,7 @@ impl FragmentState {
             None => BASE_NONE,
             Some(index) => index.saturating_add(BASE_FIRST),
         };
-        *dense_slot(&mut self.base_head, id.index() as usize) = raw;
+        self.slot(id).base_head = raw;
     }
 
     fn head_without_own_effect(&self, head: Option<u32>, id: Piece) -> Option<u32> {
@@ -1384,28 +1389,23 @@ impl<'a> PlanBuilder<'a> {
             .as_ref()
             .and_then(|cache| cache.index.as_ref())
             .and_then(|index| index.parents.get(&parent_id));
-        let top = self.viewport_clip.y - parent_origin.y - CHILD_BAND_SLACK;
+        // Spans are relative to the parent's layout y; its scroll shifts the painted children.
+        let top =
+            self.viewport_clip.y - parent_origin.y + template.parent_scroll.y - CHILD_BAND_SLACK;
         let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
+        let push = |id: Piece, pending: &mut Vec<PendingFragment>| {
+            let mut item = template;
+            item.id = id;
+            item.siblings_pushed = true;
+            pending.push(item);
+        };
         if let Some(index) = index {
-            if let Some((lo, hi)) = index.range(top, bottom) {
-                for slot in (lo..=hi).rev() {
-                    let mut item = template;
-                    item.id = index.spans[slot].0;
-                    item.siblings_pushed = true;
-                    pending.push(item);
-                }
-            }
+            index.visit_rev(top, bottom, |id| push(id, pending));
             return;
         }
         if let Some(index) = self.view.child_index().get(FragmentId::from(parent_id)) {
-            if let Some((lo, hi)) = index.range(top, bottom) {
-                for slot in (lo..=hi).rev() {
-                    let mut item = template;
-                    item.id = self.view.piece(index.spans[slot].0);
-                    item.siblings_pushed = true;
-                    pending.push(item);
-                }
-            }
+            let view = self.view;
+            index.visit_rev(top, bottom, |id| push(view.piece(id), pending));
             return;
         }
         let mut item = template;
