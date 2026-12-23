@@ -223,17 +223,15 @@ fn sibling_of(doc: &HtmlDocument, nid: NodeId, next: bool) -> Option<Option<Node
     let parent = node.parent_id()?;
     let parent = doc.get_node(parent)?;
     let children = parent.children();
-    let index = children.position(nid)?;
+    // `child_index` remembers positions, so walking all siblings does not search the list again
+    // for each one.
+    let index = node.child_index()?;
     let sibling = if next {
-        children.iter().nth(index + 1)
+        index.checked_add(1)
     } else {
-        let mut found = None;
-        for child in children.iter().take(index) {
-            found = Some(child);
-        }
-        found
+        index.checked_sub(1)
     };
-    Some(sibling)
+    Some(sibling.and_then(|sibling| children.get(sibling)))
 }
 
 impl crate::js::wind_dom_fastpath::FastPathSource for DomSource {
