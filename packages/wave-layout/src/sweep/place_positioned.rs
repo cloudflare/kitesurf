@@ -496,6 +496,8 @@ impl Sweep<'_, '_> {
             return Some(OofStaticPosition {
                 x: stored.x + offset.0,
                 y: stored.y + offset.1,
+                x_center: stored.x_center.map(|x| x + offset.0),
+                y_center: stored.y_center.map(|y| y + offset.1),
                 ..stored
             });
         }
@@ -522,6 +524,8 @@ impl Sweep<'_, '_> {
         Some(OofStaticPosition {
             x: local.x + offset.0,
             y: local.y + offset.1,
+            x_center: local.x_center.map(|x| x + offset.0),
+            y_center: local.y_center.map(|y| y + offset.1),
             ..local
         })
     }
