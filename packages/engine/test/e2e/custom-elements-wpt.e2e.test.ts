@@ -228,6 +228,7 @@ test("valid and forbidden custom element names match HTML 4.13.3", async ({ page
             "missing-glyph",
           ];
 
+          const plainProto = Object.getPrototypeOf(document.createElement("section"));
           const validResults = [];
           for (const name of valid) {
             const created = document.createElement(name);
@@ -241,9 +242,15 @@ test("valid and forbidden custom element names match HTML 4.13.3", async ({ page
             const resolved = (await customElements.whenDefined(name)) === ctor;
             validResults.push({
               name,
-              createdProto: Object.getPrototypeOf(created) === HTMLElement.prototype,
+              createdProto:
+                Object.getPrototypeOf(created) === plainProto &&
+                created instanceof HTMLElement &&
+                !(created instanceof HTMLUnknownElement),
               parsedLocalName: parsed?.localName === name,
-              parsedProto: Object.getPrototypeOf(parsed) === HTMLElement.prototype,
+              parsedProto:
+                Object.getPrototypeOf(parsed) === plainProto &&
+                parsed instanceof HTMLElement &&
+                !(parsed instanceof HTMLUnknownElement),
               shadowOk,
               resolved,
             });
