@@ -195,10 +195,7 @@ impl Parser<'_> {
             self.has_direct_eval = true;
         }
         if self.mark_immediate_callee(callee) {
-            for offset in 0..args.len {
-                let arg = self.arena.expr_items(args)[offset as usize];
-                self.mark_immediate_callee(arg);
-            }
+            self.mark_immediate_args(args);
         }
         let start = self.arena.expr(callee).span.start;
         let callee = self.method_callee(callee);

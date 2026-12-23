@@ -82,6 +82,14 @@ fn immediate_callees_are_marked() {
         "(function(){})();",
         "!function(){}();",
         "new (function(){})()",
+        "(function(){}).call(null)",
+        "(function(){}.call(null))",
+        "(function(){}).apply(null, [])",
+        "(function(){}).bind(null)()",
+        "(0, function(){})()",
+        "(0, function(){}).call(null)",
+        "(() => 1).call(null)",
+        "new (0, function(){})()",
     ] {
         let (program, _atoms) = parse_program(source, false).expect("parse");
         let func = program
@@ -89,13 +97,35 @@ fn immediate_callees_are_marked() {
             .functions
             .iter()
             .find(|func| !func.is_arrow)
-            .expect("function");
+            .unwrap_or_else(|| program.arena.functions.first().expect("function"));
         assert!(func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
     }
-    let (program, _) = parse_program("var f = function(){}", false).expect("parse");
-    let func = program.arena.functions.first().expect("function");
-    assert!(!func.lazy.has(LazyBits::IMMEDIATE));
-    let (program, _) = parse_program("(function(){}.call(null))", false).expect("parse");
+    for source in [
+        "var f = function(){}",
+        "(function(){}).toString()",
+        "(function(){}).bind(null)",
+        "(function(){}).call",
+    ] {
+        let (program, _) = parse_program(source, false).expect("parse");
+        let func = program.arena.functions.first().expect("function");
+        assert!(!func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
+    }
+}
+
+#[test]
+fn immediate_wrapper_marks_factory_arguments_only_for_literal_callees() {
+    for source in [
+        "(function(r, f){ return f() }).call(this, this, function(){ return 1 })",
+        "(function(r, f){ return f() }).bind(this, this, function(){ return 1 })()",
+    ] {
+        let (program, _atoms) = parse_program(source, false).expect("parse");
+        assert_eq!(program.arena.functions.len(), 2, "source {source}");
+        for func in &program.arena.functions {
+            assert!(func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
+        }
+    }
+    let (program, _atoms) =
+        parse_program("foo.bind(this)(function(){ return 1 })", false).expect("parse");
     let func = program.arena.functions.first().expect("function");
     assert!(!func.lazy.has(LazyBits::IMMEDIATE));
 }
