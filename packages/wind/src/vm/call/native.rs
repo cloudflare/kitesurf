@@ -340,13 +340,23 @@ impl Operands {
     #[inline(always)]
     fn read(vm: &Vm, site: CallSite) -> Self {
         let count = usize::from(site.argc);
-        let first = site.window() + 1;
-        let given = vm.regs.get(first..=first + count).unwrap_or_default();
-        let value = |index: usize| given.get(index).copied().unwrap_or_default();
+        let base = site.window() + 1;
+        let rest = vm.regs.get(base..).unwrap_or_default();
+        let this = rest.first().copied().unwrap_or_default();
+        let first = if count >= 1 {
+            rest.get(1).copied().unwrap_or_default()
+        } else {
+            Value::UNDEFINED
+        };
+        let second = if count >= 2 {
+            rest.get(2).copied().unwrap_or_default()
+        } else {
+            Value::UNDEFINED
+        };
         Self {
-            this: value(0),
-            first: value(1),
-            second: value(2),
+            this,
+            first,
+            second,
             count,
         }
     }
@@ -672,7 +682,7 @@ fn answer(
         Shortcut::HAS_OWN => {
             plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
         }
-        Shortcut::IS_ARRAY => is_array(vm, first).unwrap_or(Value::EMPTY),
+        Shortcut::IS_ARRAY => is_array(vm, first),
         Shortcut::PUSH if count == 1 => {
             let array = miss!(this.as_object());
             push_array_element(vm, array, first).map_or(Value::EMPTY, Value::from_u32)
@@ -692,11 +702,11 @@ fn answer(
         Shortcut::JOIN => join::join_plain(vm, this, first).unwrap_or(Value::EMPTY),
         Shortcut::MAP_GET => {
             let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            keyed::map_get_value(vm, map, first)
+            keyed::map_get(vm, map, first)
         }
         Shortcut::MAP_HAS => {
             let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            bool_value(keyed::map_has_key(vm, map, first))
+            bool_value(keyed::map_has(vm, map, first))
         }
         Shortcut::MAP_SET => {
             let map = miss!(payload_of(vm, this, ObjectKind::Map));
@@ -705,7 +715,7 @@ fn answer(
         }
         Shortcut::SET_HAS => {
             let set = miss!(payload_of(vm, this, ObjectKind::Set));
-            bool_value(keyed::set_has_key(vm, set, first))
+            bool_value(keyed::set_has(vm, set, first))
         }
         Shortcut::SET_ADD => {
             let set = miss!(payload_of(vm, this, ObjectKind::Set));
@@ -833,6 +843,7 @@ fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
 
 /// Searches a whole array, for calls that name no position. It stops at a hole, where only the
 /// prototypes know the value, and leaves that and a used up budget to the function.
+#[inline(never)]
 fn search(vm: &mut Vm, array: Value, wanted: Value, mode: IndexEqMode) -> Option<Option<u32>> {
     let header = vm.heap.header(array.as_object()?);
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
@@ -866,17 +877,18 @@ fn search(vm: &mut Vm, array: Value, wanted: Value, mode: IndexEqMode) -> Option
 mod date_string;
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
-/// Both can also throw.
-fn is_array(vm: &Vm, value: Value) -> Option<Value> {
+/// Both can also throw, which `Value::EMPTY` leaves to the function itself.
+#[inline(never)]
+fn is_array(vm: &Vm, value: Value) -> Value {
     let Some(id) = value.as_object() else {
-        return Some(Value::FALSE);
+        return Value::FALSE;
     };
     let header = vm.heap.header(id);
     let elsewhere = matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host);
     if elsewhere || header.shape == ShapeId::PROXY {
-        return None;
+        return Value::EMPTY;
     }
-    Some(bool_value(header.kind == ObjectKind::Array))
+    bool_value(header.kind == ObjectKind::Array)
 }
 
 #[inline(always)]

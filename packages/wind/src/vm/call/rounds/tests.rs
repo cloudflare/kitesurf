@@ -816,3 +816,84 @@ fn rewound_rounds_stay_exact_across_tier_up_boundary() {
         "8822100|8822100|4150|2100",
     )]);
 }
+
+#[test]
+fn in_loop_round_step_handles_predicates_fallbacks_and_closures() {
+    check(&[(
+        "(() => {
+            const nums = [1, 2, 3, 4, 5];
+            const foundIdx = nums.findIndex((v) => v === 4);
+            const missIdx = nums.findIndex((v) => v === 9);
+            const foundVal = nums.find((v) => v === 3);
+            const truthy = nums.findIndex((v) => (v === 2 ? 'yes' : 0));
+            const everyOk = nums.every((v) => v > 0);
+            const everyStop = nums.every((v) => v < 3);
+            const someStop = nums.some((v) => v === 4);
+            const filtered = nums.filter((v) => v % 2 === 1).join(',');
+            const mapped = nums.map((v) => v * 2).join(',');
+            const reduced = nums.reduce((a, v) => a + v, 10);
+            const extra = nums.findIndex((a, b, c, d) => d !== undefined || a === 5);
+            const fns = [];
+            nums.forEach((v) => { let x = v; fns.push(() => x); });
+            const closed = fns.map((f) => f()).join(',');
+            const holed = [1, , 3];
+            const holeSeen = [];
+            const holeIdx = holed.findIndex((v) => { holeSeen.push(String(v)); return v === 3; });
+            return [
+                foundIdx, missIdx, foundVal, truthy, everyOk, everyStop, someStop,
+                filtered, mapped, reduced, extra, closed, holeIdx, holeSeen.join(','),
+            ].join('|');
+        })()",
+        "3|-1|3|1|true|false|true|1,3,5|2,4,6,8,10|25|4|1,2,3,4,5|2|1,undefined,3",
+    )]);
+}
+
+#[test]
+fn in_loop_round_step_handles_throws_and_array_mutations() {
+    check(&[(
+        "(() => {
+            const out = [];
+            const a = [1, 2, 3, 4];
+            let caught = '';
+            try {
+                a.findIndex((v) => {
+                    if (v === 3) throw new RangeError('boom');
+                    return false;
+                });
+            } catch (e) {
+                caught = e.name + ':' + e.message;
+            }
+            out.push(caught);
+            const b = [1, 2, 3, 4], bSeen = [];
+            const bRes = b.findIndex((v, i) => {
+                bSeen.push(v);
+                if (i === 1) { b.length = 1; b[2] = 99; }
+                return v === 99;
+            });
+            out.push(bRes + ':' + bSeen.join(','));
+            const c = [1, 2, 3, 4], cSeen = [];
+            const cRes = c.map((v, i) => {
+                cSeen.push(v);
+                if (i === 1) { delete c[2]; c[3] = 40; }
+                return v * 10;
+            });
+            out.push((2 in cRes) + ':' + cRes.join(',') + ':' + cSeen.join(','));
+            const d = [1, 2, 3, 4];
+            const dRes = d.find((v, i) => {
+                if (i === 0) d[1] = 2.5;
+                if (i === 1) d[2] = 'str';
+                return v === 'str';
+            });
+            out.push(dRes);
+            const e = [1, 2, 3, 4];
+            const eRes = e.filter((v, i) => {
+                if (i === 0) e.push(5);
+                if (i === 1) e.pop();
+                return v % 2 === 1;
+            });
+            out.push(eRes.join(','));
+            return out.join('|');
+        })()",
+        "RangeError:boom|2:1,2,99|false:10,20,,400:1,2,40|str|1,3",
+    )]);
+}
