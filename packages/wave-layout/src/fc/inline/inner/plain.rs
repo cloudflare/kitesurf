@@ -66,6 +66,9 @@ pub(crate) struct Lines {
     pub(crate) last: (f32, f32),
     /// The lines stay the same in this range of widths.
     pub(crate) widths: [f32; 2],
+    /// Overflow of the lines relative to the content box of their block.
+    pub(crate) scroll: PhysicalRect,
+    pub(crate) ink: PhysicalRect,
 }
 
 /// Where the line breaker put an out-of-flow box of a paragraph, in the border box of its block.
@@ -499,6 +502,8 @@ impl<'t> LineFinder<'t> {
             first: (f32::NAN, f32::NAN),
             last: (f32::NAN, f32::NAN),
             widths: [inline, inline],
+            scroll: PhysicalRect::default(),
+            ink: PhysicalRect::default(),
         };
         for plan in s.plans.iter().filter(|plan| plan.visible && !plan.hidden) {
             lines.height = lines.height.max(plan.block + plan.height);
@@ -511,6 +516,9 @@ impl<'t> LineFinder<'t> {
         if let Some(layout) = atomics {
             atomic::place_atomics(&mut ctx, &mut s, style, layout, &atomic_nodes);
         }
+        let overflow = lines_overflow(&s.plans, style, inline);
+        lines.scroll = overflow.scroll;
+        lines.ink = overflow.ink;
         self.scratch = Some(s);
         lines
     }

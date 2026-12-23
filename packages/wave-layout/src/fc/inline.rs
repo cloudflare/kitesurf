@@ -551,7 +551,7 @@ impl Item {
 #[derive(Clone, Copy)]
 struct Edges { padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, logical: LogicalEdges, border_logical: LogicalEdges, margin_logical: LogicalEdges }
 #[derive(Clone, Copy)]
-struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, tail_first_end: f32, start_pad: f32, visible: bool, wrapped: bool, truncated: bool, hidden: bool, tail_split: bool, base_rtl: bool, bottom_gap: f32, own_extents: (f32, f32) }
+pub(crate) struct Plan { start: usize, end: usize, block: f32, height: f32, ascent: f32, descent: f32, band: (f32, f32), indent: f32, used: f32, trailing: f32, tail_first_end: f32, start_pad: f32, visible: bool, wrapped: bool, truncated: bool, hidden: bool, tail_split: bool, base_rtl: bool, bottom_gap: f32, own_extents: (f32, f32) }
 #[derive(Clone, Copy)]
 enum Visual { Text(usize, usize), Edge(usize), Atomic(usize) }
 #[derive(Clone, Copy)]
@@ -4690,6 +4690,39 @@ fn extend_scroll_for_plan(scroll: &mut PhysicalSize, plan: Plan, style: &BoxStyl
     let rect = logical_rect(origin, block, used, line_height, container, style.writing_mode, line_direction);
     scroll.width = scroll.width.max(rect.x + rect.width);
     scroll.height = scroll.height.max(rect.y + rect.height);
+}
+
+/// Overflow of one line, relative to the content box of its block.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LineOverflow {
+    pub(crate) scroll: PhysicalRect,
+    pub(crate) ink: PhysicalRect,
+}
+
+pub(crate) fn plan_overflow(style: &BoxStyle, inline: f32, plan: Plan) -> LineOverflow {
+    let container = PhysicalSize { width: inline, height: 0.0 };
+    let direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
+    let origin = plan.band.0 + plan.indent + align(style, plan);
+    let used = (plan.used - plan.trailing).max(0.0);
+    LineOverflow {
+        scroll: logical_rect(origin, plan.block, used, plan.height, container, style.writing_mode, direction),
+        ink: logical_rect(plan.band.0, plan.block, plan.band.1 - plan.band.0, plan.height, container, style.writing_mode, direction),
+    }
+}
+
+pub(crate) fn lines_overflow(plans: &[Plan], style: &BoxStyle, inline: f32) -> LineOverflow {
+    let mut scroll: Option<PhysicalRect> = None;
+    let mut ink: Option<PhysicalRect> = None;
+    for plan in plans {
+        if plan.hidden { continue; }
+        let one = plan_overflow(style, inline, *plan);
+        scroll = Some(scroll.map_or(one.scroll, |a| union_rect(a, one.scroll)));
+        if plan.visible {
+            ink = Some(ink.map_or(one.ink, |a| union_rect(a, one.ink)));
+        }
+    }
+    let zero = PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    LineOverflow { scroll: scroll.unwrap_or(zero), ink: ink.unwrap_or(zero) }
 }
 
 #[derive(Clone, Copy)]

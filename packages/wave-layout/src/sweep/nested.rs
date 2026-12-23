@@ -37,7 +37,9 @@ use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, LengthPct, Trac
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{BlockRecord, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD};
+use crate::sweep::record::{
+    BlockRecord, ParagraphOverflow, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD,
+};
 use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
 
@@ -53,6 +55,7 @@ struct Replaced {
 pub(in crate::sweep) struct Mark {
     block: u32,
     paragraph: u32,
+    paragraph_overflows: usize,
     atomics: usize,
     atomic_ranges: usize,
     exclusions: usize,
@@ -103,6 +106,7 @@ impl Records {
         Mark {
             block: self.blocks.len(),
             paragraph: self.paragraphs.len(),
+            paragraph_overflows: self.paragraph_overflows.len(),
             atomics: self.atomics.len(),
             atomic_ranges: self.atomic_ranges.len(),
             exclusions: self.exclusions.len(),
@@ -114,6 +118,7 @@ impl Records {
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
         self.blocks.truncate(mark.block);
         self.paragraphs.truncate(mark.paragraph);
+        self.paragraph_overflows.truncate(mark.paragraph_overflows);
         self.atomics.truncate(mark.atomics);
         self.atomic_ranges.truncate(mark.atomic_ranges);
         self.exclusions.truncate(mark.exclusions);
@@ -511,6 +516,7 @@ pub(in crate::sweep) struct Work<'a> {
 struct Sorted {
     blocks: Vec<BlockRecord>,
     paragraphs: Vec<ParagraphRecord>,
+    paragraph_overflows: Vec<ParagraphOverflow>,
     atomics: Vec<AtomicSpec>,
     atomic_ranges: Vec<AtomicRange>,
     exclusions: Vec<FloatExclusion>,
@@ -563,6 +569,17 @@ impl Records {
             text.block = shift(text.block);
             sorted.paragraphs.push(text);
             let paragraph = paragraph_base + (index - item.start.paragraph);
+            let at = self
+                .paragraph_overflows
+                .partition_point(|overflow| overflow.paragraph < index);
+            for overflow in self.paragraph_overflows.get(at..).unwrap_or_default() {
+                if overflow.paragraph != index {
+                    break;
+                }
+                let mut copy = *overflow;
+                copy.paragraph = paragraph;
+                sorted.paragraph_overflows.push(copy);
+            }
             copy_ranges(
                 &self.atomic_ranges,
                 &self.atomics,
@@ -615,6 +632,7 @@ impl Records {
         }
         sorted.blocks.clear();
         sorted.paragraphs.clear();
+        sorted.paragraph_overflows.clear();
         sorted.atomics.clear();
         sorted.atomic_ranges.clear();
         sorted.exclusions.clear();
@@ -642,6 +660,8 @@ impl Records {
         for text in sorted.paragraphs.drain(..) {
             self.paragraphs.push(text);
         }
+        self.paragraph_overflows
+            .append(&mut sorted.paragraph_overflows);
         self.atomics.append(&mut sorted.atomics);
         self.atomic_ranges.append(&mut sorted.atomic_ranges);
         self.exclusions.append(&mut sorted.exclusions);

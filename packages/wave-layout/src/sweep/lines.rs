@@ -17,6 +17,7 @@ use super::walk::Records;
 use crate::context::ExclusionSpace;
 use crate::fc::inline::LineFinder;
 use crate::fragment::{FragmentGlyph, LineItem};
+use crate::geometry::{PhysicalRect, PhysicalSize};
 
 /// Why a paragraph has no lines in the buffer.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -184,6 +185,8 @@ struct Entry {
     line_start: u32,
     line_len: u32,
     refusal: Refusal,
+    scroll: PhysicalSize,
+    ink: PhysicalRect,
 }
 
 /// The lines of a band of paragraphs, in one buffer. Dropping it drops all of them.
@@ -440,6 +443,8 @@ impl Band {
             line_start,
             line_len: shaped.lines.len() as u32,
             refusal: Refusal::None,
+            scroll: shaped.scroll,
+            ink: shaped.ink,
         }
     }
 
@@ -476,6 +481,14 @@ impl Band {
         self.lines
             .get(line as usize)
             .map_or(0, |line| line.run_start)
+    }
+
+    /// What the lines of one paragraph add to its block's scroll and ink overflow.
+    pub(super) fn extent(&self, paragraph: u32) -> Option<(PhysicalSize, PhysicalRect)> {
+        let entry = paragraph
+            .checked_sub(self.first)
+            .and_then(|index| self.entries.get(index as usize))?;
+        (entry.refusal == Refusal::None).then_some((entry.scroll, entry.ink))
     }
 
     /// The lines of one paragraph, empty when it is not in this band or was refused.

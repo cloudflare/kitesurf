@@ -596,6 +596,8 @@ impl Sweep<'_, '_> {
             last_ascent: lines.last.1,
             widths: lines.widths,
         });
+        self.records
+            .note_paragraph_overflow(paragraph, lines.scroll, lines.ink, width, lines.height);
         if !atomics.is_empty() {
             let start = self.records.atomics.len() as u32;
             self.records

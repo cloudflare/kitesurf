@@ -18,7 +18,8 @@ use super::record::{
 use super::styles::Styles;
 use super::walk::Records;
 use crate::fc::block::resolve_edges;
-use crate::fragment::inset_rect;
+use crate::fragment::{inset_rect, FragmentTree};
+use crate::FragmentId;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
@@ -227,6 +228,30 @@ impl<'a> ReadStyles<'a> {
         }
         Some(&self.styles.get(id).style)
     }
+
+    pub(super) fn style_index(&self, record: u32) -> Option<usize> {
+        let id = *self.ids.get(record as usize)?;
+        if id == u32::MAX {
+            return None;
+        }
+        Some(if id & EXTRA != 0 {
+            self.styles.len() + (id & !EXTRA) as usize
+        } else {
+            id as usize
+        })
+    }
+
+    pub(super) fn style_count(&self) -> usize {
+        self.styles.len() + self.extra.len()
+    }
+
+    pub(super) fn style_at(&self, index: usize) -> Option<&BoxStyle> {
+        if index < self.styles.len() {
+            Some(&self.styles.get(index as u32).style)
+        } else {
+            self.extra.get(index - self.styles.len())
+        }
+    }
 }
 
 fn text_style(base: &BoxStyle) -> BoxStyle {
@@ -246,6 +271,7 @@ pub(crate) struct RecordView<'a> {
     styles: &'a ReadStyles<'a>,
     records: &'a Records,
     index: &'a NodeIndex,
+    fragments: Option<&'a FragmentTree>,
 }
 
 impl<'a> RecordView<'a> {
@@ -254,13 +280,29 @@ impl<'a> RecordView<'a> {
         styles: &'a ReadStyles<'a>,
         records: &'a Records,
         index: &'a NodeIndex,
+        fragments: Option<&'a FragmentTree>,
     ) -> Self {
         Self {
             doc,
             styles,
             records,
             index,
+            fragments,
         }
+    }
+
+    pub(crate) fn old_fragments(&self) -> Option<&'a FragmentTree> {
+        self.fragments
+    }
+
+    pub(crate) fn old_fragment(&self, piece: RecordPiece) -> Option<FragmentId> {
+        let node = self.block(piece)?.node;
+        let fragments = self.fragments?;
+        fragments
+            .fragments_for_node(node)
+            .first()
+            .copied()
+            .or_else(|| fragments.inline_fragment_for_node(node))
     }
 
     pub(super) fn block(&self, piece: RecordPiece) -> Option<&'a BlockRecord> {
@@ -269,6 +311,18 @@ impl<'a> RecordView<'a> {
 
     pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
         self.styles.style(record)
+    }
+
+    pub(super) fn style_index(&self, record: u32) -> Option<usize> {
+        self.styles.style_index(record)
+    }
+
+    pub(super) fn style_count(&self) -> usize {
+        self.styles.style_count()
+    }
+
+    pub(super) fn style_at(&self, index: usize) -> Option<&BoxStyle> {
+        self.styles.style_at(index)
     }
 
     pub(crate) fn first_piece(&self, node: NodeId) -> Option<RecordPiece> {
