@@ -426,6 +426,10 @@ export function fontLoaderMode(): "full" | "pixelFree" | "lazy" {
   return fontMode ?? "full";
 }
 
+export function coreStripsAuthorFonts(): boolean {
+  return fontMode === "lazy" && coreFlippedToLazy;
+}
+
 function withCoreLazyCall<T>(run: () => T): T {
   if (coreFlippedToLazy) return run();
   let toggled = false;

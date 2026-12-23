@@ -40,7 +40,12 @@ import {
 import { wbaHeadersFor, type WbaEnv } from "./web-bot-auth.ts";
 import { directExternalFetch, type ExternalOutbound } from "./external-outbound.ts";
 import { looksLikeSvg, sniffImageDims } from "./image-dims.ts";
-import { MAX_ENTRY_BYTES, putAuthorFont, putOpaqueImage } from "./resource-store.ts";
+import {
+  getFontBytesForPage,
+  MAX_ENTRY_BYTES,
+  putAuthorFont,
+  putOpaqueImage,
+} from "./resource-store.ts";
 import { MAX_SHAPED_FONT_BYTES, shapeFontBytes } from "./font-shaping.ts";
 import { engineIsolateId, isForeignIsolate } from "./isolate-id.ts";
 import { readCapped, readCappedBudgeted, withDeadline } from "../read-capped.ts";
@@ -58,6 +63,8 @@ const RESOURCE_KEY_HEADER = "x-kitesurf-resource-key";
 const IMAGE_WIDTH_HEADER = "x-kitesurf-image-width";
 const IMAGE_HEIGHT_HEADER = "x-kitesurf-image-height";
 const FONT_KEY_HEADER = "x-kitesurf-font-key";
+const KEEP_FONT_KEY_HEADER = "x-kitesurf-font-store";
+const STORED_FONT_PATH_PREFIX = "/__stored/";
 
 function stripKitesurfHeaders(headers: Record<string, string>): void {
   for (const name of Object.keys(headers)) {
@@ -503,6 +510,36 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     });
   }
 
+  private static fetchStoredFont(
+    props: OutboundProps | undefined,
+    parsedUrl: URL,
+    request: Request,
+  ): Response {
+    const notFound = (): Response => new Response(null, { status: 404 });
+    if (!props) return notFound();
+    const connectionId = props.connectionId ?? "";
+    const targetId = props.mainFrameId ?? "";
+    const headerOrigin = request.headers.get("x-kitesurf-page-origin") ?? "";
+    // Match fetchPolicy: "null" may only narrow a sealed origin to opaque.
+    const pageOrigin = headerOrigin === "null" ? "" : (props.pageOrigin ?? "");
+    if (!connectionId || !targetId || !pageOrigin || pageOrigin === "null") {
+      return notFound();
+    }
+    const keyText = parsedUrl.pathname.slice(STORED_FONT_PATH_PREFIX.length);
+    if (!/^[0-9]+$/.test(keyText)) return notFound();
+    let bytes: Uint8Array | null = null;
+    try {
+      bytes = getFontBytesForPage(BigInt(keyText), connectionId, targetId, pageOrigin);
+    } catch {
+      return notFound();
+    }
+    if (!bytes || bytes.byteLength === 0) return notFound();
+    // Slice before returning so transferring the response body cannot detach the stored buffer.
+    return new Response(bytes.slice(), {
+      headers: { "content-type": "application/octet-stream" },
+    });
+  }
+
   /**
    * Applies page-origin, cookie, CORS, interception, tracker, and egress rules to one request.
    * Policy blocks return responses; upstream fetch or interception failures can reject the call.
@@ -517,6 +554,9 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       parsedUrl = new URL(request.url);
     } catch {}
     if (parsedUrl && parsedUrl.hostname === ASSET_SENTINEL_HOST) {
+      if (parsedUrl.pathname.startsWith(STORED_FONT_PATH_PREFIX)) {
+        return SandboxOutbound.fetchStoredFont(props, parsedUrl, request);
+      }
       return SandboxOutbound.fetchAsset(env, parsedUrl);
     }
     if (request.signal.aborted) {
@@ -1226,11 +1266,13 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       }
       const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
       const headers = new Headers(exposeHeaders(out.headers));
-      // A loopback call may reach a replacement isolate with a separate resource store.
-      // Its font keys cannot be resolved by the creating isolate's renderer, so only
-      // publish a key when this is the creating isolate.
-      if (!shapeFont && !foreignIsolate) {
-        const key = putAuthorFont(bytes, connectionId, props?.mainFrameId ?? "");
+      headers.delete(FONT_KEY_HEADER);
+      const keepFontKey = request.headers.get(KEEP_FONT_KEY_HEADER) === "1";
+      const storedOrigin = opaqueOrigin ? "" : pageOrigin;
+      // Only lazy-stripping sessions read author fonts from the host store; full mode keeps them in
+      // core, and loopback calls to another isolate cannot resolve keys in this store.
+      if (!shapeFont && !foreignIsolate && keepFontKey) {
+        const key = putAuthorFont(bytes, connectionId, props?.mainFrameId ?? "", storedOrigin);
         if (key !== null) headers.set(FONT_KEY_HEADER, key.toString());
       }
       if (!shapeFont) return rebuild(bytes, headers);
