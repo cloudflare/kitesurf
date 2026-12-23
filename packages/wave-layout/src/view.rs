@@ -149,11 +149,6 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
-    pub fn pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + 'a {
-        self.own_pieces(node).chain(self.inline_pieces(node))
-    }
-
-    #[inline]
     pub fn first_piece(self, node: NodeId) -> Option<Piece> {
         self.own_pieces(node)
             .next()

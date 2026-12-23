@@ -361,12 +361,12 @@ pub(super) fn fragment_document_affine(
         }
         current = view.parent(id);
         if let Some(parent_id) = current {
-            if view.border_box(parent_id).is_some() {
-                if (view.clips_overflow(parent_id) || root == Some(parent_id)) && !fixed_below {
-                    let offset = view.scroll_offset_in(scroll, parent_id);
-                    affine =
-                        Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
-                }
+            if view.border_box(parent_id).is_some()
+                && (view.clips_overflow(parent_id) || root == Some(parent_id))
+                && !fixed_below
+            {
+                let offset = view.scroll_offset_in(scroll, parent_id);
+                affine = Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
             }
         }
     }
