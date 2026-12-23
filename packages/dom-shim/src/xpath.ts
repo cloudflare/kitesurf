@@ -5,6 +5,7 @@
 // Evaluates XPath expressions over shim DOM wrappers and exposes the result interfaces.
 
 import type * as Idl from "./idl/types.generated.js";
+import { childNodesForWalk, NodeBase } from "./node-base.js";
 import { getInternalState } from "./internal-state.js";
 import { asciiLowercase } from "./util/strings.js";
 import { reportException } from "./events/dispatch.js";
@@ -609,12 +610,6 @@ function firstChild(n: XNode): XNode | null | undefined {
   return c ?? null;
 }
 
-function lastChild(n: XNode): XNode | null | undefined {
-  let c = isAttr(n) ? null : n.lastChild;
-  while (c && !inModel(c)) c = c.previousSibling;
-  return c ?? null;
-}
-
 function nextSibling(n: XNode): XNode | null | undefined {
   let c = isAttr(n) ? null : n.nextSibling;
   while (c && !inModel(c)) c = c.nextSibling;
@@ -627,17 +622,48 @@ function previousSibling(n: XNode): XNode | null | undefined {
   return c ?? null;
 }
 
+function childrenOf(n: XNode): XNode[] {
+  if (n instanceof NodeBase) {
+    const listed = childNodesForWalk(n);
+    if (listed) {
+      const out: XNode[] = [];
+      for (const c of listed) if (inModel(c)) out.push(c);
+      return out;
+    }
+  }
+  const out: XNode[] = [];
+  for (let c = firstChild(n); c; c = nextSibling(c)) out.push(c);
+  return out;
+}
+
 function descendants(n: XNode, out: XNode[]): void {
-  for (let c = firstChild(n); c; c = nextSibling(c)) {
+  const stack = childrenOf(n).reverse();
+  while (stack.length > 0) {
+    const c = stack.pop();
+    if (!c) break;
     out.push(c);
-    descendants(c, out);
+    const kids = childrenOf(c);
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const kid = kids[i];
+      if (kid) stack.push(kid);
+    }
   }
 }
 
 function descendantsReversed(n: XNode, out: XNode[]): void {
-  for (let c = lastChild(n); c; c = previousSibling(c)) {
-    descendantsReversed(c, out);
-    out.push(c);
+  const stack: Array<{ node: XNode; emit: boolean }> = childrenOf(n).map((node) => ({
+    node,
+    emit: false,
+  }));
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+    if (frame.emit) {
+      out.push(frame.node);
+      continue;
+    }
+    stack.push({ node: frame.node, emit: true });
+    for (const child of childrenOf(frame.node)) stack.push({ node: child, emit: false });
   }
 }
 
@@ -667,7 +693,7 @@ function axisNodes(axis: Axis, n: XNode): XNode[] {
       out.push(n);
       break;
     case "child":
-      for (let c = firstChild(n); c; c = nextSibling(c)) out.push(c);
+      for (const c of childrenOf(n)) out.push(c);
       break;
     case "descendant":
       descendants(n, out);
@@ -786,7 +812,7 @@ class Evaluation {
     const visit = (n: XNode): void => {
       order.set(n, k++);
       if (n.nodeType === ELEMENT_NODE) for (const a of attributesOf(n)) order.set(a, k++);
-      for (let c = firstChild(n); c; c = nextSibling(c)) visit(c);
+      for (const c of childrenOf(n)) visit(c);
     };
     visit(this.root);
     this.order = order;
@@ -820,7 +846,7 @@ export function stringValue(n: XNode): string {
       return String(n.textContent ?? "");
     case DOCUMENT_NODE: {
       let s = "";
-      for (let c = firstChild(n); c; c = nextSibling(c)) {
+      for (const c of childrenOf(n)) {
         if (
           c.nodeType === ELEMENT_NODE ||
           c.nodeType === TEXT_NODE ||
@@ -978,7 +1004,10 @@ function idLookup(c: Ctx, ids: string[]): NodeSet {
         wanted.delete(id);
       }
     }
-    for (let k = firstChild(n); k && wanted.size; k = nextSibling(k)) walk(k);
+    for (const k of childrenOf(n)) {
+      if (!wanted.size) break;
+      walk(k);
+    }
   };
   walk(root);
   return c.ev.sort(found);

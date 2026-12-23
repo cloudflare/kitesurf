@@ -278,6 +278,32 @@ function wrapperFrom(ids: Uint32Array, start: number, step: number): NodeBase | 
   return null;
 }
 
+// The child wrappers of a live node for an internal walk, without creating a NodeList.
+// Returns null for documents, detached and parsed nodes, and attributes.
+export function childNodesForWalk(node: NodeBase): NodeBase[] | null {
+  if (
+    !(node instanceof NodeBase) ||
+    !(node._id >= 0) ||
+    node.nodeType === DOCUMENT_NODE ||
+    node.nodeType === ATTRIBUTE_NODE ||
+    parsedHandle(node) !== undefined
+  ) {
+    return null;
+  }
+  const cached = nodeListCache.get(node);
+  if (cached) {
+    const get = nodeListGetters.get(cached);
+    if (get) return get();
+  }
+  const ids = dom.childIds(node._id);
+  const out: NodeBase[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const child = cache.get(ids[i]) || nodeFor(ids[i]);
+    if (child) out.push(child);
+  }
+  return out;
+}
+
 // The live child list of a NodeBase. Elements build it here, not through `childNodes`, so a
 // page that patches that getter cannot change firstChild or sibling reads (as in browsers).
 function ownChildNodes(node: NodeBase): NodeListCls<NodeBase> {
