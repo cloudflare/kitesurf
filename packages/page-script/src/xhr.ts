@@ -80,7 +80,7 @@ function charsetOf(mime: string | null | undefined): string | null {
   return parsed?.parameters.get("charset") ?? null;
 }
 
-export function xhrTextResponse(
+function xhrTextResponse(
   buf: ArrayBuffer,
   responseType: string,
   overrideMime: string | undefined,
@@ -106,9 +106,6 @@ export interface XhrDocumentParseInput {
   essence: string;
   charset: string | null;
   url: string;
-  responseType: string;
-  overrideMimeType: string | undefined;
-  headerMime: string | null;
 }
 
 export type XhrEventHandlerRegistrar = (
@@ -382,9 +379,6 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
         essence,
         charset,
         url: this.responseURL || this._url,
-        responseType: this._responseType,
-        overrideMimeType: this._overrideMimeType,
-        headerMime: this._headerMime(),
       });
     }
 

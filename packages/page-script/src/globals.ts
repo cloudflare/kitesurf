@@ -4,13 +4,14 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
+import { decodeHtmlBytes, isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
 import {
   ks_bridge_buffer_bytes,
   ks_bridge_ever_minted,
+  ks_encoding_name,
   ks_eval_page,
   ks_import,
   ks_is_bridged,
@@ -22,7 +23,7 @@ import {
 import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-baked.ts";
 import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
-import { installXMLHttpRequest, xhrTextResponse } from "./xhr.ts";
+import { installXMLHttpRequest } from "./xhr.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
 import {
@@ -4122,16 +4123,7 @@ export function installGlobals(
     installWorker();
     installXMLHttpRequest({
       defineEventHandlers: defineEventHandlerAttributes,
-      parseDocument({
-        bytes,
-        kind,
-        essence,
-        charset,
-        url,
-        responseType,
-        overrideMimeType,
-        headerMime,
-      }) {
+      parseDocument({ bytes, kind, essence, charset, url }) {
         if (kind === "xml") {
           // Core decodes the bytes and returns nothing for a body that is not well-formed.
           const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
@@ -4147,13 +4139,21 @@ export function installGlobals(
         }
         const DOMParserCtor = ksGlobal.DOMParser;
         if (typeof DOMParserCtor !== "function") return null;
-        const text = xhrTextResponse(bytes, responseType, overrideMimeType, headerMime);
+        const decoded = decodeHtmlBytes(
+          new Uint8Array(bytes),
+          charset ? `text/html;charset=${charset}` : "",
+        );
         try {
-          const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
+          const doc: unknown = new DOMParserCtor().parseFromString(decoded.html, "text/html");
           if (typeof doc !== "object" || doc === null) return null;
-          // The document's URL is the response's, not the page's.
+          // The document's URL and characterSet come from the decoded response, not the page.
           Object.defineProperty(doc, "_baseUrl", {
             value: url,
+            configurable: true,
+            writable: true,
+          });
+          Object.defineProperty(doc, "_characterSet", {
+            value: ks_encoding_name(decoded.charset) ?? "UTF-8",
             configurable: true,
             writable: true,
           });
