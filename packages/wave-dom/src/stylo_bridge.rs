@@ -84,8 +84,8 @@ use stylo_dom::ElementState;
 
 use crate::child_lists::LastIndex;
 use crate::element::{
-    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
-    EL_HAS_STYLE_ATTR, EL_IS_LINK,
+    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_ID, EL_HAS_PART,
+    EL_HAS_PRES_HINTS, EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
 use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
@@ -287,10 +287,12 @@ impl fmt::Debug for WaveNode<'_> {
 
 #[inline]
 pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
-    if el.local_name == *expected {
-        return true;
-    }
-    // Chrome folds names of non-HTML elements in an HTML document, but not of HTML elements.
+    el.local_name == *expected || local_name_matches_slow(doc, el, expected)
+}
+
+// Chrome folds names of non-HTML elements in an HTML document, but not of HTML elements.
+#[inline(never)]
+fn local_name_matches_slow(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
     if doc.is_xml() || el.ns.is_html() {
         return false;
     }
@@ -299,17 +301,37 @@ pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5
     stored.eq_ignore_ascii_case(expected)
 }
 
-#[inline]
+#[inline(always)]
 fn attr_local_matches_fold(stored: &M5LocalName, expected: &M5LocalName, fold: bool) -> bool {
-    if stored == expected {
-        return true;
-    }
-    if !fold {
-        return false;
-    }
+    stored == expected || (fold && attr_name_fold_slow(stored, expected))
+}
+
+#[inline(never)]
+fn attr_name_fold_slow(stored: &M5LocalName, expected: &M5LocalName) -> bool {
     let stored: &str = stored;
     let expected: &str = expected;
     stored.eq_ignore_ascii_case(expected)
+}
+
+#[inline(never)]
+fn has_class_fold_slow(classes: &[AtomIdent], search_name: &AtomIdent) -> bool {
+    classes
+        .iter()
+        .any(|class| class == search_name || class.0.eq_ignore_ascii_case(&search_name.0))
+}
+
+#[inline(never)]
+fn has_id_fold_slow(el_id: &str, expected: &str) -> bool {
+    el_id.eq_ignore_ascii_case(expected)
+}
+
+#[inline(never)]
+fn attr_value_matches_slow(
+    doc: &Document,
+    value: crate::text_buf::InternedStr,
+    operation: &AttrSelectorOperation<&AtomString>,
+) -> bool {
+    operation.eval_str(doc.strings.get(value))
 }
 
 fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
@@ -975,6 +997,7 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     result
 }
 
+#[inline(always)]
 fn attr_value_matches(
     doc: &Document,
     value: crate::text_buf::InternedStr,
@@ -990,7 +1013,7 @@ fn attr_value_matches(
             let expected: &str = expected.as_ref();
             doc.strings.get(value) == expected
         }
-        _ => operation.eval_str(doc.strings.get(value)),
+        _ => attr_value_matches_slow(doc, value, operation),
     }
 }
 
@@ -1238,7 +1261,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         TElement::containing_shadow(self).map(|root| TShadowRoot::host(&root))
     }
     fn is_pseudo_element(&self) -> bool { false }
-    #[inline]
+    #[inline(always)]
     fn prev_sibling_element(&self) -> Option<Self> {
         let doc = self.doc();
         let id = self.id;
@@ -1260,7 +1283,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         }
         None
     }
-    #[inline]
+    #[inline(always)]
     fn next_sibling_element(&self) -> Option<Self> {
         let doc = self.doc();
         let mut cur = doc.links(self.id)?.next_sibling;
@@ -1273,7 +1296,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         }
         None
     }
-    #[inline]
+    #[inline(always)]
     fn first_element_child(&self) -> Option<Self> {
         let doc = self.doc();
         let id = self.id;
@@ -1291,37 +1314,29 @@ impl<'a> selectors::Element for WaveNode<'a> {
         }
         None
     }
-    #[inline]
+    #[inline(always)]
     fn is_html_element_in_html_document(&self) -> bool {
         let doc = self.doc();
         !doc.is_xml() && doc.element(self.id).is_some_and(|el| el.ns.is_html())
     }
-    #[inline] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
+    #[inline(always)] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        if el.local_name == *local_name {
-            return true;
-        }
-        if doc.is_xml() || el.ns.is_html() {
-            return false;
-        }
-        let stored: &str = &el.local_name;
-        let expected: &str = local_name;
-        stored.eq_ignore_ascii_case(expected)
+        el.local_name == *local_name || local_name_matches_slow(doc, el, local_name)
     }
-    #[inline] fn has_namespace(&self, ns: &M5Namespace) -> bool {
+    #[inline(always)] fn has_namespace(&self, ns: &M5Namespace) -> bool {
         let Some(el) = self.doc().element(self.id) else { return false; };
         if el.ns == NamespaceId::Custom {
             return el.custom_namespace() == Some(ns);
         }
         namespace_atom(el.ns) == ns
     }
-    #[inline] fn is_html_slot_element(&self) -> bool {
+    #[inline(always)] fn is_html_slot_element(&self) -> bool {
         self.doc()
             .element(self.id)
             .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("slot"))
     }
-    fn is_same_type(&self, other: &Self) -> bool {
+    #[inline] fn is_same_type(&self, other: &Self) -> bool {
         let doc = self.doc();
         let (Some(a), Some(b)) = (doc.element(self.id), doc.element(other.id)) else {
             return false;
@@ -1353,7 +1368,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
             ns_matches && attr_value_matches(doc, attr.value, operation)
         })
     }
-    #[inline]
+    #[inline(always)]
     fn has_attr_in_no_namespace(&self, local_name: &style::LocalName) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
@@ -1363,7 +1378,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
                 && attr_local_matches_fold(&attr.local, &local_name.0, fold)
         })
     }
-    #[inline]
+    #[inline(always)]
     fn attr_matches_in_no_namespace(
         &self,
         local_name: &style::LocalName,
@@ -1378,6 +1393,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
                 && attr_value_matches(doc, attr.value, operation)
         })
     }
+    #[inline(always)]
     fn match_non_ts_pseudo_class(
         &self,
         pseudo_class: &NonTSPseudoClass,
@@ -1414,29 +1430,41 @@ impl<'a> selectors::Element for WaveNode<'a> {
             parent.or_selector_flags(parent_flags);
         }
     }
-    #[inline] fn is_link(&self) -> bool {
+    #[inline(always)] fn is_link(&self) -> bool {
         self.element().is_some_and(|el| el.flags & EL_IS_LINK != 0)
     }
+    #[inline(always)]
     fn has_id(&self, id: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let doc = self.doc();
-        let Some(el_id) = doc
-            .element(self.id)
-            .and_then(|el| el.id_str(&doc.attr_pool, &doc.strings))
+        let Some(el) = doc.element(self.id) else { return false; };
+        if el.flags & EL_HAS_ID == 0 {
+            return false;
+        }
+        let Some(attr) = el
+            .attrs(&doc.attr_pool)
+            .iter()
+            .find(|a| a.ns == NamespaceId::None && a.local == local_name!("id"))
         else {
             return false;
         };
+        let el_id = doc.strings.get(attr.value);
+        if el_id.is_empty() {
+            return false;
+        }
         let expected: &str = &id.0;
-        case_sensitivity.eq(el_id.as_bytes(), expected.as_bytes())
+        match case_sensitivity {
+            CaseSensitivity::CaseSensitive => el_id == expected,
+            CaseSensitivity::AsciiCaseInsensitive => has_id_fold_slow(el_id, expected),
+        }
     }
+    #[inline(always)]
     fn has_class(&self, search_name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
         let classes = el.classes(&doc.attr_pool);
         match case_sensitivity {
             CaseSensitivity::CaseSensitive => classes.iter().any(|class| class == search_name),
-            CaseSensitivity::AsciiCaseInsensitive => classes.iter().any(|class| {
-                class == search_name || class.0.eq_ignore_ascii_case(&search_name.0)
-            }),
+            CaseSensitivity::AsciiCaseInsensitive => has_class_fold_slow(classes, search_name),
         }
     }
     fn has_custom_state(&self, _name: &AtomIdent) -> bool { false }
@@ -1472,7 +1500,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         }
         true
     }
-    #[inline]
+    #[inline(always)]
     fn is_root(&self) -> bool {
         let doc = self.doc();
         doc.links(self.id)
@@ -1565,11 +1593,11 @@ impl<'doc> TElement for WaveNode<'doc> {
             }
         }
     }
-    #[inline] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
-    #[inline] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
-    #[inline] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
+    #[inline(always)] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
+    #[inline(always)] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
+    #[inline(always)] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
     fn inheritance_parent(&self) -> Option<Self> { TNode::traversal_parent(self) }
-    #[inline] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
+    #[inline(always)] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element()?.inline_style().map(|arc| arc.borrow_arc())
     }
     #[inline] fn fast_sharing_flags(&self, shared: &SharedStyleContext) -> Option<u16> {
@@ -1643,11 +1671,11 @@ impl<'doc> TElement for WaveNode<'doc> {
             &self.doc().shared_lock,
         )
     }
-    #[inline] fn state(&self) -> ElementState {
+    #[inline(always)] fn state(&self) -> ElementState {
         self.element().map_or(ElementState::empty(), |el| el.state())
     }
-    #[inline] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
-    #[inline] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
+    #[inline(always)] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
+    #[inline(always)] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
     #[inline] fn id(&self) -> Option<&Atom> { None }
     #[inline] fn id_str(&self) -> Option<&str> {
         let el = self.element()?;
@@ -1772,7 +1800,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         Some(self.element()?.stylo_data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
-    fn may_have_animations(&self) -> bool {
+    #[inline(always)] fn may_have_animations(&self) -> bool {
         self.element().is_some_and(|el| el.may_have_animations())
     }
     fn set_may_have_animations(&self) {
@@ -1800,7 +1828,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         let key = AnimationSetKey::new(self.opaque(), pseudo_element);
         context.animations.has_active_transitions(&key)
     }
-    #[inline] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
+    #[inline(always)] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         self.doc()
             .element(self.id)
             .and_then(|el| el.shadow_root())
