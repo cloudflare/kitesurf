@@ -167,6 +167,8 @@ test("a dropped stored font is fetched again for late canvas text", async ({
     style.textContent = faces.join("\\n");
     document.head.appendChild(style);
     const host = document.createElement("div");
+    // The canvas comes after these lines, and the screenshot only shows the viewport.
+    host.style.cssText = "height: 1px; overflow: hidden";
     host.innerHTML = spans.join("");
     document.body.appendChild(host);
     document.body.getBoundingClientRect();
