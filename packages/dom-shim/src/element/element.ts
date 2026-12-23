@@ -3245,16 +3245,18 @@ class Element extends NodeBase implements Idl.Element {
 // DOM marks these members [Unscopable], so `with` blocks cannot resolve them.
 // https://webidl.spec.whatwg.org/#Unscopable
 Object.defineProperty(Element.prototype, Symbol.unscopables, {
-  value: Object.freeze({
-    append: true,
-    prepend: true,
-    after: true,
-    before: true,
-    replaceWith: true,
-    remove: true,
-    replaceChildren: true,
-    slot: true,
-  }),
+  value: Object.freeze(
+    Object.assign(Object.create(null), {
+      append: true,
+      prepend: true,
+      after: true,
+      before: true,
+      replaceWith: true,
+      remove: true,
+      replaceChildren: true,
+      slot: true,
+    }),
+  ),
   configurable: true,
   enumerable: false,
   writable: false,

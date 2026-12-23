@@ -1635,16 +1635,18 @@ class DocumentImpl extends NodeBase implements Idl.Document {
 // attributes run inside `with(document)`, so a bare `remove` in an
 // onclick must not resolve to document.remove.
 Object.defineProperty(DocumentImpl.prototype, Symbol.unscopables, {
-  value: Object.freeze({
-    append: true,
-    prepend: true,
-    replaceChildren: true,
-    // Inherited ChildNode names, see above.
-    after: true,
-    before: true,
-    replaceWith: true,
-    remove: true,
-  }),
+  value: Object.freeze(
+    Object.assign(Object.create(null), {
+      append: true,
+      prepend: true,
+      replaceChildren: true,
+      // Inherited ChildNode names, see above.
+      after: true,
+      before: true,
+      replaceWith: true,
+      remove: true,
+    }),
+  ),
   configurable: true,
   enumerable: false,
   writable: false,
