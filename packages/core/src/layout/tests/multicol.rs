@@ -1605,7 +1605,11 @@ fn end_padding_moves_to_the_next_column_as_a_whole() {
         &[(0.0, 0.0, 100.0, 90.0), (100.0, 0.0, 100.0, 60.0)],
         &["padded first", "padded second"],
     );
-    assert_rects(&doc_rects(&html, &["#b"]), &[(100.0, 60.0, 100.0, 3.0)], &["after"]);
+    assert_rects(
+        &doc_rects(&html, &["#b"]),
+        &[(100.0, 60.0, 100.0, 3.0)],
+        &["after"],
+    );
 }
 
 #[test]
@@ -1624,7 +1628,11 @@ fn table_spacing_does_not_continue_in_the_next_column() {
         &[(0.0, 0.0, 100.0, 35.0)],
         &["table ends with the column"],
     );
-    assert_rects(&doc_rects(&plain, &["#n"]), &[(100.0, 0.0, 100.0, 5.0)], &["next"]);
+    assert_rects(
+        &doc_rects(&plain, &["#n"]),
+        &[(100.0, 0.0, 100.0, 5.0)],
+        &["next"],
+    );
     let bordered = table("border:3px solid", row);
     assert_rects(
         &doc_client_rects(&bordered, "#t"),

@@ -32,9 +32,7 @@ use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PS
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
-use wave_layout::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry, MAX_CONTENT_IMAGES,
-};
+use wave_layout::style_extract::{BoxStyle, ContentPiece, FontFamilyEntry, MAX_CONTENT_IMAGES};
 use wave_layout::view::Rounded;
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
@@ -1701,7 +1699,10 @@ impl WaveDoc {
             self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
-        if !self.force_lazy_images && self.is_lazy_image(node) && !self.is_lazy_image_near_viewport(node) {
+        if !self.force_lazy_images
+            && self.is_lazy_image(node)
+            && !self.is_lazy_image_near_viewport(node)
+        {
             self.deferred_lazy_images.insert(node);
             if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
                 self.clear_image_for_node(node);

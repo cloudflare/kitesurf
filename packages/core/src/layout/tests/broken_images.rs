@@ -303,7 +303,11 @@ fn lazy_viewport_margin_matches_distance_rule() {
         height,
     };
     let (vw, vh) = (800.0, 600.0);
-    assert!(rect_within_lazy_viewport(rect(0.0, 0.0, 10.0, 10.0), vw, vh));
+    assert!(rect_within_lazy_viewport(
+        rect(0.0, 0.0, 10.0, 10.0),
+        vw,
+        vh
+    ));
     assert!(rect_within_lazy_viewport(
         rect(0.0, vh + LAZY_IMAGE_MARGIN_PX, 0.0, 0.0),
         vw,
@@ -363,9 +367,19 @@ fn far_lazy_image_is_deferred_until_near_viewport() {
     {
         let doc = dom.doc_for_test();
         let doc = doc.borrow();
-        assert_eq!(doc.pending_image_nodes("https://test.example/near.png").len(), 1);
-        assert_eq!(doc.pending_image_nodes("https://test.example/far_eager.png").len(), 1);
-        assert!(doc.pending_image_nodes("https://test.example/far.png").is_empty());
+        assert_eq!(
+            doc.pending_image_nodes("https://test.example/near.png")
+                .len(),
+            1
+        );
+        assert_eq!(
+            doc.pending_image_nodes("https://test.example/far_eager.png")
+                .len(),
+            1
+        );
+        assert!(doc
+            .pending_image_nodes("https://test.example/far.png")
+            .is_empty());
     }
     assert_size(&dom, "#far", [300.0, 168.75], "deferred far lazy image");
     for sel in ["#far_nosrc", "#far_emptysrc"] {
@@ -381,7 +395,8 @@ fn far_lazy_image_is_deferred_until_near_viewport() {
         let doc = dom.doc_for_test();
         let doc = doc.borrow();
         assert_eq!(
-            doc.pending_image_nodes("https://test.example/far.png").len(),
+            doc.pending_image_nodes("https://test.example/far.png")
+                .len(),
             1,
             "scrolling within the lazy margin enqueues the deferred image"
         );

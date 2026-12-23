@@ -417,7 +417,6 @@ pub(crate) struct CellPlan {
     pub(crate) padding: E4,
     pub(crate) border: E4,
     pub(crate) width: f32,
-    pub(crate) force_content: bool,
     pub(crate) frag: Option<FragmentId>,
 }
 impl CellPlan {
@@ -663,7 +662,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
         widths
     }
-    pub(crate) fn leaf_space(&self, id: BoxId, width: f32, p: E4, b: E4, force_content: bool) -> ConstraintSpace {
+    pub(crate) fn leaf_space(&self, id: BoxId, width: f32, p: E4, b: E4) -> ConstraintSpace {
         let inset = inline_edges(p, b, self.table_mode.is_vertical());
         let content = (width - inset).max(0.0);
         let mut child = self.space.clone();
@@ -698,8 +697,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
     }
     /// The height of a cell, the height of its content with its edges, and its first baseline.
-    pub(crate) fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool, has_table_height: bool) -> (f32, f32, Option<f32>) {
-        let mut child = self.leaf_space(id, width, p, b, force_content);
+    pub(crate) fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, has_table_height: bool) -> (f32, f32, Option<f32>) {
+        let mut child = self.leaf_space(id, width, p, b);
         child.abs_block_y = abs_y;
         child.empties_scrollers = has_table_height;
         let style = style_of(self.boxes, id).filter(|s| !s.writing_mode.is_vertical());

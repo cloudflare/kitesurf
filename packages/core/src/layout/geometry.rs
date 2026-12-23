@@ -1185,8 +1185,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 .map_or(Position::Static, |styles| *styles.get_box().get_position());
             let p_contained = doc.primary_styles(pid).is_some_and(|styles| {
                 let box_style = styles.get_box();
-                *styles.get_content_visibility()
-                    == style::values::computed::ContentVisibility::Auto
+                *styles.get_content_visibility() == style::values::computed::ContentVisibility::Auto
                     || box_style.contain.intersects(
                         style::values::specified::box_::Contain::LAYOUT
                             | style::values::specified::box_::Contain::PAINT

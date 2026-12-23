@@ -27,7 +27,7 @@ pub(crate) use atomic::{live_atomic, AtomicLayout};
 pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, LineOof, Lines, Piece, Pieces, WordWidths};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
-use word_pieces::{Piece, WordPieces};
+use word_pieces::WordPieces;
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
 use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
@@ -3238,7 +3238,7 @@ fn shape_text(
                     input.trailing = &mut piece_trailing;
                     shape_range_with_bidi(&mut input, char_start, slice_end);
                 } else {
-                    let piece = Piece { start: char_start, word_end: char_end, trim: piece_trim, end: slice_end };
+                    let piece = word_pieces::Piece { start: char_start, word_end: char_end, trim: piece_trim, end: slice_end };
                     piece_trailing = pieces.push(piece, &shaped.glyphs, parts_pool);
                 }
                 let piece_len = u16::try_from(parts_pool.len().saturating_sub(piece_start as usize)).unwrap_or(u16::MAX);

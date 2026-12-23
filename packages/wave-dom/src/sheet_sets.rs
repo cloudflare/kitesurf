@@ -299,8 +299,14 @@ mod tests {
         );
         with_meta.apply_initial_default_style(Some("dark"));
         assert_eq!(color(&mut with_meta), rgb(255, 0, 0));
-        assert_eq!(with_meta.stylesheet_disabled(by_id(&with_meta, "a")), Some(false));
-        assert_eq!(with_meta.stylesheet_disabled(by_id(&with_meta, "b")), Some(true));
+        assert_eq!(
+            with_meta.stylesheet_disabled(by_id(&with_meta, "a")),
+            Some(false)
+        );
+        assert_eq!(
+            with_meta.stylesheet_disabled(by_id(&with_meta, "b")),
+            Some(true)
+        );
     }
 
     #[test]

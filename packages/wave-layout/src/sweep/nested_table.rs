@@ -296,15 +296,10 @@ struct Questions<'s, 'i, 'a, 'r> {
 }
 
 impl Questions<'_, '_, '_, '_> {
-    fn edges(&self, item: usize) -> (BoxId, [f32; 4], [f32; 4], bool) {
+    fn edges(&self, item: usize) -> (BoxId, [f32; 4], [f32; 4]) {
         if item < self.cells {
             let laid = &self.laid[item];
-            (
-                laid.cell.box_id,
-                laid.padding,
-                laid.border,
-                laid.force_content,
-            )
+            (laid.cell.box_id, laid.padding, laid.border)
         } else {
             let id = self.parts.items[item];
             let style = self.items.children[item].style;
@@ -312,13 +307,12 @@ impl Questions<'_, '_, '_, '_> {
                 id,
                 padding_edges(style, self.caption_basis),
                 edges(style.border),
-                true,
             )
         }
     }
 
     fn leaf(&mut self, item: usize, inline: f32) -> ConstraintSpace {
-        let (id, padding, border, force_content) = self.edges(item);
+        let (id, padding, border) = self.edges(item);
         let style = self.items.children[item].style;
         let boxes = self.items.sweep.islands.layout.boxes;
         let mut ctx = self.items.sweep.context();
@@ -331,7 +325,7 @@ impl Questions<'_, '_, '_, '_> {
             percent_basis: self.caption_basis,
             exclusions: ExclusionSpace::new(),
         };
-        run.leaf_space(id, inline, padding, border, force_content)
+        run.leaf_space(id, inline, padding, border)
     }
 }
 
@@ -383,7 +377,7 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
 
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> KernelSize {
         let space = self.leaf(item, inline);
-        let (id, padding, border, _) = self.edges(item);
+        let (id, padding, border) = self.edges(item);
         let inset = padding[1] + padding[3] + border[1] + border[3];
         let content = (inline - inset).max(0.0);
         let given = Given::new(id, &space, content, block);
@@ -547,7 +541,6 @@ impl Adapter for Scratch {
                     padding,
                     border,
                     width,
-                    force_content: !matches!(cell_style.width, LengthPctAuto::Px(_)),
                     frag: None,
                 });
             }
@@ -581,21 +574,15 @@ impl Adapter for Scratch {
             if question.settled {
                 continue;
             }
-            let (id, padding, border, force_content) = if i < parts.cells.len() {
+            let (id, padding, border) = if i < parts.cells.len() {
                 let laid = &laid[i];
-                (
-                    laid.cell.box_id,
-                    laid.padding,
-                    laid.border,
-                    laid.force_content,
-                )
+                (laid.cell.box_id, laid.padding, laid.border)
             } else {
                 let s = items.children[i].style;
                 (
                     parts.items[i],
                     padding_edges(s, caption_basis),
                     edges(s.border),
-                    true,
                 )
             };
             let space = {
@@ -611,7 +598,7 @@ impl Adapter for Scratch {
                     percent_basis: caption_basis,
                     exclusions: ExclusionSpace::new(),
                 };
-                run.leaf_space(id, question.inline, padding, border, force_content)
+                run.leaf_space(id, question.inline, padding, border)
             };
             let inset = padding[1] + padding[3] + border[1] + border[3];
             let content = (question.inline - inset).max(0.0);
