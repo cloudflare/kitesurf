@@ -75,6 +75,7 @@ pub(super) struct Top {
     pub(super) height: f32,
     pub(super) margins: (f32, f32),
     pub(super) child: Option<usize>,
+    pub(super) auto_inline: bool,
 }
 
 pub(super) struct Sweep<'a, 'r> {
@@ -525,6 +526,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             height: frame.used.height.unwrap_or(0.0) + frame.used.edges_y,
             margins,
             child: Some(index),
+            auto_inline: self.styles.get(frame.style).style.width.is_auto(),
         };
         let (placed, y, page) = match index.checked_sub(1) {
             None => (margin, margin + shift, 0.0),
@@ -617,7 +619,13 @@ fn band_position(
         return ((parent.bfc_top + search) - parent.bfc_top, None);
     }
     let at = parent.bfc_top + search;
-    let (by, ls, le) = floats.band_for_block(at, top.width, top.height, top.margins);
+    let inline = if top.auto_inline {
+        let (_, start, end) = floats.band_for_block(at, 0.0, top.height, top.margins);
+        (end - start).max(0.0)
+    } else {
+        top.width
+    };
+    let (by, ls, le) = floats.band_for_block(at, inline, top.height, top.margins);
     if edge.is_open && !has_clearance && by > at {
         edge.combined = parent.pending;
         edge.closed = parent.open.with(parent.pending);
@@ -627,7 +635,13 @@ fn band_position(
         }
         if let Some(floats) = space.as_ref() {
             let at = parent.bfc_top + edge.top_shift;
-            let (by, ls, le) = floats.band_for_block(at, top.width, top.height, top.margins);
+            let inline = if top.auto_inline {
+                let (_, start, end) = floats.band_for_block(at, 0.0, top.height, top.margins);
+                (end - start).max(0.0)
+            } else {
+                top.width
+            };
+            let (by, ls, le) = floats.band_for_block(at, inline, top.height, top.margins);
             let placed = if by == at {
                 (parent.bfc_top + edge.top_shift) - parent.bfc_top
             } else {

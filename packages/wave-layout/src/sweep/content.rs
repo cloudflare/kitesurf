@@ -377,6 +377,7 @@ impl Sweep<'_, '_> {
                 height: 0.0,
                 margins: (0.0, 0.0),
                 child: None,
+                auto_inline: false,
             },
         );
         let frame = &mut self.state.frames[index];
@@ -856,6 +857,7 @@ impl Sweep<'_, '_> {
             height: old.rect.height,
             margins,
             child: None,
+            auto_inline: false,
         };
         self.place_island(index, record, old, top, shift);
     }

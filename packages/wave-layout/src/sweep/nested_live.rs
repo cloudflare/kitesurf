@@ -149,6 +149,7 @@ impl Sweep<'_, '_> {
             height: old.rect.height,
             margins: (0.0, 0.0),
             child: None,
+            auto_inline: false,
         };
         self.place_island(index, record, old, top, used.shift.1);
         Some(())
