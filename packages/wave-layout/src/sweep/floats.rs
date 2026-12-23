@@ -9,7 +9,7 @@
 use crate::context::{ExclusionSpace, FloatBandSide, FloatExclusion};
 use crate::fc::block::clear_flags;
 use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize};
-use crate::style_extract::{BoxStyle, FloatSide};
+use crate::style_extract::{BoxStyle, ClearSide, FloatSide};
 
 /// The same slack as `fc/inline.rs` uses for a band that just fits.
 pub const FIT_SLACK: f32 = 1e-3;
@@ -219,7 +219,11 @@ impl Floats {
 
     /// The block position after clearing the sides that `style.clear` names.
     pub fn clearance(&self, style: &BoxStyle, y: f32) -> f32 {
-        let (clear_start, clear_end) = clear_flags(style.clear, self.direction);
+        self.clearance_of(style.clear, y)
+    }
+
+    pub fn clearance_of(&self, clear: ClearSide, y: f32) -> f32 {
+        let (clear_start, clear_end) = clear_flags(clear, self.direction);
         if !clear_start && !clear_end {
             return y;
         }
@@ -228,7 +232,11 @@ impl Floats {
 
     /// Whether clearing the sides of `style` clears a float that a margin can still move.
     pub fn clears_open(&self, style: &BoxStyle) -> bool {
-        let (clear_start, clear_end) = clear_flags(style.clear, self.direction);
+        self.clears_open_of(style.clear)
+    }
+
+    pub fn clears_open_of(&self, clear: ClearSide) -> bool {
+        let (clear_start, clear_end) = clear_flags(clear, self.direction);
         self.space.clears_open_float(clear_start, clear_end)
     }
 

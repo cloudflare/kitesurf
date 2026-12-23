@@ -343,8 +343,12 @@ impl Sweep<'_, '_> {
                 margin: 0.0,
                 is_bfc: false,
                 clears: false,
+                clear: crate::style_extract::ClearSide::None,
                 line,
-                old: None,
+                width: 0.0,
+                height: 0.0,
+                margins: (0.0, 0.0),
+                child: None,
             },
         );
         let frame = &mut self.state.frames[index];
@@ -586,18 +590,33 @@ impl Sweep<'_, '_> {
             self.old_float(index, node);
             return;
         }
-        let frame = &self.state.frames[index];
-        let (parent, parent_width, parent_height) =
-            (frame.record, frame.used.width, frame.used.height);
-        let (bfc_top, cursor, pending, open, top_open) = (
-            frame.bfc_top,
-            frame.cursor,
-            frame.pending,
-            frame.open,
-            frame.has(FRAME_TOP_OPEN),
-        );
-        let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
-        let edges = resolve_edges(&style, parent_width, style.writing_mode, style.direction);
+
+    fn has_clear_inside(&mut self, root: NodeId) -> bool {
+        let mut next = self.first_child(root);
+        while let Some(node) = next {
+            if let Some(el) = self.doc.element(node) {
+                if let Some(style) = self.styles.of(el) {
+                    if self.styles.get(style).style.clear != crate::style_extract::ClearSide::None {
+                        return true;
+                    }
+                }
+            }
+            if self.has_clear_inside(node) {
+                return true;
+            }
+            next = self.after(root, node);
+        }
+        false
+    }
+
+    fn float_size(
+        &mut self,
+        node: NodeId,
+        style: &crate::style_extract::BoxStyle,
+        parent_width: f32,
+        parent_height: Option<f32>,
+    ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
+        let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
         let pb_inline = logical_inline_extent(&edges);
         let margin = edges.logical.margin;
         let (ms, me) = (
@@ -625,23 +644,23 @@ impl Sweep<'_, '_> {
         .unwrap_or(f32::INFINITY)
         .max(min_w);
         let explicit = bound_content(style.width, Some(parent_width), pb_inline, style.box_sizing);
-        let mut space = ConstraintSpace::for_viewport(
-            self.doc.viewport().width,
-            self.doc.viewport().height,
-            style.writing_mode,
-            style.direction,
-            self.doc.is_quirks_mode(),
-        );
-        space.available.inline = parent_width;
-        space.pct_inline = Some(parent_width);
-        space.fixed_inline = Some(parent_width);
-        space.pct_block = parent_height;
-        space.fixed_block = None;
-        space.definite_block = false;
-        space.is_new_bfc = false;
         let content_width = match explicit {
             Some(width) => width.max(min_w).min(max_w).max(0.0),
             None => {
+                let mut space = ConstraintSpace::for_viewport(
+                    self.doc.viewport().width,
+                    self.doc.viewport().height,
+                    style.writing_mode,
+                    style.direction,
+                    self.doc.is_quirks_mode(),
+                );
+                space.available.inline = parent_width;
+                space.pct_inline = Some(parent_width);
+                space.fixed_inline = Some(parent_width);
+                space.pct_block = parent_height;
+                space.fixed_block = None;
+                space.definite_block = false;
+                space.is_new_bfc = false;
                 let intrinsic = self.intrinsic_widths(node, &space);
                 let available = (parent_width - ms - me - pb_inline).max(0.0);
                 let max_content = intrinsic.max_content.max(intrinsic.min_content);
@@ -649,20 +668,57 @@ impl Sweep<'_, '_> {
                 shrink.max(min_w).min(max_w).max(0.0)
             }
         };
-        let mut used = resolve(&style, parent_width, parent_height);
+        let mut used = resolve(style, parent_width, parent_height);
         used.width = content_width;
         used.margin_left = ms;
         used.margin_top = mb_start;
         used.margin_bottom = mb_end;
-        let laid = self.float_box(parent, node, style_id, used);
+        (used, pb_inline, ms, me, mb_start, mb_end)
+    }
+
+    pub(super) fn float(&mut self, index: usize, node: NodeId) {
+        if self.depth != 0 {
+            self.refusal = Some(Reason::Float);
+            return;
+        }
+        let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+            return;
+        };
+        let style = self.styles.get(style_id).style.clone();
+        if style.writing_mode.is_vertical()
+            || style.direction != Direction::Ltr
+            || style.float == FloatSide::None
+        {
+            self.old_float(index, node);
+            return;
+        }
+        let frame = &self.state.frames[index];
+        let (parent, parent_width, parent_height) =
+            (frame.record, frame.used.width, frame.used.height);
+        let (bfc_top, cursor, pending, open, top_open) = (
+            frame.bfc_top,
+            frame.cursor,
+            frame.pending,
+            frame.open,
+            frame.has(FRAME_TOP_OPEN),
+        );
+        let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
+        let (used, pb_inline, ms, me, mb_start, mb_end) =
+            self.float_size(node, &style, parent_width, parent_height);
+        let laid = if self.has_clear_inside(node) {
+            Err("clear")
+        } else {
+            self.float_box(parent, node, style_id, used)
+        };
         let (record, border_width, border_height) = match laid {
             Ok(record) => {
                 let root = self.records.blocks.get(record);
                 let (width, height) =
-                    root.map_or((content_width + pb_inline, 0.0), |r| (r.width, r.height));
+                    root.map_or((used.width + pb_inline, 0.0), |r| (r.width, r.height));
                 (record, width, height)
             }
-            Err(_) => {
+            Err(reason) => {
+                self.records.stats.leaf(reason);
                 let old = self.islands.block(node, Reason::Float);
                 let record = self.push_island_at(parent, node, &old);
                 (record, old.rect.width, old.rect.height)
@@ -675,9 +731,13 @@ impl Sweep<'_, '_> {
             block_start: mb_start,
         };
         self.set_band(index);
+        let top_shift = if top_open {
+            open.with(pending).sum() - open.sum()
+        } else {
+            0.0
+        };
         let (x, y) = if top_open {
             let open_margin = open.with(pending).sum();
-            let top_shift = open_margin - open.sum();
             let Some(floats) = self.floats_of_mut(index) else {
                 return;
             };
@@ -687,11 +747,6 @@ impl Sweep<'_, '_> {
                 return;
             };
             floats.place(&style, margin_box, bfc_top + cursor, pending.sum())
-        };
-        let top_shift = if top_open {
-            open.with(pending).sum() - open.sum()
-        } else {
-            0.0
         };
         let block_origin = y - bfc_top - top_shift;
         if let Some(root) = self.records.blocks.get_mut(record) {
@@ -728,6 +783,16 @@ impl Sweep<'_, '_> {
 
     /// A block in flow that the old engine lays out. Its place still comes from the sweep.
     pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
+        self.island_with_reason(index, node, style, None);
+    }
+
+    pub(super) fn island_with_reason(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        style: u32,
+        reason: Option<Reason>,
+    ) {
         let (record, old) = if let Some(result) = self.flow_container(index, node, style) {
             result
         } else {
@@ -737,12 +802,13 @@ impl Sweep<'_, '_> {
                     .element(node)
                     .map_or("other", |el| block_key(el, own))
             };
+            let reason = reason.unwrap_or(Reason::Block(key));
             let old = if self.depth == 0 {
-                self.islands.block(node, Reason::Block(key))
+                self.islands.block(node, reason)
             } else if let Some(old) = self.live_block(index, node, key) {
                 old
             } else {
-                self.cut_for(index, Reason::Block(key));
+                self.cut_for(index, reason);
                 return;
             };
             (self.push_island(index, node, &old), old)
@@ -754,18 +820,33 @@ impl Sweep<'_, '_> {
         );
         let is_bfc = !is_flow || self.is_bfc(node, entry.flags);
         let clears = entry.flags & STYLE_CLEARS != 0;
+        let clear = entry.style.clear;
         let parent = &self.state.frames[index];
-        let shift = resolve(&entry.style, parent.used.width, parent.used.height)
+        let parent_width = parent.used.width;
+        let shift = resolve(&entry.style, parent_width, parent.used.height)
             .shift
             .1;
+        let edges = resolve_edges(
+            &entry.style,
+            parent_width,
+            crate::geometry::WritingMode::HorizontalTb,
+            crate::geometry::Direction::Ltr,
+        );
+        let margins = (
+            edges.logical.margin.inline_start.unwrap_or(0.0),
+            edges.logical.margin.inline_end.unwrap_or(0.0),
+        );
         let top = Top {
             node: Some(node),
             margin: old.margin_top,
             is_bfc,
             clears,
+            clear,
             line: None,
-            old: ((is_bfc || clears) && self.has_floats())
-                .then_some(old.rect.y - shift - parent.used.edge_top),
+            width: old.rect.width,
+            height: old.rect.height,
+            margins,
+            child: None,
         };
         self.place_island(index, record, old, top, shift);
     }

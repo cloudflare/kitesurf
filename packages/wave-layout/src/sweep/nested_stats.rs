@@ -36,6 +36,10 @@ struct Count {
 }
 
 impl Stats {
+    pub(in crate::sweep) fn leaf(&mut self, reason: &'static str) {
+        *self.leaves.entry(reason).or_default() += 1;
+    }
+
     pub(in crate::sweep) fn enable(&mut self) {
         self.counts = Some(Box::default());
     }

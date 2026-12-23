@@ -68,10 +68,13 @@ pub(super) struct Top {
     pub(super) margin: f32,
     pub(super) is_bfc: bool,
     pub(super) clears: bool,
+    pub(super) clear: crate::style_extract::ClearSide,
     /// The style of the block whose line comes first in the child.
     pub(super) line: Option<u32>,
-    /// The place in the parent that the old engine found, when a float has a say in it.
-    pub(super) old: Option<f32>,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) margins: (f32, f32),
+    pub(super) child: Option<usize>,
 }
 
 pub(super) struct Sweep<'a, 'r> {
@@ -260,13 +263,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
         });
         let used = resolve_in(&entry.style, basis.max(0.0), height_basis, dir);
         let is_bfc = is_root || self.is_bfc(node, entry.flags);
-        let clears = entry.flags & STYLE_CLEARS != 0;
-        let is_beside_float = (is_bfc || clears) && self.has_floats();
         let parent = parent.map_or(NO_RECORD, |parent| parent.record);
         let index = self.build_frame(node, style_id, used, parent, is_bfc);
-        if is_beside_float {
-            self.take_place(index);
-        }
         if !self.state.frames[index].has(FRAME_TOP_OPEN) {
             self.settle(index, None);
         }
@@ -459,27 +457,6 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
     }
 
-    /// Use the place that the old engine found for a block next to floats.
-    fn take_place(&mut self, index: usize) {
-        let node = self.state.frames[index].node;
-        let old = self.islands.block(node, Reason::BesideFloat);
-        let frame = &self.state.frames[index];
-        let record = frame.record;
-        let shift = frame.used.shift.1;
-        let parent = index
-            .checked_sub(1)
-            .map(|parent| &self.state.frames[parent]);
-        let origin = parent.map_or(0.0, |parent| parent.used.edge_top);
-        self.state.frames[index].placed_top = old.rect.y - shift - origin;
-        if let Some(record) = self.records.blocks.get_mut(record) {
-            record.flags |= RECORD_FLOATED;
-            record.x = old.rect.x;
-            record.width = old.rect.width;
-        }
-        let frame = &mut self.state.frames[index];
-        frame.used.width = old.rect.width - frame.used.edges_x;
-    }
-
     /// Give an open block its place, now that nothing can change its top margin any more. `line`
     /// is the style of the block with the line that closed the top.
     pub(super) fn settle(&mut self, index: usize, line: Option<u32>) {
@@ -490,18 +467,31 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let (record, shift) = (frame.record, frame.used.shift.1);
         let margin = frame.collapsed_top.sum();
         let flags = self.styles.get(frame.style).flags;
-        let is_floated = self
-            .records
-            .blocks
-            .get(record)
-            .is_some_and(|record| record.flags & RECORD_FLOATED != 0);
+        let clear = self.styles.get(frame.style).style.clear;
+        let parent_width = index
+            .checked_sub(1)
+            .map_or(0.0, |parent| self.state.frames[parent].used.width);
+        let edges = crate::fc::block::resolve_edges(
+            &self.styles.get(frame.style).style,
+            parent_width,
+            crate::geometry::WritingMode::HorizontalTb,
+            crate::geometry::Direction::Ltr,
+        );
+        let margins = (
+            edges.logical.margin.inline_start.unwrap_or(0.0),
+            edges.logical.margin.inline_end.unwrap_or(0.0),
+        );
         let top = Top {
             node: Some(frame.node),
             margin,
             is_bfc: frame.has(FRAME_BFC),
             clears: flags & STYLE_CLEARS != 0,
+            clear,
             line,
-            old: is_floated.then_some(frame.placed_top),
+            width: frame.used.width + frame.used.edges_x,
+            height: frame.used.height.unwrap_or(0.0) + frame.used.edges_y,
+            margins,
+            child: Some(index),
         };
         let (placed, y, page) = match index.checked_sub(1) {
             None => (margin, margin + shift, 0.0),
@@ -528,31 +518,72 @@ impl<'a, 'r> Sweep<'a, 'r> {
     /// Place the top of a child that margins do not collapse through, and close the top of the
     /// parent. Returns where the border box of the child starts in the content box.
     pub(super) fn place_top(&mut self, index: usize, top: Top) -> f32 {
-        let parent = &mut self.state.frames[index];
+        self.set_band(index);
+        let State { frames, floats, .. } = &mut *self.state;
+        let parent = &mut frames[index];
         let combined = parent.pending.with(Strut::of(top.margin));
         let before = parent.cursor + combined.sum();
         let closed = parent.open.with(combined);
         let top_shift = closed.sum() - parent.open.sum();
         let is_open = parent.has(FRAME_TOP_OPEN);
-        let mut placed = before;
-        if top.clears && top.old.is_none() {
-            // Without floats this changes nothing but the last bits, which the old engine takes
-            // for clearance too.
-            placed = (parent.bfc_top + before) - parent.bfc_top;
+        let context = parent.context as usize;
+        let mut space = floats.get_mut(context).and_then(|f| f.as_mut());
+        let clears_open = top.clears
+            && space
+                .as_deref()
+                .is_some_and(|space| space.clears_open_of(top.clear));
+        let pre = if clears_open {
+            parent.open.with(parent.pending).sum() - parent.open.sum()
+        } else {
+            before
+        };
+        let mut placed = pre;
+        if top.clears {
+            placed = space.as_deref().map_or_else(
+                || (parent.bfc_top + pre) - parent.bfc_top,
+                |space| space.clearance_of(top.clear, parent.bfc_top + pre) - parent.bfc_top,
+            );
         }
-        let mut has_clearance = placed > before;
-        if let Some(old) = top.old {
-            has_clearance = is_open && old != 0.0;
-            placed = old;
-        } else if top.is_bfc {
-            let from = if is_open && !has_clearance {
+        let has_clearance = clears_open || placed > pre;
+        if is_open && (top.is_bfc || top.clears) {
+            let margin = if clears_open {
+                parent.open.with(parent.pending).sum()
+            } else {
+                closed.sum()
+            };
+            if let Some(space) = &mut space {
+                space.move_open_floats(margin);
+            }
+        }
+        let mut band_placed = None;
+        if top.is_bfc {
+            let search = if is_open && !has_clearance {
                 top_shift
             } else {
                 placed
             };
-            placed = (parent.bfc_top + from) - parent.bfc_top;
+            if let Some(space) = space.as_ref() {
+                let (by, ls, le) = space.band_for_block(
+                    parent.bfc_top + search,
+                    top.width,
+                    top.height,
+                    top.margins,
+                );
+                placed = by - parent.bfc_top;
+                band_placed = Some((ls, le));
+            } else {
+                placed = (parent.bfc_top + search) - parent.bfc_top;
+            }
         }
         if is_open {
+            let margin = if has_clearance {
+                parent.open.with(parent.pending).sum()
+            } else {
+                closed.sum()
+            };
+            if let Some(space) = &mut space {
+                space.settle(margin);
+            }
             let shift = if has_clearance {
                 let shift = parent.open.with(parent.pending).sum() - parent.open.sum();
                 parent.collapsed_top = parent.collapsed_top.with(parent.pending);
@@ -564,10 +595,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             };
             parent.bfc_top += shift;
             parent.flags &= !FRAME_TOP_OPEN;
-            placed = match top.old {
-                Some(old) => old,
-                None if top.is_bfc || has_clearance => placed - shift,
-                None => 0.0,
+            placed = if top.is_bfc || has_clearance {
+                placed - shift
+            } else {
+                0.0
             };
         }
         parent.open = if is_open || has_clearance {
@@ -575,6 +606,29 @@ impl<'a, 'r> Sweep<'a, 'r> {
         } else {
             parent.open
         };
+        let edge_left = parent.used.edge_left;
+        if let (Some((ls, le)), Some(child)) = (band_placed, top.child) {
+            let frame = &mut frames[child];
+            let style = &self.styles.get(frame.style).style;
+            let auto = style.width.is_auto();
+            let edges_x = frame.used.edges_x;
+            if auto {
+                frame.used.width = (le - ls - edges_x).max(0.0);
+            }
+            let child_inline = frame.used.width + edges_x;
+            let start_auto = matches!(style.margin[3], crate::style_extract::LengthPctAuto::Auto);
+            let end_auto = matches!(style.margin[1], crate::style_extract::LengthPctAuto::Auto);
+            let inline_origin = if start_auto {
+                let free = (le - ls - child_inline).max(0.0);
+                ls + if end_auto { free * 0.5 } else { free }
+            } else {
+                ls
+            };
+            if let Some(record) = self.records.blocks.get_mut(frame.record) {
+                record.x = edge_left + inline_origin + frame.used.shift.0;
+                record.width = child_inline;
+            }
+        }
         self.settle(index, top.line);
         placed + self.marker_push(index, top, placed)
     }
