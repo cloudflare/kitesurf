@@ -110,8 +110,10 @@ impl Shortcut {
     const NUMBER_TO_STRING: Self = Self(60);
     const PARSE_INT: Self = Self(61);
     const STRING_SLICE: Self = Self(62);
-    const REGEXP_EXEC: Self = Self(63);
-    const REGEXP_TEST: Self = Self(64);
+    const NUMBER_CALL: Self = Self(63);
+    const OBJ_TO_STRING: Self = Self(64);
+    const REGEXP_EXEC: Self = Self(65);
+    const REGEXP_TEST: Self = Self(66);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -135,6 +137,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
         &[
             ("String", Shortcut::STRING_CALL),
             ("parseInt", Shortcut::PARSE_INT),
+            ("Number", Shortcut::NUMBER_CALL),
         ],
     ),
     (
@@ -178,7 +181,10 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
     ),
     (
         Owner::Prototype("Object"),
-        &[("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY)],
+        &[
+            ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
+            ("toString", Shortcut::OBJ_TO_STRING),
+        ],
     ),
     (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN)]),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),

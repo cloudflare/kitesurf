@@ -2,15 +2,17 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::atom::Atom;
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::regexp;
+use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{date_math, math_ops, number_ops, string_ops};
-use crate::heap::ObjectKind;
+use crate::heap::{FLAG_ERROR, FLAG_TRACE, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::string::{StringKind, Text};
-use crate::value::{ObjectId, StringId, Value};
+use crate::string::{StringArena, StringKind, Text};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::exception;
 use crate::vm::packed::Packed;
 use crate::vm::Vm;
@@ -455,8 +457,10 @@ fn extra_shortcut(
         Shortcut::CODE_POINT_AT => code_point_at(vm, this, first, count),
         Shortcut::RANDOM => math_random(host),
         Shortcut::NUMBER_TO_STRING => number_to_string(vm, this, first, count),
-        Shortcut::PARSE_INT => parse_int_short(vm, first, second, count),
+        Shortcut::PARSE_INT => parse_int(vm, first, second, count),
         Shortcut::STRING_SLICE => string_slice(vm, this, first, second, count),
+        Shortcut::NUMBER_CALL => number_call(vm, first, count),
+        Shortcut::OBJ_TO_STRING => object_to_string(vm, this),
         _ => Value::EMPTY,
     }
 }
@@ -570,26 +574,6 @@ fn number_to_string(vm: &mut Vm, this: Value, first: Value, count: usize) -> Val
     Value::from_string(vm.heap.strings.intern_latin1(text))
 }
 
-#[inline(never)]
-fn parse_int_short(vm: &mut Vm, first: Value, second: Value, count: usize) -> Value {
-    let radix = if count < 2 || second.is_undefined() {
-        0
-    } else {
-        let Some(radix) = second.as_i32() else {
-            return Value::EMPTY;
-        };
-        radix
-    };
-    let Some(id) = first.as_string() else {
-        return Value::EMPTY;
-    };
-    let number = vm
-        .heap
-        .strings
-        .with_text(id, |text| number_ops::parse_int(text, radix));
-    Value::from_number(number)
-}
-
 #[inline(always)]
 fn string_slice(vm: &mut Vm, this: Value, first: Value, second: Value, count: usize) -> Value {
     let Some(id) = this.as_string() else {
@@ -630,4 +614,343 @@ fn string_slice(vm: &mut Vm, this: Value, first: Value, second: Value, count: us
         .strings
         .slice(id, start as u32, (end - start) as u32);
     Value::from_string(piece)
+}
+
+#[inline(always)]
+fn is_latin1_ws(byte: u8) -> bool {
+    byte == b' ' || byte.wrapping_sub(0x09) <= 4 || byte == 0xA0
+}
+
+#[inline(always)]
+fn flat_latin1(strings: &StringArena, id: StringId) -> Option<&[u8]> {
+    if let Some(data) = strings.get(id) {
+        return match &data.kind {
+            StringKind::Ascii(text) => Some(text.as_bytes()),
+            StringKind::Latin1(bytes) => Some(bytes),
+            StringKind::Slice { .. } => match strings.text(id) {
+                Some(Text::Latin1(bytes)) => Some(bytes),
+                _ => None,
+            },
+            StringKind::Utf16(_) | StringKind::Rope { .. } => None,
+        };
+    }
+    match strings.text(id) {
+        Some(Text::Latin1(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn pack_decimal(acc: u64, negative: bool) -> Value {
+    if negative {
+        if acc == 0 {
+            return Value::from_f64(-0.0);
+        }
+        if acc <= 0x8000_0000 {
+            return Value::from_i32(acc.wrapping_neg() as i32);
+        }
+        return Value::from_f64(-(acc as f64));
+    }
+    if acc <= i32::MAX as u64 {
+        return Value::from_i32(acc as i32);
+    }
+    Value::from_f64(acc as f64)
+}
+
+/// Parses up to 15 decimal digits with optional leading JS whitespace and sign, stopping at
+/// the first non-digit. Returns `None` for hex prefixes with radix 0 or longer digit runs.
+#[inline(always)]
+fn parse_int_bytes(bytes: &[u8], radix: i32) -> Option<Value> {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len && is_latin1_ws(bytes[i]) {
+        i += 1;
+    }
+    if i == len {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    let negative = match bytes[i] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if i == len {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    if radix == 0 && i + 1 < len && bytes[i] == b'0' && (bytes[i + 1] | 0x20) == b'x' {
+        return None;
+    }
+    let first = bytes[i].wrapping_sub(b'0');
+    if first > 9 {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    let mut acc = u64::from(first);
+    let mut digits = 1usize;
+    i += 1;
+    while i < len {
+        let digit = bytes[i].wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        digits += 1;
+        if digits > 15 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(digit);
+        i += 1;
+    }
+    Some(pack_decimal(acc, negative))
+}
+
+/// Parses a decimal integer string for `Number(text)` with optional JS whitespace at both
+/// ends. Empty/blank text yields `+0`; floats, prefixes, and trailing junk return `None`.
+#[inline(always)]
+fn parse_number_bytes(bytes: &[u8]) -> Option<Value> {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len && is_latin1_ws(bytes[i]) {
+        i += 1;
+    }
+    if i == len {
+        return Some(Value::from_i32(0));
+    }
+    let negative = match bytes[i] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if i == len {
+        return None;
+    }
+    let first = bytes[i].wrapping_sub(b'0');
+    if first > 9 {
+        return None;
+    }
+    let mut acc = u64::from(first);
+    let mut digits = 1usize;
+    i += 1;
+    while i < len {
+        let digit = bytes[i].wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        digits += 1;
+        if digits > 15 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(digit);
+        i += 1;
+    }
+    while i < len && is_latin1_ws(bytes[i]) {
+        i += 1;
+    }
+    if i != len {
+        return None;
+    }
+    Some(pack_decimal(acc, negative))
+}
+
+/// Fast path for `parseInt` / `Number.parseInt` on flat Latin-1 decimal strings, safe numbers,
+/// and arbitrary strings with `i32` radices; other cases return `Value::EMPTY`.
+#[inline(never)]
+fn parse_int(vm: &mut Vm, first: Value, second: Value, count: usize) -> Value {
+    let radix = if count < 2 || second.is_undefined() {
+        0
+    } else {
+        let Some(radix) = second.as_i32() else {
+            return Value::EMPTY;
+        };
+        radix
+    };
+    if let Some(id) = first.as_string() {
+        if (radix == 0 || radix == 10)
+            && let Some(bytes) = flat_latin1(&vm.heap.strings, id)
+            && let Some(value) = parse_int_bytes(bytes, radix)
+        {
+            return value;
+        }
+        let number = vm
+            .heap
+            .strings
+            .with_text(id, |text| number_ops::parse_int(text, radix));
+        return Value::from_number(number);
+    }
+    if radix != 0 && radix != 10 {
+        return Value::EMPTY;
+    }
+    if first.is_i32() {
+        return first;
+    }
+    if first.is_f64() {
+        let value = first.as_f64_unchecked();
+        if value == 0.0 {
+            return Value::from_i32(0);
+        }
+        if (1e-6..1e15).contains(&value.abs()) {
+            return number(value.trunc());
+        }
+    }
+    Value::EMPTY
+}
+
+/// Fast path for `Number(x)` calls (never `new Number`) on primitives and flat Latin-1
+/// decimal integers. Objects, symbols, bigints, floats, and prefixes return `Value::EMPTY`.
+#[inline(never)]
+fn number_call(vm: &Vm, first: Value, count: usize) -> Value {
+    if count == 0 {
+        return Value::from_i32(0);
+    }
+    if first.is_number() {
+        return first;
+    }
+    if let Some(flag) = first.as_bool() {
+        return Value::from_i32(i32::from(flag));
+    }
+    if first.is_null() {
+        return Value::from_i32(0);
+    }
+    if first.is_undefined() {
+        return Value::from_f64(f64::NAN);
+    }
+    if let Some(id) = first.as_string() {
+        let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
+            return Value::EMPTY;
+        };
+        return parse_number_bytes(bytes).unwrap_or(Value::EMPTY);
+    }
+    Value::EMPTY
+}
+
+/// Reads a symbol property from `id` or its prototype chain using the prototype cache.
+/// Returns `None` for proxies, host objects, accessors, or uncached exotic chains.
+#[inline(always)]
+fn read_symbol_tag(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<Value> {
+    if matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host) || header.shape == ShapeId::PROXY
+    {
+        return None;
+    }
+    if !matches!(header.shape, ShapeId::EMPTY | ShapeId::DENSE_ARRAY)
+        && let Some(entry) = crate::builtins::object::own_entry(vm, id, atom)
+    {
+        let plain = !entry.flags.is_accessor() && !entry.value.is_empty();
+        return plain.then_some(entry.value);
+    }
+    let Some(proto) = header.proto else {
+        return Some(Value::UNDEFINED);
+    };
+    let found = crate::vm::ic::inherited(vm, proto, atom);
+    (!found.is_empty()).then_some(found)
+}
+
+/// Builds `[object <tag>]` via the literal cache without heap `String` formatting.
+/// Longer or non-ASCII `Symbol.toStringTag` strings return `Value::EMPTY`.
+#[inline(always)]
+fn format_to_string_tag(vm: &mut Vm, raw: Value, default_bytes: &[u8]) -> Value {
+    let Some(tag_id) = raw.as_string() else {
+        return Value::from_string(vm.heap.strings.literal_ascii(default_bytes));
+    };
+    let mut buf = [0u8; 40];
+    let len = {
+        let Some(bytes) = flat_latin1(&vm.heap.strings, tag_id) else {
+            return Value::EMPTY;
+        };
+        if bytes.len() > 30 || !bytes.is_ascii() {
+            return Value::EMPTY;
+        }
+        buf[..8].copy_from_slice(b"[object ");
+        buf[8..8 + bytes.len()].copy_from_slice(bytes);
+        buf[8 + bytes.len()] = b']';
+        9 + bytes.len()
+    };
+    Value::from_string(vm.heap.strings.literal_ascii(&buf[..len]))
+}
+
+/// Returns the built-in `Object.prototype.toString` label for an `Ordinary` object when it
+/// is neither a boxed wrapper, a stack-traced error subclass, nor an `arguments` object.
+#[inline(always)]
+fn ordinary_to_string_bytes(vm: &Vm, id: ObjectId, header: ObjHeader) -> Option<&'static [u8]> {
+    if header.flags & FLAG_ERROR != 0 {
+        return Some(b"[object Error]");
+    }
+    if header.shape == ShapeId::DICT || header.flags & FLAG_TRACE != 0 {
+        return None;
+    }
+    let Some(proto) = header.proto else {
+        return Some(b"[object Object]");
+    };
+    let object_proto = vm.intrinsics.object_proto?;
+    if proto == object_proto {
+        return (header.shape == ShapeId::EMPTY
+            || crate::builtins::object::own_entry(vm, id, Atom::CALLEE).is_none())
+        .then_some(b"[object Object]");
+    }
+    let plain_sub = Some(proto) != vm.intrinsics.error_proto
+        && vm.heap.header(proto).proto == Some(object_proto);
+    plain_sub.then_some(b"[object Object]")
+}
+
+/// Fast path for `Object.prototype.toString` on primitives, common built-in kinds, plain
+/// objects, and cached ASCII `Symbol.toStringTag` values; other cases return `Value::EMPTY`.
+#[inline(never)]
+fn object_to_string(vm: &mut Vm, this: Value) -> Value {
+    if this.is_undefined() {
+        return Value::from_string(vm.heap.strings.literal_ascii(b"[object Undefined]"));
+    }
+    if this.is_null() {
+        return Value::from_string(vm.heap.strings.literal_ascii(b"[object Null]"));
+    }
+    let tag_atom = Atom::from_symbol(SYMBOL_TO_STRING_TAG);
+    let Some(id) = this.as_object() else {
+        let (proto, default_bytes): (Option<ObjectId>, &[u8]) = if this.is_string() {
+            (vm.intrinsics.string_proto, b"[object String]")
+        } else if this.is_number() {
+            (vm.intrinsics.number_proto, b"[object Number]")
+        } else if this.is_bool() {
+            (vm.intrinsics.boolean_proto, b"[object Boolean]")
+        } else {
+            return Value::EMPTY;
+        };
+        let Some(raw) = proto.and_then(|p| read_symbol_tag(vm, p, vm.heap.header(p), tag_atom))
+        else {
+            return Value::EMPTY;
+        };
+        return format_to_string_tag(vm, raw, default_bytes);
+    };
+    if vm.global_object == Some(id) {
+        return Value::EMPTY;
+    }
+    let header = vm.heap.header(id);
+    let Some(raw) = read_symbol_tag(vm, id, header, tag_atom) else {
+        return Value::EMPTY;
+    };
+    if raw.is_string() {
+        return format_to_string_tag(vm, raw, b"");
+    }
+    let default_bytes: &[u8] = match header.kind {
+        ObjectKind::Array => b"[object Array]",
+        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn => b"[object Function]",
+        ObjectKind::RegExp => b"[object RegExp]",
+        ObjectKind::Date => b"[object Date]",
+        ObjectKind::Arguments => b"[object Arguments]",
+        ObjectKind::Ordinary => {
+            let Some(bytes) = ordinary_to_string_bytes(vm, id, header) else {
+                return Value::EMPTY;
+            };
+            bytes
+        }
+        _ => return Value::EMPTY,
+    };
+    Value::from_string(vm.heap.strings.literal_ascii(default_bytes))
 }
