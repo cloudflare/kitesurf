@@ -27,7 +27,7 @@ pub use data::{
     FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackTraceData,
     SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
-pub(crate) use data::{RegExpLookups, RegExpProtocol};
+pub(crate) use data::{LITERALS, RegExpLookups, RegExpProtocol};
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, SetData};
 pub(crate) use promise::{

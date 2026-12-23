@@ -238,7 +238,13 @@ pub(crate) struct RegExpLookups {
     pub(crate) match_shape: Option<ShapeId>,
     pub(crate) protocol: Option<(u32, ObjectId, RegExpProtocol)>,
     pub(crate) legacy: Option<(ObjectId, ObjectId)>,
+    /// What the last literals turned into, by the number of their source. A literal in a loop
+    /// makes a new object every time, but its flags and its compiled pattern stay the same.
+    /// Freed strings pass their ids on, so a collection clears this.
+    pub(crate) literals: [Option<RegExpData>; LITERALS],
 }
+
+pub(crate) const LITERALS: usize = 32;
 
 /// Which of the methods that scripts can replace are still built in. Without the ones for
 /// `replace`, all other operations can still take their short path.

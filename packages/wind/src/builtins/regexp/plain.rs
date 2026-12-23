@@ -6,7 +6,6 @@ use smallvec::SmallVec;
 
 use super::engine::Matches;
 use super::*;
-use crate::builtins::regexp_cache::regexp_shape;
 pub(super) use crate::builtins::regexp_cache::last_index_atom;
 use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
 use crate::string::{MAX_STRING_UNITS, Text, TextBuilder};
@@ -94,9 +93,9 @@ fn protocol(vm: &mut Vm) -> RegExpProtocol {
     verdict
 }
 
-/// Whether `replace` and `replaceAll` of a string would only find built-in methods on a RegExp
-/// that `is_plain` accepts.
-pub(super) fn replaces_as_built_in(vm: &mut Vm) -> bool {
+/// Whether `match`, `replace` and `replaceAll` of a string would only find built-in methods on a
+/// RegExp that `look` accepts.
+pub(super) fn is_called_as_built_in(vm: &mut Vm) -> bool {
     protocol(vm).replace
 }
 
@@ -138,32 +137,147 @@ fn store_last_index(
     index: u32,
 ) -> R<()> {
     match (place, rx.as_object()) {
-        (Some(LastIndex::Slot(offset)), Some(id)) => write_own_slot(vm, id, offset, num(index)),
-        (Some(LastIndex::Entry), Some(id)) => {
-            let raw = vm.heap.header(id).aux;
-            if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
-                && let Some(entry) = dict.iter_mut().next()
-            {
-                entry.value = num(index);
-            }
+        (Some(place), Some(id)) => {
+            place.store(vm, id, index);
             Ok(())
         }
         _ => set_li(vm, host, rx, index),
     }
 }
 
-/// Recognizes a RegExp on which a whole operation can run in Rust: nothing shadows the built-in
-/// protocol, and `lastIndex` is the only own property and holds a number.
-pub(super) fn is_plain(vm: &mut Vm, rx: V) -> bool {
-    let Some(id) = regexp_id(vm, rx) else {
-        return false;
+impl LastIndex {
+    fn store(self, vm: &mut Vm, id: Oid, index: u32) {
+        match self {
+            Self::Slot(offset) => {
+                // The property is there, so this neither fails nor makes room.
+                let _ = write_own_slot(vm, id, offset, num(index));
+            }
+            Self::Entry => {
+                let raw = vm.heap.header(id).aux;
+                if let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(raw)
+                    && let Some(entry) = dict.iter_mut().next()
+                {
+                    entry.value = num(index);
+                }
+            }
+        }
+    }
+}
+
+/// A RegExp on which a whole operation can run in Rust: nothing shadows the built-in protocol,
+/// and `lastIndex` is the only own property and holds a number. It holds what one look at the
+/// object told, so that no operation has to look again.
+pub(super) struct Plain {
+    id: Oid,
+    data: RegExpData,
+    flags: Flags,
+    place: LastIndex,
+    last: f64,
+}
+
+pub(super) fn look(vm: &mut Vm, rx: V) -> Option<Plain> {
+    let id = rx.as_object()?;
+    let header = vm.heap.header(id);
+    let known = header.kind == ObjectKind::RegExp
+        && header.proto == vm.intrinsics.regexp_proto
+        && header.flags & FLAG_IS_PROTO == 0;
+    if !known || !protocol(vm).exec {
+        return None;
+    }
+    // The shape of a new RegExp says that `lastIndex` is in the first slot and can be written.
+    let (place, last) = if vm.heap.regexp_lookups.object_shape == Some(header.shape) {
+        (LastIndex::Slot(0), vm.heap.inline_value(id, 0).as_f64()?)
+    } else {
+        dict_of(vm, id).filter(|dict| dict.len() == 1)?;
+        last_index(vm, id)?
     };
-    let alone = vm.heap.shape_of(id) == regexp_shape(vm)
-        || dict_of(vm, id).is_some_and(|dict| dict.len() == 1);
-    alone
-        && vm.heap.proto_of(id) == vm.intrinsics.regexp_proto
-        && last_index(vm, id).is_some()
-        && protocol(vm).exec
+    let data = *vm.heap.regexps.get_raw(header.payload as u32)?;
+    let parsed = data.flags_bits & RegExpData::PARSED != 0;
+    let flags = Flags(data.flags_bits as u16);
+    parsed.then_some(Plain {
+        id,
+        data,
+        flags,
+        place,
+        last,
+    })
+}
+
+impl Plain {
+    pub(super) fn is_global(&self) -> bool {
+        self.flags.0 & Flags::GLOBAL != 0
+    }
+
+    fn compiled(&self, vm: &mut Vm) -> R<Rc<CompiledPattern>> {
+        engine::compile_object(vm, self.id, &self.data, self.flags)
+    }
+
+    /// `exec` up to the point where it would build the match array. Nothing here can start a
+    /// collection, so nothing has to be rooted for it.
+    pub(super) fn exec(&self, vm: &mut Vm, input: Sid) -> R<Option<RegExpMatch>> {
+        let tracked = self.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+        let start = if tracked { length_of(self.last) } else { 0 };
+        let matched = if start > u64::from(vm.heap.strings.len(input)) {
+            None
+        } else {
+            let compiled = self.compiled(vm)?;
+            compiled.exec_heap_fuel(vm, input, start as u32)?
+        };
+        if tracked {
+            let next = matched.as_ref().map_or(0, |matched| matched.range.end);
+            self.place.store(vm, self.id, next);
+        }
+        if let Some(matched) = &matched {
+            legacy::write_match(vm, input, matched);
+        }
+        Ok(matched)
+    }
+
+    /// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match
+    /// that resets it, and records only the last match for `RegExp.$1` since no script runs in
+    /// between.
+    fn exec_all(&self, vm: &mut Vm, input: Sid) -> R<Matches> {
+        self.place.store(vm, self.id, 0);
+        let compiled = self.compiled(vm)?;
+        let found = compiled.exec_all_fuel(vm, input)?;
+        if let Some(last) = found.last() {
+            legacy::write_match(vm, input, last);
+        }
+        Ok(found)
+    }
+
+    pub(super) fn match_text(&self, vm: &mut Vm, host: H<'_>, input: Sid) -> R<V> {
+        if !self.is_global() {
+            let matched = self.exec(vm, input)?;
+            return matched.map_or(Ok(V::NULL), |matched| {
+                build_match_array(vm, host, input, &matched)
+            });
+        }
+        let found = self.exec_all(vm, input)?;
+        if found.is_empty() {
+            return Ok(V::NULL);
+        }
+        let whole = found.iter();
+        let values = whole.map(|matched| slice_value(vm, input, &matched.range));
+        let values = values.collect();
+        make_array_owned(vm, values)
+    }
+
+    /// `Symbol.search` puts `lastIndex` back when it is done. Nothing can see it change in
+    /// between, so it is not written at all.
+    pub(super) fn search(&self, vm: &mut Vm, input: Sid) -> R<V> {
+        let compiled = self.compiled(vm)?;
+        let Some(matched) = compiled.exec_heap_fuel(vm, input, 0)? else {
+            return Ok(V::from_i32(-1));
+        };
+        legacy::write_match(vm, input, &matched);
+        Ok(num(matched.range.start))
+    }
+}
+
+/// Recognizes a RegExp that `look` accepts.
+pub(super) fn is_plain(vm: &mut Vm, rx: V) -> bool {
+    look(vm, rx).is_some()
 }
 
 pub(super) fn length_of(number: f64) -> u64 {
@@ -209,43 +323,6 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
         }
         Ok(matched)
     })
-}
-
-/// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match that
-/// resets it, and records only the last match for `RegExp.$1` since no script runs in between.
-fn exec_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Matches> {
-    let (id, data, flags) = regexp_data(vm, rx)?;
-    let place = last_index(vm, id).map(|(place, _)| place);
-    store_last_index(vm, host, rx, place, 0)?;
-    let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let found = compiled.exec_all_fuel(vm, input)?;
-    if let Some(last) = found.last() {
-        legacy::record_match(vm, rx, input, last);
-    }
-    Ok(found)
-}
-
-pub(super) fn match_strings(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
-    let found = exec_all(vm, host, rx, input)?;
-    if found.is_empty() {
-        return Ok(V::NULL);
-    }
-    let whole = found.iter();
-    let values = whole.map(|matched| slice_value(vm, input, &matched.range));
-    let values = values.collect();
-    make_array_owned(vm, values)
-}
-
-/// `Symbol.search` puts `lastIndex` back when it is done. On a plain RegExp nothing can see it
-/// change in between, so it is not written at all.
-pub(super) fn search(vm: &mut Vm, rx: V, input: Sid) -> R<V> {
-    let (id, data, flags) = regexp_data(vm, rx)?;
-    let compiled = engine::compile_object(vm, id, &data, flags)?;
-    let Some(matched) = compiled.exec_heap_fuel(vm, input, 0)? else {
-        return Ok(V::from_i32(-1));
-    };
-    legacy::record_match(vm, rx, input, &matched);
-    Ok(num(matched.range.start))
 }
 
 #[derive(Clone, Copy)]
@@ -456,26 +533,34 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     out.finish(vm, input)
 }
 
-/// The caller keeps the input and the replacement alive.
-/// Both are read again after a replacer has run code of the page.
+/// Both texts are read again after a replacer has run code of the page. The RegExp is not needed
+/// any more by then.
 pub(super) fn replace(
     vm: &mut Vm,
     host: H<'_>,
-    rx: V,
+    rx: &Plain,
     input: Sid,
     replacement: Replacement,
 ) -> R<V> {
-    let global = regexp_data(vm, rx)?.2.0 & Flags::GLOBAL != 0;
-    let found = if global {
-        exec_all(vm, host, rx, input)?
+    let found = if rx.is_global() {
+        rx.exec_all(vm, input)?
     } else {
-        exec_raw(vm, host, rx, input)?.into_iter().collect()
+        rx.exec(vm, input)?.into_iter().collect()
     };
     if found.is_empty() {
         return Ok(sv(input));
     }
-    match replacement {
-        Replacement::Function(function) => call_replacer(vm, host, function, input, &found),
-        Replacement::Template(template) => expand(vm, input, template, &found),
-    }
+    with_roots(vm, |vm| {
+        vm.root_temp(sv(input));
+        match replacement {
+            Replacement::Function(function) => {
+                vm.root_temp(function);
+                call_replacer(vm, host, function, input, &found)
+            }
+            Replacement::Template(template) => {
+                vm.root_temp(sv(template));
+                expand(vm, input, template, &found)
+            }
+        }
+    })
 }

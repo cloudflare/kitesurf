@@ -37,6 +37,7 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         heap.shapes.bump_all_proto_epochs();
     }
     stats.strings_freed = heap.strings.sweep(full);
+    heap.regexp_lookups.literals = Default::default();
     stats.symbols_freed = heap.symbols.sweep(full, drop);
     stats.bigints_freed = heap.bigints.sweep(full, drop);
     stats.upvalues_freed = heap.upvalues.sweep(full, drop);

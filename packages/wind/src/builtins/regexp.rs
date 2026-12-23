@@ -503,6 +503,12 @@ fn builtin_exec(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
 }
 
 fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
+    if let Some(input) = arg(args, 0).as_string()
+        && let Some(rx) = plain::look(vm, this)
+    {
+        let matched = rx.exec(vm, input)?;
+        return matched.map_or(Ok(V::NULL), |matched| build_match_array(vm, host, input, &matched));
+    }
     regexp_id(vm, this).ok_or_else(|| type_err(BAD))?;
     let input = to_str(vm, host, arg(args, 0))?;
     builtin_exec(vm, host, this, input)
@@ -511,7 +517,9 @@ fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 #[rustfmt::skip]
 fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     let rx_id = rx.as_object().ok_or_else(|| type_err(BAD))?;
-    if plain::is_plain(vm, rx) { return builtin_exec(vm, host, rx, input); }
+    if let Some(rx) = plain::look(vm, rx) {
+        return rx.exec(vm, input)?.map_or(Ok(V::NULL), |matched| build_match_array(vm, host, input, &matched));
+    }
     with_roots(vm, |vm| {
         vm.root_temp(rx);
         let exec = prop(vm, host, rx, "exec")?; vm.root_temp(exec);
@@ -527,11 +535,12 @@ fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
 
 #[rustfmt::skip]
 fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
+    if let Some(input) = arg(args, 0).as_string() && let Some(rx) = plain::look(vm, this) { return Ok(vb(rx.exec(vm, input)?.is_some())); }
     this.as_object().ok_or_else(|| type_err("RegExp test called on non-RegExp"))?;
     let input = to_str(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this); vm.root_temp(sv(input));
-        if plain::is_plain(vm, this) { return Ok(vb(plain::exec_raw(vm, host, this, input)?.is_some())); }
+        if let Some(rx) = plain::look(vm, this) { return Ok(vb(rx.exec(vm, input)?.is_some())); }
         let result = exec_abstract(vm, host, this, input)?;
         Ok(if result.is_nullish() { FALSE } else { TRUE })
     })
@@ -541,21 +550,19 @@ fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
     with_roots(vm, |vm| {
         let input_value = sv(input); vm.root_temp(input_value);
-        let mut elements = Vec::with_capacity(1 + matched.captures.len());
-        let whole = slice_value(vm, input, &matched.range); vm.root_temp(whole); elements.push(whole);
-        for capture in &matched.captures {
-            let value = capture.as_ref().map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
-            vm.root_temp(value); elements.push(value);
-        }
         let groups = if matched.named_groups.is_empty() { V::UNDEFINED } else { named_obj(vm, host, input, matched, false)? };
         vm.root_temp(groups);
-        let result = make_array_owned(vm, elements)?; vm.root_temp(result);
-        if let Some(id) = result.as_object() {
-            let mut header = vm.heap.header(id);
-            header.shape = plain::match_shape(vm);
-            header.aux = vm.heap.alloc_overflow(&[num(matched.range.start), input_value, groups]).raw();
-            vm.heap.set_header(id, &header);
-        }
+        let shape = plain::match_shape(vm);
+        let id = fresh_object(vm, ObjectKind::Array, SlabClass::Class0, shape, vm.intrinsics.array_proto);
+        let result = V::from_object(id); vm.root_temp(result);
+        // The array takes everything at once, and nothing before that can start a collection.
+        let mut elements = Vec::with_capacity(1 + matched.captures.len());
+        elements.push(slice_value(vm, input, &matched.range));
+        for capture in &matched.captures { elements.push(capture.as_ref().map_or(V::UNDEFINED, |range| slice_value(vm, input, range))); }
+        let mut header = vm.heap.header(id);
+        header.elements = Some(vm.heap.alloc_elements(super::elements_from_owned(elements)));
+        header.aux = vm.heap.alloc_overflow(&[num(matched.range.start), input_value, groups]).raw();
+        vm.heap.set_header(id, &header);
         if matched.indices.is_some() { let indices = build_indices(vm, host, input, matched)?; vm.root_temp(indices); data_prop(vm, host, result, "indices", indices)?; }
         Ok(result)
     })
@@ -623,10 +630,7 @@ pub fn regexp_match(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let input = to_str(vm, host, arg(args, 0))?; vm.root_temp(sv(input));
-        if plain::is_plain(vm, this) {
-            let global = regexp_data(vm, this)?.2.0 & Flags::GLOBAL != 0;
-            return if global { plain::match_strings(vm, host, this, input) } else { builtin_exec(vm, host, this, input) };
-        }
+        if let Some(rx) = plain::look(vm, this) { return rx.match_text(vm, host, input); }
         let flags = flags_string(vm, host, this)?;
         if !flags.contains('g') { return exec_abstract(vm, host, this, input); }
         let unicode = flags.contains('u') || flags.contains('v');
@@ -706,7 +710,7 @@ pub fn regexp_search(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let input = to_str(vm, host, arg(args, 0))?; vm.root_temp(sv(input));
-        if plain::is_plain(vm, this) { return plain::search(vm, this, input); }
+        if let Some(rx) = plain::look(vm, this) { return rx.search(vm, input); }
         let previous = get_last_index(vm, host, this)?; vm.root_temp(previous);
         if !same_value_number(previous, V0) { set_last_index(vm, host, this, V0)?; }
         let result = exec_abstract(vm, host, this, input)?; vm.root_temp(result);
@@ -878,15 +882,19 @@ pub(crate) fn replace_text(
     all: bool,
 ) -> Option<R<V>> {
     let input = input.as_string()?;
+    let rx = plain::look(vm, rx).filter(|rx| rx.is_global() || !all)?;
     let replacement = match value.as_string() {
         Some(template) => Replacement::Template(template),
         None => Replacement::Function(Some(value).filter(|&value| is_callable(vm, value))?),
     };
-    if !plain::is_plain(vm, rx) || !plain::replaces_as_built_in(vm) {
-        return None;
-    }
-    let global = regexp_data(vm, rx).ok()?.2.0 & Flags::GLOBAL != 0;
-    (global || !all).then(|| plain::replace(vm, host, rx, input, replacement))
+    plain::is_called_as_built_in(vm).then(|| plain::replace(vm, host, &rx, input, replacement))
+}
+
+/// Runs `input.match(rx)` when no script can notice how. `None` means that nothing has happened.
+pub(crate) fn match_text(vm: &mut Vm, host: H<'_>, rx: V, input: V) -> Option<R<V>> {
+    let input = input.as_string()?;
+    let rx = plain::look(vm, rx)?;
+    plain::is_called_as_built_in(vm).then(|| rx.match_text(vm, host, input))
 }
 
 /// Implements `RegExp.prototype[Symbol.replace]`.
@@ -908,7 +916,7 @@ pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
                 Replacement::Template(id)
             }
         };
-        if plain::is_plain(vm, this) { return plain::replace(vm, host, this, input, replacement); }
+        if let Some(rx) = plain::look(vm, this) { return plain::replace(vm, host, &rx, input, replacement); }
         let template = match replacement {
             Replacement::Template(id) => vm.heap.strings.code_units(id),
             Replacement::Function(_) => Vec::new(),

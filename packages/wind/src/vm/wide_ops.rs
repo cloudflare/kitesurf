@@ -6,7 +6,7 @@
 
 use crate::error::{ErrorKind, JsError};
 use crate::builtins::regexp_cache::{alloc_regexp, parse_regexp_flags_from_heap};
-use crate::heap::RegExpData;
+use crate::heap::{LITERALS, RegExpData};
 use crate::value::{ObjectId, Value};
 
 use super::Vm;
@@ -57,8 +57,18 @@ pub(super) fn new_regexp_from_values(
     let (Some(source), Some(flag_id)) = (pattern.as_string(), flags.as_string()) else {
         return Err(JsError::new(ErrorKind::TypeError, "invalid RegExp"));
     };
-    let bits = parse_regexp_flags_from_heap(&vm.heap, flag_id)?;
-    let data = RegExpData::new(source, flag_id, bits.0);
+    let place = source.0 as usize % LITERALS;
+    let known = vm.heap.regexp_lookups.literals[place]
+        .filter(|known| known.source == source && known.flags == flag_id);
+    let data = match known {
+        Some(data) => data,
+        None => {
+            let bits = parse_regexp_flags_from_heap(&vm.heap, flag_id)?;
+            let data = RegExpData::new(source, flag_id, bits.0);
+            vm.heap.regexp_lookups.literals[place] = Some(data);
+            data
+        }
+    };
     Ok(alloc_regexp(vm, data, vm.intrinsics.regexp_proto))
 }
 

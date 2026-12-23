@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::super::R;
 use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
 use super::backtrack::OwnRegex;
-use crate::heap::{CompiledHandle, Heap, RegExpData};
+use crate::heap::{CompiledHandle, Heap, LITERALS, RegExpData};
 use crate::parser::RegExpFlags;
 use crate::string::TextView;
 use crate::value::{ObjectId, StringId};
@@ -227,6 +227,11 @@ pub fn compile_object(
     let raw = vm.heap.header(regexp).payload as u32;
     if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
         data.compiled = handle;
+    }
+    if let Some(literal) = &mut vm.heap.regexp_lookups.literals[data.source.0 as usize % LITERALS]
+        && (literal.source, literal.flags) == (data.source, data.flags)
+    {
+        literal.compiled = handle;
     }
     Ok(compiled)
 }

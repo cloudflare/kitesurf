@@ -246,6 +246,11 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     if vm.heap.proto_of(rx_id) != vm.intrinsics.regexp_proto {
         return;
     }
+    write_match(vm, input, matched);
+}
+
+/// The same for a RegExp that is known to be one of this realm.
+pub(super) fn write_match(vm: &mut Vm, input: Sid, matched: &RegExpMatch) {
     let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
         return;
     };
