@@ -544,6 +544,11 @@ async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): 
   } catch {}
 }
 
+// HTML/Infra "strip and collapse ASCII whitespace" (U+0009, U+000A, U+000C, U+000D, U+0020).
+function stripAndCollapseAsciiWhitespace(s: string): string {
+  return s.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
+}
+
 function recordNavigationHistory(target: TargetState, url: string, transitionType: string): void {
   if (transitionType === "back_forward") return;
   if (transitionType === "reload") {
@@ -963,7 +968,7 @@ export const pageDomain = defineDomain("Page", {
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
-      target.title = target.docScan.title;
+      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title);
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
@@ -1905,7 +1910,7 @@ async function navigatePage(
         () => scanDocument(scanInput),
         { bytes: html.length },
       );
-      target.title = target.docScan.title;
+      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title);
       pageHtml = html;
       if (
         scanInput instanceof Uint8Array &&
