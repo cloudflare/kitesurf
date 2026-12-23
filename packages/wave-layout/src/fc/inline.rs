@@ -552,6 +552,29 @@ struct LineRenderInput<'a> {
     offset: (f32, f32),
 }
 
+/// The indent of the first line in a box. Only the first line of a block has it, so text that comes
+/// after another block in there has none.
+fn first_line_indent(boxes: &BoxTree, id: BoxId, style: &BoxStyle, basis: Option<f32>) -> f32 {
+    let indent = style.text_indent.resolve_or_zero(basis);
+    let is_ruby = matches!(
+        style.display,
+        DisplayMode::RubyBase | DisplayMode::RubyBaseContainer | DisplayMode::RubyText | DisplayMode::RubyTextContainer
+    );
+    if is_ruby || indent == 0.0 {
+        return 0.0;
+    }
+    let anonymous = boxes.get(id).filter(|node| node.kind == BoxKind::AnonymousBlock);
+    let Some(parent) = anonymous.and_then(|node| node.parent) else { return indent };
+    let mut before = boxes.children(parent).take_while(|&sibling| sibling != id);
+    let is_block = |sibling: BoxId| {
+        let style = boxes.style(sibling);
+        style.is_some_and(|style| {
+            style.float == FloatSide::None && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+        })
+    };
+    if before.any(is_block) { 0.0 } else { indent }
+}
+
 /// Measure an inline formatting context's min-content and max-content sizes.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
@@ -566,17 +589,7 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     let root_node = boxes.get(box_id).and_then(|b| b.node_id);
     let root_plaintext = matches!(computed_unicode_bidi(ctx.doc, root_node), UnicodeBidi::Plaintext);
     let (mode, direction) = (style.writing_mode, style.direction);
-    let indent = if matches!(
-        style.display,
-        DisplayMode::RubyBase
-            | DisplayMode::RubyBaseContainer
-            | DisplayMode::RubyText
-            | DisplayMode::RubyTextContainer
-    ) {
-        0.0
-    } else {
-        style.text_indent.resolve_or_zero(space.pct_inline)
-    };
+    let indent = first_line_indent(boxes, box_id, style, space.pct_inline);
     let allow_wrap = style.white_space.allows_wrap();
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     // Percentages inside refer to the size that is being measured here.
@@ -906,17 +919,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 _ => {}
             }
         }
-        let indent = if matches!(
-            style.display,
-            DisplayMode::RubyBase
-                | DisplayMode::RubyBaseContainer
-                | DisplayMode::RubyText
-                | DisplayMode::RubyTextContainer
-        ) {
-            0.0
-        } else {
-            style.text_indent.resolve_or_zero(Some(inline))
-        };
+        let indent = first_line_indent(ctx.boxes, box_id, style, Some(inline));
         let strut_height = strut_line_height(style, &ctx.text.fonts);
         let mut measuring_exclusions = ExclusionSpace::new();
         make_plans(
@@ -1083,7 +1086,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
                 inside.unwrap_or(default)
             }
         } else {
-            first_baseline.or(last_baseline).unwrap_or(fallback)
+            let own = if is_control { content_bottom } else { fallback };
+            first_baseline.or(last_baseline).unwrap_or(own)
         };
         // Items may overflow a grid or a flex container, and their baseline with them.
         atom.baseline = if mode.is_vertical() { baseline } else { baseline.max(0.0) };
@@ -1109,17 +1113,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         .items
         .iter()
         .any(|item| matches!(item, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)));
-    let indent = if matches!(
-        style.display,
-        DisplayMode::RubyBase
-            | DisplayMode::RubyBaseContainer
-            | DisplayMode::RubyText
-            | DisplayMode::RubyTextContainer
-    ) {
-        0.0
-    } else {
-        style.text_indent.resolve_or_zero(Some(inline))
-    };
+    let indent = first_line_indent(ctx.boxes, box_id, style, Some(inline));
     let strut_height = strut_line_height(style, &ctx.text.fonts);
     let first_line_style = s.first_line.as_ref().map(|line| {
         style_by_id(ctx.boxes, &s.dom_styles, line.pseudo_style).clone()

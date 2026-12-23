@@ -655,10 +655,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .max(min_b)
     };
     let explicit_b = if subgridded_rows {
-        space
-            .used_block
-            .filter(|v| v.is_finite())
-            .map(|v| v.max(0.0))
+        imposed_b.map(|v| v.max(0.0))
+    } else if let Some(imposed) = imposed_b {
+        Some(imposed.max(0.0).max(min_b).min(max_b))
     } else {
         Some(axis_value(style, mode, Axis::Rows))
             .filter(|&value| !resolved(value))
@@ -667,12 +666,6 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .map(|v| border_size(style, v.max(0.0), inset_b))
             .map(|v| (v - inset_b).max(0.0))
             .map(|v| v.max(min_b).min(max_b))
-            .or_else(|| {
-                space
-                    .used_block
-                    .filter(|v| v.is_finite())
-                    .map(|v| v.max(0.0).max(min_b).min(max_b))
-            })
     };
     let derived_b = if subgridded_rows {
         None

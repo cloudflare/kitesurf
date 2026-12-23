@@ -108,6 +108,12 @@ simple_enums! {
     #[doc = "CSS `text-orientation` value."] TextOrientation default Mixed { Mixed, Upright, Sideways };
 }
 
+impl BreakValue {
+    pub(crate) fn is_forced_in_columns(self) -> bool {
+        matches!(self, Self::Always | Self::Page | Self::Column)
+    }
+}
+
 /// Vertical alignment of inline content relative to the line box.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum VerticalAlign {

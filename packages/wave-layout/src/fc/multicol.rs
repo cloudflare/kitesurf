@@ -6,12 +6,14 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::box_tree::BoxTree;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::OofCandidate;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, WritingMode};
-use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap};
-use crate::FragmentId;
+use crate::style_extract::{
+    BoxStyle, BreakValue, ColumnFill, ColumnWrap, FloatSide, PositionKind,
+};
+use crate::{BoxId, FragmentId};
 
 mod slice;
 mod spanner;
@@ -431,7 +433,7 @@ fn place_segment_columns(
             if let Some(continuation) = split_fragment(
                 boxes,
                 tree,
-                &mut breaks.overflow,
+                (&mut breaks.overflow, &mut breaks.made_cuts),
                 child_id,
                 child_top,
                 ColumnCut {
@@ -545,7 +547,11 @@ fn place_segment_columns(
         }
     }
     for candidate in oof.iter_mut() {
-        if candidate.origin.is_some_and(|origin| origin != container) {
+        if let Some(origin) = candidate.origin.filter(|&origin| origin != container) {
+            let point = (candidate.static_pos.x, candidate.static_pos.y);
+            let (piece, (x, y)) = breaks.made_cuts.find(origin, point, axis);
+            candidate.origin = Some(piece);
+            (candidate.static_pos.x, candidate.static_pos.y) = (x, y);
             continue;
         }
         let flow = candidate.static_pos.y - content_block_origin - seg_origin_flow;
@@ -577,6 +583,29 @@ fn place_segment_columns(
     };
     let used_columns = columns.iter().map(|column| column.index + 1).max();
     (last, used_columns.unwrap_or(0) as u32, ordered_ids)
+}
+
+/// Whether a forced break comes before a box. One before its first child counts for the box.
+pub(crate) fn starts_column(boxes: &BoxTree, mut id: BoxId) -> bool {
+    loop {
+        let (Some(node), Some(style)) = (boxes.get(id), boxes.style(id)) else {
+            return false;
+        };
+        if style.break_before.is_forced_in_columns() {
+            return true;
+        }
+        if !matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+            return false;
+        }
+        let first = boxes.children(id).find(|&child| {
+            boxes.style(child).is_some_and(|style| {
+                style.float == FloatSide::None
+                    && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+            })
+        });
+        let Some(first) = first else { return false };
+        id = first;
+    }
 }
 
 enum Segment {

@@ -35,6 +35,60 @@ fn assert_boxes(html: &str, want: &str) {
 }
 
 #[test]
+fn only_the_first_line_of_a_block_is_indented() {
+    assert_boxes(
+        "<div style='text-indent:30px;width:200px'><i id=a></i><b></b><i id=after></i></div>\
+         <div style='text-indent:30px;width:200px'><i id=float style='float:left'></i><i id=b></i></div>",
+        "a: 30 0 20 10
+         after: 0 40 20 10
+         float: 0 60 20 10
+         b: 50 60 20 10",
+    );
+}
+
+#[test]
+fn a_flex_box_shrinks_the_rows_of_a_grid() {
+    assert_boxes(
+        "<div style='display:flex;flex-direction:column;height:60px'>\
+         <div id=grid style='display:grid;height:100px;grid-template-rows:1fr 1fr'>\
+         <b id=top></b><b id=bottom></b></div></div>",
+        "grid: 0 0 800 60
+         top: 0 0 800 20
+         bottom: 0 30 800 20",
+    );
+}
+
+#[test]
+fn space_around_centres_only_a_positioned_box_without_room() {
+    assert_boxes(
+        "<style>section{display:flex;width:4px;height:12px;justify-content:space-around;\
+         margin-left:50px;position:relative}</style>\
+         <section><div id=positioned style='position:absolute;width:8px;height:6px'></div></section>\
+         <section><i id=in_flow style='flex:none'></i></section>",
+        "positioned: 48 0 8 6
+         in_flow: 50 12 20 10",
+    );
+}
+
+#[test]
+fn a_forced_column_break_keeps_the_margin_after_it() {
+    assert_boxes(
+        "<style>.c{columns:3;column-fill:auto;column-gap:0;width:300px;height:100px}\
+         .p{break-before:column}.t{margin-top:10px}</style>\
+         <div class=c><b style='margin-bottom:30px'></b><b class='p t' id=a></b></div>\
+         <div class=c><b style='break-after:column;margin-bottom:30px'></b><b class=t id=b></b></div>\
+         <div class=c><b></b><div id=outer style='border-top:4px solid'>\
+         <b class='p t' id=c></b></div></div>\
+         <div class=c><b style='height:90px'></b><b id=unforced style='margin-top:20px'></b></div>",
+        "a: 100 10 100 20
+         b: 100 110 100 20
+         outer: 100 200 100 34
+         c: 100 214 100 20
+         unforced: 100 300 100 20",
+    );
+}
+
+#[test]
 fn percentages_in_tables_share_out_the_width() {
     assert_boxes(
         "<style>table{border-spacing:0;border-collapse:separate}td{padding:0}</style>\

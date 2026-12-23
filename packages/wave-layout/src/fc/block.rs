@@ -685,7 +685,7 @@ mod inner {
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
             scroll_end, reverse_x, reverse_y,
-            container_frag: fragment_id, cursor: 0.0, pending,
+            container_frag: fragment_id, cursor: 0.0, pending, column_start: 0.0, column_ended: false,
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
             quirk_pct_block: explicit_content.or(definite_basis(space, node.kind)).is_none(),
@@ -946,7 +946,7 @@ mod inner {
         border_start: LogicalPoint,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
         mode: WritingMode, dir: Direction,
-        container_frag: FragmentId, cursor: f32, pending: MarginStrut,
+        container_frag: FragmentId, cursor: f32, pending: MarginStrut, column_start: f32, column_ended: bool,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         stretch_collapses: (bool, bool),
         quirk_pct_block: bool,
@@ -1355,10 +1355,25 @@ mod inner {
             has_lines && self.exclusions.settle(plan.top_strut.sum())
         }
 
+        /// Before a child that a forced break puts in a new column: the margins above stay behind in
+        /// the last column, and only the ones of the child count at the top of the new one.
+        fn start_forced_column(&mut self, child: BoxId) {
+            let is_first = self.cursor == 0.0 && self.pending.sum() == 0.0;
+            if self.span_inline.is_none() || self.collapse_top_open || is_first {
+                return;
+            }
+            let after = std::mem::take(&mut self.column_ended);
+            if after || crate::fc::multicol::starts_column(self.ctx.boxes, child) {
+                self.pending = MarginStrut::default();
+                self.column_start = self.bfc_block_offset + self.cursor;
+            }
+        }
+
         /// Resolve the constraints an in-flow child is laid out with. Kept out of the recursive
         /// frame, as is `place_in_flow`, so deep trees use less stack.
         #[inline(never)]
         fn plan_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) -> InFlowPlan {
+            self.start_forced_column(child);
             let floats_before = self.exclusions.len();
             let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
             let margin_block_start = edges.logical.margin.block_start.unwrap_or(0.0);
@@ -1394,6 +1409,7 @@ mod inner {
             }
             space.fragmentainer_offset = self.bfc_block_offset + provisional_border_top;
             if let Some(block) = self.multicol_block {
+                space.fragmentainer_offset -= self.column_start;
                 space.fragmentainer_block_size = Some(block);
             }
             space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
@@ -1703,6 +1719,7 @@ mod inner {
                     self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 }
             }
+            self.column_ended |= style.break_after.is_forced_in_columns();
             if style.position == PositionKind::Sticky && !self.ctx.is_kept(fragment) {
                 let cb_rect = container_padding_rect(self.ctx, self.container_frag);
                 let scroll = self.ctx.scroll_container_fragment(child);

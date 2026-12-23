@@ -1488,7 +1488,12 @@ mod helpers {
         let free_main = main_size - (main_border + main_m[0] + main_m[1]);
         let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
         let main_ctx = AxisCtx { is_inline: cfg.is_row, reverse: cfg.main_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
-        let (justify_offset, _) = justify((style.justify_content, style.justify_content_safe()), free_main, 1, main_ctx);
+        // Space around the only item centres it, also where it has no room.
+        let main_align = match style.justify_content {
+            AlignValue::SpaceAround | AlignValue::SpaceEvenly => AlignValue::Center,
+            other => other,
+        };
+        let (justify_offset, _) = justify((main_align, style.justify_content_safe()), free_main, 1, main_ctx);
         let cross_ctx = AxisCtx { is_inline: !cfg.is_row, reverse: cfg.cross_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
         let cross_offset = align_offset((align, aligns_safely(s, style)), free_cross, 0.0, 0.0, 0.0, false, cross_ctx);
         let main_coord = justify_offset;

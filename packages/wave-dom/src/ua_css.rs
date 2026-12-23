@@ -77,7 +77,7 @@ ol { list-style-type: decimal; }
 :is(ul, ol, dir, menu) :is(ul, ol, dir, menu) :is(ul, dir, menu) { list-style-type: square; }
 b, strong { font-weight: bolder; }
 optgroup { font-weight: bold; }
-option { padding: 0 2px 1px; white-space: nowrap; }
+option { padding: 0 2px 1px; min-height: 1.2em; white-space: nowrap; }
 optgroup > option { padding-left: 20px; }
 i, em, cite, dfn, var, address { font-style: italic; }
 u, ins { text-decoration: underline; }

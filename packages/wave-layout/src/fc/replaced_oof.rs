@@ -212,12 +212,15 @@ pub(crate) fn control_metadata(
             width = width.max(size.width);
             height = height.max(size.height);
         }
-        if !is_listbox && super::inline::has_native_look(doc, id) {
-            width += 16.0;
-            // The native look leaves one pixel over and under the font's box and ignores the
-            // line height.
+        if !is_listbox {
+            // The line of a closed select leaves out the line gap of its font.
             let (ascent, descent) = super::inline::style_font_box(&ctx.text.fonts, style);
-            height = ascent + descent + 2.0;
+            height = style.line_height.unwrap_or(ascent + descent);
+            if super::inline::has_native_look(doc, id) {
+                width += 16.0;
+                // This look leaves one pixel over and under the line and ignores the line height.
+                height = ascent + descent + 2.0;
+            }
         }
         meta.natural_width = Some(width.ceil());
         meta.natural_height = Some(height);
