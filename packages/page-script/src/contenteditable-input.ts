@@ -114,7 +114,11 @@ export function editContentEditable(
     if (!dispatch(host, textInput)) return false;
   }
   if (!sel.anchorNode || !host.contains?.(sel.anchorNode)) return true;
-  if (!doc.execCommand?.(COMMANDS[inputType], false, data ?? "")) return true;
+  const runCmd =
+    typeof doc.__ksExecCommandQuiet === "function"
+      ? doc.__ksExecCommandQuiet.bind(doc)
+      : doc.execCommand?.bind(doc);
+  if (!runCmd?.(COMMANDS[inputType], false, data ?? "")) return true;
   dispatch(host, editingEvent("InputEvent", "input", { cancelable: false, inputType, data }));
   return true;
 }

@@ -101,8 +101,10 @@ export interface ShimDocument extends ShimNode {
     // Method syntax: the shim takes a Node, and callers pass one.
     extend(node: unknown, offset: number): void;
     collapse(node: unknown, offset: number): void;
+    modify?(alter?: string, direction?: string, granularity?: string): void;
   } | null;
   execCommand?: (command: string, showUI: boolean, value: string) => boolean;
+  __ksExecCommandQuiet?: (command: string, showUI: boolean, value: string) => boolean;
 }
 
 type ShimWindowProducer = BuildDocumentResult["window"];

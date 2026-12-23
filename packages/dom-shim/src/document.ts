@@ -91,7 +91,13 @@ import {
   markRuntimeCreatedScript,
   markWrittenScript,
 } from "./mutations/observer.js";
-import { addListener, removeListener, dispatchOnKey, reportException } from "./events/dispatch.js";
+import {
+  addListener,
+  removeListener,
+  dispatchOnKey,
+  dispatchTrustedEvent,
+  reportException,
+} from "./events/dispatch.js";
 import {
   KsEvent,
   KsCustomEvent,
@@ -99,6 +105,7 @@ import {
   KsMouseEvent,
   KsKeyboardEvent,
   KsUIEvent,
+  KsInputEvent,
   KsFocusEvent,
   KsCompositionEvent,
   KsBeforeUnloadEvent,
@@ -214,6 +221,404 @@ function editingEngine(doc: DocumentImpl): EditingEngine {
     NODE_CONSTANTS,
   );
   return doc.__editing;
+}
+
+interface TextControlElement extends Element {
+  value: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  setSelectionRange(start: number, end: number, direction?: string): void;
+  __ksCollapseSelectionTo?: (offset: number) => void;
+}
+
+interface TextControlUndoEntry {
+  beforeValue: string;
+  beforeStart: number;
+  beforeEnd: number;
+  afterValue: string;
+  afterStart: number;
+  afterEnd: number;
+}
+
+interface TextControlHistory {
+  lastValue: string;
+  undo: TextControlUndoEntry[];
+  redo: TextControlUndoEntry[];
+}
+
+const NON_TEXT_EXEC_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+const TEXT_CONTROL_UNSUPPORTED_COMMANDS = new Set([
+  "gethtml",
+  "increasefontsize",
+  "decreasefontsize",
+  "heading",
+  "contentreadonly",
+]);
+
+const TEXT_CONTROL_SUPPORTED_COMMANDS = new Set([
+  "cut",
+  "copy",
+  "paste",
+  "delete",
+  "forwarddelete",
+  "selectall",
+  "undo",
+  "redo",
+  "inserttext",
+  "inserthtml",
+  "insertparagraph",
+  "insertlinebreak",
+  "bold",
+  "italic",
+  "underline",
+  "strikethrough",
+  "superscript",
+  "subscript",
+  "indent",
+  "outdent",
+  "backcolor",
+  "forecolor",
+  "hilitecolor",
+  "fontname",
+  "fontsize",
+  "inserthorizontalrule",
+  "createlink",
+  "insertimage",
+  "justifyleft",
+  "justifyright",
+  "justifycenter",
+  "justifyfull",
+  "removeformat",
+  "unlink",
+  "insertorderedlist",
+  "insertunorderedlist",
+  "formatblock",
+  "stylewithcss",
+  "defaultparagraphseparator",
+  "usecss",
+]);
+
+const NON_INPUT_EDIT_COMMANDS = new Set([
+  "redo",
+  "selectall",
+  "stylewithcss",
+  "undo",
+  "usecss",
+  "copy",
+]);
+
+const textControlHistory = new WeakMap<Element, TextControlHistory>();
+const docClipboardText = new WeakMap<DocumentImpl, string>();
+
+function focusedTextControl(doc: DocumentImpl): TextControlElement | null {
+  const el = activeElement;
+  if (!el) return null;
+  if (el.tagName !== "INPUT" && el.tagName !== "TEXTAREA") return null;
+  if (el.tagName === "INPUT") {
+    const type = String(el.getAttribute("type") ?? "").toLowerCase();
+    if (NON_TEXT_EXEC_INPUT_TYPES.has(type)) return null;
+  }
+  try {
+    if (el.getRootNode({ composed: true }) !== doc) return null;
+  } catch {
+    return null;
+  }
+  return el as TextControlElement;
+}
+
+function isTextControlWritable(control: TextControlElement): boolean {
+  return !control.hasAttribute("readonly") && !control.hasAttribute("disabled");
+}
+
+function hasEditableAncestor(doc: DocumentImpl, control: Element): boolean {
+  if (doc.designMode === "on") return true;
+  let cur: NodeBase | null = control.parentNode;
+  let hops = 0;
+  while (cur && hops++ < MAX_NODE_ANCESTOR_HOPS) {
+    if (isElementNode(cur)) {
+      const ce = cur.getAttribute("contenteditable");
+      if (ce === "" || (typeof ce === "string" && ce.toLowerCase() === "true")) return true;
+      if (typeof ce === "string" && ce.toLowerCase() === "false") return false;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function historyForTextControl(control: TextControlElement): TextControlHistory {
+  const current = String(control.value ?? "");
+  let hist = textControlHistory.get(control);
+  if (!hist || hist.lastValue !== current) {
+    hist = { lastValue: current, undo: [], redo: [] };
+    textControlHistory.set(control, hist);
+  }
+  return hist;
+}
+
+function textControlSelection(control: TextControlElement, value: string): [number, number] {
+  const rawStart = typeof control.selectionStart === "number" ? control.selectionStart : value.length;
+  const rawEnd = typeof control.selectionEnd === "number" ? control.selectionEnd : rawStart;
+  const start = Math.max(0, Math.min(rawStart, value.length));
+  const end = Math.max(start, Math.min(rawEnd, value.length));
+  return [start, end];
+}
+
+function sanitizeTextControlInsert(raw: string, multiline: boolean): string {
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  return multiline ? normalized : normalized.replace(/\n/g, "");
+}
+
+function htmlToPlainText(html: string): string {
+  const tmp = createElementInternal("div");
+  tmp.innerHTML = html;
+  return tmp.textContent ?? "";
+}
+
+function applyTextControlEdit(
+  control: TextControlElement,
+  nextValue: string,
+  selStart: number,
+  selEnd: number,
+  inputType: string,
+  data: string | null,
+  recordUndo: TextControlUndoEntry | null,
+): void {
+  // Collapse before shortening value so selection clamping does not hide the change.
+  if (selStart === selEnd && typeof control.__ksCollapseSelectionTo === "function") {
+    try {
+      control.__ksCollapseSelectionTo(selStart);
+    } catch {}
+  }
+  control.value = nextValue;
+  const actual = String(control.value ?? "");
+  const clampedStart = Math.max(0, Math.min(selStart, actual.length));
+  const clampedEnd = Math.max(clampedStart, Math.min(selEnd, actual.length));
+  try {
+    if (clampedStart === clampedEnd && typeof control.__ksCollapseSelectionTo === "function") {
+      control.__ksCollapseSelectionTo(clampedStart);
+    } else {
+      control.setSelectionRange(clampedStart, clampedEnd);
+    }
+  } catch {}
+  if (recordUndo) {
+    const hist = textControlHistory.get(control) ?? { lastValue: actual, undo: [], redo: [] };
+    hist.undo.push({
+      ...recordUndo,
+      afterValue: actual,
+      afterStart: clampedStart,
+      afterEnd: clampedEnd,
+    });
+    hist.redo.length = 0;
+    hist.lastValue = actual;
+    textControlHistory.set(control, hist);
+  }
+  try {
+    dispatchTrustedEvent(
+      control,
+      new KsInputEvent("input", {
+        bubbles: true,
+        cancelable: false,
+        composed: true,
+        inputType,
+        data,
+      }),
+    );
+  } catch {}
+}
+
+function execTextControlCommand(
+  doc: DocumentImpl,
+  control: TextControlElement,
+  command: string,
+  showUI: boolean,
+  rawValue: unknown,
+): boolean {
+  const cmd = command.toLowerCase();
+  if (TEXT_CONTROL_UNSUPPORTED_COMMANDS.has(cmd)) return false;
+  const writable = isTextControlWritable(control);
+  const isTextarea = control.tagName === "TEXTAREA";
+  const value = String(control.value ?? "");
+  const [start, end] = textControlSelection(control, value);
+  if (cmd === "selectall") {
+    control.setSelectionRange(0, value.length);
+    return true;
+  }
+  if (cmd === "copy") {
+    if (start === end) return false;
+    docClipboardText.set(doc, value.slice(start, end));
+    return true;
+  }
+  if (cmd === "cut") {
+    if (!writable || start === end) return false;
+    historyForTextControl(control);
+    docClipboardText.set(doc, value.slice(start, end));
+    const nextValue = value.slice(0, start) + value.slice(end);
+    applyTextControlEdit(control, nextValue, start, start, "deleteByCut", null, {
+      beforeValue: value,
+      beforeStart: start,
+      beforeEnd: end,
+      afterValue: nextValue,
+      afterStart: start,
+      afterEnd: start,
+    });
+    return true;
+  }
+  if (cmd === "paste") {
+    if (!writable) return false;
+    historyForTextControl(control);
+    const clip = sanitizeTextControlInsert(docClipboardText.get(doc) ?? "", isTextarea);
+    const nextValue = value.slice(0, start) + clip + value.slice(end);
+    const cursor = start + clip.length;
+    applyTextControlEdit(control, nextValue, cursor, cursor, "insertFromPaste", clip, {
+      beforeValue: value,
+      beforeStart: start,
+      beforeEnd: end,
+      afterValue: nextValue,
+      afterStart: cursor,
+      afterEnd: cursor,
+    });
+    return true;
+  }
+  if (cmd === "delete" || cmd === "forwarddelete") {
+    if (!writable) return false;
+    let delStart = start;
+    let delEnd = end;
+    if (start === end) {
+      if (cmd === "delete" && start > 0) delStart = start - 1;
+      else if (cmd === "forwarddelete" && end < value.length) delEnd = end + 1;
+    }
+    if (delStart === delEnd) return false;
+    historyForTextControl(control);
+    const nextValue = value.slice(0, delStart) + value.slice(delEnd);
+    const inputType = cmd === "delete" ? "deleteContentBackward" : "deleteContentForward";
+    applyTextControlEdit(control, nextValue, delStart, delStart, inputType, null, {
+      beforeValue: value,
+      beforeStart: start,
+      beforeEnd: end,
+      afterValue: nextValue,
+      afterStart: delStart,
+      afterEnd: delStart,
+    });
+    return true;
+  }
+  if (cmd === "inserttext" || cmd === "inserthtml") {
+    if (!writable) return false;
+    historyForTextControl(control);
+    const str = rawValue == null ? "" : String(rawValue);
+    const rawInsert = cmd === "inserthtml" ? htmlToPlainText(str) : str;
+    const insert = sanitizeTextControlInsert(rawInsert, isTextarea);
+    const nextValue = value.slice(0, start) + insert + value.slice(end);
+    const cursor = start + insert.length;
+    applyTextControlEdit(control, nextValue, cursor, cursor, "insertText", insert, {
+      beforeValue: value,
+      beforeStart: start,
+      beforeEnd: end,
+      afterValue: nextValue,
+      afterStart: cursor,
+      afterEnd: cursor,
+    });
+    return true;
+  }
+  if (cmd === "insertparagraph" || cmd === "insertlinebreak") {
+    if (!writable || !isTextarea) return false;
+    historyForTextControl(control);
+    const nextValue = value.slice(0, start) + "\n" + value.slice(end);
+    const cursor = start + 1;
+    const inputType = cmd === "insertparagraph" ? "insertParagraph" : "insertLineBreak";
+    applyTextControlEdit(control, nextValue, cursor, cursor, inputType, null, {
+      beforeValue: value,
+      beforeStart: start,
+      beforeEnd: end,
+      afterValue: nextValue,
+      afterStart: cursor,
+      afterEnd: cursor,
+    });
+    return true;
+  }
+  if (cmd === "undo") {
+    if (!writable) return false;
+    const hist = historyForTextControl(control);
+    const entry = hist.undo.pop();
+    if (!entry) return false;
+    hist.redo.push(entry);
+    applyTextControlEdit(
+      control,
+      entry.beforeValue,
+      entry.beforeStart,
+      entry.beforeEnd,
+      "historyUndo",
+      null,
+      null,
+    );
+    hist.lastValue = String(control.value ?? "");
+    return true;
+  }
+  if (cmd === "redo") {
+    if (!writable) return false;
+    const hist = historyForTextControl(control);
+    const entry = hist.redo.pop();
+    if (!entry) return false;
+    hist.undo.push(entry);
+    applyTextControlEdit(
+      control,
+      entry.afterValue,
+      entry.afterStart,
+      entry.afterEnd,
+      "historyRedo",
+      null,
+      null,
+    );
+    hist.lastValue = String(control.value ?? "");
+    return true;
+  }
+  if (cmd === "stylewithcss" || cmd === "defaultparagraphseparator") {
+    if (!hasEditableAncestor(doc, control)) return false;
+    return editingEngine(doc).execCommand(command, showUI, rawValue == null ? "" : String(rawValue));
+  }
+  return false;
+}
+
+function editingHostOfNode(doc: DocumentImpl, node: NodeBase | null): Element | null {
+  if (doc.designMode === "on") return doc.body || doc.documentElement;
+  let cur: NodeBase | null = node && isElementNode(node) ? node : node ? node.parentNode : null;
+  let host: Element | null = null;
+  let hops = 0;
+  while (cur && hops++ < MAX_NODE_ANCESTOR_HOPS) {
+    if (isElementNode(cur)) {
+      const ce = cur.getAttribute("contenteditable");
+      if (ce === "" || (typeof ce === "string" && ce.toLowerCase() === "true")) host = cur;
+      else if (typeof ce === "string" && ce.toLowerCase() === "false") break;
+    }
+    cur = cur.parentNode;
+  }
+  return host;
+}
+
+function activeEditingHostForSelection(doc: DocumentImpl): Element | null {
+  const sel = getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  let range: Idl.Range;
+  try {
+    range = sel.getRangeAt(0);
+  } catch {
+    return null;
+  }
+  const startHost = editingHostOfNode(doc, range.startContainer as unknown as NodeBase);
+  if (!startHost) return null;
+  const endHost = editingHostOfNode(doc, range.endContainer as unknown as NodeBase);
+  return startHost === endHost ? startHost : null;
 }
 
 const CURRENT_SCRIPT_BODY_KEY_MATCH_THRESHOLD = 8;
@@ -1523,7 +1928,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   // Unsupported editing commands and internal failures return false.
-  execCommand(command: string, showUI: boolean = false, value: string = "") {
+  __ksExecCommandQuiet(command: string, showUI: boolean = false, value: string = "") {
     try {
       return editingEngine(this).execCommand(String(command), !!showUI, String(value));
     } catch {
@@ -1531,13 +1936,77 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
   }
 
+  execCommand(command: string, showUI: boolean = false, value: string = "") {
+    try {
+      const cmd = String(command);
+      const control = focusedTextControl(this);
+      if (control) {
+        return execTextControlCommand(this, control, cmd, !!showUI, value);
+      }
+      const hostBefore = activeEditingHostForSelection(this);
+      const val = value == null ? "" : String(value);
+      const ok = editingEngine(this).execCommand(cmd, !!showUI, val);
+      if (ok && !NON_INPUT_EDIT_COMMANDS.has(cmd.toLowerCase())) {
+        const target = activeEditingHostForSelection(this) ?? hostBefore;
+        if (target && target.isConnected) {
+          try {
+            dispatchTrustedEvent(
+              target,
+              new KsInputEvent("input", { bubbles: true, cancelable: false, composed: true }),
+            );
+          } catch {}
+        }
+      }
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   queryCommandSupported(command: string) {
-    return editingEngine(this).queryCommandSupported(String(command));
+    const cmd = String(command);
+    const control = focusedTextControl(this);
+    if (control) {
+      const lower = cmd.toLowerCase();
+      if (TEXT_CONTROL_UNSUPPORTED_COMMANDS.has(lower)) return false;
+      if (TEXT_CONTROL_SUPPORTED_COMMANDS.has(lower)) return true;
+    }
+    return editingEngine(this).queryCommandSupported(cmd);
   }
 
   queryCommandEnabled(command: string) {
     try {
-      return editingEngine(this).queryCommandEnabled(String(command));
+      const cmd = String(command);
+      const control = focusedTextControl(this);
+      if (control) {
+        const lower = cmd.toLowerCase();
+        if (TEXT_CONTROL_UNSUPPORTED_COMMANDS.has(lower)) return false;
+        const writable = isTextControlWritable(control);
+        const value = String(control.value ?? "");
+        const [start, end] = textControlSelection(control, value);
+        if (lower === "selectall") return true;
+        if (
+          lower === "delete" ||
+          lower === "forwarddelete" ||
+          lower === "inserttext" ||
+          lower === "inserthtml" ||
+          lower === "paste"
+        ) {
+          return writable;
+        }
+        if (lower === "insertparagraph" || lower === "insertlinebreak") {
+          return writable && control.tagName === "TEXTAREA";
+        }
+        if (lower === "copy") return start !== end;
+        if (lower === "cut") return writable && start !== end;
+        if (lower === "undo") return writable && historyForTextControl(control).undo.length > 0;
+        if (lower === "redo") return writable && historyForTextControl(control).redo.length > 0;
+        if (lower === "stylewithcss" || lower === "defaultparagraphseparator") {
+          return hasEditableAncestor(this, control);
+        }
+        return false;
+      }
+      return editingEngine(this).queryCommandEnabled(cmd);
     } catch {
       return false;
     }
@@ -1545,7 +2014,14 @@ class DocumentImpl extends NodeBase implements Idl.Document {
 
   queryCommandState(command: string) {
     try {
-      return editingEngine(this).queryCommandState(String(command));
+      const cmd = String(command);
+      const control = focusedTextControl(this);
+      if (control) {
+        const lower = cmd.toLowerCase();
+        if (lower === "stylewithcss") return editingEngine(this).queryCommandState(cmd);
+        return false;
+      }
+      return editingEngine(this).queryCommandState(cmd);
     } catch {
       return false;
     }
@@ -1553,7 +2029,14 @@ class DocumentImpl extends NodeBase implements Idl.Document {
 
   queryCommandValue(command: string) {
     try {
-      return editingEngine(this).queryCommandValue(String(command));
+      const cmd = String(command);
+      const control = focusedTextControl(this);
+      if (control) {
+        const lower = cmd.toLowerCase();
+        if (lower === "defaultparagraphseparator") return editingEngine(this).queryCommandValue(cmd);
+        return "";
+      }
+      return editingEngine(this).queryCommandValue(cmd);
     } catch {
       return "";
     }
@@ -1561,6 +2044,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
 
   queryCommandIndeterm(command: string) {
     try {
+      if (focusedTextControl(this)) return false;
       return editingEngine(this).queryCommandIndeterm(String(command));
     } catch {
       return false;
