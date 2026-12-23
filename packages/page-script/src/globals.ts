@@ -1086,15 +1086,16 @@ export function installGlobals(
           removeEventListener() {},
         },
       };
-      Object.defineProperty(globalThis, "screen", {
-        configurable: true,
-        get() {
-          return screenStub;
-        },
-      });
-      try {
-        (win as any).screen = screenStub;
-      } catch {}
+      // The window has its own read-only `screen`, so a plain write to it would throw.
+      for (const target of [globalThis, win]) {
+        Object.defineProperty(target, "screen", {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return screenStub;
+          },
+        });
+      }
     } catch {}
     // Publish through the shim-global view, not WorkerGlobalScope's typed event methods.
     ksGlobalByKey.addEventListener = win.addEventListener.bind(win);

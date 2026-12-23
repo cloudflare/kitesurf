@@ -229,9 +229,13 @@ test("an inserted script reads the page's global screen and navigator", async ({
       navigatorSame: navigator === globalThis.navigator,
     });`;
     document.body.appendChild(script);
-    return JSON.parse(String(Reflect.get(globalThis, "__windGlobals")));
+    return {
+      ...JSON.parse(String(Reflect.get(globalThis, "__windGlobals"))),
+      onePageScreen: window.screen === screen && window.screen === window.screen,
+    };
   });
   expect(result).toEqual({
+    onePageScreen: true,
     orientation: "object",
     listener: "function",
     same: true,
