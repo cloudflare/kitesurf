@@ -26,6 +26,8 @@ pub(super) const RECORD_CUT: u32 = 1 << 2;
 pub(super) const RECORD_THROUGH: u32 = 1 << 3;
 pub(super) const RECORD_DEAD: u32 = 1 << 4;
 pub(super) const RECORD_ANONYMOUS: u32 = 1 << 5;
+/// An atomic inline box whose place comes from the line breaker, not the block flow.
+pub(super) const RECORD_ATOMIC: u32 = 1 << 6;
 
 /// One block. Its position is relative to the border box of its parent and is not rounded.
 #[derive(Clone, Copy, Debug)]

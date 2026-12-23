@@ -92,7 +92,12 @@ impl Sweep<'_, '_> {
         self.live_at(id, &space, why)
     }
 
-    fn live_at(&mut self, id: BoxId, space: &ConstraintSpace, why: Reason) -> Option<Island> {
+    pub(super) fn live_at(
+        &mut self,
+        id: BoxId,
+        space: &ConstraintSpace,
+        why: Reason,
+    ) -> Option<Island> {
         let mut ctx = self.context();
         let mark = ctx.mark();
         ctx.suppress_cache = true;

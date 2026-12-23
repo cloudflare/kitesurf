@@ -20,8 +20,9 @@ use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, 
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
+use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
-use crate::fc::inline::{computed_unicode_bidi, Piece, Pieces};
+use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
@@ -46,6 +47,8 @@ struct Run {
     pieces: Vec<Piece>,
     /// A child of the run needs the flat tree.
     flat: bool,
+    /// Atomic boxes in the run that the line breaker places, in document order.
+    atomics: Vec<(NodeId, u32)>,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -70,6 +73,7 @@ impl Sweep<'_, '_> {
         let run = self.scan(index, first, is_generated);
         self.state.frames[index].next = run.next;
         if run.has_block {
+            self.place_atomic_islands(&run.atomics);
             self.cut(index);
             return;
         }
@@ -83,7 +87,7 @@ impl Sweep<'_, '_> {
                     self.styles.pseudo(container, PseudoElement::After),
                     Some(Role::Block | Role::Island)
                 ));
-        let why = if run.has_float {
+        let mut why = if run.has_float {
             Some(Reason::FloatInText)
         } else if !is_all && !run.positioned.is_empty() {
             // Beside blocks the old engine puts these boxes into the block flow, not into a line.
@@ -91,8 +95,37 @@ impl Sweep<'_, '_> {
         } else {
             run.obstacle.or_else(|| self.line_obstacle(index))
         };
-        if why.is_none() && self.text_lines(index, &run, is_all, first) {
+        if !run.atomics.is_empty() && (self.has_floats() || !run.pieces.is_empty()) {
+            why = why.or(Some(Reason::Floated));
+        }
+        let mut placed = Vec::new();
+        let mut mark = None;
+        if !run.atomics.is_empty() && why.is_none() {
+            let parent = self.state.frames[index].record;
+            let width = self.state.frames[index].used.width;
+            let height = self.state.frames[index].used.height;
+            mark = Some(self.records.mark());
+            match self.inline_atomics(&run.atomics, parent, width, height) {
+                Ok(list) => placed = list,
+                Err(_) => {
+                    if let Some(mark) = mark.take() {
+                        self.records.rollback(mark);
+                    }
+                    self.place_atomic_islands(&run.atomics);
+                    why = Some(Reason::Atomic("inline-block"));
+                }
+            }
+        } else if !run.atomics.is_empty() {
+            self.place_atomic_islands(&run.atomics);
+        }
+        if why.is_none() && self.text_lines(index, &run, is_all, first, &placed) {
             return;
+        }
+        if !placed.is_empty() {
+            if let Some(mark) = mark.take() {
+                self.records.rollback(mark);
+            }
+            self.place_atomic_islands(&run.atomics);
         }
         let why = why.unwrap_or(Reason::Generated);
         let old = if self.depth != 0 {
@@ -142,6 +175,71 @@ impl Sweep<'_, '_> {
             widths: [frame.used.width; 2],
         });
         self.position_run(&run, paragraph);
+    }
+
+    /// Whether an inline-level box can be laid out as an atomic item of the lines.
+    fn atomic_candidate(&mut self, node: NodeId, style: Option<u32>) -> bool {
+        let Some(style_id) = style else {
+            return false;
+        };
+        let Some(el) = self.doc.element(node) else {
+            return false;
+        };
+        if self.styles.has_first_styles(node) {
+            return false;
+        }
+        let replaced = is_replaced_tag(el) && !shows_alt_text(self.doc, node, el);
+        let button = el.ns.is_html() && &*el.local_name == "button";
+        if is_special(el) && !replaced && !button {
+            return false;
+        }
+        let own = &self.styles.get(style_id).style;
+        let display_ok = if replaced {
+            matches!(
+                own.display,
+                DisplayMode::Inline
+                    | DisplayMode::InlineBlock
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::InlineGrid
+                    | DisplayMode::InlineTable
+            )
+        } else if button {
+            own.display == DisplayMode::InlineBlock
+        } else {
+            matches!(
+                own.display,
+                DisplayMode::InlineBlock
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::InlineGrid
+                    | DisplayMode::InlineTable
+            )
+        };
+        display_ok
+            && (replaced || own.width.is_auto() || own.width.resolve(Some(0.0)).is_some())
+            && !own.writing_mode.is_vertical()
+            && matches!(own.position, PositionKind::Static | PositionKind::Relative)
+            && own.direction == Direction::Ltr
+    }
+
+    fn inline_atomic_candidate(&mut self, node: NodeId, style: Option<u32>, run: &mut Run) {
+        if self.atomic_candidate(node, style) {
+            if let Some(style_id) = style {
+                run.atomics.push((node, style_id));
+                return;
+            }
+        }
+        let el = self.doc.element(node);
+        let display = style.map(|id| self.styles.get(id).style.display);
+        run.obstacle = run
+            .obstacle
+            .or(Some(Reason::Atomic(inline_key(el, display))));
+        self.inline_block(node, style);
+    }
+
+    fn place_atomic_islands(&mut self, atomics: &[(NodeId, u32)]) {
+        for &(node, style) in atomics {
+            self.inline_block(node, Some(style));
+        }
     }
 
     /// The record of the nearest open block that gives an out-of-flow box its containing block.
@@ -243,19 +341,42 @@ impl Sweep<'_, '_> {
             positioned: Vec::new(),
             pieces: Vec::new(),
             flat: false,
+            atomics: Vec::new(),
         };
         if !self.add_piece(container, false, &mut run.pieces) {
             return false;
         }
-        self.text_lines(index, &run, false, None)
+        self.text_lines(index, &run, false, None, &[])
     }
 
     /// Lines of text and inline elements only. False when the quick path refused the pieces.
-    fn text_lines(&mut self, index: usize, run: &Run, is_all: bool, first: Option<NodeId>) -> bool {
+    fn text_lines(
+        &mut self,
+        index: usize,
+        run: &Run,
+        is_all: bool,
+        first: Option<NodeId>,
+        atomics: &[(u32, AtomicSpec)],
+    ) -> bool {
         let frame = &self.state.frames[index];
         let (container, style, width) = (frame.node, frame.style, frame.used.width);
-        let edge_top = frame.used.edge_top;
         let flat = frame.flags & FRAME_FLAT != 0;
+        let (edge_top, edge_left, edges_x) = (
+            frame.used.edge_top,
+            frame.used.edge_left,
+            frame.used.edges_x,
+        );
+        let border_inline = if is_all { width + edges_x } else { width };
+        let block_basis = if is_all {
+            frame.used.height
+        } else {
+            frame.used.pct_height
+        };
+        let mut specs = Vec::new();
+        if !atomics.is_empty() {
+            specs.extend(atomics.iter().map(|&(_, spec)| spec));
+        }
+        let mut positions: Vec<AtomicPos> = Vec::new();
         let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let floats_end = self
             .floats_of(index)
@@ -306,6 +427,13 @@ impl Sweep<'_, '_> {
                     &self.nodes,
                     width,
                     Some((floats.space_mut(), inline_origin, block_origin)),
+                    (!atomics.is_empty()).then(|| AtomicLayout {
+                        specs: &specs,
+                        origin: (0.0, 0.0),
+                        border_inline,
+                        positions: &mut positions,
+                        block_basis,
+                    }),
                 )
             } else {
                 self.finder.find(
@@ -316,6 +444,13 @@ impl Sweep<'_, '_> {
                     &self.nodes,
                     width,
                     None,
+                    (!atomics.is_empty()).then(|| AtomicLayout {
+                        specs: &specs,
+                        origin: (0.0, 0.0),
+                        border_inline,
+                        positions: &mut positions,
+                        block_basis,
+                    }),
                 )
             }
         } else {
@@ -341,11 +476,22 @@ impl Sweep<'_, '_> {
             return false;
         }
         if lines.height <= 0.0 {
+            if !positions.is_empty() {
+                self.place_atomics(
+                    atomics,
+                    &positions,
+                    edge_left,
+                    edge_top + placed_early.unwrap_or(0.0),
+                );
+            }
             return true;
         }
         let placed = placed_early.unwrap_or_else(|| self.place_lines(index));
-        let frame = &mut self.state.frames[index];
         let y = edge_top + placed;
+        if !positions.is_empty() {
+            self.place_atomics(atomics, &positions, edge_left, y);
+        }
+        let frame = &mut self.state.frames[index];
         // The old engine puts the lines between two blocks into a block of their own.
         let (origin, start) = if is_all { (0.0, y) } else { (y, 0.0) };
         let baseline = |(top, ascent): (f32, f32)| origin + ((start + top) + ascent);
@@ -364,6 +510,23 @@ impl Sweep<'_, '_> {
         });
         self.position_run(run, paragraph);
         true
+    }
+
+    fn place_atomics(
+        &mut self,
+        atomics: &[(u32, AtomicSpec)],
+        positions: &[AtomicPos],
+        left: f32,
+        top: f32,
+    ) {
+        for pos in positions {
+            if let Some(&(record, _)) = atomics.iter().find(|(_, spec)| spec.node == pos.node) {
+                if let Some(block) = self.records.blocks.get_mut(record) {
+                    block.x = left + pos.x;
+                    block.y = top + pos.y;
+                }
+            }
+        }
     }
 
     /// Lines close the top of their block. Returns where they start in the content box.
@@ -409,6 +572,7 @@ impl Sweep<'_, '_> {
             positioned: Vec::new(),
             pieces: Vec::new(),
             flat: container_flat,
+            atomics: Vec::new(),
         };
         if is_generated && self.add_piece(container, true, &mut run.pieces) {
             run.obstacle = None;
@@ -495,13 +659,13 @@ impl Sweep<'_, '_> {
 
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
-        let obstacle = self.inline_obstacle(root, style, &mut run.pieces);
-        run.obstacle = run.obstacle.or(obstacle);
-        if !looks_inside(self.styles, style) {
-            self.inline_block(root, style);
+        if !looks_inside(self.styles, style) || self.atomic_candidate(root, style) {
+            self.inline_atomic_candidate(root, style, run);
             run.joins = true;
             return;
         }
+        let obstacle = self.inline_obstacle(root, style, &mut run.pieces);
+        run.obstacle = run.obstacle.or(obstacle);
         let white_space = style.map(|style| self.styles.get(style).style.white_space);
         let root_flat = style.is_some_and(|id| self.styles.get(id).flat);
         run.flat |= root_flat;
@@ -519,11 +683,13 @@ impl Sweep<'_, '_> {
                         run.obstacle = run.obstacle.or(Some(Reason::Lines));
                     }
                     Role::Inline => {
-                        goes_inside = looks_inside(self.styles, style);
-                        let obstacle = self.inline_obstacle(node, style, &mut run.pieces);
-                        run.obstacle = run.obstacle.or(obstacle);
-                        if !goes_inside {
-                            self.inline_block(node, style);
+                        goes_inside =
+                            looks_inside(self.styles, style) && !self.atomic_candidate(node, style);
+                        if goes_inside {
+                            let obstacle = self.inline_obstacle(node, style, &mut run.pieces);
+                            run.obstacle = run.obstacle.or(obstacle);
+                        } else {
+                            self.inline_atomic_candidate(node, style, run);
                         }
                         run.joins |= !goes_inside;
                     }
@@ -704,59 +870,28 @@ impl Sweep<'_, '_> {
         }
     }
 
-    fn float_size(
+    /// The content width of a box that its style sizes at the basis `basis`.
+    pub(super) fn content_width(
         &mut self,
         node: NodeId,
         style_id: u32,
-        parent_width: f32,
-        parent_height: Option<f32>,
-    ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
-        let (pb_inline, ms, me, mb_start, mb_end, min_w, max_w, explicit, mode, dir) = {
+        basis: f32,
+        height_basis: Option<f32>,
+        (pb_inline, ms, me): (f32, f32, f32),
+    ) -> f32 {
+        let (min_w, max_w, explicit, mode, dir) = {
             let style = &self.styles.get(style_id).style;
-            let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
-            let pb_inline = logical_inline_extent(&edges);
-            let margin = edges.logical.margin;
-            let (ms, me) = (
-                margin.inline_start.unwrap_or(0.0),
-                margin.inline_end.unwrap_or(0.0),
-            );
-            let (mb_start, mb_end) = (
-                margin.block_start.unwrap_or(0.0),
-                margin.block_end.unwrap_or(0.0),
-            );
-            let min_w = bound_content(
-                style.min_width,
-                Some(parent_width),
-                pb_inline,
-                style.box_sizing,
-            )
-            .unwrap_or(0.0)
-            .max(0.0);
-            let max_w = bound_content(
-                style.max_width,
-                Some(parent_width),
-                pb_inline,
-                style.box_sizing,
-            )
-            .unwrap_or(f32::INFINITY)
-            .max(min_w);
-            let explicit =
-                bound_content(style.width, Some(parent_width), pb_inline, style.box_sizing);
-            (
-                pb_inline,
-                ms,
-                me,
-                mb_start,
-                mb_end,
-                min_w,
-                max_w,
-                explicit,
-                style.writing_mode,
-                style.direction,
-            )
+            let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let max_w = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing)
+                .unwrap_or(f32::INFINITY)
+                .max(min_w);
+            let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);
+            (min_w, max_w, explicit, style.writing_mode, style.direction)
         };
-        let content_width = match explicit {
-            Some(width) => width.max(min_w).min(max_w).max(0.0),
+        let content = match explicit {
+            Some(width) => width,
             None => {
                 let mut space = ConstraintSpace::for_viewport(
                     self.doc.viewport().width,
@@ -765,20 +900,49 @@ impl Sweep<'_, '_> {
                     dir,
                     self.doc.is_quirks_mode(),
                 );
-                space.available.inline = parent_width;
-                space.pct_inline = Some(parent_width);
-                space.fixed_inline = Some(parent_width);
-                space.pct_block = parent_height;
+                space.available.inline = basis;
+                space.pct_inline = Some(basis);
+                space.fixed_inline = Some(basis);
+                space.pct_block = height_basis;
                 space.fixed_block = None;
                 space.definite_block = false;
                 space.is_new_bfc = false;
                 let intrinsic = self.intrinsic_widths(node, &space);
-                let available = (parent_width - ms - me - pb_inline).max(0.0);
+                let available = (basis - ms - me - pb_inline).max(0.0);
                 let max_content = intrinsic.max_content.max(intrinsic.min_content);
-                let shrink = max_content.min(available).max(intrinsic.min_content);
-                shrink.max(min_w).min(max_w).max(0.0)
+                max_content.min(available).max(intrinsic.min_content)
             }
         };
+        content.max(min_w).min(max_w).max(0.0)
+    }
+
+    fn float_size(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        parent_width: f32,
+        parent_height: Option<f32>,
+    ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
+        let (pb_inline, ms, me, mb_start, mb_end) = {
+            let style = &self.styles.get(style_id).style;
+            let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
+            let pb_inline = logical_inline_extent(&edges);
+            let margin = edges.logical.margin;
+            (
+                pb_inline,
+                margin.inline_start.unwrap_or(0.0),
+                margin.inline_end.unwrap_or(0.0),
+                margin.block_start.unwrap_or(0.0),
+                margin.block_end.unwrap_or(0.0),
+            )
+        };
+        let content_width = self.content_width(
+            node,
+            style_id,
+            parent_width,
+            parent_height,
+            (pb_inline, ms, me),
+        );
         let style = &self.styles.get(style_id).style;
         let mut used = resolve(style, parent_width, parent_height);
         used.width = content_width;

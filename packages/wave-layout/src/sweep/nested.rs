@@ -4,6 +4,8 @@
 
 //! Complete a formatting context without moving the outer walk's cursor.
 
+#[path = "nested_atomic.rs"]
+mod atomic;
 #[path = "nested_flex.rs"]
 mod flex;
 #[path = "nested_grid.rs"]
@@ -45,14 +47,14 @@ struct Replaced {
 }
 
 #[derive(Clone, Copy)]
-struct Mark {
+pub(in crate::sweep) struct Mark {
     block: u32,
     paragraph: u32,
     positioned: usize,
 }
 
 impl Records {
-    fn mark(&self) -> Mark {
+    pub(in crate::sweep) fn mark(&self) -> Mark {
         Mark {
             block: self.blocks.len(),
             paragraph: self.paragraphs.len(),
@@ -60,7 +62,7 @@ impl Records {
         }
     }
 
-    fn rollback(&mut self, mark: Mark) {
+    pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
         self.blocks.truncate(mark.block);
         self.paragraphs.truncate(mark.paragraph);
         self.positioned.truncate(mark.positioned);
@@ -124,7 +126,9 @@ impl Sweep<'_, '_> {
     }
 
     fn nested(&mut self, node: NodeId, style: u32, parent: u32, used: Used) -> Result<u32, String> {
-        if self.doc.element(node).is_none_or(is_special)
+        let is_refused =
+            |el| is_special(el) && !(el.ns.is_html() && &*el.local_name == "button");
+        if self.doc.element(node).is_none_or(is_refused)
             || super::flat::is_details_island(self.doc, node)
             || super::flat::is_closed(self.doc, node)
         {

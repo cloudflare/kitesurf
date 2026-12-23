@@ -1,0 +1,287 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Atomic inline boxes that the sweep lays out itself for the line breaker.
+
+use wave_dom::NodeId;
+
+use super::Sweep;
+use crate::box_builder::{is_replaced_tag, shows_alt_text};
+use crate::context::ConstraintSpace;
+use crate::fc::block::{logical_inline_extent, resolve_edges};
+use crate::fc::inline::AtomicSpec;
+use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
+use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
+use crate::sweep::flow::resolve_in;
+use crate::sweep::island::Reason;
+use crate::sweep::record::{BlockRecord, RECORD_ATOMIC, NO_BASELINE};
+use crate::sweep::replaced;
+
+fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
+    let values = style.margin.map(|value| {
+        value
+            .resolve(Some(basis))
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    });
+    PhysicalEdges {
+        top: values[0],
+        right: values[1],
+        bottom: values[2],
+        left: values[3],
+    }
+}
+
+fn baseline_of(height: f32, first: f32, last: f32, style: &BoxStyle, margin_bottom: f32) -> f32 {
+    let clips = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
+    let overflow_visible = !clips(style.overflow_x) && !clips(style.overflow_y);
+    if overflow_visible && !last.is_nan() {
+        last
+    } else if overflow_visible && !first.is_nan() {
+        first
+    } else {
+        height + margin_bottom
+    }
+}
+
+fn container_baseline(
+    height: f32,
+    first: f32,
+    last: f32,
+    display: DisplayMode,
+    style: &BoxStyle,
+    margin_bottom: f32,
+) -> f32 {
+    let fallback = height + margin_bottom;
+    if display == DisplayMode::InlineBlock {
+        baseline_of(height, first, last, style, margin_bottom)
+    } else if !first.is_nan() {
+        first
+    } else if !last.is_nan() {
+        last
+    } else {
+        fallback
+    }
+}
+
+impl Sweep<'_, '_> {
+    fn atomic_space(
+        &self,
+        style: &BoxStyle,
+        inline: f32,
+        height_basis: Option<f32>,
+    ) -> ConstraintSpace {
+        let mut space = ConstraintSpace::for_viewport(
+            self.doc.viewport().width,
+            self.doc.viewport().height,
+            style.writing_mode,
+            style.direction,
+            self.doc.is_quirks_mode(),
+        );
+        space.pct_inline = Some(inline);
+        space.fixed_inline = Some(inline);
+        space.available.inline = inline;
+        space.available.block = height_basis.unwrap_or(space.available.block);
+        space.pct_block = height_basis;
+        space.fixed_block = None;
+        space.definite_block = false;
+        space.is_new_bfc = false;
+        space
+    }
+
+    fn replaced_atomic(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        parent: u32,
+        inline: f32,
+        height_basis: Option<f32>,
+    ) -> Result<(u32, AtomicSpec), String> {
+        let style = self.styles.get(style_id).style.clone();
+        let space = self.atomic_space(&style, inline, height_basis);
+        let meta = replaced::meta(self.doc, node, &style, self.finder.text)
+            .map_err(|_| "meta".to_string())?;
+        let size = replaced::size(&style, &meta, &space);
+        let (first, last) = replaced::baselines(
+            Some(self.doc),
+            Some(node),
+            &style,
+            &meta,
+            &space,
+            self.finder.text,
+        );
+        let margins = margins_of(&style, inline);
+        let tag = self
+            .doc
+            .element(node)
+            .map(|el| el.local_name.to_string())
+            .unwrap_or_default();
+        let baseline = if matches!(tag.as_str(), "input" | "select") {
+            first.unwrap_or(size.height + margins.bottom)
+        } else {
+            size.height + margins.bottom
+        };
+        let end = self.records.blocks.len() + 1;
+        let record = self.records.blocks.push(BlockRecord {
+            node,
+            parent,
+            end,
+            flags: RECORD_ATOMIC,
+            x: 0.0,
+            y: 0.0,
+            width: size.width,
+            height: size.height,
+            first_baseline: first.unwrap_or(NO_BASELINE),
+            last_baseline: last.unwrap_or(NO_BASELINE),
+            margin_top: margins.top,
+            margin_bottom: margins.bottom,
+            reach_top: 0.0,
+            reach_bottom: size.height,
+            key: [0; 2],
+        });
+        Ok((
+            record,
+            AtomicSpec {
+                node,
+                size,
+                margins,
+                baseline,
+            },
+        ))
+    }
+
+    /// Lay out one atomic inline box at the width its paragraph gives it.
+    pub(in crate::sweep) fn inline_atomic(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        parent: u32,
+        inline: f32,
+        height_basis: Option<f32>,
+    ) -> Result<(u32, AtomicSpec), String> {
+        let style = self.styles.get(style_id).style.clone();
+        let el = self.doc.element(node).ok_or("missing".to_string())?;
+        if is_replaced_tag(el) && !shows_alt_text(self.doc, node, el) {
+            return self.replaced_atomic(node, style_id, parent, inline, height_basis);
+        }
+        let edges = resolve_edges(&style, inline, WritingMode::HorizontalTb, style.direction);
+        let pb_inline = logical_inline_extent(&edges);
+        let margin = edges.logical.margin;
+        let (ms, me) = (
+            margin.inline_start.unwrap_or(0.0),
+            margin.inline_end.unwrap_or(0.0),
+        );
+        let width = self.content_width(node, style_id, inline, height_basis, (pb_inline, ms, me));
+        let mut used = resolve_in(&style, inline, height_basis, style.direction, None);
+        used.width = width;
+        if matches!(
+            style.display,
+            DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable
+        ) {
+            return Err("inline-container".to_string());
+        }
+        let record = self.nested(node, style_id, parent, used)?;
+        let root = self
+            .records
+            .blocks
+            .get(record)
+            .copied()
+            .ok_or("missing".to_string())?;
+        let margins = margins_of(&style, inline);
+        let baseline = container_baseline(
+            root.height,
+            root.first_baseline,
+            root.last_baseline,
+            style.display,
+            &style,
+            margins.bottom,
+        );
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.flags |= RECORD_ATOMIC;
+        }
+        Ok((
+            record,
+            AtomicSpec {
+                node,
+                size: PhysicalSize {
+                    width: root.width,
+                    height: root.height,
+                },
+                margins,
+                baseline,
+            },
+        ))
+    }
+
+    fn atomic_leaf(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        parent: u32,
+        inline: f32,
+        height_basis: Option<f32>,
+    ) -> Result<(u32, AtomicSpec), String> {
+        let style = self.styles.get(style_id).style.clone();
+        let old = if self.depth == 0 {
+            if self.islands.layout.fragment_of(node).is_none() {
+                return Err("missing".to_string());
+            }
+            self.islands.block(node, Reason::Atomic("leaf"))
+        } else {
+            let id = self
+                .islands
+                .layout
+                .box_id(node)
+                .ok_or("missing".to_string())?;
+            let space = self.atomic_space(&style, inline, height_basis);
+            self.live_at(id, &space, Reason::Atomic("leaf"))
+                .ok_or("missing".to_string())?
+        };
+        let margins = margins_of(&style, inline);
+        let baseline = baseline_of(
+            old.rect.height,
+            old.first_baseline,
+            old.last_baseline,
+            &style,
+            margins.bottom,
+        );
+        let record = self.push_island_at(parent, node, &old);
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.flags |= RECORD_ATOMIC;
+        }
+        Ok((
+            record,
+            AtomicSpec {
+                node,
+                size: PhysicalSize {
+                    width: old.rect.width,
+                    height: old.rect.height,
+                },
+                margins,
+                baseline,
+            },
+        ))
+    }
+
+    pub(in crate::sweep) fn inline_atomics(
+        &mut self,
+        list: &[(NodeId, u32)],
+        parent: u32,
+        inline: f32,
+        height_basis: Option<f32>,
+    ) -> Result<Vec<(u32, AtomicSpec)>, String> {
+        let mut out = Vec::with_capacity(list.len());
+        for &(node, style_id) in list {
+            let mark = self.records.mark();
+            match self.inline_atomic(node, style_id, parent, inline, height_basis) {
+                Ok(found) => out.push(found),
+                Err(_) => {
+                    self.records.rollback(mark);
+                    out.push(self.atomic_leaf(node, style_id, parent, inline, height_basis)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

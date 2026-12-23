@@ -12,6 +12,8 @@ use super::*;
 use crate::fragment::{FragmentTree, LayoutCache};
 use std::fmt::Write as _;
 
+pub(crate) use super::atomic::AtomicLayout;
+
 /// Text that has no DOM node, inside `node`: before its content, or after it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Piece {
@@ -34,6 +36,23 @@ pub(crate) struct Pieces<'a> {
     pub(crate) container: Option<NodeId>,
     pub(crate) pieces: &'a [Piece],
     pub(crate) buffer: &'a str,
+}
+
+/// One atomic box of a paragraph, already laid out by the sweep.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtomicSpec {
+    pub(crate) node: NodeId,
+    pub(crate) size: PhysicalSize,
+    pub(crate) margins: PhysicalEdges,
+    pub(crate) baseline: f32,
+}
+
+/// Where the line breaker put an atomic box, in the border box of its block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtomicPos {
+    pub(crate) node: NodeId,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
 }
 
 /// The lines of one paragraph, from the top of its first line.
@@ -220,13 +239,14 @@ impl<'t> LineFinder<'t> {
         nodes: &[NodeId],
         inline: f32,
         exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
+        atomics: Option<AtomicLayout<'_>>,
     ) -> Lines {
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
         let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-        let quick = if exclusions.is_none() && !quirks {
+        let quick = if exclusions.is_none() && atomics.is_none() && !quirks {
             quick::find(
                 &mut self.quick,
                 self.text,
@@ -268,24 +288,38 @@ impl<'t> LineFinder<'t> {
                 .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
         );
         let mode = WritingMode::HorizontalTb;
+        let specs: &[AtomicSpec] = atomics.as_ref().map_or(&[], |layout| layout.specs);
+        let mut is_atomic = |node: NodeId, _: &BoxStyle| specs.iter().any(|a| a.node == node);
+        let block_basis = atomics.as_ref().and_then(|layout| layout.block_basis);
         collect_direct_dom(
             &mut ctx,
             doc,
             inline,
-            None,
+            block_basis,
             mode,
             quirks,
-            &mut |_, _| false,
+            &mut is_atomic,
             &mut s,
         );
         shape_items(
             &mut ctx,
             &mut s,
-            true,
+            specs.is_empty(),
             Some(inline),
             false,
             style.direction == Direction::Rtl,
         );
+        let atomic_nodes = atomics.as_ref().map_or_else(Vec::new, |layout| {
+            atomic::make_atomics(
+                &mut ctx,
+                &mut s,
+                doc,
+                style,
+                inline,
+                layout.specs,
+                layout.block_basis,
+            )
+        });
         let mut local_exclusions = None;
         let (space, exclusion_inline_origin, block_origin) = match exclusions {
             Some((space, inline_origin, block_origin)) => (space, inline_origin, block_origin),
@@ -334,6 +368,9 @@ impl<'t> LineFinder<'t> {
                 lines.first = lines.last;
             }
             lines.count += 1;
+        }
+        if let Some(layout) = atomics {
+            atomic::place_atomics(&mut ctx, &mut s, style, layout, &atomic_nodes);
         }
         self.scratch = Some(s);
         lines
