@@ -813,7 +813,7 @@ mod runtime_tests {
         let (mut r, mut rt) = (realm(), ModuleRuntime::new());
         let a = load(&mut rt, &mut r, &mut l, "a");
         let b_id = rt.module_id("b", None).expect("b id");
-        let b = rt.namespace(b_id).expect("b ns");
+        let b = rt.namespace(&mut r.vm, b_id).expect("b ns");
         assert_eq!(get(&mut r.vm, a, "a").as_i32(), Some(1));
         assert_eq!(get(&mut r.vm, b, "b").as_i32(), Some(2));
         let bump = get(&mut r.vm, a, "bump");
@@ -846,7 +846,7 @@ mod runtime_tests {
         let error = set_strict(&mut r.vm, star, "a", Value::from_i32(7));
         assert_eq!(error.expect_err("immutable").kind, ErrorKind::TypeError);
         let leaf_id = rt.module_id("leaf", None).expect("leaf id");
-        let leaf = rt.namespace(leaf_id).expect("leaf ns");
+        let leaf = rt.namespace(&mut r.vm, leaf_id).expect("leaf ns");
         assert_eq!(keys(&mut r.vm, leaf), vec!["a", "b", "default"]);
         assert_eq!(get(&mut r.vm, leaf, "default").as_i32(), Some(9));
     }
