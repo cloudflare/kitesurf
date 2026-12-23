@@ -81,8 +81,10 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Option<Value> {
             instance::learn(vm, instance);
         }
     }
-    let index = vm.frames.len() - 1;
-    exception::pop_cold_frame(vm, index, frame.has_cold(), frame.cold_idx);
+    if frame.has_cold() {
+        let index = vm.frames.len() - 1;
+        exception::pop_cold_frame(vm, index, true, frame.cold_idx);
+    }
     if frame.has_flag(FRAME_IS_SUPER)
         && let Some(this) = vm.regs.get_mut(caller.reg_base as usize)
     {

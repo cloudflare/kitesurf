@@ -15,10 +15,10 @@ use super::super::frame::{
     CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED, FRAME_IS_SUPER,
     MAX_CALL_DEPTH,
 };
+use super::super::instance_of::constructor_prototype;
 use super::start::{Place, find, push};
 use super::{
-    CallSite, body_of, chunk_is_derived_ctor, closure_chunk, fast_prototype, instance,
-    is_default_derived_ctor,
+    CallSite, body_of, chunk_is_derived_ctor, closure_chunk, instance, is_default_derived_ctor,
 };
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.
@@ -34,6 +34,7 @@ struct Start {
 
 /// Starts the constructor that `super(...)` calls. `false` leaves everything as it was, and the
 /// general path takes over. It also raises all the errors.
+#[inline(never)]
 pub(crate) fn push_super(
     vm: &mut Vm,
     dest: u16,
@@ -118,34 +119,54 @@ fn push_constructor(vm: &mut Vm, start: Start) -> bool {
     let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
         return false;
     };
-    let (this, sampled) = if chunk_is_derived_ctor(vm, chunk) {
-        (Value::EMPTY, FRAME_IS_SAMPLED)
-    } else {
-        let owner = start.new_target.as_object();
-        let own = owner.and_then(|id| fast_prototype(vm, id, vm.atom_prototype));
-        let Some(proto) = own.flatten() else {
-            return false;
+    let (this, sampled) =
+        if target.entry.has(Entry::NEEDS_NEW_TARGET) && chunk_is_derived_ctor(vm, chunk) {
+            (Value::EMPTY, FRAME_IS_SAMPLED)
+        } else {
+            let Some(owner) = start.new_target.as_object() else {
+                return false;
+            };
+            if !matches!(
+                vm.heap.kind_of(owner),
+                ObjectKind::Closure | ObjectKind::NativeFn
+            ) {
+                return false;
+            }
+            let Some(proto) = constructor_prototype(vm, owner).flatten() else {
+                return false;
+            };
+            instance::create(vm, Some(proto))
         };
-        instance::create(vm, Some(proto))
-    };
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = start.resume_pc;
     }
-    let cold_idx = vm.cold_frames.len() as u16;
-    let mut cold = CallFrameCold::new();
-    cold.new_target = start.new_target;
-    vm.cold_frames.push(cold);
+    let (cold_flag, cold_idx) = if target.entry.has(Entry::NEEDS_NEW_TARGET)
+        && start.new_target.as_object() != Some(callee)
+    {
+        let cold_idx = vm.cold_frames.len() as u16;
+        let mut cold = CallFrameCold::new();
+        cold.new_target = start.new_target;
+        vm.cold_frames.push(cold);
+        (FRAME_HAS_COLD, cold_idx)
+    } else {
+        (0, u16::MAX)
+    };
     let base = vm.register_top();
     let place = Place {
         ret_dst: start.dest,
-        flags: FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | sampled | start.flags,
+        flags: FRAME_IS_CONSTRUCT | cold_flag | sampled | start.flags,
         cold_idx,
         ..Place::new(base, start.argc)
     };
     push(vm, &target, place);
     vm.regs[base] = this;
-    vm.regs
-        .copy_within(start.first..start.first + start.argc, base + 1);
+    match start.argc {
+        0 => {}
+        1 => vm.regs[base + 1] = vm.regs[start.first],
+        _ => vm
+            .regs
+            .copy_within(start.first..start.first + start.argc, base + 1),
+    }
     true
 }
 
@@ -214,6 +235,247 @@ mod tests {
                 let error; class L extends A { constructor() { super(0); new L } } try { new L } catch (e) { error = e.name } return error === 'RangeError'",
         ] {
             check(source);
+        }
+    }
+
+    #[test]
+    fn new_target_and_inheritance_guards() {
+        for source in [
+            r#"let ok = true;
+               class B { constructor() { this.t = new.target } }
+               class C extends B {}
+               for (let i = 0; i < 12; i++) ok = ok && new B(i).t === B && new C(i).t === C;
+               return ok"#,
+            r#"let ok = true;
+               class B { constructor() { this.t = (() => new.target)() } }
+               class C extends B {}
+               for (let i = 0; i < 12; i++) ok = ok && new B(i).t === B && new C(i).t === C;
+               return ok"#,
+            r#"let ok = true;
+               class B { constructor() { this.t = (() => () => new.target)()() } }
+               class C extends B {}
+               for (let i = 0; i < 12; i++) ok = ok && new B(i).t === B && new C(i).t === C;
+               return ok"#,
+            r#"let ok = true;
+               class B { constructor(f = () => new.target) { this.t = f() } }
+               class C extends B {}
+               for (let i = 0; i < 12; i++) ok = ok && new B().t === B && new C().t === C;
+               return ok"#,
+            r#"let ok = true;
+               class B { constructor() { this.t = eval('new.target') } }
+               class C extends B {}
+               for (let i = 0; i < 12; i++) ok = ok && new B(i).t === B && new C(i).t === C;
+               return ok"#,
+            r#"let ok = true;
+               class B { constructor() { this.t = (() => eval('new.target'))() } }
+               class C extends B {}
+               for (let i = 0; i < 12; i++) ok = ok && new B(i).t === B && new C(i).t === C;
+               return ok"#,
+            r#"let ok = true;
+               class A { constructor() { this.t = new.target } }
+               class B extends A { y = 1; constructor(i) { super(); this.i = i } }
+               function Custom() {}
+               for (let i = 0; i < 12; i++) {
+                 const r = Reflect.construct(B, [i], Custom);
+                 ok = ok && r.t === Custom && r.y === 1 && r.i === i &&
+                   Object.getPrototypeOf(r) === Custom.prototype;
+               }
+               return ok"#,
+            r#"let ok = true;
+               class A { constructor() { this.t = new.target } }
+               class B extends A { y = 1; constructor(i) { super(); this.i = i } }
+               function Custom() {}
+               Custom.prototype = { tag: 7 };
+               for (let i = 0; i < 12; i++) {
+                 const r = Reflect.construct(B, [i], Custom);
+                 ok = ok && r.t === Custom && r.y === 1 && r.tag === 7 &&
+                   Object.getPrototypeOf(r) === Custom.prototype;
+               }
+               Custom.prototype = { tag: 9 };
+               const last = Reflect.construct(B, [1], Custom);
+               ok = ok && last.tag === 9 && Object.getPrototypeOf(last) === Custom.prototype;
+               return ok"#,
+            r#"let ok = true;
+               class A { constructor() { this.t = new.target } }
+               class B extends A { y = 1; constructor(i) { super(); this.i = i } }
+               function Custom() {}
+               for (let i = 0; i < 12; i++) {
+                 const r = Reflect.construct(B, [i], Custom);
+                 ok = ok && r.t === Custom && r.y === 1 &&
+                   Object.getPrototypeOf(r) === Custom.prototype;
+               }
+               Custom.prototype = 5;
+               const last = Reflect.construct(B, [1], Custom);
+               ok = ok && last.t === Custom && last.y === 1 &&
+                 Object.getPrototypeOf(last) === Object.prototype;
+               return ok"#,
+            r#"let ok = true;
+               const p = { tag: 7 };
+               let calls = 0;
+               class A { constructor() { this.t = new.target } }
+               class B extends A { y = 1; constructor(i) { super(); this.i = i } }
+               const Custom = (function () {}).bind(null);
+               Object.defineProperty(Custom, 'prototype', { get() { calls++; return p } });
+               for (let i = 0; i < 12; i++) {
+                 const r = Reflect.construct(B, [i], Custom);
+                 ok = ok && r.t === Custom && r.y === 1 && Object.getPrototypeOf(r) === p;
+               }
+               return ok && calls > 0"#,
+            r#"let ok = true;
+               let gets = 0;
+               const target = function Custom() {};
+               const Custom = new Proxy(target, {
+                 get(t, k, r) { if (k === 'prototype') gets++; return t[k] }
+               });
+               class A { constructor() { this.t = new.target } }
+               class B extends A { y = 1; constructor(i) { super(); this.i = i } }
+               for (let i = 0; i < 12; i++) {
+                 const r = Reflect.construct(B, [i], Custom);
+                 ok = ok && r.t === Custom && r.y === 1 &&
+                   Object.getPrototypeOf(r) === target.prototype;
+               }
+               return ok && gets > 0"#,
+            r#"let ok = true;
+               class A { constructor(x) { this.x = x; this.t = new.target } }
+               const Bound = A.bind(null, 10);
+               Bound.prototype = A.prototype;
+               class Sub extends Bound { y = 2 }
+               for (let i = 0; i < 12; i++) {
+                 const a = new Bound(i);
+                 ok = ok && a.x === 10 && a.t === A;
+                 const s = new Sub(i);
+                 ok = ok && s.x === 10 && s.y === 2 && s.t === Sub && s instanceof Sub;
+               }
+               return ok"#,
+            r#"let ok = true;
+               class N extends null { constructor() { return {} } }
+               class M extends null {}
+               for (let i = 0; i < 12; i++) {
+                 ok = ok && typeof new N() === 'object';
+                 let name = '';
+                 try { new M() } catch (e) { name = e.name }
+                 ok = ok && name === 'TypeError';
+               }
+               return ok"#,
+            r#"let ok = true;
+               class MyArray extends Array { tag = 1 }
+               for (let i = 0; i < 12; i++) {
+                 const a = new MyArray(i);
+                 ok = ok && Array.isArray(a) && a.length === i && a.tag === 1 &&
+                   a instanceof MyArray;
+               }
+               return ok"#,
+            r#"let ok = true;
+               class MyError extends Error { code = 7 }
+               for (let i = 0; i < 12; i++) {
+                 const e = new MyError('m' + i);
+                 ok = ok && e instanceof Error && e instanceof MyError &&
+                   e.message === 'm' + i && e.code === 7;
+               }
+               return ok"#,
+            r#"let ok = true;
+               class MyMap extends Map { tag = 3 }
+               for (let i = 0; i < 12; i++) {
+                 const m = new MyMap([[i, i + 1]]);
+                 ok = ok && m instanceof Map && m instanceof MyMap && m.get(i) === i + 1 &&
+                   m.tag === 3;
+               }
+               return ok"#,
+            r#"let ok = true;
+               let calls = 0;
+               class A { constructor(x) { this.x = x } }
+               const P = new Proxy(A, {
+                 construct(t, a, n) { calls++; return Reflect.construct(t, a, n) }
+               });
+               class B extends P { y = 2 }
+               for (let i = 0; i < 12; i++) {
+                 const b = new B(i);
+                 ok = ok && b.x === i && b.y === 2 && b instanceof B;
+               }
+               return ok && calls === 12"#,
+            r#"let ok = true;
+               let calls = 0;
+               class A { constructor() { calls++; this.a = 1 } }
+               class Default extends A {}
+               class Empty extends A { constructor() {} }
+               class Twice extends A { constructor() { super(); super() } }
+               class Custom extends A { constructor(o) { super(); return o } }
+               class Primitive extends A { constructor() { super(); return 5 } }
+               for (let i = 0; i < 12; i++) {
+                 ok = ok && new Default().a === 1;
+                 let name = '';
+                 try { new Empty() } catch (e) { name = e.name }
+                 ok = ok && name === 'ReferenceError';
+                 const before = calls;
+                 name = '';
+                 try { new Twice() } catch (e) { name = e.name }
+                 ok = ok && name === 'ReferenceError' && calls === before + 2;
+                 const o = {};
+                 ok = ok && new Custom(o) === o;
+                 name = '';
+                 try { new Primitive() } catch (e) { name = e.name }
+                 ok = ok && name === 'TypeError';
+               }
+               return ok"#,
+            r#"let ok = true;
+               class A { constructor() { return { a: 1 } } }
+               class B extends A { y = 2 }
+               for (let i = 0; i < 12; i++) {
+                 const b = new B();
+                 ok = ok && b.a === 1 && b.y === 2;
+               }
+               return ok"#,
+        ] {
+            check(source);
+        }
+    }
+
+    #[test]
+    fn lazy_parents_first_called_through_super_keep_new_target() {
+        for (source, expected) in [
+            (
+                "function P(...a) { this.a = a.join(''); this.t = new.target }
+                 class B extends P { constructor(a, b) { super(a, b, 3, 4, 5, 6) } }
+                 const b = new B(1, 2); b.a === '123456' && b.t === B",
+                "true",
+            ),
+            (
+                "function P(...a) { this.a = a.join(''); this.t = (() => new.target)() }
+                 class B extends P { constructor(a, b) { super(a, b, 3, 4, 5, 6) } }
+                 const b = new B(1, 2); b.a === '123456' && b.t === B",
+                "true",
+            ),
+            (
+                "function P(a) { this.a = a; this.t = new.target }
+                 class B extends P { constructor(a) { super(a) } }
+                 const b = new B(1); b.a === 1 && b.t === B",
+                "true",
+            ),
+            (
+                "function P(a) { this.a = a; this.t = (() => new.target)() }
+                 class B extends P { constructor(a) { super(a) } }
+                 const b = new B(1); b.a === 1 && b.t === B",
+                "true",
+            ),
+            (
+                "class P { constructor(a) { this.a = a; this.t = new.target } }
+                 class B extends P { constructor(a) { super(a) } }
+                 const b = new B(1); b.a === 1 && b.t === B",
+                "true",
+            ),
+            (
+                "class P { constructor(a) { this.a = a; this.t = (() => new.target)() } }
+                 class B extends P { constructor(a) { super(a) } }
+                 const b = new B(1); b.a === 1 && b.t === B",
+                "true",
+            ),
+        ] {
+            let mut engine = Engine::new().expect("engine");
+            engine.realm_mut().vm.enable_lazy_compilation_forced();
+            let actual = engine
+                .eval_script(source)
+                .unwrap_or_else(|error| error.to_string());
+            assert_eq!(actual, expected, "{source}");
         }
     }
 
