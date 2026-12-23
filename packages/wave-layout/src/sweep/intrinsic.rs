@@ -10,7 +10,7 @@ use wave_dom::{Document, NodeId};
 
 use super::replaced;
 use super::styles::{is_special, Styles};
-use crate::box_builder::is_replaced_tag;
+use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::fc::block::{
@@ -172,6 +172,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         let style = &styles.get(style_id).style;
         let meta = replaced::meta(doc, node, style, finder.text).map_err(|_| Reason::Missing)?;
         let (min, max) = replaced::intrinsic(style, &meta, space);
+        if max <= 0.0 {
+            return Err(Reason::Replaced);
+        }
         Ok(IntrinsicSizes {
             min_content: min,
             max_content: max,
@@ -221,6 +224,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             } else {
                 0.0
             };
+            if max <= 0.0 {
+                return Err(Reason::Replaced);
+            }
             return Ok((max - saved, max));
         }
         let intrinsic = self.atomic_content(node, style_id, space)?;
@@ -251,6 +257,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             let display = self.styles.get(style_id).style.display;
             if display == DisplayMode::None {
                 continue;
+            }
+            if is_replaced_tag(el) && shows_alt_text(self.doc, node, el) {
+                return Err(Reason::Replaced);
             }
             if is_replaced_tag(el)
                 || matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex)
@@ -293,12 +302,16 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 if is_special(el) && !is_replaced_tag(el) {
                     return Err(special_reason(el));
                 }
+                if is_replaced_tag(el) && shows_alt_text(self.doc, current, el) {
+                    return Err(Reason::Replaced);
+                }
                 if self.has_pseudos(current) || self.styles.has_first_styles(current) {
                     return Err(Reason::Generated);
                 }
-                if is_replaced_tag(el)
-                    || matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex)
-                {
+                if is_replaced_tag(el) {
+                    return Err(Reason::Replaced);
+                }
+                if matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex) {
                     continue;
                 }
                 if display != DisplayMode::Inline {
@@ -377,7 +390,8 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
         nodes.clear();
         let min = sizes.min_content.max(0.0);
         let max = sizes.max_content.max(sizes.min_content).max(0.0);
-        accum.add_anonymous(min, max);
+        accum.min = accum.min.max(min);
+        accum.max = accum.max.max(max);
         Ok(())
     }
 
@@ -405,6 +419,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             };
             if is_special(el) && !is_replaced_tag(el) {
                 return Err(special_reason(el));
+            }
+            if is_replaced_tag(el) && shows_alt_text(self.doc, child, el) {
+                return Err(Reason::Replaced);
             }
             let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
             let kind = {
@@ -454,6 +471,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             return Err(Reason::Generated);
         }
         if is_replaced_tag(el) {
+            if shows_alt_text(self.doc, node, el) {
+                return Err(Reason::Replaced);
+            }
             return self.replaced(node, style_id, space);
         }
         if matches!(
@@ -537,6 +557,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                 };
                 if is_special(el) && !is_replaced_tag(el) {
                     return Err(special_reason(el));
+                }
+                if is_replaced_tag(el) && shows_alt_text(self.doc, child, el) {
+                    return Err(Reason::Replaced);
                 }
                 let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
                 let (display, float, oof) = {

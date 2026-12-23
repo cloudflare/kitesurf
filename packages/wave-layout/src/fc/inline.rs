@@ -2124,7 +2124,7 @@ fn collect_direct_dom(
                 }
                 let is_atomic = display != DisplayMode::None && {
                     let st = style_by_id(boxes, &s.dom_styles, sid);
-                    doc.element(nid).is_some_and(|el| atomic(nid, st))
+                    doc.element(nid).is_some_and(|_| atomic(nid, st))
                 };
                 if is_atomic {
                     let Some(dummy) = crate::BoxId::from_index(0) else {

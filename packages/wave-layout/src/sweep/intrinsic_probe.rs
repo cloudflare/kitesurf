@@ -193,7 +193,8 @@ fn brief(doc: &Document, node: NodeId, depth: usize) -> String {
             if doc.element(c).is_some() {
                 out.push_str(&brief(doc, c, depth - 1));
             } else if let Some(t) = doc.text(c) {
-                out.push_str(&format!("t({:?}) ", &t[..t.len().min(8)]));
+                let shown: String = t.chars().take(8).collect();
+                out.push_str(&format!("t({:?}) ", shown));
             }
         }
     }

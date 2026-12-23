@@ -2116,7 +2116,7 @@ fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
 }
 
 /// An image with no picture and text to show renders an icon and that text, not a replaced box.
-fn shows_alt_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+pub(crate) fn shows_alt_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
     image_without_picture(doc, node, el) && image_alt_text(doc, node).is_some()
 }
 

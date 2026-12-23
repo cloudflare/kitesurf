@@ -11,6 +11,10 @@ use super::*;
 use super::quick::{self, Kind, Para, Quick};
 use crate::fragment::{FragmentTree, LayoutCache};
 /// What `LineFinder::widths` is asked for one paragraph.
+pub(crate) type Answer<'a> = &'a mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>;
+pub(crate) type IsAtomic<'a> = &'a mut dyn FnMut(NodeId, &BoxStyle) -> bool;
+
+/// What `LineFinder::widths` is asked for one paragraph.
 pub(crate) struct Request<'a, 'b> {
     pub(crate) doc: &'a Document,
     pub(crate) style: &'a BoxStyle,
@@ -18,8 +22,8 @@ pub(crate) struct Request<'a, 'b> {
     pub(crate) text_style: StyleId,
     pub(crate) nodes: &'a [NodeId],
     pub(crate) space: &'a ConstraintSpace,
-    pub(crate) answer: &'b mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>,
-    pub(crate) is_atomic: &'b mut dyn FnMut(NodeId, &BoxStyle) -> bool,
+    pub(crate) answer: Answer<'b>,
+    pub(crate) is_atomic: IsAtomic<'b>,
 }
 
 /// Buffers that the full path uses for one paragraph.
@@ -28,8 +32,8 @@ pub(super) struct Full<'a, 'b> {
     pub(super) fragments: &'a mut FragmentTree,
     pub(super) cache: &'a mut LayoutCache,
     pub(super) space: &'a ConstraintSpace,
-    pub(super) answer: &'b mut dyn FnMut(NodeId, &ConstraintSpace) -> Option<(f32, f32)>,
-    pub(super) is_atomic: &'b mut dyn FnMut(NodeId, &BoxStyle) -> bool,
+    pub(super) answer: Answer<'b>,
+    pub(super) is_atomic: IsAtomic<'b>,
 }
 /// Measure the content widths of a paragraph. `None` means it holds a box of its own.
 pub(super) fn widths(
