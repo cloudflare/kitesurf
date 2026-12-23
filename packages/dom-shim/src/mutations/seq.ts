@@ -30,6 +30,13 @@ export function registerInlineStyleInvalidator(fn: (nodeId: number) => void): vo
   inlineStyleInvalidator = fn;
 }
 
+// Registered by element/element.ts so attribute writes drop cached flat lists without a cycle.
+let attrFlatInvalidator: ((nodeId: number) => void) | null = null;
+
+export function registerAttrFlatInvalidator(fn: (nodeId: number) => void): void {
+  attrFlatInvalidator = fn;
+}
+
 let classSeq = 0;
 let idSeq = 0;
 let nameSeq = 0;
@@ -121,9 +128,10 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   if (typeof hint === "object") {
     bumpAttributeSeq(hint.attribute);
     if (typeof hint.node === "number") {
-      const wrapper = liveWrapper(hint.node);
-      if (wrapper) wrapper._attrFlatCache = null;
-      else if (liveAdoptedWrapper(hint.node)) cs.attrSeq = (cs.attrSeq | 0) + 1;
+      attrFlatInvalidator?.(hint.node);
+      if (!liveWrapper(hint.node) && liveAdoptedWrapper(hint.node)) {
+        cs.attrSeq = (cs.attrSeq | 0) + 1;
+      }
     } else if (!attrsUnchanged) {
       cs.attrSeq = (cs.attrSeq | 0) + 1;
     }
