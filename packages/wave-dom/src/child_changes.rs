@@ -5,11 +5,15 @@
 //! Where lists of children changed since the last layout. Damage alone would only say that some
 //! boxes of the page are not right any more, and all of them would have to be built again.
 
+use smallvec::SmallVec;
+
 use crate::{Damage, Document, NodeId, NodeKind};
 
 /// A script that changes more places than this at once mostly fills a page.
 /// Building all of its boxes is not much more work then.
 const MAX_CHANGES: usize = 64;
+/// How many emptied child lists one pass names before it stops keeping them.
+const MAX_EMPTIED: usize = 8;
 
 /// What new children need besides styles. They can have any boxes, count for a list, or go into a
 /// slot.
@@ -49,8 +53,10 @@ pub struct ChildChanges {
     changes: Vec<ChildChange>,
     /// A removed child that made boxes leaves boxes to drop.
     removed_boxes: bool,
-    /// The element whose child list became empty, which has no place to name.
-    emptied: Option<NodeId>,
+    /// The elements whose child list became empty, which have no place to name.
+    emptied: SmallVec<[NodeId; 8]>,
+    /// More lists became empty than `emptied` can name.
+    emptied_overflow: bool,
 }
 
 impl ChildChanges {
@@ -66,7 +72,18 @@ impl ChildChanges {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.changes.is_empty()
+        self.changes.is_empty() && self.emptied.is_empty() && !self.emptied_overflow
+    }
+
+    fn note_emptied(&mut self, parent: NodeId) {
+        if self.emptied.contains(&parent) {
+            return;
+        }
+        if self.emptied.len() == MAX_EMPTIED {
+            self.emptied_overflow = true;
+            return;
+        }
+        self.emptied.push(parent);
     }
 
     /// Whether the new or removed children of these changes can make a box.
@@ -134,18 +151,33 @@ impl Document {
         let changes = &self.rare_doc.as_deref()?.child_changes;
         let asks_for_all = [Damage::CONSTRUCT_BOX, Damage::COUNTERS, Damage::SLOTS];
         let is_known = !self.has_emptied_element()
+            && !changes.emptied_overflow
+            && changes.emptied.is_empty()
             && !asks_for_all
                 .into_iter()
                 .any(|damage| self.damage.contains(damage));
         (!changes.is_empty() && is_known).then_some(changes.changes.as_slice())
     }
 
-    /// The element whose child list just became empty, if one did.
-    pub fn emptied_list(&self) -> Option<NodeId> {
-        self.emptied().map(|emptied| emptied.parent).or_else(|| {
-            let rare = self.rare_doc.as_deref()?;
-            rare.child_changes.emptied
-        })
+    /// The elements whose child lists just became empty, or `None` when there were too many.
+    pub fn emptied_lists(&self) -> Option<Vec<NodeId>> {
+        let mut out = Vec::new();
+        if let Some(emptied) = self.emptied() {
+            out.push(emptied.parent);
+        }
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return Some(out);
+        };
+        let changes = &rare.child_changes;
+        if changes.emptied_overflow {
+            return None;
+        }
+        for &parent in &changes.emptied {
+            if !out.contains(&parent) {
+                out.push(parent);
+            }
+        }
+        Some(out)
     }
 
     /// Whether the changed child lists of this pass can make or drop a box.
@@ -223,7 +255,7 @@ impl Document {
         }
         let change = place.map(|place| ChildChange { parent, place });
         if change.is_none() {
-            self.rare_doc_mut().child_changes.emptied = Some(parent);
+            self.rare_doc_mut().child_changes.note_emptied(parent);
         }
         let is_noted = !self.has_emptied_element()
             && change.is_some_and(|change| {

@@ -161,14 +161,15 @@ pub(super) fn build(
     records: u32,
     index_of: impl Fn(NodeId) -> Option<u32>,
     options: u8,
-    emptied: Option<NodeId>,
+    emptied: Option<&[NodeId]>,
     counter_pieces: &[CounterPiece],
     out: &mut Marks,
 ) {
     out.reset(records);
     let changes = doc.child_changes();
     let damage = doc.damage();
-    let is_unknown = damage == Damage::ALL && emptied.is_none();
+    let is_unknown = damage == Damage::ALL || emptied.is_none();
+    let emptied = emptied.unwrap_or(&[]);
     out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
         for byte in &mut out.bytes {
@@ -197,7 +198,7 @@ pub(super) fn build(
             }
         }
     }
-    if let Some(parent) = emptied {
+    for &parent in emptied {
         out.mark_node(doc, parent, CHILDREN, &index_of);
     }
     if options & SKIP_CHILDREN == 0 {

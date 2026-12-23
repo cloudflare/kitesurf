@@ -48,7 +48,7 @@ pub fn build_marks(
     probe: &SweepProbe,
     doc: &Document,
     flags: u32,
-    emptied: Option<NodeId>,
+    emptied: Option<&[NodeId]>,
 ) -> ReuseMarks {
     let records = probe.records();
     let index_of = node_map(records);

@@ -51,9 +51,14 @@ impl SweepHandle {
         let marks = {
             let mut doc = handle.doc.borrow_mut();
             let doc = &mut *doc;
-            let emptied = doc.dom.emptied_list();
+            let emptied = doc.dom.emptied_lists();
             doc.resolve_style_only(0.0);
-            wave_layout::sweep::reuse_probe::build_marks(&self.0, &doc.dom, flags, emptied)
+            wave_layout::sweep::reuse_probe::build_marks(
+                &self.0,
+                &doc.dom,
+                flags,
+                emptied.as_deref(),
+            )
         };
         handle.ensure_layout();
         let mut doc = handle.doc.borrow_mut();
