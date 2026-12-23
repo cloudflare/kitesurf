@@ -23,7 +23,6 @@ import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
 import { installFastpath } from "./fastpath.js";
-import { fileInputFiles, fileInputLists } from "./file-input.js";
 
 import {
   cdpMutations,
@@ -66,7 +65,6 @@ import {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
-  applyNodeInfo,
   SHARED_TEXT_INFO,
 } from "./node-base.js";
 import {
@@ -191,11 +189,6 @@ import {
 import {
   cache,
   liveWrapper,
-  weakWrappers,
-  inputState,
-  optionSelected,
-  selectionState,
-  customValidity,
   elemNs,
   fragmentIds,
   hasParsedHandle,
@@ -225,9 +218,7 @@ import {
 
 // nodePeek bypasses fastpath revalidation, so capture its intrinsics before page scripts run.
 const peekMapGet = Map.prototype.get;
-const peekHasOwn = Object.prototype.hasOwnProperty;
 const peekApply = Reflect.apply;
-const peekGopd = Object.getOwnPropertyDescriptor;
 
 // SVG elements that keep the HTML interface of their name when they come from markup. Following
 // links and running scripts relies on the members of that.
@@ -481,17 +472,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     return proxy;
   }
 
-  function evictCachedNode(nodeId: number): void {
-    cache.delete(nodeId);
-    weakWrappers.delete(nodeId);
-    inputState.delete(nodeId);
-    optionSelected.delete(nodeId);
-    selectionState.delete(nodeId);
-    customValidity.delete(nodeId);
-    fileInputFiles.delete(nodeId);
-    fileInputLists.delete(nodeId);
-  }
-
   // Every nodeIdentity reply decodes fresh name strings, and each wrapper keeps its reply, so
   // a big page held one "#text" or "LI" copy per wrapper. Names repeat; share one copy each.
   // Real tag names are short; a length cap keeps the table under 4096 x 64 characters.
@@ -593,44 +573,17 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   function nodeFor(nodeId: number, identity?: KsNodeIdentity): NodeBase | null {
     if (nodeId == null || nodeId < 0) return null;
     const cached = liveWrapper(nodeId);
-    if (cached) {
-      const curSeq = ksState().mutationSeq | 0;
-      if (cached._typeCheckSeq === curSeq) {
-        return cached;
-      }
-      if (nodeId === DOCUMENT_ID) return cached;
-      try {
-        if (dom.parentId(nodeId) >= 0) return cached;
-      } catch {}
-    }
-    if (!cached && identity === undefined && knownTags) {
+    if (cached) return cached;
+    if (identity === undefined && knownTags) {
       const fast = wrapByIdentityCode(nodeId);
       if (fast === null) return null;
       if (fast !== undefined) {
-        fast._typeCheckSeq = ksState().mutationSeq | 0;
         cache.set(nodeId, fast);
         return fast;
       }
     }
     const info = identity ?? readIdentity(nodeId);
-    if (!info) {
-      evictCachedNode(nodeId);
-      return null;
-    }
-    if (cached) {
-      const cachedType = cached._info && cached._info.nodeType;
-      const tagStable =
-        info.nodeType !== ELEMENT_NODE ||
-        !cached._info ||
-        cached._info.localName === info.localName;
-      if (cachedType === info.nodeType && tagStable) {
-        applyNodeInfo(cached, info);
-        cached._typeCheckSeq = ksState().mutationSeq | 0;
-        cached._attrFlatCache = null;
-        return cached;
-      }
-      evictCachedNode(nodeId);
-    }
+    if (!info) return null;
     let node;
     if (info.nodeType === ELEMENT_NODE) {
       if (fragmentIds.size > 0 && fragmentIds.has(nodeId)) {
@@ -657,22 +610,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     } else {
       node = new GenericNode(nodeId, info);
     }
-    node._typeCheckSeq = ksState().mutationSeq | 0;
     cache.set(nodeId, node);
     return node;
   }
   setNodeFor(nodeFor);
   setNamedAccess(makeNamedAccessProxy);
-  // nodeFor's first branch only. The stamp is read as an own data property so a
-  // page-defined _typeCheckSeq accessor (or Object.prototype.value) never runs.
-  setNodePeek((nodeId) => {
-    // Map.prototype.get on the wrapper cache.
-    const cached: NodeBase | undefined = peekApply(peekMapGet, cache, [nodeId]);
-    if (!cached) return null;
-    const stamp = peekGopd(cached, "_typeCheckSeq");
-    if (!stamp || !peekApply(peekHasOwn, stamp, ["value"])) return null;
-    return stamp.value === (ksState().mutationSeq | 0) ? cached : null;
-  });
+  // Pure: reads the wrapper cache through captured Map.prototype.get without touching page code.
+  setNodePeek((nodeId) => peekApply(peekMapGet, cache, [nodeId]) ?? null);
 
   const DOCUMENT_ID = dom.documentNodeId();
 

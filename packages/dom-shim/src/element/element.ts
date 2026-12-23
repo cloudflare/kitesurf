@@ -93,6 +93,7 @@ import {
   attributesCache,
   childrenCache,
   parsedHandle,
+  tablesByNodeId,
 } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import {
@@ -117,7 +118,7 @@ import {
 import { inlineStyleOf } from "./inline-style.js";
 import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
-import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
+import { bumpMutationSeq, markDamageNode, registerAttrFlatInvalidator } from "../mutations/seq.js";
 import {
   wantsOldAttributeValues,
   recordAttributeMutation,
@@ -162,38 +163,36 @@ import { ksInternals } from "../internals.js";
 
 const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
-// Cap cached attribute arrays and invalidate via ring epoch so elements need no seq slot.
+// Cap cached attribute arrays in a side map so elements carry no cache slot or WeakRef churn.
 const ATTR_FLAT_CACHE_LIMIT = 128;
-const attrFlatCacheRing: (WeakRef<Element> | null)[] = new Array<WeakRef<Element> | null>(
-  ATTR_FLAT_CACHE_LIMIT,
-).fill(null);
-let attrFlatCacheCursor = 0;
+const EMPTY_ATTR_FLAT_LIMIT = 8192;
+const attrFlatCache = new Map<number, string[]>();
 let attrFlatCacheEpoch = -1;
-// Empty attribute lists share one array per epoch so they stay cached without
-// evicting non-empty entries from the ring or adding a per-element slot.
-let emptyAttrFlat: string[] = [];
+// Empty attribute lists share one array per epoch without evicting non-empty entries or pinning
+// wrappers; size checks skip lookups completely when no empty element was read this epoch.
+const EMPTY_ATTR_FLAT: string[] = [];
+const emptyAttrFlatIds = new Set<number>();
 
-function clearAttrFlatCacheRing(): void {
-  for (let i = 0; i < ATTR_FLAT_CACHE_LIMIT; i++) {
-    const el = attrFlatCacheRing[i]?.deref();
-    if (el !== undefined) el._attrFlatCache = null;
-    attrFlatCacheRing[i] = null;
-  }
-  attrFlatCacheCursor = 0;
+function clearAttrFlatForNode(nodeId: number): void {
+  if (attrFlatCache.size > 0) attrFlatCache.delete(nodeId);
+  if (emptyAttrFlatIds.size > 0) emptyAttrFlatIds.delete(nodeId);
 }
 
-registerDocumentResetHook(() => {
-  clearAttrFlatCacheRing();
-  emptyAttrFlat = [];
+tablesByNodeId.push(attrFlatCache);
+tablesByNodeId.push(emptyAttrFlatIds);
+registerDocumentResetHook((): void => {
+  attrFlatCache.clear();
+  emptyAttrFlatIds.clear();
   attrFlatCacheEpoch = -1;
 });
-
-function rememberAttrFlatCache(el: Element): void {
-  const prev = attrFlatCacheRing[attrFlatCacheCursor]?.deref();
-  if (prev !== undefined && prev !== el) prev._attrFlatCache = null;
-  attrFlatCacheRing[attrFlatCacheCursor] = new WeakRef(el);
-  attrFlatCacheCursor = (attrFlatCacheCursor + 1) % ATTR_FLAT_CACHE_LIMIT;
-}
+registerAttrFlatInvalidator((nodeId: number): void => {
+  if (nodeId < 0) {
+    attrFlatCache.clear();
+    emptyAttrFlatIds.clear();
+  } else {
+    clearAttrFlatForNode(nodeId);
+  }
+});
 
 // Weak refs keep dataset identity while held; expandos or prototype changes pin the map.
 const datasetCache = new WeakMap<object, WeakRef<Idl.DOMStringMap>>();
@@ -1223,8 +1222,6 @@ class Element extends NodeBase implements Idl.Element {
     if (this !== Element || parsed.__ks_isParsedElement !== true) return false;
     return parsed.nodeType === ELEMENT_NODE;
   }
-  declare _attrFlatCache: string[] | null;
-  declare _typeCheckSeq: number;
   // Set on the documentElement wrapper once document.documentElement has
   // stamped the viewport-sized client and scroll getters on it.
   declare rootStamped?: true;
@@ -1242,7 +1239,6 @@ class Element extends NodeBase implements Idl.Element {
   [activationBehavior](): void {}
   constructor(nodeId: number, info: WrapperInfo) {
     super(nodeId, info);
-    this._attrFlatCache = null;
   }
   get tagName() {
     const ns = elemNs.get(this._id);
@@ -1329,24 +1325,31 @@ class Element extends NodeBase implements Idl.Element {
   _attrFlat(): string[] {
     const curSeqEarly = ksState().attrSeq | 0;
     if (curSeqEarly !== attrFlatCacheEpoch) {
-      clearAttrFlatCacheRing();
-      emptyAttrFlat = [];
+      attrFlatCache.clear();
+      emptyAttrFlatIds.clear();
       attrFlatCacheEpoch = curSeqEarly;
     }
-    const cached = this._attrFlatCache;
-    if (cached !== null) {
-      if (cached.length > 0 || cached === emptyAttrFlat) return cached;
-      this._attrFlatCache = null;
+    const id = this._id;
+    if (attrFlatCache.size > 0) {
+      const cached = attrFlatCache.get(id);
+      if (cached !== undefined) return cached;
     }
-    // attributeList, not nodeInfo: _info stays the identity record shared by elements of one name.
+    if (emptyAttrFlatIds.size > 0 && emptyAttrFlatIds.has(id)) return EMPTY_ATTR_FLAT;
     try {
-      const fresh = dom.attributeList(this._id);
+      const fresh = dom.attributeList(id);
       const raw = fresh?.attributes;
-      const arr = raw && raw.length > 0 ? raw : emptyAttrFlat;
-      this._attrFlatCache = arr;
-      if (arr.length > 0) rememberAttrFlatCache(this);
+      if (raw && raw.length > 0) {
+        if (attrFlatCache.size >= ATTR_FLAT_CACHE_LIMIT) {
+          const oldest = attrFlatCache.keys().next().value;
+          if (oldest !== undefined) attrFlatCache.delete(oldest);
+        }
+        attrFlatCache.set(id, raw);
+        if (fresh) syncParsedAttributeNamespaces(this, fresh.attributeNamespaces);
+        return raw;
+      }
+      if (emptyAttrFlatIds.size < EMPTY_ATTR_FLAT_LIMIT) emptyAttrFlatIds.add(id);
       if (fresh) syncParsedAttributeNamespaces(this, fresh.attributeNamespaces);
-      return arr;
+      return EMPTY_ATTR_FLAT;
     } catch {
       return NO_ATTRIBUTES;
     }
@@ -1451,7 +1454,7 @@ class Element extends NodeBase implements Idl.Element {
       !wantsOldAttributeValues() && !customAttributeHook ? null : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
-    this._attrFlatCache = null;
+    clearAttrFlatForNode(this._id);
     const strValue = String(value);
     recordExactAttribute(this, finalName, strValue);
     syncCachedAttrValue(this, finalName, strValue);
@@ -1563,7 +1566,7 @@ class Element extends NodeBase implements Idl.Element {
             return null;
           })();
     if (nsMap) nsMap.delete(wasmKey);
-    this._attrFlatCache = null;
+    clearAttrFlatForNode(this._id);
     ensureDomAttrFns();
     if (domRemoveAttr) {
       const previousId = wasmKey === "id" ? namedGlobalIdOf(this._id) : null;
@@ -1736,7 +1739,7 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     nsMap.set(finalKey, { ns, prefix, localName, qname: qualifiedName });
-    this._attrFlatCache = null;
+    clearAttrFlatForNode(this._id);
     const strValue = String(value);
     recordExactAttribute(this, qualifiedName, strValue);
     syncCachedAttrValue(this, finalKey, strValue);
@@ -1817,7 +1820,7 @@ class Element extends NodeBase implements Idl.Element {
             break;
           }
         }
-        this._attrFlatCache = null;
+        clearAttrFlatForNode(this._id);
         recordOp({
           kind: "removeAttribute",
           node: this._id,
@@ -1840,7 +1843,7 @@ class Element extends NodeBase implements Idl.Element {
         if (flat[i] !== localName || (nsMap && nsMap.has(localName))) continue;
         releaseCachedAttr(this, localName);
         const oldValue = flat[i + 1];
-        this._attrFlatCache = null;
+        clearAttrFlatForNode(this._id);
         forgetExactAttribute(this, localName);
         recordOp({
           kind: "removeAttribute",

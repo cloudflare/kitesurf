@@ -283,8 +283,8 @@ it("a record that needs no text before it does not make one", () => {
   style.top = "0";
   calls = [];
   style.top = "1px";
-  // The record needs the wrapper of the element, which asks for the parent. Nothing reads text.
-  expect(calls).toEqual(["setInlineStyleProperty", "parentId"]);
+  // The record needs no text before it, so no attribute read reaches wasm.
+  expect(calls).toEqual(["setInlineStyleProperty"]);
   expect(observer.takeRecords().map(({ oldValue }) => oldValue)).toEqual([null, null]);
 });
 

@@ -34,6 +34,7 @@ import {
   DOCUMENT_ID,
   activeElement,
   setActiveElement,
+  registerDocumentResetHook,
 } from "./state.js";
 import { recordOp, recordCdpMutation } from "./record.js";
 import {
@@ -685,6 +686,31 @@ function ownChildArray(parent: NodeBase | DetachedDocument): ArrayLike<NodeBase>
   return nodeListSources.get(list)?.items() ?? list;
 }
 
+// Direct-mapped parentId cache keyed by childSeq; keeps 0 B per node without per-bump clears.
+const PARENT_CACHE_SIZE = 256;
+const PARENT_CACHE_MASK = PARENT_CACHE_SIZE - 1;
+const parentCacheId = new Int32Array(PARENT_CACHE_SIZE).fill(-1);
+const parentCacheParent = new Int32Array(PARENT_CACHE_SIZE);
+const parentCacheSeqs = new Int32Array(PARENT_CACHE_SIZE);
+
+registerDocumentResetHook((): void => {
+  parentCacheId.fill(-1);
+});
+
+function readCachedParentId(id: number, curSeq: number): number {
+  const slot = id & PARENT_CACHE_MASK;
+  return parentCacheId[slot] === id && parentCacheSeqs[slot] === curSeq
+    ? parentCacheParent[slot]
+    : -2;
+}
+
+function cacheParentId(id: number, parentId: number, curSeq: number): void {
+  const slot = id & PARENT_CACHE_MASK;
+  parentCacheId[slot] = id;
+  parentCacheParent[slot] = parentId;
+  parentCacheSeqs[slot] = curSeq;
+}
+
 function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
   if (node instanceof NodeBase && node._id >= 0 && node.nodeType !== DOCUMENT_NODE) {
     const child =
@@ -693,8 +719,7 @@ function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
         : wrapperFrom(dom.lastChildId(node._id), false);
     // Template children may live under its parsed contents node, not the template id.
     if (child && child._id >= 0 && node._info?.localName !== "template") {
-      child._parentIdCache = node._id;
-      child._parentIdSeq = ksState().childSeq | 0;
+      cacheParentId(child._id, node._id, ksState().childSeq | 0);
     }
     return child;
   }
@@ -707,25 +732,19 @@ function adjacentSibling(node: NodeBase, side: "next" | "previous"): NodeBase | 
   const forward = side === "next";
   if (node._id >= 0 && !isShadowRootNode(node)) {
     const curSeq = ksState().childSeq | 0;
-    let p: number;
-    if (node._parentIdSeq === curSeq && node._parentIdCache !== -2) {
-      p = node._parentIdCache;
-    } else {
+    let p = readCachedParentId(node._id, curSeq);
+    if (p === -2) {
       try {
         p = dom.parentId(node._id);
       } catch {
         return null;
       }
-      node._parentIdCache = p;
-      node._parentIdSeq = curSeq;
+      cacheParentId(node._id, p, curSeq);
     }
     if (p < 0) return null;
     if (p !== DOCUMENT_ID && (hostIdToDoc.size === 0 || !hostIdToDoc.has(p))) {
       const sib = wrapperFrom(dom.adjacentSiblingId(node._id, forward), forward);
-      if (sib && sib._id >= 0) {
-        sib._parentIdCache = p;
-        sib._parentIdSeq = curSeq;
-      }
+      if (sib && sib._id >= 0) cacheParentId(sib._id, p, curSeq);
       return sib;
     }
   }
@@ -1830,11 +1849,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   // Installed on the prototype below the class.
   declare baseURI: string;
   _id: number;
-  _parentIdCache: number;
-  _parentIdSeq: number;
-  declare _typeCheckSeq?: number;
-  declare _attrFlatCache?: string[] | null;
-  _info: WrapperInfo;
+  declare _info: WrapperInfo;
   // Typed for NodeBase receivers, which always carry _info. `?.` because a
   // ParsedElement receiver borrows these getters without one, and reads
   // undefined, outside what TypeScript sees as `this`.
@@ -1855,12 +1870,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   declare lookupNamespaceURI: (prefix: string | null) => string | null;
   declare lookupPrefix: (ns: string | null) => string | null;
   declare isDefaultNamespace: (ns: string | null) => boolean;
-  constructor(nodeId: number, info: WrapperInfo) {
+  constructor(nodeId: number, info?: WrapperInfo) {
     super();
     this._id = nodeId;
-    this._info = info;
-    this._parentIdCache = -2;
-    this._parentIdSeq = -1;
+    if (info !== undefined) this._info = info;
   }
   static [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
@@ -2115,23 +2128,21 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   }
 
   get parentNode(): NodeBase | DetachedDocument | null {
+    const id = this._id;
+    if (typeof id !== "number" || id < 0) return null;
     const curSeq = ksState().childSeq | 0;
-    let p;
-    if (this._parentIdSeq === curSeq && this._parentIdCache !== -2) {
-      p = this._parentIdCache;
-    } else {
+    let p = readCachedParentId(id, curSeq);
+    if (p === -2) {
       try {
-        p = dom.parentId(this._id);
+        p = dom.parentId(id);
       } catch {
         return null;
       }
-      this._parentIdCache = p;
-      this._parentIdSeq = curSeq;
+      cacheParentId(id, p, curSeq);
     }
     if (p < 0) return null;
     const hostDoc = hostIdToDoc.get(p);
     if (hostDoc) return hostDoc;
-    // `p` was returned by parentId at this childSeq and external ids are never reused.
     return liveWrapper(p) ?? nodeFor(p);
   }
   get parentElement(): Element | null {
@@ -3434,7 +3445,7 @@ function writeCharacterData(node: CharacterDataNode, value: unknown): void {
   try {
     dom.setNodeText(node._id, next);
     bumpMutationSeq("data");
-    if (node instanceof TextNode) node._typeCheckSeq = ksState().mutationSeq | 0;
+    if (node instanceof TextNode) node._textDataSeq = ksState().mutationSeq | 0;
     if (ksInternals.cdpDomActive) {
       recordCdpMutation({
         kind: "characterDataModified",
@@ -3456,15 +3467,10 @@ const SHARED_TEXT_INFO: WrapperInfo = Object.freeze({
   nodeValue: "",
 });
 
-function applyNodeInfo(node: NodeBase, info: WrapperInfo): void {
-  if (node instanceof TextNode) node._textData = info.nodeValue || "";
-  else node._info = info;
-}
-
 class TextNode extends CharacterDataNode implements Idl.Text {
   // NodeBase.prototype installs the Slottable mixin's assignedSlot.
   declare readonly assignedSlot: Idl.HTMLSlotElement | null;
-  _typeCheckSeq?: number;
+  _textDataSeq: number;
   _textData: string;
   constructor(arg?: unknown, info?: unknown, textData?: string) {
     if (
@@ -3475,25 +3481,26 @@ class TextNode extends CharacterDataNode implements Idl.Text {
     ) {
       // A numeric nodeType is the whole check: nodeFor passes a nodeInfo
       // snapshot, and page code can reach this branch with anything.
-      super(arg, SHARED_TEXT_INFO);
+      super(arg);
       this._textData = textData !== undefined ? textData : (info as WrapperInfo).nodeValue || "";
+      this._textDataSeq = ksState().mutationSeq | 0;
       return;
     }
     const data = arg === undefined ? "" : String(arg);
     const id = dom.createTextNode(data);
-    super(id, SHARED_TEXT_INFO);
+    super(id);
     this._textData = data;
-    this._typeCheckSeq = ksState().mutationSeq | 0;
+    this._textDataSeq = ksState().mutationSeq | 0;
     cache.set(id, this);
   }
   _refreshTextInfo(): void {
     const curSeq = ksState().mutationSeq | 0;
-    if (this._typeCheckSeq === curSeq) return;
+    if (this._textDataSeq === curSeq) return;
     const cached = this._textData;
     for (let i = 0; i < cached.length; i++) {
       const c = cached.charCodeAt(i);
       if (c >= 0xd800 && c <= 0xdfff) {
-        this._typeCheckSeq = curSeq;
+        this._textDataSeq = curSeq;
         return;
       }
     }
@@ -3501,7 +3508,7 @@ class TextNode extends CharacterDataNode implements Idl.Text {
       const fresh = dom.nodeInfo(this._id);
       if (fresh) this._textData = fresh.nodeValue || "";
     } catch {}
-    this._typeCheckSeq = curSeq;
+    this._textDataSeq = curSeq;
   }
   get data() {
     this._refreshTextInfo();
@@ -3571,8 +3578,12 @@ class TextNode extends CharacterDataNode implements Idl.Text {
   }
 }
 
+Object.defineProperty(TextNode.prototype, "_info", {
+  configurable: true,
+  get: (): WrapperInfo => SHARED_TEXT_INFO,
+});
+
 class CommentNode extends CharacterDataNode implements Idl.Comment {
-  _typeCheckSeq?: number;
   constructor(arg?: unknown, info?: unknown) {
     if (
       typeof arg === "number" &&
@@ -3595,7 +3606,6 @@ class CommentNode extends CharacterDataNode implements Idl.Comment {
       nodeValue: data,
     };
     super(id, cachedInfo);
-    this._typeCheckSeq = ksState().mutationSeq | 0;
     cache.set(id, this);
   }
   get data() {
@@ -3683,7 +3693,6 @@ export {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
-  applyNodeInfo,
   SHARED_TEXT_INFO,
   toUint32,
   isNodeLike,
