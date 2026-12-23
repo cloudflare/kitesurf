@@ -296,12 +296,12 @@ function installGenericTransformAccessors(
     configurable: true,
   });
   const accessors = {
-    get readable(this: unknown): ReadableStream<Uint8Array> {
+    get readable(): ReadableStream<Uint8Array> {
       const stream = typeof this === "object" && this !== null ? streams.get(this) : undefined;
       if (!stream) throw new TypeError("Illegal invocation");
       return stream.readable;
     },
-    get writable(this: unknown): WritableStream<unknown> {
+    get writable(): WritableStream<unknown> {
       const stream = typeof this === "object" && this !== null ? streams.get(this) : undefined;
       if (!stream) throw new TypeError("Illegal invocation");
       return stream.writable;
@@ -326,11 +326,14 @@ function installGenericTransformAccessors(
 }
 
 export function installCompressionStreams(target: object, bridgeBufferBytes?: BufferBridge): void {
-  const NativeTransformStream = getNativeTransformCtor(target);
-  const NativeCompressionStream = getNativeCodecCtor(target, "CompressionStream");
-  const NativeDecompressionStream = getNativeCodecCtor(target, "DecompressionStream");
-  if (!NativeTransformStream || !NativeCompressionStream || !NativeDecompressionStream) return;
-  if (installedConstructors.has(NativeCompressionStream)) return;
+  const rawTransformStream = getNativeTransformCtor(target);
+  const rawCompressionStream = getNativeCodecCtor(target, "CompressionStream");
+  const rawDecompressionStream = getNativeCodecCtor(target, "DecompressionStream");
+  if (!rawTransformStream || !rawCompressionStream || !rawDecompressionStream) return;
+  if (installedConstructors.has(rawCompressionStream)) return;
+  const NativeTransformStream: NativeTransformStreamCtor = rawTransformStream;
+  const NativeCompressionStream: NativeCodecCtor = rawCompressionStream;
+  const NativeDecompressionStream: NativeCodecCtor = rawDecompressionStream;
 
   const compressionStreams = new WeakMap<object, TransformStream<unknown, Uint8Array>>();
   const decompressionStreams = new WeakMap<object, TransformStream<unknown, Uint8Array>>();

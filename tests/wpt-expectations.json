@@ -514,8 +514,8 @@
     "reason": "CryptoKey.supports() / SubtleCrypto.supports() introspection API not implemented in workerd. Tentative WebCryptoAPI addition."
   },
   "/compression/compression-bad-chunks.any.html": {
-    "expected": "TIMEOUT",
-    "reason": "Test times out: a subtest with a malformed compression body never settles."
+    "expected": "PASS",
+    "reason": null
   },
   "/compression/compression-including-empty-chunk.any.html": {
     "expected": "PASS",
@@ -558,8 +558,8 @@
     "reason": null
   },
   "/compression/decompression-extra-input.any.html": {
-    "expected": "FAIL",
-    "reason": "0/4 subtests. Workerd DecompressionStream throws TypeError on trailing bytes after the compressed end; the spec (and Chrome) require the decoder to stop at end and return what it has. Upstream workerd behaviour."
+    "expected": "PASS",
+    "reason": null
   },
   "/compression/decompression-split-chunk.any.html": {
     "expected": "PASS",
@@ -570,8 +570,8 @@
     "reason": null
   },
   "/compression/idlharness.https.any.html": {
-    "expected": "FAIL",
-    "reason": "16/20 subtests. Workerd's Compression/DecompressionStream constructors report .length=0 (spec: 1) and their .prototype is writable (spec: non-writable). Upstream workerd shape gaps."
+    "expected": "PASS",
+    "reason": null
   },
   "/console/console-count-logging.html": {
     "expected": "SKIP",
@@ -40116,7 +40116,7 @@
     "reason": null
   },
   "/compression/decompression-extra-input.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/compression/decompression-split-chunk.any.worker.html": {
