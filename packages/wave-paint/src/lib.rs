@@ -572,6 +572,44 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
     ) -> stacking::StackingPlan {
+        self.paint_document_impl(doc, fragments, scroll, viewport_clip, sink, resources, None)
+    }
+
+    /// Paint with host-supplied resources, reusing style facts kept across the pages of a print.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_document_with_resources_cached<S: PaintSink>(
+        &mut self,
+        doc: &Document,
+        fragments: &FragmentTree,
+        scroll: &wave_layout::query::ScrollState,
+        viewport_clip: PhysicalRect,
+        sink: &mut S,
+        resources: Option<&dyn PaintResourceProvider>,
+        cache: &mut stacking::PlanStyleCache,
+    ) -> stacking::StackingPlan {
+        self.paint_document_impl(
+            doc,
+            fragments,
+            scroll,
+            viewport_clip,
+            sink,
+            resources,
+            Some(cache),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn paint_document_impl<S: PaintSink>(
+        &mut self,
+        doc: &Document,
+        fragments: &FragmentTree,
+        scroll: &wave_layout::query::ScrollState,
+        viewport_clip: PhysicalRect,
+        sink: &mut S,
+        resources: Option<&dyn PaintResourceProvider>,
+        cache: Option<&mut stacking::PlanStyleCache>,
+    ) -> stacking::StackingPlan {
         let styles = BoxStyles::new(doc, resources);
         let view = LayoutView::for_paint(fragments);
         let clip_radii = |id: wave_layout::FragmentId| -> [borders_shadows::CornerRadius; 4] {
@@ -586,13 +624,23 @@ impl DisplayListBuilder {
         let root_scroll = view.root_piece().map_or(PhysicalPoint::default(), |root| {
             view.scroll_offset_in(scroll, root)
         });
-        let plan = stacking::build_stacking_plan_with_elliptical_radii(
-            fragments,
-            scroll,
-            viewport_clip,
-            Some(styles),
-            &clip_radii,
-        );
+        let plan = match cache {
+            Some(cache) => stacking::build_stacking_plan_with_elliptical_radii_cached(
+                fragments,
+                scroll,
+                viewport_clip,
+                Some(styles),
+                &clip_radii,
+                cache,
+            ),
+            None => stacking::build_stacking_plan_with_elliptical_radii(
+                fragments,
+                scroll,
+                viewport_clip,
+                Some(styles),
+                &clip_radii,
+            ),
+        };
         sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
         if !self.omit_background {
             sink.fill_rect(viewport_clip, Rgba8::WHITE);

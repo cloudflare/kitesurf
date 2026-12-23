@@ -15,10 +15,13 @@ use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
-use wave_layout::FragmentId;
+use wave_layout::{BoxId, FragmentId};
 
 use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
+
+mod child_index;
+use child_index::ChildIndex;
 
 /// Paint phase within one stacking context.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,7 +109,7 @@ pub fn build_stacking_plan(
     viewport_clip: PhysicalRect,
 ) -> StackingPlan {
     let no_radii = |_: FragmentId| [CornerRadius::ZERO; 4];
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &no_radii)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &no_radii, None)
 }
 
 /// Build a stacking plan with per-fragment circular padding-box radii for clips.
@@ -117,7 +120,7 @@ pub fn build_stacking_plan_with_radii(
     clip_radii: &dyn Fn(FragmentId) -> [f32; 4],
 ) -> StackingPlan {
     let elliptical = |id: FragmentId| clip_radii(id).map(CornerRadius::circular);
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &elliptical)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &elliptical, None)
 }
 
 /// Build a stacking plan preserving elliptical padding-box clip radii.
@@ -128,7 +131,66 @@ pub fn build_stacking_plan_with_elliptical_radii(
     styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
 ) -> StackingPlan {
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii)
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, None)
+}
+
+/// What style facts depend on: the computed style, the fragment flags, and for a pseudo
+/// its box and origin. A reused fragment id with another key recomputes its facts.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct StyleKey {
+    style: usize,
+    box_id: u32,
+    origin: u32,
+    positioned: bool,
+    clips_overflow: bool,
+}
+
+impl StyleKey {
+    fn element(cv: &ComputedValues, positioned: bool, clips_overflow: bool) -> Self {
+        Self {
+            style: cv as *const ComputedValues as usize,
+            box_id: 0,
+            origin: 0,
+            positioned,
+            clips_overflow,
+        }
+    }
+
+    fn pseudo(box_id: BoxId, origin: NodeId, positioned: bool, clips_overflow: bool) -> Self {
+        Self {
+            style: 0,
+            box_id: box_id.index() + 1,
+            origin: origin.raw(),
+            positioned,
+            clips_overflow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StyleCacheEntry {
+    key: StyleKey,
+    facts: u16,
+}
+
+/// Style facts kept across the page plans of one print layout, keyed by what they depend on,
+/// and the per-parent child bounds built once for the same layout.
+#[derive(Default)]
+pub struct PlanStyleCache {
+    entries: Vec<StyleCacheEntry>,
+    index: Option<ChildIndex>,
+}
+
+/// Build a stacking plan while reusing style facts from earlier pages of the same layout.
+pub fn build_stacking_plan_with_elliptical_radii_cached(
+    tree: &FragmentTree,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    styles: Option<BoxStyles<'_>>,
+    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+    cache: &mut PlanStyleCache,
+) -> StackingPlan {
+    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, Some(cache))
 }
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -138,6 +200,7 @@ fn build_stacking_plan_with_context(
     viewport_clip: PhysicalRect,
     styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+    cache: Option<&mut PlanStyleCache>,
 ) -> StackingPlan {
     let view = LayoutView::for_paint(tree);
     let Some(root) = view.root_piece() else {
@@ -152,6 +215,13 @@ fn build_stacking_plan_with_context(
         x: root_border.x - root_scroll.x + sticky.x,
         y: root_border.y - root_scroll.y + sticky.y,
     };
+    let mut cache = cache;
+    if let Some(cache) = &mut cache {
+        if cache.index.is_none() {
+            let index = ChildIndex::build(view, styles, scroll, cache);
+            cache.index = Some(index);
+        }
+    }
     let mut builder = PlanBuilder::new(
         view,
         scroll,
@@ -161,6 +231,7 @@ fn build_stacking_plan_with_context(
         root,
         root_origin,
         root_scroll,
+        cache,
     );
     let mut plan = StackingPlan::default();
     let mut scratch = PlanScratch::default();
@@ -184,6 +255,8 @@ const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
 const CORNER_EPSILON: f32 = 1e-4;
 /// Far enough past any viewport that an unclipped axis never clips.
 const UNCLIPPED_REACH: f32 = 1.0e6;
+/// Painting snaps origins and clip edges to pixels, and sums them in another order.
+const CHILD_BAND_SLACK: f32 = 2.0;
 
 fn near(a: f32, b: f32) -> bool {
     (a - b).abs() <= CORNER_EPSILON
@@ -329,6 +402,7 @@ struct PendingFragment {
     ancestor_in_fixed: bool,
     ancestor_transformed: bool,
     group: Option<usize>,
+    siblings_pushed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -687,6 +761,7 @@ struct PlanBuilder<'a> {
     dom_chain_scratch: Vec<DomScope>,
     active_frames: Vec<FrameSpec>,
     head_path_scratch: Vec<Piece>,
+    cache: Option<&'a mut PlanStyleCache>,
 }
 
 impl<'a> PlanBuilder<'a> {
@@ -700,6 +775,7 @@ impl<'a> PlanBuilder<'a> {
         root: Piece,
         root_origin: PhysicalPoint,
         root_scroll: PhysicalPoint,
+        cache: Option<&'a mut PlanStyleCache>,
     ) -> Self {
         Self {
             view,
@@ -716,6 +792,7 @@ impl<'a> PlanBuilder<'a> {
             dom_chain_scratch: Vec::new(),
             active_frames: Vec::new(),
             head_path_scratch: Vec::new(),
+            cache,
         }
     }
 
@@ -980,7 +1057,30 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
-    fn style_facts(&self, id: Piece, state: &mut FragmentState) -> u16 {
+    fn cached_facts(
+        &mut self,
+        id: Piece,
+        key: StyleKey,
+        state: &mut FragmentState,
+        compute: impl FnOnce() -> u16,
+    ) -> u16 {
+        if let Some(cache) = self.cache.as_deref_mut() {
+            let slot = dense_slot(&mut cache.entries, id.index() as usize);
+            if slot.key == key && key != StyleKey::default() {
+                state.set_style_facts(id, slot.facts);
+                return slot.facts;
+            }
+            let facts = compute();
+            *slot = StyleCacheEntry { key, facts };
+            state.set_style_facts(id, facts);
+            return facts;
+        }
+        let facts = compute();
+        state.set_style_facts(id, facts);
+        facts
+    }
+
+    fn style_facts(&mut self, id: Piece, state: &mut FragmentState) -> u16 {
         if let Some(facts) = state.style_facts(id) {
             return facts;
         }
@@ -988,16 +1088,21 @@ impl<'a> PlanBuilder<'a> {
         let clips_overflow = self.view.clips_overflow(id);
         let facts = match (self.view.node(id), self.styles) {
             (Some(node), Some(styles)) => styles.doc.with_computed_style(node, |cv| {
-                compute_style_facts(cv, positioned, clips_overflow)
+                let key = StyleKey::element(cv, positioned, clips_overflow);
+                self.cached_facts(id, key, state, || {
+                    compute_style_facts(cv, positioned, clips_overflow)
+                })
             }),
             (None, Some(styles)) => match styles.pseudo(self.view, id) {
                 Some(pseudo) => {
                     state.set_pseudo_origin(id, Some(pseudo.origin));
-                    Some(compute_style_facts(
-                        &pseudo.style,
-                        positioned,
-                        clips_overflow,
-                    ))
+                    self.view.box_id(id).map(|box_id| {
+                        let key =
+                            StyleKey::pseudo(box_id, pseudo.origin, positioned, clips_overflow);
+                        self.cached_facts(id, key, state, || {
+                            compute_style_facts(&pseudo.style, positioned, clips_overflow)
+                        })
+                    })
                 }
                 None => {
                     state.set_pseudo_origin(id, None);
@@ -1015,7 +1120,7 @@ impl<'a> PlanBuilder<'a> {
         facts
     }
 
-    fn pseudo_origin_for(&self, id: Piece, state: &mut FragmentState) -> Option<NodeId> {
+    fn pseudo_origin_for(&mut self, id: Piece, state: &mut FragmentState) -> Option<NodeId> {
         if let Some(cached) = state.pseudo_origin(id) {
             return cached;
         }
@@ -1024,7 +1129,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn resolve_legacy_clip(
-        &self,
+        &mut self,
         id: Piece,
         origin: PhysicalPoint,
         state: &mut FragmentState,
@@ -1058,7 +1163,7 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn legacy_clip_for(
-        &self,
+        &mut self,
         id: Piece,
         origin: PhysicalPoint,
         scratch: &mut PlanScratch,
@@ -1076,7 +1181,7 @@ impl<'a> PlanBuilder<'a> {
         rect
     }
 
-    fn overflow_clip_axes(&self, id: Piece, state: &mut FragmentState) -> (bool, bool) {
+    fn overflow_clip_axes(&mut self, id: Piece, state: &mut FragmentState) -> (bool, bool) {
         if !self.view.clips_overflow(id) {
             return (false, false);
         }
@@ -1093,7 +1198,7 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
-    fn clips_both_axes(&self, id: Piece, state: &mut FragmentState) -> bool {
+    fn clips_both_axes(&mut self, id: Piece, state: &mut FragmentState) -> bool {
         let (clip_x, clip_y) = self.overflow_clip_axes(id, state);
         clip_x && clip_y
     }
@@ -1239,8 +1344,7 @@ impl<'a> PlanBuilder<'a> {
                 self.children_clip(id, clips_overflow, origin, clip, legacy_clip, scratch);
             let parent_scroll = self.child_scroll_offset(id, clips_overflow);
             let parent_is_flex_or_grid = self.is_flex_or_grid(id, &mut scratch.state);
-            scratch.pending.clear();
-            scratch.pending.push(PendingFragment {
+            let template = PendingFragment {
                 id: first,
                 parent_id: id,
                 parent_is_flex_or_grid,
@@ -1251,11 +1355,63 @@ impl<'a> PlanBuilder<'a> {
                 ancestor_in_fixed: in_fixed,
                 ancestor_transformed: transformed,
                 group: None,
-            });
+                siblings_pushed: false,
+            };
+            scratch.pending.clear();
+            self.push_children(&mut scratch.pending, id, origin, template);
             self.collect_scope(&mut buckets, plan, scratch);
         }
         self.emit_buckets(buckets, plan, scratch, outline_base);
         self.flush_outlines(plan, scratch, outline_base);
+    }
+
+    fn push_children(
+        &self,
+        pending: &mut Vec<PendingFragment>,
+        parent_id: Piece,
+        parent_origin: PhysicalPoint,
+        template: PendingFragment,
+    ) {
+        let Some(first) = self
+            .view
+            .facts(parent_id)
+            .and_then(|facts| facts.first_child)
+        else {
+            return;
+        };
+        let index = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.index.as_ref())
+            .and_then(|index| index.parents.get(&parent_id));
+        let top = self.viewport_clip.y - parent_origin.y - CHILD_BAND_SLACK;
+        let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
+        if let Some(index) = index {
+            if let Some((lo, hi)) = index.range(top, bottom) {
+                for slot in (lo..=hi).rev() {
+                    let mut item = template;
+                    item.id = index.spans[slot].0;
+                    item.siblings_pushed = true;
+                    pending.push(item);
+                }
+            }
+            return;
+        }
+        if let Some(index) = self.view.child_index().get(FragmentId::from(parent_id)) {
+            if let Some((lo, hi)) = index.range(top, bottom) {
+                for slot in (lo..=hi).rev() {
+                    let mut item = template;
+                    item.id = self.view.piece(index.spans[slot].0);
+                    item.siblings_pushed = true;
+                    pending.push(item);
+                }
+            }
+            return;
+        }
+        let mut item = template;
+        item.id = first;
+        item.siblings_pushed = false;
+        pending.push(item);
     }
 
     fn collect_scope(
@@ -1269,19 +1425,22 @@ impl<'a> PlanBuilder<'a> {
             let Some(facts) = self.view.facts(child) else {
                 continue;
             };
-            if let Some(sibling) = facts.next_sibling {
-                scratch.pending.push(PendingFragment {
-                    id: sibling,
-                    parent_id: pending.parent_id,
-                    parent_is_flex_or_grid: pending.parent_is_flex_or_grid,
-                    parent_origin: pending.parent_origin,
-                    parent_scroll: pending.parent_scroll,
-                    parent_clip: pending.parent_clip,
-                    clip_ancestor: pending.clip_ancestor,
-                    ancestor_in_fixed: pending.ancestor_in_fixed,
-                    ancestor_transformed: pending.ancestor_transformed,
-                    group: pending.group,
-                });
+            if !pending.siblings_pushed {
+                if let Some(sibling) = facts.next_sibling {
+                    scratch.pending.push(PendingFragment {
+                        id: sibling,
+                        parent_id: pending.parent_id,
+                        parent_is_flex_or_grid: pending.parent_is_flex_or_grid,
+                        parent_origin: pending.parent_origin,
+                        parent_scroll: pending.parent_scroll,
+                        parent_clip: pending.parent_clip,
+                        clip_ancestor: pending.clip_ancestor,
+                        ancestor_in_fixed: pending.ancestor_in_fixed,
+                        ancestor_transformed: pending.ancestor_transformed,
+                        group: pending.group,
+                        siblings_pushed: false,
+                    });
+                }
             }
             let (origin, clip, own_transformed) = self.child_state(&pending, child, facts);
             let transformed = pending.ancestor_transformed || own_transformed;
@@ -1437,7 +1596,7 @@ impl<'a> PlanBuilder<'a> {
                     self.children_clip(child, clips_overflow, origin, clip, legacy_clip, scratch);
                 let child_scroll = self.child_scroll_offset(child, clips_overflow);
                 let child_is_flex_or_grid = self.is_flex_or_grid(child, &mut scratch.state);
-                scratch.pending.push(PendingFragment {
+                let template = PendingFragment {
                     id: first_child,
                     parent_id: child,
                     parent_is_flex_or_grid: child_is_flex_or_grid,
@@ -1448,7 +1607,9 @@ impl<'a> PlanBuilder<'a> {
                     ancestor_in_fixed: in_fixed,
                     ancestor_transformed: transformed,
                     group: child_group,
-                });
+                    siblings_pushed: false,
+                };
+                self.push_children(&mut scratch.pending, child, origin, template);
             }
         }
     }
@@ -1525,7 +1686,7 @@ impl<'a> PlanBuilder<'a> {
                 self.children_clip(id, clips_overflow, origin, clip, legacy_clip, scratch);
             let child_scroll = self.child_scroll_offset(id, clips_overflow);
             let child_is_flex_or_grid = self.is_flex_or_grid(id, &mut scratch.state);
-            scratch.pending.push(PendingFragment {
+            let template = PendingFragment {
                 id: first_child,
                 parent_id: id,
                 parent_is_flex_or_grid: child_is_flex_or_grid,
@@ -1536,7 +1697,9 @@ impl<'a> PlanBuilder<'a> {
                 ancestor_in_fixed: in_fixed,
                 ancestor_transformed: transformed,
                 group: Some(group_index),
-            });
+                siblings_pushed: false,
+            };
+            self.push_children(&mut scratch.pending, id, origin, template);
         }
     }
 
@@ -1690,12 +1853,12 @@ impl<'a> PlanBuilder<'a> {
         plan.entries.push(entry);
     }
 
-    fn is_flex_or_grid(&self, id: Piece, state: &mut FragmentState) -> bool {
+    fn is_flex_or_grid(&mut self, id: Piece, state: &mut FragmentState) -> bool {
         self.style_facts(id, state) & FACT_FLEX_OR_GRID != 0
     }
 
     fn is_visible(
-        &self,
+        &mut self,
         id: Piece,
         facts: PieceFacts,
         origin: PhysicalPoint,
@@ -1729,7 +1892,7 @@ impl<'a> PlanBuilder<'a> {
             || self.style_facts(id, state) & FACT_REACHES_OUT != 0
     }
 
-    fn has_outline(&self, id: Piece, state: &mut FragmentState) -> bool {
+    fn has_outline(&mut self, id: Piece, state: &mut FragmentState) -> bool {
         self.style_facts(id, state) & FACT_HAS_OUTLINE != 0
     }
 

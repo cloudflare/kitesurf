@@ -292,12 +292,24 @@ fn collect_hit_participants(
     let Some(owner) = tree.get(parent).filter(|owner| !owner.skips_contents()) else {
         return;
     };
-    let mut next = owner.first_child;
-    while let Some(child) = next {
+    let children: Vec<FragmentId> = match parent_offset.scrolled {
+        Some((_, oy)) => {
+            let local = walk.point.1 - oy;
+            tree.child_index()
+                .get(parent)
+                .and_then(|index| {
+                    index
+                        .range(local as f32 - 8.0, local as f32 + 8.0)
+                        .map(|(lo, hi)| index.spans[lo..=hi].iter().map(|span| span.0).collect())
+                })
+                .unwrap_or_else(|| tree.children(parent).collect())
+        }
+        None => tree.children(parent).collect(),
+    };
+    for child in children {
         let Some(fragment) = tree.get(child) else {
-            break;
+            continue;
         };
-        next = fragment.next_sibling;
         let (is_near, offset) = walk.enter(child, fragment, parent_offset);
         // A generated box can be laid out under a different ancestor. Its source order is still
         // right after its own element, or a tie would put the element's box on top of it.
