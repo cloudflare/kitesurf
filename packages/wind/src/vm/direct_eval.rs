@@ -146,7 +146,7 @@ pub(crate) fn declare_global_var(
         }
         return Ok(());
     }
-    if global_declarations::declare_on_window(vm, host, atom, function)? {
+    if global_declarations::declare_on_window(vm, host, atom)? {
         return Ok(());
     }
     let flags = if is_eval_chunk(vm) {

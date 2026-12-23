@@ -128,7 +128,6 @@ pub(super) fn declare_on_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     atom: Atom,
-    function: bool,
 ) -> Result<bool, JsError> {
     let on_window = vm
         .global_object
