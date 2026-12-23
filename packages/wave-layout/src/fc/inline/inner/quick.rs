@@ -292,6 +292,8 @@ pub(super) enum Event {
         width: f32,
         opaque: bool,
     },
+    /// A <br>: it ends the line also when wrapping is off.
+    Break,
 }
 
 /// State that the quick path keeps across paragraphs of one sweep.
@@ -839,9 +841,13 @@ fn find_space(bytes: &[u8], from: usize) -> usize {
 
 fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a str> {
     for event in &events[from..] {
-        if let Event::Text { start, len, .. } = *event {
-            let start = start as usize;
-            return flow.get(start..start + len as usize);
+        match *event {
+            Event::Text { start, len, .. } => {
+                let start = start as usize;
+                return flow.get(start..start + len as usize);
+            }
+            Event::Break => return None,
+            _ => {}
         }
     }
     None
@@ -849,9 +855,13 @@ fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a st
 
 fn prev_text_event<'a>(flow: &'a str, events: &[Event], before: usize) -> Option<&'a str> {
     for event in events[..before].iter().rev() {
-        if let Event::Text { start, len, .. } = *event {
-            let start = start as usize;
-            return flow.get(start..start + len as usize);
+        match *event {
+            Event::Text { start, len, .. } => {
+                let start = start as usize;
+                return flow.get(start..start + len as usize);
+            }
+            Event::Break => return None,
+            _ => {}
         }
     }
     None
@@ -1149,8 +1159,18 @@ pub(super) fn collect_events(
                             continue;
                         };
                         if &*el.local_name == "br" {
-                            quick.stack = stack;
-                            return Err(R_BREAK);
+                            let Some((style_id, _)) = element_style(boxes, doc, node) else {
+                                quick.stack = stack;
+                                return Err(R_ELEMENT);
+                            };
+                            if boxes.style_by_id(style_id).clear != ClearSide::None {
+                                quick.stack = stack;
+                                return Err(R_BREAK);
+                            }
+                            events.push(Event::Break);
+                            seen = false;
+                            prior_space = false;
+                            continue;
                         }
                         if !el.ns.is_html() || el.shadow_root().is_some() {
                             quick.stack = stack;
@@ -1311,6 +1331,10 @@ pub(super) fn segment_events(
                         line_height: 0.0,
                     },
                 );
+            }
+            Event::Break => {
+                push_item(quick, newline_item());
+                opaque_between = true;
             }
             Event::Text {
                 start,
