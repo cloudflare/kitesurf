@@ -85,6 +85,16 @@ impl Scratch {
     pub(super) fn constraint(&self, container: &Container<'_>, i: usize) -> (f32, Option<f32>) {
         let item = &self.items[i];
         let (inline, height) = container.axes(item.target, item.cross);
+        // A non-stretched row item keeps its natural layout. Giving it that same height
+        // again would make percentages inside it definite for the first time.
+        if container.row()
+            && !stretch(item, container.style)
+            && item.cross_prop.is_none()
+            && item.ratio.is_none()
+            && self.measured[i].is_some_and(|m| m.block == item.border_cross)
+        {
+            return (inline, None);
+        }
         let given = container.row()
             || container.block.is_some()
             || item.main_definite
