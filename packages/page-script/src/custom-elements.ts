@@ -467,9 +467,9 @@ export function installCustomElements(doc: ShimDocument | null): void {
     const def = registry.get(String(element?.localName || ""));
     return Boolean(
       def &&
-        def.observedAttributes.has(name) &&
-        isInstanceOfDef(def, element) &&
-        !failedElements.has(element),
+      def.observedAttributes.has(name) &&
+      isInstanceOfDef(def, element) &&
+      !failedElements.has(element),
     );
   };
 
@@ -590,9 +590,7 @@ export function installCustomElements(doc: ShimDocument | null): void {
     const currentDoc = activeDocument();
     if (currentDoc && localName === name) {
       for (const element of customElementCandidates(currentDoc, false, name)) {
-        upgradeCustomElement(element, def, {
-          fireConnectedCallback: element.isConnected === true,
-        });
+        upgradeCustomElement(element, def, { fireConnectedCallback: element.isConnected === true });
       }
     }
     const pending = whenDefinedMap.get(name);

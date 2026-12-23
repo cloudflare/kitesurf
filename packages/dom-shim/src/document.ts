@@ -151,7 +151,6 @@ import {
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
-import { withCustomElementReactions } from "./custom-element-reactions.js";
 
 function ksState() {
   return getInternalState();
