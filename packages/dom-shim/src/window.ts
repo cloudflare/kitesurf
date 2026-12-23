@@ -1399,13 +1399,8 @@ function buildWindow(document: DocumentImpl) {
         return { value: Reflect.get(window, prop), writable: true, enumerable, configurable };
       }
       if (own) return own;
-      const pageGlobal = pageGlobalDescriptor(prop, Reflect.isExtensible(t));
-      if (pageGlobal !== undefined) return pageGlobal;
-      const el = namedAccess(prop);
-      if (el !== undefined) {
-        return { value: el, writable: true, enumerable: false, configurable: true };
-      }
-      return undefined;
+      // Names of elements are inherited, not own, so a page variable can take the same name.
+      return pageGlobalDescriptor(prop, Reflect.isExtensible(t));
     },
     set(_t, prop, value, receiver) {
       const guard = Reflect.getOwnPropertyDescriptor(windowObj, prop);
