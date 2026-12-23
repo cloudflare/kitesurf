@@ -61,6 +61,7 @@ import {
   scanDocument,
   type DomHandle,
 } from "../wasm.ts";
+import { EarlyDocumentScan } from "../eval/early-document-scan.ts";
 import { prefetchExternalScripts } from "../eval/prefetch-scripts.ts";
 import {
   applyImportMapGate,
@@ -189,6 +190,7 @@ import {
   cappedErrorText,
   readCappedBytes,
   readCappedText,
+  type CappedBody,
 } from "../read-capped.ts";
 import {
   clearToolsForNavigate,
@@ -2047,17 +2049,38 @@ async function navigatePage(
     let pageUtf8: Uint8Array | undefined;
     let networkBody: { body: string; length: number } | null = null;
     if (docKind === "html") {
-      const read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
-        readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId),
-      );
+      const earlyScan = new EarlyDocumentScan(ct);
+      let read: CappedBody;
+      try {
+        read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
+          readCappedBytes(
+            resp,
+            MAX_DOCUMENT_BYTES,
+            ctx.connectionId,
+            undefined,
+            undefined,
+            (chunk) => earlyScan.push(chunk),
+          ),
+        );
+      } catch (err) {
+        earlyScan.cancel();
+        throw err;
+      }
       if (!read.ok) {
+        earlyScan.cancel();
         const errorText = cappedErrorText(read.failure);
         ctx.browser.networkEvents.failRequest(requestId, errorText);
         clearPendingNavAbort(target, navAbort);
         return navigateReply(target.frameId, loaderId, errorText);
       }
       const buf = read.bytes;
-      const decoded = decodeHtmlBytes(buf, ct);
+      let decoded: ReturnType<typeof decodeHtmlBytes>;
+      try {
+        decoded = decodeHtmlBytes(buf, ct);
+      } catch (err) {
+        earlyScan.cancel();
+        throw err;
+      }
       let html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
@@ -2079,12 +2102,32 @@ async function navigatePage(
         decoded.charset === "utf-8" && !xhtmlPrologAdded && decoded.utf8Bytes !== undefined
           ? decoded.utf8Bytes
           : html;
-      target.docScan = traceSpan(
-        ctx.env.HOST_TRACER,
-        "navigate.scan_document",
-        () => scanDocument(scanInput),
-        { bytes: html.length },
-      );
+      let earlyDocScan: DocScan | null = null;
+      if (
+        earlyScan.isScanning &&
+        decoded.charset === "utf-8" &&
+        decoded.utf8Bytes === buf &&
+        !xhtmlPrologAdded
+      ) {
+        try {
+          earlyDocScan = traceSpan(
+            ctx.env.HOST_TRACER,
+            "navigate.scan_document",
+            () => earlyScan.finish(),
+            { bytes: html.length },
+          );
+        } catch (err) {
+          earlyScan.cancel();
+          throw err;
+        }
+      } else {
+        earlyScan.cancel();
+      }
+      target.docScan =
+        earlyDocScan ??
+        traceSpan(ctx.env.HOST_TRACER, "navigate.scan_document", () => scanDocument(scanInput), {
+          bytes: html.length,
+        });
       target.title = target.docScan.title;
       pageHtml = html;
       if (

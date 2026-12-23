@@ -48,31 +48,42 @@ export async function readCapped(
   body: ReadableStream<Uint8Array> | null,
   cap: number,
   onCharge?: (delta: number) => boolean,
+  onChunk?: (chunk: Uint8Array) => void,
 ): Promise<CappedRead> {
   if (!body) return { bytes: new Uint8Array(0), rest: null, failure: null };
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      chunks.push(value);
-      total += value.byteLength;
-      if (onCharge && !onCharge(value.byteLength)) {
-        return {
-          bytes: null,
-          rest: replayFrom(chunks, reader),
-          failure: "budget",
-        };
-      }
-      if (total > cap) {
-        return { bytes: null, rest: replayFrom(chunks, reader), failure: "cap" };
+  for (;;) {
+    let done: boolean;
+    let value: Uint8Array | undefined;
+    try {
+      ({ done, value } = await reader.read());
+    } catch {
+      return { bytes: null, rest: replayFrom(chunks, reader), failure: "error" };
+    }
+    if (done) break;
+    if (!value) continue;
+    chunks.push(value);
+    total += value.byteLength;
+    if (onCharge && !onCharge(value.byteLength)) {
+      return {
+        bytes: null,
+        rest: replayFrom(chunks, reader),
+        failure: "budget",
+      };
+    }
+    if (total > cap) {
+      return { bytes: null, rest: replayFrom(chunks, reader), failure: "cap" };
+    }
+    if (onChunk) {
+      try {
+        onChunk(value);
+      } catch (err) {
+        void reader.cancel(err).catch(() => {});
+        throw err;
       }
     }
-  } catch {
-    return { bytes: null, rest: replayFrom(chunks, reader), failure: "error" };
   }
   const out = new Uint8Array(total);
   let at = 0;
@@ -182,6 +193,7 @@ export async function readCappedBytes(
   // A single large asset (a .wasm bake) may claim the whole shared budget.
   connectionCap: number = MAX_CONNECTION_READ_BYTES,
   extraCharge?: (delta: number) => boolean,
+  onChunk?: (chunk: Uint8Array) => void,
 ): Promise<CappedBody> {
   if (
     inFlightBytes >= MAX_CONCURRENT_READ_BYTES ||
@@ -201,6 +213,7 @@ export async function readCappedBytes(
       resp.body,
       cap,
       (delta) => lease.charge(delta) && (!extraCharge || extraCharge(delta)),
+      onChunk,
     );
     if (got.bytes === null) {
       await got.rest.cancel().catch(() => {});
