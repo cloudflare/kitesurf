@@ -95,7 +95,11 @@ impl OldLayout<'_> {
 
     pub(super) fn exact_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
         let own = self.fragments.get(id)?.border_rect;
-        Some(self.backup.unrounded_rect(self.fragments, id).unwrap_or(own))
+        Some(
+            self.backup
+                .unrounded_rect(self.fragments, id)
+                .unwrap_or(own),
+        )
     }
 
     /// The offset of a fragment from the border box of an ancestor, before rounding.

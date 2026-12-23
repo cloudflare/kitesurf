@@ -143,8 +143,12 @@ impl Sweep<'_, '_> {
             margin: old.margin_top,
             is_bfc: crate::fc::block::establishes_bfc(style, style.is_multicol()),
             clears: style.clear != ClearSide::None,
+            clear: style.clear,
             line: None,
-            old: None,
+            width: old.rect.width,
+            height: old.rect.height,
+            margins: (0.0, 0.0),
+            child: None,
         };
         self.place_island(index, record, old, top, used.shift.1);
         Some(())

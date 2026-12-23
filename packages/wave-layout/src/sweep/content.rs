@@ -590,6 +590,68 @@ impl Sweep<'_, '_> {
             self.old_float(index, node);
             return;
         }
+        let frame = &self.state.frames[index];
+        let (parent, parent_width, parent_height) =
+            (frame.record, frame.used.width, frame.used.height);
+        let (bfc_top, cursor, pending, open, top_open) = (
+            frame.bfc_top,
+            frame.cursor,
+            frame.pending,
+            frame.open,
+            frame.has(FRAME_TOP_OPEN),
+        );
+        let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
+        let (used, pb_inline, ms, me, mb_start, mb_end) =
+            self.float_size(node, &style, parent_width, parent_height);
+        let laid = if self.has_clear_inside(node) {
+            Err("clear")
+        } else {
+            self.float_box(parent, node, style_id, used)
+        };
+        let (record, border_width, border_height) = match laid {
+            Ok(record) => {
+                let root = self.records.blocks.get(record);
+                let (width, height) =
+                    root.map_or((used.width + pb_inline, 0.0), |r| (r.width, r.height));
+                (record, width, height)
+            }
+            Err(reason) => {
+                self.records.stats.leaf(reason);
+                let old = self.islands.block(node, Reason::Float);
+                let record = self.push_island_at(parent, node, &old);
+                (record, old.rect.width, old.rect.height)
+            }
+        };
+        let margin_box = MarginBox {
+            inline: border_width + ms + me,
+            block: border_height + mb_start + mb_end,
+            inline_start: ms,
+            block_start: mb_start,
+        };
+        self.set_band(index);
+        let top_shift = if top_open {
+            open.with(pending).sum() - open.sum()
+        } else {
+            0.0
+        };
+        let (x, y) = if top_open {
+            let open_margin = open.with(pending).sum();
+            let Some(floats) = self.floats_of_mut(index) else {
+                return;
+            };
+            floats.place_open(&style, margin_box, bfc_top + cursor, top_shift, open_margin)
+        } else {
+            let Some(floats) = self.floats_of_mut(index) else {
+                return;
+            };
+            floats.place(&style, margin_box, bfc_top + cursor, pending.sum())
+        };
+        let block_origin = y - bfc_top - top_shift;
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.x = edge_left + x + used.shift.0;
+            root.y = edge_top + block_origin + used.shift.1;
+        }
+    }
 
     fn has_clear_inside(&mut self, root: NodeId) -> bool {
         let mut next = self.first_child(root);
@@ -674,85 +736,6 @@ impl Sweep<'_, '_> {
         used.margin_top = mb_start;
         used.margin_bottom = mb_end;
         (used, pb_inline, ms, me, mb_start, mb_end)
-    }
-
-    pub(super) fn float(&mut self, index: usize, node: NodeId) {
-        if self.depth != 0 {
-            self.refusal = Some(Reason::Float);
-            return;
-        }
-        let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
-            return;
-        };
-        let style = self.styles.get(style_id).style.clone();
-        if style.writing_mode.is_vertical()
-            || style.direction != Direction::Ltr
-            || style.float == FloatSide::None
-        {
-            self.old_float(index, node);
-            return;
-        }
-        let frame = &self.state.frames[index];
-        let (parent, parent_width, parent_height) =
-            (frame.record, frame.used.width, frame.used.height);
-        let (bfc_top, cursor, pending, open, top_open) = (
-            frame.bfc_top,
-            frame.cursor,
-            frame.pending,
-            frame.open,
-            frame.has(FRAME_TOP_OPEN),
-        );
-        let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
-        let (used, pb_inline, ms, me, mb_start, mb_end) =
-            self.float_size(node, &style, parent_width, parent_height);
-        let laid = if self.has_clear_inside(node) {
-            Err("clear")
-        } else {
-            self.float_box(parent, node, style_id, used)
-        };
-        let (record, border_width, border_height) = match laid {
-            Ok(record) => {
-                let root = self.records.blocks.get(record);
-                let (width, height) =
-                    root.map_or((used.width + pb_inline, 0.0), |r| (r.width, r.height));
-                (record, width, height)
-            }
-            Err(reason) => {
-                self.records.stats.leaf(reason);
-                let old = self.islands.block(node, Reason::Float);
-                let record = self.push_island_at(parent, node, &old);
-                (record, old.rect.width, old.rect.height)
-            }
-        };
-        let margin_box = MarginBox {
-            inline: border_width + ms + me,
-            block: border_height + mb_start + mb_end,
-            inline_start: ms,
-            block_start: mb_start,
-        };
-        self.set_band(index);
-        let top_shift = if top_open {
-            open.with(pending).sum() - open.sum()
-        } else {
-            0.0
-        };
-        let (x, y) = if top_open {
-            let open_margin = open.with(pending).sum();
-            let Some(floats) = self.floats_of_mut(index) else {
-                return;
-            };
-            floats.place_open(&style, margin_box, bfc_top + cursor, top_shift, open_margin)
-        } else {
-            let Some(floats) = self.floats_of_mut(index) else {
-                return;
-            };
-            floats.place(&style, margin_box, bfc_top + cursor, pending.sum())
-        };
-        let block_origin = y - bfc_top - top_shift;
-        if let Some(root) = self.records.blocks.get_mut(record) {
-            root.x = edge_left + x + used.shift.0;
-            root.y = edge_top + block_origin + used.shift.1;
-        }
     }
 
     fn push_island(&mut self, index: usize, node: NodeId, old: &Island) -> u32 {
