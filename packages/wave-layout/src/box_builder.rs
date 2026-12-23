@@ -134,7 +134,7 @@ struct Builder<'a> {
     tree: BoxTree,
     counter_styles: AuthorCounterStyles<'a>,
     display_override_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
-    alt_text_style_cache: FxHashMap<(StyleId, bool), StyleId>,
+    alt_text_style_cache: FxHashMap<(StyleId, AltBox), StyleId>,
     alt_icon_style_cache: FxHashMap<StyleId, StyleId>,
     saw_ruby_text: bool,
     anonymous_style_cache: FxHashMap<(StyleId, DisplayMode), StyleId>,
@@ -489,6 +489,8 @@ impl Builder<'_> {
             self.push_image_input_label(node, text, style);
             return true;
         }
+        let keeps_size = lacks_alt_or_quirks(doc, node) && has_both_sizes(self.tree.style_by_id(style));
+        let mark = self.child_stack.len();
         let icon_style = self.alt_icon_style(style);
         let mut icon = BoxNode::new(BoxKind::Replaced, None, icon_style);
         icon.extra_idx = self.tree.push_meta(BoxMetadata {
@@ -504,7 +506,26 @@ impl Builder<'_> {
         let text_style = self.text_style_for(style);
         let text = self.tree.alloc_synthetic_text(text, text_style);
         self.child_stack.push(text);
+        if keeps_size {
+            self.wrap_alt_text(mark, style);
+        }
         true
+    }
+
+    /// Put the icon and the text in a clipped box as large as the image, with 2px sides.
+    fn wrap_alt_text(&mut self, mark: usize, style: StyleId) {
+        let parent = self.tree.style_by_id(style);
+        let mut frame = filled_label_style(parent);
+        frame.display = DisplayMode::Block;
+        frame.padding = [LengthPct::Px(2.0); 4];
+        let frame = self.tree.push_style(frame);
+        let frame = self
+            .tree
+            .alloc_box(BoxNode::new(BoxKind::Block, None, frame));
+        for child in self.child_stack.drain(mark..) {
+            self.tree.append_child(frame, child);
+        }
+        self.child_stack.push(frame);
     }
 
     /// The label of an image button without a picture has a fixed room of 8px on both sides. With
@@ -517,19 +538,12 @@ impl Builder<'_> {
         );
         let no_alt = self.doc.attr(node, &local_name!("alt")).is_none();
         let fills = is_sized && (no_alt || self.doc.is_quirks_mode());
-        let (kind, display) = if fills {
-            (BoxKind::InlineBlock, DisplayMode::InlineBlock)
+        let (kind, mut label) = if fills {
+            (BoxKind::InlineBlock, filled_label_style(parent))
         } else {
-            (BoxKind::Inline, DisplayMode::Inline)
+            let label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Inline);
+            (BoxKind::Inline, label)
         };
-        let mut label = BoxStyle::inherited_for_anonymous(parent, display);
-        if fills {
-            label.box_sizing = BoxSizing::BorderBox;
-            label.width = LengthPctAuto::Percent(1.0);
-            label.height = LengthPctAuto::Percent(1.0);
-            label.overflow_x = OverflowMode::Hidden;
-            label.overflow_y = OverflowMode::Hidden;
-        }
         label.padding = [
             LengthPct::Px(0.0),
             LengthPct::Px(8.0),
@@ -681,9 +695,8 @@ impl Builder<'_> {
             return;
         };
         let mut style = self.element_style(node, el);
-        if shows_alt_text(self.doc, node, el) {
-            let min_height = is_image_input(self.doc, node).then_some(16.0);
-            style = self.alt_text_style(style, min_height);
+        if let Some(alt) = self.alt_box(node, el, style) {
+            style = self.alt_text_style(style, alt);
         }
         if self.legend == Some(node) {
             style = self.legend_style(style);
@@ -990,36 +1003,56 @@ impl Builder<'_> {
         id
     }
 
-    /// An inline image that shows text is an inline-block so its icon can float beside the text,
-    /// and its width and height attributes no longer size the box. The text is never in columns.
+    /// How an image without a picture takes its size. `None` when its style stays as it is.
+    fn alt_box(&self, node: NodeId, el: &ElementData, style: StyleId) -> Option<AltBox> {
+        let doc = self.doc;
+        let shows_text = shows_alt_text(doc, node, el);
+        if shows_text && is_image_input(doc, node) {
+            return Some(AltBox::Button);
+        }
+        if !shows_text && !shows_only_icon(doc, node, el) {
+            return None;
+        }
+        let style = self.tree.style_by_id(style);
+        let one_size = !style.width.is_auto() || !style.height.is_auto();
+        let keeps_size = lacks_alt_or_quirks(doc, node)
+            && (has_both_sizes(style) || one_size && doc.is_quirks_mode());
+        Some(match (keeps_size, shows_text) {
+            (true, true) => AltBox::SizedText,
+            (true, false) => AltBox::SizedIcon,
+            (false, true) => AltBox::Text,
+            (false, false) => AltBox::Icon,
+        })
+    }
+
+    /// An inline image that shows text is an inline-block so its icon can float beside the text.
+    /// Its width and height count only when it keeps its size. The text is never in columns.
     #[inline(never)]
-    fn alt_text_style(&mut self, base: StyleId, min_height: Option<f32>) -> StyleId {
-        if let Some(&cached) = self.alt_text_style_cache.get(&(base, min_height.is_some())) {
+    fn alt_text_style(&mut self, base: StyleId, alt: AltBox) -> StyleId {
+        if let Some(&cached) = self.alt_text_style_cache.get(&(base, alt)) {
             return cached;
         }
         let mut cloned = self.tree.style_by_id(base).clone();
         if cloned.display == DisplayMode::Inline {
-            cloned.display = DisplayMode::InlineBlock;
-            cloned.width = LengthPctAuto::Auto;
-            cloned.height = LengthPctAuto::Auto;
-            cloned.aspect_ratio = None;
+            if !matches!(alt, AltBox::Icon | AltBox::SizedIcon) {
+                cloned.display = DisplayMode::InlineBlock;
+            }
+            if !matches!(alt, AltBox::SizedText | AltBox::SizedIcon) {
+                cloned.width = LengthPctAuto::Auto;
+                cloned.height = LengthPctAuto::Auto;
+                cloned.aspect_ratio = None;
+            }
         }
-        if let Some(height) = min_height {
-            if self.doc.is_quirks_mode() {
-                // In quirks mode a button with one size is a square.
-                match (cloned.width, cloned.height) {
-                    (LengthPctAuto::Px(side), LengthPctAuto::Auto) => {
-                        cloned.height = LengthPctAuto::Px(side);
-                    }
-                    (LengthPctAuto::Auto, LengthPctAuto::Px(side)) => {
-                        cloned.width = LengthPctAuto::Px(side);
-                    }
-                    _ => {}
-                }
+        if self.doc.is_quirks_mode() && !matches!(alt, AltBox::Text | AltBox::Icon) {
+            // In quirks mode an image with one size is a square.
+            if cloned.height.is_auto() {
+                cloned.height = cloned.width;
+            } else if cloned.width.is_auto() {
+                cloned.width = cloned.height;
             }
-            if cloned.min_height.is_auto() && cloned.height.is_auto() {
-                cloned.min_height = LengthPctAuto::Px(height);
-            }
+        }
+        if alt == AltBox::Button && cloned.min_height.is_auto() && cloned.height.is_auto() {
+            cloned.min_height = LengthPctAuto::Px(16.0);
         }
         if cloned.is_multicol() {
             if let Some(rare) = cloned.rare.as_mut().map(Arc::make_mut) {
@@ -1029,7 +1062,7 @@ impl Builder<'_> {
             }
         }
         let id = self.tree.push_style(cloned);
-        self.alt_text_style_cache.insert((base, min_height.is_some()), id);
+        self.alt_text_style_cache.insert((base, alt), id);
         id
     }
 
@@ -2171,6 +2204,55 @@ fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
 /// An image with no picture and text to show renders an icon and that text, not a replaced box.
 fn shows_alt_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
     image_without_picture(doc, node, el) && image_alt_text(doc, node).is_some()
+}
+
+/// The kinds of box of an image without a picture.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AltBox {
+    /// An image button with its label.
+    Button,
+    /// The icon and the text, as large as they are.
+    Text,
+    /// The icon and the text in a box of the size the page gives.
+    SizedText,
+    /// The icon alone.
+    Icon,
+    /// The icon in a box of the size the page gives.
+    SizedIcon,
+}
+
+/// Whether an image without a picture has neither `alt` nor `title`, so only its icon shows.
+fn shows_only_icon(doc: &Document, node: NodeId, el: &ElementData) -> bool {
+    &*el.local_name == "img"
+        && image_without_picture(doc, node, el)
+        && doc.attr(node, &local_name!("alt")).is_none()
+        && doc
+            .attr(node, &local_name!("src"))
+            .is_some_and(|src| !src.is_empty())
+}
+
+fn lacks_alt_or_quirks(doc: &Document, node: NodeId) -> bool {
+    doc.is_quirks_mode() || doc.attr(node, &local_name!("alt")).is_none()
+}
+
+/// Whether a style gives both sizes, one of them perhaps through a ratio.
+fn has_both_sizes(style: &BoxStyle) -> bool {
+    match (style.width.is_auto(), style.height.is_auto()) {
+        (false, false) => true,
+        (true, true) => false,
+        _ => style.aspect_ratio.is_some(),
+    }
+}
+
+/// A clipped box as large as the image around it.
+fn filled_label_style(parent: &BoxStyle) -> BoxStyle {
+    let mut label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::InlineBlock);
+    label.box_sizing = BoxSizing::BorderBox;
+    label.width = LengthPctAuto::Percent(1.0);
+    label.height = LengthPctAuto::Percent(1.0);
+    label.overflow_x = OverflowMode::Hidden;
+    label.overflow_y = OverflowMode::Hidden;
+    label
 }
 
 fn is_image_input(doc: &Document, node: NodeId) -> bool {

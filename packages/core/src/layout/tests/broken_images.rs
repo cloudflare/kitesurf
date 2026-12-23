@@ -103,7 +103,7 @@ fn no_alt_text_without_dimensions_uses_src_or_zero() {
 }
 
 #[test]
-fn failed_image_with_src_is_16px_and_width_only_keeps_its_height() {
+fn failed_image_with_one_size_is_as_large_as_its_icon() {
     let dom = laid_out(
         "<img id=broken src=\"/a.png\">\
          <img id=wide src=\"/b.png\" width=40>",
@@ -112,7 +112,65 @@ fn failed_image_with_src_is_16px_and_width_only_keeps_its_height() {
     assert!(dom.deliver_resource_error(2));
     dom.resolve_layout();
     assert_size(&dom, "#broken", [16.0, 16.0], "failed src");
-    assert_size(&dom, "#wide", [40.0, 16.0], "failed src with width only");
+    assert_size(&dom, "#wide", [16.0, 16.0], "failed src with width only");
+}
+
+/// The size of a failed image after `doctype`, with `attrs` on it.
+fn failed_size(doctype: &str, attrs: &str) -> [f32; 2] {
+    let dom = DomHandle::new(
+        &format!(
+            "{doctype}<style>body{{margin:0;font:16px/20px sans-serif}}</style>\
+             <div>x<img src=\"/a.png\" {attrs}>y</div>"
+        ),
+        "https://test.example/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    assert!(dom.deliver_resource_error(1));
+    dom.resolve_layout();
+    let got = rect(&dom, "img");
+    [got[2], got[3]]
+}
+
+#[test]
+fn failed_image_without_alt_keeps_its_size_when_both_sides_are_given() {
+    for (attrs, want) in [
+        ("width=10 height=10", [10.0, 10.0]),
+        ("width=40 height=30", [40.0, 30.0]),
+        ("title=tt width=40 height=30", [40.0, 30.0]),
+        (
+            "title=tt style='width:40px;height:30px;border:1px solid;padding:3px'",
+            [48.0, 38.0],
+        ),
+        (
+            "width=40 height=30 style='max-width:100%;height:auto'",
+            [40.0, 30.0],
+        ),
+        (
+            "title=tt style='width:40px;height:30px;max-width:20px'",
+            [20.0, 30.0],
+        ),
+        ("title=tt style='width:50%;height:20px'", [400.0, 20.0]),
+    ] {
+        assert_eq!(failed_size("<!DOCTYPE html>", attrs), want, "{attrs}");
+    }
+    for attrs in ["title=tt width=40", "alt=alt width=40 height=30"] {
+        let got = failed_size("<!DOCTYPE html>", attrs);
+        assert!(got[0] < 40.0 && got[1] == 20.0, "{attrs}: {got:?}");
+    }
+}
+
+#[test]
+fn failed_image_in_quirks_mode_is_a_square_of_its_one_size() {
+    for attrs in [
+        "width=40",
+        "height=40",
+        "title=tt width=40",
+        "alt=alt height=40",
+    ] {
+        assert_eq!(failed_size("", attrs), [40.0, 40.0], "{attrs}");
+    }
+    assert_eq!(failed_size("", "alt=alt width=40 height=30"), [40.0, 30.0]);
 }
 
 #[test]
