@@ -23,11 +23,16 @@ use super::styles::{
     block_key, inline_key, is_special, Role, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST,
 };
 use super::walk::{Sweep, Top};
+use crate::box_tree::BoxKind;
 use crate::context::{overlaps_band, ConstraintSpace};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::fc::inline::{AtomicLayout, AtomicPos, AtomicSpec, LineOof, Piece, Pieces};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
+use crate::BoxId;
+
+/// How many inline elements may be open around a block inside one.
+const MAX_SPLIT_DEPTH: usize = 8;
 
 /// Lines between two blocks, or all that a block holds.
 struct Run {
@@ -41,6 +46,8 @@ struct Run {
     split: Option<NodeId>,
     /// A block in an inline element splits the lines.
     has_block: bool,
+    /// The block inside an inline element where the lines end.
+    split_at: Option<NodeId>,
     has_float: bool,
     /// Why the old engine has to lay out the lines.
     obstacle: Option<Reason>,
@@ -66,6 +73,175 @@ fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
 }
 
 impl Sweep<'_, '_> {
+    /// The inline elements around `node` up to `container`, outermost first, when they may be
+    /// split by a block. `Err` refuses the run.
+    fn split_chain(
+        &mut self,
+        container: NodeId,
+        node: NodeId,
+        style: u32,
+    ) -> Result<Vec<NodeId>, ()> {
+        let (mode, dir) = {
+            let own = &self.styles.get(style).style;
+            (own.writing_mode, own.direction)
+        };
+        let doc = self.doc;
+        let mut chain = Vec::new();
+        let mut at = doc.links(node).and_then(|links| links.parent);
+        while let Some(parent) = at {
+            if parent == container {
+                break;
+            }
+            let el = doc.element(parent).ok_or(())?;
+            let id = self.styles.of(el).ok_or(())?;
+            match self.styles.get(id).role {
+                Role::Contents => {}
+                Role::Inline => {
+                    if chain.len() >= MAX_SPLIT_DEPTH {
+                        return Err(());
+                    }
+                    let bad = {
+                        let own = &self.styles.get(id).style;
+                        own.position != PositionKind::Static
+                            || own.z_index.is_some()
+                            || own.opacity != 1.0
+                            || own.has_transform()
+                            || own.has_will_change_stacking()
+                            || own.is_multicol()
+                            || own.writing_mode != mode
+                            || own.direction != dir
+                    };
+                    if bad
+                        || self.styles.has_first_styles(parent)
+                        || self.styles.pseudo_of(id, parent, PseudoElement::Before).is_some()
+                        || self.styles.pseudo_of(id, parent, PseudoElement::After).is_some()
+                    {
+                        return Err(());
+                    }
+                    chain.push(parent);
+                }
+                _ => return Err(()),
+            }
+            at = doc.links(parent).and_then(|links| links.parent);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// Whether `run` ends at or starts inside a split inline, and the first node of its old box.
+    fn split_run_info(
+        &mut self,
+        container: NodeId,
+        run: &Run,
+        style: u32,
+    ) -> Result<Option<Option<NodeId>>, ()> {
+        if let Some(block) = run.split_at {
+            let chain = self.split_chain(container, block, style)?;
+            return Ok((!chain.is_empty()).then_some(run.first));
+        }
+        let Some(first) = run.first else {
+            return Ok(None);
+        };
+        let chain = self.split_chain(container, first, style)?;
+        Ok(chain.first().copied().map(Some))
+    }
+
+    /// What a split run may hold: nothing the old anonymous block cannot lay out on its own.
+    fn split_allowed(&self, run: &Run) -> bool {
+        run.split.is_none()
+            && !run.has_float
+            && run.positioned.is_empty()
+            && run.atomics.is_empty()
+            && run.pieces.is_empty()
+            && run.obstacle.is_none()
+            && !run.flat
+    }
+
+    /// The old anonymous block that holds this piece of a split inline, when it has one.
+    fn split_wrapper(&self, container: NodeId, run: &Run, first: NodeId) -> Option<BoxId> {
+        let layout = self.islands.layout;
+        let boxes = layout.boxes;
+        let container_box = layout.box_id(container)?;
+        let outer_split = run.split_at.and_then(|block| {
+            let mut outer = layout.box_id(block)?;
+            for _ in 0..64 {
+                let found = boxes.get(outer)?;
+                if found.parent == Some(container_box) {
+                    return Some(outer);
+                }
+                outer = found.parent?;
+            }
+            None
+        });
+        if run.split_at.is_some() && outer_split.is_none() {
+            return None;
+        }
+        for index in 0..boxes.len() {
+            let Some(id) = BoxId::from_index(index as u32) else {
+                continue;
+            };
+            let Some(node) = boxes.get(id) else {
+                continue;
+            };
+            if node.node_id != Some(first) {
+                continue;
+            }
+            let mut at = id;
+            let mut wrapper = None;
+            for _ in 0..64 {
+                let Some(cur) = boxes.get(at) else { break };
+                let Some(parent) = cur.parent else { break };
+                if parent == container_box {
+                    wrapper = Some(at);
+                    break;
+                }
+                at = parent;
+            }
+            let Some(w) = wrapper else { continue };
+            let Some(wnode) = boxes.get(w) else { continue };
+            if wnode.kind != BoxKind::AnonymousBlock {
+                continue;
+            }
+            let Some(start) = wnode.first_child.and_then(|child| boxes.get(child)) else {
+                continue;
+            };
+            if start.node_id != Some(first) {
+                continue;
+            }
+            let fits = if let Some(outer) = outer_split {
+                if outer == w {
+                    false
+                } else {
+                    let mut at = wnode.next_sibling;
+                    let mut before = false;
+                    while let Some(sibling) = at {
+                        if sibling == outer {
+                            before = true;
+                            break;
+                        }
+                        at = boxes.get(sibling)?.next_sibling;
+                    }
+                    before
+                }
+            } else {
+                let mut prev = None;
+                let mut before_w = None;
+                for child in boxes.children(container_box) {
+                    if child == w {
+                        before_w = prev;
+                        break;
+                    }
+                    prev = Some(child);
+                }
+                before_w.is_some_and(|p| boxes.split_block_node(p) == Some(first))
+            };
+            if fits {
+                return Some(w);
+            }
+        }
+        None
+    }
+
     /// The lines from `first` on, and `is_generated` if text of the block itself comes before it.
     pub(super) fn lines(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) {
         let container = self.state.frames[index].node;
@@ -80,6 +256,25 @@ impl Sweep<'_, '_> {
             return;
         }
         let frame_style = self.state.frames[index].style;
+        let split = self.split_run_info(container, &run, frame_style);
+        let split = match split {
+            Ok(split) => split,
+            Err(()) => {
+                self.place_atomic_islands(&run.atomics);
+                self.cut(index);
+                return;
+            }
+        };
+        if split.is_some() && !self.split_allowed(&run) {
+            self.place_atomic_islands(&run.atomics);
+            self.cut(index);
+            return;
+        }
+        if split.is_some() {
+            if let Some(block) = run.split_at {
+                self.split_block = Some(block);
+            }
+        }
         let is_all = run.next.is_none()
             && !self.state.frames[index].has(FRAME_HAS_BLOCKS)
             && !(self.depth != 0
@@ -88,7 +283,9 @@ impl Sweep<'_, '_> {
                         .pseudo_of(frame_style, container, PseudoElement::After),
                     Some(Role::Block | Role::Island)
                 ));
-        let mut why = if run.has_float {
+        let mut why = if split.is_some() {
+            Some(Reason::Split)
+        } else if run.has_float {
             Some(Reason::FloatInText)
         } else if !is_all && !run.positioned.is_empty() {
             // Beside blocks the old engine puts these boxes into the block flow, not into a line.
@@ -127,7 +324,21 @@ impl Sweep<'_, '_> {
             self.place_atomic_islands(&run.atomics);
         }
         let why = why.unwrap_or(Reason::Generated);
-        let old = if self.depth != 0 {
+        let old = if let Some(first) = split {
+            let Some(first) = first else { return; };
+            if self.split_wrapper(container, &run, first).is_none() {
+                return;
+            }
+            if self.depth != 0 {
+                let Some(old) = self.live_lines(index, Some(first), is_all, why) else {
+                    self.cut_for(index, why);
+                    return;
+                };
+                old
+            } else {
+                self.islands.run(container, Some(first), why)
+            }
+        } else if self.depth != 0 {
             let Some(old) = self.live_lines(index, run.first, is_all, why) else {
                 if run.has_float || why == Reason::Floated {
                     self.cut_float_context(index, why);
@@ -333,6 +544,7 @@ impl Sweep<'_, '_> {
             joins: false,
             split: None,
             has_block: false,
+            split_at: None,
             has_float: false,
             obstacle: None,
             positioned: Vec::new(),
@@ -361,6 +573,7 @@ impl Sweep<'_, '_> {
             joins: false,
             split: None,
             has_block: false,
+            split_at: None,
             has_float: false,
             obstacle: None,
             positioned: Vec::new(),
@@ -728,6 +941,7 @@ impl Sweep<'_, '_> {
             joins: false,
             split: None,
             has_block: false,
+            split_at: None,
             has_float: false,
             obstacle: is_generated.then_some(Reason::Generated),
             positioned: Vec::new(),
@@ -788,6 +1002,9 @@ impl Sweep<'_, '_> {
                             (run.first, is_found) = (Some(node), true);
                         }
                         self.scan_inline(node, style, &mut run);
+                        if run.split_at.is_some() {
+                            break;
+                        }
                     }
                     Role::OutOfFlow if run.joins || run.has_content => {
                         if !run.joins && run.has_content {
@@ -869,7 +1086,14 @@ impl Sweep<'_, '_> {
                         run.joins |= !goes_inside;
                     }
                     Role::Float => run.has_float = true,
-                    Role::Block | Role::Island => run.has_block = true,
+                    Role::Block => {
+                        run.split_at = Some(node);
+                        run.next = Some(node);
+                        return;
+                    }
+                    Role::Island => {
+                        run.has_block = true;
+                    }
                     Role::OutOfFlow => {
                         run.positioned.push(node);
                     }

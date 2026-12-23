@@ -307,6 +307,7 @@ pub(super) struct Frame {
     pub(super) reach: (f32, f32),
     /// The height of a block that the old engine finished.
     pub(super) old_height: Option<f32>,
+    pub(super) split_wrap: u32,
     pub(super) flags: u16,
 }
 

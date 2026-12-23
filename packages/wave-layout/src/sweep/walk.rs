@@ -23,7 +23,7 @@ use super::kept::Kept;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
     BlockRecord, Chunks, CounterPieces, ParagraphRecord, PositionedRecord, RecordList, NO_BASELINE,
-    NO_RECORD, RECORD_FLOATS_IN, RECORD_THROUGH,
+    NO_RECORD, RECORD_ANONYMOUS, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
@@ -113,6 +113,7 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) kept: Option<&'r mut Kept>,
     pub(super) marks: Option<&'r Marks>,
     pub(super) root_width: Option<f32>,
+    pub(super) split_block: Option<NodeId>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -149,6 +150,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             kept: None,
             marks: None,
             root_width: None,
+            split_block: None,
             state,
         }
     }
@@ -248,7 +250,38 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 if parent.flags & STYLE_PLACES_ITEMS != 0 || is_details_island {
                     self.island(top, node, style);
                 } else {
+                    let wrap = (self.split_block == Some(node)).then(|| {
+                        self.split_block = None;
+                        let parent = self.state.frames[top].record;
+                        let record = self.records.blocks.len() as u32;
+                        self.records.blocks.push(BlockRecord {
+                            node,
+                            parent,
+                            end: record + 1,
+                            flags: RECORD_ANONYMOUS,
+                            x: 0.0,
+                            y: 0.0,
+                            width: 0.0,
+                            height: 0.0,
+                            first_baseline: NO_BASELINE,
+                            last_baseline: NO_BASELINE,
+                            margin_top: 0.0,
+                            margin_bottom: 0.0,
+                            reach_top: 0.0,
+                            reach_bottom: 0.0,
+                            key: [0; 2],
+                        });
+                        record
+                    });
                     self.open(node, style, false);
+                    if let Some(w) = wrap {
+                        let index = self.state.frames.len() - 1;
+                        let record = self.state.frames[index].record;
+                        if let Some(root) = self.records.blocks.get_mut(record) {
+                            root.parent = w;
+                        }
+                        self.state.frames[index].split_wrap = w;
+                    }
                 }
             }
             (Role::Island, Some(style)) => {
@@ -488,6 +521,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             last_baseline: NO_BASELINE,
             reach: (0.0, 0.0),
             old_height: None,
+            split_wrap: u32::MAX,
             flags,
         });
         let floats = is_bfc.then(|| {
@@ -1232,6 +1266,28 @@ impl<'a, 'r> Sweep<'a, 'r> {
             record.reach_bottom = frame.reach.1.max(ending.height);
             if floats_in {
                 record.flags |= RECORD_FLOATS_IN;
+            }
+        }
+        if frame.split_wrap != u32::MAX {
+            let w = frame.split_wrap;
+            let host_left = self
+                .state
+                .frames
+                .get(index.wrapping_sub(1))
+                .map_or(0.0, |parent| parent.used.edge_left);
+            if let Some(root) = self.records.blocks.get_mut(frame.record) {
+                let wx = host_left;
+                let wy = root.y - frame.used.shift.1;
+                root.x -= wx;
+                root.y -= wy;
+                let (width, height, end) = (root.width, root.height, root.end);
+                if let Some(wrapper) = self.records.blocks.get_mut(w) {
+                    wrapper.x = wx;
+                    wrapper.y = wy;
+                    wrapper.width = width;
+                    wrapper.height = height;
+                    wrapper.end = end;
+                }
             }
         }
         let establishes = self.styles.get(frame.style).style.is_abs_cb();

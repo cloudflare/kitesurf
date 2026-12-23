@@ -45,6 +45,8 @@ pub(super) enum Reason {
     BandHeight,
     /// A float in the middle of the text of a line.
     FloatInText,
+    /// Lines beside a block inside an inline element, laid out by the old engine.
+    Split,
 }
 
 impl Reason {
@@ -63,6 +65,7 @@ impl Reason {
             Reason::Cut => "cut",
             Reason::BandHeight => "bandHeight",
             Reason::FloatInText => "floatInText",
+            Reason::Split => "split",
         };
         match self {
             Reason::Atomic(condition) | Reason::Block(condition) => format!("{base}:{condition}"),
