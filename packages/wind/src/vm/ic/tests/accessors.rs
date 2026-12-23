@@ -6,6 +6,10 @@
 //! `Reflect` the other, because it never consults an inline cache.
 
 use crate::Engine;
+use crate::heap::ElementsKind;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::Vm;
+use crate::vm::ic::{GETTER_SLOTS, getter_at};
 
 use super::{NONE, assert_fast, slow_paths};
 
@@ -246,4 +250,165 @@ fn collected_prototypes_do_not_leave_accessors_for_their_successors() {
          return wrong }})()"
     );
     assert_eq!(crate::eval_fresh(&source).expect("rounds"), "0");
+}
+
+fn global_value(vm: &mut Vm, name: &str) -> Value {
+    let atom = vm.atoms.intern(name);
+    vm.global_binding(atom).expect(name).value
+}
+
+fn call_global(vm: &mut Vm, name: &str, args: &[Value]) -> Value {
+    let callee = global_value(vm, name);
+    vm.call_value(callee, Value::UNDEFINED, args, &mut crate::DefaultHost)
+        .expect(name)
+}
+
+fn find_in_array(vm: &Vm, array: ObjectId, needle: ObjectId) -> Option<Value> {
+    let elements = vm.heap.elements_of(array)?;
+    match vm.heap.elements.get(elements)? {
+        ElementsKind::PackedValues(data) => data
+            .iter()
+            .copied()
+            .find(|value| value.as_object() == Some(needle)),
+        _ => None,
+    }
+}
+
+fn check_getter_cache_after_gc(own_dict: bool, full: bool) {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var state = { stale: 0, cur: null, proto: null, anchor: null, kept: [] };
+             function read(o) { return o.a }
+             function newGetter() { return 2 }
+             var newDesc = { get: newGetter, configurable: true };
+             function makeOld() {
+                 return Object.defineProperty({}, 'a', {
+                     get() { state.stale++; return 1 },
+                     configurable: true,
+                 });
+             }
+             function makeNew() { return Object.defineProperty({}, 'a', newDesc) }
+             function createOwn() { state.cur = makeOld(); state.anchor = makeOld() }
+             function createInherited() {
+                 state.proto = makeOld();
+                 state.cur = Object.create(state.proto);
+                 state.anchor = makeOld();
+             }
+             function warmRead() {
+                 state.stale = 0;
+                 let sum = 0;
+                 for (let i = 0; i < 4; i++) sum += read(state.cur);
+                 return sum;
+             }
+             function dropTarget() { state.cur = null; state.proto = null; state.stale = 0 }
+             function allocIntoKept(n) { for (let i = 0; i < n; i++) state.kept.push(makeNew()) }
+             function wrapProto(p) { return Object.create(p) }
+             function getCur() { return state.cur }
+             function getProto() { return state.proto }
+             function getKept() { return state.kept }
+             function getStale() { return state.stale }
+             newGetter(); makeNew(); dropTarget(); allocIntoKept(0); wrapProto(null);
+             getCur(); getProto(); getKept(); getStale();",
+        )
+        .expect("setup");
+
+    let vm = &mut engine.realm_mut().vm;
+    // Sweep the setup script chunk now so the later full collection frees zero chunks
+    // and only `bump_all_proto_epochs` invalidates `ProtoCache::getters`.
+    vm.collect_garbage(&mut crate::DefaultHost);
+
+    let create = if own_dict {
+        "createOwn"
+    } else {
+        "createInherited"
+    };
+    call_global(vm, create, &[]);
+    let cur_id = call_global(vm, "getCur", &[])
+        .as_object()
+        .expect("cur object");
+    let target_id = if own_dict {
+        cur_id
+    } else {
+        call_global(vm, "getProto", &[])
+            .as_object()
+            .expect("proto object")
+    };
+    if full {
+        vm.collect_young(&mut crate::DefaultHost);
+        assert!(vm.heap.is_live(target_id));
+    }
+
+    assert_eq!(call_global(vm, "warmRead", &[]), Value::from_i32(4));
+    assert_eq!(call_global(vm, "getStale", &[]), Value::from_i32(4));
+    if own_dict {
+        assert_eq!(vm.heap.shape_of(target_id), ShapeId::DICT);
+    } else {
+        assert_eq!(vm.heap.shape_of(cur_id), ShapeId::EMPTY);
+        assert_eq!(vm.heap.header(cur_id).proto, Some(target_id));
+    }
+    let atom_a = vm.atoms.intern("a");
+    let cur_header = vm.heap.header(cur_id);
+    let cached =
+        (0..GETTER_SLOTS).any(|slot| getter_at(vm, cur_header, cur_id, atom_a, slot).is_some());
+    if !cfg!(feature = "gc_zeal") {
+        assert!(cached, "expected getter entry in ProtoCache::getters");
+    }
+
+    let evictions_before = vm.chunks.evictions();
+    let misses_before = vm.proto_cache.getter_misses();
+    call_global(vm, "dropTarget", &[]);
+    let stats = if full {
+        vm.collect_garbage(&mut crate::DefaultHost)
+    } else {
+        vm.collect_young(&mut crate::DefaultHost)
+    };
+    assert_eq!(stats.full, full);
+    assert_eq!(stats.chunks_freed, 0);
+    assert_eq!(vm.chunks.evictions(), evictions_before);
+    assert!(!vm.heap.is_live(target_id));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(stats.objects_freed > 0);
+    }
+
+    let kept_id = call_global(vm, "getKept", &[])
+        .as_object()
+        .expect("kept array");
+    let mut reused = None;
+    for _ in 0..256 {
+        call_global(vm, "allocIntoKept", &[Value::from_i32(16)]);
+        reused = find_in_array(vm, kept_id, target_id);
+        if reused.is_some() {
+            break;
+        }
+    }
+    let reused = reused.expect("expected new object with getter to reuse freed ObjectId");
+    assert_eq!(vm.chunks.evictions(), evictions_before);
+
+    let base = vm.enter_roots();
+    vm.root_temp(reused);
+    let receiver = if own_dict {
+        reused
+    } else {
+        let child = call_global(vm, "wrapProto", &[reused]);
+        vm.root_temp(child);
+        child
+    };
+    let got = call_global(vm, "read", &[receiver]);
+    vm.exit_roots(base);
+
+    assert_eq!(got, Value::from_i32(2));
+    assert_eq!(call_global(vm, "getStale", &[]), Value::from_i32(0));
+    if !cfg!(feature = "gc_zeal") {
+        assert!(vm.proto_cache.getter_misses() > misses_before);
+    }
+}
+
+#[test]
+fn getter_cache_never_reuses_collected_object_ids() {
+    for own_dict in [true, false] {
+        for full in [false, true] {
+            check_getter_cache_after_gc(own_dict, full);
+        }
+    }
 }
