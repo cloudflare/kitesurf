@@ -138,6 +138,11 @@ impl<'a> Styles<'a> {
         if self.list[style as usize].pseudos & bit == 0 {
             return None;
         }
+        if let Some(generated) = self.generated.as_ref() {
+            if let Some(piece) = generated.cached(node, before) {
+                return piece;
+            }
+        }
         let pseudo = if before {
             PseudoElement::Before
         } else {

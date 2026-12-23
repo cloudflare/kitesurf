@@ -795,6 +795,13 @@ impl<'a> GeneratedText<'a> {
         self.walker.style_of(computed)
     }
 
+    /// The piece already made for `node`, without advancing the walker.
+    pub(crate) fn cached(&self, node: NodeId, before: bool) -> Option<Option<PieceText>> {
+        let entry = self.entries.get(&node.raw())?;
+        let piece = if before { entry.before } else { entry.after };
+        (before || piece.is_some()).then_some(piece)
+    }
+
     /// The text of a pseudo whose content is only a literal string, without walking the document.
     /// `None` means the walker is needed; `Some(None)` means there is no piece.
     pub(crate) fn simple_piece(
@@ -949,7 +956,13 @@ impl<'a> GeneratedText<'a> {
             };
         }
         if self.walker.doc.element(parent).is_some() {
-            self.take_pseudo(parent, PseudoElement::After);
+            if !self
+                .entries
+                .get(&parent.raw())
+                .is_some_and(|entry| entry.after.is_some())
+            {
+                self.take_pseudo(parent, PseudoElement::After);
+            }
             self.walker.leave(parent);
         }
         self.open.pop();
@@ -983,7 +996,12 @@ impl<'a> GeneratedText<'a> {
         if flags & HAS_NONE != 0 {
             return;
         }
-        if flags & HAS_BEFORE != 0 {
+        if flags & HAS_BEFORE != 0
+            && !self
+                .entries
+                .get(&node.raw())
+                .is_some_and(|entry| entry.before.is_some())
+        {
             self.take_pseudo(node, PseudoElement::Before);
         }
         let is_textarea = doc
