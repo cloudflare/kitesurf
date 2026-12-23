@@ -205,7 +205,7 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
   const parseDocumentHook = options?.parseDocument;
   const registerEventHandlers = options?.defineEventHandlers ?? defineWorkerEventHandlerAttributes;
 
-  const EventTargetConstructor: typeof EventTarget = globalThis.EventTarget;
+  const EventTargetConstructor: typeof EventTarget = EventTarget;
 
   class XMLHttpRequestCls extends EventTargetConstructor {
     declare readyState: number;

@@ -34,7 +34,6 @@ import {
   ksGlobalByKey,
   shimEventCtor,
   state,
-  type ShimEventCtors,
 } from "./state.ts";
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import {

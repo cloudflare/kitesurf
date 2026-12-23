@@ -211,7 +211,7 @@ test("XHR document decodes HTML meta charset with header precedence", async ({ p
       "</script>",
   );
   const got = await page.evaluate(async () => {
-    const bytes = Reflect.get(window, "htmlBytes") as Uint8Array;
+    const bytes = Reflect.get(window, "htmlBytes") as Uint8Array<ArrayBuffer>;
     const load = (mime: string) =>
       new Promise<{ text: string | null | undefined; charset: string | undefined }>((resolve) => {
         const url = URL.createObjectURL(new Blob([bytes], { type: mime }));

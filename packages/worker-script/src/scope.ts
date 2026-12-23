@@ -499,9 +499,9 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
 // Normalizes Blob/File entries in native FormData.set/append so a plain Blob gets the spec
 // default filename "blob" and a renamed File preserves its original lastModified timestamp.
 function installFormDataBlobFix(): void {
-  const NativeFormData = globalThis.FormData;
-  const NativeBlob = globalThis.Blob;
-  const NativeFile = globalThis.File;
+  const NativeFormData = FormData;
+  const NativeBlob = Blob;
+  const NativeFile = File;
   if (
     typeof NativeFormData !== "function" ||
     typeof NativeBlob !== "function" ||
@@ -511,13 +511,14 @@ function installFormDataBlobFix(): void {
   }
   const proto = NativeFormData.prototype;
   const normalize = (value: Blob, hasFilename: boolean, filename: unknown): File => {
-    const isFile = value instanceof NativeFile;
-    if (isFile && !hasFilename) return value;
-    const resolvedName = hasFilename ? String(filename) : "blob";
-    const opts: FilePropertyBag = isFile
-      ? { type: value.type, lastModified: value.lastModified }
-      : { type: value.type };
-    return new NativeFile([value], resolvedName, opts);
+    if (value instanceof NativeFile) {
+      if (!hasFilename) return value;
+      return new NativeFile([value], String(filename), {
+        type: value.type,
+        lastModified: value.lastModified,
+      });
+    }
+    return new NativeFile([value], hasFilename ? String(filename) : "blob", { type: value.type });
   };
   for (const method of ["append", "set"] as const) {
     const orig: unknown = Reflect.get(proto, method);
