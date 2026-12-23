@@ -22498,7 +22498,7 @@
     "reason": null
   },
   "/xhr/formdata/constructor-formelement.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/formdata/delete-formelement.html": {
@@ -39250,7 +39250,7 @@
     "reason": null
   },
   "/xhr/send-usp.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-shapes/animation/shape-outside-path-interpolation.html": {
@@ -40536,7 +40536,7 @@
     "reason": null
   },
   "/encoding/unsupported-encodings.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/api/abort/cache.https.any.worker.html": {
@@ -41037,7 +41037,7 @@
     "reason": null
   },
   "/fetch/content-length/api-and-duplicate-headers.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/content-type/multipart-malformed.any.worker.html": {
@@ -42329,71 +42329,71 @@
     "reason": null
   },
   "/xhr/abort-after-receive.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/abort-after-timeout.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/abort-during-unsent.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/abort-event-listeners.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/abort-with-error.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-and-redirects-async-same-origin.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-and-redirects-async.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-basic-allow-async.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-basic-allow-non-cors-safelisted-method-async.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-basic-allow-preflight-cache.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-preflight-request-allow-headers-returns-star.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/access-control-preflight-request-header-returns-origin.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/content-type-unmodified.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/cors-expose-star.sub.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/event-abort.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/event-readystate-sync-open.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/event-timeout.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/formdata/append.any.worker.html": {
@@ -42417,7 +42417,7 @@
     "reason": null
   },
   "/xhr/formdata/set-blob.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/formdata/set.any.worker.html": {
@@ -42433,7 +42433,7 @@
     "reason": null
   },
   "/xhr/over-1-meg.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/responsetype.any.worker.html": {
@@ -42441,23 +42441,23 @@
     "reason": null
   },
   "/xhr/send-data-arraybuffer.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/send-data-arraybufferview.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/send-data-formdata.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/send-send.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/sync-no-timeout.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/WebCryptoAPI/generateKey/successes_RSA-PSS.https.any.worker.html?1-10": {
@@ -42601,11 +42601,16 @@
     "reason": null
   },
   "/html/syntax/charset/xhr.html": {
-    "expected": "PASS",
-    "reason": null
+    "expected": "FAIL",
+    "reason": "Previously passed only because ParsedElement.rel was undefined and XHR HTML responses always decoded as UTF-8, routing every subtest down the mismatch branch. With ParsedElement.rel and HTML meta prescan implemented, 20/22 subtests pass; after-1kb.html and ncr.html still fail because XHR HTML parsing uses the 1024-byte prescan encoding without late <meta charset> re-decoding.",
+    "reclassified": {
+      "from": "PASS",
+      "to": "FAIL",
+      "commit": "048425293a410d917cc8506fd4bbc0358bbcdf13"
+    }
   },
   "/xhr/responsedocument-decoding.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/responsexml-document-properties.htm": {
