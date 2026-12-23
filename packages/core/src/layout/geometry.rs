@@ -496,6 +496,7 @@ fn inline_line_rect_local(
                 y,
                 width,
                 vertical,
+                ..
             } if nid == node => {
                 let rect = run_rect(x, y, width, vertical);
                 bounds = union_physical(bounds.into_iter().chain([rect]));
@@ -503,6 +504,7 @@ fn inline_line_rect_local(
             ViewItem::Decoration {
                 node: Some(nid),
                 rect: local,
+                ..
             } if nid == node => {
                 bounds = union_physical(bounds.into_iter().chain([local]));
             }

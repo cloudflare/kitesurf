@@ -17,10 +17,10 @@ use kurbo::{Affine, Rect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::flat_tree::for_each_flat_child;
 use wave_dom::{Document, NodeId, BOX_PSEUDOS};
-use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
-use wave_layout::query::{visit_placed_fragments, ScrollState};
-use wave_layout::{BoxId, FragmentId};
+use wave_layout::query::ScrollState;
+use wave_layout::view::{LayoutView, Line, Piece, Rounded, ViewItem};
+use wave_layout::BoxId;
 use wave_paint::style_extract::text_run_font;
 use wave_text::fonts::FontId;
 
@@ -117,8 +117,9 @@ pub(crate) fn damage_area(
 /// changes with it matters then, so there is no need to look for it.
 pub(crate) fn fills_screen(doc: &WaveDoc, node: NodeId) -> bool {
     let mut walk = InkWalk::new(doc, &[]);
-    let boxes = doc.layout.fragments().fragments_for_node(node);
-    boxes.iter().any(|&id| walk.add_own_box(id).is_none())
+    let view = walk.view;
+    view.own_pieces(node)
+        .any(|piece| walk.add_own_box(piece).is_none())
 }
 
 /// How far the filters of an element or its pseudo-elements carry a change around them. Those
@@ -213,7 +214,7 @@ struct Place {
 
 struct InkWalk<'a> {
     doc: &'a WaveDoc,
-    tree: &'a FragmentTree,
+    view: LayoutView<'a>,
     scroll: ScrollState,
     screen: Rect,
     replaced: FxHashMap<NodeId, &'a ElementStyles>,
@@ -227,10 +228,12 @@ struct InkWalk<'a> {
 /// the extent is not certain, or once a full frame is better.
 impl<'a> InkWalk<'a> {
     fn new(doc: &'a WaveDoc, replaced: &'a [(NodeId, ElementStyles)]) -> Self {
-        let tree = doc.layout.fragments();
-        let scroll = clamped_root_scroll(doc, tree);
-        let root = tree.root();
-        let origin = root.map_or(PhysicalPoint::default(), |root| scroll.get(root));
+        let view = doc.layout.view();
+        let scroll = clamped_root_scroll(doc, view);
+        let root = view.root_piece();
+        let origin = root.map_or(PhysicalPoint::default(), |root| {
+            view.scroll_offset_in(&scroll, root)
+        });
         let viewport = doc.dom.viewport();
         let screen = Rect::from_origin_size(
             (f64::from(origin.x), f64::from(origin.y)),
@@ -242,7 +245,7 @@ impl<'a> InkWalk<'a> {
         }
         Self {
             doc,
-            tree,
+            view,
             scroll,
             screen,
             replaced: oldest,
@@ -254,33 +257,32 @@ impl<'a> InkWalk<'a> {
     }
 
     fn add_nodes(&mut self, nodes: &[NodeId]) -> Option<()> {
-        let tree = self.tree;
+        let view = self.view;
         for &node in nodes {
             let shown = self.shown_by(node)?;
             self.listed.extend(shown);
         }
-        let mut boxes = FxHashSet::default();
-        let mut texts = FxHashSet::default();
+        let mut boxes: FxHashSet<Piece> = FxHashSet::default();
+        let mut texts: FxHashSet<Piece> = FxHashSet::default();
         for &node in &self.listed {
-            let own = tree.fragments_for_node(node).iter().copied();
+            let own = view.own_pieces(node);
             // Before its text has lines, an inline element has a box for each.
             // How far the text reaches is not known then.
-            texts.extend(own.clone().filter_map(|id| tree.stand_in_owner(id)));
-            let blocks = tree.split_parts(node).into_iter();
-            boxes.extend(own.chain(blocks.filter(|&id| tree.split_block_node(id).is_some())));
-            texts.extend(tree.inline_fragments_for_node(node));
+            texts.extend(own.clone().filter_map(|piece| view.stand_in_owner(piece)));
+            let blocks = view.split_pieces(node);
+            boxes.extend(own.chain(blocks.filter(|&piece| view.split_block_node(piece).is_some())));
+            texts.extend(view.inline_pieces(node));
         }
-        let around = |id: &FragmentId| tree.get(*id)?.parent;
-        let is_outermost = |id: &FragmentId| {
-            let mut around = successors(around(id), around);
-            !around.any(|id| boxes.contains(&id))
+        let is_outermost = |piece: &Piece| {
+            let mut around = successors(view.parent(*piece), |&piece| view.parent(piece));
+            !around.any(|piece| boxes.contains(&piece))
         };
-        for &id in boxes.iter().filter(|&id| is_outermost(id)) {
-            self.add_box(id)?;
+        for &piece in boxes.iter().filter(|&piece| is_outermost(piece)) {
+            self.add_box(piece)?;
         }
         let texts = texts.difference(&boxes);
-        for &id in texts.filter(|&id| is_outermost(id)) {
-            self.add_listed_text(id)?;
+        for &piece in texts.filter(|&piece| is_outermost(piece)) {
+            self.add_listed_text(piece)?;
         }
         Some(())
     }
@@ -298,8 +300,7 @@ impl<'a> InkWalk<'a> {
             if matches!(&*element.local_name, "html" | "body") {
                 return None;
             }
-            let has_box = !self.tree.fragments_for_node(id).is_empty()
-                || self.tree.inline_fragment_for_node(id).is_some();
+            let has_box = self.view.first_piece(id).is_some();
             if has_box {
                 return Some(Some(id));
             }
@@ -307,115 +308,126 @@ impl<'a> InkWalk<'a> {
         Some(None)
     }
 
-    fn place(&self, id: FragmentId) -> Option<Place> {
-        let tree = self.tree;
+    fn place(&self, piece: Piece) -> Option<Place> {
+        let view = self.view;
         let mut visible = self.screen.inflate(SCREEN_MARGIN, SCREEN_MARGIN);
-        let mut current = tree.get(id)?;
-        while let Some(parent) = current.parent {
-            let is_page = tree.root() == Some(parent);
-            if current.is_fixed_position() {
+        view.border_box(piece)?;
+        let mut current = piece;
+        while let Some(parent) = view.parent(current) {
+            let is_page = view.root_piece() == Some(parent);
+            if view.is_fixed_position(current) {
                 // A transformed box around it takes it along when it scrolls.
                 // The matrix leaves that out.
                 is_page.then_some(())?;
                 break;
             }
-            current = tree.get(parent)?;
+            view.border_box(parent)?;
+            current = parent;
             if !is_page && self.hides_overflow(current) {
-                visible = visible.intersect(self.box_on_page(parent, current));
+                visible = visible.intersect(self.box_on_page(parent));
             }
         }
-        let matrix = fragment_document_affine(tree, id, &self.scroll);
+        let matrix = fragment_document_affine(view, piece, &self.scroll);
         Some(Place { matrix, visible })
     }
 
-    fn add_own_box(&mut self, id: FragmentId) -> Option<()> {
-        let fragment = self.tree.get(id);
-        let Some(fragment) = fragment.filter(|fragment| !fragment.visibility_hidden()) else {
+    fn add_own_box(&mut self, piece: Piece) -> Option<()> {
+        let Some(Rounded(rect)) = self.view.border_box(piece) else {
             return Some(());
         };
-        let place = self.place(id)?;
-        self.add(&place, border_box(fragment), 0.0)
+        if self.view.visibility_hidden(piece) {
+            return Some(());
+        }
+        let place = self.place(piece)?;
+        self.add(&place, border_box(rect), 0.0)
     }
 
-    fn box_on_page(&self, id: FragmentId, fragment: &Fragment) -> Rect {
-        let matrix = fragment_document_affine(self.tree, id, &self.scroll);
-        transform_local_rect(matrix, border_box(fragment))
+    fn box_on_page(&self, piece: Piece) -> Rect {
+        let matrix = fragment_document_affine(self.view, piece, &self.scroll);
+        let Rounded(rect) = self
+            .view
+            .border_box(piece)
+            .unwrap_or(Rounded(PhysicalRect::default()));
+        transform_local_rect(matrix, border_box(rect))
     }
 
-    fn hides_overflow(&self, fragment: &Fragment) -> bool {
+    fn hides_overflow(&self, piece: Piece) -> bool {
         let clips = |node| clips_to_box(&self.doc.dom, node);
-        fragment.clips_overflow() && fragment.node_id.is_some_and(clips)
+        self.view.clips_overflow(piece) && self.view.node(piece).is_some_and(clips)
     }
 
     /// Add a box and all in it. Sticky boxes in it are placed on their own, because where they are
     /// also depends on the scroll offsets.
-    fn add_box(&mut self, id: FragmentId) -> Option<()> {
-        let tree = self.tree;
-        let mut pending = vec![id];
-        while let Some(id) = pending.pop() {
-            let place = self.place(id)?;
-            let fragment = tree.get(id)?;
-            self.add_fragment(fragment, &place)?;
-            if self.hides_overflow(fragment) || fragment.skips_contents() {
+    fn add_box(&mut self, piece: Piece) -> Option<()> {
+        let view = self.view;
+        let mut pending = vec![piece];
+        while let Some(piece) = pending.pop() {
+            let place = self.place(piece)?;
+            self.add_fragment(piece, &place)?;
+            if self.hides_overflow(piece) || view.skips_contents(piece) {
                 continue;
             }
             let visible = place.visible;
             let matrix = place.matrix.as_coeffs().map(|value| value as f32);
             let mut is_certain = true;
-            visit_placed_fragments(tree, id, matrix, |id, fragment, matrix| {
-                if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
-                    pending.push(id);
+            view.visit_placed(piece, matrix, |child, matrix| {
+                if view.is_sticky(child) {
+                    pending.push(child);
                     return false;
                 }
                 let matrix = Affine::new(matrix.map(f64::from));
                 let place = Place { matrix, visible };
-                is_certain &= self.add_fragment(fragment, &place).is_some();
-                is_certain && !self.hides_overflow(fragment) && !fragment.skips_contents()
+                is_certain &= self.add_fragment(child, &place).is_some();
+                is_certain && !self.hides_overflow(child) && !view.skips_contents(child)
             });
             is_certain.then_some(())?;
         }
         Some(())
     }
 
-    fn add_fragment(&mut self, fragment: &Fragment, place: &Place) -> Option<()> {
-        let owner = self.element_of(fragment.node_id);
-        let owner = owner.or_else(|| self.origin_of(Some(fragment.box_id)));
-        let hides_overflow = self.hides_overflow(fragment);
+    fn add_fragment(&mut self, piece: Piece, place: &Place) -> Option<()> {
+        let view = self.view;
+        let owner = self.element_of(view.node(piece));
+        let owner = owner.or_else(|| self.origin_of(view.box_id(piece)));
+        let hides_overflow = self.hides_overflow(piece);
         if let Some(node) = owner {
             if self.is_open_svg(node) {
                 return None;
             }
             // A hidden box can have visible content.
             // If it clips, its rect still counts, as it stands for all in it.
-            if hides_overflow || !fragment.visibility_hidden() {
+            if hides_overflow || !view.visibility_hidden(piece) {
                 let reach = self.ink_of(node).reach?;
-                self.add(place, border_box(fragment), reach)?;
+                let Rounded(rect) = view
+                    .border_box(piece)
+                    .unwrap_or(Rounded(PhysicalRect::default()));
+                self.add(place, border_box(rect), reach)?;
             }
         }
         if hides_overflow {
             return Some(());
         }
-        self.add_text(fragment, place, false)
+        self.add_text(piece, place, false)
     }
 
     /// Add what listed elements draw in a text that has others in it: a link takes its own words,
     /// not the paragraph around them.
-    fn add_listed_text(&mut self, id: FragmentId) -> Option<()> {
-        let tree = self.tree;
-        let fragment = tree.get(id)?;
-        let mut place = self.place(id)?;
-        if self.hides_overflow(fragment) {
-            if self.scroll.get(id) != PhysicalPoint::default() {
-                return self.add(&place, border_box(fragment), 0.0);
+    fn add_listed_text(&mut self, piece: Piece) -> Option<()> {
+        let view = self.view;
+        let Rounded(rect) = view.border_box(piece)?;
+        let mut place = self.place(piece)?;
+        if self.hides_overflow(piece) {
+            if view.scroll_offset_in(&self.scroll, piece) != PhysicalPoint::default() {
+                return self.add(&place, border_box(rect), 0.0);
             }
-            place.visible = place.visible.intersect(self.box_on_page(id, fragment));
+            place.visible = place.visible.intersect(self.box_on_page(piece));
         }
-        self.add_text(fragment, &place, true)?;
-        for child in tree.children(id) {
-            let inner = tree.get(child)?;
+        self.add_text(piece, &place, true)?;
+        for child in view.children(piece) {
+            let box_id = view.box_id(child)?;
             let owners = [
-                self.element_of(inner.node_id),
-                self.origin_of(Some(inner.box_id)),
+                self.element_of(view.node(child)),
+                self.origin_of(Some(box_id)),
             ];
             if self.may_be_listed(owners) {
                 self.add_box(child)?;
@@ -424,19 +436,19 @@ impl<'a> InkWalk<'a> {
         Some(())
     }
 
-    fn add_text(&mut self, fragment: &Fragment, place: &Place, only_listed: bool) -> Option<()> {
-        let tree = self.tree;
-        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+    fn add_text(&mut self, piece: Piece, place: &Place, only_listed: bool) -> Option<()> {
+        let view = self.view;
+        if view.is_evicted_inline(piece) {
             // A frame shapes such text once it is near where it can show, which in a list is
             // around the list. Only then is it known how far its glyphs reach.
             let visible = place.visible;
-            let ink = transform_local_rect(place.matrix, fragment_local_ink(fragment, tree));
+            let ink = transform_local_rect(place.matrix, fragment_local_ink(view, piece));
             let around = visible.inflate(visible.width(), visible.height());
             let is_hidden = visible.is_zero_area() || !do_touch(ink, around);
             return is_hidden.then_some(());
         }
-        for line in tree.lines_for(fragment) {
-            for item in tree.line_items(line) {
+        for line in view.lines(piece) {
+            for item in line.items() {
                 self.add_item(line, item, place, only_listed)?;
             }
         }
@@ -445,23 +457,19 @@ impl<'a> InkWalk<'a> {
 
     fn add_item(
         &mut self,
-        line: &LineBox,
-        item: &LineItem,
+        line: Line<'_>,
+        item: ViewItem,
         place: &Place,
         only_listed: bool,
     ) -> Option<()> {
         let (node, generated_by) = match item {
-            LineItem::TextRun {
-                node_id,
-                generated_by,
-                ..
+            ViewItem::TextRun {
+                node, generated_by, ..
             }
-            | LineItem::InlineBoxDecoration {
-                node_id,
-                generated_by,
-                ..
-            } => (*node_id, *generated_by),
-            LineItem::AtomicBox { .. } => return Some(()),
+            | ViewItem::Decoration {
+                node, generated_by, ..
+            } => (node, generated_by),
+            ViewItem::Atomic { .. } => return Some(()),
         };
         let owners = [self.element_of(node), self.origin_of(generated_by)];
         if only_listed && !self.may_be_listed(owners) {
@@ -476,14 +484,14 @@ impl<'a> InkWalk<'a> {
             reach = reach.max(ink.reach?);
         }
         let ink = match item {
-            LineItem::InlineBoxDecoration {
+            ViewItem::Decoration {
                 rect,
                 margin_offset_x,
                 ..
             } => PhysicalRect {
                 x: rect.x + margin_offset_x.min(0.0),
                 width: rect.width + margin_offset_x.abs(),
-                ..*rect
+                ..rect
             },
             _ => self.text_ink(line, item, owners[0], generated_by)?,
         };
@@ -494,12 +502,12 @@ impl<'a> InkWalk<'a> {
     /// fills the line behind them.
     fn text_ink(
         &mut self,
-        line: &LineBox,
-        item: &LineItem,
+        line: Line<'_>,
+        item: ViewItem,
         owner: Option<NodeId>,
         generated_by: Option<BoxId>,
     ) -> Option<PhysicalRect> {
-        let LineItem::TextRun {
+        let ViewItem::TextRun {
             font_id,
             font_size_px,
             glyph_start,
@@ -507,14 +515,14 @@ impl<'a> InkWalk<'a> {
             x,
             y,
             width,
-            is_vertical,
+            vertical: is_vertical,
             ..
         } = item
         else {
             return None;
         };
-        let start = *glyph_start as usize;
-        let glyphs = self.tree.glyphs().get(start..start + *glyph_len as usize)?;
+        let start = glyph_start as usize;
+        let glyphs = self.view.glyphs().get(start..start + glyph_len as usize)?;
         let weight = self.font_weight(owner, generated_by);
         let (mut left, mut right) = (0.0f32, 0.0f32);
         let (mut above, mut below) = (LINES_ABOVE * font_size_px, LINES_BELOW * font_size_px);
@@ -522,7 +530,7 @@ impl<'a> InkWalk<'a> {
             // The glyphs overhang the run only at its ends.
             // That is not so if the pen can leave the run and come back.
             (glyph.advance >= 0.0).then_some(())?;
-            let bounds = self.glyph_extent(*font_id, glyph.glyph_id, *font_size_px, weight)?;
+            let bounds = self.glyph_extent(font_id, glyph.glyph_id, font_size_px, weight)?;
             let [x_min, y_min, x_max, y_max] = bounds;
             left = left.max(-x_min - glyph.x_offset);
             right = right.max(x_max + glyph.x_offset - glyph.advance);
@@ -531,18 +539,19 @@ impl<'a> InkWalk<'a> {
         }
         let slant = SLANT * above.max(below);
         let (left, right) = (left + slant, right + slant);
-        if *is_vertical {
+        let line_rect = line.rect();
+        if is_vertical {
             let side = above.max(below);
             return Some(PhysicalRect {
-                x: line.rect.x - side,
+                x: line_rect.x - side,
                 y: y - left,
-                width: line.rect.width + 2.0 * side,
+                width: line_rect.width + 2.0 * side,
                 height: left + width + right,
             });
         }
-        let baseline = line.rect.y + line.baseline;
-        let top = line.rect.y.min(baseline - above);
-        let bottom = (line.rect.y + line.rect.height).max(baseline + below);
+        let baseline = line_rect.y + line.baseline();
+        let top = line_rect.y.min(baseline - above);
+        let bottom = (line_rect.y + line_rect.height).max(baseline + below);
         Some(PhysicalRect {
             x: x - left,
             y: top,
@@ -694,11 +703,11 @@ fn reach_into_content(styles: &ElementStyles) -> Option<f64> {
     }
 }
 
-fn border_box(fragment: &Fragment) -> PhysicalRect {
+fn border_box(rect: PhysicalRect) -> PhysicalRect {
     PhysicalRect {
         x: 0.0,
         y: 0.0,
-        ..fragment.border_rect
+        ..rect
     }
 }
 

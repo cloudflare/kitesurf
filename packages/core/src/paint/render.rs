@@ -14,6 +14,7 @@ use wasm_bindgen::prelude::*;
 use wave_dom::{Damage, NodeId, BOX_PSEUDOS};
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
+use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
 use wave_layout::FragmentId;
 
 use crate::paint::canvas::raster_hash;
@@ -331,52 +332,64 @@ fn walk_fragment_subtree(
     }
 }
 
+fn walk_piece_subtree(view: LayoutView<'_>, root: Piece, visit: &mut impl FnMut(Piece)) {
+    let mut stack = vec![root];
+    while let Some(piece) = stack.pop() {
+        if view.border_box(piece).is_none() {
+            continue;
+        }
+        count_visits(1);
+        visit(piece);
+        for child in view.children(piece) {
+            stack.push(child);
+        }
+    }
+}
+
 pub(super) fn fragment_document_affine(
-    tree: &FragmentTree,
-    frag_id: FragmentId,
+    view: LayoutView<'_>,
+    piece: Piece,
     scroll: &wave_layout::query::ScrollState,
 ) -> Affine {
-    let root = tree.root();
-    let root_offset = root.map_or(PhysicalPoint::default(), |id| scroll.get(id));
+    let root = view.root_piece();
+    let root_offset = root.map_or(PhysicalPoint::default(), |root| {
+        view.scroll_offset_in(scroll, root)
+    });
     let mut affine = Affine::IDENTITY;
-    let mut current = Some(frag_id);
+    let mut current = Some(piece);
     let mut fixed_below = false;
     while let Some(id) = current {
-        let Some(fragment) = tree.get(id) else {
+        let Some(Rounded(rect)) = view.border_box(id) else {
             break;
         };
-        if fragment.is_fixed_position() {
+        if view.is_fixed_position(id) {
             fixed_below = true;
         }
-        if let Some(t) = tree.transform(id) {
-            let origin = tree.transform_origin_pct(id);
-            let ox = f64::from(fragment.border_rect.width * origin[0]);
-            let oy = f64::from(fragment.border_rect.height * origin[1]);
+        if let Some(t) = view.transform(id) {
+            let origin = view.transform_origin_pct(id);
+            let ox = f64::from(rect.width * origin[0]);
+            let oy = f64::from(rect.height * origin[1]);
             let matrix = Affine::new(t.map(f64::from));
             let about = Affine::translate((ox, oy)) * matrix * Affine::translate((-ox, -oy));
             affine = about * affine;
         }
-        affine = Affine::translate((
-            f64::from(fragment.border_rect.x),
-            f64::from(fragment.border_rect.y),
-        )) * affine;
-        if id == frag_id && root == Some(id) && !fixed_below {
-            let offset = scroll.get(id);
+        affine = Affine::translate((f64::from(rect.x), f64::from(rect.y))) * affine;
+        if id == piece && root == Some(id) && !fixed_below {
+            let offset = view.scroll_offset_in(scroll, id);
             affine = Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
         }
-        current = fragment.parent;
+        current = view.parent(id);
         if let Some(parent_id) = current {
-            if let Some(parent) = tree.get(parent_id) {
-                if (parent.clips_overflow() || root == Some(parent_id)) && !fixed_below {
-                    let offset = scroll.get(parent_id);
+            if view.border_box(parent_id).is_some() {
+                if (view.clips_overflow(parent_id) || root == Some(parent_id)) && !fixed_below {
+                    let offset = view.scroll_offset_in(scroll, parent_id);
                     affine =
                         Affine::translate((-f64::from(offset.x), -f64::from(offset.y))) * affine;
                 }
             }
         }
     }
-    let sticky = wave_layout::query::sticky_chain(tree, frag_id, scroll);
-    for (_, shift) in sticky.into_iter().rev() {
+    for shift in view.sticky_shifts(piece, scroll) {
         if shift.x != 0.0 || shift.y != 0.0 {
             affine = Affine::translate((f64::from(shift.x), f64::from(shift.y))) * affine;
         }
@@ -385,13 +398,9 @@ pub(super) fn fragment_document_affine(
 }
 
 fn node_affine(doc: &WaveDoc, node_id: NodeId) -> Option<Affine> {
-    let tree = doc.layout.fragments();
-    let frag_id = tree
-        .fragments_for_node(node_id)
-        .first()
-        .copied()
-        .or_else(|| tree.inline_fragment_for_node(node_id))?;
-    Some(fragment_document_affine(tree, frag_id, doc.layout.scroll()))
+    let view = doc.layout.view();
+    let piece = view.first_piece(node_id)?;
+    Some(fragment_document_affine(view, piece, doc.layout.scroll()))
 }
 
 pub(super) fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
@@ -404,17 +413,20 @@ pub(super) fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo
     affine.transform_rect_bbox(rect)
 }
 
-pub(super) fn fragment_local_ink(fragment: &Fragment, tree: &FragmentTree) -> PhysicalRect {
-    let ink = fragment.ink_overflow(tree);
+pub(super) fn fragment_local_ink(view: LayoutView<'_>, piece: Piece) -> PhysicalRect {
+    let Rounded(border) = view
+        .border_box(piece)
+        .unwrap_or(Rounded(PhysicalRect::default()));
+    let ink = view.ink_overflow(piece).unwrap_or(border);
     let border_local = PhysicalRect {
         x: 0.0,
         y: 0.0,
-        width: fragment.border_rect.width,
-        height: fragment.border_rect.height,
+        width: border.width,
+        height: border.height,
     };
     // Out-of-flow fragments may carry their parent-relative box as ink;
     // treat that as the border box so the fragment affine does not add it twice.
-    if ink == fragment.border_rect {
+    if ink == border {
         border_local
     } else {
         ink
@@ -423,38 +435,20 @@ pub(super) fn fragment_local_ink(fragment: &Fragment, tree: &FragmentTree) -> Ph
 
 pub(super) fn clamped_root_scroll(
     doc: &WaveDoc,
-    tree: &FragmentTree,
+    view: LayoutView<'_>,
 ) -> wave_layout::query::ScrollState {
-    let mut scroll = doc.layout.scroll().clone();
-    let Some(root) = tree.root() else {
-        return scroll;
-    };
-    let Some(root_fragment) = tree.get(root) else {
-        return scroll;
-    };
-    let raw = scroll.get(root);
     let viewport = doc.dom.viewport();
-    let overflow = root_fragment.scroll_overflow(tree);
-    let max_x = (overflow.width - viewport.width).max(0.0);
-    let max_y = (overflow.height - viewport.height).max(0.0);
-    scroll.set(
-        root,
-        PhysicalPoint {
-            x: raw.x.clamp(0.0, max_x),
-            y: raw.y.clamp(0.0, max_y),
-        },
-    );
-    scroll
+    view.clamped_root_scroll(viewport.width, viewport.height)
 }
 
 pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     use ::style::values::computed::Overflow;
-    let tree = doc.layout.fragments();
-    let scroll = clamped_root_scroll(doc, tree);
-    let mut roots: Vec<FragmentId> = tree.fragments_for_node(node_id).to_vec();
+    let view = doc.layout.view();
+    let scroll = clamped_root_scroll(doc, view);
+    let mut roots: Vec<Piece> = view.own_pieces(node_id).collect();
     if roots.is_empty() {
-        if let Some(id) = tree.inline_fragment_for_node(node_id) {
-            roots.push(id);
+        if let Some(piece) = view.first_piece(node_id) {
+            roots.push(piece);
         }
     }
     if roots.is_empty() {
@@ -468,53 +462,55 @@ pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> 
         });
     };
     for root in &roots {
-        walk_fragment_subtree(tree, *root, &mut |id, fragment| {
-            let affine = fragment_document_affine(tree, id, &scroll);
+        walk_piece_subtree(view, *root, &mut |piece| {
+            let affine = fragment_document_affine(view, piece, &scroll);
             add_rect(transform_local_rect(
                 affine,
-                fragment_local_ink(fragment, tree),
+                fragment_local_ink(view, piece),
             ));
-            for line in tree.lines_for(fragment) {
-                add_rect(transform_local_rect(affine, line.rect));
-                for item in tree.line_items(line) {
-                    if let wave_layout::fragment::LineItem::TextRun {
-                        x,
-                        y,
-                        width,
-                        is_vertical,
-                        ..
-                    } = item
-                    {
-                        let (x, y, width, is_vertical) = (*x, *y, *width, *is_vertical);
-                        let run = if is_vertical {
-                            PhysicalRect {
-                                x,
-                                y,
-                                width: line.rect.width,
-                                height: width,
-                            }
-                        } else {
-                            PhysicalRect {
-                                x,
-                                y,
-                                width,
-                                height: line.rect.height,
-                            }
-                        };
-                        add_rect(transform_local_rect(affine, run));
-                    } else if let wave_layout::fragment::LineItem::InlineBoxDecoration {
-                        rect,
-                        margin_offset_x,
-                        ..
-                    } = item
-                    {
-                        let local = PhysicalRect {
-                            x: rect.x + margin_offset_x,
-                            y: rect.y,
-                            width: rect.width,
-                            height: rect.height,
-                        };
-                        add_rect(transform_local_rect(affine, local));
+            for line in view.lines(piece) {
+                let line_rect = line.rect();
+                add_rect(transform_local_rect(affine, line_rect));
+                for item in line.items() {
+                    match item {
+                        ViewItem::TextRun {
+                            x,
+                            y,
+                            width,
+                            vertical,
+                            ..
+                        } => {
+                            let run = if vertical {
+                                PhysicalRect {
+                                    x,
+                                    y,
+                                    width: line_rect.width,
+                                    height: width,
+                                }
+                            } else {
+                                PhysicalRect {
+                                    x,
+                                    y,
+                                    width,
+                                    height: line_rect.height,
+                                }
+                            };
+                            add_rect(transform_local_rect(affine, run));
+                        }
+                        ViewItem::Decoration {
+                            rect,
+                            margin_offset_x,
+                            ..
+                        } => {
+                            let local = PhysicalRect {
+                                x: rect.x + margin_offset_x,
+                                y: rect.y,
+                                width: rect.width,
+                                height: rect.height,
+                            };
+                            add_rect(transform_local_rect(affine, local));
+                        }
+                        ViewItem::Atomic { .. } => {}
                     }
                 }
             }
@@ -533,14 +529,14 @@ pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> 
         .unwrap_or((false, false));
     if clip_x || clip_y {
         let first = roots[0];
-        if let Some(fragment) = tree.get(first) {
+        if let Some(Rounded(rect)) = view.border_box(first) {
             let border = transform_local_rect(
-                fragment_document_affine(tree, first, &scroll),
+                fragment_document_affine(view, first, &scroll),
                 PhysicalRect {
                     x: 0.0,
                     y: 0.0,
-                    width: fragment.border_rect.width,
-                    height: fragment.border_rect.height,
+                    width: rect.width,
+                    height: rect.height,
                 },
             );
             if clip_x {

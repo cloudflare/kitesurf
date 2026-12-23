@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use crate::box_tree::BoxTree;
-use crate::fragment::{DetailedGridInfo, FragmentPayload, FragmentTree, LineItem};
+use crate::fragment::{DetailedGridInfo, FragmentGlyph, FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, ScrollState};
 use crate::{BoxId, FragmentId, LayoutEngine};
@@ -18,7 +18,7 @@ pub struct LayoutView<'a> {
     scroll: &'a ScrollState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Piece(FragmentId);
 
 #[derive(Clone, Copy)]
@@ -33,6 +33,7 @@ pub struct Edges {
 #[derive(Clone, Copy)]
 pub struct Line<'a> {
     rect: PhysicalRect,
+    baseline: f32,
     items: &'a [LineItem],
 }
 
@@ -40,6 +41,11 @@ pub struct Line<'a> {
 pub enum ViewItem {
     TextRun {
         node: Option<NodeId>,
+        generated_by: Option<BoxId>,
+        font_id: u32,
+        font_size_px: f32,
+        glyph_start: u32,
+        glyph_len: u32,
         x: f32,
         y: f32,
         width: f32,
@@ -47,7 +53,9 @@ pub enum ViewItem {
     },
     Decoration {
         node: Option<NodeId>,
+        generated_by: Option<BoxId>,
         rect: PhysicalRect,
+        margin_offset_x: f32,
     },
     Atomic {
         piece: Piece,
@@ -63,10 +71,20 @@ impl<'a> Line<'a> {
     }
 
     #[inline]
+    pub fn baseline(self) -> f32 {
+        self.baseline
+    }
+
+    #[inline]
     pub fn items(self) -> impl Iterator<Item = ViewItem> + 'a {
         self.items.iter().map(|item| match item {
             LineItem::TextRun {
                 node_id,
+                generated_by,
+                font_id,
+                font_size_px,
+                glyph_start,
+                glyph_len,
                 x,
                 y,
                 width,
@@ -74,14 +92,27 @@ impl<'a> Line<'a> {
                 ..
             } => ViewItem::TextRun {
                 node: *node_id,
+                generated_by: *generated_by,
+                font_id: *font_id,
+                font_size_px: *font_size_px,
+                glyph_start: *glyph_start,
+                glyph_len: *glyph_len,
                 x: *x,
                 y: *y,
                 width: *width,
                 vertical: *is_vertical,
             },
-            LineItem::InlineBoxDecoration { node_id, rect, .. } => ViewItem::Decoration {
+            LineItem::InlineBoxDecoration {
+                node_id,
+                generated_by,
+                rect,
+                margin_offset_x,
+                ..
+            } => ViewItem::Decoration {
                 node: *node_id,
+                generated_by: *generated_by,
                 rect: *rect,
+                margin_offset_x: *margin_offset_x,
             },
             LineItem::AtomicBox { fragment_id, x, y } => ViewItem::Atomic {
                 piece: Piece(*fragment_id),
@@ -104,7 +135,7 @@ impl LayoutEngine {
 
 impl<'a> LayoutView<'a> {
     #[inline]
-    pub fn own_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + 'a {
+    pub fn own_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + Clone + 'a {
         self.fragments
             .fragments_for_node(node)
             .iter()
@@ -140,6 +171,54 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn stand_in_owner(self, piece: Piece) -> Option<Piece> {
+        self.fragments.stand_in_owner(piece.0).map(Piece)
+    }
+
+    #[inline]
+    pub fn split_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> {
+        self.fragments.split_parts(node).into_iter().map(Piece)
+    }
+
+    #[inline]
+    pub fn split_block_node(self, piece: Piece) -> Option<NodeId> {
+        self.fragments.split_block_node(piece.0)
+    }
+
+    #[inline]
+    pub fn is_sticky(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::Sticky(_)))
+    }
+
+    #[inline]
+    pub fn is_evicted_inline(self, piece: Piece) -> bool {
+        self.fragments.get(piece.0).is_some_and(|fragment| {
+            matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+        })
+    }
+
+    #[inline]
+    pub fn has_evicted(self) -> bool {
+        self.fragments.has_evicted()
+    }
+
+    #[inline]
+    pub fn visibility_hidden(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.visibility_hidden())
+    }
+
+    #[inline]
+    pub fn skips_contents(self, piece: Piece) -> bool {
+        self.fragments
+            .get(piece.0)
+            .is_some_and(|fragment| fragment.skips_contents())
+    }
+
+    #[inline]
     pub fn parent(self, piece: Piece) -> Option<Piece> {
         self.fragments.get(piece.0)?.parent.map(Piece)
     }
@@ -157,6 +236,23 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn border_box(self, piece: Piece) -> Option<Rounded> {
         Some(Rounded(self.fragments.get(piece.0)?.border_rect))
+    }
+
+    #[inline]
+    pub fn ink_overflow(self, piece: Piece) -> Option<PhysicalRect> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(fragment.ink_overflow(self.fragments))
+    }
+
+    #[inline]
+    pub fn scroll_overflow(self, piece: Piece) -> Option<PhysicalSize> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(fragment.scroll_overflow(self.fragments))
+    }
+
+    #[inline]
+    pub fn glyphs(self) -> &'a [FragmentGlyph] {
+        self.fragments.glyphs()
     }
 
     #[inline]
@@ -227,6 +323,7 @@ impl<'a> LayoutView<'a> {
         };
         lines.iter().map(move |line| Line {
             rect: line.rect,
+            baseline: line.baseline,
             items: self.fragments.line_items(line),
         })
     }
@@ -252,6 +349,34 @@ impl<'a> LayoutView<'a> {
     }
 
     #[inline]
+    pub fn scroll_offset_in(self, scroll: &ScrollState, piece: Piece) -> PhysicalPoint {
+        scroll.get(piece.0)
+    }
+
+    #[inline]
+    pub fn clamped_root_scroll(self, width: f32, height: f32) -> ScrollState {
+        let mut scroll = self.scroll.clone();
+        let Some(root) = self.fragments.root() else {
+            return scroll;
+        };
+        let Some(root_fragment) = self.fragments.get(root) else {
+            return scroll;
+        };
+        let raw = scroll.get(root);
+        let overflow = root_fragment.scroll_overflow(self.fragments);
+        let max_x = (overflow.width - width).max(0.0);
+        let max_y = (overflow.height - height).max(0.0);
+        scroll.set(
+            root,
+            PhysicalPoint {
+                x: raw.x.clamp(0.0, max_x),
+                y: raw.y.clamp(0.0, max_y),
+            },
+        );
+        scroll
+    }
+
+    #[inline]
     pub fn is_fixed_position(self, piece: Piece) -> bool {
         self.fragments
             .get(piece.0)
@@ -268,6 +393,11 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn transform(self, piece: Piece) -> Option<[f32; 6]> {
         self.fragments.transform(piece.0)
+    }
+
+    #[inline]
+    pub fn transform_origin_pct(self, piece: Piece) -> [f32; 2] {
+        self.fragments.transform_origin_pct(piece.0)
     }
 
     #[inline]
@@ -337,6 +467,18 @@ impl<'a> LayoutView<'a> {
             shift.y += offset.y;
         }
         shift
+    }
+
+    #[inline]
+    pub fn sticky_shifts(
+        self,
+        piece: Piece,
+        scroll: &ScrollState,
+    ) -> impl Iterator<Item = PhysicalPoint> {
+        query::sticky_chain(self.fragments, piece.0, scroll)
+            .into_iter()
+            .rev()
+            .map(|(_, shift)| shift)
     }
 
     #[inline]
