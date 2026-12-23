@@ -13,6 +13,7 @@ use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunPar
 use wave_text::TextContext;
 
 use super::plain::{Lines, Piece};
+pub(super) use super::quick_boxes::FloatBand;
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 
@@ -1774,6 +1775,27 @@ fn line_extents(
     (ascent + extra, descent + extra)
 }
 
+/// Whether a line that starts at `from` takes up width.
+fn needs_width(items: &[QItem], from: usize) -> bool {
+    let (mut used, mut tail) = (0.0f32, 0.0f32);
+    for item in &items[from..] {
+        let width = item.width;
+        used += width;
+        let empty = matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd)
+            || (width == 0.0 && item.kind == Kind::Break);
+        if !empty {
+            tail = item.trail_after(width, tail);
+        }
+        if used - tail > FIT_SLACK {
+            return true;
+        }
+        if item.kind == Kind::Break {
+            return false;
+        }
+    }
+    false
+}
+
 /// Break the items into lines with the same additions, comparisons and tolerance as `make_plans`.
 fn break_lines(
     alignment: &mut Alignment,
@@ -1784,6 +1806,7 @@ fn break_lines(
     wrap: bool,
     break_word: bool,
     base: (f32, f32, f32),
+    mut floats: Option<FloatBand<'_>>,
 ) -> Lines {
     let mut lines = Lines {
         height: 0.0,
@@ -1801,6 +1824,29 @@ fn break_lines(
     let mut index = 0usize;
     while index < items.len() {
         let start = index;
+        let mut band_width = inline;
+        if let Some(band) = floats.as_mut() {
+            let at = band.block_origin + block;
+            let step = strut_height.max(FIT_SLACK);
+            let free = band.band(at, step, inline);
+            if free.1 - free.0 <= FIT_SLACK && inline > FIT_SLACK && needs_width(items, index) {
+                let next = band.next_band(at, step, inline);
+                if next > at + FIT_SLACK {
+                    block += next - at;
+                    continue;
+                }
+            }
+            if let Some(item) = items.get(index) {
+                let first_indent = if count == 0 { indent } else { 0.0 };
+                if let Some(delta) =
+                    band.retry(at, item.width, free.1 - free.0, first_indent, step, inline)
+                {
+                    block += delta.max(FIT_SLACK);
+                    continue;
+                }
+            }
+            band_width = free.1 - free.0;
+        }
         let (mut used, mut tail) = (0.0f32, 0.0f32);
         let mut shown = false;
         let mut prev_break_after = false;
@@ -1828,7 +1874,7 @@ fn break_lines(
             let threshold =
                 used + width - trailing_break.max(item.kept_space) + first_indent - FIT_SLACK;
             let eligible = wrap && !(hangs && gap.0 < items.len());
-            let over = eligible && threshold > inline;
+            let over = eligible && threshold > band_width;
             let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
             let breaks_at_prev = prev_break_after && !closes_content;
             let previous = if closes_content {
@@ -1911,8 +1957,12 @@ fn break_lines(
     }
     lines.height = block.max(0.0);
     lines.count = count;
-    lines.widths = if wrap { [lo, hi] } else { [inline, inline] };
-    if wrap && break_word {
+    lines.widths = if wrap && floats.is_none() {
+        [lo, hi]
+    } else {
+        [inline, inline]
+    };
+    if wrap && break_word && floats.is_none() {
         let widest = items
             .iter()
             .filter(|item| item.kind == Kind::Text)
@@ -1956,6 +2006,7 @@ pub(super) fn line_from_items(
         style.white_space.allows_wrap(),
         style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
+        None,
     )
 }
 
@@ -2007,6 +2058,7 @@ pub(super) fn saved_lines(
         style.white_space.allows_wrap(),
         style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
+        None,
     ))
 }
 
@@ -2016,6 +2068,7 @@ pub(super) fn find(
     text: &mut TextContext,
     boxes: &mut BoxTree,
     para: Para<'_>,
+    floats: Option<FloatBand<'_>>,
 ) -> Option<Lines> {
     let Para {
         doc,
@@ -2120,6 +2173,7 @@ pub(super) fn find(
         style.white_space.allows_wrap(),
         style.overflow_wrap != OverflowWrap::Normal,
         (extents.over, extents.under, extents.line_height),
+        floats,
     );
     Some(lines)
 }

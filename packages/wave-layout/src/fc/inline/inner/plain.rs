@@ -137,6 +137,7 @@ impl<'t> LineFinder<'t> {
                 pieces: para.pieces,
                 buffer: para.buffer,
             },
+            None,
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
         self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
@@ -265,7 +266,7 @@ impl<'t> LineFinder<'t> {
         text_style: StyleId,
         nodes: &[NodeId],
         inline: f32,
-        exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
+        mut exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
         atomics: Option<AtomicLayout<'_>>,
         positioned: &[NodeId],
         edges: (f32, f32, f32),
@@ -279,8 +280,14 @@ impl<'t> LineFinder<'t> {
             self.text.shaper.cache_misses(),
         );
         let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-        let quick = if exclusions.is_none() && atomics.is_none() && !quirks && positioned.is_empty()
-        {
+        let quick = if atomics.is_none() && !quirks && positioned.is_empty() {
+            let floats = exclusions
+                .as_mut()
+                .map(|(space, origin, block)| quick::FloatBand {
+                    space: &mut **space,
+                    origin: *origin,
+                    block_origin: *block,
+                });
             quick::find(
                 &mut self.quick,
                 self.text,
@@ -296,6 +303,7 @@ impl<'t> LineFinder<'t> {
                     pieces: &[],
                     buffer: "",
                 },
+                floats,
             )
         } else {
             None

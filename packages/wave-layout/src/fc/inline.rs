@@ -16,6 +16,7 @@ mod lines;
 mod plain;
 mod prepared;
 mod quick;
+mod quick_boxes;
 mod ruby_lines;
 mod spacing_trim;
 pub(super) mod widths;
