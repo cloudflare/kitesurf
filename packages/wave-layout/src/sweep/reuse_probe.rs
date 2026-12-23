@@ -107,6 +107,7 @@ pub fn debug_update(
             &mut styles,
             &mut finder,
             marks.marks(),
+            None,
         )
     };
     let (covered, reason) = match outcome {
@@ -130,12 +131,18 @@ pub fn debug_update_check(
     let outcome = {
         let mut styles = Styles::new(doc);
         let mut finder = LineFinder::new(text);
+        let old = OldLayout {
+            boxes: &engine.boxes,
+            fragments: &engine.fragments,
+            backup: &engine.round_backup,
+        };
         update::apply(
             probe.records_mut(),
             doc,
             &mut styles,
             &mut finder,
             marks.marks(),
+            Some(old),
         )
     };
     let (covered, reason, wrong, differences, first) = match outcome {

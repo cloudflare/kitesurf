@@ -283,8 +283,9 @@ pub(super) fn apply<'a>(
     styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     marks: &Marks,
+    live: Option<super::island::OldLayout<'_>>,
 ) -> Outcome {
-    let collected = match collect(records, doc, styles, finder, marks) {
+    let collected = match collect(records, doc, styles, finder, marks, live) {
         Ok(collected) => collected,
         Err(reason) => return Outcome::NotCovered(reason),
     };
@@ -355,13 +356,27 @@ fn collect<'a>(
     styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     marks: &Marks,
+    live: Option<super::island::OldLayout<'_>>,
 ) -> Result<Collected, &'static str> {
-    check_marks(marks)?;
+    check_marks(records, marks)?;
     let mut changes = Vec::new();
     let mut atomics = Vec::new();
     let mut height = None;
     for &root in &marks.roots {
         let block = records.blocks.get(root).ok_or("marks")?;
+        if block.flags & (RECORD_ISLAND | RECORD_CUT) != 0 {
+            let old = live.ok_or("live")?;
+            let rect = old
+                .fragment_of(block.node)
+                .and_then(|id| old.exact_rect(id))
+                .ok_or("live")?;
+            if rect.width.to_bits() != block.width.to_bits()
+                || rect.height.to_bits() != block.height.to_bits()
+            {
+                return Err("liveSize");
+            }
+            continue;
+        }
         let prepared = prepare_block(records, doc, styles, root, block)?;
         let mut found = false;
         for (index, paragraph) in records.paragraphs.iter().enumerate() {
@@ -465,25 +480,45 @@ fn paragraph_is_all(records: &Records, root: u32) -> Result<bool, &'static str> 
     }
 }
 
-fn check_marks(marks: &Marks) -> Result<(), &'static str> {
+fn check_marks(records: &Records, marks: &Marks) -> Result<(), &'static str> {
     if marks.counters {
         return Err("counters");
     }
     let mut roots_seen = 0u32;
     for (index, &byte) in marks.bytes.iter().enumerate() {
         if byte & !(DIRTY | TEXT | CHILDREN | BELOW) != 0 {
-            return Err("marks");
+            return Err("marksBits");
         }
         let is_root = marks.roots.contains(&(index as u32));
         if byte & (DIRTY | TEXT | CHILDREN) != 0 {
-            if !is_root || byte != TEXT {
-                return Err("marks");
+            if !is_root {
+                return Err("marksNonRoot");
+            }
+            if byte != TEXT {
+                let live = records
+                    .blocks
+                    .get(index as u32)
+                    .is_some_and(|block| block.flags & (RECORD_ISLAND | RECORD_CUT) != 0);
+                if byte == (TEXT | DIRTY) && live {
+                    roots_seen += 1;
+                    continue;
+                }
+                if byte & DIRTY != 0 {
+                    return Err("marksRootDirty");
+                }
+                if byte & CHILDREN != 0 {
+                    return Err("marksRootChildren");
+                }
+                if byte & BELOW != 0 {
+                    return Err("marksRootBelow");
+                }
+                return Err("marksRootByte");
             }
             roots_seen += 1;
         }
     }
     if roots_seen as usize != marks.roots.len() {
-        return Err("marks");
+        return Err("marksRootCount");
     }
     Ok(())
 }
