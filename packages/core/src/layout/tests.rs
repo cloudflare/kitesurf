@@ -85,6 +85,7 @@ mod inline_margins;
 mod inline_plain_rects;
 mod intersection_geometry;
 mod layout_perf_regressions;
+mod line_and_control_sizes;
 mod line_box_rules;
 mod list_marker;
 mod list_marker_w9;
