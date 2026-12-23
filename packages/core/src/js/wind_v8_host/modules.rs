@@ -88,7 +88,7 @@ fn try_with_module_state<T>(run: impl FnOnce(&mut ModuleState) -> T) -> Option<T
 }
 
 fn page_base_url() -> Option<String> {
-    let global = js_sys::global();
+    let global = super::global_this();
     let location = Reflect::get(&global, &JsValue::from_str("location")).ok()?;
     Reflect::get(&location, &JsValue::from_str("href"))
         .ok()?
@@ -117,7 +117,7 @@ pub(crate) fn resolve_module(
 }
 
 fn resolve_with_import_map(specifier: &str, base: &str) -> Result<Option<String>, String> {
-    let global = js_sys::global();
+    let global = super::global_this();
     let Ok(hook) = Reflect::get(&global, &JsValue::from_str("__ks_resolve_import_map")) else {
         return Ok(None);
     };
@@ -144,7 +144,7 @@ pub(crate) fn call_v8_import(
     referrer: &JsValue,
     opts: &JsValue,
 ) -> Result<JsValue, JsError> {
-    let global = js_sys::global();
+    let global = super::global_this();
     let hook = {
         let _swap = VmSwap::enter_unchecked(vm, shared.clone());
         Reflect::get(&global, &JsValue::from_str("__ks_import"))
@@ -268,7 +268,7 @@ async fn fetch_via_hook(
 }
 
 async fn fetch_via_fetch(url: &str, module_type: Option<&str>) -> Result<FetchedModule, String> {
-    let global = js_sys::global();
+    let global = super::global_this();
     let fetch = Reflect::get(&global, &JsValue::from_str("fetch"))
         .ok()
         .and_then(|value| value.dyn_into::<Function>().ok())

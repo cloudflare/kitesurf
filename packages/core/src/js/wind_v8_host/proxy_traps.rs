@@ -85,7 +85,7 @@ fn constructible_function_target() -> JsValue {
     if let Some(wrap) =
         crate::js::internals::get("wrapBoaFunction").and_then(|v| v.dyn_into::<Function>().ok())
     {
-        let noop = Reflect::get(&js_sys::global(), &JsValue::from_str("Function"))
+        let noop = Reflect::get(&super::global_this(), &JsValue::from_str("Function"))
             .ok()
             .and_then(|f| Reflect::get(&f, &JsValue::from_str("prototype")).ok())
             .unwrap_or(JsValue::UNDEFINED);
@@ -96,7 +96,7 @@ fn constructible_function_target() -> JsValue {
             }
         }
     }
-    let global = js_sys::global();
+    let global = super::global_this();
     let target = Reflect::get(&global, &JsValue::from_str("Array"))
         .ok()
         .and_then(|ctor| {

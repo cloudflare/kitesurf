@@ -56,7 +56,7 @@ impl Finalizer {
         });
         let callback_js = callback.into_js_value();
         let ctor = Reflect::get(
-            &js_sys::global(),
+            &super::global_this(),
             &JsValue::from_str("FinalizationRegistry"),
         )
         .ok()?;
@@ -164,7 +164,7 @@ struct V8IntrinsicSnapshot {
 }
 
 pub(super) fn global_value(name: &str) -> JsValue {
-    let global = js_sys::global();
+    let global = super::global_this();
     js_sys::Reflect::get(&global, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
 }
 

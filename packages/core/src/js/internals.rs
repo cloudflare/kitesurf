@@ -24,7 +24,7 @@ fn record() -> Option<JsValue> {
         return Some(found);
     }
     let key = js_sys::Symbol::for_("kitesurf.internals");
-    let found = js_sys::Reflect::get(&js_sys::global(), &key)
+    let found = js_sys::Reflect::get(&crate::js::wind_v8_host::global_this(), &key)
         .ok()
         .filter(JsValue::is_object)?;
     RECORD.with(|cell| *cell.borrow_mut() = Some(found.clone()));

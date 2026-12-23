@@ -68,7 +68,7 @@ pub(super) fn install(
     shared: &SharedRef,
     global: ObjectId,
 ) -> Result<(), JsError> {
-    let v8_global: JsValue = js_sys::global().into();
+    let v8_global: JsValue = super::global_this();
     let global = Value::from_object(global);
     copy_from_v8(vm, host, shared, (&v8_global, global), "Intl")?;
     // Wind's own methods of Number and BigInt format with it, because V8's refuse a boxed number

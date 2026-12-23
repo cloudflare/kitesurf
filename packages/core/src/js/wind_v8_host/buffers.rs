@@ -109,7 +109,7 @@ pub(crate) struct BinaryIntrinsics {
 }
 
 fn global_value(name: &str) -> Option<JsValue> {
-    Reflect::get(&js_sys::global(), &JsValue::from_str(name)).ok()
+    Reflect::get(&super::global_this(), &JsValue::from_str(name)).ok()
 }
 
 fn get_function(obj: &JsValue, name: &str) -> Option<Function> {
@@ -162,7 +162,7 @@ fn capture_methods(proto: &JsValue, names: &[&'static str]) -> HashMap<&'static 
 
 impl BinaryIntrinsics {
     pub(crate) fn capture() -> Option<Rc<Self>> {
-        let global = js_sys::global();
+        let global = super::global_this();
         let reflect = Reflect::get(&global, &JsValue::from_str("Reflect")).ok()?;
         let reflect_apply = get_function(&reflect, "apply")?;
         let reflect_construct = get_function(&reflect, "construct")?;

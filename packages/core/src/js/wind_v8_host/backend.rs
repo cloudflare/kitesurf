@@ -263,7 +263,7 @@ fn reflect_get(
     let Some(receiver) = receiver else {
         return Reflect::get(target, key);
     };
-    let global = js_sys::global();
+    let global = super::global_this();
     let reflect = Reflect::get(&global, &JsValue::from_str("Reflect"))?;
     let get_fn = Reflect::get(&reflect, &JsValue::from_str("get"))?;
     let get_fn: Function = get_fn.dyn_into()?;

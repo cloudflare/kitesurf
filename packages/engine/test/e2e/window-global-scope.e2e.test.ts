@@ -217,6 +217,29 @@ test("CDP input and history survive a page overwriting the event globals", async
   expect(value).toBe("hi");
 });
 
+test("an inserted script reads the page's global screen and navigator", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const result = await page.evaluate(() => {
+    const script = document.createElement("script");
+    script.textContent = `window.__windGlobals = JSON.stringify({
+      orientation: typeof screen.orientation,
+      listener: typeof screen.orientation.addEventListener,
+      same: screen === globalThis.screen,
+      windowSame: window === globalThis.window,
+      navigatorSame: navigator === globalThis.navigator,
+    });`;
+    document.body.appendChild(script);
+    return JSON.parse(String(Reflect.get(globalThis, "__windGlobals")));
+  });
+  expect(result).toEqual({
+    orientation: "object",
+    listener: "function",
+    same: true,
+    windowSame: true,
+    navigatorSame: true,
+  });
+});
+
 test("a write to a shim-owned window getter still lands", async ({ page }) => {
   await setContent(
     page,

@@ -165,7 +165,7 @@ fn well_known_symbol(raw: u32) -> Option<JsValue> {
 }
 
 fn fresh_v8_symbol(description: &str) -> JsValue {
-    let ctor = Reflect::get(&js_sys::global(), &JsValue::from_str("Symbol"))
+    let ctor = Reflect::get(&super::global_this(), &JsValue::from_str("Symbol"))
         .ok()
         .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
     if let Some(ctor) = ctor {
@@ -658,7 +658,7 @@ fn v8_intrinsic_constructor(vm: &Vm, value: Value) -> Option<JsValue> {
         return None;
     }
     let name = vm.atoms.resolve(native.name)?;
-    let candidate = Reflect::get(&js_sys::global(), &JsValue::from_str(name)).ok()?;
+    let candidate = Reflect::get(&super::global_this(), &JsValue::from_str(name)).ok()?;
     candidate.is_function().then_some(candidate)
 }
 

@@ -46,7 +46,7 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
     } else {
         Realm::new_unshared().map_err(|error| RuntimeError::from_js(&error, None, None))?
     };
-    let backend = V8Host::new(frame.unwrap_or_else(|| js_sys::global().into()));
+    let backend = V8Host::new(frame.unwrap_or_else(super::global_this));
     let shared = backend.shared().clone();
     let mut host = WindBridgeHost::new(backend);
     let handle = shared.borrow().global_handle;
