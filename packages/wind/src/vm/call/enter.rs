@@ -177,6 +177,9 @@ fn push_apply_fast(
         return None;
     }
     let target = target_cached(vm, target_id, target_index, chunk)?;
+    if target.entry.has(Entry::ASYNC_SYNC) {
+        return None;
+    }
     let this = if argc == 0 {
         Value::UNDEFINED
     } else {
