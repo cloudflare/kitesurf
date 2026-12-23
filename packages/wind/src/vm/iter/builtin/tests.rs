@@ -418,3 +418,215 @@ fn a_map_pair_loop_creates_no_objects() {
     let known = engine.realm().vm.array_iteration;
     assert_eq!(known.map(|(.., flags)| flags & MAP_INTACT != 0), Some(true));
 }
+
+#[test]
+fn packed_array_steps_cover_all_representations_and_empty() {
+    let script = r#"
+(() => {
+  const out = [];
+  for (const x of [1, 2, 3]) out.push(x);
+  for (const x of [1.5, -0, 2.5]) out.push(Object.is(x, -0) ? "-0" : x);
+  for (const x of ["a", null, undefined, true]) out.push(String(x));
+  let emptyCount = 0;
+  for (const x of []) emptyCount++;
+  const [e0, e1] = [];
+  const [s0, s1, s2] = [7];
+  const tagged = [10, 20];
+  tagged.extra = 99;
+  const tagOut = [];
+  for (const x of tagged) tagOut.push(x);
+  return [
+    out.join(","),
+    emptyCount,
+    `${e0},${e1}`,
+    `${s0},${s1},${s2}`,
+    tagOut.join(","),
+  ].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("packed representations"),
+        "1,2,3,1.5,-0,2.5,a,null,undefined,true|0|undefined,undefined|7,undefined,undefined|10,20"
+    );
+}
+
+#[test]
+fn array_for_of_follows_mutations_holes_and_getters() {
+    let script = r#"
+(() => {
+  const grow = [1, 2];
+  const growOut = [];
+  for (const x of grow) {
+    growOut.push(x);
+    if (x === 1) grow.push(3);
+  }
+  const shrink = [1, 2, 3, 4];
+  const shrinkOut = [];
+  for (const x of shrink) {
+    shrinkOut.push(x);
+    if (x === 2) shrink.length = 2;
+  }
+  const promote = [1, 2, 3];
+  const promoteOut = [];
+  for (const x of promote) {
+    promoteOut.push(x);
+    if (x === 1) promote[1] = 2.5;
+    if (x === 2.5) promote[2] = "z";
+  }
+  const hole = [1, 2, 3];
+  const holeOut = [];
+  Array.prototype[1] = "fromProto";
+  try {
+    for (const x of hole) {
+      holeOut.push(x);
+      if (x === 1) delete hole[1];
+    }
+  } finally {
+    delete Array.prototype[1];
+  }
+  const sparse = [1];
+  sparse[1500] = 2;
+  let sparseCount = 0;
+  let sparseDefined = 0;
+  for (const x of sparse) {
+    sparseCount++;
+    if (x !== undefined) sparseDefined += x;
+  }
+  const getterArr = [1, 2, 3];
+  let getterHits = 0;
+  const getterOut = [];
+  for (const x of getterArr) {
+    getterOut.push(x);
+    if (x === 1) {
+      Object.defineProperty(getterArr, 1, {
+        get() { getterHits++; return 20; },
+        configurable: true,
+      });
+    }
+  }
+  const dictArr = [4, 5];
+  Object.defineProperty(dictArr, "length", { writable: false });
+  const dictOut = [];
+  for (const x of dictArr) dictOut.push(x);
+  return [
+    growOut.join(","),
+    shrinkOut.join(","),
+    promoteOut.join(","),
+    holeOut.join(","),
+    `${sparseCount}:${sparseDefined}`,
+    `${getterOut.join(",")}:${getterHits}`,
+    dictOut.join(","),
+  ].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("mutations holes getters"),
+        "1,2,3|1,2|1,2.5,z|1,fromProto,3|1501:3|1,20,3:1|4,5"
+    );
+}
+
+#[test]
+fn array_for_of_mid_loop_prototype_changes_and_close() {
+    let script = r#"
+(() => {
+  const proto = Object.getPrototypeOf([][Symbol.iterator]());
+  const origNext = proto.next;
+  const log = [];
+  try {
+    for (const x of [1, 2, 3]) {
+      log.push(x);
+      if (x === 1) {
+        proto.next = () => ({ value: 99, done: true });
+        proto.return = () => { log.push("ret-break"); return { done: true }; };
+      }
+      if (x === 2) break;
+    }
+  } finally {
+    proto.next = origNext;
+    delete proto.return;
+  }
+  let throwClosed = 0;
+  let caught = "";
+  try {
+    for (const x of [1, 2, 3]) {
+      if (x === 1) {
+        proto.return = () => { throwClosed++; return { done: true }; };
+        throw new Error("body");
+      }
+    }
+  } catch (e) {
+    caught = e.message;
+  } finally {
+    delete proto.return;
+  }
+  let getterThrowClosed = 0;
+  let getterCaught = "";
+  const bad = [1, 2];
+  Object.defineProperty(bad, 1, {
+    get() { throw new Error("step"); },
+    configurable: true,
+  });
+  proto.return = () => { getterThrowClosed++; return { done: true }; };
+  try {
+    for (const x of bad) {}
+  } catch (e) {
+    getterCaught = e.message;
+  } finally {
+    delete proto.return;
+  }
+  function* gen() { yield 10; yield 20; }
+  const mixed = [];
+  for (const src of [
+    [1, 2],
+    gen(),
+    new Uint8Array([3, 4]),
+    new Map([["k", 5]]),
+    {
+      [Symbol.iterator]() {
+        let i = 0;
+        return {
+          next: () => (i < 2 ? { value: 6 + i++, done: false } : { done: true }),
+        };
+      },
+    },
+  ]) {
+    for (const v of src) mixed.push(Array.isArray(v) ? v.join(":") : v);
+  }
+  let nullErr = "";
+  try { for (const x of null) {} } catch (e) { nullErr = e.name; }
+  return [
+    log.join(","),
+    `${caught}:${throwClosed}`,
+    `${getterCaught}:${getterThrowClosed}`,
+    mixed.join(","),
+    nullErr,
+  ].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("mid-loop prototype changes"),
+        "1,2,ret-break|body:1|step:0|1,2,10,20,3,4,k:5,6,7|TypeError"
+    );
+}
+
+#[test]
+fn plain_array_for_of_creates_no_objects() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "const list = Array(1000).fill(1); let s = 0; \
+             function add() { for (const v of list) s += v }",
+        )
+        .expect("setup");
+    engine.eval_script("add()").expect("warm up");
+    let live = engine.realm().vm.heap.live_bytes();
+    engine.eval_script("add()").expect("loop");
+    let grown = engine.realm().vm.heap.live_bytes().saturating_sub(live);
+    assert!(grown < 1000 * 16, "{grown} bytes for 1000 steps");
+    assert_eq!(engine.eval_script("s").expect("sum"), "2000");
+    let known = engine.realm().vm.array_iteration;
+    assert_eq!(
+        known.map(|(.., flags)| flags & ARRAY_INTACT != 0),
+        Some(true)
+    );
+}
