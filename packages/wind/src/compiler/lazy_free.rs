@@ -63,19 +63,6 @@ impl FreeScanner<'_> {
         self.scopes.pop();
     }
 
-    fn pattern_atoms(&self, pat: PatId) -> FxHashSet<Atom> {
-        let mut out = FxHashSet::default();
-        if pat.is_none() {
-            return out;
-        }
-        let mut names = NameList::new();
-        pattern_names(self.arena, pat, &mut names);
-        for (atom, _) in names {
-            out.insert(atom);
-        }
-        out
-    }
-
     fn function_body(&mut self, func: &FunctionAst) {
         let arena = self.arena;
         let mut param_scope = FxHashSet::default();
@@ -140,7 +127,9 @@ impl AstVisitor for FreeScanner<'_> {
                     && *kind != VarKind::Var
                 {
                     for decl in arena.declarators(*decls) {
-                        for atom in self.pattern_atoms(decl.pat) {
+                        let mut names = NameList::new();
+                        pattern_names(arena, decl.pat, &mut names);
+                        for (atom, _) in names {
                             loop_scope.insert(atom);
                         }
                     }
@@ -163,7 +152,9 @@ impl AstVisitor for FreeScanner<'_> {
                     && *kind != VarKind::Var
                 {
                     for decl in arena.declarators(*decls) {
-                        for atom in self.pattern_atoms(decl.pat) {
+                        let mut names = NameList::new();
+                        pattern_names(arena, decl.pat, &mut names);
+                        for (atom, _) in names {
                             loop_scope.insert(atom);
                         }
                     }
@@ -213,7 +204,12 @@ impl AstVisitor for FreeScanner<'_> {
                 let (block, finalizer) = (*block, *finalizer);
                 self.visit_stmt(arena, block);
                 if let Some(clause) = handler {
-                    let scope = self.pattern_atoms(clause.param);
+                    let mut scope = FxHashSet::default();
+                    let mut names = NameList::new();
+                    pattern_names(arena, clause.param, &mut names);
+                    for (atom, _) in names {
+                        scope.insert(atom);
+                    }
                     let pushed = !scope.is_empty();
                     if pushed {
                         self.push_scope(scope);

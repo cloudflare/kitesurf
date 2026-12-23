@@ -5,9 +5,9 @@
 //! A pattern gives its names their values from left to right, so a default can safely read the
 //! names before it. Only names that something can read too early keep their checks.
 
-use super::{BodyScanner, LexDecl, RefTracker, expr_references_any};
+use super::{LexDecl, RefTracker, expr_references_any};
 use crate::atom::Atom;
-use crate::parser::ast::visit::AstVisitor;
+use crate::compiler::scope::analysis::visit_expr;
 use crate::parser::ast::*;
 
 /// Each name of a pattern with the position from which every reference finds its value.
@@ -131,15 +131,10 @@ impl Walk<'_> {
         }
         let end = self.arena.expr(value).span.end;
         let names = &mut self.ready[first..];
-        let mut scanner = BodyScanner::new(
-            self.arena,
-            RefTracker::new(names.iter().map(|&(atom, _)| atom)),
-            u32::MAX,
-            self.eval_atom,
-        );
-        scanner.visit_expr(self.arena, value);
+        let mut tracker = RefTracker::new(names.iter().map(|&(atom, _)| atom));
+        visit_expr(self.arena, value, self.eval_atom, &mut tracker);
         for (atom, position) in names {
-            if scanner.tracker.min_start(*atom) != u32::MAX {
+            if tracker.min_start(*atom) != u32::MAX {
                 *position = end;
             }
         }

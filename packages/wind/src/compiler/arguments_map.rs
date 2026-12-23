@@ -8,6 +8,8 @@
 use super::ParamPlan;
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
+use crate::compiler::scope::{NameList, pattern_names};
 use crate::parser::PError as JsError;
 use crate::parser::ast::visit::{
     AstVisitor, walk_class_element, walk_expr, walk_function, walk_prop, walk_prop_key, walk_stmt,
@@ -131,17 +133,8 @@ impl Scan<'_, '_> {
         self.params.contains(&atom)
     }
 
-    fn strip(&self, mut id: ExprId) -> ExprId {
-        loop {
-            match &self.arena.expr(id).kind {
-                ExprKind::Paren { inner } => id = *inner,
-                _ => return id,
-            }
-        }
-    }
-
     fn is_args(&self, id: ExprId) -> bool {
-        matches!(&self.arena.expr(self.strip(id)).kind,
+        matches!(&self.arena.expr(unwrap_paren(self.arena, id)).kind,
             ExprKind::Identifier(atom) if *atom == self.args_atom)
     }
 
@@ -158,28 +151,10 @@ impl Scan<'_, '_> {
     }
 
     fn note_pattern_names(&mut self, arena: &AstArena, id: PatId) {
-        if id.is_none() {
-            return;
-        }
-        match &arena.pat(id).kind {
-            PatKind::Ident(atom) => self.note_write(*atom),
-            PatKind::Default { pat, .. } | PatKind::Rest(pat) => {
-                self.note_pattern_names(arena, *pat);
-            }
-            PatKind::Array { elems } => {
-                for &elem in arena.pat_items(*elems) {
-                    self.note_pattern_names(arena, elem);
-                }
-            }
-            PatKind::Object { props } => {
-                for prop in arena.pat_props(*props) {
-                    match prop {
-                        PatProp::KeyValue { value, .. } => self.note_pattern_names(arena, *value),
-                        PatProp::Shorthand { name, .. } => self.note_write(*name),
-                        PatProp::Rest(inner) => self.note_pattern_names(arena, *inner),
-                    }
-                }
-            }
+        let mut names = NameList::new();
+        pattern_names(arena, id, &mut names);
+        for (atom, _) in names {
+            self.note_write(atom);
         }
     }
 
@@ -225,7 +200,7 @@ impl Scan<'_, '_> {
     }
 
     fn delete_target(&mut self, arena: &AstArena, id: ExprId) {
-        let id = self.strip(id);
+        let id = unwrap_paren(arena, id);
         match &arena.expr(id).kind {
             ExprKind::Identifier(atom) => {
                 if self.visible && *atom == self.args_atom {
@@ -249,7 +224,7 @@ impl Scan<'_, '_> {
     }
 
     fn safe_call(&mut self, arena: &AstArena, call: ExprId, callee: ExprId, args: Range) -> bool {
-        let callee = self.strip(callee);
+        let callee = unwrap_paren(arena, callee);
         let ExprKind::Member {
             object, property, ..
         } = &arena.expr(callee).kind

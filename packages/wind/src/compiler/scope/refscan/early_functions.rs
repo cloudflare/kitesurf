@@ -10,9 +10,11 @@ use std::collections::BinaryHeap;
 
 use rustc_hash::FxHashMap;
 
-use super::{BodyScanner, FoundNames, LexDecl, RefTracker};
+use super::{FoundNames, LexDecl, RefTracker};
 use crate::atom::Atom;
 use crate::compiler::scope::BindingKind;
+use crate::compiler::scope::analysis::BodyScanner;
+use crate::compiler::scope::visit_stmt;
 use crate::parser::ast::visit::AstVisitor;
 use crate::parser::ast::*;
 
@@ -36,21 +38,19 @@ pub(super) fn keep_checks(
     if functions.is_empty() {
         return;
     }
-    let mut first = BodyScanner::new(
-        arena,
-        RefTracker::new(functions.keys().copied()),
-        max_init,
-        eval_atom,
-    );
-    for &stmt in stmts {
-        if arena.stmt(stmt).span.start >= max_init {
-            break;
-        }
-        if function_name(stmt).is_none() {
-            first.visit_stmt(arena, stmt);
+    let mut tracker = RefTracker::new(functions.keys().copied());
+    {
+        let mut first = BodyScanner::new(&mut tracker, max_init, eval_atom);
+        for &stmt in stmts {
+            if arena.stmt(stmt).span.start >= max_init {
+                break;
+            }
+            if function_name(stmt).is_none() {
+                first.visit_stmt(arena, stmt);
+            }
         }
     }
-    let mut start_of = first.tracker;
+    let mut start_of = tracker;
     let mut waiting: BinaryHeap<_> = functions
         .keys()
         .map(|&name| Reverse((start_of.min_start(name), name.0)))
@@ -67,21 +67,24 @@ pub(super) fn keep_checks(
         .collect();
     let end = stmts.last().map_or(0, |&last| arena.stmt(last).span.end);
     let names = functions.keys().chain(lexical.keys());
-    let mut bodies = BodyScanner::new(
-        arena,
-        RefTracker::Found(FoundNames {
-            last: names.map(|&name| (name, 0)).collect(),
-            ..FoundNames::default()
-        }),
-        u32::MAX,
-        eval_atom,
-    );
+    let mut tracker = RefTracker::Found(FoundNames {
+        last: names.map(|&name| (name, 0)).collect(),
+        ..FoundNames::default()
+    });
     // The earliest one comes first, so no function needs a second look.
     while let Some(Reverse((start, name))) = waiting.pop() {
         let Some(&function) = functions.get(&Atom(name)) else {
             continue;
         };
-        for name in bodies.names_in(function) {
+        if let RefTracker::Found(found) = &mut tracker {
+            found.piece += 1;
+        }
+        visit_stmt(arena, function, eval_atom, &mut tracker);
+        let found = match &mut tracker {
+            RefTracker::Found(found) => std::mem::take(&mut found.found),
+            _ => Vec::new(),
+        };
+        for name in found {
             if functions.contains_key(&name) && start_of.min_start(name) > start {
                 start_of.note(name, start);
                 waiting.push(Reverse((start, name.0)));
@@ -92,20 +95,6 @@ pub(super) fn keep_checks(
                 decl.init_pos = end;
                 decl.needs_tdz = true;
             }
-        }
-    }
-}
-
-impl BodyScanner<'_, RefTracker> {
-    fn names_in(&mut self, function: StmtId) -> Vec<Atom> {
-        if let RefTracker::Found(names) = &mut self.tracker {
-            names.piece += 1;
-        }
-        let arena = self.arena;
-        self.visit_stmt(arena, function);
-        match &mut self.tracker {
-            RefTracker::Found(names) => std::mem::take(&mut names.found),
-            _ => Vec::new(),
         }
     }
 }

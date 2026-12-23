@@ -6,13 +6,15 @@
 //! else can reach them, so its own source shows every value they can hold.
 
 use core::cmp::Reverse;
+use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::{compound_binary, unwrap_paren};
-use crate::compiler::scope::{BindingKind, NameList, Visit, pattern_names, visit_expr, visit_function};
+use crate::compiler::scope::BindingKind;
+use crate::compiler::scope::analysis::{self, Facts};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::tuning;
@@ -38,21 +40,21 @@ pub(crate) enum Kind {
 }
 
 #[derive(Clone, Copy)]
-struct Fact {
-    kind: Kind,
+pub(crate) struct Fact {
+    pub(crate) kind: Kind,
     /// What the variable holds when the function starts.
     /// It counts for every read in front of `ready`.
-    entry: Kind,
-    ready: u32,
+    pub(crate) entry: Kind,
+    pub(crate) ready: u32,
 }
 
 impl Fact {
-    const VARIABLE: Self = Self {
+    pub(crate) const VARIABLE: Self = Self {
         kind: Kind::Int,
         entry: Kind::Plain,
         ready: u32::MAX,
     };
-    const PARAMETER: Self = Self {
+    pub(crate) const PARAMETER: Self = Self {
         entry: Kind::Any,
         ..Self::VARIABLE
     };
@@ -70,7 +72,6 @@ impl Fact {
 #[derive(Default)]
 pub(crate) struct LocalFacts {
     owner: Option<FnId>,
-    kinds: Option<FxHashMap<Atom, Fact>>,
     pub(super) open_handlers: u32,
 }
 
@@ -113,6 +114,41 @@ impl Compiler<'_> {
         self.ctx().locals.open_handlers > 0
     }
 
+    /// Returns the cached facts of function `id`, walking it when needed.
+    fn facts_for(&mut self, id: FnId, tracked: Option<&[(Atom, BindingKind)]>) -> Rc<Facts> {
+        if let Some(facts) = self.facts.get(&id)
+            && (tracked.is_none() || facts.uses.is_some())
+        {
+            return Rc::clone(facts);
+        }
+        let facts = Rc::new(self.build_facts(id, tracked));
+        self.facts.insert(id, Rc::clone(&facts));
+        facts
+    }
+
+    fn build_facts(&self, id: FnId, tracked: Option<&[(Atom, BindingKind)]>) -> Facts {
+        let arena = self.arena;
+        let mut facts =
+            analysis::function_facts(arena, id, self.atom_eval, self.atom_arguments, tracked);
+        if let Some(collector) = facts.collector.take() {
+            let kinds = if collector.has_with {
+                FxHashMap::default()
+            } else {
+                let mut table = collector.facts;
+                for atom in &collector.unknown {
+                    if let Some(fact) = table.get_mut(atom) {
+                        fact.kind = Kind::Any;
+                    }
+                }
+                let func = &arena.functions[id.0 as usize];
+                mark_ready(arena, arena.stmt_items(func.body), &mut table);
+                settle(arena, table, &collector.writes)
+            };
+            facts.kinds = Some(kinds);
+        }
+        facts
+    }
+
     /// Returns the smallest kind that is certain for the value of `expr`.
     /// Variables only have one in a function that keeps them private.
     pub(crate) fn expr_kind(&mut self, expr: ExprId) -> Kind {
@@ -126,15 +162,12 @@ impl Compiler<'_> {
         }
         // Looking at the whole function is not worth it for a value that no variable changes, such
         // as the result of a call.
-        if self.ctx().locals.kinds.is_none() {
-            if kind_of(arena, expr, &Read::Int, 0) == kind {
-                return kind;
-            }
-            let kinds = collect(arena, owner, self.atom_eval, self.atom_arguments);
-            self.ctx_mut().locals.kinds = Some(kinds);
+        if !self.facts.contains_key(&owner) && kind_of(arena, expr, &Read::Int, 0) == kind {
+            return kind;
         }
-        let read = match self.ctx().locals.kinds.as_ref() {
-            Some(facts) => Read::Facts(facts, Some(self)),
+        let facts = self.facts_for(owner, None);
+        let read = match facts.kinds.as_ref() {
+            Some(kinds) => Read::Facts(kinds, Some(self)),
             None => Read::Any,
         };
         kind_of(arena, expr, &read, 0)
@@ -187,8 +220,7 @@ impl Compiler<'_> {
         if !self.is_pure(expr)? {
             return Ok(false);
         }
-        let mut names = Vec::new();
-        visit_expr(self.arena, expr, self.atom_eval, Names(&mut names));
+        let names = analysis::names_in(self.arena, expr, self.atom_eval);
         let private = self.locals_are_private();
         Ok(names.iter().all(|&name| {
             private
@@ -200,72 +232,24 @@ impl Compiler<'_> {
 
     /// Moves the variables that run most often to the front. The first ones get the registers
     /// that every instruction can name, and the others need a copy for each use.
-    pub(crate) fn order_by_use(&self, id: FnId, variables: &mut [(Atom, BindingKind)]) {
+    pub(crate) fn order_by_use(&mut self, id: FnId, variables: &mut [(Atom, BindingKind)]) {
         // Only these names count, because the function can contain a whole library.
         // A weight for each name in there would take longer than compiling it.
-        let start = Uses {
-            weights: variables.iter().map(|&(atom, _)| (atom, 0)).collect(),
-            depth: 0,
+        let facts = self.facts_for(id, Some(&variables[..]));
+        let count = |atom: &Atom| {
+            facts
+                .uses
+                .as_ref()
+                .and_then(|uses| uses.get(atom))
+                .copied()
+                .unwrap_or(0)
         };
-        let uses = visit_function(self.arena, id, self.atom_eval, start);
-        let count = |atom: &Atom| uses.weights.get(atom).copied().unwrap_or(0);
         variables.sort_by_key(|(atom, _)| Reverse(count(atom)));
     }
 
     pub(crate) fn makes_closures(&self, expr: ExprId) -> bool {
-        visit_expr(self.arena, expr, self.atom_eval, Closures(false)).0
+        analysis::makes_closures(self.arena, expr, self.atom_eval)
     }
-}
-
-struct Uses {
-    weights: FxHashMap<Atom, u64>,
-    depth: u32,
-}
-
-impl Visit for Uses {
-    fn identifier(&mut self, atom: Atom, _: u32) {
-        if let Some(weight) = self.weights.get_mut(&atom) {
-            *weight += 1 << (3 * self.depth.min(8));
-        }
-    }
-
-    fn enter_loop(&mut self) {
-        self.depth += 1;
-    }
-
-    fn leave_loop(&mut self) {
-        self.depth -= 1;
-    }
-}
-
-struct Closures(bool);
-
-impl Visit for Closures {
-    fn closure(&mut self) {
-        self.0 = true;
-    }
-
-    fn eval_call(&mut self, _: u32) {
-        self.0 = true;
-    }
-}
-
-struct Names<'a>(&'a mut Vec<Atom>);
-
-impl Visit for Names<'_> {
-    fn identifier(&mut self, atom: Atom, _: u32) {
-        self.0.push(atom);
-    }
-}
-
-struct Collector {
-    facts: FxHashMap<Atom, Fact>,
-    /// Each assignment with the expression that has the assigned value. For `x += 1` and `x++`
-    /// that is the assignment itself.
-    writes: Vec<(Atom, ExprId)>,
-    unknown: Vec<Atom>,
-    has_with: bool,
-    eval_atom: Atom,
 }
 
 /// Where `kind_of` reads the kind of a variable. An enum keeps one copy of the recursive walk.
@@ -298,102 +282,6 @@ impl Read<'_, '_> {
         }
         fact.at(at)
     }
-}
-
-impl Collector {
-    fn unknown_pattern(&mut self, arena: &AstArena, pat: PatId) {
-        let mut names = NameList::new();
-        pattern_names(arena, pat, &mut names);
-        for (atom, _) in names {
-            self.facts.entry(atom).or_insert(Fact::VARIABLE);
-            self.unknown.push(atom);
-        }
-    }
-
-    fn unknown_targets(&mut self, arena: &AstArena, target: ExprId) {
-        visit_expr(arena, target, self.eval_atom, Names(&mut self.unknown));
-    }
-}
-
-impl Visit for Collector {
-    fn declarator(&mut self, arena: &AstArena, kind: VarKind, decl: &VarDeclarator) {
-        let PatKind::Ident(atom) = arena.pat(decl.pat).kind else {
-            return self.unknown_pattern(arena, decl.pat);
-        };
-        let fact = self.facts.entry(atom).or_insert(Fact::VARIABLE);
-        if !decl.init.is_none() {
-            self.writes.push((atom, decl.init));
-        } else if kind != VarKind::Var {
-            fact.kind = fact.kind.max(Kind::Plain);
-        }
-    }
-
-    fn loop_head(&mut self, arena: &AstArena, head: &ForHead) {
-        match head {
-            ForHead::Var(_, decls) => {
-                for decl in arena.declarators(*decls) {
-                    self.unknown_pattern(arena, decl.pat);
-                }
-            }
-            ForHead::Expr(target) => self.unknown_targets(arena, *target),
-        }
-    }
-
-    fn catch_param(&mut self, arena: &AstArena, param: PatId) {
-        self.unknown_pattern(arena, param);
-    }
-
-    fn with_statement(&mut self) {
-        self.has_with = true;
-    }
-
-    fn expr(&mut self, arena: &AstArena, id: ExprId) {
-        let (target, value) = match arena.expr(id).kind {
-            ExprKind::Assign { op, target, value } => match compound_binary(op) {
-                Some(_) => (target, id),
-                None => (target, value),
-            },
-            ExprKind::Update { arg, .. } => (arg, id),
-            _ => return,
-        };
-        let target = unwrap_paren(arena, target);
-        match arena.expr(target).kind {
-            ExprKind::Identifier(atom) => self.writes.push((atom, value)),
-            ExprKind::Array { .. } | ExprKind::Object { .. } => self.unknown_targets(arena, target),
-            _ => {}
-        }
-    }
-}
-
-fn collect(arena: &AstArena, id: FnId, eval_atom: Atom, arguments: Atom) -> FxHashMap<Atom, Fact> {
-    let func = &arena.functions[id.0 as usize];
-    let mut found = Collector {
-        facts: FxHashMap::default(),
-        writes: Vec::new(),
-        unknown: vec![arguments],
-        has_with: false,
-        eval_atom,
-    };
-    for &param in arena.pat_items(func.params) {
-        match arena.pat(param).kind {
-            PatKind::Ident(atom) => {
-                found.facts.insert(atom, Fact::PARAMETER);
-            }
-            _ => found.unknown_pattern(arena, param),
-        }
-    }
-    let mut found = visit_function(arena, id, eval_atom, found);
-    // Inside `with`, a name can belong to the object instead.
-    if found.has_with {
-        return FxHashMap::default();
-    }
-    for atom in &found.unknown {
-        if let Some(fact) = found.facts.get_mut(atom) {
-            fact.kind = Kind::Any;
-        }
-    }
-    mark_ready(arena, arena.stmt_items(func.body), &mut found.facts);
-    settle(arena, found.facts, &found.writes)
 }
 
 /// Starts from the smallest kind and raises it until every assignment agrees. Stopping earlier

@@ -18,15 +18,17 @@ use crate::parser::ast::visit::{AstVisitor, walk_stmt};
 use crate::parser::ast::*;
 
 mod early_reads;
+pub(crate) mod analysis;
 mod refscan;
 pub(crate) mod small_collections;
 
 pub(crate) use small_collections::UpvalueCache;
 
+pub(crate) use analysis::visit_stmt;
 pub(crate) use early_reads::{TRACKED, early_reads};
 pub(crate) use refscan::{
-    Visit, analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
-    expr_references_any, reads_class_name_early, visit_expr, visit_function,
+    analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
+    expr_references_any, reads_class_name_early,
 };
 
 /// Bound name with its source span.
@@ -317,11 +319,26 @@ pub(crate) fn declare_param_names(
     }
 }
 
-/// Collects direct block-level lexical declarations.
-pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexDecls {
-    let mut out = LexDecls::new();
+/// One direct lexical declaration in a statement list.
+struct DirectDecl {
+    atom: Atom,
+    kind: BindingKind,
+    init_pos: u32,
+    stmt: StmtId,
+}
+
+/// Walks the direct lexical declarations of a statement list.
+fn scan_direct_decls(
+    arena: &AstArena,
+    stmts: &[StmtId],
+    include_functions: bool,
+    mut visit: impl FnMut(DirectDecl),
+) {
     let mut names = NameList::new();
     for &stmt_id in stmts {
+        if stmt_id.is_none() {
+            continue;
+        }
         let stmt = arena.stmt(stmt_id);
         match &stmt.kind {
             StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
@@ -338,25 +355,49 @@ pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexD
                     names.clear();
                     pattern_names(arena, decl.pat, &mut names);
                     for &(atom, _) in &names {
-                        push_lex(&mut out, atom, binding_kind, init_pos);
+                        visit(DirectDecl {
+                            atom,
+                            kind: binding_kind,
+                            init_pos,
+                            stmt: stmt_id,
+                        });
                     }
                 }
             }
             StmtKind::ClassDecl { class } => {
                 let node = &arena.classes[class.0 as usize];
                 if let Some(atom) = node.name {
-                    push_lex(&mut out, atom, BindingKind::Class, node.span.end);
+                    let init_pos = node.span.end;
+                    visit(DirectDecl {
+                        atom,
+                        kind: BindingKind::Class,
+                        init_pos,
+                        stmt: stmt_id,
+                    });
                 }
             }
-            StmtKind::FunctionDecl { func } => {
+            StmtKind::FunctionDecl { func } if include_functions => {
                 let node = &arena.functions[func.0 as usize];
                 if let Some(atom) = node.name {
-                    push_lex(&mut out, atom, BindingKind::Function, 0);
+                    visit(DirectDecl {
+                        atom,
+                        kind: BindingKind::Function,
+                        init_pos: 0,
+                        stmt: stmt_id,
+                    });
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Collects direct block-level lexical declarations.
+pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexDecls {
+    let mut out = LexDecls::new();
+    scan_direct_decls(arena, stmts, true, |decl| {
+        push_lex(&mut out, decl.atom, decl.kind, decl.init_pos);
+    });
     out
 }
 
@@ -375,32 +416,9 @@ fn collect_lexical_blockers(
     include_functions: bool,
     out: &mut SmallVec<[(Atom, StmtId); 8]>,
 ) {
-    let mut names = NameList::new();
-    for &stmt_id in stmts {
-        if stmt_id.is_none() {
-            continue;
-        }
-        let stmt = arena.stmt(stmt_id);
-        match &stmt.kind {
-            StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
-                decl_names(arena, *decls, &mut names);
-                for &(atom, _) in &names {
-                    out.push((atom, stmt_id));
-                }
-            }
-            StmtKind::ClassDecl { class } => {
-                if let Some(atom) = arena.classes[class.0 as usize].name {
-                    out.push((atom, stmt_id));
-                }
-            }
-            StmtKind::FunctionDecl { func } if include_functions => {
-                if let Some(atom) = arena.functions[func.0 as usize].name {
-                    out.push((atom, stmt_id));
-                }
-            }
-            _ => {}
-        }
-    }
+    scan_direct_decls(arena, stmts, include_functions, |decl| {
+        out.push((decl.atom, decl.stmt));
+    });
 }
 
 struct AnnexBWalker<'a> {

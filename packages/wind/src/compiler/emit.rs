@@ -7,12 +7,15 @@
 //! `CallMethodIc` window `[dst, receiver, args..]` at `a` (`b=argc`, `c=ic`); `Ext` is two
 //! words (`encode_abx(Ext, op, arg0)` + payload); jumps are relative to the next instruction.
 
+use std::rc::Rc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
+use crate::compiler::scope::analysis::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
@@ -20,7 +23,7 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
-use crate::parser::ast::{AstArena, ExprId, PropKey, Range, StringPool};
+use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
@@ -258,6 +261,8 @@ pub(crate) struct Compiler<'a> {
     pub(crate) proposals: bool,
     pub(crate) lazy_plan: Option<Box<(usize, crate::compiler::lazy_store::LazyPlan)>>,
     pub(crate) pending_lazy_plan: Option<Box<crate::compiler::lazy_store::LazyPlan>>,
+    /// Facts about each function, computed at most once per source.
+    pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -303,6 +308,7 @@ impl<'a> Compiler<'a> {
             proposals: false,
             lazy_plan: None,
             pending_lazy_plan: None,
+            facts: FxHashMap::default(),
         }
     }
 
