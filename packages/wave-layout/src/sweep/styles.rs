@@ -195,7 +195,6 @@ pub(super) fn is_special(el: &ElementData) -> bool {
                 | "fieldset"
                 | "optgroup"
                 | "option"
-                | "slot"
                 | "rt"
                 | "rp"
         )
