@@ -118,7 +118,8 @@ impl Records {
             *live.entry(key(block)).or_default() += 1;
             if block.flags & RECORD_ISLAND != 0 {
                 let root = old.box_id(block.node);
-                hidden += root.map_or(0, |id| boxes_below(old.boxes, id));
+                // The live box itself has the record.
+                hidden += root.map_or(0, |id| boxes_below(old.boxes, id) - 1);
             }
         }
         let mut kinds: BTreeMap<String, Repeats> = BTreeMap::new();
