@@ -209,7 +209,8 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     }
 }
 
-/// The face's own glyph box at `font_size_px`, relative to a glyph origin with y up.
+/// The face's own glyph box at `font_size_px` and one em around it, relative to a glyph origin
+/// with y up. Bold and variable outlines pass the box, and a bitmap font can leave it empty.
 fn face_ink_bounds(doc: &WaveDoc, font_id: FontId, font_size_px: f32) -> Option<[f32; 4]> {
     use skrifa::raw::{FontRef, TableProvider};
     let (blob, face_index) = doc.text.fonts.font_blob(font_id)?;
@@ -220,11 +221,12 @@ fn face_ink_bounds(doc: &WaveDoc, font_id: FontId, font_size_px: f32) -> Option<
         return None;
     }
     let scale = font_size_px / upem;
+    let em = font_size_px.abs();
     Some([
-        f32::from(head.x_min()) * scale,
-        f32::from(head.y_min()) * scale,
-        f32::from(head.x_max()) * scale,
-        f32::from(head.y_max()) * scale,
+        f32::from(head.x_min()) * scale - em,
+        f32::from(head.y_min()) * scale - em,
+        f32::from(head.x_max()) * scale + em,
+        f32::from(head.y_max()) * scale + em,
     ])
 }
 
