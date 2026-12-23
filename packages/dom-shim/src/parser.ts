@@ -1489,6 +1489,7 @@ function makeXmlParseErrorDocument(mime: string, baseUrl: string): ParsedDocumen
 function parseXmlWithCore(input: string, mime: string, baseUrl: string): ParsedDocument {
   const parsed = coreXmlParser?.(xmlTextEncoder.encode(input), "utf-8", baseUrl);
   if (!parsed) return makeXmlParseErrorDocument(mime, baseUrl);
+  // intoHandle() consumes the XmlDocument wrapper, so every other member is read first.
   const name = parsed.doctypeName;
   const doctype =
     name === undefined
@@ -1498,14 +1499,9 @@ function parseXmlWithCore(input: string, mime: string, baseUrl: string): ParsedD
           publicId: parsed.doctypePublicId,
           systemId: parsed.doctypeSystemId,
         };
-  return xmlDocumentFromHandle(
-    parsed.intoHandle(),
-    baseUrl,
-    mime,
-    parsed.encoding,
-    doctype,
-    parsed.exactNames,
-  );
+  const encoding = parsed.encoding;
+  const exactNames = parsed.exactNames;
+  return xmlDocumentFromHandle(parsed.intoHandle(), baseUrl, mime, encoding, doctype, exactNames);
 }
 
 function parseDocument(input: string, type: unknown): ParsedDocument {

@@ -4,7 +4,7 @@
 
 import { dispatchTrustedEvent } from "../events/dispatch.js";
 import { KsEvent } from "../events/event.js";
-import { isFocusable } from "../focus-management.js";
+import { isFocusable, parseTabIndexAttribute } from "../focus-management.js";
 import type { NodeBase } from "../node-base.js";
 import { registerDocumentResetHook } from "../state.js";
 import { attributeChangeSteps, focusElementDirect, type Element } from "./element.js";
@@ -76,9 +76,12 @@ function stateOf(dialog: object): DialogState {
 function focusInsideDialog(dialog: DialogElement): void {
   let target: Element | null = null;
   try {
-    const focusables = Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) =>
-      isFocusable(el),
-    );
+    // A negative tabindex keeps a control out of the dialog's focus pick, even though the
+    // element is still a focusable area.
+    const focusables = Array.from(dialog.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => {
+      const tabIndex = parseTabIndexAttribute(el.getAttribute("tabindex"));
+      return isFocusable(el) && (tabIndex === null || tabIndex >= 0);
+    });
     target = focusables.find((el) => el.hasAttribute("autofocus")) ?? focusables[0] ?? null;
   } catch {
     // Page code can replace querySelectorAll or an attribute getter.

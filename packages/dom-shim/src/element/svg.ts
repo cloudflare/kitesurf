@@ -206,6 +206,248 @@ const SVG_GEOMETRY_LOCALS = new Set([
 // An HTML element named path must not receive the SVG geometry API.
 const isSvgNsElement = (el: Element): boolean => String(el?.namespaceURI || "") === SVG_NS;
 
+const PATH_TOKEN_RE = /[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g;
+const PATH_ARITY: Readonly<Record<string, number>> = {
+  M: 2,
+  m: 2,
+  L: 2,
+  l: 2,
+  T: 2,
+  t: 2,
+  H: 1,
+  h: 1,
+  V: 1,
+  v: 1,
+  C: 6,
+  c: 6,
+  S: 4,
+  s: 4,
+  Q: 4,
+  q: 4,
+  A: 7,
+  a: 7,
+  Z: 0,
+  z: 0,
+};
+const CURVE_STEPS = 16;
+
+type PathPoint = [number, number];
+
+// Length of the flattened curve through points, each consecutive pair a line.
+function polylineOf(points: readonly PathPoint[]): number {
+  let total = 0;
+  let prev = points[0];
+  for (let i = 1; i < points.length; i++) {
+    const cur = points[i];
+    if (prev === undefined || cur === undefined) break;
+    total += Math.hypot(cur[0] - prev[0], cur[1] - prev[1]);
+    prev = cur;
+  }
+  return total;
+}
+
+function cubicLength(p0: PathPoint, p1: PathPoint, p2: PathPoint, p3: PathPoint): number {
+  const points: PathPoint[] = [];
+  for (let i = 0; i <= CURVE_STEPS; i++) {
+    const t = i / CURVE_STEPS;
+    const u = 1 - t;
+    const a = u * u * u;
+    const b = 3 * u * u * t;
+    const c = 3 * u * t * t;
+    const d = t * t * t;
+    points.push([
+      a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+      a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+    ]);
+  }
+  return polylineOf(points);
+}
+
+// SVG 2 arc: endpoint parameterization to centre parameterization, sampled along the sweep.
+function arcLength(
+  p0: PathPoint,
+  rx: number,
+  ry: number,
+  rotation: number,
+  large: number,
+  sweep: number,
+  p1: PathPoint,
+): number {
+  let radiusX = Math.abs(rx);
+  let radiusY = Math.abs(ry);
+  if (radiusX === 0 || radiusY === 0) return Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+  const phi = (rotation * Math.PI) / 180;
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+  const dx = (p0[0] - p1[0]) / 2;
+  const dy = (p0[1] - p1[1]) / 2;
+  const x1 = cosPhi * dx + sinPhi * dy;
+  const y1 = -sinPhi * dx + cosPhi * dy;
+  const lambda = (x1 * x1) / (radiusX * radiusX) + (y1 * y1) / (radiusY * radiusY);
+  if (lambda > 1) {
+    const scale = Math.sqrt(lambda);
+    radiusX *= scale;
+    radiusY *= scale;
+  }
+  const num =
+    radiusX * radiusX * radiusY * radiusY -
+    radiusX * radiusX * y1 * y1 -
+    radiusY * radiusY * x1 * x1;
+  const den = radiusX * radiusX * y1 * y1 + radiusY * radiusY * x1 * x1;
+  const factor = (large === sweep ? -1 : 1) * Math.sqrt(Math.max(0, num / den));
+  const cx1 = (factor * radiusX * y1) / radiusY;
+  const cy1 = (-factor * radiusY * x1) / radiusX;
+  const cx = cosPhi * cx1 - sinPhi * cy1 + (p0[0] + p1[0]) / 2;
+  const cy = sinPhi * cx1 + cosPhi * cy1 + (p0[1] + p1[1]) / 2;
+  const angle = (ux: number, uy: number, vx: number, vy: number): number => {
+    const sign = ux * vy - uy * vx < 0 ? -1 : 1;
+    const dot = (ux * vx + uy * vy) / (Math.hypot(ux, uy) * Math.hypot(vx, vy));
+    return sign * Math.acos(Math.min(1, Math.max(-1, dot)));
+  };
+  const startAngle = angle(1, 0, (x1 - cx1) / radiusX, (y1 - cy1) / radiusY);
+  const delta = angle(
+    (x1 - cx1) / radiusX,
+    (y1 - cy1) / radiusY,
+    (-x1 - cx1) / radiusX,
+    (-y1 - cy1) / radiusY,
+  );
+  const sweepAngle =
+    sweep === 0 && delta > 0
+      ? delta - 2 * Math.PI
+      : sweep === 1 && delta < 0
+        ? delta + 2 * Math.PI
+        : delta;
+  const points: PathPoint[] = [];
+  for (let i = 0; i <= CURVE_STEPS; i++) {
+    const t = startAngle + (sweepAngle * i) / CURVE_STEPS;
+    const px = radiusX * Math.cos(t);
+    const py = radiusY * Math.sin(t);
+    points.push([cosPhi * px - sinPhi * py + cx, sinPhi * px + cosPhi * py + cy]);
+  }
+  return polylineOf(points);
+}
+
+// The length of an SVG path data string, with curves and arcs flattened.
+function pathDataLength(d: string): number {
+  const tokens = d.match(PATH_TOKEN_RE) ?? [];
+  let total = 0;
+  let index = 0;
+  let command = "";
+  let x = 0;
+  let y = 0;
+  let startX = 0;
+  let startY = 0;
+  let lastControlX = 0;
+  let lastControlY = 0;
+  let lastWasCubic = false;
+  let lastWasQuad = false;
+  const number = (): number => {
+    const value = Number(tokens[index++] ?? "");
+    return Number.isFinite(value) ? value : 0;
+  };
+  while (index < tokens.length) {
+    const next = tokens[index] ?? "";
+    if (PATH_ARITY[next] !== undefined) {
+      command = next;
+      index++;
+    } else if (command === "") {
+      index++;
+      continue;
+    }
+    if (command === "Z" || command === "z") {
+      total += Math.hypot(startX - x, startY - y);
+      x = startX;
+      y = startY;
+      lastWasCubic = false;
+      lastWasQuad = false;
+      command = "";
+      continue;
+    }
+    const relative = command === command.toLowerCase();
+    const upper = command.toUpperCase();
+    if (upper === "M") {
+      const nx = number() + (relative ? x : 0);
+      const ny = number() + (relative ? y : 0);
+      x = nx;
+      y = ny;
+      startX = x;
+      startY = y;
+      command = relative ? "l" : "L";
+      lastWasCubic = false;
+      lastWasQuad = false;
+    } else if (upper === "L") {
+      const nx = number() + (relative ? x : 0);
+      const ny = number() + (relative ? y : 0);
+      total += Math.hypot(nx - x, ny - y);
+      x = nx;
+      y = ny;
+      lastWasCubic = false;
+      lastWasQuad = false;
+    } else if (upper === "H") {
+      const nx = number() + (relative ? x : 0);
+      total += Math.abs(nx - x);
+      x = nx;
+      lastWasCubic = false;
+      lastWasQuad = false;
+    } else if (upper === "V") {
+      const ny = number() + (relative ? y : 0);
+      total += Math.abs(ny - y);
+      y = ny;
+      lastWasCubic = false;
+      lastWasQuad = false;
+    } else if (upper === "C" || upper === "S") {
+      const cubic = upper === "C";
+      const x1 = cubic ? number() + (relative ? x : 0) : lastWasCubic ? 2 * x - lastControlX : x;
+      const y1 = cubic ? number() + (relative ? y : 0) : lastWasCubic ? 2 * y - lastControlY : y;
+      const x2 = number() + (relative ? x : 0);
+      const y2 = number() + (relative ? y : 0);
+      const nx = number() + (relative ? x : 0);
+      const ny = number() + (relative ? y : 0);
+      total += cubicLength([x, y], [x1, y1], [x2, y2], [nx, ny]);
+      lastControlX = x2;
+      lastControlY = y2;
+      x = nx;
+      y = ny;
+      lastWasCubic = true;
+      lastWasQuad = false;
+    } else if (upper === "Q" || upper === "T") {
+      const quad = upper === "Q";
+      const cx = quad ? number() + (relative ? x : 0) : lastWasQuad ? 2 * x - lastControlX : x;
+      const cy = quad ? number() + (relative ? y : 0) : lastWasQuad ? 2 * y - lastControlY : y;
+      const nx = number() + (relative ? x : 0);
+      const ny = number() + (relative ? y : 0);
+      total += cubicLength(
+        [x, y],
+        [x + (2 / 3) * (cx - x), y + (2 / 3) * (cy - y)],
+        [nx + (2 / 3) * (cx - nx), ny + (2 / 3) * (cy - ny)],
+        [nx, ny],
+      );
+      lastControlX = cx;
+      lastControlY = cy;
+      x = nx;
+      y = ny;
+      lastWasQuad = true;
+      lastWasCubic = false;
+    } else if (upper === "A") {
+      const rx = number();
+      const ry = number();
+      const rotation = number();
+      const large = number() === 0 ? 0 : 1;
+      const sweep = number() === 0 ? 0 : 1;
+      const nx = number() + (relative ? x : 0);
+      const ny = number() + (relative ? y : 0);
+      total += arcLength([x, y], rx, ry, rotation, large, sweep, [nx, ny]);
+      x = nx;
+      y = ny;
+      lastWasCubic = false;
+      lastWasQuad = false;
+    } else {
+      index++;
+    }
+  }
+  return total;
+}
+
 // SVGGeometryElement keeps the receiver checks the old Element-wide method had, so an
 // element reached through a borrowed prototype still throws.
 Object.defineProperty(svgClass("SVGGeometryElement").prototype, "getTotalLength", {
@@ -271,6 +513,8 @@ Object.defineProperty(svgClass("SVGGeometryElement").prototype, "getTotalLength"
         return polylineLength(points(), false);
       case "polygon":
         return polylineLength(points(), true);
+      case "path":
+        return pathDataLength(String(this.getAttribute("d") || ""));
       default:
         return 0;
     }

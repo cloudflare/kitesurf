@@ -1987,7 +1987,7 @@ export function resetSelectionCompatState(): void {
   for (const handle of pendingSelectionChange.values()) clearTimeout(handle);
   pendingSelectionChange.clear();
 
-  selectionImpl?._resetCompatState();
+  if (selectionImpl !== null) selectionCompatResetters.get(selectionImpl)?.();
 }
 
 registerDocumentResetHook(resetSelectionCompatState);
@@ -2015,8 +2015,12 @@ export function handleDocumentOpenForSelection(
     }
   }
 
-  selection._resetCompatState();
+  selectionCompatResetters.get(selection)?.();
 }
+
+// A selection's compat state is reset from module code, so the resetter is registered per
+// instance instead of exposing a method on Selection.prototype.
+const selectionCompatResetters = new WeakMap<object, () => void>();
 
 class SelectionImpl implements Idl.Selection {
   #range: RangeImpl | null = null;
@@ -2046,6 +2050,7 @@ class SelectionImpl implements Idl.Selection {
       composedSel: true,
     };
     liveRanges.add(this.#composed);
+    selectionCompatResetters.set(this, () => this.#resetCompatState());
   }
 
   #live() {
@@ -2111,7 +2116,7 @@ class SelectionImpl implements Idl.Selection {
     this.#visualHint = null;
   }
 
-  _resetCompatState(): void {
+  #resetCompatState(): void {
     this.#direction = "none";
     this.#clearVisualHint();
   }

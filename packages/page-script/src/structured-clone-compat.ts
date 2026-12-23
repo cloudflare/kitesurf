@@ -177,6 +177,13 @@ function isNativeCloneValue(node: object, state: CloneState): boolean {
   return native;
 }
 
+// A WebIDL platform object without serialization steps is not cloneable. Its prototype carries
+// the interface's Symbol.toStringTag, so it does not read as a plain object.
+// https://html.spec.whatwg.org/#structuredserializeinternal
+function isPlatformObject(node: object): boolean {
+  return Object.prototype.toString.call(node) !== "[object Object]";
+}
+
 function isDomNodeValue(node: object, hooks: StructuredCloneHooks | undefined): boolean {
   if (hooks?.isDomNode !== undefined) {
     return hooks.isDomNode(node) && typeof Reflect.get(node, "nodeType") === "number";
@@ -509,24 +516,6 @@ function encodeGraph(root: unknown, state: CloneState): unknown {
       pushRecord(value, copy);
       return copy;
     }
-    if (value instanceof Map) {
-      const copy = new Map<unknown, unknown>();
-      memo.set(value, copy);
-      stack.push({
-        kind: "map",
-        target: copy,
-        entries: [...value],
-        index: 0,
-        keyDone: false,
-      });
-      return copy;
-    }
-    if (value instanceof Set) {
-      const copy = new Set<unknown>();
-      memo.set(value, copy);
-      stack.push({ kind: "set", target: copy, items: [...value], index: 0 });
-      return copy;
-    }
     if (isPlainRecord(value) || isBridgedRecord(value, state)) {
       const copy: Record<string, unknown> = {};
       memo.set(value, copy);
@@ -549,7 +538,32 @@ function encodeGraph(root: unknown, state: CloneState): unknown {
       });
       return record;
     }
+    // A value bridged in from the host realm (a native builtin or engine object) goes to the
+    // native clone as it is: the native clone throws DataCloneError for what it cannot take,
+    // instead of a copy that silently loses the object's kind or its entries.
+    if (state.bridgedActive && state.hooks?.isBridged?.(value) === true) return value;
+    if (value instanceof Map) {
+      const copy = new Map<unknown, unknown>();
+      memo.set(value, copy);
+      stack.push({
+        kind: "map",
+        target: copy,
+        entries: [...value],
+        index: 0,
+        keyDone: false,
+      });
+      return copy;
+    }
+    if (value instanceof Set) {
+      const copy = new Set<unknown>();
+      memo.set(value, copy);
+      stack.push({ kind: "set", target: copy, items: [...value], index: 0 });
+      return copy;
+    }
     if (isNativeCloneValue(value, state)) return value;
+    if (isPlatformObject(value)) {
+      throw domException(state.target, "The object could not be cloned.", "DataCloneError");
+    }
     const copy: Record<string, unknown> = {};
     memo.set(value, copy);
     pushRecord(value, copy);

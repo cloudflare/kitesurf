@@ -2958,7 +2958,9 @@ type SharedDocumentMember =
   | "dir";
 
 function getDocumentBody(doc: DocumentImpl | DetachedDocument): Element | null {
-  if (doc instanceof DocumentImpl) {
+  // NodeBase's inherited Symbol.hasInstance accepts any object with a numeric nodeType, so
+  // both document classes match each other; the live prototype is the only reliable test.
+  if (DocumentImpl.prototype.isPrototypeOf(doc)) {
     const el = elementFor(dom.querySelector("body"));
     if (isHtmlTag(el, "body")) return el;
   }
