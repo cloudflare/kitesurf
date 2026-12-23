@@ -20,8 +20,8 @@ use super::flow::{
 use super::island::{Islands, Reason};
 use super::lines::AtomicRange;
 use super::record::{
-    BlockRecord, Chunks, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED,
-    RECORD_FLOATS_IN, RECORD_THROUGH,
+    BlockRecord, Chunks, CounterPiece, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD,
+    RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
@@ -68,6 +68,7 @@ pub(super) struct Records {
     pub(super) captions: rustc_hash::FxHashMap<u32, f32>,
     /// Used borders of collapsed tables and their cells, keyed by record.
     pub(super) borders: rustc_hash::FxHashMap<u32, PhysicalEdges>,
+    pub(super) counter_pieces: Vec<CounterPiece>,
     pub(super) stats: nested::Stats,
 }
 

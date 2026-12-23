@@ -61,6 +61,14 @@ pub(super) struct BlockRecord {
     pub(super) key: [u32; 2],
 }
 
+/// Generated text of a pseudo element that read a counter, as the sweep last made it.
+#[derive(Clone, Debug)]
+pub(super) struct CounterPiece {
+    pub(super) node: NodeId,
+    pub(super) before: bool,
+    pub(super) text: String,
+}
+
 /// Lines of one block. The text starts at `first`, and ends at the next block or with the parent.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ParagraphRecord {

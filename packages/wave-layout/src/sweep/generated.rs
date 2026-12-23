@@ -107,6 +107,7 @@ pub(crate) enum Marker {
 pub(crate) struct PseudoOut {
     pub(crate) content: Pseudo,
     pub(crate) marker: Marker,
+    pub(crate) reads_counter: bool,
 }
 
 impl PseudoOut {
@@ -114,6 +115,7 @@ impl PseudoOut {
         Self {
             content: Pseudo::Nothing,
             marker: Marker::Nothing,
+            reads_counter: false,
         }
     }
 }
@@ -152,6 +154,7 @@ pub(crate) struct Walker<'a> {
     quote_depth: u32,
     styles: Vec<BoxStyle>,
     frames: Vec<SummaryFrame>,
+    reads_counter: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -166,6 +169,7 @@ impl<'a> Walker<'a> {
             quote_depth: 0,
             styles: Vec::new(),
             frames: Vec::new(),
+            reads_counter: false,
         }
     }
 
@@ -417,10 +421,13 @@ impl<'a> Walker<'a> {
             return PseudoOut {
                 content: Pseudo::Refuse(Refusal::ContentImage),
                 marker: Marker::Nothing,
+                reads_counter: false,
             };
         }
         let start = out.len();
+        self.reads_counter = false;
         let has_content = self.eval_content(&style, &quotes, scope, out);
+        let reads_counter = self.reads_counter;
         let text = Text {
             start: start as u32,
             end: out.len() as u32,
@@ -446,7 +453,11 @@ impl<'a> Walker<'a> {
             Marker::Nothing
         };
         self.counters.exit_pseudo();
-        PseudoOut { content, marker }
+        PseudoOut {
+            content,
+            marker,
+            reads_counter,
+        }
     }
 
     fn pseudo_marker(
@@ -622,11 +633,13 @@ impl<'a> Walker<'a> {
             counters,
             author,
             quote_depth,
+            reads_counter,
             ..
         } = self;
         match piece {
             ContentPiece::String(value) => out.push_str(value),
             ContentPiece::Counter { name, style } => {
+                *reads_counter = true;
                 let value = counters.value(name);
                 out.push_str(&author.format(style, scope, value));
             }
@@ -635,6 +648,7 @@ impl<'a> Walker<'a> {
                 separator,
                 style,
             } => {
+                *reads_counter = true;
                 let text = counters
                     .format_counters(name, separator, |value| author.format(style, scope, value));
                 out.push_str(&text);
@@ -655,6 +669,7 @@ pub(crate) struct PieceText {
     pub(crate) style: u32,
     /// Where the computed style of the pseudo is.
     pub(crate) address: usize,
+    pub(crate) reads_counter: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -845,6 +860,7 @@ impl<'a> GeneratedText<'a> {
             end: text.end,
             style,
             address,
+            reads_counter: out.reads_counter,
         };
         let entry = self.entries.entry(node.raw()).or_default();
         if pseudo == PseudoElement::Before {

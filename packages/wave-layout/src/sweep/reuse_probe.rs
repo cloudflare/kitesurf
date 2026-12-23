@@ -44,7 +44,12 @@ fn node_map(records: &Records) -> FxHashMap<NodeId, u32> {
 }
 
 /// Build the dirty marks of the change that `doc` holds, before the old engine clears its lists.
-pub fn build_marks(probe: &SweepProbe, doc: &Document, flags: u32) -> ReuseMarks {
+pub fn build_marks(
+    probe: &SweepProbe,
+    doc: &Document,
+    flags: u32,
+    emptied: Option<NodeId>,
+) -> ReuseMarks {
     let records = probe.records();
     let index_of = node_map(records);
     let mut styles = Styles::new(doc);
@@ -60,6 +65,8 @@ pub fn build_marks(probe: &SweepProbe, doc: &Document, flags: u32) -> ReuseMarks
         records.blocks.len(),
         |node| index_of.get(&node).copied(),
         options,
+        emptied,
+        &records.counter_pieces,
         &mut marks,
     );
     ReuseMarks { marks, index_of }

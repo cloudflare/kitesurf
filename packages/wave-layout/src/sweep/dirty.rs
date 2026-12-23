@@ -7,6 +7,8 @@
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 
+use super::generated::GeneratedText;
+use super::record::CounterPiece;
 use super::styles::Styles;
 use crate::dirty_nodes::DirtyNodes;
 
@@ -127,6 +129,31 @@ impl Marks {
     }
 }
 
+fn mark_counters(
+    doc: &Document,
+    pieces: &[CounterPiece],
+    index_of: &impl Fn(NodeId) -> Option<u32>,
+    out: &mut Marks,
+) {
+    if pieces.is_empty() {
+        return;
+    }
+    let mut generated = GeneratedText::new(doc);
+    for piece in pieces {
+        let next = generated.piece(piece.node, piece.before);
+        let differs = match next {
+            Some(new) => {
+                let text = &generated.buffer()[new.start as usize..new.end as usize];
+                text != piece.text
+            }
+            None => true,
+        };
+        if differs {
+            out.mark_node(doc, piece.node, DIRTY, index_of);
+        }
+    }
+}
+
 /// Build the marks for the changes in `doc`, using the old records through `index_of`.
 pub(super) fn build(
     doc: &Document,
@@ -134,13 +161,15 @@ pub(super) fn build(
     records: u32,
     index_of: impl Fn(NodeId) -> Option<u32>,
     options: u8,
+    emptied: Option<NodeId>,
+    counter_pieces: &[CounterPiece],
     out: &mut Marks,
 ) {
     out.reset(records);
     let changes = doc.child_changes();
     let damage = doc.damage();
-    out.counters = changes.is_none() && damage != Damage::ALL && damage.contains(Damage::COUNTERS);
-    let is_unknown = damage == Damage::ALL;
+    let is_unknown = damage == Damage::ALL && emptied.is_none();
+    out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
         for byte in &mut out.bytes {
             *byte |= DIRTY;
@@ -168,11 +197,17 @@ pub(super) fn build(
             }
         }
     }
+    if let Some(parent) = emptied {
+        out.mark_node(doc, parent, CHILDREN, &index_of);
+    }
     if options & SKIP_CHILDREN == 0 {
         for position in 0..out.list_parents.len() {
             let parent = out.list_parents[position];
             out.mark_node(doc, parent, CHILDREN, &index_of);
         }
+    }
+    if out.counters {
+        mark_counters(doc, counter_pieces, &index_of, out);
     }
     out.finish(doc, &index_of);
 }

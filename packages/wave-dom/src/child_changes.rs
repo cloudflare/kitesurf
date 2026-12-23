@@ -49,6 +49,8 @@ pub struct ChildChanges {
     changes: Vec<ChildChange>,
     /// A removed child that made boxes leaves boxes to drop.
     removed_boxes: bool,
+    /// The element whose child list became empty, which has no place to name.
+    emptied: Option<NodeId>,
 }
 
 impl ChildChanges {
@@ -138,6 +140,14 @@ impl Document {
         (!changes.is_empty() && is_known).then_some(changes.changes.as_slice())
     }
 
+    /// The element whose child list just became empty, if one did.
+    pub fn emptied_list(&self) -> Option<NodeId> {
+        self.emptied().map(|emptied| emptied.parent).or_else(|| {
+            let rare = self.rare_doc.as_deref()?;
+            rare.child_changes.emptied
+        })
+    }
+
     /// Whether the changed child lists of this pass can make or drop a box.
     pub fn child_changes_make_boxes(&self) -> bool {
         let Some(rare) = self.rare_doc.as_deref() else {
@@ -212,6 +222,9 @@ impl Document {
             return;
         }
         let change = place.map(|place| ChildChange { parent, place });
+        if change.is_none() {
+            self.rare_doc_mut().child_changes.emptied = Some(parent);
+        }
         let is_noted = !self.has_emptied_element()
             && change.is_some_and(|change| {
                 self.rare_doc_mut()
