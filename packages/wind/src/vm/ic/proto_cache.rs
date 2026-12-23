@@ -38,7 +38,11 @@ pub(crate) struct Accessor {
     pub(crate) setter: Value,
 }
 
-/// One pre-resolved JS getter for `read_prop_ic`: skips dict/proto lookups and `find_plain`.
+const ACCESSOR_OWN: u8 = 1 << 0;
+const ACCESSOR_SETTER: u8 = 1 << 1;
+const ACCESSOR_ABOVE: u8 = 1 << 2;
+
+/// One pre-resolved JS accessor for reads and writes: skips dict/proto lookups and `find_plain`.
 /// Not a GC root; `gc/sweep.rs` bumps all proto epochs on any freed object, invalidating it.
 #[derive(Clone, Copy)]
 struct GetterEntry {
@@ -46,8 +50,7 @@ struct GetterEntry {
     epoch: u32,
     code_epoch: u32,
     target: Option<crate::vm::call::Target>,
-    own: bool,
-    above: bool,
+    flags: u8,
 }
 
 impl GetterEntry {
@@ -56,8 +59,7 @@ impl GetterEntry {
         epoch: 0,
         code_epoch: 0,
         target: None,
-        own: false,
-        above: false,
+        flags: 0,
     };
 }
 
@@ -562,38 +564,48 @@ pub(crate) fn note_getter_miss(vm: &mut Vm) {
 }
 
 #[inline(always)]
-pub(crate) fn getter_at(
+pub(crate) fn accessor_target_at(
     vm: &Vm,
     header: ObjHeader,
     id: ObjectId,
     atom: Atom,
-    slot: u32,
+    pair_base: u32,
+    is_setter: bool,
 ) -> Option<crate::vm::call::Target> {
     if header.kind != ObjectKind::Ordinary
         && (computes_properties(header) || creates_on_first_use(vm, header, atom))
     {
         return None;
     }
+    let slot = if is_setter { pair_base ^ 1 } else { pair_base };
     let entry = *vm.proto_cache.getters.get(slot as usize)?;
     let target = entry.target?;
-    if entry.own != (header.shape == ShapeId::DICT) {
+    let expected =
+        u8::from(header.shape == ShapeId::DICT) | if is_setter { ACCESSOR_SETTER } else { 0 };
+    if entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) != expected {
         return None;
     }
-    let holder = if entry.own { id } else { header.proto? };
+    let holder = if entry.flags & ACCESSOR_OWN != 0 {
+        id
+    } else {
+        header.proto?
+    };
+    let above = entry.flags & ACCESSOR_ABOVE != 0;
     if entry.subject == subject(holder.raw(), atom)
         && entry.code_epoch == vm.chunks.evictions()
-        && entry.epoch == epoch(vm, holder, entry.above)
+        && entry.epoch == epoch(vm, holder, above)
     {
         return Some(target);
     }
     None
 }
 
-pub(crate) fn record_getter(
+pub(crate) fn record_accessor(
     vm: &mut Vm,
     id: ObjectId,
     atom: Atom,
     target: crate::vm::call::Target,
+    is_setter: bool,
 ) -> Option<u32> {
     if vm
         .chunks
@@ -609,8 +621,11 @@ pub(crate) fn record_getter(
     {
         return None;
     }
-    let (holder, epoch, own, above) = if header.shape == ShapeId::DICT {
-        if header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
+    if is_setter && vm.global_object == Some(id) {
+        return None;
+    }
+    let (holder, epoch, flags) = if header.shape == ShapeId::DICT {
+        if is_setter || header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
             return None;
         }
         let dict = vm.heap.dicts.get_raw(header.aux)?;
@@ -622,27 +637,34 @@ pub(crate) fn record_getter(
             return None;
         }
         watch(vm, id, Some(id));
-        (id, vm.heap.shapes.proto_epoch_for(id), true, false)
+        (id, vm.heap.shapes.proto_epoch_for(id), ACCESSOR_OWN)
     } else {
         let start = header.proto?;
         let found = probe_entry(vm, &vm.proto_cache.accessors, start, atom)?;
-        if found.value.getter.as_object() != Some(target.closure)
+        let half = if is_setter {
+            found.value.setter
+        } else {
+            found.value.getter
+        };
+        if half.as_object() != Some(target.closure)
             || found.value.getter.to_bits() == found.value.setter.to_bits()
         {
             return None;
         }
-        (start, found.key.epoch, false, found.key.above)
+        let flags = if is_setter { ACCESSOR_SETTER } else { 0 }
+            | if found.key.above { ACCESSOR_ABOVE } else { 0 };
+        (start, found.key.epoch, flags)
     };
-    let slot = index_of(holder.raw(), atom) % GETTERS;
+    let pair_base = index_of(holder.raw(), atom) % GETTERS;
+    let slot = if is_setter { pair_base ^ 1 } else { pair_base };
     vm.proto_cache.getters[slot] = GetterEntry {
         subject: subject(holder.raw(), atom),
         epoch,
         code_epoch: vm.chunks.evictions(),
         target: Some(target),
-        own,
-        above,
+        flags,
     };
-    Some(slot as u32)
+    Some(pair_base as u32)
 }
 
 fn insert<T: Copy, const N: usize>(

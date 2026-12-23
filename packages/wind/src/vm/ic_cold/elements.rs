@@ -145,13 +145,7 @@ pub(super) fn set_elsewhere(
     let strict = is_strict_frame(vm);
     let header = target.as_object().map(|id| vm.heap.header(id));
     let written = if let Some(header) = header.filter(|header| header.kind == ObjectKind::Host) {
-        if cache.kind() == IcKind::Uninitialized {
-            let mut next = cache;
-            next.shape = header.shape;
-            next.slot_or_pic = 0;
-            next.aux = pack_kind(IcKind::HostDirect);
-            store_ic(vm, chunk, ic_index, next);
-        }
+        remember(vm, chunk, ic_index, cache, header.shape, IcKind::HostDirect);
         let written = host.host_set_prop(vm, header.host_handle(), target, cache.atom, value);
         match written {
             Ok(false) if strict => Err(JsError::new(
