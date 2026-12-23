@@ -618,10 +618,14 @@ impl From<Vec<FontFamilyEntry>> for FontFamilies {
     }
 }
 
+/// The most image pieces one `content` value can keep.
+pub const MAX_CONTENT_IMAGES: usize = 64;
+
 /// One evaluated piece of a CSS `content` property.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPiece {
     String(String),
+    Image(String),
     Counter {
         name: String,
         style: CounterStyle,
@@ -2238,6 +2242,10 @@ impl StyleHasher {
                 self.str(separator);
                 self.counter_style(style);
             }
+            ContentPiece::Image(url) => {
+                self.u8(8);
+                self.str(url);
+            }
             ContentPiece::OpenQuote => self.u8(4),
             ContentPiece::CloseQuote => self.u8(5),
             ContentPiece::NoOpenQuote => self.u8(6),
@@ -3251,9 +3259,23 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
     };
     let end = items.alt_start.min(items.items.len());
     let mut pieces = Vec::new();
+    let mut images = 0usize;
     for item in &items.items[..end] {
         let piece = match item {
             ContentItem::String(value) => ContentPiece::String(value.to_string()),
+            ContentItem::Image(image) => {
+                let style::values::generics::image::GenericImage::Url(url) = image else {
+                    continue;
+                };
+                let Some(url) = url.url() else {
+                    continue;
+                };
+                if images >= MAX_CONTENT_IMAGES {
+                    continue;
+                }
+                images += 1;
+                ContentPiece::Image(url.as_str().to_string())
+            }
             ContentItem::Counter(name, style) => ContentPiece::Counter {
                 name: name.0.to_string(),
                 style: style.clone(),

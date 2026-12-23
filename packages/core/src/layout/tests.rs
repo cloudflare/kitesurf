@@ -21,6 +21,7 @@ mod clipped_scroll_width;
 mod collapsed_through_margins;
 mod contain_layout_baseline;
 mod contain_layout_scroll_size;
+mod content_images;
 mod content_visibility;
 mod control_sizes;
 mod counter_reversed_and_overflow;

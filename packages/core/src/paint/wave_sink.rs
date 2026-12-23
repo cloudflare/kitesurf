@@ -129,25 +129,12 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     }
 
     fn background_image(&self, _node: NodeId, url: &str) -> Option<(u64, f32, f32)> {
-        match self.doc.image_cache.get(url)? {
-            CoreImageData::Raster {
-                hash,
-                width,
-                height,
-                ..
-            } => Some((*hash, *width as f32, *height as f32)),
-            CoreImageData::Svg {
-                hash,
-                natural_width,
-                natural_height,
-                aspect_ratio,
-                ..
-            } => {
-                let (width, height) =
-                    svg_background_intrinsic(*natural_width, *natural_height, *aspect_ratio);
-                Some((*hash, width, height))
-            }
-        }
+        background_image_entry(self.doc, url)
+    }
+
+    fn content_image(&self, box_id: BoxId) -> Option<(u64, f32, f32)> {
+        let url = self.doc.layout.boxes().content_image_url(box_id)?;
+        background_image_entry(self.doc, url)
     }
 
     fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
@@ -206,6 +193,28 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
 
     fn pseudo_box(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().pseudo_box(box_id)
+    }
+}
+
+fn background_image_entry(doc: &WaveDoc, url: &str) -> Option<(u64, f32, f32)> {
+    match doc.image_cache.get(url)? {
+        CoreImageData::Raster {
+            hash,
+            width,
+            height,
+            ..
+        } => Some((*hash, *width as f32, *height as f32)),
+        CoreImageData::Svg {
+            hash,
+            natural_width,
+            natural_height,
+            aspect_ratio,
+            ..
+        } => {
+            let (width, height) =
+                svg_background_intrinsic(*natural_width, *natural_height, *aspect_ratio);
+            Some((*hash, width, height))
+        }
     }
 }
 
@@ -1201,12 +1210,8 @@ impl<'a> WaveRecordingSink<'a> {
         };
         let window = gradient_window(stops, extend);
         let at = (f64::from(center[0]), f64::from(center[1]));
-        let mut gradient = Gradient::new_two_point_radial(
-            at,
-            radius * window.0.max(0.0),
-            at,
-            radius * window.1,
-        );
+        let mut gradient =
+            Gradient::new_two_point_radial(at, radius * window.0.max(0.0), at, radius * window.1);
         gradient.extend = extend;
         fill_gradient_stops(&mut gradient, stops, window);
         let brush_transform = elliptical.then(|| {

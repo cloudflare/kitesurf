@@ -166,6 +166,12 @@ struct ElementCounterState {
     ordinal: Option<i32>,
 }
 
+/// One evaluated piece of generated content: text to shape or an image URL.
+enum GeneratedContent {
+    Text(String),
+    Image(String),
+}
+
 impl<'a> Builder<'a> {
     fn new(doc: &'a Document, fonts: Option<&'a FontRegistry>, tree: BoxTree) -> Self {
         Self {
@@ -214,7 +220,16 @@ impl Builder<'_> {
         {
             return cached;
         }
-        let mut cloned = s.clone();
+        let id = self.inline_content_style(base);
+        self.display_override_cache
+            .insert((base, DisplayMode::Inline), id);
+        id
+    }
+
+    /// The style of an inline box that holds generated content: no edges, size, position or
+    /// content of its own, so only the inherited text properties remain.
+    fn inline_content_style(&mut self, base: StyleId) -> StyleId {
+        let mut cloned = self.tree.style_by_id(base).clone();
         cloned.display = DisplayMode::Inline;
         cloned.position = PositionKind::Static;
         cloned.float = FloatSide::None;
@@ -239,10 +254,7 @@ impl Builder<'_> {
         cloned.grid_auto_flow_dense = false;
         cloned.grid_column = (GridLine::Auto, GridLine::Auto);
         cloned.grid_row = (GridLine::Auto, GridLine::Auto);
-        let id = self.tree.push_style(cloned);
-        self.display_override_cache
-            .insert((base, DisplayMode::Inline), id);
-        id
+        self.tree.push_style(cloned)
     }
 
     fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -1675,24 +1687,30 @@ impl Builder<'_> {
         let content_tree = self
             .counter_styles
             .scope(node, Some(pseudo), LonghandId::Content);
-        let Some(content) = self.eval_content(&style, &quotes, content_tree) else {
+        let Some(runs) = self.eval_content_runs(&style, &quotes, content_tree) else {
             self.counters.exit_pseudo();
             return;
         };
+        let content_empty = runs.iter().all(|run| match run {
+            GeneratedContent::Text(text) => text.trim().is_empty(),
+            GeneratedContent::Image(_) => false,
+        });
+        let has_content = runs.iter().any(|run| match run {
+            GeneratedContent::Text(text) => !text.is_empty(),
+            GeneratedContent::Image(_) => true,
+        });
         let Some(kind) = kind else {
-            if !content.is_empty() {
+            if has_content {
                 let inherited = BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline);
                 let text_style = self.tree.push_style(inherited);
-                let text = self.tree.alloc_synthetic_text(content, text_style);
-                self.tree.set_pseudo_source(text, node, pseudo);
-                self.child_stack.push(text);
+                self.push_generated_runs_to_stack(&runs, text_style, node, pseudo);
                 self.abandon_letter_search();
             }
             self.counters.exit_pseudo();
             return;
         };
         let style_id = self.tree.push_style(style);
-        let scope = self.enter_generated_letter_scope(kind, style_id, &content);
+        let scope = self.enter_generated_letter_scope(kind, style_id, content_empty);
         let pseudo_box = self.tree.alloc_box(BoxNode::new(kind, None, style_id));
         self.tree.set_pseudo_source(pseudo_box, node, pseudo);
         if is_list_item {
@@ -1716,9 +1734,9 @@ impl Builder<'_> {
                 self.tree.append_child(pseudo_box, marker);
             }
         }
-        if !content.is_empty() {
+        if has_content {
             let text_style = self.text_style_for(style_id);
-            self.append_generated_text(pseudo_box, content, text_style, (node, pseudo));
+            self.append_generated_runs(pseudo_box, runs, text_style, style_id, (node, pseudo));
         }
         if kind == BoxKind::Inline
             && (self.tree.style_by_id(style_id).has_inline_edges()
@@ -1758,22 +1776,43 @@ impl Builder<'_> {
     /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
     /// looked up from `scope`, the tree that declares the value.
     fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes, scope: NodeId) -> Option<String> {
-        let pieces = style.content_pieces();
-        if !pieces.is_empty() {
-            return Some(self.eval_pieces(pieces, quotes, scope));
+        let runs = self.eval_content_runs(style, quotes, scope)?;
+        let mut out = String::new();
+        for run in runs {
+            if let GeneratedContent::Text(text) = run {
+                out.push_str(&text);
+            }
         }
-        style.content_text().map(str::to_string)
+        Some(out)
     }
 
-    fn eval_pieces(&mut self, pieces: &[ContentPiece], quotes: &Quotes, scope: NodeId) -> String {
-        let mut out = String::new();
+    fn eval_content_runs(
+        &mut self,
+        style: &BoxStyle,
+        quotes: &Quotes,
+        scope: NodeId,
+    ) -> Option<Vec<GeneratedContent>> {
+        let pieces = style.content_pieces();
+        if pieces.is_empty() {
+            return style
+                .content_text()
+                .map(|text| vec![GeneratedContent::Text(text.to_string())]);
+        }
+        let mut runs = Vec::new();
+        let mut text = String::new();
         for piece in pieces {
             self.note_read(piece);
             match piece {
-                ContentPiece::String(value) => out.push_str(value),
+                ContentPiece::String(value) => text.push_str(value),
+                ContentPiece::Image(url) => {
+                    if !text.is_empty() {
+                        runs.push(GeneratedContent::Text(std::mem::take(&mut text)));
+                    }
+                    runs.push(GeneratedContent::Image(url.clone()));
+                }
                 ContentPiece::Counter { name, style } => {
                     let value = self.counters.value(name);
-                    out.push_str(&self.counter_styles.format(style, scope, value));
+                    text.push_str(&self.counter_styles.format(style, scope, value));
                 }
                 ContentPiece::Counters {
                     name,
@@ -1782,15 +1821,95 @@ impl Builder<'_> {
                 } => {
                     let styles = &mut self.counter_styles;
                     let format = |value| styles.format(style, scope, value);
-                    out.push_str(&self.counters.format_counters(name, separator, format));
+                    text.push_str(&self.counters.format_counters(name, separator, format));
                 }
-                ContentPiece::OpenQuote => self.push_quote(&mut out, true, quotes),
-                ContentPiece::CloseQuote => self.push_quote(&mut out, false, quotes),
+                ContentPiece::OpenQuote => self.push_quote(&mut text, true, quotes),
+                ContentPiece::CloseQuote => self.push_quote(&mut text, false, quotes),
                 ContentPiece::NoOpenQuote => self.quote_depth = self.quote_depth.saturating_add(1),
                 ContentPiece::NoCloseQuote => self.quote_depth = self.quote_depth.saturating_sub(1),
             }
         }
-        out
+        if !text.is_empty() || runs.is_empty() {
+            runs.push(GeneratedContent::Text(text));
+        }
+        Some(runs)
+    }
+
+    /// Put the generated runs on `pseudo_box` in order, with one replaced box per loaded image.
+    fn append_generated_runs(
+        &mut self,
+        pseudo_box: BoxId,
+        runs: Vec<GeneratedContent>,
+        text_style: StyleId,
+        base_style: StyleId,
+        source: (NodeId, PseudoElement),
+    ) {
+        for run in runs {
+            match run {
+                GeneratedContent::Text(text) => {
+                    if !text.is_empty() {
+                        self.append_generated_text(pseudo_box, text, text_style, source);
+                    }
+                }
+                GeneratedContent::Image(url) => {
+                    let style = self.inline_content_style(base_style);
+                    if let Some(image) = self.alloc_generated_image(&url, style) {
+                        self.tree.append_child(pseudo_box, image);
+                    }
+                    self.abandon_letter_search();
+                }
+            }
+        }
+    }
+
+    fn push_generated_runs_to_stack(
+        &mut self,
+        runs: &[GeneratedContent],
+        text_style: StyleId,
+        node: NodeId,
+        pseudo: PseudoElement,
+    ) {
+        let mut text = String::new();
+        for run in runs {
+            match run {
+                GeneratedContent::Text(value) => text.push_str(value),
+                GeneratedContent::Image(url) => {
+                    if !text.is_empty() {
+                        let id = self
+                            .tree
+                            .alloc_synthetic_text(std::mem::take(&mut text), text_style);
+                        self.tree.set_pseudo_source(id, node, pseudo);
+                        self.child_stack.push(id);
+                    }
+                    if let Some(image) = self.alloc_generated_image(url, text_style) {
+                        self.child_stack.push(image);
+                    }
+                }
+            }
+        }
+        if !text.is_empty() {
+            let id = self.tree.alloc_synthetic_text(text, text_style);
+            self.tree.set_pseudo_source(id, node, pseudo);
+            self.child_stack.push(id);
+        }
+    }
+
+    /// A replaced box for one loaded `content: url()` image, with its natural size.
+    fn alloc_generated_image(&mut self, url: &str, style: StyleId) -> Option<BoxId> {
+        let natural = self.doc.content_image_size(url)?;
+        let mut image = BoxNode::new(BoxKind::Replaced, None, style);
+        image.extra_idx = self.tree.push_meta(BoxMetadata {
+            natural_width: natural.width,
+            natural_height: natural.height,
+            aspect_ratio: natural.aspect_ratio,
+            has_natural_size: natural.width.is_some() && natural.height.is_some(),
+            col_span: 1,
+            row_span: 1,
+            ..BoxMetadata::default()
+        });
+        let id = self.tree.alloc_box(image);
+        self.tree.set_content_image_url(id, url.to_string());
+        Some(id)
     }
 
     /// Note what a piece of text depends on. Every quote changes how deep the next one is, and
@@ -1798,7 +1917,7 @@ impl Builder<'_> {
     fn note_read(&mut self, piece: &ContentPiece) {
         let counters = self.tree.counters_mut();
         match piece {
-            ContentPiece::String(_) => {}
+            ContentPiece::String(_) | ContentPiece::Image(_) => {}
             ContentPiece::Counter { name, .. } => {
                 counters.note_read(name);
                 self.reads_outside |= !self.counters.is_own(name);

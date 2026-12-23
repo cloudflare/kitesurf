@@ -273,6 +273,7 @@ impl BoxTree {
             }
             self.counters.changed_by.remove(&id);
             self.pseudo_sources.remove(&id);
+            self.content_images.remove(&id);
             self.dropped += 1;
         }
         dropped

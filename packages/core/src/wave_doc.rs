@@ -33,7 +33,7 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
 use wave_layout::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry,
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FontFamilyEntry, MAX_CONTENT_IMAGES,
 };
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
@@ -284,6 +284,7 @@ pub struct WaveDoc {
     svg_changes: FxHashSet<NodeId>,
     pub(crate) svg_measurements: SvgMeasurements,
     marker_image_urls: FxHashSet<String>,
+    content_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
@@ -543,6 +544,7 @@ impl WaveDoc {
             svg_changes: FxHashSet::default(),
             svg_measurements: SvgMeasurements::default(),
             marker_image_urls: FxHashSet::default(),
+            content_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
@@ -3041,15 +3043,18 @@ impl WaveDoc {
         true
     }
 
-    /// Request the images that new styles name. Returns whether a list marker gained its image:
-    /// that changes boxes, so it has to happen here, between the cascade and layout.
+    /// Request the images that new styles name. Returns whether a list marker or a `content`
+    /// image gained its size: that changes boxes, so it has to happen here, between the cascade
+    /// and layout.
     fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)]) -> bool {
         let mut urls = Vec::new();
+        let mut content_urls = Vec::new();
         for &(id, _) in restyled {
             let Some(styles) = element_styles(&self.dom, id) else {
                 continue;
             };
             collect_css_image_urls(&styles, &mut urls);
+            collect_element_content_urls(&styles, &mut content_urls);
             let marker = styles
                 .get_primary()
                 .and_then(|primary| marker_image_url(primary));
@@ -3057,18 +3062,26 @@ impl WaveDoc {
                 self.marker_image_urls.insert(url.to_string());
             }
         }
+        for url in content_urls {
+            self.content_image_urls.insert(url);
+        }
         for url in urls {
             self.request_image_url(&url);
         }
         // An image can arrive long after the style that names it, and restyles nothing then.
-        // Pages have few marker images, so asking for each of them costs less than a mark.
-        let mut markers_changed = false;
-        for url in &self.marker_image_urls {
+        // Pages have few marker and content images, so asking for each costs less than a mark.
+        let mut images_changed = false;
+        for url in &self.content_image_urls {
             if let Some(image) = self.image_cache.get(url.as_str()) {
-                markers_changed |= self.dom.set_marker_image_size(url, image.natural_size());
+                images_changed |= self.dom.set_content_image_size(url, image.natural_size());
             }
         }
-        markers_changed
+        for url in &self.marker_image_urls {
+            if let Some(image) = self.image_cache.get(url.as_str()) {
+                images_changed |= self.dom.set_marker_image_size(url, image.natural_size());
+            }
+        }
+        images_changed
     }
 
     fn scan_link_node(&mut self, node: NodeId) {
@@ -3399,6 +3412,43 @@ fn collect_css_image_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
         if let Some(styles) = styles.pseudos.get(&pseudo) {
             collect_background_urls(styles, urls);
         }
+    }
+    collect_element_content_urls(styles, urls);
+}
+
+/// The `content: url()` images of an element and its pseudo-elements.
+fn collect_element_content_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
+    if let Some(primary) = styles.get_primary() {
+        collect_content_urls(primary, urls);
+    }
+    for pseudo in BOX_PSEUDOS {
+        if let Some(styles) = styles.pseudos.get(&pseudo) {
+            collect_content_urls(styles, urls);
+        }
+    }
+}
+
+fn collect_content_urls(styles: &ComputedValues, urls: &mut Vec<String>) {
+    let style::values::computed::Content::Items(items) = styles.get_content() else {
+        return;
+    };
+    let end = items.alt_start.min(items.items.len());
+    let mut images = 0usize;
+    for item in &items.items[..end] {
+        let style::values::computed::ContentItem::Image(image) = item else {
+            continue;
+        };
+        let style::values::generics::image::GenericImage::Url(url) = image else {
+            continue;
+        };
+        let Some(parsed) = url.url() else {
+            continue;
+        };
+        if images >= MAX_CONTENT_IMAGES {
+            break;
+        }
+        images += 1;
+        urls.push(parsed.as_str().to_string());
     }
 }
 

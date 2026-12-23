@@ -527,6 +527,7 @@ pub(crate) struct RareDocumentData {
     pub enabled_links: FxHashSet<NodeId>,
     pub preferred_sheet_set: Option<String>,
     pub marker_image_sizes: FxHashMap<String, NaturalSize>,
+    pub content_image_sizes: FxHashMap<String, NaturalSize>,
     pub marker_styles: FxHashMap<NodeId, ServoArc<style::properties::ComputedValues>>,
     pub restyled_markers: Vec<(NodeId, Damage)>,
     pub replaced_styles: Vec<(NodeId, style::data::ElementStyles)>,
@@ -603,6 +604,7 @@ impl Default for RareDocumentData {
             enabled_links: FxHashSet::default(),
             preferred_sheet_set: None,
             marker_image_sizes: FxHashMap::default(),
+            content_image_sizes: FxHashMap::default(),
             marker_styles: FxHashMap::default(),
             restyled_markers: Vec::new(),
             replaced_styles: Vec::new(),
@@ -5215,6 +5217,26 @@ impl Document {
         }
         self.rare_doc_mut()
             .marker_image_sizes
+            .insert(url.to_owned(), size);
+        self.mark_preserve_damage();
+        self.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        true
+    }
+
+    /// Natural size of a `content: url()` image at `url`, `None` until it has loaded. Box
+    /// construction makes a replaced box for each loaded piece and none for the others.
+    pub fn content_image_size(&self, url: &str) -> Option<NaturalSize> {
+        self.rare_doc.as_ref()?.content_image_sizes.get(url).copied()
+    }
+
+    /// Record a loaded `content: url()` image. Returns whether that is news, in which case
+    /// the damage rebuilds the boxes that the image belongs to.
+    pub fn set_content_image_size(&mut self, url: &str, size: NaturalSize) -> bool {
+        if self.content_image_size(url) == Some(size) {
+            return false;
+        }
+        self.rare_doc_mut()
+            .content_image_sizes
             .insert(url.to_owned(), size);
         self.mark_preserve_damage();
         self.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);

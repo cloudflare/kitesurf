@@ -26,7 +26,7 @@ use wave_dom::element::{FormControlState, ReplacedData};
 use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::{Fragment, FragmentPayload, FragmentTree};
-use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
+use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 
 /// Premultiplied-independent 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -268,6 +268,11 @@ pub trait PaintResourceProvider {
 
     /// Paint-work units for one tile of a background image, when known.
     fn background_image_work(&self, _node: NodeId, _url: &str) -> Option<u64> {
+        None
+    }
+
+    /// Return `(image_hash, natural_width, natural_height)` for a `content: url()` box.
+    fn content_image(&self, _box_id: wave_layout::BoxId) -> Option<(u64, f32, f32)> {
         None
     }
 
@@ -1644,7 +1649,9 @@ fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
-    if let Some(layer) = marker_image_layer(doc, frag, bounds, resources) {
+    let extra_layer = marker_image_layer(doc, frag, bounds, resources)
+        .or_else(|| content_image_layer(frag, bounds, resources));
+    if let Some(layer) = extra_layer {
         backgrounds_text::paint_backgrounds_bounded(
             sink,
             None,
@@ -1703,6 +1710,33 @@ fn marker_image_layer(
     let marker = doc.probe_pseudo_style(source.origin, source.pseudo);
     let current = style_extract::current_color(marker.as_deref().unwrap_or(&item));
     style_extract::extract_marker_image_layer(&item, source.origin, rect, &current, resources)
+}
+
+/// The picture of a `content: url()` box, which fills its own replaced box.
+fn content_image_layer(
+    frag: &Fragment,
+    rect: PhysicalRect,
+    resources: Option<&dyn PaintResourceProvider>,
+) -> Option<backgrounds_text::BackgroundLayer> {
+    let (image_hash, _, _) = resources?.content_image(frag.box_id)?;
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    Some(backgrounds_text::BackgroundLayer::TiledImage {
+        image_hash,
+        tile_size: PhysicalSize {
+            width: rect.width,
+            height: rect.height,
+        },
+        tile_position: PhysicalPoint {
+            x: rect.x,
+            y: rect.y,
+        },
+        repeat_x: false,
+        repeat_y: false,
+        clip: Some(ClipShape::Rect(rect)),
+        work: None,
+    })
 }
 
 fn has_collapsed_table_ancestor(
