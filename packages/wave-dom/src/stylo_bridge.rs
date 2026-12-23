@@ -582,7 +582,7 @@ impl<'a> WaveNode<'a> {
             parent_ptr,
             el.local_name.get_hash() as u32,
             element_namespace(el).get_hash() as u32,
-            el.state.bits(),
+            el.state().bits(),
             el.flags & EL_IS_LINK != 0,
             el.classes(&doc.attr_pool),
         );
@@ -1092,6 +1092,7 @@ impl HintCacheGuard {
 impl Drop for HintCacheGuard {
     fn drop(&mut self) {
         STYLE_PASS_ACTIVE.set(false);
+        HINT_CACHE.take();
     }
 }
 
@@ -1336,7 +1337,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         let mut cur = if QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get()) && doc.scripting() {
             self.first_child().map(|node| node.id)
         } else {
-            doc.links(id)?.first_child
+            doc.links(id)?.first_child()
         };
         while let Some(cid) = cur {
             let clinks = doc.links(cid)?;
@@ -1610,7 +1611,7 @@ impl<'doc> TElement for WaveNode<'doc> {
             && !doc.has_shadow_roots()
             && doc.slot_assignments.is_empty()
         {
-            let mut cur = doc.links(self.id).and_then(|links| links.first_child);
+            let mut cur = doc.links(self.id).and_then(|links| links.first_child());
             while let Some(cid) = cur {
                 let Some(links) = doc.links(cid) else { break; };
                 if links.kind == NodeKind::Element {
@@ -1666,7 +1667,7 @@ impl<'doc> TElement for WaveNode<'doc> {
         };
         if a.local_name != b.local_name
             || element_namespace(a) != element_namespace(b)
-            || a.state != b.state
+            || a.state() != b.state()
         {
             return Some(false);
         }
