@@ -359,6 +359,8 @@ const SVG_INTERFACES = {
   SVGAnimatedTransformList,
 };
 
+const KNOWN_SVG_ELEMENT_TAGS: readonly string[] = Object.keys(TAG_CLASSES).sort();
+
 export {
   SVGElement,
   SVGGeometryElement,
@@ -367,4 +369,5 @@ export {
   SVGTextContentElement,
   SVG_INTERFACES,
   svgElementClass,
+  KNOWN_SVG_ELEMENT_TAGS,
 };

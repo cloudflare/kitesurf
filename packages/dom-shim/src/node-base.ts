@@ -3038,7 +3038,7 @@ class TextNode extends CharacterDataNode implements Idl.Text {
   declare readonly assignedSlot: Idl.HTMLSlotElement | null;
   _typeCheckSeq?: number;
   _textData: string;
-  constructor(arg?: unknown, info?: unknown) {
+  constructor(arg?: unknown, info?: unknown, textData?: string) {
     if (
       typeof arg === "number" &&
       info !== null &&
@@ -3048,7 +3048,7 @@ class TextNode extends CharacterDataNode implements Idl.Text {
       // A numeric nodeType is the whole check: nodeFor passes a nodeInfo
       // snapshot, and page code can reach this branch with anything.
       super(arg, SHARED_TEXT_INFO);
-      this._textData = (info as WrapperInfo).nodeValue || "";
+      this._textData = textData !== undefined ? textData : (info as WrapperInfo).nodeValue || "";
       return;
     }
     const data = arg === undefined ? "" : String(arg);
@@ -3256,6 +3256,7 @@ export {
   DocumentTypeNode,
   GenericNode,
   applyNodeInfo,
+  SHARED_TEXT_INFO,
   toUint32,
   isNodeLike,
   assertNotDocumentChild,

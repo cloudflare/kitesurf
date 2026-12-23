@@ -116,12 +116,12 @@ export interface KsStartupScan {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NodeIdentity {
-    node_type: u32,
-    node_name: String,
-    local_name: String,
-    node_value: String,
+    pub(crate) node_type: u32,
+    pub(crate) node_name: String,
+    pub(crate) local_name: String,
+    pub(crate) node_value: String,
     #[serde(rename = "namespaceURI", skip_serializing_if = "Option::is_none")]
-    namespace_uri: Option<String>,
+    pub(crate) namespace_uri: Option<String>,
 }
 
 // DOM `Node.nodeType` values, which CDP reports verbatim.
@@ -236,6 +236,219 @@ pub(crate) fn describe_node_identity(doc: &Document, id: NodeId) -> Option<NodeI
         NodeKind::ProcessingInstruction => {
             let pi = doc.pi_info(id)?;
             NodeIdentity::new(PROCESSING_INSTRUCTION_NODE, &pi.target, pi.data.clone())
+        }
+    })
+}
+
+pub(crate) const NODE_IDENTITY_FALLBACK: i32 = 0;
+pub(crate) const NODE_IDENTITY_MISSING: i32 = -1;
+pub(crate) const NODE_IDENTITY_BUSY: i32 = -2;
+pub(crate) const NODE_IDENTITY_TEXT: i32 = -3;
+pub(crate) const NODE_IDENTITY_SHADOW_ROOT: i32 = -4;
+pub(crate) const NODE_IDENTITY_DOCUMENT: i32 = -5;
+
+// Sorted HTML tags matching dom-shim resolve.ts; binary_search keeps one source of truth.
+pub(crate) const KNOWN_HTML_TAGS: &[&str] = &[
+    "a",
+    "abbr",
+    "acronym",
+    "address",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "base",
+    "basefont",
+    "bdi",
+    "bdo",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "canvas",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "data",
+    "datalist",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "i",
+    "iframe",
+    "img",
+    "input",
+    "ins",
+    "kbd",
+    "label",
+    "legend",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "map",
+    "mark",
+    "marquee",
+    "menu",
+    "meta",
+    "meter",
+    "nav",
+    "nobr",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "optgroup",
+    "option",
+    "output",
+    "p",
+    "param",
+    "picture",
+    "plaintext",
+    "pre",
+    "progress",
+    "q",
+    "rb",
+    "rp",
+    "rt",
+    "rtc",
+    "ruby",
+    "s",
+    "samp",
+    "script",
+    "search",
+    "section",
+    "select",
+    "slot",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "style",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "title",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+    "wbr",
+    "xmp",
+];
+
+// Sorted SVG tags matching dom-shim svg.ts; codes immediately follow KNOWN_HTML_TAGS.
+pub(crate) const KNOWN_SVG_TAGS: &[&str] = &[
+    "a",
+    "circle",
+    "clipPath",
+    "defs",
+    "desc",
+    "ellipse",
+    "foreignObject",
+    "g",
+    "image",
+    "line",
+    "linearGradient",
+    "marker",
+    "mask",
+    "path",
+    "pattern",
+    "polygon",
+    "polyline",
+    "radialGradient",
+    "rect",
+    "script",
+    "stop",
+    "style",
+    "svg",
+    "switch",
+    "symbol",
+    "text",
+    "textPath",
+    "title",
+    "tspan",
+    "use",
+    "view",
+];
+
+pub(crate) fn identity_tag_table() -> String {
+    format!("{}|{}", KNOWN_HTML_TAGS.join(","), KNOWN_SVG_TAGS.join(","))
+}
+
+fn element_identity_code(data: &ElementData) -> i32 {
+    if data.prefix().is_some() {
+        return NODE_IDENTITY_FALLBACK;
+    }
+    let local: &str = &data.local_name;
+    match data.ns {
+        NamespaceId::Html => KNOWN_HTML_TAGS
+            .binary_search(&local)
+            .map_or(NODE_IDENTITY_FALLBACK, |idx| (idx + 1) as i32),
+        NamespaceId::Svg => KNOWN_SVG_TAGS
+            .binary_search(&local)
+            .map_or(NODE_IDENTITY_FALLBACK, |idx| {
+                (KNOWN_HTML_TAGS.len() + idx + 1) as i32
+            }),
+        _ => NODE_IDENTITY_FALLBACK,
+    }
+}
+
+pub(crate) fn describe_node_identity_code(doc: &Document, id: NodeId) -> Option<i32> {
+    let kind = doc.links(id)?.kind;
+    Some(match kind {
+        NodeKind::Document => NODE_IDENTITY_DOCUMENT,
+        NodeKind::ShadowRoot => NODE_IDENTITY_SHADOW_ROOT,
+        NodeKind::Text => NODE_IDENTITY_TEXT,
+        NodeKind::Element => element_identity_code(doc.element(id)?),
+        NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {
+            NODE_IDENTITY_FALLBACK
         }
     })
 }
