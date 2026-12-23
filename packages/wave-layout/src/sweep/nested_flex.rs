@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{Adapter, Child, Items, PositionedRecord, NO_RECORD};
+use super::{Adapter, Child, Items};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
 use crate::fc::flex::helpers::{
@@ -251,6 +251,7 @@ impl Adapter for Scratch {
             inline: used.width,
             block: used.height,
             resolved_limits: Some((used.min_height, used.max_height)),
+            pct_block: items.space.pct_block,
             origin: (origin, used.edge_top),
             edges: used.edges_y,
             physical: PhysicalSize {
@@ -280,18 +281,6 @@ impl Adapter for Scratch {
     }
 
     fn positioned(&self, items: &mut Items<'_, '_, '_>) {
-        let children = &items.children[items.live.len()..];
-        for (child, &position) in children.iter().zip(&self.positioned) {
-            if let Some(node) = child.node.node_id {
-                items.sweep.records.positioned.push(PositionedRecord {
-                    node,
-                    block: items.parent,
-                    paragraph: NO_RECORD,
-                    line: 0,
-                    offset: 0.0,
-                    position: Some(position),
-                });
-            }
-        }
+        items.positioned(self.positioned.iter().copied());
     }
 }

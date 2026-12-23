@@ -81,6 +81,11 @@ impl SweepProbe {
         &self.report
     }
 
+    /// The records of the last run, for the freeze probe.
+    pub(super) fn records(&self) -> &Records {
+        &self.records
+    }
+
     /// Replay outer islands and answer nested questions live, stopping every `step` pixels.
     pub fn run(
         &mut self,

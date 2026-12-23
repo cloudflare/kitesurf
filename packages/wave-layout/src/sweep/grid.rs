@@ -118,7 +118,7 @@ pub(super) struct Grid {
     pub last: Option<f32>,
 }
 
-fn align_of(s: &BoxStyle, container: &BoxStyle) -> (AlignValue, bool, AlignValue, bool) {
+pub(super) fn align_of(s: &BoxStyle, container: &BoxStyle) -> (AlignValue, bool, AlignValue, bool) {
     let (ja, ja_safe) = effective_safe(
         s.justify_self,
         container.justify_items,

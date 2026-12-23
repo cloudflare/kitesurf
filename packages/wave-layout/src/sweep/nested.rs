@@ -134,6 +134,7 @@ impl Sweep<'_, '_> {
             return Err("style");
         }
         let mark = self.records.mark();
+        let open = self.work.open.len();
         let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
         self.depth += 1;
         let index = self.build_frame(node, style, used, parent, true);
@@ -149,6 +150,7 @@ impl Sweep<'_, '_> {
             }
         }
         self.depth -= 1;
+        self.work.open.truncate(open);
         self.state.frames.clear();
         self.pool
             .push(std::mem::replace(&mut self.state.frames, saved));
@@ -164,6 +166,8 @@ impl Sweep<'_, '_> {
 #[derive(Default)]
 pub(super) struct Work<'a> {
     levels: Vec<Level<'a>>,
+    open: Vec<live::Open>,
+    roots: Vec<ConstraintSpace>,
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
@@ -441,12 +445,15 @@ impl<'a> Sweep<'a, '_> {
         used: Used,
         space: &ConstraintSpace,
     ) -> Answer {
+        if child.node.kind == BoxKind::Text {
+            return self.text_item(child, parent, used, space);
+        }
         let result = (|| {
             let node = child.node.node_id.ok_or("anonymous")?;
             let el = self.doc.element(node).ok_or("text")?;
             let style = self.styles.of(el).ok_or("style")?;
             match child.node.kind {
-                BoxKind::Block => self.nested(node, style, parent, used),
+                BoxKind::Block => self.block_item(node, style, parent, used, space),
                 BoxKind::Replaced => Err("replaced"),
                 BoxKind::Flex | BoxKind::Grid => self.container(child.id, parent, used, space),
                 BoxKind::Table => Err("table"),
@@ -484,7 +491,7 @@ impl<'a> Sweep<'a, '_> {
             return None;
         }
         let layout = self.islands.layout;
-        let id = layout.fragments.get(layout.fragment_of(node)?)?.box_id;
+        let id = layout.box_id(node)?;
         let parent = &self.state.frames[index];
         let used = resolve(own, parent.used.width, parent.used.height);
         let mut space = ConstraintSpace::for_viewport(

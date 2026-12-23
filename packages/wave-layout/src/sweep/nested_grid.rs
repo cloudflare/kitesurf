@@ -7,10 +7,10 @@
 
 use super::{Adapter, ItemSize, Items};
 use crate::box_tree::BoxKind;
-use crate::context::ConstraintSpace;
-use crate::geometry::{LogicalSize, WritingMode};
-use crate::style_extract::BoxStyle;
-use crate::sweep::grid::{Grid, ItemSize as GridSize, ItemSizes};
+use crate::context::{ConstraintSpace, OofStaticPosition};
+use crate::geometry::{Direction, LogicalSize, WritingMode};
+use crate::style_extract::{AlignValue, BoxStyle, PositionKind};
+use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
 
 pub(in crate::sweep) fn intrinsic_space(
     parent: &ConstraintSpace,
@@ -141,10 +141,37 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
     }
 }
 
+// Outside a containing grid, a start-aligned positioned child starts at the content
+// origin regardless of its tracks. Other alignments need the child's measured size.
+fn at_origin(grid: &BoxStyle, child: &BoxStyle) -> bool {
+    let containing = if child.position == PositionKind::Fixed {
+        grid.is_fixed_cb()
+    } else {
+        grid.is_abs_cb()
+    };
+    let (x, _, y, _) = align_of(child, grid);
+    let starts = |a| matches!(a, AlignValue::Start | AlignValue::Stretch);
+    !containing && grid.direction == Direction::Ltr && starts(x) && starts(y)
+}
+
 impl Adapter for Scratch {
+    fn positioned(&self, items: &mut Items<'_, '_, '_>) {
+        items.positioned(std::iter::repeat(OofStaticPosition {
+            x: items.used.edge_left,
+            y: items.used.edge_top,
+            ..OofStaticPosition::default()
+        }));
+    }
+
     fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
-        let count = items.children.len();
+        let count = items.live.len();
         let style = items.style;
+        if !items.children[count..]
+            .iter()
+            .all(|c| at_origin(style, c.style))
+        {
+            return None;
+        }
         let used = items.used;
         self.last.clear();
         self.last.resize(count, None);

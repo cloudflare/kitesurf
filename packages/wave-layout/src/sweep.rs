@@ -8,6 +8,7 @@
 
 mod content;
 mod flex;
+mod flex_intrinsic;
 mod flex_probe;
 mod floats;
 mod floats_probe;
@@ -18,6 +19,8 @@ mod grid;
 mod grid_probe;
 mod intrinsic;
 mod intrinsic_probe;
+mod freeze;
+pub mod freeze_probe;
 mod island;
 mod lines;
 mod lines_probe;
