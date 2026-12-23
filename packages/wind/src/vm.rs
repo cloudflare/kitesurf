@@ -11,6 +11,7 @@ mod collect;
 pub(crate) use call::{
     Callback, bound_function, closure_payload, fast_prototype, mark_shortcuts, with_callback,
 };
+pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
 pub(crate) use call_cold::context_new_target;

@@ -53,6 +53,26 @@ fn class_for(vm: &Vm, proto: Option<ObjectId>) -> (SlabClass, u16) {
     }
 }
 
+/// The size of an object made by `Object.create(proto, props)`. A null prototype without
+/// properties starts empty, and a recorded prototype shares its learned need with `new`.
+pub(crate) fn class_for_create(
+    vm: &Vm,
+    proto: Option<ObjectId>,
+    passed_props: Option<u16>,
+) -> SlabClass {
+    let Some(proto) = proto else {
+        return SlabClass::for_prop_count(passed_props.unwrap_or(0));
+    };
+    match record(vm, proto) {
+        Some((_, word)) => {
+            let need = ((word >> NEED_SHIFT) & 0xFF) as u16;
+            let count = passed_props.map_or(need.max(1), |props| props.max(need));
+            SlabClass::for_prop_count(count)
+        }
+        None => passed_props.map_or(SlabClass::Class3, SlabClass::for_prop_count),
+    }
+}
+
 /// Allocates what `new` hands to a constructor, together with the flag for its frame. The
 /// prototype must be reachable from something else.
 #[inline]
@@ -285,5 +305,214 @@ mod tests {
         })()"
             .replace("COUNT", &count.to_string());
         assert_eq!(crate::eval_fresh(&source).expect("run"), "true");
+    }
+
+    #[test]
+    fn object_create_sizes_null_and_prototype_cells() {
+        let mut engine = Engine::new().expect("engine");
+        assert_eq!(room(&mut engine, "Object.create(null)"), 0);
+        let map_result = engine
+            .eval_script(
+                "(() => {
+                    const m = Object.create(null);
+                    for (let i = 0; i < 25; i++) m['k' + i] = i;
+                    return m.k0 + ',' + m.k15 + ',' + m.k24 + ',' + Object.getPrototypeOf(m);
+                })()",
+            )
+            .expect("null map");
+        assert_eq!(map_result, "0,15,24,null");
+
+        engine
+            .eval_script("var proto = { tag: 1 }; 0")
+            .expect("proto");
+        assert_eq!(room(&mut engine, "Object.create(proto)"), 2);
+        engine
+            .eval_script("var w = Object.create(proto); w.a = 1; w.b = 2; w.c = 3; 0")
+            .expect("grow to 3");
+        assert_eq!(room(&mut engine, "Object.create(proto)"), 4);
+        engine
+            .eval_script("var w2 = Object.create(proto); w2.a = w2.b = w2.c = w2.d = w2.e = 1; 0")
+            .expect("grow to 5");
+        assert_eq!(room(&mut engine, "Object.create(proto)"), 8);
+
+        engine
+            .eval_script(
+                "function Four() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; }
+                 function Six() {
+                     this.a = 1; this.b = 2; this.c = 3;
+                     this.d = 4; this.e = 5; this.f = 6;
+                 }
+                 for (var i = 0; i < 10; i++) { new Four(); new Six(); } 0",
+            )
+            .expect("warm ctors");
+        assert_eq!(room(&mut engine, "Object.create(Four.prototype)"), 4);
+        assert_eq!(room(&mut engine, "Object.create(Six.prototype)"), 8);
+
+        assert_eq!(room(&mut engine, "Object.create(Object.prototype)"), 8);
+        assert_eq!(room(&mut engine, "Object.create(Array.prototype)"), 8);
+        engine
+            .eval_script("var boxed = new Number(7); 0")
+            .expect("boxed");
+        assert_eq!(room(&mut engine, "Object.create(boxed)"), 8);
+        let boxed_val = engine
+            .eval_script(
+                "var bc = Object.create(boxed);
+                 for (var i = 0; i < 10; i++) bc['p' + i] = i;
+                 boxed.valueOf()",
+            )
+            .expect("boxed intact");
+        assert_eq!(boxed_val, "7");
+    }
+
+    #[test]
+    fn object_create_sizes_from_property_descriptors() {
+        let mut engine = Engine::new().expect("engine");
+        assert_eq!(room(&mut engine, "Object.create(null, {})"), 0);
+        assert_eq!(room(&mut engine, "Object.create(null, 42)"), 0);
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, { a: { value: 1 }, b: { value: 2 } })",
+            ),
+            2,
+        );
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, { a: { value: 1 }, b: { value: 2 }, c: { value: 3 } })",
+            ),
+            4,
+        );
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, {
+                    a: { value: 1 }, b: { value: 2 }, c: { value: 3 },
+                    d: { value: 4 }, e: { value: 5 },
+                })",
+            ),
+            8,
+        );
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, { a: { get() { return 1; } }, b: { value: 2 } })",
+            ),
+            0,
+        );
+        assert_eq!(
+            engine
+                .eval_script("probe.a + ',' + probe.b")
+                .expect("accessor"),
+            "1,2",
+        );
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, { 0: { value: 9 }, a: { value: 1 } })",
+            ),
+            0,
+        );
+        assert_eq!(
+            engine
+                .eval_script("probe[0] + ',' + probe.a")
+                .expect("index dict"),
+            "9,1",
+        );
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, {
+                    0: { value: 9, writable: true, enumerable: true, configurable: true },
+                })",
+            ),
+            0,
+        );
+        assert_eq!(engine.eval_script("probe[0]").expect("plain index"), "9");
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(Object.prototype, { x: { value: 1 } })",
+            ),
+            2,
+        );
+        engine
+            .eval_script(
+                "function Six() {
+                     this.a = 1; this.b = 2; this.c = 3;
+                     this.d = 4; this.e = 5; this.f = 6;
+                 }
+                 for (var i = 0; i < 10; i++) new Six(); 0",
+            )
+            .expect("warm six");
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(Six.prototype, { extra: { value: 1 } })",
+            ),
+            8,
+        );
+    }
+
+    #[test]
+    fn object_create_preserves_error_order_and_descriptor_side_effects() {
+        let errors = crate::eval_fresh(
+            "(() => {
+                const log = [];
+                try { Object.create(123, null); } catch (e) {
+                    log.push(e.name + ':' + e.message.includes('prototype'));
+                }
+                try { Object.create(null, null); } catch (e) {
+                    log.push(e.name + ':' + e.message.includes('prototype'));
+                }
+                return log.join('|');
+            })()",
+        )
+        .expect("errors");
+        assert_eq!(errors, "TypeError:true|TypeError:false");
+
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function C() { this.a = 1; this.b = 2; this.c = 3; this.d = 4; this.e = 5; }
+                 var props = {};
+                 Object.defineProperty(props, 'x', {
+                     enumerable: true,
+                     get() {
+                         for (let i = 0; i < 10; i++) new C();
+                         return { value: { label: 'v' + '1' }, enumerable: true };
+                     },
+                 });
+                 Object.defineProperty(props, 'y', {
+                     enumerable: true,
+                     get() {
+                         return { value: { label: 'v' + '2' }, enumerable: true };
+                     },
+                 }); 0",
+            )
+            .expect("setup props");
+        assert_eq!(room(&mut engine, "Object.create(C.prototype, props)"), 8);
+        let created = engine
+            .eval_script(
+                "probe.x.label + ',' + probe.y.label + ',' +
+                 (Object.getPrototypeOf(probe) === C.prototype)",
+            )
+            .expect("created");
+        assert_eq!(created, "v1,v2,true");
+
+        let defined = crate::eval_fresh(
+            "(() => {
+                const target = Object.create(null);
+                const props = {
+                    a: { value: { n: 10 }, enumerable: true },
+                    b: { value: { n: 20 }, enumerable: true },
+                    c: { get() { return 30; }, enumerable: true },
+                };
+                Object.defineProperties(target, props);
+                return target.a.n + target.b.n + target.c;
+            })()",
+        )
+        .expect("defineProperties");
+        assert_eq!(defined, "60");
     }
 }
