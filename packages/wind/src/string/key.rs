@@ -5,9 +5,9 @@
 //! Strings remember the atom they had as a property key. Scripts look up the same few strings
 //! again and again, and finding an atom means reading the whole text twice.
 
-use super::StringArena;
+use super::{JsStringData, StringArena, StringKind};
 use crate::atom::Atom;
-use crate::value::StringId;
+use crate::value::{StringId, Value};
 
 /// Whether a string is all ASCII, whether a rope has UTF-16 parts, and the atom if it has been a
 /// key. No page has so many atoms that the top bits are needed for them.
@@ -64,10 +64,39 @@ impl StringArena {
         if let Some(raw) = Self::raw(id)
             && atom.is_string()
             && atom.as_u32() < NO_ATOM
-            && let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw)
+            && let Some(mut data) = self.dynamic.get_raw_mut_storing(raw, Value::UNDEFINED)
         {
             data.traits.set_atom(atom.as_u32());
         }
+    }
+
+    /// Resolves the property atom of a string and records it in place for flat `Ascii` text.
+    /// Reusing one non-marking arena borrow avoids a second lookup and an unnecessary write mark.
+    pub(crate) fn lookup_and_remember<T>(
+        &mut self,
+        id: StringId,
+        resolve: impl FnOnce(&[u8]) -> (Option<Atom>, T),
+    ) -> T {
+        if let Some(raw) = Self::raw(id)
+            && let Some(mut data) = self.dynamic.get_raw_mut_storing(raw, Value::UNDEFINED)
+        {
+            let JsStringData { kind, traits, .. } = &mut *data;
+            if let StringKind::Ascii(text) = kind {
+                let (atom, result) = resolve(text.as_bytes());
+                if let Some(atom) = atom
+                    && atom.is_string()
+                    && atom.as_u32() < NO_ATOM
+                {
+                    traits.set_atom(atom.as_u32());
+                }
+                return result;
+            }
+        }
+        let (atom, result) = self.with_key_text(id, resolve);
+        if let Some(atom) = atom {
+            self.remember_key(id, atom);
+        }
+        result
     }
 
     /// Has to follow every pass that frees atoms, because the next new name takes the place of
@@ -140,5 +169,56 @@ mod tests {
             arena.key_atom(StringId::EMPTY),
             Atom::of_static(StringId::EMPTY)
         );
+    }
+
+    #[test]
+    fn lookup_and_remember_records_atoms_and_preserves_misses() {
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("hello_key");
+        let missed = arena.lookup_and_remember(ascii, |text| {
+            assert_eq!(text, b"hello_key");
+            (None, false)
+        });
+        assert!(!missed);
+        assert_eq!(arena.key_atom(ascii), None);
+        let recorded = arena.lookup_and_remember(ascii, |text| {
+            assert_eq!(text, b"hello_key");
+            (Some(Atom(777)), true)
+        });
+        assert!(recorded);
+        assert_eq!(arena.key_atom(ascii), Some(Atom(777)));
+
+        let rejected = arena.intern_str("rejected_atom");
+        for atom in [Atom::INVALID, Atom::from_symbol(crate::value::SymbolId(5))] {
+            arena.lookup_and_remember(rejected, |text| {
+                assert_eq!(text, b"rejected_atom");
+                (Some(atom), ())
+            });
+            assert_eq!(arena.key_atom(rejected), None);
+        }
+
+        let latin = arena.intern_str("caf\u{e9}");
+        let latin_atom = arena.lookup_and_remember(latin, |text| {
+            assert_eq!(text, "caf\u{e9}".as_bytes());
+            (Some(Atom(778)), Atom(778))
+        });
+        assert_eq!(latin_atom, Atom(778));
+        assert_eq!(arena.key_atom(latin), Some(Atom(778)));
+
+        let wide = arena.intern_str("\u{3b1}\u{3b2}");
+        arena.lookup_and_remember(wide, |text| {
+            assert_eq!(text, "\u{3b1}\u{3b2}".as_bytes());
+            (Some(Atom(779)), ())
+        });
+        assert_eq!(arena.key_atom(wide), Some(Atom(779)));
+
+        let ab = arena.intern_str("ab");
+        let cd = arena.intern_str("cd");
+        let rope = arena.rope(ab, cd);
+        arena.lookup_and_remember(rope, |text| {
+            assert_eq!(text, b"abcd");
+            (Some(Atom(780)), ())
+        });
+        assert_eq!(arena.key_atom(rope), Some(Atom(780)));
     }
 }

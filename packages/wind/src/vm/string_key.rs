@@ -40,10 +40,12 @@ pub(crate) fn enter_string(vm: &mut Vm, id: StringId) -> (Atom, bool) {
 /// register instead of forcing a shadow-stack return slot in every caller.
 #[inline(never)]
 fn enter_string_slow(vm: &mut Vm, id: StringId) -> u64 {
-    let strings = &vm.heap.strings;
-    let (atom, is_new) = strings.with_key_text(id, |text| vm.atoms.enter(text));
-    vm.heap.strings.remember_key(id, atom);
-    u64::from(atom.0) | (u64::from(is_new) << 32)
+    let atoms = &mut vm.atoms;
+    vm.heap.strings.lookup_and_remember(id, |text| {
+        let (atom, is_new) = atoms.enter(text);
+        let packed = u64::from(atom.0) | (u64::from(is_new) << 32);
+        (Some(atom), packed)
+    })
 }
 
 /// Like `string_to_atom`, but a name that nothing has stored yet stays that way.
@@ -63,10 +65,9 @@ pub(crate) fn find_string_atom(vm: &mut Vm, id: StringId) -> Option<Atom> {
 /// Wasm register instead of forcing a shadow-stack return slot in every caller.
 #[inline(never)]
 fn find_string_atom_slow(vm: &mut Vm, id: StringId) -> Atom {
-    let strings = &vm.heap.strings;
-    let Some(atom) = strings.with_key_text(id, |text| vm.atoms.find_bytes(text)) else {
-        return Atom::INVALID;
-    };
-    vm.heap.strings.remember_key(id, atom);
-    atom
+    let atoms = &vm.atoms;
+    vm.heap.strings.lookup_and_remember(id, |text| {
+        let found = atoms.find_bytes(text);
+        (found, found.unwrap_or(Atom::INVALID))
+    })
 }

@@ -182,6 +182,53 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
     }
 }
 
+/// Matches inline ASCII storage so short string-integer joins skip heap buffers.
+/// Results above this length fall back to the general path.
+pub(super) const SHORT_JOIN_MAX: usize = 14;
+
+#[inline(always)]
+fn copy_short(buf: &mut [u8; SHORT_JOIN_MAX], pos: &mut usize, bytes: &[u8]) {
+    for &byte in bytes {
+        buf[*pos] = byte;
+        *pos += 1;
+    }
+}
+
+fn write_ascii_i32(
+    strings: &StringArena,
+    str_id: StringId,
+    int: i32,
+    str_first: bool,
+    buf: &mut [u8; SHORT_JOIN_MAX],
+) -> Option<usize> {
+    let src = if !str_id.is_gc_managed() {
+        StringArena::static_latin1(str_id)?
+    } else {
+        let StringKind::Ascii(text) = &strings.get(str_id)?.kind else {
+            return None;
+        };
+        text.as_bytes()
+    };
+    if src.len() > SHORT_CONCAT as usize {
+        return None;
+    }
+    let mut digits_buf = [0u8; INT_DIGITS];
+    let digits = int_digits(int, 10, &mut digits_buf);
+    let total = src.len() + digits.len();
+    if total > SHORT_JOIN_MAX {
+        return None;
+    }
+    let mut pos = 0;
+    if str_first {
+        copy_short(buf, &mut pos, src);
+        copy_short(buf, &mut pos, digits);
+    } else {
+        copy_short(buf, &mut pos, digits);
+        copy_short(buf, &mut pos, src);
+    }
+    Some(total)
+}
+
 impl StringArena {
     pub(super) fn alloc_latin1(&mut self, bytes: Vec<u8>) -> StringId {
         let kind = latin1_kind(bytes);
@@ -225,6 +272,26 @@ impl StringArena {
         Ok(out.finish(self))
     }
 
+    fn add_ascii_i32(&mut self, left: Value, right: Value) -> Option<StringId> {
+        let (str_id, int, str_first) =
+            if let (Some(id), Some(int)) = (left.as_string(), right.as_i32()) {
+                (id, int, true)
+            } else if let (Some(int), Some(id)) = (left.as_i32(), right.as_string()) {
+                (id, int, false)
+            } else {
+                return None;
+            };
+        let mut buf = [0u8; SHORT_JOIN_MAX];
+        let len = write_ascii_i32(self, str_id, int, str_first, &mut buf)?;
+        if len == 1 {
+            return Some(StringId(u32::from(buf[0]) + 1));
+        }
+        if len <= super::short_cache::MAX_LEN {
+            return Some(self.intern_short_cached(&buf, len));
+        }
+        Some(self.intern_latin1(&buf[..len]))
+    }
+
     /// Computes `left + right` when one side is a string and the other one is a primitive that
     /// always converts. `None` leaves the operands untouched for the complete algorithm.
     pub(crate) fn add_primitives(
@@ -232,6 +299,9 @@ impl StringArena {
         left: Value,
         right: Value,
     ) -> Option<Result<StringId, JsError>> {
+        if let Some(id) = self.add_ascii_i32(left, right) {
+            return Some(Ok(id));
+        }
         if let (Some(left), Some(right)) = (left.as_string(), right.as_string()) {
             return Some(self.concat(left, right));
         }
