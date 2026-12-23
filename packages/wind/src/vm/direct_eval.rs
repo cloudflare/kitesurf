@@ -812,6 +812,31 @@ mod tests {
     }
 
     #[test]
+    fn lazy_new_function_with_many_inner_functions_defers_them_until_the_call() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.enable_lazy_compilation(512);
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!("function f{i}(x) {{ return x + {i}; }}\n"));
+        }
+        engine
+            .eval_script(&format!("var body = {body:?}; var made;"))
+            .expect("setup");
+        let before = engine.realm().vm.chunks.used_len();
+        engine
+            .eval_script("made = new Function(body + 'return f7;')")
+            .expect("compile");
+        let compiled = engine.realm().vm.chunks.used_len();
+        let added = compiled - before;
+        assert!(added >= 1, "added {added}");
+        assert!(added < 50, "added {added}");
+        assert_eq!(engine.eval_script("made()(1)").expect("call"), "8");
+        let ran = engine.realm().vm.chunks.used_len() - before;
+        assert!(ran >= 201, "ran {ran}");
+        assert!(ran < 300, "ran {ran}");
+    }
+
+    #[test]
     fn large_direct_eval_stays_eager() {
         let pad = "/* pad */ ".repeat(600);
         let mut engine = lazy_engine();

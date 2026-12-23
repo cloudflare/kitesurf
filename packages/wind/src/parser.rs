@@ -456,7 +456,9 @@ impl<'a> Parser<'a> {
             },
             _ => None,
         };
-        if let Some(expr) = single_expr {
+        if let Some(expr) = single_expr
+            && self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE
+        {
             self.mark_immediate_callee(expr);
         }
         let body = self.arena.append_stmts(&stmts);
