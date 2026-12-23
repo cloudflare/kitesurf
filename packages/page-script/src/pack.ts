@@ -88,6 +88,18 @@ export function describe(value: unknown): string | undefined {
   return String(value);
 }
 
+/** A client needs to know a node from other objects, and a page can give its class any name. */
+function isNode(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  try {
+    const id: unknown = Reflect.get(value, "_id");
+    const type: unknown = Reflect.get(value, "nodeType");
+    return typeof id === "number" && typeof type === "number";
+  } catch {
+    return false;
+  }
+}
+
 export const SERIALIZATION_BUDGET_EXCEEDED = Symbol("ks-serialization-budget-exceeded");
 
 export function packResult(
@@ -141,10 +153,11 @@ export function packResult(
     objectId = mintHandle(value, frameId);
   }
   const type: PackedResultType = sub === "null" || sub === "array" ? "object" : sub;
-  let subtype: "null" | "array" | "error" | undefined;
+  let subtype: PackedResult["subtype"];
   if (sub === "null") subtype = "null";
   else if (sub === "array") subtype = "array";
   else if (sub === "object" && value instanceof Error) subtype = "error";
+  else if (sub === "object" && isNode(value)) subtype = "node";
   return {
     ok: true,
     type,
