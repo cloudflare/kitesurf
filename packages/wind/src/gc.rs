@@ -21,6 +21,8 @@ mod check;
 pub(crate) use check::is_old;
 mod code;
 mod gray;
+#[cfg(test)]
+mod gray_tests;
 mod mark;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod pace_tests;
