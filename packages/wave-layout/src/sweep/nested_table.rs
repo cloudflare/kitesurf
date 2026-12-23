@@ -6,7 +6,8 @@
 //! captions are asked through `Items::answer`; rows and groups get records of their own from the
 //! kernel's rectangles. The records are written in one pass in document order by `emit`.
 
-use super::{Adapter, CellLine, Child, Given, ItemSize, Items, Nested};
+use super::{Adapter, Answer, CellLine, Child, Given, ItemSize, Items, Nested};
+use crate::sweep::flow::resolve;
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{cell_border, edges, padding_edges, spanned_size, table_edges, CellPlan, Run};
@@ -386,7 +387,65 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
         let inset = padding[1] + padding[3] + border[1] + border[3];
         let content = (inline - inset).max(0.0);
         let given = Given::new(id, &space, content, block);
-        let answer = self.items.answer(item, content, block, &space, false);
+        let mut fast = None;
+        if item < self.cells && self.items.live[item].is_none() {
+            if let Some(line) = self.items.sweep.work.cell_lines.get(&id).copied() {
+                let child = self.items.children[item];
+                if let Some(node) = child.node.node_id {
+                    let laid = &self.laid[item];
+                    let (p, b) = (laid.padding, laid.border);
+                    let sweep = &mut *self.items.sweep;
+                    let mut used = resolve(child.style, content, self.parent.pct_block);
+                    used.width = content;
+                    used.height = block;
+                    if block.is_some() {
+                        used.min_height = 0.0;
+                        used.max_height = f32::INFINITY;
+                    }
+                    used.edge_left = b[3] + p[3];
+                    used.edge_top = b[0] + p[0];
+                    used.top_parts = (b[0], p[0]);
+                    used.edges_x = p[1] + p[3] + b[1] + b[3];
+                    used.edges_y = p[0] + p[2] + b[0] + b[2];
+                    used.has_top_edge = b[0] != 0.0 || p[0] != 0.0;
+                    used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
+                    let style_id = sweep.doc.element(node).and_then(|el| sweep.styles.of(el));
+                    let start = sweep.records.mark();
+                    let record = style_id.and_then(|style_id| {
+                        sweep.plain_cell(node, style_id, self.items.parent, used, line)
+                    });
+                    if let Some(record) = record {
+                        let end = sweep.records.mark();
+                        let (w, h, first, last) = sweep
+                            .records
+                            .blocks
+                            .get(record)
+                            .map_or((0.0, 0.0, NO_BASELINE, NO_BASELINE), |r| {
+                                (r.width, r.height, r.first_baseline, r.last_baseline)
+                            });
+                        let answer = Answer {
+                            inline: w,
+                            size: ItemSize {
+                                block: h,
+                                first: (!first.is_nan()).then_some(first),
+                                last: (!last.is_nan()).then_some(last),
+                            },
+                            reads_height: false,
+                        };
+                        self.items.live[item] = Some(Nested {
+                            start,
+                            end,
+                            given,
+                            answer,
+                            complete: true,
+                            order: child.order,
+                        });
+                        fast = Some(answer);
+                    }
+                }
+            }
+        }
+        let answer = fast.unwrap_or_else(|| self.items.answer(item, content, block, &space, false));
         if block.is_none() {
             self.natural[item] = answer.size.block;
         }
