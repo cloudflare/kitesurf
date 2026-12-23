@@ -356,6 +356,8 @@ fn emit(
     sorted.exclusions.clear();
     sorted.exclusion_ranges.clear();
     sorted.positioned.clear();
+    sorted.margins.clear();
+    sorted.captions.clear();
     sorted.borders.clear();
     let rows_of = &mut scratch.rows_of;
     rows_of.clear();

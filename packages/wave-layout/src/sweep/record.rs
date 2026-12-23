@@ -237,6 +237,57 @@ impl Chunks<BlockRecord> {
     }
 }
 
+/// Values keyed by record, kept in record order for binary search and truncation.
+#[derive(Debug)]
+pub(super) struct RecordList<T> {
+    entries: Vec<(u32, T)>,
+}
+
+impl<T> Default for RecordList<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> RecordList<T> {
+    pub(super) fn insert(&mut self, record: u32, value: T) {
+        match self.entries.binary_search_by_key(&record, |(id, _)| *id) {
+            Ok(at) => self.entries[at].1 = value,
+            Err(at) => self.entries.insert(at, (record, value)),
+        }
+    }
+
+    pub(super) fn get(&self, record: u32) -> Option<&T> {
+        self.entries
+            .binary_search_by_key(&record, |(id, _)| *id)
+            .ok()
+            .map(|at| &self.entries[at].1)
+    }
+
+    pub(super) fn range(&self, start: u32, end: u32) -> impl Iterator<Item = (u32, &T)> {
+        let from = self.entries.partition_point(|(id, _)| *id < start);
+        let to = self.entries.partition_point(|(id, _)| *id < end);
+        self.entries[from..to]
+            .iter()
+            .map(|(id, value)| (*id, value))
+    }
+
+    pub(super) fn truncate_from(&mut self, record: u32) {
+        let at = self.entries.partition_point(|(id, _)| *id < record);
+        self.entries.truncate(at);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(super) fn append(&mut self, other: &mut Self) {
+        self.entries.append(&mut other.entries);
+    }
+}
+
 /// Where a block is on the page, before and after rounding. Its children need both.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Origin {

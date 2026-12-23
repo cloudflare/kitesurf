@@ -328,7 +328,7 @@ impl<'a> RecordView<'a> {
             )
         });
         if section {
-            self.records.captions.get(&parent).copied().unwrap_or(0.0)
+            self.records.captions.get(parent).copied().unwrap_or(0.0)
         } else {
             0.0
         }
@@ -469,7 +469,7 @@ impl<'a> RecordView<'a> {
         let border = self
             .records
             .borders
-            .get(&piece.0)
+            .get(piece.0)
             .copied()
             .unwrap_or_else(|| physical(resolved.border));
         Some(Edges {
@@ -492,7 +492,7 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn margin(&self, piece: RecordPiece) -> Option<PhysicalEdges> {
         let block = self.block(piece)?;
-        if let Some(&margins) = self.records.margins.get(&piece.0) {
+        if let Some(&margins) = self.records.margins.get(piece.0) {
             return Some(margins);
         }
         let style = self.style(piece.0)?;

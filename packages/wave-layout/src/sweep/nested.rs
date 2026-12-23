@@ -37,7 +37,7 @@ use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{BlockRecord, ParagraphRecord, RECORD_DEAD};
+use crate::sweep::record::{BlockRecord, ParagraphRecord, RecordList, RECORD_DEAD};
 use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
 
@@ -81,9 +81,9 @@ impl Records {
         self.exclusions.truncate(mark.exclusions);
         self.exclusion_ranges.truncate(mark.exclusion_ranges);
         self.positioned.truncate(mark.positioned);
-        self.margins.retain(|&id, _| id < mark.block);
-        self.captions.retain(|&id, _| id < mark.block);
-        self.borders.retain(|&id, _| id < mark.block);
+        self.margins.truncate_from(mark.block);
+        self.captions.truncate_from(mark.block);
+        self.borders.truncate_from(mark.block);
     }
 }
 
@@ -442,9 +442,9 @@ struct Sorted {
     exclusions: Vec<FloatExclusion>,
     exclusion_ranges: Vec<ExclusionRange>,
     positioned: Vec<PositionedRecord>,
-    margins: rustc_hash::FxHashMap<u32, PhysicalEdges>,
-    captions: rustc_hash::FxHashMap<u32, f32>,
-    borders: rustc_hash::FxHashMap<u32, PhysicalEdges>,
+    margins: RecordList<PhysicalEdges>,
+    captions: RecordList<f32>,
+    borders: RecordList<PhysicalEdges>,
 }
 
 impl Records {
@@ -474,15 +474,15 @@ impl Records {
             }
             block.end = shift(block.end);
             sorted.blocks.push(block);
-            if let Some(&margins) = self.margins.get(&index) {
-                sorted.margins.insert(shift(index), margins);
-            }
-            if let Some(&top) = self.captions.get(&index) {
-                sorted.captions.insert(shift(index), top);
-            }
-            if let Some(&border) = self.borders.get(&index) {
-                sorted.borders.insert(shift(index), border);
-            }
+        }
+        for (id, margins) in self.margins.range(item.start.block, item.end.block) {
+            sorted.margins.insert(shift(id), *margins);
+        }
+        for (id, top) in self.captions.range(item.start.block, item.end.block) {
+            sorted.captions.insert(shift(id), *top);
+        }
+        for (id, border) in self.borders.range(item.start.block, item.end.block) {
+            sorted.borders.insert(shift(id), *border);
         }
         for index in item.start.paragraph..item.end.paragraph {
             let mut text = *self.paragraphs.get(index)?;
@@ -573,15 +573,9 @@ impl Records {
         self.exclusions.append(&mut sorted.exclusions);
         self.exclusion_ranges.append(&mut sorted.exclusion_ranges);
         self.positioned.append(&mut sorted.positioned);
-        for (id, margins) in sorted.margins.drain() {
-            self.margins.insert(id, margins);
-        }
-        for (id, top) in sorted.captions.drain() {
-            self.captions.insert(id, top);
-        }
-        for (id, border) in sorted.borders.drain() {
-            self.borders.insert(id, border);
-        }
+        self.margins.append(&mut sorted.margins);
+        self.captions.append(&mut sorted.captions);
+        self.borders.append(&mut sorted.borders);
         Some(())
     }
 }
