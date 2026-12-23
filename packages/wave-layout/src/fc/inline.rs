@@ -591,6 +591,36 @@ fn atomic_reads_room(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) ->
         || (space.quirks_mode && crate::fc::given_height::follows_container(style))
 }
 
+/// Whether any box below `id` that the item loop does not visit can read the room.
+fn subtree_reads_room(boxes: &BoxTree, id: BoxId) -> bool {
+    let mut stack: Vec<BoxId> = boxes.children(id).collect();
+    while let Some(child) = stack.pop() {
+        let Some(node) = boxes.get(child) else { continue };
+        let style = boxes.style_by_id(node.style_id);
+        let inline_level = matches!(node.kind, BoxKind::Inline | BoxKind::Text);
+        let reads = if inline_level {
+            style.writing_mode.is_vertical()
+                || matches!(
+                    style.display,
+                    DisplayMode::RubyBase
+                        | DisplayMode::RubyBaseContainer
+                        | DisplayMode::RubyText
+                        | DisplayMode::RubyTextContainer
+                )
+                || style.position == PositionKind::Relative
+                || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+                || style.margin.iter().any(|value| value.has_percentage())
+        } else {
+            matches!(node.kind, BoxKind::Ruby) || style_reads_room(style)
+        };
+        if reads {
+            return true;
+        }
+        stack.extend(boxes.children(child));
+    }
+    false
+}
+
 /// Measure inline content on the lines of floats that are `float_run` wide. Also returns how wide
 /// the floats are that boxes after it share a line with.
 pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, float_run: f32) -> (IntrinsicSizes, f32) {
@@ -598,7 +628,8 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     let Some(style) = boxes.style(box_id) else { return (IntrinsicSizes::default(), 0.0) };
     let mut reads_room = style_reads_room(style)
         || ctx.first_line_sources.contains_key(&box_id)
-        || (space.quirks_mode && crate::fc::given_height::follows_container(style));
+        || (space.quirks_mode && crate::fc::given_height::follows_container(style))
+        || subtree_reads_room(boxes, box_id);
     let root_node = boxes.get(box_id).and_then(|b| b.node_id);
     let root_plaintext = matches!(computed_unicode_bidi(ctx.doc, root_node), UnicodeBidi::Plaintext);
     let (mode, direction) = (style.writing_mode, style.direction);
