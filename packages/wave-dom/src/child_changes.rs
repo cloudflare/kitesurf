@@ -159,6 +159,11 @@ impl Document {
         (!changes.is_empty() && is_known).then_some(changes.changes.as_slice())
     }
 
+    /// The damage stored before style resolution, without what emptied elements add.
+    pub fn raw_damage(&self) -> Damage {
+        self.damage
+    }
+
     /// The elements whose child lists just became empty, or `None` when there were too many.
     pub fn emptied_lists(&self) -> Option<Vec<NodeId>> {
         let mut out = Vec::new();
@@ -253,16 +258,16 @@ impl Document {
             self.damage.insert(Damage::TEXT);
             return;
         }
-        let change = place.map(|place| ChildChange { parent, place });
-        if change.is_none() {
+        let Some(change) = place.map(|place| ChildChange { parent, place }) else {
             self.rare_doc_mut().child_changes.note_emptied(parent);
-        }
+            self.mark_preserve_damage();
+            return;
+        };
         let is_noted = !self.has_emptied_element()
-            && change.is_some_and(|change| {
-                self.rare_doc_mut()
-                    .child_changes
-                    .note(change, removed_boxes)
-            });
+            && self
+                .rare_doc_mut()
+                .child_changes
+                .note(change, removed_boxes);
         if is_noted {
             self.damage.insert(Damage::TEXT);
         } else {

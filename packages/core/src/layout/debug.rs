@@ -52,12 +52,14 @@ impl SweepHandle {
             let mut doc = handle.doc.borrow_mut();
             let doc = &mut *doc;
             let emptied = doc.dom.emptied_lists();
+            let raw_damage = doc.dom.raw_damage();
             doc.resolve_style_only(0.0);
             wave_layout::sweep::reuse_probe::build_marks(
                 &self.0,
                 &doc.dom,
                 flags,
                 emptied.as_deref(),
+                raw_damage,
             )
         };
         handle.ensure_layout();

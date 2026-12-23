@@ -23,6 +23,16 @@ pub(super) const BELOW: u8 = 1 << 3;
 const ANY: u8 = DIRTY | TEXT | CHILDREN;
 /// Turn the CHILDREN marks off, for the negative control of the probe.
 pub(super) const SKIP_CHILDREN: u8 = 1;
+/// Every damage flag that style resolution removes from the style bit.
+const BOX_DAMAGE: Damage = Damage::CONSTRUCT_BOX
+    .union(Damage::LAYOUT)
+    .union(Damage::PAINT)
+    .union(Damage::COUNTERS)
+    .union(Damage::SLOTS);
+/// The damage flags that an emptied list never stores before style resolution.
+const OTHER_BITS: Damage = Damage::CONSTRUCT_BOX
+    .union(Damage::COUNTERS)
+    .union(Damage::SLOTS);
 
 /// One byte per block record, the dirty roots and the page-wide flags. Reused between edits.
 #[derive(Debug, Default)]
@@ -162,14 +172,21 @@ pub(super) fn build(
     index_of: impl Fn(NodeId) -> Option<u32>,
     options: u8,
     emptied: Option<&[NodeId]>,
+    raw_damage: Damage,
     counter_pieces: &[CounterPiece],
     out: &mut Marks,
 ) {
     out.reset(records);
     let changes = doc.child_changes();
     let damage = doc.damage();
-    let is_unknown = damage == Damage::ALL || emptied.is_none();
+    let emptied_unknown = emptied.is_none();
     let emptied = emptied.unwrap_or(&[]);
+    let other_bits = raw_damage.contains(OTHER_BITS);
+    let is_unknown = emptied_unknown
+        || raw_damage == Damage::ALL
+        || damage == Damage::ALL
+        || (damage == BOX_DAMAGE && (emptied.is_empty() || other_bits))
+        || (!emptied.is_empty() && other_bits);
     out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
         for byte in &mut out.bytes {

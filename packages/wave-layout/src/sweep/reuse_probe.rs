@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::flat_tree::flat_parent;
-use wave_dom::{Document, NodeId};
+use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
@@ -49,6 +49,7 @@ pub fn build_marks(
     doc: &Document,
     flags: u32,
     emptied: Option<&[NodeId]>,
+    raw_damage: Damage,
 ) -> ReuseMarks {
     let records = probe.records();
     let index_of = node_map(records);
@@ -66,6 +67,7 @@ pub fn build_marks(
         |node| index_of.get(&node).copied(),
         options,
         emptied,
+        raw_damage,
         &records.counter_pieces,
         &mut marks,
     );
