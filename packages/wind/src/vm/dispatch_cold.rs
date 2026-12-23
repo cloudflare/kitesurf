@@ -11,7 +11,6 @@ use crate::value::{ElementsId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
 use super::dispatch::{bool_value, cell_base};
 use super::frame::CallFrame;
-use super::ops::strict_eq_value;
 use super::{exception, ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
@@ -506,14 +505,18 @@ pub(super) fn binary_const_slow(
         BinaryConstOp::Shl => ops::bitwise_slow(vm, host, Opcode::Shl, left, right, pc),
         BinaryConstOp::Shr => ops::bitwise_slow(vm, host, Opcode::Shr, left, right, pc),
         BinaryConstOp::Ushr => ops::bitwise_slow(vm, host, Opcode::Ushr, left, right, pc),
-        BinaryConstOp::StrictEq => OpResult::Value(bool_value(strict_eq_value(vm, left, right))),
+        BinaryConstOp::StrictEq => match ops::strict_eq_checked(vm, left, right) {
+            Ok(equal) => OpResult::Value(bool_value(equal)),
+            Err(error) => exception::raise_error(vm, pc, error),
+        },
         BinaryConstOp::Lt => ops::lt_slow(vm, host, left, right, pc),
         BinaryConstOp::Le => ops::le_slow(vm, host, left, right, pc),
         BinaryConstOp::Gt => ops::gt_slow(vm, host, left, right, pc),
         BinaryConstOp::Ge => ops::ge_slow(vm, host, left, right, pc),
-        BinaryConstOp::StrictNotEq => {
-            OpResult::Value(bool_value(!strict_eq_value(vm, left, right)))
-        }
+        BinaryConstOp::StrictNotEq => match ops::strict_eq_checked(vm, left, right) {
+            Ok(equal) => OpResult::Value(bool_value(!equal)),
+            Err(error) => exception::raise_error(vm, pc, error),
+        },
         BinaryConstOp::Eq | BinaryConstOp::NotEq => match ops::loose_eq(vm, host, left, right) {
             Ok(equal) => OpResult::Value(bool_value(equal == (op == BinaryConstOp::Eq))),
             Err(error) => exception::raise_error(vm, pc, error),
@@ -546,12 +549,15 @@ pub(super) fn ext_ordered_opcode(op_byte: u8) -> Opcode {
     }
 }
 #[inline(always)]
-pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> bool {
+pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> Option<bool> {
+    if left.is_string() && right.is_string() && left.to_bits() != right.to_bits() {
+        return None;
+    }
     let equal = match strict_eq_fast(left, right) {
         Some(equal) => equal,
-        None => super::ops::strict_eq_value(vm, left, right),
+        None => ops::strict_eq_value(vm, left, right),
     };
-    !equal
+    Some(!equal)
 }
 #[inline(always)]
 pub(super) fn fast_read_upval(pin: Pin, vm: &Vm, index: usize) -> Option<Value> {

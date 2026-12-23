@@ -80,6 +80,31 @@ macro_rules! apply_ran {
     };
 }
 
+macro_rules! raise_error_at {
+    ($vm:expr, $pin:expr, $ipc:expr, $error:expr) => {{
+        let ipc = $pin.index($ipc);
+        let packed: Packed = super::exception::raise_error($vm, ipc, $error).into();
+        if packed.is_caught() {
+            return None;
+        }
+        return ENDED;
+    }};
+}
+
+macro_rules! strict_eq_or_raise {
+    ($vm:expr, $pin:expr, $ipc:expr, $left:expr, $right:expr) => {{
+        let left = $left;
+        let right = $right;
+        match strict_eq_fast(left, right) {
+            Some(equal) => equal,
+            None => match super::ops::strict_eq_checked($vm, left, right) {
+                Ok(equal) => equal,
+                Err(error) => raise_error_at!($vm, $pin, $ipc, error),
+            },
+        }
+    }};
+}
+
 macro_rules! backward_jump {
     ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $target:expr, $pc:expr, $rounds:expr,
      $back_edges:expr) => {{
@@ -418,10 +443,7 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));
                     let right = pin.reg(usize::from(decode_c(word)));
-                    let equal = match strict_eq_fast(left, right) {
-                        Some(equal) => equal,
-                        None => super::ops::strict_eq_value(self, left, right),
-                    };
+                    let equal = strict_eq_or_raise!(self, pin, ipc, left, right);
                     pin.set_reg(usize::from(a), bool_value(equal));
                 }
                 number::Lt => {
@@ -460,10 +482,7 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(a));
                     let right = pin.reg(usize::from(decode_b(word)));
-                    let equal = match strict_eq_fast(left, right) {
-                        Some(equal) => equal,
-                        None => super::ops::strict_eq_value(self, left, right),
-                    };
+                    let equal = strict_eq_or_raise!(self, pin, ipc, left, right);
                     if !equal {
                         let delta = i32::from(decode_imm8(word));
                         jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
@@ -888,10 +907,7 @@ impl Vm {
                     let payload = second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
                     pc = ipc.wrapping_add(2);
-                    let equal = match strict_eq_fast(left, imm) {
-                        Some(equal) => equal,
-                        None => super::ops::strict_eq_value(self, left, imm),
-                    };
+                    let equal = strict_eq_or_raise!(self, pin, ipc, left, imm);
                     if !equal {
                         jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
@@ -920,7 +936,10 @@ impl Vm {
                     pc = ipc.wrapping_add(2);
                     let equal = left.to_bits() == right.to_bits()
                         || ((left.is_string() || left.is_f64())
-                            && equals_constant(self, left, right));
+                            && match equals_constant(self, left, right) {
+                                Ok(equal) => equal,
+                                Err(error) => raise_error_at!(self, pin, ipc, error),
+                            });
                     if equal == (payload & JUMP_WHEN_TRUE != 0) {
                         pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
                     }
@@ -931,7 +950,10 @@ impl Vm {
                     let first = second_word(ipc);
                     let mut slot = case_hash(&self.heap.strings, value) & mask;
                     if pin.const_at((first + slot) as usize).to_bits() != value.to_bits() {
-                        slot = find_clause(self, first, mask, value);
+                        slot = match find_clause(self, first, mask, value) {
+                            Ok(slot) => slot,
+                            Err(error) => raise_error_at!(self, pin, ipc, error),
+                        };
                     }
                     let distance = decode_sjx(word_after(ipc, 2 + slot));
                     pc = ipc.wrapping_add(3 + slot as usize);
@@ -965,7 +987,7 @@ impl Vm {
                         op if op == ExtOp::StrictNotEq as u8 => {
                             let left = pin.reg(usize::from(payload as u8));
                             let right = pin.reg(usize::from((payload >> 8) as u8));
-                            Some(ext_strict_not_eq(self, left, right))
+                            ext_strict_not_eq(self, left, right)
                         }
                         op if op == ExtOp::Eq as u8 || op == ExtOp::NotEq as u8 => {
                             let left = pin.reg(usize::from(payload as u8));

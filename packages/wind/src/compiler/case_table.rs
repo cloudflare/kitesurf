@@ -7,7 +7,7 @@
 
 use crate::compiler::bytecode::{Opcode, encode_abx, encode_sjx};
 use crate::compiler::emit::{Fixup, FixupKind, FuncCtx};
-use crate::error::Span;
+use crate::error::{JsError, Span};
 use crate::string::StringArena;
 use crate::value::{StringId, Value};
 
@@ -45,15 +45,28 @@ pub(crate) fn case_hash(strings: &StringArena, value: Value) -> u32 {
 
 /// Finds the slot of the case that is strictly equal to `value`. It runs no code of the page,
 /// and a text that has no hash yet gets one, so the next search for it is short.
-pub(crate) fn find_case(strings: &mut StringArena, slots: &[Value], value: Value) -> Option<usize> {
-    let mut key = strict_key(value)?;
+pub(crate) fn find_case(
+    strings: &mut StringArena,
+    slots: &[Value],
+    value: Value,
+    charge: &mut dyn FnMut(u64) -> Result<(), JsError>,
+) -> Result<Option<usize>, JsError> {
+    let Some(mut key) = strict_key(value) else {
+        return Ok(None);
+    };
     if let Some(id) = value.as_string() {
         if strings.known_hash(id) == 0 && strings.len(id) > LONG_TEXT {
-            return slots.iter().position(|&case| is_same(strings, case, value));
+            for (index, &case) in slots.iter().enumerate() {
+                if is_same_charged(strings, case, value, &mut *charge)? {
+                    return Ok(Some(index));
+                }
+            }
+            return Ok(None);
         }
         key = Value::from_string(text_key(strings, id));
     }
-    find_slot(strings, slots, key).filter(|&slot| !slots[slot].is_empty())
+    let slot = find_slot_charged(strings, slots, key, &mut *charge)?;
+    Ok(slot.filter(|&slot| !slots[slot].is_empty()))
 }
 
 /// Returns the slot of `key`, or the free slot where the search for it ends. A damaged table can
@@ -66,11 +79,46 @@ fn find_slot(strings: &StringArena, slots: &[Value], key: Value) -> Option<usize
         .find(|&slot| slots[slot].is_empty() || is_same(strings, slots[slot], key))
 }
 
+fn find_slot_charged(
+    strings: &mut StringArena,
+    slots: &[Value],
+    key: Value,
+    charge: &mut dyn FnMut(u64) -> Result<(), JsError>,
+) -> Result<Option<usize>, JsError> {
+    let start = case_hash(strings, key) as usize;
+    let mask = slots.len().wrapping_sub(1);
+    for step in 0..slots.len() {
+        let slot = start.wrapping_add(step) & mask;
+        if slots[slot].is_empty() || is_same_charged(strings, slots[slot], key, &mut *charge)? {
+            return Ok(Some(slot));
+        }
+    }
+    Ok(None)
+}
+
 fn is_same(strings: &StringArena, case: Value, key: Value) -> bool {
     if let (Some(case), Some(key)) = (case.as_string(), key.as_string()) {
         return strings.same_text(case, key);
     }
     case.to_bits() == key.to_bits()
+}
+
+fn is_same_charged(
+    strings: &mut StringArena,
+    case: Value,
+    key: Value,
+    charge: &mut dyn FnMut(u64) -> Result<(), JsError>,
+) -> Result<bool, JsError> {
+    if case.to_bits() == key.to_bits() {
+        return Ok(true);
+    }
+    if let (Some(case), Some(key)) = (case.as_string(), key.as_string()) {
+        let len = strings.len(case);
+        let klen = strings.len(key);
+        charge(u64::from(len.min(klen)).max(1))?;
+        return Ok(strings.same_text(case, key));
+    }
+    Ok(false)
 }
 
 /// Equal texts have to start at the same slot. A single character has a fixed id in place of a
@@ -178,6 +226,10 @@ mod tests {
         Value::from_string(strings.literal(&units))
     }
 
+    fn find(strings: &mut StringArena, slots: &[Value], value: Value) -> Option<usize> {
+        find_case(strings, slots, value, &mut |_| Ok::<(), JsError>(())).expect("charge")
+    }
+
     #[test]
     fn numbers_are_found_in_every_form() {
         let mut strings = StringArena::new();
@@ -194,14 +246,14 @@ mod tests {
         let slots = table(&mut strings, &cases);
         for (number, case) in numbers.into_iter().zip(cases) {
             for value in [case, Value::from_f64(number)] {
-                let slot = find_case(&mut strings, &slots, value).expect("slot");
+                let slot = find(&mut strings, &slots, value).expect("slot");
                 assert_eq!(slots[slot], case, "{number}");
             }
         }
-        let zero = find_case(&mut strings, &slots, Value::from_f64(-0.0));
+        let zero = find(&mut strings, &slots, Value::from_f64(-0.0));
         assert_eq!(zero.map(|slot| slots[slot]), Some(Value::from_i32(0)));
         for value in [Value::from_f64(f64::NAN), Value::from_i32(2), Value::NULL] {
-            assert_eq!(find_case(&mut strings, &slots, value), None);
+            assert_eq!(find(&mut strings, &slots, value), None);
         }
     }
 
@@ -216,16 +268,16 @@ mod tests {
             let slice = strings.slice_view(whole, 1, name.encode_utf16().count() as u32);
             let copy = strings.intern_str(name);
             for id in [slice, copy] {
-                let slot = find_case(&mut strings, &slots, Value::from_string(id));
+                let slot = find(&mut strings, &slots, Value::from_string(id));
                 assert_eq!(slot.map(|slot| slots[slot]), Some(case), "{name}");
             }
         }
         let (left, right) = (strings.intern_str("Ident"), strings.intern_str("ifier"));
         let rope = strings.rope(left, right);
-        let slot = find_case(&mut strings, &slots, Value::from_string(rope));
+        let slot = find(&mut strings, &slots, Value::from_string(rope));
         assert_eq!(slot.map(|slot| slots[slot]), Some(cases[2]));
         for value in [text(&mut strings, "Identifies"), Value::from_i32(1)] {
-            assert_eq!(find_case(&mut strings, &slots, value), None);
+            assert_eq!(find(&mut strings, &slots, value), None);
         }
     }
 
@@ -237,13 +289,10 @@ mod tests {
         let slots = table(&mut strings, &cases);
         let half = strings.intern_str(&long[..200]);
         let rope = strings.rope(half, half);
-        let slot = find_case(&mut strings, &slots, Value::from_string(rope));
+        let slot = find(&mut strings, &slots, Value::from_string(rope));
         assert_eq!(slot.map(|slot| slots[slot]), Some(cases[1]));
         assert!(strings.text(rope).is_none(), "the rope is still one");
         let other = strings.rope(rope, half);
-        assert_eq!(
-            find_case(&mut strings, &slots, Value::from_string(other)),
-            None
-        );
+        assert_eq!(find(&mut strings, &slots, Value::from_string(other)), None);
     }
 }

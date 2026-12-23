@@ -12,6 +12,7 @@ use crate::compiler::bytecode::{
     CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, PrimKind, decode_a, decode_b, decode_c,
 };
 use crate::compiler::case_table::find_case;
+use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::Value;
 
@@ -45,19 +46,19 @@ pub(super) fn is_prim(vm: &Vm, value: Value, prim: u16) -> bool {
     }
 }
 
-/// Compares two values, or returns `None` when that may run code of the page.
+/// Compares two values, or returns `Ok(None)` when that may run code of the page.
 #[inline(always)]
 pub(super) fn compare_values(
-    vm: &Vm,
+    vm: &mut Vm,
     test: CompareTest,
     left: Value,
     right: Value,
-) -> Option<bool> {
-    match test {
-        CompareTest::StrictEq => {
-            let known = strict_eq_fast(left, right);
-            Some(known.unwrap_or_else(|| ops::strict_eq_value(vm, left, right)))
-        }
+) -> Result<Option<bool>, JsError> {
+    let result = match test {
+        CompareTest::StrictEq => match strict_eq_fast(left, right) {
+            Some(equal) => Some(equal),
+            None => Some(ops::strict_eq_checked(vm, left, right)?),
+        },
         CompareTest::LooseEq => super::fast_ops::loose_eq_fast(vm, left, right),
         CompareTest::Lt => compare_fast(Opcode::Lt, left, right),
         CompareTest::Le => compare_fast(Opcode::Le, left, right),
@@ -67,7 +68,8 @@ pub(super) fn compare_values(
         | CompareTest::BelowOrEqual
         | CompareTest::Above
         | CompareTest::AboveOrEqual => compare_unsigned(test, left, right),
-    }
+    };
+    Ok(result)
 }
 
 /// As four more cases in `compare_values`, these doubled the size of the `CmpJmp` arm. All
@@ -112,17 +114,44 @@ fn unsigned_slow(
 /// Compares a string or a double with a constant that has other bits. Both can still be equal:
 /// texts that a script puts together are new strings, and a double can hold an integer.
 #[inline(never)]
-pub(super) fn equals_constant(vm: &Vm, value: Value, constant: Value) -> bool {
+pub(super) fn equals_constant(vm: &mut Vm, value: Value, constant: Value) -> Result<bool, JsError> {
     if let (Some(left), Some(right)) = (value.as_string(), constant.as_string()) {
-        return vm.heap.strings.same_text(left, right);
+        return ops::string_eq_checked(vm, left, right);
     }
-    constant.is_number() && value.as_f64() == constant.as_f64()
+    Ok(constant.is_number() && value.as_f64() == constant.as_f64())
+}
+
+struct FuelCharge {
+    fuel: u64,
+    remainder: u64,
+}
+
+impl FuelCharge {
+    fn charge(&mut self, units: u64) -> Result<(), JsError> {
+        if self.fuel == u64::MAX {
+            return Ok(());
+        }
+        let total = self.remainder.saturating_add(units);
+        self.remainder = total % super::NATIVE_WORK_PER_STEP;
+        self.fuel = self
+            .fuel
+            .saturating_sub(total / super::NATIVE_WORK_PER_STEP);
+        if self.fuel == 0 {
+            return Err(exception::fuel_error());
+        }
+        Ok(())
+    }
 }
 
 /// Finds the jump of a `Switch` for a value that is not at the first place to look. The jump
 /// after those of all slots is for a value without a case.
 #[inline(never)]
-pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u32 {
+pub(super) fn find_clause(
+    vm: &mut Vm,
+    first: u32,
+    mask: u32,
+    value: Value,
+) -> Result<u32, JsError> {
     let consts = vm
         .top_frame()
         .and_then(|frame| vm.chunks.get(frame.chunk)?.as_resident())
@@ -130,7 +159,16 @@ pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u
     let slots = consts
         .get(first as usize..=(first + mask) as usize)
         .unwrap_or(&[]);
-    find_case(&mut vm.heap.strings, slots, value).map_or(mask + 1, |slot| slot as u32)
+    let mut charge = FuelCharge {
+        fuel: vm.fuel,
+        remainder: vm.work_remainder,
+    };
+    let outcome = find_case(&mut vm.heap.strings, slots, value, &mut |units: u64| {
+        charge.charge(units)
+    });
+    vm.fuel = charge.fuel;
+    vm.work_remainder = charge.remainder;
+    Ok(outcome?.map_or(mask + 1, |slot| slot as u32))
 }
 
 /// Runs `LoadPrims`. The compiled loop over the registers would be larger inside the
@@ -159,9 +197,10 @@ pub(super) fn compare_slow(
     pc: u32,
 ) -> CompareVerdict {
     let result = match test {
-        CompareTest::StrictEq => OpResult::Value(super::dispatch::bool_value(
-            ops::strict_eq_value(vm, left, right),
-        )),
+        CompareTest::StrictEq => match ops::strict_eq_checked(vm, left, right) {
+            Ok(equal) => OpResult::Value(super::dispatch::bool_value(equal)),
+            Err(error) => exception::raise_error(vm, pc, error),
+        },
         CompareTest::LooseEq => match ops::loose_eq(vm, host, left, right) {
             Ok(equal) => OpResult::Value(super::dispatch::bool_value(equal)),
             Err(error) => exception::raise_error(vm, pc, error),
@@ -205,15 +244,28 @@ macro_rules! compared_slowly {
     }};
 }
 
+macro_rules! compared_or_slow {
+    ($vm:expr, $host:expr, $pin:expr, $test:expr, $left:expr, $right:expr, $ipc:expr) => {{
+        match compare_values($vm, $test, $left, $right) {
+            Ok(Some(result)) => result,
+            Ok(None) => compared_slowly!($vm, $host, $pin, $test, $left, $right, $ipc),
+            Err(error) => {
+                let ipc = $pin.index($ipc);
+                match super::exception::raise_error($vm, ipc, error) {
+                    super::OpResult::Caught => return None,
+                    _ => return ENDED,
+                }
+            }
+        }
+    }};
+}
+
 macro_rules! fused_cmp_arm {
     ($vm:expr, $host:expr, $pin:expr, $test:expr, $word:expr, $ipc:expr, $pc:expr, $rounds:expr,
      $back_edges:expr) => {{
         let left = $pin.reg(usize::from(decode_a($word)));
         let right = $pin.reg(usize::from(decode_b($word)));
-        let result = match compare_values($vm, $test, left, right) {
-            Some(result) => result,
-            None => compared_slowly!($vm, $host, $pin, $test, left, right, $ipc),
-        };
+        let result = compared_or_slow!($vm, $host, $pin, $test, left, right, $ipc);
         if !result {
             let delta = i32::from(decode_imm8($word));
             jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
@@ -228,10 +280,7 @@ macro_rules! imm_cmp_arm {
         let right = Value::from_i32(i32::from(decode_bx($word)));
         let delta = super::sign_extend_24(second_word($ipc)) as i32;
         $pc = $ipc.wrapping_add(2);
-        let result = match compare_values($vm, $test, left, right) {
-            Some(result) => result,
-            None => compared_slowly!($vm, $host, $pin, $test, left, right, $ipc),
-        };
+        let result = compared_or_slow!($vm, $host, $pin, $test, left, right, $ipc);
         if !result {
             jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);
         }
@@ -245,10 +294,7 @@ macro_rules! test_jump_arm {
         let payload = second_word($ipc);
         let test = CompareTest::from_payload(payload).unwrap_or(CompareTest::StrictEq);
         $pc = $ipc.wrapping_add(2);
-        let result = match compare_values($vm, test, left, $right) {
-            Some(result) => result,
-            None => compared_slowly!($vm, $host, $pin, test, left, $right, $ipc),
-        };
+        let result = compared_or_slow!($vm, $host, $pin, test, left, $right, $ipc);
         if result == (payload & JUMP_WHEN_TRUE != 0) {
             let delta = super::sign_extend_24(payload) as i32;
             jump_delta!($vm, $host, $pin, $ipc, delta, $pc, $rounds, $back_edges);

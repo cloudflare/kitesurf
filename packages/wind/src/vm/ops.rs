@@ -303,6 +303,36 @@ fn strict_eq(vm: &Vm, left: Value, right: Value) -> bool {
     false
 }
 
+/// Work charged for comparing two strings: one unit per compared code unit.
+#[inline]
+pub(crate) fn string_compare_work(left: u32, right: u32) -> u64 {
+    u64::from(left.min(right)).max(1)
+}
+
+/// Charges fuel before comparing two string texts, then returns whether they are equal.
+pub(crate) fn string_eq_checked(
+    vm: &mut Vm,
+    left: StringId,
+    right: StringId,
+) -> Result<bool, JsError> {
+    if left == right {
+        return Ok(true);
+    }
+    let len = vm.heap.strings.len(left);
+    let rlen = vm.heap.strings.len(right);
+    vm.charge_work(string_compare_work(len, rlen))?;
+    Ok(vm.heap.strings.same_text(left, right))
+}
+
+/// Strict equality that charges fuel when it compares string text. Infallible callers use
+/// strict_eq_value, which runs no allocation and charges nothing.
+pub(crate) fn strict_eq_checked(vm: &mut Vm, left: Value, right: Value) -> Result<bool, JsError> {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        return string_eq_checked(vm, a, b);
+    }
+    Ok(strict_eq(vm, left, right))
+}
+
 /// Orders two primitives, one a BigInt, by exact value: f64 rounding merges BigInts past 2^53.
 /// `None` is unordered: a NaN, or a string that StringToBigInt rejects.
 fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<Option<Ordering>> {
@@ -337,6 +367,9 @@ pub(crate) fn loose_eq(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -
         return Ok(left.is_loosely_nullish() && right.is_loosely_nullish());
     }
     if type_of(left) == type_of(right) {
+        if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+            return string_eq_checked(vm, a, b);
+        }
         return Ok(strict_eq(vm, left, right));
     }
     if left.is_object() || right.is_object() {
@@ -400,7 +433,14 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
     let (left, right) = to_primitives(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        let order = vm.heap.strings.compare(a, b);
+        let order = if a == b {
+            Ordering::Equal
+        } else {
+            let len = vm.heap.strings.len(a);
+            let rlen = vm.heap.strings.len(b);
+            vm.charge_work(string_compare_work(len, rlen))?;
+            vm.heap.strings.compare(a, b)
+        };
         return Ok(Some(if inclusive {
             order.is_le()
         } else {
@@ -769,6 +809,7 @@ pub(crate) fn ge_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc
     }
 }
 
+/// Infallible strict equality for callers without mutable fuel; VM comparisons charge instead.
 pub(crate) fn strict_eq_value(vm: &Vm, left: Value, right: Value) -> bool {
     strict_eq(vm, left, right)
 }

@@ -225,7 +225,7 @@ mod tests {
             "TypeError:true"
         );
         let reentrant = "(() => {
-            const re = Object.create(RegExp.prototype);
+            const re = /a/;
             let fail = false;
             Object.defineProperty(re, 'global', {
                 get() { if (fail) throw 42; return false } });

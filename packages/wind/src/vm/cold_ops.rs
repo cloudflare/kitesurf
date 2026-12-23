@@ -418,7 +418,10 @@ fn run_ext(
         ExtOp::StrictNotEq => {
             let left = read_reg(vm, base, args.b0());
             let right = read_reg(vm, base, args.b1());
-            let equal = ops::strict_eq_value(vm, left, right);
+            let equal = match ops::strict_eq_checked(vm, left, right) {
+                Ok(equal) => equal,
+                Err(error) => return error_outcome(vm, instr_pc, error),
+            };
             set_dest(vm, base + usize::from(args.reg0()), bool_value(!equal));
             ExtOutcome::Continue
         }

@@ -7,9 +7,11 @@
 use core::cmp::Ordering;
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, Heap};
+use crate::heap::ElementsKind;
 use crate::string::{StringArena, StringKind};
 use crate::value::{StringId, Value};
+use crate::vm::Vm;
+use crate::vm::ops::string_compare_work;
 
 /// Comparison mode for [`index_of_dense`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,7 +23,7 @@ pub enum IndexEqMode {
 }
 
 /// Default lexicographic sort; `Ok(false)` means that an object or symbol needs the generic path.
-pub fn sort_default_lex(elements: &mut ElementsKind, heap: &mut Heap) -> Result<bool, JsError> {
+pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool, JsError> {
     match elements {
         ElementsKind::Empty => Ok(true),
         ElementsKind::PackedI32(data) => {
@@ -34,18 +36,18 @@ pub fn sort_default_lex(elements: &mut ElementsKind, heap: &mut Heap) -> Result<
             for &value in data.iter() {
                 keys.push(SortKey::Owned(buffer.format(value).to_owned()));
             }
-            sort_with_keys(data, &keys, &heap.strings)?;
+            sort_with_keys(data, &keys, vm)?;
             Ok(true)
         }
         ElementsKind::PackedValues(data) => {
             let mut keys = Vec::with_capacity(data.len());
             for &value in data.iter() {
-                let Some(key) = lex_key(value, heap)? else {
+                let Some(key) = lex_key(value, vm)? else {
                     return Ok(false);
                 };
                 keys.push(key);
             }
-            sort_with_keys(data, &keys, &heap.strings)?;
+            sort_with_keys(data, &keys, vm)?;
             Ok(true)
         }
         ElementsKind::Sparse(_) => Ok(false),
@@ -426,27 +428,66 @@ impl SortKey {
     }
 }
 
-fn sort_with_keys<T: Copy>(
-    values: &mut [T],
-    keys: &[SortKey],
-    strings: &StringArena,
-) -> Result<(), JsError> {
+fn sort_with_keys<T: Copy>(values: &mut [T], keys: &[SortKey], vm: &mut Vm) -> Result<(), JsError> {
     let mut order: Vec<usize> = (0..keys.len()).collect();
     stable_sort_by(&mut order, |left, right| {
-        Ok(compare_lex_keys(&keys[left], &keys[right], strings))
+        compare_lex_keys(&keys[left], &keys[right], vm)
     })?;
     let sorted: Vec<T> = order.iter().map(|&index| values[index]).collect();
     values.copy_from_slice(&sorted);
     Ok(())
 }
 
-fn compare_lex_keys(left: &SortKey, right: &SortKey, strings: &StringArena) -> Ordering {
+fn view_len(view: StrView<'_>) -> u32 {
+    match view {
+        StrView::Latin1(bytes) => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        StrView::Utf16(units) => u32::try_from(units.len()).unwrap_or(u32::MAX),
+    }
+}
+
+fn owned_len(text: &str) -> u32 {
+    u32::try_from(text.len()).unwrap_or(u32::MAX)
+}
+
+fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Ordering, JsError> {
     let left_rank = left.rank();
     let right_rank = right.rank();
     if left_rank != right_rank {
-        return left_rank.cmp(&right_rank);
+        return Ok(left_rank.cmp(&right_rank));
     }
-    match (left, right) {
+    let work = {
+        let strings = &vm.heap.strings;
+        match (left, right) {
+            (SortKey::Str(a), SortKey::Str(b)) => {
+                if a == b {
+                    return Ok(Ordering::Equal);
+                }
+                let left_view = string_view(strings, *a);
+                let right_view = string_view(strings, *b);
+                string_compare_work(view_len(left_view), view_len(right_view))
+            }
+            (SortKey::Str(a), SortKey::Owned(b)) => {
+                let left_view = string_view(strings, *a);
+                string_compare_work(view_len(left_view), owned_len(b))
+            }
+            (SortKey::Owned(a), SortKey::Str(b)) => {
+                let right_view = string_view(strings, *b);
+                string_compare_work(owned_len(a), view_len(right_view))
+            }
+            (SortKey::Owned(a), SortKey::Owned(b)) => {
+                if a == b {
+                    return Ok(Ordering::Equal);
+                }
+                string_compare_work(owned_len(a), owned_len(b))
+            }
+            _ => 0,
+        }
+    };
+    if work > 0 {
+        vm.charge_work(work)?;
+    }
+    let strings = &vm.heap.strings;
+    Ok(match (left, right) {
         (SortKey::Str(a), SortKey::Str(b)) => {
             compare_views(string_view(strings, *a), string_view(strings, *b))
         }
@@ -458,10 +499,10 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, strings: &StringArena) -> O
         }
         (SortKey::Owned(a), SortKey::Owned(b)) => a.as_bytes().cmp(b.as_bytes()),
         _ => Ordering::Equal,
-    }
+    })
 }
 
-fn lex_key(value: Value, heap: &mut Heap) -> Result<Option<SortKey>, JsError> {
+fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
     if value.is_empty() {
         return Ok(Some(SortKey::Hole));
     }
@@ -469,7 +510,17 @@ fn lex_key(value: Value, heap: &mut Heap) -> Result<Option<SortKey>, JsError> {
         return Ok(Some(SortKey::Undefined));
     }
     if let Some(id) = value.as_string() {
-        heap.strings.flatten(id);
+        let pending = vm.heap.strings.get(id).is_some_and(|data| {
+            matches!(
+                &data.kind,
+                StringKind::Rope { .. } | StringKind::Slice { .. }
+            )
+        });
+        if pending {
+            let len = vm.heap.strings.len(id);
+            vm.charge_work(u64::from(len).max(1))?;
+        }
+        vm.heap.strings.flatten(id);
         return Ok(Some(SortKey::Str(id)));
     }
     if let Some(integer) = value.as_i32() {
@@ -488,7 +539,7 @@ fn lex_key(value: Value, heap: &mut Heap) -> Result<Option<SortKey>, JsError> {
         return Ok(Some(SortKey::Owned("null".to_owned())));
     }
     if let Some(id) = value.as_bigint() {
-        let Some(big) = heap.bigint(id) else {
+        let Some(big) = vm.heap.bigint(id) else {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 "bigint handle is not live",
@@ -661,6 +712,7 @@ fn copy_values(values: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::heap::Heap;
     use crate::value::{ObjectId, SymbolId};
     use num_bigint::BigInt;
 
@@ -727,16 +779,16 @@ mod tests {
 
     #[test]
     fn sort_default_lex_numbers_match_number_to_string() {
-        let mut heap = Heap::new();
+        let mut vm = Vm::new();
         let mut int_data = ints(&[10, 2, -1, 0, 100, -20, i32::MIN, i32::MAX]);
-        assert!(sort_default_lex(&mut int_data, &mut heap).unwrap());
+        assert!(sort_default_lex(&mut int_data, &mut vm).unwrap());
         assert_i32(&int_data, &[-1, -20, i32::MIN, 0, 10, 100, 2, i32::MAX]);
         let mut many: Vec<i32> = (-1200..1200).chain((0..31).map(|bit| 1 << bit)).collect();
         many.extend([999_999_999, 1_000_000_000, -1_000_000_000, 0, 7]);
         let mut expected = many.clone();
         expected.sort_by_key(ToString::to_string);
         let mut many = ints(&many);
-        assert!(sort_default_lex(&mut many, &mut heap).unwrap());
+        assert!(sort_default_lex(&mut many, &mut vm).unwrap());
         assert_i32(&many, &expected);
         let values = [
             10.0,
@@ -749,7 +801,7 @@ mod tests {
             0.0,
         ];
         let mut float_data = floats(&values);
-        assert!(sort_default_lex(&mut float_data, &mut heap).unwrap());
+        assert!(sort_default_lex(&mut float_data, &mut vm).unwrap());
         let data = f64_data(&float_data);
         assert_eq!(data[0], f64::NEG_INFINITY);
         assert!(data[1] == 0.0 && data[1].is_sign_negative());
@@ -760,16 +812,16 @@ mod tests {
 
     #[test]
     fn sort_default_lex_packed_values_compares_primitives_and_specials() {
-        let mut heap = Heap::new();
-        let two = string(&mut heap, "2");
-        let acute = string(&mut heap, "é");
-        let wide = string(&mut heap, "\u{100}");
-        let big = Value::from_bigint(heap.alloc_bigint(BigInt::from(12)));
+        let mut vm = Vm::new();
+        let two = string(&mut vm.heap, "2");
+        let acute = string(&mut vm.heap, "é");
+        let wide = string(&mut vm.heap, "\u{100}");
+        let big = Value::from_bigint(vm.heap.alloc_bigint(BigInt::from(12)));
         let mut input = vec![Value::from_i32(10), two, Value::from_i32(2)];
         input.extend([Value::TRUE, Value::NULL, Value::UNDEFINED]);
         input.extend([Value::EMPTY, acute, wide, big]);
         let mut elements = packed(&input);
-        assert!(sort_default_lex(&mut elements, &mut heap).unwrap());
+        assert!(sort_default_lex(&mut elements, &mut vm).unwrap());
         let mut expected = vec![Value::from_i32(10), big, two, Value::from_i32(2)];
         expected.extend([Value::NULL, Value::TRUE, acute, wide]);
         expected.extend([Value::UNDEFINED, Value::EMPTY]);
@@ -778,31 +830,31 @@ mod tests {
 
     #[test]
     fn sort_default_lex_compares_utf16_units_and_flattens_ropes() {
-        let mut heap = Heap::new();
-        let a = string(&mut heap, "a");
-        let ab = string(&mut heap, "ab");
-        let wide = string(&mut heap, "a\u{100}");
-        let left = heap.strings.intern_latin1(b"a");
-        let right = heap.strings.intern_latin1(b"b");
-        let rope = Value::from_string(heap.strings.rope(left, right));
-        let z = string(&mut heap, "z");
+        let mut vm = Vm::new();
+        let a = string(&mut vm.heap, "a");
+        let ab = string(&mut vm.heap, "ab");
+        let wide = string(&mut vm.heap, "a\u{100}");
+        let left = vm.heap.strings.intern_latin1(b"a");
+        let right = vm.heap.strings.intern_latin1(b"b");
+        let rope = Value::from_string(vm.heap.strings.rope(left, right));
+        let z = string(&mut vm.heap, "z");
         let mut elements = packed(&[z, wide, rope, ab, a]);
-        assert!(sort_default_lex(&mut elements, &mut heap).unwrap());
+        assert!(sort_default_lex(&mut elements, &mut vm).unwrap());
         assert_values(&elements, &[a, rope, ab, wide, z]);
     }
 
     #[test]
     fn sort_default_lex_leaves_objects_and_symbols_to_the_generic_path() {
-        let mut heap = Heap::new();
+        let mut vm = Vm::new();
         let object = Value::from_object(ObjectId::from_raw(1).unwrap());
         let mut elements = packed(&[Value::from_i32(2), object, Value::from_i32(1)]);
-        assert!(!sort_default_lex(&mut elements, &mut heap).unwrap());
+        assert!(!sort_default_lex(&mut elements, &mut vm).unwrap());
         assert_values(&elements, &[Value::from_i32(2), object, Value::from_i32(1)]);
         let symbol = Value::from_symbol(SymbolId(40));
         let mut with_symbol = packed(&[symbol, Value::from_i32(1)]);
-        assert!(!sort_default_lex(&mut with_symbol, &mut heap).unwrap());
-        assert!(!sort_default_lex(&mut sparse(), &mut heap).unwrap());
-        assert!(sort_default_lex(&mut ElementsKind::Empty, &mut heap).unwrap());
+        assert!(!sort_default_lex(&mut with_symbol, &mut vm).unwrap());
+        assert!(!sort_default_lex(&mut sparse(), &mut vm).unwrap());
+        assert!(sort_default_lex(&mut ElementsKind::Empty, &mut vm).unwrap());
     }
 
     #[test]

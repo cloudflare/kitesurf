@@ -83,3 +83,21 @@ fn instanceof_uses_has_instance_and_ordinary_has_instance() {
         ),
     ]);
 }
+
+#[test]
+fn huge_rope_equality_charges_fuel() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var ropeA = 'x', ropeB = 'x'; \
+             for (var i = 0; i < 27; i++) { ropeA += ropeA; ropeB += ropeB } 0",
+        )
+        .expect("ropes");
+    engine.realm_mut().vm.reset_fuel(1_000);
+    let error = engine
+        .eval_script("var count = 0; while (true) { if (ropeA === ropeB) count++ } count")
+        .expect_err("rope fuel");
+    assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    assert_eq!(engine.realm().vm.fuel, 0);
+}

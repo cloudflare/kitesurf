@@ -361,7 +361,7 @@ pub(super) fn sort_array_like(
             restore_kind(vm, elements, kind);
         } else {
             root_kind_values(vm, &kind);
-            let outcome = array_ops::sort_default_lex(&mut kind, &mut vm.heap);
+            let outcome = array_ops::sort_default_lex(&mut kind, vm);
             restore_kind(vm, elements, kind);
             match outcome {
                 Ok(true) => return Ok(()),

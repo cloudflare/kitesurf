@@ -77,8 +77,10 @@ pub(crate) fn add_computed(
     value: Value,
 ) -> Result<(), JsError> {
     let flags = PropertyFlags::DEFAULT;
-    let next = if header.flags & FLAG_IS_PROTO != 0 {
+    let next = if vm.installing_builtins {
         vm.heap.shapes.transition(header.shape, atom, flags)
+    } else if header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.transition_bounded(header.shape, atom, flags)
     } else {
         vm.heap.shapes.transition_computed(header.shape, atom)
     };
@@ -166,10 +168,13 @@ pub(crate) fn change_attributes(
     change: impl Fn(Atom, PropertyFlags) -> PropertyFlags,
 ) -> bool {
     let mut header = vm.heap.header(id);
-    header.shape = vm.heap.shapes.with_attributes(header.shape, change);
-    if header.shape == ShapeId::DICT {
+    let Some(shape) = vm.heap.shapes.with_attributes(header.shape, change) else {
+        return false;
+    };
+    if shape == ShapeId::DICT {
         return false;
     }
+    header.shape = shape;
     vm.heap.set_header(id, &header);
     true
 }
