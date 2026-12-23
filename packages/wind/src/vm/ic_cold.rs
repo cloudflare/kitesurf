@@ -79,24 +79,7 @@ fn pack_kind(kind: IcKind) -> u32 {
 }
 
 fn entry_kind(entry: &PicEntry) -> IcKind {
-    let raw = (entry.aux & 0xFF) as u8;
-    match raw {
-        1 => IcKind::OwnInline,
-        2 => IcKind::OwnOverflow,
-        3 => IcKind::ProtoConst,
-        4 => IcKind::TransitionInline,
-        5 => IcKind::ArrayLength,
-        6 => IcKind::StringLength,
-        7 => IcKind::HostDirect,
-        8 => IcKind::Polymorphic,
-        9 => IcKind::Megamorphic,
-        10 => IcKind::Dictionary,
-        11 => IcKind::StringMember,
-        12 => IcKind::Accessor,
-        13 => IcKind::TypedLength,
-        14 => IcKind::TransitionOverflow,
-        _ => IcKind::Uninitialized,
-    }
+    IcKind::from_raw((entry.aux & 0xFF) as u8)
 }
 
 fn entry_meta(entry: &PicEntry) -> u32 {
@@ -131,7 +114,8 @@ pub(super) fn add_pic_entry(
         IcKind::Uninitialized
         | IcKind::HostDirect
         | IcKind::StringLength
-        | IcKind::StringMember => true,
+        | IcKind::StringMember
+        | IcKind::NumberMember => true,
         IcKind::Polymorphic => false,
         _ => same_case(&current, &entry),
     };
@@ -550,6 +534,16 @@ pub(crate) fn get_prop_ic(
     get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, instr_pc, entered)
 }
 
+fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
+    if answered_by_kind(vm, atom) {
+        return None;
+    }
+    if obj.is_string() {
+        return Some(IcKind::StringMember);
+    }
+    obj.is_number().then_some(IcKind::NumberMember)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_prop_ic_with(
     vm: &mut Vm,
@@ -623,12 +617,11 @@ fn get_prop_ic_with(
     }
     match property::get_property(vm, host, obj, cache.atom) {
         Ok(value) => {
-            if obj.is_string()
-                && cache.kind() == IcKind::Uninitialized
-                && !answered_by_kind(vm, cache.atom)
+            if cache.kind() == IcKind::Uninitialized
+                && let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
             {
                 let mut next = cache;
-                next.aux = pack_kind(IcKind::StringMember);
+                next.aux = pack_kind(kind);
                 store_ic(vm, chunk, ic_index, next);
             }
             OpResult::Value(value)

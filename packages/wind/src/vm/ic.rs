@@ -570,12 +570,17 @@ pub(crate) fn fast_get_other(
             _ => None,
         };
     }
-    let id = obj.as_string()?;
-    if kind == IcKind::StringLength as u32 || kind == IcKind::ArrayLength as u32 {
-        return Some(Value::from_u32(vm.heap.strings.len(id)));
-    }
-    let start = vm.intrinsics.string_proto?;
-    let inherited = kind == IcKind::StringMember as u32
+    let (start, member_kind) = if let Some(id) = obj.as_string() {
+        if kind == IcKind::StringLength as u32 || kind == IcKind::ArrayLength as u32 {
+            return Some(Value::from_u32(vm.heap.strings.len(id)));
+        }
+        (vm.intrinsics.string_proto?, IcKind::StringMember as u32)
+    } else if obj.is_number() {
+        (vm.intrinsics.number_proto?, IcKind::NumberMember as u32)
+    } else {
+        return None;
+    };
+    let inherited = kind == member_kind
         || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
     if inherited {
         answer(proto_cache::inherited(vm, start, cache.atom))

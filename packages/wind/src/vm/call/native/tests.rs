@@ -365,3 +365,74 @@ fn a_limited_budget_is_spent_alike() {
         }
     }
 }
+
+#[test]
+fn to_fixed_shortcut_matches_reflect_apply() {
+    let values = [
+        "0",
+        "-0",
+        "1.005",
+        "1.25",
+        "1.45",
+        "-1.5",
+        "2.5",
+        "-1e-300",
+        "5e-324",
+        "1 / 7",
+        "1e20",
+        "1e21",
+        "4503599627370495.5",
+        "4503599627370496",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "new Number(1.5)",
+        "'not a number'",
+        "undefined",
+    ];
+    let args = [
+        "[]",
+        "[0]",
+        "[1]",
+        "[2]",
+        "[3]",
+        "[10]",
+        "[11]",
+        "[20]",
+        "[-1]",
+        "[101]",
+        "[2.7]",
+        "[-0.5]",
+        "[NaN]",
+        "[Infinity]",
+        "[\"2\"]",
+        "[{ valueOf() { return 2 } }]",
+        "[2, 99]",
+    ];
+    let mut source = String::new();
+    for value in values {
+        for args in args {
+            source.push_str(&format!(
+                "same(Number.prototype.toFixed, {value}, {value}, {args});\n"
+            ));
+        }
+    }
+    compare(&source);
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        "var v = 1.5; function spin(n) { for (let i = 0; i < n; i++) { (i / 7).toFixed(2); (i).toFixed() } } spin(3)",
+    );
+    let before = total(Event::BuiltinCall);
+    run(&mut engine, "spin(10)");
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
+    run(
+        &mut engine,
+        "function call(d) { return v.toFixed(d) } call(2)",
+    );
+    run(
+        &mut engine,
+        "Number.prototype.toFixed = function (d) { return 'x' + d }",
+    );
+    assert_eq!(run(&mut engine, "call(2)"), "x2");
+}

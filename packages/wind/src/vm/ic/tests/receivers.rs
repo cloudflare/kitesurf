@@ -210,3 +210,34 @@ fn host_objects_answer_every_read_through_a_chain() {
         "own,5"
     );
 }
+
+#[test]
+fn number_prototype_methods_stay_fast_and_track_changes() {
+    super::assert_fast("var x = 1.5, n = 42;", "x.toFixed(2); n.toString(16)");
+    let source = "(() => {
+        const original = Number.prototype.toFixed, out = [];
+        const mixed = [1, 1.5, NaN, Infinity, -0];
+        out.push(mixed.map((v) => v.toFixed(2)).join(','));
+        const site = (v, d) => v.toFixed(d);
+        site(1.5, 2);
+        Number.prototype.toFixed = function (d) { return 'c' + d };
+        out.push(site(1.5, 2));
+        delete Number.prototype.toFixed;
+        out.push(String((1).toFixed));
+        Number.prototype.toFixed = original;
+        let reads = 0;
+        Object.defineProperty(Number.prototype, 'tag', { get() { 'use strict'; reads++; return typeof this + ':' + this } });
+        const tag = (v) => v.tag;
+        tag(3);
+        const got = [tag(3), tag(3)];
+        out.push(reads === 3 && got[0] === 'number:3' && got[1] === 'number:3' ? 'number:3' : 'bad');
+        const f = (o) => o.toFixed(2);
+        const obj = { toFixed() { return 'obj' } }, obj2 = { toFixed() { return 'obj2' } };
+        out.push([f(obj), f(1.25), f(obj2)].join(','));
+        return out.join('|');
+    })()";
+    assert_eq!(
+        eval(source),
+        "1.00,1.50,NaN,Infinity,0.00|c2|undefined|number:3|obj,1.25,obj2"
+    );
+}
