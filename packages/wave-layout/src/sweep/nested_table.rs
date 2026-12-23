@@ -86,6 +86,7 @@ struct TableItems<'w, 'a, H> {
     host: &'w mut H,
     boxes: &'a BoxTree,
     parts: &'w TableParts,
+    fallback: &'a BoxStyle,
     parent: ConstraintSpace,
     failed: bool,
 }
@@ -94,7 +95,7 @@ impl<H: TableHost> ItemSizes for TableItems<'_, '_, H> {
     fn style(&self, item: usize) -> &BoxStyle {
         self.boxes
             .style(self.parts.items[item])
-            .expect("table item style")
+            .unwrap_or(self.fallback)
     }
 
     fn intrinsic(&mut self, item: usize) -> (f32, f32) {
@@ -175,6 +176,7 @@ pub(in crate::sweep) fn intrinsic_for(
             host,
             boxes,
             parts: &parts,
+            fallback: style,
             parent: space.clone(),
             failed: false,
         };
