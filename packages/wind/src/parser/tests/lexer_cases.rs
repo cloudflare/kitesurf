@@ -408,8 +408,8 @@ fn bench_double_parse_peek() {
         "label: while (flag) { break label; } ",
         "class Sample { static make() { return 1; } ",
         "async method() { return /re/g.test(\"x\"); } ",
-        "get item() { return this.value; } set item(v) { this.value = v; } ",
-        "const text = `a${alpha}b`; } }\n",
+        "get item() { return this.value; } set item(v) { this.value = v; } } ",
+        "const text = `a${alpha}b`; }\n",
     );
     let mut source = String::new();
     while source.len() < 50_000 {
