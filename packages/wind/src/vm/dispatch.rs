@@ -21,8 +21,8 @@ use super::dispatch_cold::{
 };
 use super::call::fast_return;
 use super::compare_jumps::{
-    PureEq, compare_slow, compare_values, equals_constant, find_clause, is_prim, load_prims,
-    raise_fuel_error, second_word, strict_eq_slow, word_after,
+    PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
+    load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
 };
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
@@ -499,6 +499,7 @@ impl Vm {
                             && let Some(value) = view_own(self, view, cache, id)
                         {
                             pin.set_reg(usize::from(a), value);
+                            pc = follow_get_prop(self, pin, view, pc);
                             continue;
                         }
                     } else {
