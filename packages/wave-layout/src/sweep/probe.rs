@@ -662,7 +662,7 @@ fn show(rect: PhysicalRect) -> String {
 }
 
 /// Whether a width-store node or a block below it is marked.
-fn marked_below(
+pub(super) fn marked_below(
     doc: &Document,
     node: NodeId,
     marks: &Marks,

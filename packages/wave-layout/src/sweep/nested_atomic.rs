@@ -394,6 +394,7 @@ impl Sweep<'_, '_> {
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.flags |= RECORD_ATOMIC;
         }
+        self.records.note_leaf_space(record, id, &space);
         let size = PhysicalSize {
             width: old.rect.width,
             height: old.rect.height,
