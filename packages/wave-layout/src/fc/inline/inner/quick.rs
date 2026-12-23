@@ -28,7 +28,6 @@ pub(super) const R_BLOCK_STYLE: u8 = 0;
 pub(super) const R_INLINE_STYLE: u8 = 1;
 pub(super) const R_ELEMENT: u8 = 2;
 pub(super) const R_WORD_NONASCII: u8 = 3;
-pub(super) const R_SPAN: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
@@ -665,6 +664,7 @@ fn measure_segment(
     qs_index: u32,
     segment: &str,
     trim: usize,
+    context: ShapeContext<'_>,
 ) -> Option<(f32, f32, f32, f32, f32)> {
     let style = boxes.style_by_id(style_id);
     let first = segment.chars().next().unwrap_or(' ');
@@ -712,6 +712,17 @@ fn measure_segment(
     key = wave_text::font_choice::fnv1a(key, segment.bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
     key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if !context.before.is_empty() || !context.after.is_empty() {
+        key = wave_text::font_choice::fnv1a(
+            key,
+            context
+                .before
+                .bytes()
+                .chain([0xff])
+                .chain(context.after.bytes())
+                .chain([0xfe]),
+        );
+    }
     if key == 0 {
         key = 1;
     }
@@ -754,12 +765,8 @@ fn measure_segment(
     let features = &qs.features;
     let glyph_mark = quick.shaped.glyphs.len();
     let run_mark = quick.shaped.runs.len();
-    text.shaper.shape_run_in_context_with_features(
-        params,
-        ShapeContext::default(),
-        features,
-        &mut quick.shaped,
-    );
+    text.shaper
+        .shape_run_in_context_with_features(params, context, features, &mut quick.shaped);
     let width: f32 = quick.shaped.runs[run_mark..]
         .iter()
         .map(|run| run.advance)
@@ -1270,7 +1277,6 @@ struct PrevText {
     len: u32,
     style_id: StyleId,
     qs: u32,
-    event: usize,
     font: i32,
     weight: f32,
 }
@@ -1351,71 +1357,12 @@ pub(super) fn segment_events(
                     continue;
                 }
                 let style = boxes.style_by_id(style_id);
-                if let Some(prev) = prev_text {
-                    let prev_source =
-                        &flow[prev.start as usize..prev.start as usize + prev.len as usize];
-                    if !prev_source.ends_with(' ') && !source.starts_with(' ') && !opaque_between {
-                        let prev_style = boxes.style_by_id(prev.style_id);
-                        let alike = quick.style_list[prev.qs as usize].shape_key
-                            == quick.style_list[qs as usize].shape_key;
-                        if alike {
-                            let first = source.chars().next().unwrap_or(' ');
-                            let (font, weight) =
-                                resolve_pick(quick, text, boxes, style_id, qs, first);
-                            if font == prev.font && weight.to_bits() == prev.weight.to_bits() {
-                                let font_id = if prev.font < 0 {
-                                    None
-                                } else {
-                                    FontId::from_index(prev.font as u32)
-                                };
-                                let (bytes, face) = font_id
-                                    .and_then(|id| text.fonts.font_data(id))
-                                    .unwrap_or((&[], 0));
-                                let font_blob = font_id
-                                    .and_then(|id| text.fonts.font_blob(id))
-                                    .map(|(blob, _)| blob);
-                                let params = ShapeRunParams {
-                                    font_id: font_id.map_or(0, FontId::index),
-                                    font_generation: text.fonts.generation(),
-                                    font_bytes: bytes,
-                                    font_blob,
-                                    face_index: face,
-                                    font_size_px: prev_style.font_size,
-                                    text: prev_source,
-                                    source_offset: 0,
-                                    is_rtl: false,
-                                    is_vertical: false,
-                                    letter_spacing: prev_style.letter_spacing,
-                                    word_spacing: prev_style.word_spacing,
-                                    options: ShapeRunOptions {
-                                        weight: prev.weight,
-                                        optical_size: true,
-                                        kerning: prev_style.font_kerning,
-                                        ligatures: prev_style.font_ligatures,
-                                    },
-                                };
-                                let own = edge_grapheme(prev_source, false);
-                                let other = edge_grapheme(source, true);
-                                if text.shaper.graphemes_interact(params, own, other) {
-                                    let cause = if !own.is_ascii() || !other.is_ascii() {
-                                        3
-                                    } else if events[prev.event + 1..index].iter().any(|item| {
-                                        matches!(
-                                            item,
-                                            Event::EdgeStart { .. } | Event::EdgeEnd { .. }
-                                        )
-                                    }) {
-                                        1
-                                    } else {
-                                        0
-                                    };
-                                    quick.span_causes[cause] += 1;
-                                    return Err(R_SPAN);
-                                }
-                            }
-                        }
+                let before = match prev_text {
+                    Some(prev) if !opaque_between => {
+                        join_before(quick, text, boxes, flow, events, index, prev)
                     }
-                }
+                    _ => None,
+                };
                 let cfg = LineBreakConfig {
                     word_break: WordBreak::Normal,
                     overflow_wrap: style.overflow_wrap,
@@ -1441,6 +1388,7 @@ pub(super) fn segment_events(
                 let mut last_item: Option<usize> = None;
                 let mut last_char = source.chars().next().unwrap_or(' ');
                 let mut chunk_ends_word = false;
+                let mut first_segment = true;
                 while pos < bytes.len() && quick_ok {
                     if keep && bytes[pos] == b'\n' {
                         // A word right before a kept newline is one item with it in the full path.
@@ -1452,6 +1400,7 @@ pub(super) fn segment_events(
                         quick.items.push(newline_item());
                         last_item = None;
                         last_char = '\n';
+                        first_segment = false;
                         pos += 1;
                         continue;
                     }
@@ -1466,6 +1415,14 @@ pub(super) fn segment_events(
                     while pos < chunk_end {
                         if bytes[pos] == b' ' {
                             let segment = " ";
+                            let context = ShapeContext {
+                                before: if first_segment {
+                                    before.unwrap_or("")
+                                } else {
+                                    ""
+                                },
+                                after: "",
+                            };
                             let (width, trailing, over, under, line_height) = measure_segment(
                                 quick,
                                 text,
@@ -1474,6 +1431,7 @@ pub(super) fn segment_events(
                                 qs,
                                 segment,
                                 trim_of(segment),
+                                context,
                             )
                             .ok_or(R_WORD_NONASCII)?;
                             quick.items.push(QItem {
@@ -1490,6 +1448,7 @@ pub(super) fn segment_events(
                             last_item = Some(quick.items.len() - 1);
                             last_char = ' ';
                             chunk_ends_word = false;
+                            first_segment = false;
                             pos += 1;
                             continue;
                         }
@@ -1503,6 +1462,22 @@ pub(super) fn segment_events(
                         let has_space = pos < chunk_end;
                         let segment_end = if has_space { pos + 1 } else { pos };
                         let segment = &source[word_start..segment_end];
+                        let after = if segment_end == bytes.len() {
+                            let first = segment.chars().next().unwrap_or(' ');
+                            let (font, weight) =
+                                resolve_pick(quick, text, boxes, style_id, qs, first);
+                            join_after(quick, text, boxes, flow, events, index, (font, weight))
+                        } else {
+                            None
+                        };
+                        let context = ShapeContext {
+                            before: if first_segment {
+                                before.unwrap_or("")
+                            } else {
+                                ""
+                            },
+                            after: after.unwrap_or(""),
+                        };
                         let (width, trailing, over, under, line_height) = measure_segment(
                             quick,
                             text,
@@ -1511,6 +1486,7 @@ pub(super) fn segment_events(
                             qs,
                             segment,
                             trim_of(segment),
+                            context,
                         )
                         .ok_or(R_WORD_NONASCII)?;
                         quick.items.push(QItem {
@@ -1527,6 +1503,7 @@ pub(super) fn segment_events(
                         last_item = Some(quick.items.len() - 1);
                         last_char = segment.chars().next().unwrap_or(' ');
                         chunk_ends_word = !has_space;
+                        first_segment = false;
                         if has_space {
                             pos += 1;
                         }
@@ -1548,6 +1525,7 @@ pub(super) fn segment_events(
                     let last_break = breaks.len() - 1;
                     let mut segment_start = 0usize;
                     last_char = source.chars().next().unwrap_or(' ');
+                    first_segment = true;
                     for (br_index, br) in breaks.iter().copied().enumerate() {
                         let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
                         if end < segment_start || end > source.len() {
@@ -1570,6 +1548,22 @@ pub(super) fn segment_events(
                             } else {
                                 wrap && !br.soft_hyphen
                             };
+                            let after = if visible_end == source.len() {
+                                let first = segment.chars().next().unwrap_or(' ');
+                                let (font, weight) =
+                                    resolve_pick(quick, text, boxes, style_id, qs, first);
+                                join_after(quick, text, boxes, flow, events, index, (font, weight))
+                            } else {
+                                None
+                            };
+                            let context = ShapeContext {
+                                before: if first_segment {
+                                    before.unwrap_or("")
+                                } else {
+                                    ""
+                                },
+                                after: after.unwrap_or(""),
+                            };
                             let (width, trailing, over, under, line_height) = measure_segment(
                                 quick,
                                 text,
@@ -1578,6 +1572,7 @@ pub(super) fn segment_events(
                                 qs,
                                 segment,
                                 trim_of(segment),
+                                context,
                             )
                             .ok_or(R_WORD_NONASCII)?;
                             quick.items.push(QItem {
@@ -1592,9 +1587,11 @@ pub(super) fn segment_events(
                                 line_height,
                             });
                             last_char = segment.chars().next().unwrap_or(' ');
+                            first_segment = false;
                         }
                         if br.mandatory {
                             quick.items.push(newline_item());
+                            first_segment = false;
                         }
                         segment_start = end;
                     }
@@ -1613,7 +1610,6 @@ pub(super) fn segment_events(
                     len,
                     style_id,
                     qs,
-                    event: index,
                     font,
                     weight,
                 });
@@ -1924,4 +1920,167 @@ pub(super) fn find(
         (extents.over, extents.under, extents.line_height),
     );
     Some(lines)
+}
+
+/// Shaping parameters for a pair check at a text edge, without glyphs.
+fn text_params<'a>(
+    fonts: &'a FontRegistry,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    font: i32,
+    weight: f32,
+    source: &'a str,
+) -> ShapeRunParams<'a> {
+    let style = boxes.style_by_id(style_id);
+    let font_id = if font < 0 {
+        None
+    } else {
+        FontId::from_index(font as u32)
+    };
+    let (bytes, face) = font_id
+        .and_then(|id| fonts.font_data(id))
+        .unwrap_or((&[], 0));
+    let font_blob = font_id
+        .and_then(|id| fonts.font_blob(id))
+        .map(|(blob, _)| blob);
+    ShapeRunParams {
+        font_id: font_id.map_or(0, FontId::index),
+        font_generation: fonts.generation(),
+        font_bytes: bytes,
+        font_blob,
+        face_index: face,
+        font_size_px: style.font_size,
+        text: source,
+        source_offset: 0,
+        is_rtl: false,
+        is_vertical: false,
+        letter_spacing: style.letter_spacing,
+        word_spacing: style.word_spacing,
+        options: ShapeRunOptions {
+            weight,
+            optical_size: true,
+            kerning: style.font_kerning,
+            ligatures: style.font_ligatures,
+        },
+    }
+}
+
+/// The last grapheme of the previous piece, when it shapes with the start of this one.
+fn join_before<'a>(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    flow: &'a str,
+    events: &[Event],
+    index: usize,
+    prev: PrevText,
+) -> Option<&'a str> {
+    let Event::Text {
+        start,
+        len,
+        style_id,
+        qs,
+        ..
+    } = *events.get(index)?
+    else {
+        return None;
+    };
+    let start = start as usize;
+    let source = flow.get(start..start + len as usize)?;
+    let start = prev.start as usize;
+    let prev_source = flow.get(start..start + prev.len as usize)?;
+    if !prev_source.chars().next_back().is_some_and(joins_across)
+        || !source.chars().next().is_some_and(joins_across)
+    {
+        return None;
+    }
+    if quick.style_list[prev.qs as usize].shape_key != quick.style_list[qs as usize].shape_key {
+        return None;
+    }
+    let other = edge_grapheme(source, true);
+    let first = other.chars().next()?;
+    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, first);
+    if font != prev.font || weight.to_bits() != prev.weight.to_bits() {
+        return None;
+    }
+    let own = edge_grapheme(prev_source, false);
+    let params = text_params(
+        &text.fonts,
+        boxes,
+        prev.style_id,
+        prev.font,
+        prev.weight,
+        prev_source,
+    );
+    text.shaper
+        .graphemes_interact(params, own, other)
+        .then_some(own)
+}
+
+/// The first grapheme of the next piece, when it shapes with the end of this one.
+fn join_after<'a>(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    flow: &'a str,
+    events: &[Event],
+    index: usize,
+    face: (i32, f32),
+) -> Option<&'a str> {
+    let Event::Text {
+        start,
+        len,
+        style_id,
+        qs,
+        ..
+    } = *events.get(index)?
+    else {
+        return None;
+    };
+    let start = start as usize;
+    let source = flow.get(start..start + len as usize)?;
+    let (font, weight) = face;
+    let mut next = None;
+    for event in &events[index + 1..] {
+        match *event {
+            Event::EdgeStart { opaque, .. } | Event::EdgeEnd { opaque, .. } => {
+                if opaque {
+                    return None;
+                }
+            }
+            Event::Text {
+                start,
+                len,
+                style_id,
+                qs,
+                ..
+            } => {
+                let start = start as usize;
+                let next_source = flow.get(start..start + len as usize)?;
+                next = Some((style_id, qs, next_source));
+                break;
+            }
+            Event::Break => return None,
+        }
+    }
+    let (next_style, next_qs, next_source) = next?;
+    if !source.chars().next_back().is_some_and(joins_across)
+        || !next_source.chars().next().is_some_and(joins_across)
+    {
+        return None;
+    }
+    if quick.style_list[qs as usize].shape_key != quick.style_list[next_qs as usize].shape_key {
+        return None;
+    }
+    let other = edge_grapheme(next_source, true);
+    let first = other.chars().next()?;
+    let (next_font, next_weight) = resolve_pick(quick, text, boxes, next_style, next_qs, first);
+    if next_font != font || next_weight.to_bits() != weight.to_bits() {
+        return None;
+    }
+    let own = edge_grapheme(source, false);
+    let params = text_params(&text.fonts, boxes, style_id, font, weight, source);
+    text.shaper
+        .graphemes_interact(params, own, other)
+        .then_some(other)
 }
