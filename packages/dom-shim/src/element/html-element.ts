@@ -238,12 +238,24 @@ interface CustomizedBuiltinDefinition {
   readonly extendsTag: string;
 }
 const customizedBuiltinDefinitions = new WeakMap<object, CustomizedBuiltinDefinition>();
+const wrappedDefineFns = new WeakSet<Function>();
 let customElementsRegistry: unknown;
 
 function wrapCustomElementRegistry(registry: unknown): unknown {
   if (registry === null || typeof registry !== "object") return registry;
-  const define = Reflect.get(registry, "define");
-  if (typeof define !== "function") return registry;
+  let target: object = registry;
+  const proto = Object.getPrototypeOf(registry);
+  if (
+    !Object.prototype.hasOwnProperty.call(registry, "define") &&
+    proto !== null &&
+    typeof proto === "object" &&
+    proto !== Object.prototype &&
+    Object.prototype.hasOwnProperty.call(proto, "define")
+  ) {
+    target = proto;
+  }
+  const define = Reflect.get(target, "define");
+  if (typeof define !== "function" || wrappedDefineFns.has(define)) return registry;
   const wrapped = function (this: unknown, ...args: unknown[]): unknown {
     const result = Reflect.apply(define, this, args);
     try {
@@ -258,9 +270,25 @@ function wrapCustomElementRegistry(registry: unknown): unknown {
     } catch {}
     return result;
   };
-  Object.defineProperty(wrapped, "name", { value: "define", configurable: true });
-  Object.defineProperty(wrapped, "length", { value: 2, configurable: true });
-  Reflect.set(registry, "define", wrapped);
+  Object.defineProperty(wrapped, "name", {
+    value: "define",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(wrapped, "length", {
+    value: 2,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  wrappedDefineFns.add(wrapped);
+  Object.defineProperty(target, "define", {
+    value: wrapped,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
   return registry;
 }
 

@@ -502,11 +502,11 @@ export interface CompositionEvent extends UIEvent {
   initCompositionEvent(typeArg: string, bubblesArg?: boolean, cancelableArg?: boolean, viewArg?: unknown | null, dataArg?: string): void;
 }
 export interface CustomElementRegistry {
-  // define(name: string, constructor: CustomElementConstructor, options?: ElementDefinitionOptions): void;
-  // get(name: string): CustomElementConstructor | undefined;
-  // getName(constructor: CustomElementConstructor): string | null;
-  // whenDefined(name: string): Promise<CustomElementConstructor>;
-  // upgrade(root: Node): void;
+  define(name: string, constructor: CustomElementConstructor, options?: ElementDefinitionOptions): void;
+  get(name: string): CustomElementConstructor | undefined;
+  getName(constructor: CustomElementConstructor): string | null;
+  whenDefined(name: string): Promise<CustomElementConstructor>;
+  upgrade(root: Node): void;
   // initialize(root: Node): void;
 }
 export interface CustomEvent extends Event {

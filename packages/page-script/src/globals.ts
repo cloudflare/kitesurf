@@ -24,6 +24,7 @@ import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
+import { getCustomElementTagName, installCustomElements } from "./custom-elements.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
@@ -517,10 +518,6 @@ function installWebAssemblyShim(): void {
 // installGlobals runs again on teardown; Function and eval are patched once.
 let functionPatched = false;
 let evalPatched = false;
-// Reverse registry (ctor to defined tag), filled by customElements.define() and read by the
-// HTMLElement constructor. Module-level: only the first installGlobals defines customElements,
-// but every call re-wraps HTMLElement, so both must see the same map.
-const ctorTagNames = new WeakMap<object, string>();
 
 // Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
 // WPT runner serves every test from http://web-platform.test:8000, including its .https.any
@@ -3015,7 +3012,7 @@ export function installGlobals(
             Object.setPrototypeOf(frame.target, new.target.prototype);
             return frame.target;
           }
-          const tag = ctorTagNames.get(new.target);
+          const tag = getCustomElementTagName(new.target);
           const mint = ksInternals.createElementNoUpgrade;
           if (tag && typeof mint === "function") {
             const element = mint(tag);
@@ -3063,253 +3060,7 @@ export function installGlobals(
       }
       globalThis.HTMLElement = Patched;
     }
-    if (typeof globalThis.customElements !== "object") {
-      const registry = new Map();
-      const observedAttributes = new WeakMap<object, Set<string>>();
-      const attributeChangedCallbacks = new WeakMap<object, Function>();
-      const upgradingElements = new WeakSet<object>();
-      const failedElements = new WeakSet<object>();
-      const queuedAttributeChanges = new WeakMap<object, any[][]>();
-      const whenDefinedResolvers = new Map();
-      const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
-        ksInternals.reportException?.(error);
-        console.error("[kitesurf] " + callback + " for " + tagName + " threw:", error);
-      };
-      const upgradeCustomElement = (
-        element: any,
-        customElementConstructor: any,
-        options: { tagName?: string; fireConnectedCallback?: boolean } = {},
-      ): void => {
-        const tagName = options.tagName ?? "?";
-        try {
-          if (customElementConstructor.prototype.isPrototypeOf(element)) return;
-          if (failedElements.has(element) || upgradingElements.has(element)) return;
-          const initialAttributes = (Array.from(element.attributes || []) as any[]).map((attr) => ({
-            name: String(attr.localName || attr.name || ""),
-            value: String(attr.value),
-            namespace: attr.namespaceURI ?? null,
-          }));
-          const htmlElementConstructor = globalThis.HTMLElement;
-          let constructed = true;
-          upgradingElements.add(element);
-          if (htmlElementConstructor && "_upgradeTarget" in htmlElementConstructor) {
-            (htmlElementConstructor as any)._upgradeTarget = element;
-            try {
-              new customElementConstructor();
-            } catch (error) {
-              constructed = false;
-              reportCallbackError("custom-element constructor", tagName, error);
-            } finally {
-              (htmlElementConstructor as any)._upgradeTarget = null;
-            }
-          } else {
-            Object.setPrototypeOf(element, customElementConstructor.prototype);
-            try {
-              customElementConstructor.call(element);
-            } catch {
-              try {
-                customElementConstructor.prototype.constructor.call(element);
-              } catch {
-                constructed = false;
-              }
-            }
-          }
-          upgradingElements.delete(element);
-          if (!constructed) {
-            failedElements.add(element);
-            queuedAttributeChanges.delete(element);
-            return;
-          }
-          const observed = observedAttributes.get(customElementConstructor);
-          const attributeChanged = attributeChangedCallbacks.get(customElementConstructor);
-          if (observed && attributeChanged) {
-            for (const attr of initialAttributes) {
-              if (!observed.has(attr.name)) continue;
-              try {
-                attributeChanged.call(element, attr.name, null, attr.value, attr.namespace);
-              } catch (error) {
-                reportCallbackError("attributeChangedCallback", tagName, error);
-              }
-            }
-            for (const args of queuedAttributeChanges.get(element) || []) {
-              try {
-                attributeChanged.call(element, ...args);
-              } catch (error) {
-                reportCallbackError("attributeChangedCallback", tagName, error);
-              }
-            }
-          }
-          queuedAttributeChanges.delete(element);
-          if (options.fireConnectedCallback && typeof element.connectedCallback === "function") {
-            try {
-              element.connectedCallback();
-            } catch (error) {
-              reportCallbackError("connectedCallback", tagName, error);
-            }
-          }
-        } catch (error) {
-          console.warn("[kitesurf] custom element upgrade failed for " + tagName, error);
-        }
-      };
-      ksInternals.upgradeCustomElement = (element: any, tagName: string): void => {
-        const customElementConstructor = registry.get(tagName);
-        if (typeof customElementConstructor !== "function") return;
-        upgradeCustomElement(element, customElementConstructor, {
-          tagName,
-          fireConnectedCallback: false,
-        });
-      };
-      ksInternals.notifyCustomElementAttributeChanged = (
-        element: any,
-        name: string,
-        oldValue: string | null,
-        newValue: string | null,
-        namespace: string | null,
-      ): void => {
-        const tagName = String(element?.localName || "");
-        const customElementConstructor = registry.get(tagName);
-        const observed =
-          customElementConstructor && observedAttributes.get(customElementConstructor);
-        const attributeChanged =
-          customElementConstructor && attributeChangedCallbacks.get(customElementConstructor);
-        if (
-          !observed?.has(name) ||
-          !customElementConstructor?.prototype.isPrototypeOf(element) ||
-          !attributeChanged ||
-          failedElements.has(element)
-        ) {
-          return;
-        }
-        if (upgradingElements.has(element)) {
-          const queued = queuedAttributeChanges.get(element) || [];
-          queued.push([name, oldValue, newValue, namespace]);
-          queuedAttributeChanges.set(element, queued);
-          return;
-        }
-        try {
-          attributeChanged.call(element, name, oldValue, newValue, namespace);
-        } catch (error) {
-          reportCallbackError("attributeChangedCallback", tagName, error);
-        }
-      };
-      ksInternals.customElementObservesAttribute = (element: any, name: string): boolean => {
-        const customElementConstructor = registry.get(String(element?.localName || ""));
-        return !!(
-          customElementConstructor &&
-          observedAttributes.get(customElementConstructor)?.has(name) &&
-          customElementConstructor.prototype.isPrototypeOf(element) &&
-          !failedElements.has(element)
-        );
-      };
-      // Other documents have no registry and a DOMParser one's ids are its handle's. Markup parsed
-      // into a created document reads this ownerDocument, so the scriptless check walks ancestors.
-      const inPageTree = (node: any): boolean =>
-        node === document ||
-        (node?.ownerDocument === document && !ksInternals.inScriptlessDocument?.(node));
-      const customElementCandidates = (root: any, includeRoot: boolean, tagName: string) => {
-        const rootId = root?._id;
-        if (typeof rootId !== "number" || rootId < 0 || !inPageTree(root)) return [];
-        return candidatesUnder(rootId, includeRoot, tagName);
-      };
-      const candidatesUnder = (rootId: number, includeRoot: boolean, tagName: string) => {
-        const elements: any[] = [];
-        for (const id of state.dom?.customElementCandidates(rootId, includeRoot, tagName) ?? []) {
-          const element = state.resolveNodeId(id);
-          if (element) elements.push(element);
-        }
-        return elements;
-      };
-      const upgradeIfDefined = (element: any): void => {
-        const tagName = String(element.localName || "");
-        const customElementConstructor = registry.get(tagName);
-        if (typeof customElementConstructor !== "function") return;
-        upgradeCustomElement(element, customElementConstructor, {
-          tagName,
-          fireConnectedCallback: element.isConnected === true,
-        });
-      };
-      const upgradeParsed = (nodeIds: readonly number[]): void => {
-        for (const id of nodeIds) {
-          for (const element of candidatesUnder(id, true, "")) upgradeIfDefined(element);
-        }
-      };
-      ksInternals.notifyConnected = (rootElement: any) => {
-        try {
-          if (registry.size === 0) return;
-          if (!rootElement || rootElement.nodeType !== 1 || !rootElement.isConnected) return;
-          const upgradable = inPageTree(rootElement);
-          for (const element of candidatesUnder(rootElement._id, true, "")) {
-            const tagName = String(element.localName || "");
-            const customElementConstructor = registry.get(tagName);
-            if (typeof customElementConstructor !== "function") continue;
-            if (!customElementConstructor.prototype.isPrototypeOf(element)) {
-              if (upgradable) upgradeIfDefined(element);
-              continue;
-            }
-            const custom = !failedElements.has(element) && !upgradingElements.has(element);
-            if (custom && typeof element.connectedCallback === "function") {
-              try {
-                element.connectedCallback();
-              } catch (error) {
-                reportCallbackError("connectedCallback", tagName, error);
-              }
-            }
-          }
-        } catch {}
-      };
-      globalThis.customElements = {
-        define(tagName, customElementConstructor) {
-          if (registry.has(tagName)) return;
-          const observedAttributeNames = new Set<string>();
-          if (typeof customElementConstructor?.prototype?.attributeChangedCallback === "function") {
-            for (const attribute of Array.from(customElementConstructor.observedAttributes || [])) {
-              observedAttributeNames.add(String(attribute));
-            }
-            attributeChangedCallbacks.set(
-              customElementConstructor,
-              customElementConstructor.prototype.attributeChangedCallback,
-            );
-          }
-          registry.set(tagName, customElementConstructor);
-          ksInternals.upgradeParsedCustomElements = upgradeParsed;
-          observedAttributes.set(customElementConstructor, observedAttributeNames);
-          try {
-            ctorTagNames.set(customElementConstructor, String(tagName));
-          } catch {}
-          for (const element of customElementCandidates(document, false, String(tagName))) {
-            upgradeCustomElement(element, customElementConstructor, {
-              tagName,
-              fireConnectedCallback: element.isConnected === true,
-            });
-          }
-          const resolvers = whenDefinedResolvers.get(tagName);
-          if (resolvers) {
-            resolvers.forEach((resolve) => resolve(customElementConstructor));
-            whenDefinedResolvers.delete(tagName);
-          }
-        },
-        get(tagName) {
-          return registry.get(tagName);
-        },
-        whenDefined(tagName) {
-          if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
-          return new Promise((resolve) => {
-            const resolvers = whenDefinedResolvers.get(tagName) || [];
-            resolvers.push(resolve);
-            whenDefinedResolvers.set(tagName, resolvers);
-          });
-        },
-        upgrade(root) {
-          if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
-            throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
-          }
-          for (const element of customElementCandidates(root, true, "")) {
-            upgradeIfDefined(element);
-          }
-        },
-        polyfillWrapFlushCallback() {},
-      };
-    }
+    installCustomElements(doc);
     installIdleCallbackGlobals();
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {
       try {
@@ -4971,16 +4722,6 @@ export function installGlobals(
     const winMiscDefaults: Record<string, any> = {
       closed: false,
       crossOriginIsolated: Boolean(isSecurePageContext && options.crossOriginIsolated === true),
-      customElements: {
-        define() {},
-        get() {
-          return undefined;
-        },
-        whenDefined() {
-          return Promise.resolve();
-        },
-        upgrade() {},
-      },
       external: {
         AddSearchProvider() {},
         IsSearchProviderInstalled() {
@@ -5421,7 +5162,6 @@ export function installGlobals(
       "CanvasRenderingContext2D",
       "CloseWatcher",
       "CommandEvent",
-      "CustomElementRegistry",
       "CustomStateSet",
       "DataTransfer",
       "DataTransferItem",
