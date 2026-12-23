@@ -12,7 +12,7 @@ use crate::value::{ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
-use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT};
+use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED};
 use super::super::instance_of::constructor_prototype;
 use super::start::{Place, closure_parts, find, find_plain, push};
 use super::{CallSite, instance};
@@ -108,13 +108,17 @@ pub(super) fn push_construct(
         return None;
     }
     let ways = if marks & FLAG_CTOR != 0 {
-        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS
+        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | Entry::CONSTRUCTS_DERIVED
     } else {
         Entry::CONSTRUCTS
     };
     let target = find(vm, callee, index, chunk, ways)?;
-    let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
-    let (this, sampled) = instance::create(vm, proto);
+    let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
+        (Value::EMPTY, FRAME_IS_SAMPLED)
+    } else {
+        let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
+        instance::create(vm, proto)
+    };
     let base = site.window();
     if let Some(register) = vm.regs.get_mut(base) {
         *register = this;
