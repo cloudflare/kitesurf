@@ -44,6 +44,30 @@ struct Gap {
     after: Option<BoxId>,
 }
 
+/// Collect every sibling in `first..=last` under `parent`, or return `None` if the endpoints
+/// are no longer valid siblings in order so layout falls back to a full rebuild.
+fn collect_run(
+    doc: &Document,
+    parent: NodeId,
+    first: NodeId,
+    last: NodeId,
+    rebuilt: &mut FxHashSet<NodeId>,
+) -> Option<()> {
+    let is_child = |node: NodeId| doc.links(node).and_then(|l| l.parent) == Some(parent);
+    if !is_child(first) || !is_child(last) {
+        return None;
+    }
+    let mut current = Some(first);
+    while let Some(node) = current {
+        rebuilt.insert(node);
+        if node == last {
+            return Some(());
+        }
+        current = doc.links(node).and_then(|links| links.next_sibling);
+    }
+    None
+}
+
 impl<'a> Edits<'a> {
     /// Sort the dirty nodes, or return `None` if one is neither a text nor in a list of children
     /// that changed.
@@ -52,18 +76,31 @@ impl<'a> Edits<'a> {
         dirty: &DirtyNodes<'_>,
         changes: &[ChildChange],
     ) -> Option<Self> {
-        let parent = |node: NodeId| doc.links(node)?.parent;
-        let is_there = |change: &&ChildChange| parent(change.place.node()) == Some(change.parent);
-        let changes: Vec<ChildChange> = changes.iter().filter(is_there).copied().collect();
-        let lists: FxHashSet<NodeId> = changes.iter().map(|change| change.parent).collect();
-        let new = changes.iter().filter_map(|change| match change.place {
-            ChildPlace::New(node) => Some(node),
-            _ => None,
-        });
+        let parent_of = |node: NodeId| doc.links(node)?.parent;
+        let mut live = Vec::with_capacity(changes.len());
+        let mut rebuilt = FxHashSet::default();
+        for &change in changes {
+            if !doc.is_in_document(change.parent) {
+                continue;
+            }
+            match change.place {
+                ChildPlace::New { first, last } => {
+                    collect_run(doc, change.parent, first, last, &mut rebuilt)?;
+                    live.push(change);
+                }
+                ChildPlace::After(node) | ChildPlace::Before(node) => {
+                    if parent_of(node) != Some(change.parent) {
+                        return None;
+                    }
+                    live.push(change);
+                }
+            }
+        }
+        let lists: FxHashSet<NodeId> = live.iter().map(|change| change.parent).collect();
         let mut edits = Self {
             texts: Vec::new(),
-            rebuilt: new.collect(),
-            changes,
+            rebuilt,
+            changes: live,
             doc,
         };
         // A node comes after those around it in the list. So if one of them is built again, that is
@@ -76,12 +113,15 @@ impl<'a> Edits<'a> {
                 edits.texts.push(node);
                 continue;
             }
-            let parent = parent(node).filter(|parent| lists.contains(parent))?;
+            let parent = parent_of(node).filter(|parent| lists.contains(parent))?;
             if !is_small(doc, node) {
                 return None;
             }
             edits.rebuilt.insert(node);
-            let place = ChildPlace::New(node);
+            let place = ChildPlace::New {
+                first: node,
+                last: node,
+            };
             edits.changes.push(ChildChange { parent, place });
         }
         Some(edits)
@@ -99,17 +139,19 @@ impl<'a> Edits<'a> {
     /// The neighbors of a change that keep their boxes. `known` returns the box of a child that is
     /// a block, but not of one that is to be built again.
     fn gap_at(&self, place: ChildPlace, known: impl Fn(NodeId) -> Option<BoxId>) -> Option<Gap> {
-        let known = |node: NodeId| known(node).filter(|_| !self.rebuilt.contains(&node));
+        let is_rebuilt = |node: NodeId| self.rebuilt.contains(&node);
+        let known = |node: NodeId| known(node).filter(|_| !is_rebuilt(node));
         let previous = |node: NodeId| self.doc.prev_sibling(node);
         let next = |node: NodeId| self.doc.links(node)?.next_sibling;
-        let node = place.node();
         let (first, last) = match place {
-            ChildPlace::After(_) => (Some(node), next(node)),
-            ChildPlace::New(_) | ChildPlace::Before(_) => (previous(node), Some(node)),
+            ChildPlace::After(node) => (Some(node), next(node)),
+            ChildPlace::Before(node) | ChildPlace::New { first: node, .. } => {
+                (previous(node), Some(node))
+            }
         };
-        let (before, mut nodes) = walk(first, previous, known)?;
+        let (before, mut nodes) = walk(first, previous, known, is_rebuilt)?;
         nodes.reverse();
-        let (after, following) = walk(last, next, known)?;
+        let (after, following) = walk(last, next, known, is_rebuilt)?;
         nodes.extend(following);
         Some(Gap {
             before,
@@ -119,20 +161,25 @@ impl<'a> Edits<'a> {
     }
 }
 
-/// Go from `node` to the first one with a known box. Returns that and the nodes in front of it, or
-/// `None` after too many of them.
+/// Go from `node` to the first one with a known box. Rebuilt siblings do not count toward
+/// `MAX_GAP`, which still caps how many unchanged inline siblings a search may cross.
 fn walk(
     mut node: Option<NodeId>,
     next: impl Fn(NodeId) -> Option<NodeId>,
     known: impl Fn(NodeId) -> Option<BoxId>,
+    is_rebuilt: impl Fn(NodeId) -> bool,
 ) -> Option<(Option<BoxId>, Vec<NodeId>)> {
     let mut passed = Vec::new();
+    let mut kept = 0usize;
     while let Some(id) = node {
         if let Some(known) = known(id) {
             return Some((Some(known), passed));
         }
-        if passed.len() == MAX_GAP {
-            return None;
+        if !is_rebuilt(id) {
+            if kept == MAX_GAP {
+                return None;
+            }
+            kept += 1;
         }
         passed.push(id);
         node = next(id);
@@ -190,8 +237,11 @@ impl LayoutEngine {
             return false;
         }
         for change in std::mem::take(&mut edits.changes) {
-            let is_done = matches!(change.place, ChildPlace::New(node)
-                if !edits.rebuilt.contains(&node));
+            let is_done = matches!(
+                change.place,
+                ChildPlace::New { first, last }
+                    if !edits.rebuilt.contains(&first) && !edits.rebuilt.contains(&last)
+            );
             if is_done || is_hidden(doc, change.parent) {
                 continue;
             }

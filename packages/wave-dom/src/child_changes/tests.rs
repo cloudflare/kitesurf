@@ -60,10 +60,13 @@ fn a_changed_list_names_the_new_children_and_the_gaps() {
     page.doc.detach_node(page.items[0]);
     assert!(page.doc.append_child(page.list, last));
     let expected = [
-        ChildPlace::New(new),
+        ChildPlace::New {
+            first: new,
+            last: new,
+        },
         ChildPlace::After(page.items[2]),
         ChildPlace::Before(new),
-        ChildPlace::New(last),
+        ChildPlace::New { first: last, last },
     ];
     for step in ["before", "after"] {
         assert_eq!(page.places(), Some(expected.to_vec()), "{step} a restyle");
@@ -82,7 +85,10 @@ fn a_moved_child_leaves_a_gap_and_is_new_where_it_goes() {
     assert!(page.doc.append_child(page.list, page.items[0]));
     let expected = [
         ChildPlace::Before(page.items[1]),
-        ChildPlace::New(page.items[0]),
+        ChildPlace::New {
+            first: page.items[0],
+            last: page.items[0],
+        },
     ];
     assert_eq!(page.places(), Some(expected.to_vec()));
 }
@@ -129,10 +135,10 @@ fn a_list_without_children_or_with_too_many_changes_has_no_places() {
     assert_eq!(page.places(), None);
     assert!(page.doc.damage().contains(Damage::CONSTRUCT_BOX));
 
-    let mut page = List::new(1);
+    let mut page = List::new(MAX_CHANGES + 2);
     for count in 1..=MAX_CHANGES + 1 {
         let new = page.create();
-        assert!(page.doc.append_child(page.list, new));
+        assert!(page.doc.insert_before(page.items[count - 1], new));
         assert_eq!(page.places().is_some(), count <= MAX_CHANGES, "{count}");
     }
 }
@@ -147,5 +153,196 @@ fn changes_come_back_after_other_damage_was_looked_at() {
     let damage = page.doc.take_damage();
     assert!(!damage.contains(Damage::CONSTRUCT_BOX));
     page.doc.put_back_child_changes(held);
-    assert_eq!(page.places(), Some(vec![ChildPlace::New(new)]));
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::New {
+            first: new,
+            last: new,
+        }])
+    );
+}
+
+#[test]
+fn consecutive_appends_and_forward_inserts_form_one_run() {
+    let mut page = List::new(2);
+    let new: Vec<NodeId> = (0..1_000).map(|_| page.create()).collect();
+    for &node in &new {
+        assert!(page.doc.append_child(page.list, node));
+    }
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::New {
+            first: new[0],
+            last: new[999],
+        }])
+    );
+
+    let mut page = List::new(2);
+    let new: Vec<NodeId> = (0..100).map(|_| page.create()).collect();
+    for &node in &new {
+        assert!(page.doc.insert_before(page.items[1], node));
+    }
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::New {
+            first: new[0],
+            last: new[99],
+        }])
+    );
+}
+
+#[test]
+fn removed_neighbors_collapse_into_one_gap() {
+    let mut page = List::new(101);
+    for &item in page.items[1..].iter().rev() {
+        page.doc.remove_node(item);
+    }
+    assert_eq!(page.places(), Some(vec![ChildPlace::After(page.items[0])]));
+
+    let mut page = List::new(101);
+    for &item in &page.items[..100] {
+        page.doc.remove_node(item);
+    }
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::Before(page.items[100])])
+    );
+
+    for backward in [false, true] {
+        let mut page = List::new(102);
+        let removed: Vec<NodeId> = page.items[1..101].to_vec();
+        if backward {
+            for &item in removed.iter().rev() {
+                page.doc.remove_node(item);
+            }
+        } else {
+            for &item in &removed {
+                page.doc.remove_node(item);
+            }
+        }
+        assert_eq!(page.places(), Some(vec![ChildPlace::After(page.items[0])]));
+    }
+
+    let mut page = List::new(102);
+    for &item in &page.items[1..101] {
+        page.doc.remove_node(item);
+    }
+    assert_eq!(page.places(), Some(vec![ChildPlace::After(page.items[0])]));
+    page.doc.remove_node(page.items[0]);
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::Before(page.items[101])])
+    );
+}
+
+#[test]
+fn mutating_a_run_keeps_its_endpoints_valid() {
+    let mut page = List::new(1);
+    let (a, b, c, d) = (page.create(), page.create(), page.create(), page.create());
+    for node in [a, b, c, d] {
+        assert!(page.doc.append_child(page.list, node));
+    }
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::New { first: a, last: d }])
+    );
+
+    page.doc.remove_node(b);
+    assert_eq!(
+        page.places(),
+        Some(vec![
+            ChildPlace::New { first: a, last: d },
+            ChildPlace::After(a),
+        ])
+    );
+
+    let x = page.create();
+    assert!(page.doc.insert_before(c, x));
+    let children = page.doc.children(page.list);
+    let position = |node: NodeId| children.iter().position(|&child| child == node);
+    assert!(position(a) < position(x) && position(x) < position(d));
+    assert_eq!(
+        page.places(),
+        Some(vec![
+            ChildPlace::New { first: a, last: d },
+            ChildPlace::After(a),
+            ChildPlace::New { first: x, last: x },
+        ])
+    );
+
+    page.doc.remove_node(a);
+    assert_eq!(
+        page.places(),
+        Some(vec![
+            ChildPlace::New { first: x, last: d },
+            ChildPlace::After(page.items[0]),
+            ChildPlace::New { first: x, last: x },
+        ])
+    );
+
+    assert!(page.doc.insert_before(x, d));
+    let places = page.places().expect("places");
+    assert!(places.contains(&ChildPlace::New { first: x, last: c }));
+    assert!(places.contains(&ChildPlace::New { first: d, last: d }));
+    let children = page.doc.children(page.list);
+    for place in places {
+        if let ChildPlace::New { first, last } = place {
+            let position = |node: NodeId| children.iter().position(|&child| child == node);
+            assert!(position(first) <= position(last), "{place:?}");
+        }
+    }
+
+    page.doc.remove_node(c);
+    page.doc.remove_node(x);
+    page.doc.remove_node(d);
+    assert_eq!(page.places(), Some(vec![ChildPlace::After(page.items[0])]));
+}
+
+#[test]
+fn makes_boxes_scans_across_a_run() {
+    let mut page = List::new(2);
+    for _ in 0..10 {
+        let comment = page.doc.create_comment("note");
+        assert!(page.doc.append_child(page.list, comment));
+    }
+    assert!(!page.doc.child_changes_make_boxes());
+
+    let new = page.create();
+    assert!(page.doc.append_child(page.list, new));
+    assert_eq!(page.places().unwrap().len(), 1);
+    assert!(page.doc.child_changes_make_boxes());
+}
+
+#[test]
+fn detach_all_children_clears_recorded_runs_and_gaps() {
+    let mut page = List::new(2);
+    let (a, b) = (page.create(), page.create());
+    assert!(page.doc.append_child(page.list, a));
+    assert!(page.doc.append_child(page.list, b));
+    assert_eq!(
+        page.places(),
+        Some(vec![ChildPlace::New { first: a, last: b }])
+    );
+    assert_eq!(page.doc.detach_all_children(page.list).len(), 4);
+    assert_eq!(page.places(), None);
+    assert!(page.doc.damage().contains(Damage::CONSTRUCT_BOX));
+
+    let mut page = List::new(2);
+    let body = page
+        .doc
+        .query_selector(page.doc.root(), "body")
+        .unwrap()
+        .unwrap();
+    let keep = page.create();
+    assert!(page.doc.append_child(body, keep));
+    page.doc.resolve_styles();
+    page.doc.take_damage();
+    let (a, b) = (page.create(), page.create());
+    assert!(page.doc.append_child(page.list, a));
+    assert!(page.doc.append_child(page.list, b));
+    page.doc.detach_node(page.list);
+    assert_eq!(page.doc.detach_all_children(page.list).len(), 4);
+    assert!(page.doc.append_child(body, page.list));
+    let changes = page.doc.child_changes().expect("changes");
+    assert!(changes.iter().all(|change| change.parent != page.list));
 }
