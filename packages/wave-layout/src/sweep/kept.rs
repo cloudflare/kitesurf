@@ -57,6 +57,7 @@ pub(super) struct Kept {
     mask: usize,
     taken: Vec<u16>,
     taken_total: u32,
+    done: bool,
     pub(super) asked: u32,
     pub(super) hits: u32,
     pub(super) miss: [u32; 10],
@@ -99,6 +100,7 @@ impl Kept {
         self.index.clear();
         self.mask = 0;
         self.taken_total = 0;
+        self.done = false;
         self.asked = 0;
         self.hits = 0;
         self.miss = [0; 10];
@@ -108,6 +110,10 @@ impl Kept {
     pub(super) fn paragraph(&mut self, ask: &Ask<'_>) -> Option<ParagraphRecord> {
         self.asked += 1;
         let total = self.records.paragraphs.len();
+        if self.done {
+            self.miss[7] += 1;
+            return None;
+        }
         if ask.reason != 0 {
             self.miss[ask.reason as usize] += 1;
             self.skip_cursor(total);
@@ -149,13 +155,18 @@ impl Kept {
         }
         let at = match at {
             Some(at) => at,
+            None if failure != 0 => {
+                if let Some(index) = failed_at {
+                    self.take(index, total);
+                }
+                self.miss[failure as usize] += 1;
+                self.finish_at_end(total);
+                return None;
+            }
             None => match self.find(ask, total) {
                 Some(at) => at,
                 None => {
-                    if let Some(index) = failed_at {
-                        self.take(index, total);
-                    }
-                    self.miss[if failure == 0 { 7 } else { failure as usize }] += 1;
+                    self.miss[7] += 1;
                     self.finish_at_end(total);
                     return None;
                 }
@@ -202,9 +213,10 @@ impl Kept {
 
     /// Free the chunks that are left when every old paragraph has been taken or the cursor ends.
     fn finish_at_end(&mut self, total: u32) {
-        if self.taken_total < total && self.cursor < total {
+        if self.done || (self.taken_total < total && self.cursor < total) {
             return;
         }
+        self.done = true;
         for chunk in 0..self.records.paragraphs.chunks_len() {
             self.records.paragraphs.free_chunk(chunk);
         }
@@ -260,17 +272,16 @@ impl Kept {
             if reason != 9 {
                 self.take(at, total);
             }
+            if reason == 4 {
+                return None;
+            }
             slot = (slot + 1) & mask;
         }
     }
 
     fn build_index(&mut self) {
         let total = self.records.paragraphs.len();
-        let slots = if total <= 8 || total.is_power_of_two() {
-            (total as usize * 2).max(16)
-        } else {
-            (total as usize).next_power_of_two()
-        };
+        let slots = (total as usize * 2).next_power_of_two().max(16);
         self.mask = slots - 1;
         self.index.clear();
         self.index.resize(slots, 0);
