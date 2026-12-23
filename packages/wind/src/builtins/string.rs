@@ -21,6 +21,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
+use super::meta::{self, MethodSpec};
 use super::number_ops;
 use super::string_ops::{self, NormalizationForm, is_lead, is_trail};
 use super::{FALSE, Host, R, TRUE, arg, ctor, err, method, to_i32, to_num, to_str};
@@ -263,35 +264,22 @@ fn search_arg(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<StringId> {
     to_str(vm, host, search_value)
 }
 
-fn s_ends(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     let search = search_arg(vm, host, args)?;
     let len = vm.heap.strings.len(id) as usize;
-    let end = if arg(args, 1).is_undefined() {
+    let position = if magic == 2 && arg(args, 1).is_undefined() {
         len as f64
     } else {
         to_integer_or_infinity(vm, host, arg(args, 1))?
     };
-    let found = string_ops::ends_with(&mut vm.heap, id, search, clamp_len(end, len) as i64);
+    let position = clamp_len(position, len);
+    let found = match magic {
+        1 => string_ops::starts_with(&mut vm.heap, id, search, position as i64),
+        2 => string_ops::ends_with(&mut vm.heap, id, search, position as i64),
+        _ => search_forward(vm, id, search, position)?.is_some(),
+    };
     Ok(if found { TRUE } else { FALSE })
-}
-
-fn s_starts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    let search = search_arg(vm, host, args)?;
-    let len = vm.heap.strings.len(id) as usize;
-    let position = to_integer_or_infinity(vm, host, arg(args, 1))?;
-    let found = string_ops::starts_with(&mut vm.heap, id, search, clamp_len(position, len) as i64);
-    Ok(if found { TRUE } else { FALSE })
-}
-
-fn s_includes(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    let search = search_arg(vm, host, args)?;
-    let len = vm.heap.strings.len(id) as usize;
-    let position = to_integer_or_infinity(vm, host, arg(args, 1))?;
-    let found = search_forward(vm, id, search, clamp_len(position, len))?;
-    Ok(if found.is_some() { TRUE } else { FALSE })
 }
 
 fn search_forward(vm: &mut Vm, id: StringId, search: StringId, start: usize) -> R<Option<usize>> {
@@ -575,37 +563,37 @@ fn s_trim_end(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value
     Ok(Value::from_string(string_ops::trim_end(&mut vm.heap, id)))
 }
 
-const PROTO_METHODS: &[(&str, NativeFnPtr)] = &[
-    ("at", s_at),
-    ("charAt", s_char_at),
-    ("charCodeAt", s_char_code),
-    ("codePointAt", s_cp_at),
-    ("concat", s_concat),
-    ("endsWith", s_ends),
-    ("startsWith", s_starts),
-    ("includes", s_includes),
-    ("indexOf", s_index_of),
-    ("lastIndexOf", s_last_of),
-    ("isWellFormed", s_well),
-    ("toWellFormed", s_to_well),
-    ("localeCompare", s_locale),
-    ("normalize", s_norm),
-    ("padStart", s_pad_start),
-    ("padEnd", s_pad_end),
-    ("repeat", s_repeat),
-    ("slice", s_slice),
-    ("substring", s_substring),
-    ("toLowerCase", s_lower),
-    ("toLocaleLowerCase", s_lower),
-    ("toUpperCase", s_upper),
-    ("toLocaleUpperCase", s_upper),
-    ("toString", s_string),
-    ("valueOf", s_string),
-    ("trim", s_trim_all),
-    ("trimStart", s_trim_start),
-    ("trimEnd", s_trim_end),
+const PROTO_METHODS: &[MethodSpec] = &[
+    MethodSpec::direct("at", s_at),
+    MethodSpec::direct("charAt", s_char_at),
+    MethodSpec::direct("charCodeAt", s_char_code),
+    MethodSpec::direct("codePointAt", s_cp_at),
+    MethodSpec::direct("concat", s_concat),
+    MethodSpec::magic("endsWith", string_search, 2),
+    MethodSpec::magic("startsWith", string_search, 1),
+    MethodSpec::magic("includes", string_search, 3),
+    MethodSpec::direct("indexOf", s_index_of),
+    MethodSpec::direct("lastIndexOf", s_last_of),
+    MethodSpec::direct("isWellFormed", s_well),
+    MethodSpec::direct("toWellFormed", s_to_well),
+    MethodSpec::direct("localeCompare", s_locale),
+    MethodSpec::direct("normalize", s_norm),
+    MethodSpec::direct("padStart", s_pad_start),
+    MethodSpec::direct("padEnd", s_pad_end),
+    MethodSpec::direct("repeat", s_repeat),
+    MethodSpec::direct("slice", s_slice),
+    MethodSpec::direct("substring", s_substring),
+    MethodSpec::direct("toLowerCase", s_lower),
+    MethodSpec::direct("toLocaleLowerCase", s_lower),
+    MethodSpec::direct("toUpperCase", s_upper),
+    MethodSpec::direct("toLocaleUpperCase", s_upper),
+    MethodSpec::direct("toString", s_string),
+    MethodSpec::direct("valueOf", s_string),
+    MethodSpec::direct("trim", s_trim_all),
+    MethodSpec::direct("trimStart", s_trim_start),
+    MethodSpec::direct("trimEnd", s_trim_end),
     #[cfg(feature = "annex-b")]
-    ("substr", s_substr),
+    MethodSpec::direct("substr", s_substr),
 ];
 
 /// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
@@ -626,9 +614,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     ] {
         method(vm, &mut host, string_ctor, name, func);
     }
-    for &(name, func) in PROTO_METHODS {
-        method(vm, &mut host, proto, name, func);
-    }
+    meta::install_methods(vm, &mut host, proto, PROTO_METHODS);
     let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     for (source, alias) in [("trimStart", "trimLeft"), ("trimEnd", "trimRight")] {
         let source_atom = vm.atoms.intern(source);

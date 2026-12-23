@@ -6,10 +6,10 @@
 //! driven by promise reaction jobs.
 
 use super::*;
+use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeSpec};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::heap::ObjectKind;
-use crate::builtins::{array_get, install::evaluate_late_builtin};
-use crate::vm::{NativeFnPtr, value_is_constructor};
+use crate::vm::value_is_constructor;
 
 /// Where the values of `INTRINSICS` and the natives wait for the first call.
 const CAPTURED: &str = "\0ks_array_from_async_captured";
@@ -101,6 +101,28 @@ const FROM_ASYNC_PRELUDE: &str = concat!(
     r#"rrayLikeStep();});}return fromAsync;})"#
 );
 
+#[rustfmt::skip]
+const FROM_ASYNC_NATIVES: [PreludeExtra; 4] = [
+    PreludeExtra::Native("isConstructor", from_async_is_constructor),
+    PreludeExtra::Native("isSloppy", from_async_is_sloppy),
+    PreludeExtra::Native("construct", from_async_construct),
+    PreludeExtra::Native("intrinsicPromise", from_async_intrinsic_promise),
+];
+
+#[rustfmt::skip]
+const FROM_ASYNC_SPEC: PreludeSpec = PreludeSpec {
+    source: FROM_ASYNC_PRELUDE,
+    capture: CaptureMode::Paths {
+        intrinsics: &INTRINSICS,
+        extras: &FROM_ASYNC_NATIVES,
+    },
+    captured: CAPTURED,
+    prefix: &[],
+    outputs: &[],
+    result_name: IMPLEMENTATION,
+    result_hidden: true,
+};
+
 fn from_async_is_constructor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -174,11 +196,10 @@ fn from_async_intrinsic_promise(
         .ok_or_else(|| err(ErrorKind::TypeError, "Promise constructor is missing"))
 }
 
+#[rustfmt::skip]
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let base = vm.enter_roots();
-    let captured = capture(vm, host).expect("Array.fromAsync intrinsics");
-    let captured_atom = vm.atoms.intern(CAPTURED);
-    vm.declare_hidden(captured_atom, captured);
+    FROM_ASYNC_SPEC.capture(vm, host).expect("Array.fromAsync intrinsics");
     let from_async_atom = vm.atoms.intern("fromAsync");
     method(vm, host, ctor_value, "fromAsync", array_from_async);
     if let Ok(func) = get_property(vm, host, ctor_value, from_async_atom) {
@@ -187,58 +208,7 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
     vm.exit_roots(base);
 }
 
-/// Collects the arguments of the prelude into one array, which keeps them alive.
-fn capture(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
-    let natives: [(&str, NativeFnPtr); 4] = [
-        ("isConstructor", from_async_is_constructor),
-        ("isSloppy", from_async_is_sloppy),
-        ("construct", from_async_construct),
-        ("intrinsicPromise", from_async_intrinsic_promise),
-    ];
-    let mut values = Vec::with_capacity(INTRINSICS.len() + natives.len());
-    for path in INTRINSICS {
-        let global = vm.atoms.intern(path[0]);
-        let mut value = vm
-            .global_binding(global)
-            .map_or(Value::UNDEFINED, |binding| binding.value);
-        for name in &path[1..] {
-            let atom = vm.atoms.intern(name);
-            value = get_property(vm, host, value, atom)?;
-        }
-        debug_assert!(!value.is_undefined(), "{path:?} is not installed yet");
-        vm.root_temp(value);
-        values.push(value);
-    }
-    for (name, native) in natives {
-        let atom = vm.atoms.intern(name);
-        let value = vm.register_native(atom, native);
-        vm.root_temp(value);
-        values.push(value);
-    }
-    make_array_owned(vm, values)
-}
-
-/// The prelude is long and few pages call `Array.fromAsync`, so its first call compiles it.
-fn implementation(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
-    let atom = vm.atoms.intern(IMPLEMENTATION);
-    if let Some(binding) = vm.global_binding(atom) {
-        return Ok(binding.value);
-    }
-    let captured_atom = vm.atoms.intern(CAPTURED);
-    let captured = vm
-        .global_binding(captured_atom)
-        .and_then(|binding| binding.value.as_object())
-        .ok_or_else(|| err(ErrorKind::InternalError, "Array.fromAsync is not installed"))?;
-    let values: Vec<Value> = (0..array_len(vm, captured))
-        .map(|index| array_get(vm, captured, index))
-        .collect();
-    let factory = evaluate_late_builtin(vm, host, FROM_ASYNC_PRELUDE)?;
-    vm.root_temp(factory);
-    let value = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
-    vm.declare_hidden(atom, value);
-    Ok(value)
-}
-
+#[rustfmt::skip]
 fn array_from_async(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -250,7 +220,7 @@ fn array_from_async(
         for &value in args {
             vm.root_temp(value);
         }
-        let implementation = implementation(vm, host)?;
+        let implementation = FROM_ASYNC_SPEC.ensure(vm, host)?;
         vm.root_temp(implementation);
         vm.call_value(implementation, this, args, host)
     })

@@ -19,13 +19,14 @@ pub(crate) use reactions::{await_value, resolve_intrinsic, wait_for};
 pub(crate) use state::{new_promise, reject_promise, resolve_promise};
 
 use crate::atom::Atom;
-use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};
 use crate::realm::{Intrinsics, PromiseIntrinsics};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
-use super::object::{define_accessor, define_data, get_global, set_function_meta};
+use super::meta::{define_method_native, MethodImpl};
+use super::object::{define_accessor, define_data, get_global};
 use super::symbol::{SYMBOL_SPECIES, SYMBOL_TO_STRING_TAG};
 use super::{
     FLAG_NON_CONSTRUCTIBLE, Host, R, alloc_proto, arg, fresh_object, global_fn, sval, with_roots,
@@ -35,13 +36,7 @@ const METHOD: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFI
 
 fn native_function(vm: &mut Vm, name: &str, func: NativeFnPtr, length: u32) -> Option<ObjectId> {
     let atom = vm.atoms.intern(name);
-    let function = vm.register_native(atom, func);
-    set_function_meta(vm, function, name, length);
-    let id = function.as_object()?;
-    let mut header = vm.heap.header(id);
-    header.flags = (header.flags & !FLAG_CTOR) | FLAG_CALLABLE | FLAG_NON_CONSTRUCTIBLE;
-    vm.heap.set_header(id, &header);
-    Some(id)
+    define_method_native(vm, atom, name, MethodImpl::Direct(func), length)
 }
 
 fn method(
@@ -51,8 +46,8 @@ fn method(
     func: NativeFnPtr,
     len: u32,
 ) -> Option<ObjectId> {
-    let native = native_function(vm, name, func, len)?;
     let atom = vm.atoms.intern(name);
+    let native = define_method_native(vm, atom, name, MethodImpl::Direct(func), len)?;
     let _ = define_data(vm, owner, atom, Value::from_object(native), METHOD);
     Some(native)
 }
@@ -75,6 +70,8 @@ fn prepare_stateful_functions(vm: &mut Vm, promise: &mut PromiseIntrinsics) {
         func: functions::without_object,
         branded: None,
         has_state: true,
+        magic: 0,
+        magic_fn: None,
     });
 }
 

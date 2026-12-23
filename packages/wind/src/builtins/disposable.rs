@@ -6,16 +6,17 @@
 //! `AsyncDisposableStack`.
 
 use crate::atom::Atom;
-use crate::builtins::install::evaluate_late_builtin;
+use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
+use crate::builtins::prelude::{CaptureMode, PreludeOutput, PreludeSpec};
 use crate::builtins::symbol::{SYMBOL_ASYNC_DISPOSE, SYMBOL_DISPOSE, SYMBOL_TO_STRING_TAG};
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_element, get_property, set_element};
+use crate::vm::{NativeFnPtr, Vm, get_property, set_element};
 
-use super::object::{add_accessor, define_data, get_global, own_entry, set_function_meta};
+use super::object::{add_accessor, define_data, get_global, own_entry};
 use super::proxy::is_callable_value;
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, array_get, array_len, ctor, err, fresh_object, make_array,
@@ -58,7 +59,8 @@ const CAPTURED: &str = "\0ks_disposable_captured";
 
 /// The intrinsics the prelude reads, as paths from the global object. They are read while the
 /// realm is built, because a page can replace all of them before it disposes anything.
-const INTRINSICS: [&[&str]; 4] = [
+const DISPOSABLE_PATHS: [&[&str]; 5] = [
+    &[KEY_SYNC],
     &["Symbol", "dispose"],
     &["Promise"],
     &["SuppressedError"],
@@ -90,6 +92,26 @@ const DISPOSABLE_PRELUDE: &str = concat!(
     r#"peErrorCtor(message));}return[dispose,disposeAsync,resolveUndefined,rejectType];})"#
 );
 
+const DISPOSABLE_OUTPUTS: [PreludeOutput; 4] = [
+    PreludeOutput::Index { index: 0, name: HELPER_DISPOSE, hidden: false },
+    PreludeOutput::Index { index: 1, name: HELPER_ASYNC, hidden: false },
+    PreludeOutput::Index { index: 2, name: HELPER_RESOLVE, hidden: false },
+    PreludeOutput::Index { index: 3, name: HELPER_REJECT, hidden: false },
+];
+
+const DISPOSABLE_SPEC: PreludeSpec = PreludeSpec {
+    source: DISPOSABLE_PRELUDE,
+    capture: CaptureMode::Paths {
+        intrinsics: &DISPOSABLE_PATHS,
+        extras: &[],
+    },
+    captured: CAPTURED,
+    prefix: &[],
+    outputs: &DISPOSABLE_OUTPUTS,
+    result_name: "",
+    result_hidden: false,
+};
+
 fn atom(vm: &mut Vm, name: &str) -> Atom { vm.atoms.intern(name) }
 
 fn hidden_key(vm: &mut Vm, global: &str) -> R<Atom> {
@@ -108,38 +130,10 @@ fn hidden_fn(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: &str) -> R<Value
     vm.global_binding(name).map(|binding| binding.value).ok_or_else(|| err(ErrorKind::InternalError, "disposable helper is missing"))
 }
 
-fn define_method(vm: &mut Vm, target: ObjectId, key: Atom, name: &str, func: NativeFnPtr, length: u32) -> Value {
-    let native = vm.register_native(key, func);
-    if let Some(id) = native.as_object() {
-        let mut header = vm.heap.header(id);
-        header.flags = (header.flags & !crate::heap::FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-        vm.heap.set_header(id, &header);
-    }
-    set_function_meta(vm, native, name, length);
-    let _ = define_data(vm, target, key, native, HIDDEN);
-    native
-}
-
 /// Creates a symbol that page code cannot name.
 fn hidden_symbol(vm: &mut Vm, description: &str) -> Value {
     let description = vm.heap.strings.intern_str(description);
     Value::from_symbol(vm.heap.alloc_symbol(Some(description), false))
-}
-
-/// Collects the arguments of the prelude into one array, which keeps them alive.
-fn capture(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sync_key: Value) -> R<Value> {
-    let mut values = Vec::with_capacity(INTRINSICS.len() + 1);
-    vm.root_temp(sync_key);
-    values.push(sync_key);
-    for path in INTRINSICS {
-        let global = atom(vm, path[0]);
-        let mut value = vm.global_binding(global).map_or(Value::UNDEFINED, |binding| binding.value);
-        for name in &path[1..] { let key = atom(vm, name); value = get_property(vm, host, value, key)?; }
-        debug_assert!(!value.is_undefined(), "{path:?} is not installed yet");
-        vm.root_temp(value);
-        values.push(value);
-    }
-    make_array(vm, &values)
 }
 
 /// The prelude is long and few pages dispose anything, so the first dispose compiles it.
@@ -148,24 +142,8 @@ fn ensure_prelude(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
     if vm.global_binding(dispose_atom).is_some() {
         return Ok(());
     }
-    with_roots(vm, |vm| {
-        let captured_atom = atom(vm, CAPTURED);
-        let captured = vm.global_binding(captured_atom).and_then(|binding| binding.value.as_object())
-            .ok_or_else(|| err(ErrorKind::InternalError, "DisposableStack is not installed"))?;
-        let values: Vec<Value> = (0..array_len(vm, captured)).map(|index| array_get(vm, captured, index)).collect();
-        let factory = evaluate_late_builtin(vm, host, DISPOSABLE_PRELUDE)?;
-        vm.root_temp(factory);
-        let result = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
-        vm.root_temp(result);
-        let helpers = [HELPER_DISPOSE, HELPER_ASYNC, HELPER_RESOLVE, HELPER_REJECT];
-        for (index, &name) in helpers.iter().enumerate() {
-            let value = get_element(vm, host, result, Value::from_i32(index as i32))?;
-            vm.root_temp(value);
-            let atom = atom(vm, name);
-            vm.declare_global(atom, value, true);
-        }
-        Ok(())
-    })
+    DISPOSABLE_SPEC.ensure(vm, host)?;
+    Ok(())
 }
 
 fn root_call_args(vm: &mut Vm, this: Value, args: &[Value]) {
@@ -519,9 +497,17 @@ fn install_suppressed_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 }
 
 const STACK_CTORS: [NativeFnPtr; 2] = [sync_ctor, async_ctor];
-const STACK_METHODS: [[(&str, NativeFnPtr, u32); 4]; 2] = [
-    [("use", sync_use, 1), ("adopt", sync_adopt, 2), ("defer", sync_defer, 1), ("move", sync_move, 0)],
-    [("use", async_use, 1), ("adopt", async_adopt, 2), ("defer", async_defer, 1), ("move", async_move, 0)],
+const SYNC_STACK_METHODS: [MethodSpec; 4] = [
+    MethodSpec::named("use", sync_use, 1),
+    MethodSpec::named("adopt", sync_adopt, 2),
+    MethodSpec::named("defer", sync_defer, 1),
+    MethodSpec::named("move", sync_move, 0),
+];
+const ASYNC_STACK_METHODS: [MethodSpec; 4] = [
+    MethodSpec::named("use", async_use, 1),
+    MethodSpec::named("adopt", async_adopt, 2),
+    MethodSpec::named("defer", async_defer, 1),
+    MethodSpec::named("move", async_move, 0),
 ];
 const STACK_DISPOSE: [(&str, NativeFnPtr, SymbolId, NativeFnPtr); 2] = [
     ("dispose", sync_dispose_entry, SYMBOL_DISPOSE, sync_disposed),
@@ -542,13 +528,20 @@ fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     }
     let ctor_atom = atom(vm, "constructor");
     let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
-    for &(method_name, func, length) in &STACK_METHODS[kind.index()] {
-        let method_atom = atom(vm, method_name);
-        define_method(vm, proto, method_atom, method_name, func, length);
-    }
+    let methods: &[MethodSpec] = match kind {
+        StackKind::Sync => &SYNC_STACK_METHODS,
+        StackKind::Async => &ASYNC_STACK_METHODS,
+    };
+    install_methods(vm, host, proto_value, methods);
     let (dispose_name, dispose_func, dispose_symbol, disposed_fn) = STACK_DISPOSE[kind.index()];
     let dispose_atom = atom(vm, dispose_name);
-    let dispose = define_method(vm, proto, dispose_atom, dispose_name, dispose_func, 0);
+    let Some(dispose_id) =
+        define_method_native(vm, dispose_atom, dispose_name, MethodImpl::Direct(dispose_func), 0)
+    else {
+        return;
+    };
+    let dispose = Value::from_object(dispose_id);
+    let _ = define_data(vm, proto, dispose_atom, dispose, HIDDEN);
     let _ = define_data(vm, proto, Atom::from_symbol(dispose_symbol), dispose, HIDDEN);
     add_accessor(vm, proto_value, "disposed", Some(disposed_fn), None);
     let tag = sval(vm, name); vm.root_temp(tag);
@@ -565,9 +558,7 @@ pub(crate) fn install_disposable_builtins(vm: &mut Vm) {
     let sync_atom = atom(vm, KEY_SYNC); let async_atom = atom(vm, KEY_ASYNC);
     vm.declare_global(sync_atom, sync_key, true);
     vm.declare_global(async_atom, async_key, true);
-    let captured = capture(vm, &mut host, sync_key).expect("disposable intrinsics");
-    let captured_atom = atom(vm, CAPTURED);
-    vm.declare_hidden(captured_atom, captured);
+    DISPOSABLE_SPEC.capture(vm, &mut host).expect("disposable intrinsics");
     install_stack(vm, &mut host, StackKind::Sync);
     install_stack(vm, &mut host, StackKind::Async);
     vm.heap.shapes.bump_all_proto_epochs();

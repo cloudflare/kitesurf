@@ -5,8 +5,9 @@
 //! ECMA-262 `Date` constructor, statics, and full prototype surface.
 
 use super::date_math as dm;
+use super::meta::{self, MethodSpec};
 use super::{
-    R, alloc_proto, arg, ctor, err, fresh_object, method, sval, set_prop, to_num, to_text,
+    Host, R, alloc_proto, arg, ctor, err, fresh_object, method, sval, set_prop, to_num, to_text,
     with_roots,
 };
 use crate::atom::Atom;
@@ -21,7 +22,7 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property};
+use crate::vm::{Vm, get_property};
 
 pub(crate) mod parse;
 
@@ -284,59 +285,38 @@ const TIME_EXTRACT: [fn(f64) -> f64; 4] = [
     dm::ms_from_time,
 ];
 
-fn time_getter(
-    vm: &Vm,
-    host: &dyn HostHooks<Vm>,
+const FIELD_MASK: u16 = 0b111;
+const UTC_BIT: u16 = 1 << 3;
+const YEAR_1900_BIT: u16 = 1 << 4;
+
+const GETTER_FIELDS: [fn(f64) -> f64; 8] = [
+    dm::year_from_time,
+    dm::month_from_time,
+    dm::date_from_time,
+    dm::week_day,
+    dm::hour_from_time,
+    dm::min_from_time,
+    dm::sec_from_time,
+    dm::ms_from_time,
+];
+
+fn date_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
-    extract: fn(f64) -> f64,
-    utc: bool,
+    _args: &[Value],
+    magic: u16,
 ) -> R<Value> {
+    let extract = GETTER_FIELDS[(magic & FIELD_MASK) as usize];
+    let utc = (magic & UTC_BIT) != 0;
     let t = get_time_value(vm, this)?;
-    Ok(Value::from_number(extract(base_time(host, t, !utc))))
-}
-
-macro_rules! date_prototype {
-    ($($(#[$meta:meta])* $kind:ident $js:literal => $name:ident $args:tt),* $(,)?) => {
-        $(date_prototype!(@define $(#[$meta])* $kind $name $args);)*
-        const DATE_METHODS: &[(&str, NativeFnPtr)] =
-            &[$( $(#[$meta])* ($js, $name) ),*];
+    let value = extract(base_time(host, t, !utc));
+    let value = if (magic & YEAR_1900_BIT) != 0 {
+        value - 1900.0
+    } else {
+        value
     };
-    (@define $(#[$meta:meta])* plain $name:ident ()) => {};
-    (@define $(#[$meta:meta])* get $name:ident ($extract:path, $utc:expr)) => {
-        fn $name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            _args: &[Value],
-        ) -> R<Value> {
-            time_getter(vm, host, this, $extract, $utc)
-        }
-    };
-    (@define $(#[$meta:meta])* set $name:ident ($local:expr, $field:expr)) => {
-        fn $name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            args: &[Value],
-        ) -> R<Value> {
-            set_field(vm, host, this, args, $local, $field)
-        }
-    };
-    (@define $(#[$meta:meta])* string $name:ident ($shown:expr)) => {
-        fn $name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            _args: &[Value],
-        ) -> R<Value> {
-            let t = get_time_value(vm, this)?;
-            Ok(sval(vm, &format_local(host, t, $shown)))
-        }
-    };
-}
-
-fn year_1900(t: f64) -> f64 {
-    dm::year_from_time(t) - 1900.0
+    Ok(Value::from_number(value))
 }
 
 fn get_timezone_offset(
@@ -460,6 +440,27 @@ fn set_field(
     Ok(store_time(vm, id, unbase_time(host, built, local)))
 }
 
+fn date_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let field = match magic & FIELD_MASK {
+        0 => SetField::Time(0),
+        1 => SetField::Time(1),
+        2 => SetField::Time(2),
+        3 => SetField::Time(3),
+        4 => SetField::Date,
+        5 => SetField::Month,
+        6 => SetField::FullYear,
+        _ => SetField::Year,
+    };
+    let local = (magic & UTC_BIT) == 0;
+    set_field(vm, host, this, args, local, field)
+}
+
 fn to_utc_string(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -478,6 +479,35 @@ fn to_iso_string(
 ) -> R<Value> {
     let t = get_time_value(vm, this)?;
     Ok(sval(vm, &dm::to_iso_string(t)?))
+}
+
+fn local_string(vm: &mut Vm, host: Host<'_>, this: Value, shown: Shown) -> R<Value> {
+    let t = get_time_value(vm, this)?;
+    Ok(sval(vm, &format_local(host, t, shown)))
+}
+
+fn to_date_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    local_string(vm, host, this, Shown::Date)
+}
+
+fn to_time_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    local_string(vm, host, this, Shown::Time)
+}
+
+fn to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    local_string(vm, host, this, Shown::Both)
+}
+
+fn to_locale_date_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    local_string(vm, host, this, Shown::Date)
+}
+
+fn to_locale_time_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    local_string(vm, host, this, Shown::Time)
+}
+
+fn to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    local_string(vm, host, this, Shown::Both)
 }
 
 #[cfg(feature = "temporal")]
@@ -526,55 +556,55 @@ fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
     let _ = define_data(vm, date_proto, atom, native, PropertyFlags::CONFIGURABLE);
 }
 
-date_prototype! {
-    plain "getTime" => get_time_native (),
-    plain "valueOf" => get_time_native (),
-    get "getFullYear" => get_full_year (dm::year_from_time, false),
-    get "getUTCFullYear" => get_utc_full_year (dm::year_from_time, true),
-    get "getMonth" => get_month (dm::month_from_time, false),
-    get "getUTCMonth" => get_utc_month (dm::month_from_time, true),
-    get "getDate" => get_date (dm::date_from_time, false),
-    get "getUTCDate" => get_utc_date (dm::date_from_time, true),
-    get "getDay" => get_day (dm::week_day, false),
-    get "getUTCDay" => get_utc_day (dm::week_day, true),
-    get "getHours" => get_hours (dm::hour_from_time, false),
-    get "getUTCHours" => get_utc_hours (dm::hour_from_time, true),
-    get "getMinutes" => get_minutes (dm::min_from_time, false),
-    get "getUTCMinutes" => get_utc_minutes (dm::min_from_time, true),
-    get "getSeconds" => get_seconds (dm::sec_from_time, false),
-    get "getUTCSeconds" => get_utc_seconds (dm::sec_from_time, true),
-    get "getMilliseconds" => get_milliseconds (dm::ms_from_time, false),
-    get "getUTCMilliseconds" => get_utc_milliseconds (dm::ms_from_time, true),
-    plain "getTimezoneOffset" => get_timezone_offset (),
-    plain "setTime" => set_time_native (),
-    set "setMilliseconds" => set_milliseconds (true, SetField::Time(3)),
-    set "setUTCMilliseconds" => set_utc_milliseconds (false, SetField::Time(3)),
-    set "setSeconds" => set_seconds (true, SetField::Time(2)),
-    set "setUTCSeconds" => set_utc_seconds (false, SetField::Time(2)),
-    set "setMinutes" => set_minutes (true, SetField::Time(1)),
-    set "setUTCMinutes" => set_utc_minutes (false, SetField::Time(1)),
-    set "setHours" => set_hours (true, SetField::Time(0)),
-    set "setUTCHours" => set_utc_hours (false, SetField::Time(0)),
-    set "setDate" => set_date (true, SetField::Date),
-    set "setUTCDate" => set_utc_date (false, SetField::Date),
-    set "setMonth" => set_month (true, SetField::Month),
-    set "setUTCMonth" => set_utc_month (false, SetField::Month),
-    set "setFullYear" => set_full_year (true, SetField::FullYear),
-    set "setUTCFullYear" => set_utc_full_year (false, SetField::FullYear),
-    plain "toISOString" => to_iso_string (),
-    plain "toUTCString" => to_utc_string (),
-    string "toDateString" => to_date_string (Shown::Date),
-    string "toTimeString" => to_time_string (Shown::Time),
-    string "toLocaleString" => to_locale_string (Shown::Both),
-    string "toLocaleDateString" => to_locale_date_string (Shown::Date),
-    string "toLocaleTimeString" => to_locale_time_string (Shown::Time),
-    string "toString" => to_string (Shown::Both),
-    plain "toJSON" => to_json (),
+const DATE_METHODS: &[MethodSpec] = &[
+    MethodSpec::direct("getTime", get_time_native),
+    MethodSpec::direct("valueOf", get_time_native),
+    MethodSpec::magic("getFullYear", date_getter, 0),
+    MethodSpec::magic("getUTCFullYear", date_getter, UTC_BIT),
+    MethodSpec::magic("getMonth", date_getter, 1),
+    MethodSpec::magic("getUTCMonth", date_getter, 1 | UTC_BIT),
+    MethodSpec::magic("getDate", date_getter, 2),
+    MethodSpec::magic("getUTCDate", date_getter, 2 | UTC_BIT),
+    MethodSpec::magic("getDay", date_getter, 3),
+    MethodSpec::magic("getUTCDay", date_getter, 3 | UTC_BIT),
+    MethodSpec::magic("getHours", date_getter, 4),
+    MethodSpec::magic("getUTCHours", date_getter, 4 | UTC_BIT),
+    MethodSpec::magic("getMinutes", date_getter, 5),
+    MethodSpec::magic("getUTCMinutes", date_getter, 5 | UTC_BIT),
+    MethodSpec::magic("getSeconds", date_getter, 6),
+    MethodSpec::magic("getUTCSeconds", date_getter, 6 | UTC_BIT),
+    MethodSpec::magic("getMilliseconds", date_getter, 7),
+    MethodSpec::magic("getUTCMilliseconds", date_getter, 7 | UTC_BIT),
+    MethodSpec::direct("getTimezoneOffset", get_timezone_offset),
+    MethodSpec::direct("setTime", set_time_native),
+    MethodSpec::magic("setMilliseconds", date_setter, 3),
+    MethodSpec::magic("setUTCMilliseconds", date_setter, 3 | UTC_BIT),
+    MethodSpec::magic("setSeconds", date_setter, 2),
+    MethodSpec::magic("setUTCSeconds", date_setter, 2 | UTC_BIT),
+    MethodSpec::magic("setMinutes", date_setter, 1),
+    MethodSpec::magic("setUTCMinutes", date_setter, 1 | UTC_BIT),
+    MethodSpec::magic("setHours", date_setter, 0),
+    MethodSpec::magic("setUTCHours", date_setter, UTC_BIT),
+    MethodSpec::magic("setDate", date_setter, 4),
+    MethodSpec::magic("setUTCDate", date_setter, 4 | UTC_BIT),
+    MethodSpec::magic("setMonth", date_setter, 5),
+    MethodSpec::magic("setUTCMonth", date_setter, 5 | UTC_BIT),
+    MethodSpec::magic("setFullYear", date_setter, 6),
+    MethodSpec::magic("setUTCFullYear", date_setter, 6 | UTC_BIT),
+    MethodSpec::direct("toISOString", to_iso_string),
+    MethodSpec::direct("toUTCString", to_utc_string),
+    MethodSpec::direct("toDateString", to_date_string),
+    MethodSpec::direct("toTimeString", to_time_string),
+    MethodSpec::direct("toLocaleString", to_locale_string),
+    MethodSpec::direct("toLocaleDateString", to_locale_date_string),
+    MethodSpec::direct("toLocaleTimeString", to_locale_time_string),
+    MethodSpec::direct("toString", to_string),
+    MethodSpec::direct("toJSON", to_json),
     #[cfg(feature = "temporal")]
-    plain "toTemporalInstant" => to_temporal_instant (),
-    get "getYear" => get_year (year_1900, false),
-    set "setYear" => set_year (true, SetField::Year),
-}
+    MethodSpec::direct("toTemporalInstant", to_temporal_instant),
+    MethodSpec::magic("getYear", date_getter, YEAR_1900_BIT),
+    MethodSpec::magic("setYear", date_setter, 7),
+];
 
 /// Installs `Date` and its prototype methods into the realm.
 pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
@@ -592,9 +622,7 @@ pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     method(vm, &mut host, constructor, "now", date_now);
     method(vm, &mut host, constructor, "parse", date_parse);
     method(vm, &mut host, constructor, "UTC", date_utc);
-    for &(name, function) in DATE_METHODS {
-        method(vm, &mut host, proto, name, function);
-    }
+    meta::install_methods(vm, &mut host, proto, DATE_METHODS);
     let utc_atom = vm.atoms.intern("toUTCString");
     if let Ok(utc) = get_property(vm, &mut host, proto, utc_atom) {
         let gmt_atom = vm.atoms.intern("toGMTString");

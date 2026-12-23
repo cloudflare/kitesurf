@@ -24,6 +24,7 @@ pub(crate) const CLOSURE_META_FLAG: u16 = 1 << 14;
 #[rustfmt::skip]
 mod imp {
 use super::*;
+use crate::builtins::meta::{self, MethodSpec};
 use super::keys::{own_keys, own_keys_into};
 const ENUM: PropertyFlags = PropertyFlags::ENUMERABLE;
 pub(super) const CONF: PropertyFlags = PropertyFlags::CONFIGURABLE;
@@ -331,10 +332,16 @@ pub(crate) fn set_function_meta(vm: &mut Vm, func: Value, name: &str, length: u3
     let value = sval(vm, name); let _ = define_data(vm, id, name_atom, value, META_FLAGS);
 }
 /// Registers a native method and defines it with method attributes.
-pub(crate) fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) {
-    let Some(id) = target.as_object() else { return };
-    let atom = vm.atoms.intern(name); let native = vm.register_native(atom, func);
-    set_function_meta(vm, native, name, length); let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
+pub(crate) fn add_method(
+    vm: &mut Vm,
+    target: Value,
+    name: &'static str,
+    func: NativeFnPtr,
+    length: u32,
+) {
+    let mut host = crate::DefaultHost;
+    let spec = MethodSpec::named(name, func, length);
+    let _ = meta::install_method_one(vm, &mut host, target, spec);
 }
 pub(crate) fn add_accessor(vm: &mut Vm, target: Value, name: &str, getter: Option<NativeFnPtr>, setter: Option<NativeFnPtr>) {
     let Some(id) = target.as_object() else { return };
@@ -668,9 +675,21 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
     if seal || freeze { bump_proto(vm, id); }
     Ok(target)
 }
-fn object_prevent_extensions(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { set_integrity(vm, host, arg(args, 0), false, false) }
-fn object_seal(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { set_integrity(vm, host, arg(args, 0), false, true) }
-fn object_freeze(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { set_integrity(vm, host, arg(args, 0), true, true) }
+fn object_integrity_set(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let (freeze, seal) = match magic {
+        1 => (false, false),
+        2 => (false, true),
+        3 => (true, true),
+        _ => return Err(err(ErrorKind::InternalError, "invalid Object integrity tag")),
+    };
+    set_integrity(vm, host, arg(args, 0), freeze, seal)
+}
 fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> R<bool> {
     let Some(id) = target.as_object() else { return Ok(true) };
     let h = vm.heap.header(id);
@@ -691,8 +710,16 @@ fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> 
     }
     Ok(true)
 }
-fn object_is_sealed(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(integrity_check(vm, host, arg(args, 0), false)?)) }
-fn object_is_frozen(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { Ok(b(integrity_check(vm, host, arg(args, 0), true)?)) }
+fn object_integrity_check(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let frozen = magic == 2;
+    Ok(b(integrity_check(vm, host, arg(args, 0), frozen)?))
+}
 fn object_is_extensible(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let Some(id) = arg(args, 0).as_object() else { return Ok(FALSE) };
     Ok(b(crate::builtins::reflect::object_is_extensible(vm, host, Value::from_object(id))?))
@@ -777,6 +804,43 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
     };
     Ok(sval(vm, &format!("[object {tag}]")))
 }
+const STATIC_METHODS: &[MethodSpec] = &[
+    MethodSpec::named("assign", object_assign, 2),
+    MethodSpec::named("create", object_create, 2),
+    MethodSpec::named("defineProperty", object_define_property, 3),
+    MethodSpec::named("defineProperties", object_define_properties, 2),
+    MethodSpec::named("entries", object_entries, 1),
+    MethodSpec::magic_named("freeze", object_integrity_set, 3, 1),
+    MethodSpec::named("fromEntries", object_from_entries, 1),
+    MethodSpec::named("getOwnPropertyDescriptor", object_get_own_property_descriptor, 2),
+    MethodSpec::named("getOwnPropertyDescriptors", object_get_own_property_descriptors, 1),
+    MethodSpec::named("getOwnPropertyNames", object_get_own_property_names, 1),
+    MethodSpec::named("getOwnPropertySymbols", object_get_own_property_symbols, 1),
+    MethodSpec::named("getPrototypeOf", object_get_prototype_of, 1),
+    MethodSpec::named("groupBy", object_group_by, 2),
+    MethodSpec::named("hasOwn", object_has_own, 2),
+    MethodSpec::named("is", object_is, 2),
+    MethodSpec::named("isExtensible", object_is_extensible, 1),
+    MethodSpec::magic_named("isFrozen", object_integrity_check, 2, 1),
+    MethodSpec::magic_named("isSealed", object_integrity_check, 1, 1),
+    MethodSpec::named("keys", object_keys, 1),
+    MethodSpec::magic_named("preventExtensions", object_integrity_set, 1, 1),
+    MethodSpec::magic_named("seal", object_integrity_set, 2, 1),
+    MethodSpec::named("setPrototypeOf", object_set_prototype_of, 2),
+    MethodSpec::named("values", object_values, 1),
+];
+const PROTO_METHODS: &[MethodSpec] = &[
+    MethodSpec::named("__defineGetter__", proto_define_getter, 2),
+    MethodSpec::named("__defineSetter__", proto_define_setter, 2),
+    MethodSpec::named("__lookupGetter__", proto_lookup_getter, 1),
+    MethodSpec::named("__lookupSetter__", proto_lookup_setter, 1),
+    MethodSpec::named("hasOwnProperty", proto_has_own_property, 1),
+    MethodSpec::named("isPrototypeOf", proto_is_prototype_of, 1),
+    MethodSpec::named("propertyIsEnumerable", proto_property_is_enumerable, 1),
+    MethodSpec::named("toLocaleString", proto_to_locale_string, 0),
+    MethodSpec::named("toString", proto_to_string, 0),
+    MethodSpec::named("valueOf", proto_value_of, 0),
+];
 /// Installs the full `Object` constructor, static methods, and prototype API.
 pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let intrinsics = if intrinsics.object_proto.is_some() { *intrinsics } else { vm.intrinsics };
@@ -791,21 +855,8 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         set_function_meta(vm, object_value, "Object", 1);
         let ctor_atom = Atom::CONSTRUCTOR;
         let _ = define_data(vm, object_proto, ctor_atom, object_value, METHOD_FLAGS); crate::builtins::number::install_boolean_builtins(vm, &mut host)?;
-        let statics: &[(&str, NativeFnPtr, u32)] = &[
-            ("assign", object_assign, 2), ("create", object_create, 2), ("defineProperty", object_define_property, 3),
-            ("defineProperties", object_define_properties, 2), ("entries", object_entries, 1), ("freeze", object_freeze, 1),
-            ("fromEntries", object_from_entries, 1), ("getOwnPropertyDescriptor", object_get_own_property_descriptor, 2),
-            ("getOwnPropertyDescriptors", object_get_own_property_descriptors, 1), ("getOwnPropertyNames", object_get_own_property_names, 1), ("getOwnPropertySymbols", object_get_own_property_symbols, 1), ("getPrototypeOf", object_get_prototype_of, 1),
-            ("groupBy", object_group_by, 2), ("hasOwn", object_has_own, 2), ("is", object_is, 2), ("isExtensible", object_is_extensible, 1), ("isFrozen", object_is_frozen, 1), ("isSealed", object_is_sealed, 1),
-            ("keys", object_keys, 1), ("preventExtensions", object_prevent_extensions, 1), ("seal", object_seal, 1),
-            ("setPrototypeOf", object_set_prototype_of, 2), ("values", object_values, 1),
-        ];
-        for &(name, func, len) in statics { add_method(vm, object_value, name, func, len); }
-        let protos: &[(&str, NativeFnPtr, u32)] = &[
-            ("__defineGetter__", proto_define_getter, 2), ("__defineSetter__", proto_define_setter, 2), ("__lookupGetter__", proto_lookup_getter, 1), ("__lookupSetter__", proto_lookup_setter, 1),
-            ("hasOwnProperty", proto_has_own_property, 1), ("isPrototypeOf", proto_is_prototype_of, 1), ("propertyIsEnumerable", proto_property_is_enumerable, 1), ("toLocaleString", proto_to_locale_string, 0), ("toString", proto_to_string, 0), ("valueOf", proto_value_of, 0),
-        ];
-        for &(name, func, len) in protos { add_method(vm, proto_value, name, func, len); }
+        meta::install_methods(vm, &mut host, object_value, STATIC_METHODS);
+        meta::install_methods(vm, &mut host, proto_value, PROTO_METHODS);
         add_accessor(vm, proto_value, "__proto__", Some(proto_proto_getter), Some(proto_proto_setter));
         Ok(())
     });

@@ -8,11 +8,12 @@ use core::cmp::Ordering;
 use std::cell::Cell;
 
 use crate::atom::Atom;
+use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm};
+use crate::value::{ObjectId, ShapeId, SymbolId, Value};
+use crate::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
 
 use super::object::{define_data, own_entry};
 use super::symbol::{
@@ -20,7 +21,7 @@ use super::symbol::{
     SYMBOL_ITERATOR, SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
     SYMBOL_TO_PRIMITIVE,
 };
-use super::{sval, with_roots};
+use super::{R, err, sval, with_roots};
 
 /// Header flag: native function is not a constructor.
 pub(crate) const FLAG_NON_CONSTRUCTIBLE: u16 = 1 << 8;
@@ -149,6 +150,159 @@ pub(crate) fn install_method(
     let native = new_native(vm, atom, name, func, length, FLAG_NON_CONSTRUCTIBLE, None);
     if let Some(id) = target.as_object() {
         let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
+    }
+}
+
+/// The property key of a declarative builtin method.
+#[derive(Clone, Copy)]
+pub(crate) enum MethodKey {
+    Name(&'static str),
+    Symbol(SymbolId),
+}
+
+impl MethodKey {
+    fn atom(self, vm: &mut Vm) -> Atom {
+        match self {
+            Self::Name(name) => vm.atoms.intern(name),
+            Self::Symbol(symbol) => Atom::from_symbol(symbol),
+        }
+    }
+}
+
+/// The implementation of a declarative builtin method.
+#[derive(Clone, Copy)]
+pub(crate) enum MethodImpl {
+    Direct(NativeFnPtr),
+    Magic(MagicNativeFnPtr, u16),
+}
+
+/// How a declarative method gets its spec `length`.
+#[derive(Clone, Copy)]
+pub(crate) enum MethodLength {
+    Named,
+    Exact(u32),
+}
+
+/// One entry of a builtin method table.
+#[derive(Clone, Copy)]
+pub(crate) struct MethodSpec {
+    key: MethodKey,
+    imp: MethodImpl,
+    length: MethodLength,
+}
+
+impl MethodSpec {
+    pub(crate) const fn direct(name: &'static str, func: NativeFnPtr) -> Self {
+        Self {
+            key: MethodKey::Name(name),
+            imp: MethodImpl::Direct(func),
+            length: MethodLength::Named,
+        }
+    }
+
+    pub(crate) const fn named(name: &'static str, func: NativeFnPtr, length: u32) -> Self {
+        Self {
+            key: MethodKey::Name(name),
+            imp: MethodImpl::Direct(func),
+            length: MethodLength::Exact(length),
+        }
+    }
+
+    pub(crate) const fn magic(name: &'static str, magic_fn: MagicNativeFnPtr, magic: u16) -> Self {
+        Self {
+            key: MethodKey::Name(name),
+            imp: MethodImpl::Magic(magic_fn, magic),
+            length: MethodLength::Named,
+        }
+    }
+
+    pub(crate) const fn magic_named(
+        name: &'static str,
+        magic_fn: MagicNativeFnPtr,
+        magic: u16,
+        length: u32,
+    ) -> Self {
+        Self {
+            key: MethodKey::Name(name),
+            imp: MethodImpl::Magic(magic_fn, magic),
+            length: MethodLength::Exact(length),
+        }
+    }
+
+    pub(crate) const fn symbol(symbol: SymbolId, func: NativeFnPtr) -> Self {
+        Self {
+            key: MethodKey::Symbol(symbol),
+            imp: MethodImpl::Direct(func),
+            length: MethodLength::Named,
+        }
+    }
+}
+
+/// Creates a non-constructible builtin function with its name and length metadata.
+#[inline(never)]
+pub(crate) fn define_method_native(
+    vm: &mut Vm,
+    key: Atom,
+    name: &str,
+    imp: MethodImpl,
+    length: u32,
+) -> Option<ObjectId> {
+    let native = match imp {
+        MethodImpl::Direct(func) => vm.register_native(key, func),
+        MethodImpl::Magic(magic_fn, magic) => vm.register_magic_native(key, magic_fn, magic),
+    };
+    set_flags(vm, native, FLAG_NON_CONSTRUCTIBLE);
+    set_function_metadata(vm, native, name, length);
+    native.as_object()
+}
+
+/// Installs one declarative method on `target`.
+#[inline(never)]
+pub(crate) fn install_method_one(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    spec: MethodSpec,
+) -> R<()> {
+    let Some(target_id) = target.as_object() else {
+        return Ok(());
+    };
+    let key = spec.key.atom(vm);
+    let name = native_name(vm, key);
+    let length = match spec.length {
+        MethodLength::Named => method_length(vm, target, &name),
+        MethodLength::Exact(length) => length,
+    };
+    let Some(native_id) = define_method_native(vm, key, &name, spec.imp, length) else {
+        return Ok(());
+    };
+    let native = Value::from_object(native_id);
+    let header = vm.heap.header(target_id);
+    if header.shape == ShapeId::DICT {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
+            return Err(err(ErrorKind::InternalError, "invalid dictionary object"));
+        };
+        dict.insert(key, METHOD_FLAGS, native, Value::UNDEFINED);
+        drop(dict);
+        if vm.heap.header(target_id).flags & crate::heap::FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(target_id);
+        }
+        return Ok(());
+    }
+    let _ = define_data(vm, target_id, key, native, METHOD_FLAGS)?;
+    Ok(())
+}
+
+/// Installs a table of methods, ignoring property definition failures.
+#[inline(never)]
+pub(crate) fn install_methods(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    specs: &[MethodSpec],
+) {
+    for &spec in specs {
+        let _ = install_method_one(vm, host, target, spec);
     }
 }
 

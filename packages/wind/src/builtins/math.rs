@@ -6,8 +6,9 @@
 
 use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT_2};
 
+use super::meta::{self, MethodSpec};
 use super::number::{BuiltinHost, to_number_arg};
-use super::object::{add_method, define_data, is_callable};
+use super::object::{define_data, is_callable};
 use super::{arg, err, math_ops, number_ops, sval, to_bool, to_i32, with_roots, R};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
@@ -16,7 +17,7 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property};
+use crate::vm::{Vm, get_property};
 
 const CONSTANTS: [(&str, f64); 8] = [
     ("E", E),
@@ -46,44 +47,43 @@ fn collect_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) ->
     Ok(values)
 }
 
-macro_rules! unary_math {
-    ($($kernel:ident => $native:ident),* $(,)?) => {
-        $(
-            fn $native(
-                vm: &mut Vm,
-                host: &mut dyn HostHooks<Vm>,
-                _this: Value,
-                args: &[Value],
-            ) -> R<Value> {
-                let value = to_number_arg(vm, host, arg(args, 0))?;
-                Ok(number_result(math_ops::$kernel(value)))
-            }
-        )*
-    };
-}
+const UNARY_KERNELS: [fn(f64) -> f64; 20] = [
+    math_ops::acos,
+    math_ops::acosh,
+    math_ops::asin,
+    math_ops::asinh,
+    math_ops::atan,
+    math_ops::atanh,
+    math_ops::cbrt,
+    math_ops::cos,
+    math_ops::cosh,
+    math_ops::exp,
+    math_ops::expm1,
+    math_ops::fround,
+    math_ops::log,
+    math_ops::log1p,
+    math_ops::log10,
+    math_ops::log2,
+    math_ops::sin,
+    math_ops::sinh,
+    math_ops::tan,
+    math_ops::tanh,
+];
 
-unary_math!(
-    acos => math_acos,
-    acosh => math_acosh,
-    asin => math_asin,
-    asinh => math_asinh,
-    atan => math_atan,
-    atanh => math_atanh,
-    cbrt => math_cbrt,
-    cos => math_cos,
-    cosh => math_cosh,
-    exp => math_exp,
-    expm1 => math_expm1,
-    fround => math_fround,
-    log => math_log,
-    log1p => math_log1p,
-    log10 => math_log10,
-    log2 => math_log2,
-    sin => math_sin,
-    sinh => math_sinh,
-    tan => math_tan,
-    tanh => math_tanh,
-);
+fn math_unary(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let value = to_number_arg(vm, host, arg(args, 0))?;
+    let kernel = UNARY_KERNELS
+        .get(usize::from(magic.saturating_sub(1)))
+        .copied()
+        .unwrap_or(math_ops::acos);
+    Ok(number_result(kernel(value)))
+}
 
 fn math_f16round(
     vm: &mut Vm,
@@ -104,32 +104,31 @@ fn math_f16round(
     Ok(number_result(fixed))
 }
 
-macro_rules! integral_unary_math {
-    ($($kernel:ident => $native:ident),* $(,)?) => {
-        $(
-            fn $native(
-                vm: &mut Vm,
-                host: &mut dyn HostHooks<Vm>,
-                _this: Value,
-                args: &[Value],
-            ) -> R<Value> {
-                let value = arg(args, 0);
-                if value.is_i32() {
-                    return Ok(value);
-                }
-                let number = to_number_arg(vm, host, value)?;
-                Ok(number_result(math_ops::$kernel(number)))
-            }
-        )*
-    };
-}
+const INTEGRAL_KERNELS: [fn(f64) -> f64; 4] = [
+    math_ops::ceil,
+    math_ops::floor,
+    math_ops::round,
+    math_ops::trunc,
+];
 
-integral_unary_math!(
-    ceil => math_ceil,
-    floor => math_floor,
-    round => math_round,
-    trunc => math_trunc,
-);
+fn math_integral_unary(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let value = arg(args, 0);
+    if value.is_i32() {
+        return Ok(value);
+    }
+    let number = to_number_arg(vm, host, value)?;
+    let kernel = INTEGRAL_KERNELS
+        .get(usize::from(magic.saturating_sub(1)))
+        .copied()
+        .unwrap_or(math_ops::ceil);
+    Ok(number_result(kernel(number)))
+}
 
 fn math_abs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let value = arg(args, 0);
@@ -175,6 +174,26 @@ fn math_clz32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     let number = to_number_arg(vm, host, value)?;
     let bits = number_ops::to_uint32(number);
     Ok(Value::from_i32(math_ops::clz32(bits) as i32))
+}
+
+fn math_special(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    match magic {
+        1 => math_abs(vm, host, _this, args),
+        2 => math_sign(vm, host, _this, args),
+        3 => math_sqrt(vm, host, _this, args),
+        4 => math_f16round(vm, host, _this, args),
+        5 => math_atan2(vm, host, _this, args),
+        6 => math_pow(vm, host, _this, args),
+        7 => math_imul(vm, host, _this, args),
+        8 => math_clz32(vm, host, _this, args),
+        _ => Err(err(ErrorKind::InternalError, "invalid Math method tag")),
+    }
 }
 
 fn math_hypot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
@@ -253,6 +272,20 @@ fn min_max<const MIN: bool>(
     } else {
         math_ops::max(&values)
     }))
+}
+
+fn math_min_max(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    match magic {
+        1 => min_max::<true>(vm, host, this, args),
+        2 => min_max::<false>(vm, host, this, args),
+        _ => Err(err(ErrorKind::InternalError, "invalid Math method tag")),
+    }
 }
 
 fn math_pow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
@@ -374,51 +407,45 @@ fn install_constants(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
     }
 }
 
-const METHODS: [(&str, NativeFnPtr, u32); 37] = [
-    ("abs", math_abs, 1),
-    ("acos", math_acos, 1),
-    ("acosh", math_acosh, 1),
-    ("asin", math_asin, 1),
-    ("asinh", math_asinh, 1),
-    ("atan", math_atan, 1),
-    ("atanh", math_atanh, 1),
-    ("atan2", math_atan2, 2),
-    ("cbrt", math_cbrt, 1),
-    ("ceil", math_ceil, 1),
-    ("clz32", math_clz32, 1),
-    ("cos", math_cos, 1),
-    ("cosh", math_cosh, 1),
-    ("exp", math_exp, 1),
-    ("expm1", math_expm1, 1),
-    ("floor", math_floor, 1),
-    ("fround", math_fround, 1),
-    ("f16round", math_f16round, 1),
-    ("hypot", math_hypot, 2),
-    ("imul", math_imul, 2),
-    ("log", math_log, 1),
-    ("log1p", math_log1p, 1),
-    ("log10", math_log10, 1),
-    ("log2", math_log2, 1),
-    ("max", min_max::<false>, 2),
-    ("min", min_max::<true>, 2),
-    ("pow", math_pow, 2),
-    ("random", math_random, 0),
-    ("round", math_round, 1),
-    ("sign", math_sign, 1),
-    ("sin", math_sin, 1),
-    ("sinh", math_sinh, 1),
-    ("sqrt", math_sqrt, 1),
-    ("sumPrecise", math_sum_precise, 1),
-    ("tan", math_tan, 1),
-    ("tanh", math_tanh, 1),
-    ("trunc", math_trunc, 1),
+const METHODS: &[MethodSpec] = &[
+    MethodSpec::magic("abs", math_special, 1),
+    MethodSpec::magic("acos", math_unary, 1),
+    MethodSpec::magic("acosh", math_unary, 2),
+    MethodSpec::magic("asin", math_unary, 3),
+    MethodSpec::magic("asinh", math_unary, 4),
+    MethodSpec::magic("atan", math_unary, 5),
+    MethodSpec::magic("atanh", math_unary, 6),
+    MethodSpec::magic("atan2", math_special, 5),
+    MethodSpec::magic("cbrt", math_unary, 7),
+    MethodSpec::magic("ceil", math_integral_unary, 1),
+    MethodSpec::magic("clz32", math_special, 8),
+    MethodSpec::magic("cos", math_unary, 8),
+    MethodSpec::magic("cosh", math_unary, 9),
+    MethodSpec::magic("exp", math_unary, 10),
+    MethodSpec::magic("expm1", math_unary, 11),
+    MethodSpec::magic("floor", math_integral_unary, 2),
+    MethodSpec::magic("fround", math_unary, 12),
+    MethodSpec::magic("f16round", math_special, 4),
+    MethodSpec::direct("hypot", math_hypot),
+    MethodSpec::magic("imul", math_special, 7),
+    MethodSpec::magic("log", math_unary, 13),
+    MethodSpec::magic("log1p", math_unary, 14),
+    MethodSpec::magic("log10", math_unary, 15),
+    MethodSpec::magic("log2", math_unary, 16),
+    MethodSpec::magic("max", math_min_max, 2),
+    MethodSpec::magic("min", math_min_max, 1),
+    MethodSpec::magic("pow", math_special, 6),
+    MethodSpec::direct("random", math_random),
+    MethodSpec::magic("round", math_integral_unary, 3),
+    MethodSpec::magic("sign", math_special, 2),
+    MethodSpec::magic("sin", math_unary, 17),
+    MethodSpec::magic("sinh", math_unary, 18),
+    MethodSpec::magic("sqrt", math_special, 3),
+    MethodSpec::named("sumPrecise", math_sum_precise, 1),
+    MethodSpec::magic("tan", math_unary, 19),
+    MethodSpec::magic("tanh", math_unary, 20),
+    MethodSpec::magic("trunc", math_integral_unary, 4),
 ];
-
-fn install_methods(vm: &mut Vm, math: Value) {
-    for (name, func, length) in METHODS {
-        add_method(vm, math, name, func, length);
-    }
-}
 
 /// Installs the `Math` object constants and functions.
 pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
@@ -440,7 +467,7 @@ pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.root_temp(math_value);
         vm.declare_global(math_atom, math_value, true);
         install_constants(vm, &mut host, math_value);
-        install_methods(vm, math_value);
+        meta::install_methods(vm, &mut host, math_value, METHODS);
         let tag_atom = Atom::from_symbol(super::symbol::SYMBOL_TO_STRING_TAG);
         let tag = sval(vm, "Math");
         let _ = define_data(vm, math, tag_atom, tag, PropertyFlags::CONFIGURABLE);

@@ -10,6 +10,7 @@ use super::iterable_fast::{
     string_fast_path_ok,
 };
 pub(super) use crate::builtins::proxy::is_callable_value;
+use crate::builtins::meta::{MethodSpec, install_method_one, install_methods};
 use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, to_bool};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{
@@ -76,17 +77,6 @@ pub(super) fn set_dict_entry(
     {
         dict.insert(atom, flags, value, Value::UNDEFINED);
     }
-}
-
-pub(super) fn define_method(vm: &mut Vm, target: ObjectId, atom: Atom, func: NativeFnPtr) -> Value {
-    let name = if atom.is_symbol() {
-        vm.atoms.intern("[Symbol.iterator]")
-    } else {
-        atom
-    };
-    let native = vm.register_native(name, func);
-    set_dict_entry(vm, target, atom, METHOD_FLAGS, native);
-    native
 }
 
 pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
@@ -616,19 +606,28 @@ const WEAK_CTORS: [(&str, NativeFnPtr); 4] = [
     ("WeakRef", weak_ref_ctor),
     ("FinalizationRegistry", finalization_registry_ctor),
 ];
-const WEAK_METHODS: [(&str, NativeFnPtr, usize); 10] = [
-    ("get", weak_map_get, 0),
-    ("set", weak_map_set, 0),
-    ("has", weak_map_has, 0),
-    ("delete", weak_map_delete, 0),
-    ("add", weak_set_add, 1),
-    ("has", weak_set_has, 1),
-    ("delete", weak_set_delete, 1),
-    ("deref", weak_ref_deref, 2),
-    ("register", finalization_register, 3),
-    ("unregister", finalization_unregister, 3),
+#[rustfmt::skip]
+const WEAK_MAP_METHODS: [MethodSpec; 4] = [
+    MethodSpec::direct("get", weak_map_get),
+    MethodSpec::direct("set", weak_map_set),
+    MethodSpec::direct("has", weak_map_has),
+    MethodSpec::direct("delete", weak_map_delete),
+];
+#[rustfmt::skip]
+const WEAK_SET_METHODS: [MethodSpec; 3] = [
+    MethodSpec::direct("add", weak_set_add),
+    MethodSpec::direct("has", weak_set_has),
+    MethodSpec::direct("delete", weak_set_delete),
+];
+#[rustfmt::skip]
+const WEAK_REF_METHODS: [MethodSpec; 1] = [MethodSpec::direct("deref", weak_ref_deref)];
+#[rustfmt::skip]
+const FINALIZATION_METHODS: [MethodSpec; 2] = [
+    MethodSpec::direct("register", finalization_register),
+    MethodSpec::direct("unregister", finalization_unregister),
 ];
 
+#[rustfmt::skip]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     capture_array_iterator_originals(vm, host);
     let object_proto = vm.intrinsics.object_proto;
@@ -657,16 +656,17 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
                 PropertyFlags::CONFIGURABLE,
             );
         }
-        for &(method_name, func, owner) in &WEAK_METHODS {
-            if owner == index {
-                let atom = vm.atoms.intern(method_name);
-                define_method(vm, proto, atom, func);
-            }
-        }
+        let methods: &[MethodSpec] = match index {
+            0 => &WEAK_MAP_METHODS,
+            1 => &WEAK_SET_METHODS,
+            2 => &WEAK_REF_METHODS,
+            _ => &FINALIZATION_METHODS,
+        };
+        install_methods(vm, host, Value::from_object(proto), methods);
         set_dict_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
         if index == 3 && vm.proposals {
-            let atom = vm.atoms.intern("cleanupSome");
-            define_method(vm, proto, atom, super::finalization::cleanup_some);
+            let spec = MethodSpec::direct("cleanupSome", super::finalization::cleanup_some);
+            let _ = install_method_one(vm, host, Value::from_object(proto), spec);
         }
     }
 }

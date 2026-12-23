@@ -6,8 +6,10 @@
 
 use num_bigint::BigInt;
 
-use super::object::{define_data, is_callable, set_function_meta};
+use super::meta::{MethodSpec, install_methods};
+use super::object::{define_data, is_callable};
 use super::convert::to_primitive;
+use super::prelude::{CaptureMode, PreludeSpec};
 use super::symbol::SYMBOL_TO_STRING_TAG;
 use super::typed_array::view;
 use super::typed_array_ops::{
@@ -23,7 +25,7 @@ use crate::heap::{ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property};
+use crate::vm::{Vm, get_property};
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
@@ -40,6 +42,17 @@ const WAIT_HELPER_PRELUDE: &str = concat!(
     r#"){if(settle(waiter,"ok")){woken++;}}}if(woken>0){waiters=waiters.filter(function(waiter)"#,
     r#"{return!waiter.done;});}return woken;}};})"#
 );
+
+#[rustfmt::skip]
+const WAIT_HELPER_SPEC: PreludeSpec = PreludeSpec {
+    source: WAIT_HELPER_PRELUDE,
+    capture: CaptureMode::Existing("queueMicrotask"),
+    captured: WAIT_HELPER_CAPTURED,
+    prefix: &[],
+    outputs: &[],
+    result_name: WAIT_HELPER_GLOBAL,
+    result_hidden: false,
+};
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -330,27 +343,14 @@ fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     })
 }
 
+#[rustfmt::skip]
 fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         for &value in args {
             vm.root_temp(value);
         }
-        let helper_atom = vm.atoms.intern(WAIT_HELPER_GLOBAL);
-        if vm.global_binding(helper_atom).is_none() {
-            let captured_atom = vm.atoms.intern(WAIT_HELPER_CAPTURED);
-            let microtask = vm
-                .global_binding(captured_atom)
-                .map_or(Value::UNDEFINED, |binding| binding.value);
-            vm.root_temp(microtask);
-            let factory = super::install::evaluate_late_builtin(vm, host, WAIT_HELPER_PRELUDE)?;
-            vm.root_temp(factory);
-            let helper = vm.call_value(factory, Value::UNDEFINED, &[microtask], host)?;
-            vm.root_temp(helper);
-            vm.declare_global(helper_atom, helper, true);
-        }
-        let helper = vm
-            .global_binding(helper_atom)
-            .map_or(Value::UNDEFINED, |binding| binding.value);
+        let helper = WAIT_HELPER_SPEC.ensure(vm, host)?;
+        vm.root_temp(helper);
         let method_atom = vm.atoms.intern(method);
         let function = get_property(vm, host, helper, method_atom)?;
         if !is_callable(vm, function) {
@@ -359,7 +359,6 @@ fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -
                 "Atomics wait helper is missing",
             ));
         }
-        vm.root_temp(helper);
         vm.root_temp(function);
         vm.call_value(function, helper, args, host)
     })
@@ -443,19 +442,26 @@ fn atomics_pause(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
     Ok(Value::UNDEFINED)
 }
 
-fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) {
-    let Some(id) = target.as_object() else {
-        return;
-    };
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let _ = define_data(vm, id, atom, native, flags);
-    set_function_meta(vm, native, name, length);
-    view::mark_non_constructible(vm, native);
-}
+#[rustfmt::skip]
+const ATOMICS_METHODS: [MethodSpec; 14] = [
+    MethodSpec::named("add", atomics_add, 3),
+    MethodSpec::named("and", atomics_and, 3),
+    MethodSpec::named("compareExchange", atomics_compare_exchange, 4),
+    MethodSpec::named("exchange", atomics_exchange, 3),
+    MethodSpec::named("isLockFree", atomics_is_lock_free, 1),
+    MethodSpec::named("load", atomics_load, 2),
+    MethodSpec::named("notify", atomics_notify, 3),
+    MethodSpec::named("or", atomics_or, 3),
+    MethodSpec::named("pause", atomics_pause, 0),
+    MethodSpec::named("store", atomics_store, 3),
+    MethodSpec::named("sub", atomics_sub, 3),
+    MethodSpec::named("wait", atomics_wait, 4),
+    MethodSpec::named("waitAsync", atomics_wait_async, 4),
+    MethodSpec::named("xor", atomics_xor, 3),
+];
 
 /// Installs the global `Atomics` object and its static methods.
+#[rustfmt::skip]
 pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
     let atomics_atom = vm.atoms.intern("Atomics");
     let existing = vm.global_binding(atomics_atom).map(|binding| binding.value);
@@ -477,32 +483,9 @@ pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
         let tag = sval(vm, "Atomics");
         vm.root_temp(tag);
         let _ = define_data(vm, atomics, tag_atom, tag, PropertyFlags::CONFIGURABLE)?;
-        let methods: [(&str, NativeFnPtr, u32); 14] = [
-            ("add", atomics_add, 3),
-            ("and", atomics_and, 3),
-            ("compareExchange", atomics_compare_exchange, 4),
-            ("exchange", atomics_exchange, 3),
-            ("isLockFree", atomics_is_lock_free, 1),
-            ("load", atomics_load, 2),
-            ("notify", atomics_notify, 3),
-            ("or", atomics_or, 3),
-            ("pause", atomics_pause, 0),
-            ("store", atomics_store, 3),
-            ("sub", atomics_sub, 3),
-            ("wait", atomics_wait, 4),
-            ("waitAsync", atomics_wait_async, 4),
-            ("xor", atomics_xor, 3),
-        ];
-        for (name, func, length) in methods {
-            add_method(vm, value, name, func, length);
-        }
-        let microtask_atom = vm.atoms.intern("queueMicrotask");
-        let microtask = vm
-            .global_binding(microtask_atom)
-            .map_or(Value::UNDEFINED, |binding| binding.value);
-        vm.root_temp(microtask);
-        let captured_atom = vm.atoms.intern(WAIT_HELPER_CAPTURED);
-        vm.declare_hidden(captured_atom, microtask);
+        let mut host = crate::DefaultHost;
+        install_methods(vm, &mut host, value, &ATOMICS_METHODS);
+        WAIT_HELPER_SPEC.capture(vm, &mut host)?;
         Ok(())
     });
 }

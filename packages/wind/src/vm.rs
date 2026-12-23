@@ -140,7 +140,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
-use crate::error::JsError;
+use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
@@ -266,6 +266,22 @@ pub(crate) enum ReturnOutcome {
 /// Native function signature registered in the VM native table.
 pub type NativeFnPtr =
     fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value]) -> Result<Value, JsError>;
+
+/// Native signature for builtins that share one function and select behavior by tag.
+pub type MagicNativeFnPtr =
+    fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value], u16) -> Result<Value, JsError>;
+
+fn magic_native_stub(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(JsError::new(
+        ErrorKind::InternalError,
+        "magic native function called directly",
+    ))
+}
 
 /// Owned VM state for one isolate.
 #[derive(Clone)]
@@ -431,15 +447,9 @@ impl Vm {
         id
     }
 
-    /// Registers a native function and returns its callable object value.
-    pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
+    fn register_native_entry(&mut self, native: NativeFn) -> Value {
         let index = self.natives.len() as u32;
-        self.natives.push(NativeFn {
-            name,
-            func,
-            branded: None,
-            has_state: false,
-        });
+        self.natives.push(native);
         let mut header = ObjHeader::new(ObjectKind::NativeFn);
         header.aux_u32 = index;
         header.proto = self.intrinsics.function_proto;
@@ -448,6 +458,35 @@ impl Vm {
         let value = Value::from_object(id);
         self.native_objects.push(value);
         value
+    }
+
+    /// Registers a native function and returns its callable object value.
+    pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
+        self.register_native_entry(NativeFn {
+            name,
+            func,
+            branded: None,
+            has_state: false,
+            magic: 0,
+            magic_fn: None,
+        })
+    }
+
+    /// Registers a native function whose behavior is selected by a magic tag.
+    pub fn register_magic_native(
+        &mut self,
+        name: Atom,
+        magic_fn: MagicNativeFnPtr,
+        magic: u16,
+    ) -> Value {
+        self.register_native_entry(NativeFn {
+            name,
+            func: magic_native_stub,
+            branded: None,
+            has_state: false,
+            magic,
+            magic_fn: Some(magic_fn),
+        })
     }
 
     /// Hosts can cache values through a microtask checkpoint, but not across it.

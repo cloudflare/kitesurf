@@ -5,7 +5,8 @@
 //! Non-constructible native wrappers for Iterator helper and generator methods.
 
 use crate::atom::Atom;
-use crate::builtins::install::evaluate_late_builtin;
+use crate::builtins::meta::MethodSpec;
+use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeOutput, PreludeSpec};
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 use crate::builtins::object::{define_data, is_callable, own_entry};
 use crate::builtins::{array_get, array_len, err, with_roots};
@@ -14,7 +15,7 @@ use crate::heap::FLAG_CTOR;
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::Value;
-use crate::vm::{GenOp, NativeFnPtr, Vm, generator_method};
+use crate::vm::{GenOp, Vm, generator_method};
 use super::prelude::ITERATOR_HELPERS;
 
 /// The values that the prelude hands to `ITERATOR_METHODS`.
@@ -42,15 +43,81 @@ const HELPER_INTRINSICS: [&[&str]; 15] = [
     &["eval"],
 ];
 
-const HELPER_NATIVES: [&str; 4] = [
-    "__ks_promise_resolve",
-    "__ks_promise_then",
-    "__ks_promise_capability",
-    "__ks_set_function_source",
+#[rustfmt::skip]
+const HELPER_EXTRAS: [PreludeExtra; 4] = [
+    PreludeExtra::Global("__ks_promise_resolve"),
+    PreludeExtra::Global("__ks_promise_then"),
+    PreludeExtra::Global("__ks_promise_capability"),
+    PreludeExtra::Global("__ks_set_function_source"),
 ];
 
-const METHOD_FLAGS: PropertyFlags =
-    PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
+#[rustfmt::skip]
+const HELPERS_OUTPUTS: [PreludeOutput; 10] = [
+    PreludeOutput::Index {
+        index: 0,
+        name: "__ks_iter_impl_async_from_sync_next",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 1,
+        name: "__ks_iter_impl_async_from_sync_return",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 2,
+        name: "__ks_iter_impl_async_from_sync_throw",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 3,
+        name: "__ks_iter_impl_symbol_iterator",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 4,
+        name: "__ks_iter_impl_symbol_dispose",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 5,
+        name: "__ks_iter_impl_async_iter_iterator",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 6,
+        name: "__ks_iter_impl_async_iter_dispose",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 7,
+        name: "__ks_generator_function_impl",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 8,
+        name: "__ks_async_generator_function_impl",
+        hidden: false,
+    },
+    PreludeOutput::Index {
+        index: 9,
+        name: BUILD_DYNAMIC,
+        hidden: true,
+    },
+];
+
+#[rustfmt::skip]
+const HELPERS_SPEC: PreludeSpec = PreludeSpec {
+    source: ITERATOR_HELPERS,
+    capture: CaptureMode::Paths {
+        intrinsics: &HELPER_INTRINSICS,
+        extras: &HELPER_EXTRAS,
+    },
+    captured: HELPERS_CAPTURED,
+    prefix: &[SHARED_VALUES, CURRENT_RECORD],
+    outputs: &HELPERS_OUTPUTS,
+    result_name: "",
+    result_hidden: false,
+};
 
 fn call_impl(
     vm: &mut Vm,
@@ -95,79 +162,15 @@ fn is_helper_impl(name: &str) -> bool {
 }
 
 /// Collects the intrinsics the helper prelude reads while the realm is built.
+#[rustfmt::skip]
 pub(super) fn capture_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(HELPER_INTRINSICS.len() + HELPER_NATIVES.len());
-        for path in HELPER_INTRINSICS {
-            let global = vm.atoms.intern(path[0]);
-            let mut value = binding_value(vm, global).unwrap_or(Value::UNDEFINED);
-            for name in &path[1..] {
-                let key = vm.atoms.intern(name);
-                value = crate::vm::get_property(vm, host, value, key)?;
-            }
-            vm.root_temp(value);
-            values.push(value);
-        }
-        for name in HELPER_NATIVES {
-            let atom = vm.atoms.intern(name);
-            let value = binding_value(vm, atom).unwrap_or(Value::UNDEFINED);
-            vm.root_temp(value);
-            values.push(value);
-        }
-        let array = crate::builtins::make_array(vm, &values)?;
-        let atom = vm.atoms.intern(HELPERS_CAPTURED);
-        vm.declare_hidden(atom, array);
-        Ok(())
-    })
+    HELPERS_SPEC.capture(vm, host)
 }
 
 /// Compiles the helper bodies of the iterator prelude on first use.
+#[rustfmt::skip]
 fn compile_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
-    with_roots(vm, |vm| {
-        let shared_atom = vm.atoms.intern(SHARED_VALUES);
-        let shared = binding_value(vm, shared_atom).unwrap_or(Value::UNDEFINED);
-        vm.root_temp(shared);
-        let current_atom = vm.atoms.intern(CURRENT_RECORD);
-        let current = binding_value(vm, current_atom).unwrap_or(Value::UNDEFINED);
-        vm.root_temp(current);
-        let captured_atom = vm.atoms.intern(HELPERS_CAPTURED);
-        let captured = binding_value(vm, captured_atom)
-            .and_then(|value| value.as_object())
-            .ok_or_else(|| missing("iterator helper intrinsics"))?;
-        let mut args = Vec::with_capacity(2 + array_len(vm, captured) as usize);
-        args.push(shared);
-        args.push(current);
-        args.extend((0..array_len(vm, captured)).map(|index| array_get(vm, captured, index)));
-        let factory = evaluate_late_builtin(vm, host, ITERATOR_HELPERS)?;
-        vm.root_temp(factory);
-        let result = vm.call_value(factory, Value::UNDEFINED, &args, host)?;
-        vm.root_temp(result);
-        let result_id = result
-            .as_object()
-            .ok_or_else(|| missing("iterator helper result"))?;
-        let names = [
-            "__ks_iter_impl_async_from_sync_next",
-            "__ks_iter_impl_async_from_sync_return",
-            "__ks_iter_impl_async_from_sync_throw",
-            "__ks_iter_impl_symbol_iterator",
-            "__ks_iter_impl_symbol_dispose",
-            "__ks_iter_impl_async_iter_iterator",
-            "__ks_iter_impl_async_iter_dispose",
-            "__ks_generator_function_impl",
-            "__ks_async_generator_function_impl",
-        ];
-        for (index, name) in names.into_iter().enumerate() {
-            let value = array_get(vm, result_id, index as u32);
-            vm.root_temp(value);
-            let atom = vm.atoms.intern(name);
-            vm.declare_global(atom, value, true);
-        }
-        let value = array_get(vm, result_id, names.len() as u32);
-        vm.root_temp(value);
-        let atom = vm.atoms.intern(BUILD_DYNAMIC);
-        vm.declare_hidden(atom, value);
-        Ok(())
-    })
+    HELPERS_SPEC.ensure(vm, host).map(|_| ())
 }
 
 fn mark_non_constructible_fn(vm: &mut Vm, value: Value) {
@@ -446,32 +449,35 @@ impl_wrapper!(
     "__ks_async_generator_function_impl"
 );
 
-/// Name, native entry point and `length` of a method.
-type MethodSpec = (&'static str, NativeFnPtr, i32);
-
+#[rustfmt::skip]
 const PROTO_METHODS: [MethodSpec; 13] = [
-    ("map", map, 1),
-    ("filter", filter, 1),
-    ("take", take, 1),
-    ("drop", drop, 1),
-    ("flatMap", flat_map, 1),
-    ("reduce", reduce, 1),
-    ("toArray", to_array, 0),
-    ("forEach", for_each, 1),
-    ("some", some, 1),
-    ("every", every, 1),
-    ("find", find, 1),
-    ("includes", includes, 1),
-    ("join", join, 1),
+    MethodSpec::named("map", map, 1),
+    MethodSpec::named("filter", filter, 1),
+    MethodSpec::named("take", take, 1),
+    MethodSpec::named("drop", drop, 1),
+    MethodSpec::named("flatMap", flat_map, 1),
+    MethodSpec::named("reduce", reduce, 1),
+    MethodSpec::named("toArray", to_array, 0),
+    MethodSpec::named("forEach", for_each, 1),
+    MethodSpec::named("some", some, 1),
+    MethodSpec::named("every", every, 1),
+    MethodSpec::named("find", find, 1),
+    MethodSpec::named("includes", includes, 1),
+    MethodSpec::named("join", join, 1),
 ];
 
-const PROPOSAL_METHODS: [MethodSpec; 2] = [("chunks", chunks, 1), ("windows", windows, 1)];
+#[rustfmt::skip]
+const PROPOSAL_METHODS: [MethodSpec; 2] = [
+    MethodSpec::named("chunks", chunks, 1),
+    MethodSpec::named("windows", windows, 1),
+];
 
+#[rustfmt::skip]
 const STATIC_METHODS: [MethodSpec; 4] = [
-    ("from", from, 1),
-    ("concat", concat, 0),
-    ("zip", zip, 1),
-    ("zipKeyed", zip_keyed, 1),
+    MethodSpec::named("from", from, 1),
+    MethodSpec::named("concat", concat, 0),
+    MethodSpec::named("zip", zip, 1),
+    MethodSpec::named("zipKeyed", zip_keyed, 1),
 ];
 
 #[cfg(test)]

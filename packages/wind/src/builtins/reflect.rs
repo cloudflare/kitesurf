@@ -10,15 +10,16 @@ use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_own_property_desc, set_property};
+use crate::vm::{Vm, get_own_property_desc, set_property};
 
+use super::meta::{self, MethodSpec};
 use super::proxy;
 use super::proxy::{
     call_function, construct_function, create_list_from_array_like, from_property_descriptor,
     is_callable_value, is_constructor_value, to_property_descriptor,
 };
 pub(crate) use super::object::property_key_atom as key_to_atom;
-use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, method, sval, with_roots};
+use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, sval, with_roots};
 
 #[path = "reflect_ta.rs"]
 mod reflect_ta;
@@ -366,6 +367,21 @@ pub(crate) fn object_prevent_extensions(
     vm.heap.set_header(id, &header);
     Ok(true)
 }
+const METHODS: &[MethodSpec] = &[
+    MethodSpec::magic("apply", reflect_method, 1),
+    MethodSpec::direct("construct", reflect_construct),
+    MethodSpec::magic("defineProperty", reflect_method, 3),
+    MethodSpec::magic("deleteProperty", reflect_method, 4),
+    MethodSpec::magic("get", reflect_method, 5),
+    MethodSpec::magic("getOwnPropertyDescriptor", reflect_method, 6),
+    MethodSpec::magic("getPrototypeOf", reflect_method, 7),
+    MethodSpec::magic("has", reflect_method, 8),
+    MethodSpec::magic("isExtensible", reflect_method, 9),
+    MethodSpec::magic("ownKeys", reflect_method, 10),
+    MethodSpec::magic("preventExtensions", reflect_method, 11),
+    MethodSpec::magic("set", reflect_method, 12),
+    MethodSpec::magic("setPrototypeOf", reflect_method, 13),
+];
 /// Installs the global `Reflect` object and its thirteen methods.
 pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
@@ -378,27 +394,7 @@ pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     );
     let reflect = Value::from_object(id);
     vm.root_temp(reflect);
-    let methods: &[(&str, NativeFnPtr)] = &[
-        ("apply", reflect_apply),
-        ("construct", reflect_construct),
-        ("defineProperty", reflect_define_property),
-        ("deleteProperty", reflect_delete_property),
-        ("get", reflect_get),
-        (
-            "getOwnPropertyDescriptor",
-            reflect_get_own_property_descriptor,
-        ),
-        ("getPrototypeOf", reflect_get_prototype_of),
-        ("has", reflect_has),
-        ("isExtensible", reflect_is_extensible),
-        ("ownKeys", reflect_own_keys),
-        ("preventExtensions", reflect_prevent_extensions),
-        ("set", reflect_set),
-        ("setPrototypeOf", reflect_set_prototype_of),
-    ];
-    for &(name, func) in methods {
-        method(vm, host, reflect, name, func);
-    }
+    meta::install_methods(vm, host, reflect, METHODS);
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag = sval(vm, "Reflect");
     vm.root_temp(tag);

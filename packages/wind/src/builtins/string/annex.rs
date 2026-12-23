@@ -7,10 +7,11 @@
 use super::extra::uri_global;
 use super::this_string_id;
 use crate::builtins::annex_b_string as ab;
+use crate::builtins::meta::{self, MethodSpec};
 use crate::builtins::uri;
-use crate::builtins::{Host, R, arg, global_fn, method, to_str};
+use crate::builtins::{Host, R, arg, global_fn, to_str};
 use crate::value::Value;
-use crate::vm::{NativeFnPtr, Vm};
+use crate::vm::Vm;
 
 /// How an HTML wrapper turns the receiver and an optional attribute into its tag.
 #[derive(Clone, Copy)]
@@ -33,40 +34,47 @@ fn wrap_html(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], wrap: Wra
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 
-macro_rules! html_methods {
-    ($($js:literal => $name:ident: $kind:ident($wrap:path)),* $(,)?) => {
-        $(
-            fn $name(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-                wrap_html(vm, host, this, args, Wrap::$kind($wrap))
-            }
-        )*
-        const HTML_METHODS: &[(&str, NativeFnPtr)] = &[$(($js, $name)),*];
+fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
+    let wrap = match magic {
+        1 => Wrap::Simple(ab::big),
+        2 => Wrap::Simple(ab::blink),
+        3 => Wrap::Simple(ab::bold),
+        4 => Wrap::Simple(ab::fixed),
+        5 => Wrap::Simple(ab::italics),
+        6 => Wrap::Simple(ab::small),
+        7 => Wrap::Simple(ab::strike),
+        8 => Wrap::Simple(ab::sub),
+        9 => Wrap::Simple(ab::sup),
+        10 => Wrap::Attr(ab::anchor),
+        11 => Wrap::Attr(ab::fontcolor),
+        12 => Wrap::Attr(ab::fontsize),
+        13 => Wrap::Attr(ab::link),
+        _ => unreachable!("invalid HTML wrapper magic"),
     };
+    wrap_html(vm, host, this, args, wrap)
 }
 
-html_methods! {
-    "big" => h_big: Simple(ab::big),
-    "blink" => h_blink: Simple(ab::blink),
-    "bold" => h_bold: Simple(ab::bold),
-    "fixed" => h_fixed: Simple(ab::fixed),
-    "italics" => h_italics: Simple(ab::italics),
-    "small" => h_small: Simple(ab::small),
-    "strike" => h_strike: Simple(ab::strike),
-    "sub" => h_sub: Simple(ab::sub),
-    "sup" => h_sup: Simple(ab::sup),
-    "anchor" => h_anchor: Attr(ab::anchor),
-    "fontcolor" => h_fontcolor: Attr(ab::fontcolor),
-    "fontsize" => h_fontsize: Attr(ab::fontsize),
-    "link" => h_link: Attr(ab::link),
-}
+const HTML_METHODS: &[MethodSpec] = &[
+    MethodSpec::magic("big", html_wrapper, 1),
+    MethodSpec::magic("blink", html_wrapper, 2),
+    MethodSpec::magic("bold", html_wrapper, 3),
+    MethodSpec::magic("fixed", html_wrapper, 4),
+    MethodSpec::magic("italics", html_wrapper, 5),
+    MethodSpec::magic("small", html_wrapper, 6),
+    MethodSpec::magic("strike", html_wrapper, 7),
+    MethodSpec::magic("sub", html_wrapper, 8),
+    MethodSpec::magic("sup", html_wrapper, 9),
+    MethodSpec::magic("anchor", html_wrapper, 10),
+    MethodSpec::magic("fontcolor", html_wrapper, 11),
+    MethodSpec::magic("fontsize", html_wrapper, 12),
+    MethodSpec::magic("link", html_wrapper, 13),
+];
 
 uri_global!(g_escape, uri::escape_id);
 uri_global!(g_unescape, uri::unescape_id);
 
 pub(super) fn install(vm: &mut Vm, host: Host<'_>, proto: Value) {
-    for &(name, func) in HTML_METHODS {
-        method(vm, host, proto, name, func);
-    }
+    meta::install_methods(vm, host, proto, HTML_METHODS);
     let _ = global_fn(vm, "escape", g_escape);
     let _ = global_fn(vm, "unescape", g_unescape);
 }

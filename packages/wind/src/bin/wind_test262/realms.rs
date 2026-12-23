@@ -245,6 +245,8 @@ fn replace_reflect_construct(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Optio
     let construct = get_property(vm, host, reflect, construct_atom).ok()?;
     let index = vm.heap.header(construct.as_object()?).aux_u32 as usize;
     let native = vm.natives.get_mut(index)?;
+    native.magic_fn = None;
+    native.magic = 0;
     Some(std::mem::replace(
         &mut native.func,
         reflect_construct_native,

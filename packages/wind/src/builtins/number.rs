@@ -6,6 +6,7 @@
 
 use super::bigint_ops;
 use super::boxed_string::make_string_wrapper;
+use super::meta::{self, MethodSpec};
 use super::object::{b, define_data, get_global};
 use super::{Host, arg, err, number_ops, sval, with_roots, R};
 use crate::atom::Atom;
@@ -312,14 +313,6 @@ fn host_number_builtin(
         })
 }
 
-fn add_method(vm: &mut Vm, target: Value, name: &str, func: NativeFnPtr, length: u32) -> Value {
-    let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    crate::builtins::object::set_function_meta(vm, native, name, length);
-    super::set_prop(vm, &mut BuiltinHost, target, name, native);
-    native
-}
-
 fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let number = match args.first() {
         None => 0.0,
@@ -340,44 +333,26 @@ fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     Ok(Value::from_number(number))
 }
 
-fn number_is_finite(
+fn number_is_predicate(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
+    magic: u16,
 ) -> R<Value> {
-    Ok(b(arg(args, 0).as_f64().is_some_and(f64::is_finite)))
-}
-
-fn number_is_integer(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    Ok(b(arg(args, 0).as_f64().is_some_and(|value| {
-        value.is_finite() && value.fract() == 0.0
-    })))
-}
-
-fn number_is_nan(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    Ok(b(arg(args, 0).as_f64().is_some_and(f64::is_nan)))
-}
-
-fn number_is_safe_integer(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    Ok(b(arg(args, 0).as_f64().is_some_and(|value| {
-        value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER
-    })))
+    let value = arg(args, 0);
+    let result = match magic {
+        1 => value.as_f64().is_some_and(f64::is_finite),
+        2 => value
+            .as_f64()
+            .is_some_and(|number| number.is_finite() && number.fract() == 0.0),
+        3 => value.as_f64().is_some_and(f64::is_nan),
+        4 => value.as_f64().is_some_and(|number| {
+            number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER
+        }),
+        _ => false,
+    };
+    Ok(b(result))
 }
 
 fn number_parse_float(
@@ -602,20 +577,20 @@ fn number_to_locale_string(
     crate::builtins::locale_number::format_with_intl_number_format(vm, host, value, args)
 }
 
-const PROTO_METHODS: [(&str, NativeFnPtr, u32); 6] = [
-    ("toString", number_to_string_method, 1),
-    ("toFixed", number_to_fixed, 1),
-    ("toExponential", number_to_exponential, 1),
-    ("toPrecision", number_to_precision, 1),
-    ("valueOf", number_value_of, 0),
-    ("toLocaleString", number_to_locale_string, 0),
+const PROTO_METHODS: &[MethodSpec] = &[
+    MethodSpec::named("toString", number_to_string_method, 1),
+    MethodSpec::named("toFixed", number_to_fixed, 1),
+    MethodSpec::named("toExponential", number_to_exponential, 1),
+    MethodSpec::named("toPrecision", number_to_precision, 1),
+    MethodSpec::named("valueOf", number_value_of, 0),
+    MethodSpec::named("toLocaleString", number_to_locale_string, 0),
 ];
 
-const STATIC_METHODS: [(&str, NativeFnPtr, u32); 4] = [
-    ("isFinite", number_is_finite, 1),
-    ("isInteger", number_is_integer, 1),
-    ("isNaN", number_is_nan, 1),
-    ("isSafeInteger", number_is_safe_integer, 1),
+const STATIC_METHODS: &[MethodSpec] = &[
+    MethodSpec::magic_named("isFinite", number_is_predicate, 1, 1),
+    MethodSpec::magic_named("isInteger", number_is_predicate, 2, 1),
+    MethodSpec::magic_named("isNaN", number_is_predicate, 3, 1),
+    MethodSpec::magic_named("isSafeInteger", number_is_predicate, 4, 1),
 ];
 
 const CONSTANTS: [(&str, f64); 8] = [
@@ -629,10 +604,8 @@ const CONSTANTS: [(&str, f64); 8] = [
     ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
 ];
 
-fn install_proto_methods(vm: &mut Vm, proto: Value) {
-    for (name, func, length) in PROTO_METHODS {
-        add_method(vm, proto, name, func, length);
-    }
+fn install_proto_methods(vm: &mut Vm, host: &mut BuiltinHost, proto: Value) {
+    meta::install_methods(vm, host, proto, PROTO_METHODS);
 }
 
 fn install_static_constants(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) {
@@ -641,16 +614,21 @@ fn install_static_constants(vm: &mut Vm, host: &mut BuiltinHost, constructor: Va
     }
 }
 
-fn install_static_methods(vm: &mut Vm, constructor: Value) {
-    for (name, func, length) in STATIC_METHODS {
-        add_method(vm, constructor, name, func, length);
-    }
-    let parse_int = add_method(vm, constructor, "parseInt", number_parse_int, 2);
-    let parse_float = add_method(vm, constructor, "parseFloat", number_parse_float, 1);
+fn install_static_methods(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) -> R<()> {
+    meta::install_methods(vm, host, constructor, STATIC_METHODS);
+    let parse_int_spec = MethodSpec::named("parseInt", number_parse_int, 2);
+    let parse_float_spec = MethodSpec::named("parseFloat", number_parse_float, 1);
+    meta::install_method_one(vm, host, constructor, parse_int_spec)?;
+    meta::install_method_one(vm, host, constructor, parse_float_spec)?;
     let parse_int_atom = vm.atoms.intern("parseInt");
-    vm.declare_global(parse_int_atom, parse_int, true);
     let parse_float_atom = vm.atoms.intern("parseFloat");
+    let parse_int = get_property(vm, host, constructor, parse_int_atom)?;
+    vm.root_temp(parse_int);
+    let parse_float = get_property(vm, host, constructor, parse_float_atom)?;
+    vm.root_temp(parse_float);
+    vm.declare_global(parse_int_atom, parse_int, true);
     vm.declare_global(parse_float_atom, parse_float, true);
+    Ok(())
 }
 
 /// Installs `Number` constants, statics, and prototype methods.
@@ -666,8 +644,8 @@ pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         set_prototype_none(vm, constructor, proto_value);
         super::set_prop(vm, &mut host, proto_value, "constructor", constructor);
         install_static_constants(vm, &mut host, constructor);
-        install_static_methods(vm, constructor);
-        install_proto_methods(vm, proto_value);
+        install_static_methods(vm, &mut host, constructor)?;
+        install_proto_methods(vm, &mut host, proto_value);
         mark_boxed_prototype(vm, proto, BOX_TAG_NUMBER, Value::from_i32(0));
         Ok(())
     });

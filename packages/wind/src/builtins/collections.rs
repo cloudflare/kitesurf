@@ -23,10 +23,13 @@ pub(crate) use iterable_fast::array_fast_path_ok;
 pub(crate) use weak::for_each_iterable;
 
 use crate::atom::Atom;
+use crate::builtins::meta::{
+    MethodImpl, MethodSpec, define_method_native, install_method_one, install_methods,
+};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{R, arg, ctor, err, make_array_owned, method, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{Entry, FLAG_CTOR, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
+use crate::heap::{Entry, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback};
@@ -38,9 +41,8 @@ use set_ops::{
 use weak::{
     ACCESSOR_FLAGS, CollectionKind, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES,
     METHOD_FLAGS, SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, construct_collection,
-    create_dict_proto, current_iterator_symbol, define_method, global_proto, hidden_slot_atom,
-    is_callable_value, set_dict_entry, this_payload, weak_map_get_value, weak_map_key_error,
-    weak_map_store,
+    create_dict_proto, current_iterator_symbol, global_proto, hidden_slot_atom, is_callable_value,
+    set_dict_entry, this_payload, weak_map_get_value, weak_map_key_error, weak_map_store,
 };
 
 type MapEntry = (Value, Value);
@@ -404,28 +406,32 @@ fn group_into_map(vm: &mut Vm, host: Host<'_>, payload: u32, key: Value, item: V
 }
 
 const COLLECTION_CTORS: [(&str, NativeFnPtr); 2] = [("Map", map_ctor), ("Set", set_ctor)];
-const COLLECTION_METHODS: [(&str, NativeFnPtr, usize); 21] = [
-    ("get", map_get, 0),
-    ("set", map_set, 0),
-    ("has", map_has, 0),
-    ("delete", map_delete, 0),
-    ("clear", map_clear, 0),
-    ("forEach", map_for_each, 0),
-    ("keys", map_keys, 0),
-    ("values", map_values, 0),
-    ("add", set_add, 1),
-    ("has", set_has, 1),
-    ("delete", set_delete, 1),
-    ("clear", set_clear, 1),
-    ("forEach", set_for_each, 1),
-    ("entries", set_entries, 1),
-    ("union", set_union, 1),
-    ("intersection", set_intersection, 1),
-    ("difference", set_difference, 1),
-    ("symmetricDifference", set_symmetric_difference, 1),
-    ("isSubsetOf", set_is_subset_of, 1),
-    ("isSupersetOf", set_is_superset_of, 1),
-    ("isDisjointFrom", set_is_disjoint_from, 1),
+#[rustfmt::skip]
+const MAP_METHODS: [MethodSpec; 8] = [
+    MethodSpec::direct("get", map_get),
+    MethodSpec::direct("set", map_set),
+    MethodSpec::direct("has", map_has),
+    MethodSpec::direct("delete", map_delete),
+    MethodSpec::direct("clear", map_clear),
+    MethodSpec::direct("forEach", map_for_each),
+    MethodSpec::direct("keys", map_keys),
+    MethodSpec::direct("values", map_values),
+];
+#[rustfmt::skip]
+const SET_METHODS: [MethodSpec; 13] = [
+    MethodSpec::direct("add", set_add),
+    MethodSpec::direct("has", set_has),
+    MethodSpec::direct("delete", set_delete),
+    MethodSpec::direct("clear", set_clear),
+    MethodSpec::direct("forEach", set_for_each),
+    MethodSpec::direct("entries", set_entries),
+    MethodSpec::direct("union", set_union),
+    MethodSpec::direct("intersection", set_intersection),
+    MethodSpec::direct("difference", set_difference),
+    MethodSpec::direct("symmetricDifference", set_symmetric_difference),
+    MethodSpec::direct("isSubsetOf", set_is_subset_of),
+    MethodSpec::direct("isSupersetOf", set_is_superset_of),
+    MethodSpec::direct("isDisjointFrom", set_is_disjoint_from),
 ];
 const COLLECTION_ALIASES: [(&[&str], NativeFnPtr); 2] = [
     (&["entries"], map_entries),
@@ -435,24 +441,26 @@ const COLLECTION_SIZES: [NativeFnPtr; 2] = [map_size_getter, set_size_getter];
 const COLLECTION_NEXT: [NativeFnPtr; 2] = [map_iter_next, set_iter_next];
 const COLLECTION_TAGS: [&str; 2] = ["Map Iterator", "Set Iterator"];
 
+#[rustfmt::skip]
 fn install_proto(
     vm: &mut Vm,
+    host: Host<'_>,
     proto: ObjectId,
     ctor_value: Value,
     index: usize,
     symbol: Atom,
     hidden_proto: ObjectId,
 ) {
-    for &(name, func, owner) in &COLLECTION_METHODS {
-        if owner == index {
-            let atom = vm.atoms.intern(name);
-            define_method(vm, proto, atom, func);
-        }
-    }
+    let methods: &[MethodSpec] = if index == 0 { &MAP_METHODS } else { &SET_METHODS };
+    install_methods(vm, host, Value::from_object(proto), methods);
     let (names, func) = COLLECTION_ALIASES[index];
     let first = names.first().copied().unwrap_or("method");
     let name_atom = vm.atoms.intern(first);
-    let native = vm.register_native(name_atom, func);
+    let Some(native_id) = define_method_native(vm, name_atom, first, MethodImpl::Direct(func), 0)
+    else {
+        return;
+    };
+    let native = Value::from_object(native_id);
     for &name in names {
         let atom = vm.atoms.intern(name);
         set_dict_entry(vm, proto, atom, METHOD_FLAGS, native);
@@ -460,13 +468,12 @@ fn install_proto(
     set_dict_entry(vm, proto, symbol, METHOD_FLAGS, native);
     let get_name = "get size";
     let get_atom = vm.atoms.intern(get_name);
-    let getter = vm.register_native(get_atom, COLLECTION_SIZES[index]);
-    crate::builtins::object::set_function_meta(vm, getter, get_name, 0);
-    if let Some(id) = getter.as_object() {
-        let mut header = vm.heap.header(id);
-        header.flags &= !FLAG_CTOR;
-        vm.heap.set_header(id, &header);
-    }
+    let Some(getter_id) =
+        define_method_native(vm, get_atom, get_name, MethodImpl::Direct(COLLECTION_SIZES[index]), 0)
+    else {
+        return;
+    };
+    let getter = Value::from_object(getter_id);
     let atom = vm.atoms.intern("size");
     set_dict_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
     let hidden = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
@@ -487,16 +494,21 @@ fn species_get(_vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R
 fn install_species(vm: &mut Vm, ctor: Value, proto: ObjectId) {
     let Some(id) = ctor.as_object() else { return; };
     let name_atom = vm.atoms.intern("get [Symbol.species]");
-    let getter = vm.register_native(name_atom, species_get);
-    crate::builtins::object::set_function_meta(vm, getter, "get [Symbol.species]", 0);
-    if let Some(gid) = getter.as_object() { let mut header = vm.heap.header(gid); header.flags &= !FLAG_CTOR; vm.heap.set_header(gid, &header); }
+    let Some(getter_id) = define_method_native(vm, name_atom, "get [Symbol.species]", MethodImpl::Direct(species_get), 0) else { return; };
+    let getter = Value::from_object(getter_id);
     let _ = crate::builtins::object::define_accessor(vm, id, Atom::from_symbol(SYMBOL_SPECIES), getter, Value::UNDEFINED, false, true);
     let proto_atom = crate::atom::Atom::PROTOTYPE;
     let _ = crate::builtins::object::define_data(vm, id, proto_atom, Value::from_object(proto), PropertyFlags::NONE);
 }
 
+#[rustfmt::skip]
 fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str) {
-    define_method(vm, proto, crate::atom::Atom::NEXT, next);
+    let Some(native_id) =
+        define_method_native(vm, crate::atom::Atom::NEXT, "next", MethodImpl::Direct(next), 0)
+    else {
+        return;
+    };
+    set_dict_entry(vm, proto, crate::atom::Atom::NEXT, METHOD_FLAGS, Value::from_object(native_id));
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag_value = crate::builtins::sval(vm, tag);
     let _ = crate::builtins::object::define_data(
@@ -506,14 +518,6 @@ fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str
         tag_value,
         PropertyFlags::CONFIGURABLE,
     );
-}
-
-#[rustfmt::skip]
-fn add_named_method(vm: &mut Vm, proto: ObjectId, name: &str, func: NativeFnPtr, length: u32) {
-    let atom = vm.atoms.intern(name);
-    let native = weak::define_method(vm, proto, atom, func);
-    if let Some(id) = native.as_object() { let mut header = vm.heap.header(id); header.flags &= !crate::heap::FLAG_CTOR; vm.heap.set_header(id, &header); }
-    crate::builtins::object::set_function_meta(vm, native, name, length);
 }
 
 #[rustfmt::skip]
@@ -534,14 +538,15 @@ fn install_all(vm: &mut Vm) {
         vm.root_temp(ctor_value);
         let iter_proto = create_dict_proto(vm, iterator_proto.or(object_proto));
         vm.root_temp(Value::from_object(iter_proto));
-        install_proto(vm, proto, ctor_value, index, symbol, iter_proto);
+        install_proto(vm, &mut host, proto, ctor_value, index, symbol, iter_proto);
         install_species(vm, ctor_value, proto);
         install_iter_proto(vm, iter_proto, COLLECTION_NEXT[index], COLLECTION_TAGS[index]);
         let ids = crate::vm::iterator_ids(vm, iter_proto);
         if index == 0 {
             vm.intrinsics.map_iterator = ids;
-            add_named_method(vm, proto, "getOrInsert", map_get_or_insert, 2);
-            add_named_method(vm, proto, "getOrInsertComputed", map_get_or_insert_computed, 2);
+            let proto_value = Value::from_object(proto);
+            let _ = install_method_one(vm, &mut host, proto_value, MethodSpec::named("getOrInsert", map_get_or_insert, 2));
+            let _ = install_method_one(vm, &mut host, proto_value, MethodSpec::named("getOrInsertComputed", map_get_or_insert_computed, 2));
             method(vm, &mut host, ctor_value, "groupBy", map_group_by);
         } else {
             vm.intrinsics.set_iterator = ids;
@@ -549,8 +554,9 @@ fn install_all(vm: &mut Vm) {
     }
     weak::install(vm, &mut host);
     if let Ok(proto) = global_proto(vm, &mut host, "WeakMap") {
-        add_named_method(vm, proto, "getOrInsert", weak_map_get_or_insert, 2);
-        add_named_method(vm, proto, "getOrInsertComputed", weak_map_get_or_insert_computed, 2);
+        let proto_value = Value::from_object(proto);
+        let _ = install_method_one(vm, &mut host, proto_value, MethodSpec::named("getOrInsert", weak_map_get_or_insert, 2));
+        let _ = install_method_one(vm, &mut host, proto_value, MethodSpec::named("getOrInsertComputed", weak_map_get_or_insert_computed, 2));
     }
     vm.heap.shapes.bump_all_proto_epochs();
     vm.exit_roots(base);

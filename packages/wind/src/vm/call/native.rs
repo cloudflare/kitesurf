@@ -290,9 +290,9 @@ pub(super) fn call(
     let few = [operands.first, operands.second];
     if !native.has_state
         && let Some(args) = few.get(..operands.count)
-        && let Some(func) = vm.natives.get(native.index as usize).map(|it| it.func)
+        && let Some(entry) = vm.natives.get(native.index as usize).copied()
     {
-        return match func(vm, host, operands.this, args) {
+        return match entry.invoke(vm, host, operands.this, args) {
             Ok(value) => CallOutcome::Value(value),
             Err(error) => failed(vm, host, native, site, error),
         };

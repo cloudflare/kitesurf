@@ -4,28 +4,35 @@
 
 //! Wiring for iterator helper objects, prototypes, and generator method tables.
 
+use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
 use crate::builtins::object::{define_accessor, define_data, get_global, set_function_meta};
+use crate::builtins::prelude::{CaptureMode, PreludeOutput, PreludeSpec};
 use crate::builtins::symbol::{
     SYMBOL_ASYNC_DISPOSE, SYMBOL_ASYNC_ITERATOR, SYMBOL_DISPOSE, SYMBOL_ITERATOR,
 };
 use crate::builtins::{alloc_proto, fresh_object, make_array_owned, sval};
 use crate::heap::{FLAG_CALLABLE, ObjectKind, SlabClass};
-use crate::value::{ObjectId, ShapeId, SymbolId};
-use crate::vm::{async_generator_next, async_generator_return, async_generator_throw};
+use crate::value::{ObjectId, ShapeId};
+use crate::vm::{async_generator_next, async_generator_return, async_generator_throw, NativeFnPtr};
 
 use super::super::methods::ITERATOR_METHODS;
 use super::*;
+
+const METHODS_CAPTURED: &str = "\0ks_iterator_methods_captured";
 
 fn rooted_proto(vm: &mut Vm, parent: Option<ObjectId>) -> (ObjectId, Value) {
     let id = alloc_proto(vm, parent);
     (id, Value::from_object(id))
 }
 
+#[rustfmt::skip]
 fn rooted_native(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
-    vm.register_native(atom, func)
+    define_method_native(vm, atom, name, MethodImpl::Direct(func), 0)
+        .map_or(Value::UNDEFINED, Value::from_object)
 }
 
+#[rustfmt::skip]
 fn define_iterator_accessors(vm: &mut Vm, target: ObjectId) -> Result<(), JsError> {
     let specs: [(Atom, &str, NativeFnPtr, NativeFnPtr); 2] = [
         (
@@ -47,11 +54,13 @@ fn define_iterator_accessors(vm: &mut Vm, target: ObjectId) -> Result<(), JsErro
             .iter_mut()
             .zip([(getter, "get ", 0), (setter, "set ", 1)])
         {
-            let native = vm.register_native(key, func);
+            let display = format!("{prefix}{name}");
+            let Some(id) = define_method_native(vm, key, &display, MethodImpl::Direct(func), length)
+            else {
+                continue;
+            };
+            let native = Value::from_object(id);
             vm.root_temp(native);
-            mark_non_constructible_fn(vm, native);
-            let name = format!("{prefix}{name}");
-            set_function_meta(vm, native, &name, length);
             *slot = native;
         }
         let _ = define_accessor(vm, target, key, pair[0], pair[1], false, true)?;
@@ -60,6 +69,7 @@ fn define_iterator_accessors(vm: &mut Vm, target: ObjectId) -> Result<(), JsErro
 }
 
 /// Builds the iterator object graph, declares its hidden globals, and returns `Iterator.prototype`.
+#[rustfmt::skip]
 pub(crate) fn build_iterator_objects(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -197,6 +207,7 @@ pub(crate) fn build_iterator_objects(
             let atom = vm.atoms.intern(name);
             vm.declare_hidden(atom, value);
         }
+        ITERATOR_METHODS_SPEC.capture(vm, host)?;
 
         if let Some(array_iter_proto) = vm.intrinsics.array_iterator.proto {
             let mut header = vm.heap.header(array_iter_proto);
@@ -210,79 +221,168 @@ pub(crate) fn build_iterator_objects(
     })
 }
 
+#[rustfmt::skip]
+const METHODS_PATHS: [&[&str]; 9] = [
+    &[SHARED_VALUES, "0"],
+    &[SHARED_VALUES, "1"],
+    &[SHARED_VALUES, "2"],
+    &[SHARED_VALUES, "3"],
+    &[SHARED_VALUES, "4"],
+    &[SHARED_VALUES, "5"],
+    &[SHARED_VALUES, "6"],
+    &[SHARED_VALUES, "7"],
+    &[SHARED_VALUES, "8"],
+];
+
+#[rustfmt::skip]
+const METHODS_OUTPUTS: [PreludeOutput; 19] = [
+    PreludeOutput::Property {
+        key: "map",
+        name: "__ks_iter_impl_map",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "filter",
+        name: "__ks_iter_impl_filter",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "take",
+        name: "__ks_iter_impl_take",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "drop",
+        name: "__ks_iter_impl_drop",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "flatMap",
+        name: "__ks_iter_impl_flatMap",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "reduce",
+        name: "__ks_iter_impl_reduce",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "toArray",
+        name: "__ks_iter_impl_toArray",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "forEach",
+        name: "__ks_iter_impl_forEach",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "some",
+        name: "__ks_iter_impl_some",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "every",
+        name: "__ks_iter_impl_every",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "find",
+        name: "__ks_iter_impl_find",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "includes",
+        name: "__ks_iter_impl_includes",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "join",
+        name: "__ks_iter_impl_join",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "chunks",
+        name: "__ks_iter_impl_chunks",
+        hidden: false,
+        proposals_only: true,
+    },
+    PreludeOutput::Property {
+        key: "windows",
+        name: "__ks_iter_impl_windows",
+        hidden: false,
+        proposals_only: true,
+    },
+    PreludeOutput::Property {
+        key: "from",
+        name: "__ks_iter_impl_from",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "concat",
+        name: "__ks_iter_impl_concat",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "zip",
+        name: "__ks_iter_impl_zip",
+        hidden: false,
+        proposals_only: false,
+    },
+    PreludeOutput::Property {
+        key: "zipKeyed",
+        name: "__ks_iter_impl_zipKeyed",
+        hidden: false,
+        proposals_only: false,
+    },
+];
+
+#[rustfmt::skip]
+const ITERATOR_METHODS_SPEC: PreludeSpec = PreludeSpec {
+    source: ITERATOR_METHODS,
+    capture: CaptureMode::Paths {
+        intrinsics: &METHODS_PATHS,
+        extras: &[],
+    },
+    captured: METHODS_CAPTURED,
+    prefix: &[],
+    outputs: &METHODS_OUTPUTS,
+    result_name: "",
+    result_hidden: false,
+};
+
 /// Compiles the bodies of all `Iterator` methods and stores them where `call_impl` looks.
+#[rustfmt::skip]
 pub(super) fn compile_methods(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
-    let shared_atom = vm.atoms.intern(SHARED_VALUES);
-    let shared = binding_value(vm, shared_atom)
-        .and_then(|value| value.as_object())
-        .ok_or_else(|| missing("iterator prelude"))?;
-    let values: Vec<Value> = (0..array_len(vm, shared))
-        .map(|index| array_get(vm, shared, index))
-        .collect();
-    let factory = evaluate_late_builtin(vm, host, ITERATOR_METHODS)?;
-    vm.root_temp(factory);
-    let methods = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
-    vm.root_temp(methods);
-    let proposals: &[MethodSpec] = if vm.proposals { &PROPOSAL_METHODS } else { &[] };
-    for &(name, _, _) in PROTO_METHODS.iter().chain(proposals).chain(&STATIC_METHODS) {
-        let key = vm.atoms.intern(name);
-        let body = crate::vm::get_property(vm, host, methods, key)?;
-        let atom = vm.atoms.intern(&format!("__ks_iter_impl_{name}"));
-        vm.declare_global(atom, body, true);
-    }
+    ITERATOR_METHODS_SPEC.ensure(vm, host)?;
     Ok(())
 }
 
-fn define_method(
-    vm: &mut Vm,
-    target: Value,
-    key: Atom,
-    meta_name: &str,
-    wrapper: NativeFnPtr,
-    length: i32,
-) -> Result<(), JsError> {
-    let native = vm.register_native(key, wrapper);
-    mark_non_constructible_fn(vm, native);
-    set_function_meta(vm, native, meta_name, length as u32);
-    let Some(target_id) = target.as_object() else {
-        return Err(missing("method target"));
-    };
-    define_data(vm, target_id, key, native, METHOD_FLAGS)?;
-    Ok(())
-}
-
-fn install_group(
-    vm: &mut Vm,
-    target: Value,
-    specs: &[(&'static str, NativeFnPtr, i32)],
-) -> Result<(), JsError> {
-    for &(name, wrapper, length) in specs {
-        let key = vm.atoms.intern(name);
-        define_method(vm, target, key, name, wrapper, length)?;
-    }
-    Ok(())
-}
-
-fn install_symbol_group(
-    vm: &mut Vm,
-    target: Value,
-    specs: &[(SymbolId, &'static str, NativeFnPtr)],
-) -> Result<(), JsError> {
-    for &(sym, meta_name, wrapper) in specs {
-        let key = Atom::from_symbol(sym);
-        define_method(vm, target, key, meta_name, wrapper, 0)?;
-    }
-    Ok(())
-}
-
+#[rustfmt::skip]
 fn install_global_methods(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     global: &str,
     specs: &[MethodSpec],
 ) -> Result<Value, JsError> {
     let target = get_global(vm, global).ok_or_else(|| missing(global))?;
     vm.root_temp(target);
-    install_group(vm, target, specs)?;
+    install_methods(vm, host, target, specs);
     Ok(target)
 }
 
@@ -350,24 +450,28 @@ fn create_iterator_ctor(
     })
 }
 
+#[rustfmt::skip]
 const GENERATOR_METHODS: [MethodSpec; 3] = [
-    ("next", gen_next, 1),
-    ("return", gen_return, 1),
-    ("throw", gen_throw, 1),
+    MethodSpec::named("next", gen_next, 1),
+    MethodSpec::named("return", gen_return, 1),
+    MethodSpec::named("throw", gen_throw, 1),
 ];
 
+#[rustfmt::skip]
 const ASYNC_GENERATOR_METHODS: [MethodSpec; 3] = [
-    ("next", async_generator_next, 1),
-    ("return", async_generator_return, 1),
-    ("throw", async_generator_throw, 1),
+    MethodSpec::named("next", async_generator_next, 1),
+    MethodSpec::named("return", async_generator_return, 1),
+    MethodSpec::named("throw", async_generator_throw, 1),
 ];
 
+#[rustfmt::skip]
 const ASYNC_FROM_SYNC_METHODS: [MethodSpec; 3] = [
-    ("next", async_from_sync_next, 1),
-    ("return", async_from_sync_return, 1),
-    ("throw", async_from_sync_throw, 1),
+    MethodSpec::named("next", async_from_sync_next, 1),
+    MethodSpec::named("return", async_from_sync_return, 1),
+    MethodSpec::named("throw", async_from_sync_throw, 1),
 ];
 
+#[rustfmt::skip]
 pub(crate) fn install_iterator_natives(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -375,49 +479,44 @@ pub(crate) fn install_iterator_natives(
 ) -> Result<(), JsError> {
     with_roots(vm, |vm| {
         vm.root_temp(proto);
-        install_symbol_group(
+        install_methods(
             vm,
+            host,
             proto,
             &[
-                (SYMBOL_ITERATOR, "[Symbol.iterator]", symbol_iterator),
-                (SYMBOL_DISPOSE, "[Symbol.dispose]", symbol_dispose),
+                MethodSpec::symbol(SYMBOL_ITERATOR, symbol_iterator),
+                MethodSpec::symbol(SYMBOL_DISPOSE, symbol_dispose),
             ],
-        )?;
-        install_group(vm, proto, &PROTO_METHODS)?;
+        );
+        install_methods(vm, host, proto, &PROTO_METHODS);
         if vm.proposals {
-            install_group(vm, proto, &PROPOSAL_METHODS)?;
+            install_methods(vm, host, proto, &PROPOSAL_METHODS);
         }
-        let generator_proto = install_global_methods(vm, "__ksGeneratorProto", &GENERATOR_METHODS)?;
+        let generator_proto =
+            install_global_methods(vm, host, "__ksGeneratorProto", &GENERATOR_METHODS)?;
         crate::vm::remember_generators(vm, generator_proto, proto);
         let async_gen_proto =
-            install_global_methods(vm, "__ks_async_gen_proto", &ASYNC_GENERATOR_METHODS)?;
-        install_global_methods(vm, "__ks_async_from_sync_proto", &ASYNC_FROM_SYNC_METHODS)?;
+            install_global_methods(vm, host, "__ks_async_gen_proto", &ASYNC_GENERATOR_METHODS)?;
+        install_global_methods(vm, host, "__ks_async_from_sync_proto", &ASYNC_FROM_SYNC_METHODS)?;
         let async_iter_proto = async_gen_proto
             .as_object()
             .and_then(|id| vm.heap.header(id).proto)
             .map(Value::from_object)
             .ok_or_else(|| missing("async iterator proto"))?;
         vm.root_temp(async_iter_proto);
-        install_symbol_group(
+        install_methods(
             vm,
+            host,
             async_iter_proto,
             &[
-                (
-                    SYMBOL_ASYNC_ITERATOR,
-                    "[Symbol.asyncIterator]",
-                    async_iter_iterator,
-                ),
-                (
-                    SYMBOL_ASYNC_DISPOSE,
-                    "[Symbol.asyncDispose]",
-                    async_iter_dispose,
-                ),
+                MethodSpec::symbol(SYMBOL_ASYNC_ITERATOR, async_iter_iterator),
+                MethodSpec::symbol(SYMBOL_ASYNC_DISPOSE, async_iter_dispose),
             ],
-        )?;
+        );
         let iter_native = create_iterator_ctor(vm, host, proto)?;
         vm.root_temp(iter_native);
         crate::builtins::generator::record_intrinsic_iterator(vm, iter_native, proto);
-        install_group(vm, iter_native, &STATIC_METHODS)?;
+        install_methods(vm, host, iter_native, &STATIC_METHODS);
         Ok(())
     })
 }

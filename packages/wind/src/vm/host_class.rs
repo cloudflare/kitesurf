@@ -14,7 +14,7 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::value::{ObjectId, Value};
 
-use super::{NativeFnPtr, Vm, get_property};
+use super::{MagicNativeFnPtr, NativeFnPtr, Vm, get_property};
 
 enum Branded {
     All,
@@ -68,9 +68,26 @@ pub struct NativeFn {
     pub func: NativeFnPtr,
     pub branded: Option<u8>,
     pub(crate) has_state: bool,
+    pub magic: u16,
+    pub magic_fn: Option<MagicNativeFnPtr>,
 }
 
 impl NativeFn {
+    /// Calls the function, using the magic tag when the entry has one.
+    #[inline(always)]
+    pub fn invoke(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        match self.magic_fn {
+            Some(magic) => magic(vm, host, this, args, self.magic),
+            None => (self.func)(vm, host, this, args),
+        }
+    }
+
     #[inline(always)]
     pub(super) fn call(
         self,
@@ -83,7 +100,7 @@ impl NativeFn {
         if self.has_state {
             return call_stateful_function(vm, host, callee, args);
         }
-        match (self.func)(vm, host, this, args) {
+        match self.invoke(vm, host, this, args) {
             Err(error) => self.call_host(vm, host, this, args, error),
             result => result,
         }

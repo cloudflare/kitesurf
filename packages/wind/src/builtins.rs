@@ -38,6 +38,7 @@ mod meta;
 pub mod number;
 pub mod number_ops;
 pub mod object;
+pub(crate) mod prelude;
 pub mod promise;
 pub mod proxy;
 pub mod reflect;

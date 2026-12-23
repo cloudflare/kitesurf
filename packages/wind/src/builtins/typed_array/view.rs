@@ -12,7 +12,8 @@ use num_bigint::BigInt;
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::convert::to_primitive;
-use crate::builtins::object::{define_data, set_function_meta};
+use crate::builtins::meta::{MethodImpl, define_method_native};
+use crate::builtins::object::define_data;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
 pub(super) use crate::builtins::typed_array_ops::{range_error as re, type_error as te};
@@ -255,6 +256,7 @@ pub(super) fn define_getter(vm: &mut Vm, obj: ObjectId, name: &str, func: Native
     install_getter_atom(vm, obj, atom, &format!("get {name}"), func);
 }
 /// Defines a getter accessor under an explicit atom and function display name.
+#[rustfmt::skip]
 pub(super) fn install_getter_atom(
     vm: &mut Vm,
     obj: ObjectId,
@@ -262,20 +264,18 @@ pub(super) fn install_getter_atom(
     display: &str,
     func: NativeFnPtr,
 ) {
-    let native = vm.register_native(atom, func);
-    set_function_meta(vm, native, display, 0);
-    mark_non_constructible(vm, native);
+    let Some(id) = define_method_native(vm, atom, display, MethodImpl::Direct(func), 0) else {
+        return;
+    };
+    let native = Value::from_object(id);
     let header = vm.heap.header(obj);
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
         let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
         dict.insert(atom, flags, native, Value::UNDEFINED);
     }
 }
-/// Marks a native function as not constructible.
-pub(crate) fn mark_non_constructible(vm: &mut Vm, value: Value) {
-    crate::builtins::meta::set_flags(vm, value, crate::builtins::FLAG_NON_CONSTRUCTIBLE);
-}
 /// Registers a non-constructor method with an explicit spec `length`.
+#[rustfmt::skip]
 pub(super) fn install_method_with_length(
     vm: &mut Vm,
     target: Value,
@@ -287,11 +287,12 @@ pub(super) fn install_method_with_length(
         return;
     };
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    set_function_meta(vm, native, name, length);
-    mark_non_constructible(vm, native);
+    let Some(native) = define_method_native(vm, atom, name, MethodImpl::Direct(func), length)
+    else {
+        return;
+    };
     let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let _ = define_data(vm, id, atom, native, flags);
+    let _ = define_data(vm, id, atom, Value::from_object(native), flags);
 }
 
 /// Records a constructor payload tag on a native constructor object.

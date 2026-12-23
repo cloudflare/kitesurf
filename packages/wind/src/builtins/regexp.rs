@@ -10,6 +10,7 @@ use std::rc::Rc;
 use super::number::{is_construct_call, new_target_prototype};
 use super::reflect::bool_value;
 use super::number_ops::to_uint32;
+use super::meta::{MethodImpl, define_method_native};
 use super::object::{define_data, set_function_meta};
 use super::proxy::{construct_function, is_callable_value as is_callable, is_constructor_value};
 use super::regexp_cache::{
@@ -80,8 +81,6 @@ fn sv(id: Sid) -> V { V::from_string(id) }
 fn num(n: u32) -> V { V::from_u32(n) }
 #[rustfmt::skip]
 fn vnum(n: u64) -> V { V::from_number(n as f64) }
-#[rustfmt::skip]
-fn clear_ctor(vm: &mut Vm, native: V) { if let Some(id) = native.as_object() { let mut header = vm.heap.header(id); header.flags &= !crate::heap::FLAG_CTOR; vm.heap.set_header(id, &header); } }
 #[rustfmt::skip]
 fn data_prop(vm: &mut Vm, host: H<'_>, target: V, name: &str, value: V) -> R<()> {
     let id = target.as_object().ok_or_else(|| type_err(BAD))?;
@@ -189,11 +188,10 @@ fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
     }
 }
 
+#[rustfmt::skip]
 fn native_function(vm: &mut Vm, name: Atom, display: &str, func: NFn, length: u32) -> V {
-    let native = vm.register_native(name, func);
-    set_function_meta(vm, native, display, length);
-    clear_ctor(vm, native);
-    native
+    define_method_native(vm, name, display, MethodImpl::Direct(func), length)
+        .map_or(V::UNDEFINED, V::from_object)
 }
 
 /// Registers a non-constructor native under `key` with `name` metadata and `flags` attributes.
