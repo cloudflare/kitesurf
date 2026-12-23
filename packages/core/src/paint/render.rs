@@ -477,8 +477,12 @@ impl DomHandle {
         let overhang_y = (-clip_y).max(0) as u32;
         let sx = clip_x.max(0) as u32;
         let sy = clip_y.max(0) as u32;
-        let w = clip_w.saturating_sub(overhang_x).min(MAX_BANDED_SCENE_WIDTH);
-        let h = clip_h.saturating_sub(overhang_y).min(MAX_BANDED_SCENE_HEIGHT);
+        let w = clip_w
+            .saturating_sub(overhang_x)
+            .min(MAX_BANDED_SCENE_WIDTH);
+        let h = clip_h
+            .saturating_sub(overhang_y)
+            .min(MAX_BANDED_SCENE_HEIGHT);
         if w == 0 || h == 0 {
             return Vec::new();
         }
