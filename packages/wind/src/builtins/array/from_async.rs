@@ -34,78 +34,40 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function(
   isConstructor, isSloppy, constructIntrinsic, promiseIntrinsic
 ) {
   "use strict";
-  function invoke(fn, thisArg, first, second, third) {
+  function invoke(fn, thisArg, a, b, c) {
     switch (arguments.length) {
-      case 2:
-        return functionCall.call(fn, thisArg);
-      case 3:
-        return functionCall.call(fn, thisArg, first);
-      case 4:
-        return functionCall.call(fn, thisArg, first, second);
-      default:
-        return functionCall.call(fn, thisArg, first, second, third);
+      case 2: return functionCall.call(fn, thisArg);
+      case 3: return functionCall.call(fn, thisArg, a);
+      case 4: return functionCall.call(fn, thisArg, a, b);
+      default: return functionCall.call(fn, thisArg, a, b, c);
     }
   }
   var intrinsicPromise = null;
-  function promiseCtor() {
-    if (intrinsicPromise === null) {
-      intrinsicPromise = promiseIntrinsic();
-    }
-    return intrinsicPromise;
-  }
-  function isObject(value) {
-    return value !== null && (typeof value === "object" || typeof value === "function");
-  }
+  function promiseCtor() { return intrinsicPromise === null ? (intrinsicPromise = promiseIntrinsic()) : intrinsicPromise; }
+  function isObject(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
   function coerceThisArg(fn, thisArg) {
-    if (!isSloppy(fn)) {
-      return thisArg;
-    }
-    if (thisArg === undefined || thisArg === null) {
-      return globalThis;
-    }
-    if (typeof thisArg !== "object" && typeof thisArg !== "function") {
-      return ObjectCtor(thisArg);
-    }
+    if (!isSloppy(fn)) return thisArg;
+    if (thisArg === undefined || thisArg === null) return globalThis;
+    if (typeof thisArg !== "object" && typeof thisArg !== "function") return ObjectCtor(thisArg);
     return thisArg;
   }
   function getMethod(value, key) {
-    if (value === null || value === undefined) {
-      throw new TypeErrorCtor("Array.fromAsync cannot convert null or undefined to object");
-    }
+    if (value === null || value === undefined) throw new TypeErrorCtor("Array.fromAsync cannot convert null or undefined to object");
     var method = value[key];
-    if (method === undefined || method === null) {
-      return undefined;
-    }
-    if (typeof method !== "function") {
-      throw new TypeErrorCtor("iterator method is not callable");
-    }
+    if (method === undefined || method === null) return undefined;
+    if (typeof method !== "function") throw new TypeErrorCtor("iterator method is not callable");
     return method;
   }
   function toLength(value) {
-    var number = +value;
-    if (number !== number || number <= 0) {
-      return 0;
-    }
-    if (number === Infinity) {
-      return 9007199254740991;
-    }
-    var integer = Math.floor(number);
-    return integer > 9007199254740991 ? 9007199254740991 : integer;
-  }
-  function arrayLikeLength(value) {
-    return toLength(value.length);
+    var number = +value; if (number !== number || number <= 0) return 0;
+    if (number === Infinity) return 9007199254740991;
+    var integer = Math.floor(number); return integer > 9007199254740991 ? 9007199254740991 : integer;
   }
   function defineElement(target, index, value) {
-    var key = "" + index;
-    var existing = invoke(objectGetOwnPropertyDescriptor, ObjectCtor, target, key);
-    if (existing !== undefined && existing.configurable === false) {
-      throw new TypeErrorCtor("cannot redefine property");
-    }
+    var key = "" + index, existing = invoke(objectGetOwnPropertyDescriptor, ObjectCtor, target, key);
+    if (existing !== undefined && existing.configurable === false) throw new TypeErrorCtor("cannot redefine property");
     invoke(objectDefineProperty, ObjectCtor, target, key, {
-      value: value,
-      writable: true,
-      enumerable: true,
-      configurable: true
+      value: value, writable: true, enumerable: true, configurable: true
     });
   }
   function fromAsync(asyncItems, mapfn, thisArg) {
@@ -114,346 +76,118 @@ const FROM_ASYNC_PRELUDE: &str = r#"(function(
     return new PromiseCtor(function(resolve, reject) {
       var mapping = false;
       if (mapfn !== undefined) {
-        if (typeof mapfn !== "function") {
-          reject(new TypeErrorCtor("Array.fromAsync mapfn is not callable"));
-          return;
-        }
+        if (typeof mapfn !== "function") { reject(new TypeErrorCtor("Array.fromAsync mapfn is not callable")); return; }
         mapping = true;
       }
-      var usingAsync = false;
-      var usingSync = false;
-      var iterator;
-      var nextMethod;
-      var iteratorDone = false;
-      var hasIterator = false;
-      var A;
-      var k = 0;
-      var len = 0;
-
+      var iterator, nextMethod, A;
+      var iteratorDone = false, hasIterator = false;
+      var k = 0, len = 0, usingSync = false;
       function schedule(callback) {
         PromiseCtor.resolve(undefined).then(function() {
-          try {
-            callback();
-          } catch (error) {
-            fail(error);
-          }
+          try { callback(); } catch (error) { fail(error); }
         });
       }
-
       function fail(error) {
-        if (!hasIterator || iteratorDone || iterator === undefined) {
-          reject(error);
-          return;
-        }
-        iteratorDone = true;
-        var returnMethod;
+        if (!hasIterator || iteratorDone || iterator === undefined) { reject(error); return; }
+        var close; iteratorDone = true;
         try {
-          returnMethod = iterator.return;
-        } catch (ignored) {
-          reject(error);
-          return;
-        }
-        if (returnMethod === undefined || returnMethod === null) {
-          reject(error);
-          return;
-        }
-        if (typeof returnMethod !== "function") {
-          reject(error);
-          return;
-        }
-        var closeResult;
-        try {
-          closeResult = invoke(returnMethod, iterator);
-        } catch (ignored) {
-          reject(error);
-          return;
-        }
-        PromiseCtor.resolve(closeResult).then(function() {
-          reject(error);
-        }, function() {
-          reject(error);
-        });
+          close = iterator.return;
+          if (typeof close !== "function") { reject(error); return; }
+          close = invoke(close, iterator);
+        } catch (ignored) { reject(error); return; }
+        PromiseCtor.resolve(close).then(function() { reject(error); }, function() { reject(error); });
       }
-
       function awaitValue(value, onFulfilled) {
         var settled = false;
         function succeed(result) {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          schedule(function() {
-            onFulfilled(result);
-          });
+          if (settled) return; settled = true; schedule(function() { onFulfilled(result); });
         }
         function rejectAwait(reason) {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          schedule(function() {
-            fail(reason);
-          });
+          if (settled) return; settled = true; schedule(function() { fail(reason); });
         }
         function resolve(current, depth) {
-          if (settled) {
-            return;
-          }
-          if (depth > 1024) {
-            rejectAwait(new TypeErrorCtor("too much recursion"));
-            return;
-          }
-          if (current !== null && (typeof current === "object" || typeof current === "function")) {
-            var nativePromise = false;
+          if (settled) return;
+          if (depth > 1024) { rejectAwait(new TypeErrorCtor("too much recursion")); return; }
+          if (!isObject(current)) { succeed(current); return; }
+          var nativePromise = false, then;
+          try { nativePromise = current instanceof PromiseCtor; then = current.then; }
+          catch (error) { rejectAwait(error); return; }
+          if (typeof then !== "function") { succeed(current); return; }
+          if (nativePromise) {
             try {
-              nativePromise = current instanceof PromiseCtor;
-            } catch (error) {
-              rejectAwait(error);
-              return;
-            }
-            var then;
-            try {
-              then = current.then;
-            } catch (error) {
-              rejectAwait(error);
-              return;
-            }
-            if (typeof then === "function") {
-              if (nativePromise) {
-                try {
-                  invoke(then, current, function(resolved) {
-                    succeed(resolved);
-                  }, function(reason) {
-                    rejectAwait(reason);
-                  });
-                } catch (error) {
-                  rejectAwait(error);
-                }
-                return;
-              }
-              schedule(function() {
-                var called = false;
-                function onResolved(resolved) {
-                  if (called) {
-                    return;
-                  }
-                  called = true;
-                  resolve(resolved, depth + 1);
-                }
-                function onRejected(reason) {
-                  if (called) {
-                    return;
-                  }
-                  called = true;
-                  rejectAwait(reason);
-                }
-                try {
-                  invoke(then, current, onResolved, onRejected);
-                } catch (error) {
-                  onRejected(error);
-                }
-              });
-              return;
-            }
-            succeed(current);
+              invoke(then, current, function(resolved) { succeed(resolved); }, function(reason) { rejectAwait(reason); });
+            } catch (error) { rejectAwait(error); }
             return;
           }
-          succeed(current);
+          schedule(function() {
+            var called = false;
+            function onResolved(resolved) { if (called) return; called = true; resolve(resolved, depth + 1); }
+            function onRejected(reason) { if (called) return; called = true; rejectAwait(reason); }
+            try { invoke(then, current, onResolved, onRejected); }
+            catch (error) { onRejected(error); }
+          });
         }
         resolve(value, 0);
       }
-
       function finish() {
-        iteratorDone = true;
-        try {
-          A.length = k;
-        } catch (error) {
-          reject(error);
-          return;
-        }
+        iteratorDone = true; try { A.length = k; } catch (error) { reject(error); return; }
         resolve(A);
       }
-
+      function nextStep() { if (hasIterator) iteratorStep(); else arrayLikeStep(); }
       function storeValue(value) {
-        try {
-          defineElement(A, k, value);
-        } catch (error) {
-          fail(error);
-          return;
-        }
-        k += 1;
-        nextStep();
+        try { defineElement(A, k, value); } catch (error) { fail(error); return; }
+        k += 1; nextStep();
       }
-
-      function processIteratorValue(value) {
-        if (!mapping) {
-          storeValue(value);
-          return;
-        }
+      function processValue(value) {
+        if (!mapping) { storeValue(value); return; }
         var mapped;
-        try {
-          mapped = invoke(mapfn, coerceThisArg(mapfn, thisArg), value, k);
-        } catch (error) {
-          fail(error);
-          return;
-        }
+        try { mapped = invoke(mapfn, coerceThisArg(mapfn, thisArg), value, k); }
+        catch (error) { fail(error); return; }
         awaitValue(mapped, storeValue);
       }
-
       function iteratorStep() {
         var result;
-        try {
-          result = invoke(nextMethod, iterator);
-        } catch (error) {
-          fail(error);
-          return;
-        }
+        try { result = invoke(nextMethod, iterator); }
+        catch (error) { fail(error); return; }
         if (usingSync) {
-          if (!isObject(result)) {
-            fail(new TypeErrorCtor("iterator result is not an object"));
-            return;
-          }
-          var done;
-          var value;
-          try {
-            done = !!result.done;
-            value = result.value;
-          } catch (error) {
-            fail(error);
-            return;
-          }
-          awaitValue(value, function(awaited) {
-            if (done) {
-              finish();
-              return;
-            }
-            processIteratorValue(awaited);
-          });
+          if (!isObject(result)) { fail(new TypeErrorCtor("iterator result is not an object")); return; }
+          var done, value;
+          try { done = !!result.done; value = result.value; }
+          catch (error) { fail(error); return; }
+          awaitValue(value, function(awaited) { if (done) { finish(); return; } processValue(awaited); });
           return;
         }
         awaitValue(result, function(resolved) {
-          if (!isObject(resolved)) {
-            fail(new TypeErrorCtor("iterator result is not an object"));
-            return;
-          }
-          var done;
-          var value;
-          try {
-            done = !!resolved.done;
-            if (!done) {
-              value = resolved.value;
-            }
-          } catch (error) {
-            fail(error);
-            return;
-          }
-          if (done) {
-            finish();
-            return;
-          }
-          processIteratorValue(value);
+          if (!isObject(resolved)) { fail(new TypeErrorCtor("iterator result is not an object")); return; }
+          var done, value;
+          try { done = !!resolved.done; if (!done) value = resolved.value; }
+          catch (error) { fail(error); return; }
+          if (done) { finish(); return; } processValue(value);
         });
       }
-
       function arrayLikeStep() {
-        if (k >= len) {
-          finish();
-          return;
-        }
-        var value;
-        try {
-          value = asyncItems[k];
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        awaitValue(value, function(nextValue) {
-          if (!mapping) {
-            storeValue(nextValue);
-            return;
-          }
-          var mapped;
-          try {
-            mapped = invoke(mapfn, coerceThisArg(mapfn, thisArg), nextValue, k);
-          } catch (error) {
-            reject(error);
-            return;
-          }
-          awaitValue(mapped, storeValue);
-        });
+        if (k >= len) { finish(); return; }
+        var value; try { value = asyncItems[k]; } catch (error) { reject(error); return; }
+        awaitValue(value, processValue);
       }
-
-      function nextStep() {
-        if (hasIterator) {
-          iteratorStep();
-        } else {
-          arrayLikeStep();
-        }
-      }
-
-      var isIterable = false;
-      var asyncMethod;
-      var syncMethod;
-      try {
-        asyncMethod = getMethod(asyncItems, asyncIteratorSymbol);
-        if (asyncMethod === undefined) {
-          syncMethod = getMethod(asyncItems, iteratorSymbol);
-          if (syncMethod !== undefined) {
-            isIterable = true;
-            usingSync = true;
-          }
-        } else {
-          isIterable = true;
-          usingAsync = true;
-        }
-      } catch (error) {
-        reject(error);
-        return;
-      }
-
+      var asyncMethod, syncMethod;
+      try { asyncMethod = getMethod(asyncItems, asyncIteratorSymbol); if (asyncMethod === undefined) syncMethod = getMethod(asyncItems, iteratorSymbol); }
+      catch (error) { reject(error); return; }
+      var isIterable = asyncMethod !== undefined || syncMethod !== undefined; usingSync = asyncMethod === undefined && isIterable;
       if (isIterable) {
+        try { A = isConstructor(C) ? constructIntrinsic(C) : new IntrinsicArray(0); }
+        catch (error) { reject(error); return; }
         try {
-          if (isConstructor(C)) {
-            A = constructIntrinsic(C);
-          } else {
-            A = new IntrinsicArray(0);
-          }
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        try {
-          var iteratorMethod = usingAsync ? asyncMethod : syncMethod;
+          var iteratorMethod = asyncMethod !== undefined ? asyncMethod : syncMethod;
           iterator = invoke(iteratorMethod, asyncItems);
-          if (!isObject(iterator)) {
-            reject(new TypeErrorCtor("iterator is not an object"));
-            return;
-          }
+          if (!isObject(iterator)) { reject(new TypeErrorCtor("iterator is not an object")); return; }
           nextMethod = iterator.next;
-          if (typeof nextMethod !== "function") {
-            reject(new TypeErrorCtor("iterator next is not callable"));
-            return;
-          }
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        hasIterator = true;
-        iteratorStep();
-        return;
+          if (typeof nextMethod !== "function") { reject(new TypeErrorCtor("iterator next is not callable")); return; }
+        } catch (error) { reject(error); return; }
+        hasIterator = true; iteratorStep(); return;
       }
-
-      try {
-        len = arrayLikeLength(asyncItems);
-        if (isConstructor(C)) {
-          A = constructIntrinsic(C, len);
-        } else {
-          A = new IntrinsicArray(len);
-        }
-      } catch (error) {
-        reject(error);
-        return;
-      }
+      try { len = toLength(asyncItems.length); A = isConstructor(C) ? constructIntrinsic(C, len) : new IntrinsicArray(len); }
+      catch (error) { reject(error); return; }
       arrayLikeStep();
     });
   }
@@ -710,7 +444,7 @@ mod tests {
         engine.eval_script(source).expect("call");
         let stack = engine.eval_script("stack").expect("stack");
         assert!(stack.contains("mapper"), "{stack}");
-        for hidden in ["invoke", "awaitValue", "processIteratorValue", "nextStep"] {
+        for hidden in ["invoke", "awaitValue", "processValue", "nextStep"] {
             assert!(!stack.contains(hidden), "{hidden} in {stack}");
         }
         let later = engine
