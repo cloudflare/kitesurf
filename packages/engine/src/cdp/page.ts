@@ -2097,6 +2097,7 @@ async function navigatePage(
             scanner.stop();
             return false;
           },
+          (href) => collector.setBase(documentBaseUrl(finalUrl, href)),
         );
         earlyLinkScanner = scanner;
         return scanner;
