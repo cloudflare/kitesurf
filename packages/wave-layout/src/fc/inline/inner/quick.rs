@@ -18,6 +18,7 @@ use super::quick_boxes::{AtomicEvent, AtomicItem, AtomicOut};
 use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
+mod quick_rtl;
 
 const SLOT_BYTES: usize = 16;
 const INITIAL_SLOTS: usize = 4096;
@@ -414,9 +415,29 @@ pub(super) struct RareItem {
 #[derive(Clone, Copy)]
 enum Frame {
     Enter(NodeId, StyleId, u32, BaselineShift),
-    Exit(StyleId, u32, bool),
+    /// The closing bidi controls of an inline element that wraps its content, by code.
+    Exit(StyleId, u32, bool, u8),
     /// A generated text piece, by index in the caller's list, with its parent's base and style.
     Piece(u32, BaselineShift, u32),
+}
+
+/// A code for the closing bidi controls of `inline_bidi_wrap`, which are one of four strings.
+fn close_code(close: &'static str) -> u8 {
+    match close {
+        "" => 0,
+        "\u{2069}" => 1,
+        "\u{202C}" => 2,
+        _ => 3,
+    }
+}
+
+fn close_text(code: u8) -> &'static str {
+    match code {
+        0 => "",
+        1 => "\u{2069}",
+        2 => "\u{202C}",
+        _ => "\u{202C}\u{2069}",
+    }
 }
 
 /// What the paragraph holds, in document order, before shaping.
@@ -456,6 +477,12 @@ pub(super) struct Quick {
     scratch: String,
     pub(super) events: Vec<Event>,
     pub(super) breaks: Vec<BreakOpportunity>,
+    bidi: Vec<BidiRun>,
+    /// Whether the last collected text holds a character that can start a right-to-left run.
+    text_rtl: bool,
+    /// The bidi level and font of the piece that `measure_segment` shapes next.
+    piece_level: u8,
+    piece_face: Option<(i32, f32)>,
     probe_breaks: Vec<BreakOpportunity>,
     pub(super) items: Vec<QItem>,
     pub(super) rare: Vec<RareItem>,
@@ -492,6 +519,10 @@ impl Quick {
             scratch: String::new(),
             events: Vec::new(),
             breaks: Vec::new(),
+            bidi: Vec::new(),
+            text_rtl: false,
+            piece_level: 0,
+            piece_face: None,
             probe_breaks: Vec::new(),
             items: Vec::new(),
             rare: Vec::new(),
@@ -567,9 +598,6 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
         fails[check] += 1;
         Some(R_BLOCK_STYLE)
     };
-    if style.direction != Direction::Ltr {
-        return fail(fails, 0);
-    }
     if style.writing_mode != WritingMode::HorizontalTb {
         return fail(fails, 1);
     }
@@ -744,16 +772,21 @@ pub(super) fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
 }
 
 /// Resolve the style of an inline element, once per computed style.
-fn element_style(boxes: &mut BoxTree, doc: &Document, node: NodeId) -> Option<(StyleId, usize)> {
+fn element_style(
+    boxes: &mut BoxTree,
+    doc: &Document,
+    node: NodeId,
+) -> Option<(StyleId, usize, UnicodeBidi)> {
     doc.with_computed_style(node, |computed| {
         let address = computed as *const _ as usize;
+        let ub = *computed.get_unicode_bidi();
         if let Some(id) = boxes.style_id_for_computed(address) {
-            return (id, address);
+            return (id, address, ub);
         }
         let style = extract_box_style(computed);
         let id = boxes.push_style(style);
         boxes.cache_computed_style(address, id);
-        (id, address)
+        (id, address, ub)
     })
 }
 
@@ -814,9 +847,14 @@ fn simple_non_ascii(ch: char) -> bool {
             | 0x0370..=0x03FF
             | 0x0400..=0x0482
             | 0x048A..=0x04FF
+            | 0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
             | 0x1100..=0x11FF
             | 0x1E00..=0x1EFF
             | 0x2000..=0x200A
+            | 0x200C..=0x200F
             | 0x2010..=0x2027
             | 0x202F
             | 0x2030..=0x203A
@@ -844,16 +882,19 @@ fn simple_non_ascii(ch: char) -> bool {
             | 0xAC00..=0xD7AF
             | 0xD7B0..=0xD7FF
             | 0xF900..=0xFAFF
+            | 0xFB50..=0xFDFF
             | 0xFE30..=0xFE4F
+            | 0xFE70..=0xFEFE
             | 0xFF00..=0xFFEF
             | 0x1F000..=0x1FAFF
             | 0x20000..=0x2FA1F
     ) && code != 0x00AD
+        && code != 0x061C
 }
 
 /// Whether the text is simple to shape, whether it forms a trim pair with the text before,
-/// and the punctuation class of its last character.
-fn simple_text(text: &str, mut prev: Option<Punct>) -> (bool, bool, Option<Punct>) {
+/// the punctuation class of its last character, and whether it can start a right-to-left run.
+fn simple_text(text: &str, mut prev: Option<Punct>, rtl: &mut bool) -> (bool, bool, Option<Punct>) {
     if text.is_ascii() {
         return (true, false, None);
     }
@@ -871,6 +912,7 @@ fn simple_text(text: &str, mut prev: Option<Punct>) -> (bool, bool, Option<Punct
         if !simple_non_ascii(ch) {
             simple = false;
         }
+        *rtl |= quick_rtl::strong_rtl(ch);
         let current = punct_class(ch);
         if let (Some(left), Some(right)) = (prev, current) {
             pair |= trimmed_mark(left, right).is_some();
@@ -1017,20 +1059,28 @@ fn measure_segment<const RARE: bool>(
     context: ShapeContext<'_>,
 ) -> Option<(f32, f32, f32, f32, f32)> {
     let (style_id, qs_index) = style;
+    let (level, face) = (quick.piece_level, quick.piece_face);
     if RARE {
         quick.rare_facts = RareFacts::default();
     }
     let style = boxes.style_by_id(style_id);
-    let first_char = segment.chars().next().unwrap_or(' ');
-    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first_char);
-    if !segment.is_ascii() {
-        for ch in segment.chars().skip(1) {
-            let (other, other_weight) = resolve_pick(quick, text, boxes, style_id, qs_index, ch);
-            if other != font || other_weight.to_bits() != weight.to_bits() {
-                return None;
+    let (font, weight) = match face {
+        Some(face) => face,
+        None => {
+            let first_char = segment.chars().next().unwrap_or(' ');
+            let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first_char);
+            if !segment.is_ascii() {
+                for ch in segment.chars().skip(1) {
+                    let (other, other_weight) =
+                        resolve_pick(quick, text, boxes, style_id, qs_index, ch);
+                    if other != font || other_weight.to_bits() != weight.to_bits() {
+                        return None;
+                    }
+                }
             }
+            (font, weight)
         }
-    }
+    };
     let qs = &mut quick.style_list[qs_index as usize];
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
     let (over, under, line_height) = match qs.metrics.iter().find(|entry| entry.0 == font_key) {
@@ -1068,6 +1118,9 @@ fn measure_segment<const RARE: bool>(
     key = wave_text::font_choice::fnv1a(key, segment.bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
     key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if level != 0 {
+        key = wave_text::font_choice::fnv1a(key, [level].into_iter());
+    }
     if !context.before.is_empty() || !context.after.is_empty() {
         key = wave_text::font_choice::fnv1a(
             key,
@@ -1132,7 +1185,7 @@ fn measure_segment<const RARE: bool>(
         font_size_px: style.font_size,
         text: segment,
         source_offset: 0,
-        is_rtl: false,
+        is_rtl: level & 1 == 1,
         is_vertical: false,
         letter_spacing: style.letter_spacing,
         word_spacing: style.word_spacing,
@@ -1529,6 +1582,7 @@ pub(super) struct Walk<'a> {
     pub(super) pieces: &'a [Piece],
     pub(super) buffer: &'a str,
     pub(super) atomics: &'a [AtomicSpec],
+    pub(super) base_rtl: bool,
 }
 
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
@@ -1550,10 +1604,13 @@ pub(super) fn collect_events(
         pieces,
         buffer,
         atomics,
+        base_rtl,
     } = *walk;
     let mut bytes = 0u64;
     let (mut seen, mut prior_space) = (false, false);
     let mut prev_punct = None;
+    let mut rtl = false;
+    let mut bidi_open: Vec<&'static str> = Vec::new();
     let has_atomics = !atomics.is_empty();
     let mut next_atomic = 0usize;
     flow.clear();
@@ -1595,7 +1652,12 @@ pub(super) fn collect_events(
     }
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Exit(style_id, qs_index, emit) => {
+            Frame::Exit(style_id, qs_index, emit, code) => {
+                let close = close_text(code);
+                if !close.is_empty() {
+                    bidi_open.pop();
+                    flow.push_str(close);
+                }
                 if !emit {
                     continue;
                 }
@@ -1656,7 +1718,7 @@ pub(super) fn collect_events(
                 if raw.is_empty() {
                     continue;
                 }
-                let (simple, pair, last_punct) = simple_text(raw, prev_punct);
+                let (simple, pair, last_punct) = simple_text(raw, prev_punct, &mut rtl);
                 prev_punct = last_punct;
                 if !simple {
                     quick.stack = stack;
@@ -1700,7 +1762,7 @@ pub(super) fn collect_events(
                         if raw.is_empty() {
                             continue;
                         }
-                        let (simple, pair, last_punct) = simple_text(raw, prev_punct);
+                        let (simple, pair, last_punct) = simple_text(raw, prev_punct, &mut rtl);
                         prev_punct = last_punct;
                         if !simple {
                             quick.stack = stack;
@@ -1769,7 +1831,7 @@ pub(super) fn collect_events(
                             continue;
                         }
                         if &*el.local_name == "br" {
-                            let Some((style_id, _)) = element_style(boxes, doc, node) else {
+                            let Some((style_id, _, _)) = element_style(boxes, doc, node) else {
                                 quick.stack = stack;
                                 return Err(R_ELEMENT);
                             };
@@ -1778,6 +1840,12 @@ pub(super) fn collect_events(
                                 return Err(R_BREAK);
                             }
                             events.push(Event::Break);
+                            // The full path keeps a newline in its collapsed text, and it is a
+                            // paragraph separator for the bidi runs around it.
+                            flow.push('\n');
+                            for open in &bidi_open {
+                                flow.push_str(open);
+                            }
                             seen = false;
                             prior_space = false;
                             continue;
@@ -1786,7 +1854,8 @@ pub(super) fn collect_events(
                             quick.stack = stack;
                             return Err(R_ELEMENT);
                         }
-                        let Some((style_id, style_addr)) = element_style(boxes, doc, node) else {
+                        let Some((style_id, style_addr, ub)) = element_style(boxes, doc, node)
+                        else {
                             quick.stack = stack;
                             return Err(R_ELEMENT);
                         };
@@ -1835,6 +1904,11 @@ pub(super) fn collect_events(
                             quick.stack = stack;
                             return Err(R_INLINE_STYLE);
                         }
+                        let (open, close) = if skip_edges {
+                            ("", "")
+                        } else {
+                            bidi_wrap(ub, style.direction)
+                        };
                         if !skip_edges {
                             let edge = inline_edge(
                                 Some(node),
@@ -1855,7 +1929,16 @@ pub(super) fn collect_events(
                                 under: extents.under,
                             });
                         }
-                        stack.push(Frame::Exit(style_id, qs_index, !skip_edges));
+                        if !open.is_empty() {
+                            bidi_open.push(open);
+                            flow.push_str(open);
+                        }
+                        stack.push(Frame::Exit(
+                            style_id,
+                            qs_index,
+                            !skip_edges,
+                            close_code(close),
+                        ));
                         if let Some(index) = piece_index(pieces, node, true) {
                             stack.push(Frame::Piece(index, child_base, qs_index));
                         }
@@ -1874,6 +1957,10 @@ pub(super) fn collect_events(
         }
     }
     quick.stack = stack;
+    quick.text_rtl = rtl;
+    if (base_rtl || rtl) && has_atomics {
+        return Err(R_WORD_NONASCII);
+    }
     Ok(bytes)
 }
 
@@ -1922,14 +2009,37 @@ pub(super) fn segment_events(
     flow: &str,
     events: &[Event],
     breaks: &mut Vec<BreakOpportunity>,
+    base_rtl: bool,
 ) -> Result<(), u8> {
     let mut scratch = std::mem::take(&mut quick.scratch);
+    let mut bidi = std::mem::take(&mut quick.bidi);
     let result = if quick.rare_para || quick.punct_para {
-        segment_events_inner::<true>(quick, text, boxes, flow, events, breaks, &mut scratch)
+        segment_events_inner::<true>(
+            quick,
+            text,
+            boxes,
+            flow,
+            events,
+            breaks,
+            &mut scratch,
+            &mut bidi,
+            base_rtl,
+        )
     } else {
-        segment_events_inner::<false>(quick, text, boxes, flow, events, breaks, &mut scratch)
+        segment_events_inner::<false>(
+            quick,
+            text,
+            boxes,
+            flow,
+            events,
+            breaks,
+            &mut scratch,
+            &mut bidi,
+            base_rtl,
+        )
     };
     quick.scratch = scratch;
+    quick.bidi = bidi;
     result
 }
 
@@ -1941,6 +2051,8 @@ fn segment_events_inner<const RARE: bool>(
     events: &[Event],
     breaks: &mut Vec<BreakOpportunity>,
     scratch: &mut String,
+    bidi: &mut Vec<BidiRun>,
+    base_rtl: bool,
 ) -> Result<(), u8> {
     quick.items.clear();
     quick.rare.clear();
@@ -1950,6 +2062,16 @@ fn segment_events_inner<const RARE: bool>(
     if !quick.atomics.is_empty() {
         quick.atomics.clear();
     }
+    // Punctuation trim and anywhere clusters are not kept for the pieces of a bidi segment.
+    let bidi_mode = base_rtl || quick.text_rtl;
+    if RARE && bidi_mode {
+        return Err(R_WORD_NONASCII);
+    }
+    bidi.clear();
+    if bidi_mode {
+        quick_rtl::runs(flow, base_rtl, bidi);
+    }
+    let runs = bidi.as_slice();
     let mut opaque_between = false;
     let mut prev_text: Option<PrevText> = None;
     for (index, event) in events.iter().enumerate() {
@@ -2057,6 +2179,11 @@ fn segment_events_inner<const RARE: bool>(
                     }
                     _ => None,
                 };
+                // A context at a text edge is shaped with the item's own level, which the quick
+                // path does not know here.
+                if !runs.is_empty() && before.is_some() {
+                    return Err(R_WORD_NONASCII);
+                }
                 let cfg = LineBreakConfig {
                     word_break: WordBreak::Normal,
                     overflow_wrap: style.overflow_wrap,
@@ -2126,15 +2253,32 @@ fn segment_events_inner<const RARE: bool>(
                                 },
                                 after: "",
                             };
-                            let measured = measure_segment::<RARE>(
-                                quick,
-                                text,
-                                boxes,
-                                (style_id, qs),
-                                shaped,
-                                trim_of(segment),
-                                context,
-                            )
+                            let measured = if runs.is_empty() {
+                                measure_segment::<RARE>(
+                                    quick,
+                                    text,
+                                    boxes,
+                                    (style_id, qs),
+                                    shaped,
+                                    trim_of(segment),
+                                    context,
+                                )
+                            } else {
+                                quick_rtl::measure(
+                                    quick,
+                                    text,
+                                    boxes,
+                                    style_id,
+                                    qs,
+                                    &quick_rtl::Bidi {
+                                        text: shaped,
+                                        trim: trim_of(segment),
+                                        context,
+                                        base: start as u32 + pos as u32,
+                                        runs,
+                                    },
+                                )
+                            }
                             .ok_or(R_WORD_NONASCII)?;
                             let trailing = measured.1;
                             push_text_item::<RARE>(
@@ -2182,6 +2326,9 @@ fn segment_events_inner<const RARE: bool>(
                         } else {
                             None
                         };
+                        if !runs.is_empty() && after.is_some() {
+                            return Err(R_WORD_NONASCII);
+                        }
                         let context = ShapeContext {
                             before: if first_segment {
                                 before.unwrap_or("")
@@ -2190,15 +2337,32 @@ fn segment_events_inner<const RARE: bool>(
                             },
                             after: after.unwrap_or(""),
                         };
-                        let measured = measure_segment::<RARE>(
-                            quick,
-                            text,
-                            boxes,
-                            (style_id, qs),
-                            shaped,
-                            trim_of(segment),
-                            context,
-                        )
+                        let measured = if runs.is_empty() {
+                            measure_segment::<RARE>(
+                                quick,
+                                text,
+                                boxes,
+                                (style_id, qs),
+                                shaped,
+                                trim_of(segment),
+                                context,
+                            )
+                        } else {
+                            quick_rtl::measure(
+                                quick,
+                                text,
+                                boxes,
+                                style_id,
+                                qs,
+                                &quick_rtl::Bidi {
+                                    text: shaped,
+                                    trim: trim_of(segment),
+                                    context,
+                                    base: start as u32 + word_start as u32,
+                                    runs,
+                                },
+                            )
+                        }
                         .ok_or(R_WORD_NONASCII)?;
                         let trailing = measured.1;
                         push_text_item::<RARE>(
@@ -2277,6 +2441,9 @@ fn segment_events_inner<const RARE: bool>(
                             } else {
                                 None
                             };
+                            if !runs.is_empty() && after.is_some() {
+                                return Err(R_WORD_NONASCII);
+                            }
                             let context = ShapeContext {
                                 before: if first_segment {
                                     before.unwrap_or("")
@@ -2285,15 +2452,32 @@ fn segment_events_inner<const RARE: bool>(
                                 },
                                 after: after.unwrap_or(""),
                             };
-                            let measured = measure_segment::<RARE>(
-                                quick,
-                                text,
-                                boxes,
-                                (style_id, qs),
-                                shaped,
-                                trim_of(segment),
-                                context,
-                            )
+                            let measured = if runs.is_empty() {
+                                measure_segment::<RARE>(
+                                    quick,
+                                    text,
+                                    boxes,
+                                    (style_id, qs),
+                                    shaped,
+                                    trim_of(segment),
+                                    context,
+                                )
+                            } else {
+                                quick_rtl::measure(
+                                    quick,
+                                    text,
+                                    boxes,
+                                    style_id,
+                                    qs,
+                                    &quick_rtl::Bidi {
+                                        text: shaped,
+                                        trim: trim_of(segment),
+                                        context,
+                                        base: start as u32 + segment_start as u32,
+                                        runs,
+                                    },
+                                )
+                            }
                             .ok_or(R_WORD_NONASCII)?;
                             let trailing = measured.1;
                             push_text_item::<RARE>(
@@ -2903,6 +3087,7 @@ pub(super) fn find(
         pieces,
         buffer,
         atomics,
+        base_rtl: style.direction == Direction::Rtl,
     };
     let collected = collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
     let bytes = match collected {
@@ -2915,7 +3100,15 @@ pub(super) fn find(
             return None;
         }
     };
-    if let Err(reason) = segment_events(quick, text, boxes, &flow, &events, &mut breaks) {
+    if let Err(reason) = segment_events(
+        quick,
+        text,
+        boxes,
+        &flow,
+        &events,
+        &mut breaks,
+        style.direction == Direction::Rtl,
+    ) {
         quick.flow = flow;
         quick.events = events;
         quick.breaks = breaks;
