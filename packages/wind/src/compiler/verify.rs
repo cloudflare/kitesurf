@@ -9,8 +9,8 @@ use smallvec::SmallVec;
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
     JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, SCOPE_FROM_CLOSURE,
-    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
-    decode_op, decode_sbx, decode_sjx,
+    SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
+    decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError};
@@ -440,6 +440,9 @@ fn verify_ext(
         | ExtOp::CallSpread
         | ExtOp::ConstructSpread => {
             check_reg2(arg0 as u8, (payload >> 24) as u8, max)?;
+            if matches!(op, ExtOp::CallSpread | ExtOp::ConstructSpread) && b2 == SPREAD_REST_MODE {
+                check_reg((arg0 >> 8) as u8, max)?;
+            }
             let start = b0;
             let argc = b1;
             check_window(start, u16::from(argc), max)?;
@@ -464,9 +467,14 @@ fn verify_ext(
         ExtOp::GetNewTarget
         | ExtOp::GetImportMeta
         | ExtOp::CreateArguments
-        | ExtOp::GetArgumentsLength
         | ExtOp::GetSuperBase => {
             check_reg(arg0 as u8, max)?;
+        }
+        ExtOp::GetArgumentsLength => {
+            check_reg(arg0 as u8, max)?;
+            if (arg0 >> 8) != 0 {
+                check_reg((arg0 >> 8) as u8, max)?;
+            }
         }
         ExtOp::GetArgument => {
             check_reg(arg0 as u8, max)?;

@@ -27,6 +27,8 @@ mod func_params;
 
 #[path = "arguments_map.rs"]
 mod arguments_map;
+#[path = "rest_use.rs"]
+mod rest_use;
 mod calls;
 
 use arguments_map::ArgumentsUse;
@@ -240,6 +242,9 @@ impl<'a> Compiler<'a> {
             true => None,
             false => self.load_method_before(base, slot, arg_ids, span)?,
         };
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            return self.emit_rest_spread_call(base, prefix, rest, false, span);
+        }
         for (index, &arg) in arg_ids.iter().enumerate() {
             let reg = base + 2 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
@@ -425,6 +430,9 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.compile_expr_to(callee, base)?;
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(args) {
+            return self.emit_rest_spread_call(base, prefix, rest, true, span);
+        }
         for (index, &arg) in args.iter().enumerate() {
             let reg = base + 1 + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
@@ -706,6 +714,7 @@ impl<'a> Compiler<'a> {
             }
             _ => 0,
         };
+        self.setup_virtual_rest(fn_id, &plans, uses_arguments, spill_params, span)?;
         let new_target_reg = self.bind_new_target(stores_new_target, span)?;
         let variable_object_reg =
             self.bind_variable_object(func_has_direct_eval && !strict, span)?;
@@ -742,7 +751,7 @@ impl<'a> Compiler<'a> {
             if arguments_reg.is_none() {
                 for plan in &plans {
                     if let ParamKind::Rest(leading) = plan.kind {
-                        self.emit_ext(ExtOp::RestParams, plan.slot as u16, leading as u32, span);
+                        self.emit_rest_entry(plan.slot, leading, span);
                     }
                 }
             }
