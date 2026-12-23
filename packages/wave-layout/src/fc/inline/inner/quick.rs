@@ -428,9 +428,8 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.indented_lines != crate::style_extract::IndentedLines::First {
         return fail(fails, 11);
     }
-    match style.text_indent {
-        LengthPct::Px(px) if px >= 0.0 => {}
-        _ => return fail(fails, 11),
+    if !matches!(style.text_indent, LengthPct::Px(_)) {
+        return fail(fails, 11);
     }
     if style.line_clamp.is_some() {
         return fail(fails, 12);
