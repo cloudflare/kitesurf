@@ -1549,12 +1549,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         break;
     }
     let trial_of = |item: &Item| item.tried.and_then(|tried| tried.trial);
-    let tried = items.iter().position(|item| trial_of(item).is_some());
-    let trial = tried.and_then(|index| trial_of(&items[index]));
-    let first_left = trial.map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
-    let mut tried_laid = tried.and_then(|index| dry_laid[index].take());
-    // The boxes that it left to wait are queued again in its place. Anchors have to be there before
-    // the boxes that refer to them.
+    let first_left = trial_order
+        .iter()
+        .filter_map(|&index| trial_of(&items[index]))
+        .map(|trial| trial.first_left)
+        .min()
+        .unwrap_or(ctx.oof_candidates.len());
+    // The boxes that the kept trials left to wait are queued again at their items' places. Anchors
+    // have to be there before the boxes that refer to them.
     let mut waiting = ctx.oof_candidates.split_off(first_left);
     let index = ctx.fragments.push_grid_info(DetailedGridInfo {
         col_positions: info_cpos.clone(),
@@ -1571,12 +1573,15 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let descendant_mark = ctx.oof_candidates.len();
     let mut laid = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        laid.extend(if tried == Some(index) {
-            ctx.oof_candidates.append(&mut waiting);
-            tried_laid.take()
-        } else {
-            lay_out(ctx, item, false)
-        });
+        if let Some(trial) = item.tried.and_then(|tried| tried.trial) {
+            let start = trial.first_left - first_left;
+            let end = start + trial.left;
+            ctx.oof_candidates
+                .extend_from_slice(waiting.get(start..end).unwrap_or(&[]));
+            laid.extend(dry_laid[index].take());
+            continue;
+        }
+        laid.extend(lay_out(ctx, item, false));
     }
     route_descendant_oof(ctx, descendant_mark, &oof_grid);
     let mut shared = collect_shared(
@@ -4937,7 +4942,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         i.tried.and_then(|tried| {
             let is_in_place = (tried.abs_block_y - cs.abs_block_y).abs() <= 1.0;
             let trial = tried.trial?;
-            let can_stay = keeps_height && is_in_place && trial.left == 0;
+            let can_stay = keeps_height && is_in_place;
             ctx.can_settle(trial, can_stay).then_some(trial.fragment)
         })
     } else {
