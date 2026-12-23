@@ -251,7 +251,8 @@ fn compare(
     let mut sets: Vec<Vec<u32>> = Vec::new();
     let mut visited = [0u32; 3];
     for (slot, screen) in screens.iter().enumerate() {
-        let (pieces, count) = view.pieces_in_visited(*screen);
+        let pieces = view.pieces_in(*screen);
+        let (_, count) = view.pieces_in_visited(*screen);
         let mut ids: Vec<u32> = pieces.into_iter().map(|piece| piece.0).collect();
         ids.sort_unstable();
         sets.push(ids);
@@ -554,7 +555,7 @@ fn compare(
     let mut report = String::from("{");
     let _ = write!(
         report,
-        "\"records\":{},\"indexBytes\":{},\"indexSlots\":{},\"indexEntries\":{},\"positioned\":{},\"own\":{},\"pageHeight\":{},\"visited\":{},\"questions\":",
+        "\"records\":{},\"indexBytes\":{},\"indexSlots\":{},\"indexEntries\":{},\"positioned\":{},\"own\":{},\"pageHeight\":{},\"visited\":{:?},\"questions\":",
         records.blocks.len(),
         index.bytes(),
         index.slots(),
@@ -562,7 +563,7 @@ fn compare(
         records.positioned.len(),
         own.len(),
         page_height,
-        format!("{:?}", visited)
+        visited
     );
     report.push_str(&tallies.json());
     report.push('}');

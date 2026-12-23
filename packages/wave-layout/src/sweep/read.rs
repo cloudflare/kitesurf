@@ -62,7 +62,7 @@ impl NodeIndex {
         value as usize
     }
 
-    pub(crate) fn build(records: &Records) -> Self {
+    pub(super) fn build(records: &Records) -> Self {
         let count = records.blocks.len() as usize;
         let capacity = if count == 0 {
             0
@@ -106,7 +106,7 @@ impl NodeIndex {
         }
     }
 
-    pub(crate) fn get(&self, records: &Records, node: NodeId) -> Option<u32> {
+    pub(super) fn get(&self, records: &Records, node: NodeId) -> Option<u32> {
         if self.slots.is_empty() {
             return None;
         }
@@ -176,7 +176,7 @@ pub(crate) struct RecordView<'a> {
 }
 
 impl<'a> RecordView<'a> {
-    pub(crate) fn new(
+    pub(super) fn new(
         doc: &'a Document,
         styles: &'a ReadStyles<'a>,
         records: &'a Records,
