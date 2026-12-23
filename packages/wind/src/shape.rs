@@ -57,6 +57,15 @@ const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
 /// How many computed keys may each lead from one shape to a new one. More of them are the keys
 /// of a map, even if it never holds many at once, and their shapes would pile up for ever.
 const MAX_COMPUTED_BRANCHES: u16 = 128;
+/// How many properties an object may have to get `atom` as a computed key and keep its shape.
+/// Programs make few symbols, so one says nothing about a map.
+fn computed_limit(atom: Atom) -> u16 {
+    if atom.is_symbol() {
+        MAX_SHAPE_PROPS
+    } else {
+        MAX_COMPUTED_SHAPE_PROPS
+    }
+}
 /// How many shapes `delete` may create. A page that deletes the same few names needs hardly any,
 /// and one that keeps finding new combinations gets dictionaries from then on.
 const MAX_SHAPES_FOR_DELETES: u16 = 512;
@@ -448,7 +457,7 @@ impl ShapeTable {
     /// does when it is small, and when another object took the same way before.
     pub(crate) fn expects_computed(&self, shape: ShapeId, atom: Atom) -> bool {
         self.shape(shape)
-            .is_none_or(|data| data.prop_count < MAX_COMPUTED_SHAPE_PROPS)
+            .is_none_or(|data| data.prop_count < computed_limit(atom))
             || self.lookup(shape, atom).is_some()
             || self
                 .find_transition(shape, atom, PropertyFlags::DEFAULT)
@@ -467,7 +476,7 @@ impl ShapeTable {
         }
         match self.shapes.get_mut(parent.0 as usize) {
             Some(shape)
-                if shape.prop_count < MAX_COMPUTED_SHAPE_PROPS
+                if shape.prop_count < computed_limit(atom)
                     && shape.computed_branches < MAX_COMPUTED_BRANCHES =>
             {
                 shape.computed_branches += 1;
@@ -798,6 +807,29 @@ mod tests {
         assert_eq!(entries, last);
         let other = table.transition(shapes[80], atom(1000), PropertyFlags::DEFAULT);
         assert_eq!(other, ShapeId::DICT);
+    }
+
+    #[test]
+    fn symbol_computed_keys_keep_shapes_past_the_string_limit() {
+        let mut table = ShapeTable::new();
+        let flags = PropertyFlags::DEFAULT;
+        let mut parent = ShapeId::EMPTY;
+        for index in 0..20u32 {
+            parent = table.transition(parent, atom(index), flags);
+        }
+        let symbol = Atom::from_symbol(SymbolId(100));
+        assert!(table.expects_computed(parent, symbol));
+        let with_symbol = table.transition_computed(parent, symbol);
+        assert!(with_symbol.is_dynamic());
+        let string = atom(100);
+        assert!(!table.expects_computed(parent, string));
+        assert_eq!(table.transition_computed(parent, string), ShapeId::DICT);
+        for index in 0..MAX_COMPUTED_BRANCHES - 1 {
+            let name = Atom::from_symbol(SymbolId(200 + u32::from(index)));
+            assert!(table.transition_computed(parent, name).is_dynamic());
+        }
+        let last = Atom::from_symbol(SymbolId(200 + u32::from(MAX_COMPUTED_BRANCHES - 1)));
+        assert_eq!(table.transition_computed(parent, last), ShapeId::DICT);
     }
 
     #[test]
