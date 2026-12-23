@@ -175,6 +175,10 @@ export declare function __setBridgeFetchResource(
 // scripts/build-wasm.mjs adds it to the glue.
 export declare function __setOnTerminated(fn: (err: unknown) => void): void;
 
+// Wraps the native Proxy constructor so the bridge can tell which objects the page made; the
+// BRIDGE_GLUE template in scripts/bridge-glue.mjs adds it to the glue.
+export declare function __ks_wrap_proxy_constructor(NativeProxy: typeof Proxy): typeof Proxy;
+
 export declare function set_ks_tracing(enabled: boolean): void;
 export declare function set_ks_trace_parent(spanIdHex: string): void;
 export declare function ks_set_emit_hook(f: ((rec: string) => void) | null): void;

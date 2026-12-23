@@ -147,6 +147,11 @@ pub trait V8HostCallbacks {
     ) -> Result<Value, JsError>;
     /// Tests `key in v8_object` with a runtime key value.
     fn has_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError>;
+    /// Tells if a look-up of a key can run a trap of the page, in the object or in what it
+    /// inherits.
+    fn has_runs_traps(&mut self, _slot: u32) -> bool {
+        false
+    }
     /// Deletes a runtime key from a V8 object.
     fn delete_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError>;
     /// Enumerates own enumerable string keys of a V8 object.
@@ -875,7 +880,7 @@ impl<B: V8HostCallbacks> HostHooks<Vm> for WindBridgeHost<B> {
         self.flush_dirty_leases(vm)?;
         let result = self.backend.has_key(vm, slot, key);
         let present = self.finish_v8(vm, result)?;
-        if cacheable {
+        if cacheable && !self.backend.has_runs_traps(slot) {
             self.caches
                 .has_cache
                 .insert(slot, key_bits, self.caches.epoch, present);

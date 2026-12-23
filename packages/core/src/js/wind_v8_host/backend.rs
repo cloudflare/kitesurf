@@ -574,6 +574,13 @@ impl V8HostCallbacks for V8Host {
         result.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))
     }
 
+    fn has_runs_traps(&mut self, slot: u32) -> bool {
+        let Some(target) = self.value(slot) else {
+            return false;
+        };
+        glue::runs_traps(&target, true)
+    }
+
     fn delete_key(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<bool, JsError> {
         let Some(target) = self.value(slot) else {
             return Ok(true);
@@ -597,20 +604,22 @@ impl V8HostCallbacks for V8Host {
                 ran_js: false,
             });
         };
-        let keys = {
+        let (keys, ran_js) = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
-            Reflect::own_keys(&target)
+            let keys = Reflect::own_keys(&target);
+            let ran_js = glue::runs_traps(&target, false);
+            (keys, ran_js)
         };
         let keys = keys.map_err(|error| v8_error_to_wind(vm, &self.shared, &error))?;
+        if ran_js {
+            crate::js::wind_dom_fastpath::arm_v8_ran();
+        }
         let shared = self.shared.clone();
         let mut out = Vec::with_capacity(keys.length() as usize);
         for index in 0..keys.length() {
             out.push(v8_to_wind(vm, &shared, &keys.get(index)));
         }
-        Ok(HostOwnKeys {
-            keys: out,
-            ran_js: false,
-        })
+        Ok(HostOwnKeys { keys: out, ran_js })
     }
 
     fn get_own_desc(&mut self, vm: &mut Vm, slot: u32, key: Value) -> Result<HostOwnDesc, JsError> {
@@ -621,15 +630,17 @@ impl V8HostCallbacks for V8Host {
             });
         };
         let key_js = wind_key_value(vm, &self.shared, key);
-        let desc = {
+        let (desc, ran_js) = {
             let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
-            own_descriptor(&target, &key_js)
+            let desc = own_descriptor(&target, &key_js);
+            let ran_js = glue::runs_traps(&target, false);
+            (desc, ran_js)
         };
+        if ran_js {
+            crate::js::wind_dom_fastpath::arm_v8_ran();
+        }
         let Some(desc) = desc else {
-            return Ok(HostOwnDesc {
-                desc: None,
-                ran_js: false,
-            });
+            return Ok(HostOwnDesc { desc: None, ran_js });
         };
         let prop = PropDesc {
             value: field_js(&desc, &FIELD_VALUE).map(|v| v8_to_wind(vm, &self.shared, &v)),
@@ -645,7 +656,7 @@ impl V8HostCallbacks for V8Host {
         };
         Ok(HostOwnDesc {
             desc: Some(prop),
-            ran_js: false,
+            ran_js,
         })
     }
 

@@ -4,6 +4,6 @@
 
 // The page shares its global with our bundles and can replace a built-in there. These bindings
 // of the module keep the original for our own code.
-export const CAPTURED_BUILTINS = ["Array", "ArrayBuffer", "Object"]
+export const CAPTURED_BUILTINS = ["Array", "ArrayBuffer", "Object", "Proxy"]
   .map((name) => `const ${name} = globalThis.${name};\n`)
   .join("");

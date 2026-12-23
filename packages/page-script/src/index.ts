@@ -417,6 +417,7 @@ import {
   type ResourceTimingSeed,
 } from "./performance.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
+import { installPageProxies } from "./page-proxies.ts";
 
 import {
   DomHandle,
@@ -4357,6 +4358,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
+    installPageProxies();
     const MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS = 256;
     const navigateSameDocumentEvents: SameDocumentNavigationEvent[] = [];
     let bufferingSameDocumentNavigations = true;

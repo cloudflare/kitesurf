@@ -34,9 +34,52 @@ function __ks_bridge_classify(proxies, intrinsics, handles, value) {
   if (id !== undefined) return 12 * 4294967296 + id;
   return typeof value === "function" ? 9 : 8;
 }
+// V8 cannot tell if an object is a Proxy, so the page's Proxy constructor records what it makes.
+const __ksPageProxies = new WeakSet();
+const __ksIsPageProxy = Function.prototype.call.bind(WeakSet.prototype.has, __ksPageProxies);
+const __ksAddPageProxy = Function.prototype.call.bind(WeakSet.prototype.add, __ksPageProxies);
+export function __ks_wrap_proxy_constructor(NativeProxy) {
+  const revocable = NativeProxy.revocable;
+  const wrapped = new NativeProxy(NativeProxy, {
+    construct(target, args, newTarget) {
+      const result = __ksReflectConstruct(target, args, newTarget);
+      __ksAddPageProxy(result);
+      return result;
+    },
+  });
+  __ksReflectDefine(NativeProxy, "revocable", {
+    value: {
+      revocable(target, handler) {
+        const result = __ksCapturedApply(revocable, NativeProxy, [target, handler]);
+        __ksAddPageProxy(result.proxy);
+        return result;
+      },
+    }.revocable,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return wrapped;
+}
+function __ks_bridge_runs_traps(target, inherited) {
+  if (target === null) return false;
+  if (typeof target !== "object" && typeof target !== "function") return false;
+  for (let steps = 0; ; steps++) {
+    if (__ksIsPageProxy(target)) return true;
+    if (!inherited) return false;
+    if (steps >= 64) return true;
+    try {
+      target = __ksReflectGetProto(target);
+    } catch {
+      return true;
+    }
+    if (target === null) return false;
+  }
+}
 const __ksOwnDescriptor = Object.getOwnPropertyDescriptor;
 let __ksReadFlags = 0;
 function __ks_bridge_own_flags(target, key) {
+  if (__ksIsPageProxy(target)) return 0;
   try {
     const desc = __ksOwnDescriptor(target, key);
     if (desc === undefined) return 0;
