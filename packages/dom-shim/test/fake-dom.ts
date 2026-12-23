@@ -513,6 +513,32 @@ export class FakeDom {
     if (inDetachedParent) flags |= 8;
     return flags;
   }
+  clearChildren(
+    parent: number,
+    wantNames: boolean,
+    forbidIframes: boolean,
+    checkDetached: boolean,
+  ): number[] {
+    const parentNode = this.nodes[parent];
+    if (!parentNode) return [];
+    if (
+      parentNode.nodeType !== ELEMENT_NODE &&
+      parentNode.nodeType !== DOCUMENT_NODE &&
+      this.shadowHostId(parent) < 0
+    ) {
+      return [];
+    }
+    if (forbidIframes && this.nodes.some((node) => node.localName.toLowerCase() === "iframe")) {
+      return [];
+    }
+    const descendants = this.descendantsOf(parent);
+    const hasNames = wantNames && descendants.some((id) => this.attributeIndex(id, "id") >= 0);
+    const inDetachedParent = checkDetached && !this.isInclusiveAncestor(0, parent);
+    const detached = parentNode.children.slice();
+    for (const child of detached) this.detach(child);
+    const flags = (hasNames ? 1 : 0) | (inDetachedParent ? 8 : 0);
+    return [flags, ...detached];
+  }
   dropNode(id: number): boolean {
     return this.removeNode(id);
   }

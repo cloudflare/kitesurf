@@ -89,6 +89,17 @@ pub(crate) struct InlineSvgs {
 }
 
 impl InlineSvgs {
+    pub(crate) fn len(&self) -> usize {
+        self.shown.len() + self.outdated.len()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.shown
+            .keys()
+            .copied()
+            .chain(self.outdated.iter().copied())
+    }
+
     pub(crate) fn get(&self, root: NodeId) -> Option<&SharedSvg> {
         self.shown.get(&root).map(|svg| &**svg)
     }

@@ -971,6 +971,55 @@ impl DomHandle {
         i32::try_from(flags).unwrap_or(0)
     }
 
+    /// Detaches every child of `parent_id` in one pass, returning `[flags, ...child_ids]`
+    /// or an empty vec without mutating when the caller must take the general path.
+    #[wasm_bindgen(js_name = "clearChildren")]
+    pub fn clear_children(
+        &self,
+        parent_id: u32,
+        want_names: bool,
+        forbid_iframes: bool,
+        check_detached: bool,
+    ) -> Vec<u32> {
+        let Some(parent) = self.resolve_node_id(parent_id) else {
+            return Vec::new();
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        if !can_have_children(&doc, parent) {
+            drop(doc);
+            return Vec::new();
+        }
+        if forbid_iframes && doc.has_iframe_elements() {
+            drop(doc);
+            return Vec::new();
+        }
+        let has_names = want_names && doc.has_id_descendant(parent);
+        let in_detached_parent = check_detached && !doc.is_in_document(parent);
+        let detached = doc.detach_all_children(parent);
+        drop(doc);
+        if !detached.is_empty() {
+            self.layout_dirty.set(true);
+        }
+        let mut flags: u32 = 0;
+        if has_names {
+            flags |= 1;
+        }
+        if in_detached_parent {
+            flags |= INSERT_FLAG_IN_DETACHED_PARENT;
+        }
+        let mut out = Vec::with_capacity(detached.len() + 1);
+        out.push(flags);
+        let mut handles = self.node_handles.borrow_mut();
+        for id in detached {
+            out.push(handles.external_for(id));
+        }
+        drop(handles);
+        out
+    }
+
     /// Records that `contents_id` holds the content of the template `template_id`, which the
     /// caller moved there. Serialization then writes that content inside the template.
     #[wasm_bindgen(js_name = "setTemplateContents")]

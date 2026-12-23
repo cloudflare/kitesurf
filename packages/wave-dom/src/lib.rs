@@ -495,6 +495,7 @@ pub(crate) struct RareDocumentData {
     pub first_base_href: Option<NodeId>,
     pub style_elements: u32,
     pub connected_style_elements: u32,
+    pub iframe_elements: u32,
     pub disabled_container_attr_count: u32,
     pub dirty_controls: FxHashSet<NodeId>,
     pub selectedcontent_elements: u32,
@@ -572,6 +573,7 @@ impl Default for RareDocumentData {
             first_base_href: None,
             style_elements: 0,
             connected_style_elements: 0,
+            iframe_elements: 0,
             disabled_container_attr_count: 0,
             dirty_controls: FxHashSet::default(),
             selectedcontent_elements: 0,
@@ -1739,6 +1741,7 @@ impl Document {
         let is_base = ns.is_html() && local_name == local_name!("base");
         let is_style = ns.is_html() && local_name == local_name!("style");
         let is_selectedcontent = ns.is_html() && local_name == local_name!("selectedcontent");
+        let is_iframe = str::eq_ignore_ascii_case(&local_name, "iframe");
         let is_plain = !ns.is_html() || is_plain_state_tag(&local_name);
         let payload_idx = self
             .elements
@@ -1757,6 +1760,10 @@ impl Document {
         if is_selectedcontent {
             let rare = self.rare_doc_mut();
             rare.selectedcontent_elements = rare.selectedcontent_elements.saturating_add(1);
+        }
+        if is_iframe {
+            let rare = self.rare_doc_mut();
+            rare.iframe_elements = rare.iframe_elements.saturating_add(1);
         }
         if is_plain {
             if let Some(el) = self.element_mut(id) {
@@ -1925,6 +1932,17 @@ impl Document {
         self.rare_doc
             .as_ref()
             .is_some_and(|rare| rare.template_owners.contains_key(&node))
+    }
+
+    fn next_parent_or_host(&self, node: NodeId) -> Option<NodeId> {
+        let links = self.links(node)?;
+        if let Some(parent) = links.parent {
+            return Some(parent);
+        }
+        if links.kind == NodeKind::ShadowRoot {
+            return self.shadow_root_data(node).map(|data| data.host);
+        }
+        None
     }
 
     fn next_ancestor_for_dirty(&self, node: NodeId) -> Option<NodeId> {
@@ -2519,6 +2537,14 @@ impl Document {
     #[inline]
     pub fn has_shadow_roots(&self) -> bool {
         self.shadows.live_count() > 0
+    }
+
+    /// Whether an iframe element was ever created in this document.
+    #[inline]
+    pub fn has_iframe_elements(&self) -> bool {
+        self.rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.iframe_elements > 0)
     }
 
     pub(crate) fn has_selectedcontent_elements(&self) -> bool {
@@ -4265,6 +4291,30 @@ impl Document {
     }
 
     /// Return the first connected element with the given `id` in tree order.
+    /// Whether any strict descendant of `parent` may carry an `id` attribute.
+    pub fn has_id_descendant(&self, parent: NodeId) -> bool {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return false;
+        };
+        // A template's contents fragment is detached from the template's parent chain.
+        if rare
+            .template_owners
+            .values()
+            .any(|&tpl| self.is_descendant_of(tpl, parent, false))
+        {
+            return true;
+        }
+        let count = rare.id_index.len();
+        if count == 0 {
+            return false;
+        }
+        if count > 64 {
+            return true;
+        }
+        rare.id_index
+            .any_node(|node| self.is_descendant_of(node, parent, false))
+    }
+
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
         if id.is_empty() {
             return None;
@@ -5437,6 +5487,68 @@ impl Document {
         true
     }
 
+    /// Whether an HTML `<style>` element under `root` owns a stylesheet.
+    pub fn has_owned_style_under(&self, root: NodeId, include_root: bool) -> bool {
+        for entry in &self.author_stylesheets {
+            if let Some(owner) = entry.owner {
+                if is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            for &owner in &rare.pending_style_elements {
+                if is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
+                {
+                    return true;
+                }
+            }
+        }
+        if self.has_shadow_roots() {
+            let owners = (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .flat_map(|data| data.sheet_owners.iter())
+                .filter_map(|(owner, _)| *owner);
+            for owner in owners {
+                if is_style_element(self, owner) && self.is_descendant_of(owner, root, include_root)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_owned_stylesheet_under(&self, root: NodeId, include_root: bool) -> bool {
+        for entry in &self.author_stylesheets {
+            if let Some(owner) = entry.owner {
+                if self.is_descendant_of(owner, root, include_root) {
+                    return true;
+                }
+            }
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            for &owner in &rare.pending_style_elements {
+                if self.is_descendant_of(owner, root, include_root) {
+                    return true;
+                }
+            }
+        }
+        if self.has_shadow_roots() {
+            let owners = (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .flat_map(|data| data.sheet_owners.iter())
+                .filter_map(|(owner, _)| *owner);
+            for owner in owners {
+                if self.is_descendant_of(owner, root, include_root) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether `node` has a stylesheet in the document or a shadow root, or gets one as soon as
     /// something reads the sheets.
     pub fn owns_stylesheet(&self, node: NodeId) -> bool {
@@ -5954,20 +6066,41 @@ impl Document {
     }
 
     fn remove_all_stylesheets_in_subtree(&mut self, root: NodeId) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if self.owns_stylesheet(id) {
-                self.remove_stylesheet_for_node(id);
+        let mut owners = Vec::new();
+        for entry in &self.author_stylesheets {
+            if let Some(owner) = entry.owner {
+                if self.is_descendant_of(owner, root, true) {
+                    owners.push(owner);
+                }
             }
-            let mut child = self.links(id).and_then(|links| links.first_child());
-            while let Some(child_id) = child {
-                child = self.links(child_id).and_then(|links| links.next_sibling);
-                stack.push(child_id);
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            for &owner in &rare.pending_style_elements {
+                if self.is_descendant_of(owner, root, true) && !owners.contains(&owner) {
+                    owners.push(owner);
+                }
             }
+        }
+        if self.has_shadow_roots() {
+            let shadow_owners = (0..self.shadows.len() as u32)
+                .filter_map(|index| self.shadows.get(index))
+                .flat_map(|data| data.sheet_owners.iter())
+                .filter_map(|(owner, _)| *owner);
+            for owner in shadow_owners {
+                if self.is_descendant_of(owner, root, true) && !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+        }
+        for owner in owners {
+            self.remove_stylesheet_for_node(owner);
         }
     }
 
     fn update_style_elements_in_subtree(&mut self, root: NodeId) {
+        if self.rare_doc.as_ref().map_or(0, |rare| rare.style_elements) == 0 {
+            return;
+        }
         if !is_style_element(self, root)
             && self
                 .links(root)
@@ -6375,6 +6508,86 @@ impl Document {
             self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
         }
         self.sync_url_target_after_move(node);
+    }
+
+    fn can_bulk_detach_children(&self, parent: NodeId) -> bool {
+        if self.is_html_tag(parent, &local_name!("select"))
+            || self.is_html_tag(parent, &local_name!("optgroup"))
+            || self.is_html_tag(parent, &local_name!("textarea"))
+            || self.is_html_tag(parent, &local_name!("input"))
+            || self.is_html_tag(parent, &local_name!("style"))
+        {
+            return false;
+        }
+        if self.has_shadow_roots()
+            || !self.assigned_slot.is_empty()
+            || !self.slot_assignments.is_empty()
+            || self.style_snapshots.is_some()
+        {
+            return false;
+        }
+        if let Some(rare) = self.rare_doc.as_deref() {
+            if rare.has_has_selector
+                || rare.contenteditable_attr_count != 0
+                || rare.style_elements != 0
+                || !rare.url_fragment_names.is_empty()
+                || !rare.unparsed_styles.is_empty()
+                || rare
+                    .first_base_href
+                    .is_some_and(|b| self.is_descendant_of(b, parent, false))
+            {
+                return false;
+            }
+        }
+        !self.has_owned_stylesheet_under(parent, false)
+    }
+
+    /// Detach every child of `parent`, returning the detached direct children in order.
+    pub fn detach_all_children(&mut self, parent: NodeId) -> Vec<NodeId> {
+        let Some(first) = self.links(parent).and_then(|links| links.first_child()) else {
+            return Vec::new();
+        };
+        let second = self.links(first).and_then(|links| links.next_sibling);
+        if second.is_none() || !self.can_bulk_detach_children(parent) {
+            let mut detached = Vec::new();
+            while let Some(child) = self.links(parent).and_then(|links| links.first_child()) {
+                self.detach_node(child);
+                detached.push(child);
+            }
+            return detached;
+        }
+        let mut removed_boxes = false;
+        let mut cur = Some(first);
+        while let Some(child) = cur {
+            if self.node_makes_boxes(child) {
+                removed_boxes = true;
+                break;
+            }
+            cur = self.links(child).and_then(|links| links.next_sibling);
+        }
+        let mut detached = Vec::new();
+        if let Some(parent_links) = self.links_mut(parent) {
+            parent_links.set_first_child(None);
+        }
+        let mut cur = Some(first);
+        while let Some(child) = cur {
+            detached.push(child);
+            if let Some(links) = self.links_mut(child) {
+                cur = links.next_sibling;
+                links.parent = None;
+                links.prev_sibling_raw = None;
+                links.next_sibling = None;
+            } else {
+                break;
+            }
+        }
+        for &child in &detached {
+            self.mark_node_dirty(child, true, true);
+        }
+        self.mark_child_list_dirty(parent);
+        self.restyle_for_emptied_parent(parent);
+        self.note_child_change(parent, None, removed_boxes);
+        detached
     }
 
     /// Mark what `child` changes in its new parent. The content of a text field has no boxes, so
@@ -7091,6 +7304,21 @@ impl Document {
     #[inline]
     pub fn is_in_document(&self, node: NodeId) -> bool {
         self.is_node_connected(node)
+    }
+
+    /// Whether `node` lies under `ancestor`, following shadow roots to their hosts.
+    pub fn is_descendant_of(&self, node: NodeId, ancestor: NodeId, include_self: bool) -> bool {
+        if include_self && node == ancestor {
+            return true;
+        }
+        let mut current = self.next_parent_or_host(node);
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.next_parent_or_host(id);
+        }
+        false
     }
 
     /// Return the light-DOM children of `node` in order.

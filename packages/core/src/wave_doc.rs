@@ -683,7 +683,7 @@ impl WaveDoc {
 
     /// Detach `node` and drop resource state for its subtree.
     pub fn detach_node(&mut self, node: NodeId) {
-        let had_style = self.subtree_has_active_style_sheet(node);
+        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.detach_node(node);
         if had_style {
@@ -691,30 +691,26 @@ impl WaveDoc {
         }
     }
 
+    /// Detach every child of `parent`, dropping their resource state first.
+    pub fn detach_all_children(&mut self, parent: NodeId) -> Vec<NodeId> {
+        let had_style = self.dom.has_owned_style_under(parent, false);
+        self.cleanup_detached_resources(parent, false);
+        let detached = self.dom.detach_all_children(parent);
+        if had_style {
+            self.flush_style_invalidations();
+        }
+        detached
+    }
+
     /// Remove and free `node`'s subtree, dropping its resource state first.
     pub fn remove_node(&mut self, node: NodeId) {
-        let had_style = self.subtree_has_active_style_sheet(node);
+        let had_style = self.dom.has_owned_style_under(node, true);
         self.on_subtree_detached(node);
         self.dom.remove_node(node);
         self.dom.release_scratch();
         if had_style {
             self.flush_style_invalidations();
         }
-    }
-
-    fn subtree_has_active_style_sheet(&self, root: NodeId) -> bool {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let is_style = self
-                .dom
-                .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
-            if is_style && self.dom.owns_stylesheet(id) {
-                return true;
-            }
-            stack.extend(self.child_nodes(id));
-        }
-        false
     }
 
     fn flush_style_invalidations(&mut self) {
@@ -2872,19 +2868,161 @@ impl WaveDoc {
 
     /// Remove resource state for a subtree leaving the document tree.
     pub fn on_subtree_detached(&mut self, root: NodeId) {
+        self.cleanup_detached_resources(root, true);
+    }
+
+    fn cleanup_detached_resources(&mut self, root: NodeId, include_root: bool) {
         self.note_svg_change(root);
-        let mut stack = vec![root];
+        let total = self.pending_link_stylesheets.len()
+            + self.loaded_stylesheets.len()
+            + self.loaded_stylesheet_media.len()
+            + self.images.len()
+            + self.image_node_urls.len()
+            + self.image_densities.len()
+            + self.canvas_images.len()
+            + self.filter_reaches.len()
+            + self.iframe_images.len()
+            + self.svgs.len()
+            + self.svg_measurements.len()
+            + self.svg_images.len();
+        if total == 0 {
+            return;
+        }
+        if total <= 32 {
+            let pending_links: Vec<NodeId> = self
+                .pending_link_stylesheets
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in pending_links {
+                self.take_pending_link(node);
+            }
+            let loaded_links: Vec<NodeId> = self
+                .loaded_stylesheets
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in loaded_links {
+                self.clear_loaded_link(node);
+            }
+            let loaded_media: Vec<NodeId> = self
+                .loaded_stylesheet_media
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in loaded_media {
+                self.clear_loaded_link(node);
+            }
+            let images: Vec<NodeId> = self
+                .images
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in images {
+                self.images.remove(&node);
+            }
+            let image_nodes: Vec<NodeId> = self
+                .image_node_urls
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in image_nodes {
+                self.remove_pending_image_node(node);
+                self.image_node_urls.remove(&node);
+                self.image_densities.remove(&node);
+            }
+            let densities: Vec<NodeId> = self
+                .image_densities
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in densities {
+                self.image_densities.remove(&node);
+            }
+            let canvases: Vec<NodeId> = self
+                .canvas_images
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in canvases {
+                self.canvas_images.remove(&node);
+            }
+            let filters: Vec<NodeId> = self
+                .filter_reaches
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in filters {
+                self.filter_reaches.remove(&node);
+            }
+            let iframes: Vec<NodeId> = self
+                .iframe_images
+                .keys()
+                .copied()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in iframes {
+                self.iframe_images.remove(&node);
+            }
+            let svgs: Vec<NodeId> = self
+                .svgs
+                .keys()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in svgs {
+                self.svgs.leave(node);
+            }
+            let measured: Vec<NodeId> = self
+                .svg_measurements
+                .keys()
+                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+                .collect();
+            for node in measured {
+                self.svg_measurements.drop_svg(node);
+            }
+            if !self.svg_images.is_empty() {
+                let dom = &self.dom;
+                for image in self.svg_images.values_mut() {
+                    image
+                        .refs
+                        .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
+                }
+            }
+            return;
+        }
+        let mut stack = Vec::new();
+        if include_root {
+            stack.push(root);
+        }
+        let mut child = self.dom.links(root).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            stack.push(id);
+            child = self.dom.links(id).and_then(|links| links.next_sibling);
+        }
+        let track_svg = !self.svg_images.is_empty();
         let mut detached = FxHashSet::default();
         while let Some(id) = stack.pop() {
-            let children = self.child_nodes(id);
-            stack.extend(children);
+            if track_svg {
+                detached.insert(id);
+            }
+            let mut child = self.dom.links(id).and_then(|links| links.first_child());
+            while let Some(child_id) = child {
+                child = self
+                    .dom
+                    .links(child_id)
+                    .and_then(|links| links.next_sibling);
+                stack.push(child_id);
+            }
             self.take_pending_link(id);
             self.clear_loaded_link(id);
-            detached.insert(id);
-        }
-        let mut holds_svg = false;
-        for &id in &detached {
-            holds_svg |= self.dom.element(id).is_some_and(|el| el.ns.is_svg());
             self.remove_pending_image_node(id);
             self.images.remove(&id);
             self.image_node_urls.remove(&id);
@@ -2895,11 +3033,9 @@ impl WaveDoc {
             self.svgs.leave(id);
             self.svg_measurements.drop_svg(id);
         }
-        if holds_svg {
-            // The next flush drops the images without any. An SVG that moves is gone only until
-            // then, and must not load them again.
+        if track_svg {
             for image in self.svg_images.values_mut() {
-                image.refs.retain(|(root, _)| !detached.contains(root));
+                image.refs.retain(|(r, _)| !detached.contains(r));
             }
         }
     }

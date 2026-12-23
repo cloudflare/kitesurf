@@ -141,6 +141,7 @@ import {
   dropUnwrappedSubtrees,
   releaseAttr,
   stampOwnerDocument,
+  tryClearChildren,
 } from "../node-base.js";
 import type { DetachedDocument } from "../document.js";
 import type { HTMLFormElement } from "./forms/form.js";
@@ -2054,6 +2055,11 @@ class Element extends NodeBase implements Idl.Element {
   }
   __setInnerHTML(htmlText: string, scriptingOff = inScriptlessDocument(this)): void {
     maybeScheduleSlotchange(this._id);
+    if (htmlText.length === 0 && !isTemplateElement(this._id) && tryClearChildren(this, false)) {
+      bumpMutationSeq(undefined, true);
+      syncCheckedFromAttrs(this);
+      return;
+    }
     const parse = { html: htmlText, ...(scriptingOff && { scriptingOff }) };
     // Keep old child wrappers for childList records that expose them in removedNodes.
     if (isTemplateElement(this._id)) {

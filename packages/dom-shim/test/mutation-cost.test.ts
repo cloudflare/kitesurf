@@ -250,7 +250,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["replaceChildren() of rows that no script has seen", 4, (list) => () => list.replaceChildren()],
   [
     "replaceChildren() of rows that a script holds",
-    6,
+    1,
     (list) => {
       wrapRows(list);
       return () => list.replaceChildren();
@@ -258,7 +258,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ],
   [
     "emptying textContent of rows that a script holds",
-    4,
+    1,
     (list) => {
       wrapRows(list);
       return () => {
@@ -450,6 +450,27 @@ it.each(steps)("%s costs the same at any depth", (_name, run) => {
     return cost.calls;
   });
   expect(costs[1]).toBe(costs[0]);
+});
+
+it("empties wrapped rows in one core call", () => {
+  const empties: Array<(list: Element) => void> = [
+    (list) => {
+      list.textContent = "";
+    },
+    (list) => {
+      list.innerHTML = "";
+    },
+    (list) => {
+      list.replaceChildren();
+    },
+  ];
+  for (const empty of empties) {
+    const list = openList(1_000);
+    wrapRows(list);
+    cost = { calls: 0, ids: 0 };
+    empty(list);
+    expect(cost.calls).toBeLessThanOrEqual(1);
+  }
 });
 
 it("creates nodes with a single core call", () => {

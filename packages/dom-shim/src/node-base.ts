@@ -1015,6 +1015,39 @@ function dropUnseenChildren(parent: NodeBase): void {
   }
 }
 
+export function tryClearChildren(parent: NodeBase, forbidIframes: boolean): boolean {
+  const parentId = parent._id;
+  if (
+    parentId < 0 ||
+    parent.nodeType !== ELEMENT_NODE ||
+    hostIdToDoc.has(parentId) ||
+    mutationObserverCount() > 0 ||
+    ksInternals.cdpDomActive ||
+    hasLiveRanges() ||
+    hasNodeIterators() ||
+    ksInternals.queueDisconnected ||
+    nodeHandle(parent) !== dom
+  ) {
+    return false;
+  }
+  settleTemplateContent(parent);
+  const out = dom.clearChildren(parentId, true, forbidIframes, hasDemotedRoots());
+  if (out.length === 0) return false;
+  const flags = out[0];
+  const hasNames = (flags & HAS_NAMES) !== 0;
+  const inDetachedParent = (flags & INSERT_FLAG_IN_DETACHED_PARENT) !== 0;
+  for (let i = 1; i < out.length; i++) {
+    const cid = out[i];
+    if (!hasLiveWrapper(cid)) {
+      dropUnwrappedSubtree(cid);
+      continue;
+    }
+    if (inDetachedParent) afterRemoveNode(cid, true);
+    if (hasNames) syncNamedGlobals(cid);
+  }
+  return true;
+}
+
 function collectTextContent(rootId: number): string {
   let out = "";
   const stack = [rootId];
@@ -1669,6 +1702,17 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (this._info) this._info.nodeValue = text;
       return;
     }
+    if (tryClearChildren(this, false)) {
+      const text = String(value ?? "");
+      if (text.length > 0) {
+        const addedId = dom.createTextNode(text);
+        dom.appendChildNode(this._id, addedId);
+      }
+      maybeScheduleSlotchange(this._id);
+      bumpMutationSeq("text");
+      ksInternals.documentChildrenReplaced?.(this);
+      return;
+    }
     settleTemplateContent(this);
     queueDisconnectedChildren(this);
     const text = String(value ?? "");
@@ -1710,20 +1754,22 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     bumpMutationSeq("text");
     // A dropped child's names went with the drop; only the kept children are left to read.
     for (const cid of keptIds) syncNamedGlobals(cid);
-    for (const cid of removedIds) {
-      recordCdpMutation({
-        kind: "childNodeRemoved",
-        parentNodeId: this._id,
-        nodeId: cid,
-      });
-    }
-    if (addedId >= 0) {
-      recordCdpMutation({
-        kind: "childNodeInserted",
-        parentNodeId: this._id,
-        previousNodeId: 0,
-        nodeId: addedId,
-      });
+    if (ksInternals.cdpDomActive) {
+      for (const cid of removedIds) {
+        recordCdpMutation({
+          kind: "childNodeRemoved",
+          parentNodeId: this._id,
+          nodeId: cid,
+        });
+      }
+      if (addedId >= 0) {
+        recordCdpMutation({
+          kind: "childNodeInserted",
+          parentNodeId: this._id,
+          previousNodeId: 0,
+          nodeId: addedId,
+        });
+      }
     }
     if (observed && (existing.length > 0 || added.length > 0)) {
       recordChildListMutation(this, added, existing, null, null);
@@ -2383,6 +2429,13 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       assertNotAncestor(this, node, "replaceChildren");
       assertNotDocumentChild(node, "replaceChildren");
       if (!isDocument) assertDoctypeOnlyInDocument(this, node, "replaceChildren");
+    }
+    if (!isDocument && tryClearChildren(this, ksState().afterIframeRemove !== null)) {
+      maybeScheduleSlotchange(this._id);
+      bumpMutationSeq(undefined, true);
+      for (const c of converted) this.appendChild(c);
+      ksInternals.documentChildrenReplaced?.(this);
+      return;
     }
     const isObserved = mutationObserverCount() > 0;
     // Without a record to name them or a range to move, children that no script has seen can go at
