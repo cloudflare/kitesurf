@@ -96,7 +96,10 @@ pub(crate) use protocol::get_iterator;
 use protocol::{iterator_pair, returns_receiver};
 pub(crate) use protocol::protocol_step;
 mod resume;
-pub(crate) use resume::{abandon_generator, call_next, finish_generator, step_object_iter, yield_plain};
+pub(crate) use resume::{
+    ParkedGen, abandon_generator, call_next, finish_generator, spill_parked, step_object_iter,
+    yield_plain,
+};
 mod result;
 pub(crate) use result::{iter_result_shape, make_iter_result};
 
@@ -870,6 +873,7 @@ fn suspend_delegate(vm: &mut Vm, payload: u32, result: Value) -> Value {
 }
 
 pub(super) fn step_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, op: GenOp, sent: Value, guarded: bool) -> Result<Result<Value, Value>, JsError> {
+    if vm.parked_gen.is_some() { resume::spill_parked(vm); }
     let payload = vm.heap.header(gen_id).payload as u32;
     let (state, body, mut meta) = match vm.heap.generators.get_raw(payload) {
         Some(d) => (d.state, GenBody { closure: d.closure, argc: d.argc }, data_meta(d)),
@@ -940,6 +944,7 @@ pub(crate) fn generator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: 
     // The frame that calls this may have a guard for its own loop, which says nothing about the
     // stack that another generator needs.
     let outcome = (|| {
+        if vm.parked_gen.is_some() { resume::spill_parked(vm); }
         let gen_id = this.as_object().filter(|id| vm.heap.kind_of(*id) == ObjectKind::Generator).ok_or_else(|| type_error("Generator method called on incompatible receiver"))?;
         let payload = vm.heap.header(gen_id).payload as u32;
         if is_async_frame(vm, payload) { return Err(type_error("Generator method called on incompatible receiver")); }

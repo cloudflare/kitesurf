@@ -19,6 +19,10 @@ use crate::vm::{
     CallOutcome, NativeCallGuard, ReturnOutcome, VmRunGuard, exception, ic, sign_extend_24, upvalue,
 };
 
+mod parked;
+use parked::loop_consumer;
+pub(crate) use parked::{ParkedGen, spill_parked};
+
 /// What became of one step of a generator. `Item` has the value already, and without one the
 /// generator has ended.
 pub(super) enum Step {
@@ -45,20 +49,6 @@ const LOOP: Consumer = Consumer {
     flags: FRAME_FEEDS_LOOP,
     dest: 0,
 };
-
-#[inline(always)]
-fn loop_consumer(val_reg: u8, payload: u32) -> Consumer {
-    let delta = sign_extend_24(payload);
-    let dest = if delta > 0 && delta <= 255 {
-        u16::from(val_reg) | ((delta as u16) << 8)
-    } else {
-        0
-    };
-    Consumer {
-        flags: FRAME_FEEDS_LOOP,
-        dest,
-    }
-}
 
 #[inline(always)]
 fn feed_value(vm: &mut Vm, dest: u16, value: Value) {
@@ -185,7 +175,12 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
     let captured = data.has_upvalues();
     let closure = data.closure?;
     let (pc, argc, dest) = (data.pc, data.argc, data.reg as u8);
-    let base = vm.register_top() + 1;
+    let headroom = if consumer.flags & FRAME_FEEDS_LOOP != 0 {
+        parked::LOOP_HEADROOM
+    } else {
+        0
+    };
+    let base = vm.register_top() + 1 + headroom;
     let place = Place {
         pc,
         ret_dst: consumer.dest,
@@ -229,6 +224,9 @@ pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u
         && next_id.is_some()
         && next_id == vm.intrinsics.generator.next
     {
+        if parked::resume_parked(vm, id, arg0 as u8, payload, instr_pc) {
+            return 0;
+        }
         if let Some(caller) = vm.frames.last_mut() {
             caller.pc = instr_pc + 2;
         }
@@ -297,8 +295,14 @@ pub(crate) fn yield_plain(
     {
         return None;
     }
+    if vm.parked_gen.is_some() {
+        spill_parked(vm);
+    }
     let generator = vm.regs.get(base.wrapping_sub(1))?.as_object()?;
     let payload = vm.heap.kind_payload_of(generator).1;
+    if flags & FRAME_FEEDS_LOOP != 0 {
+        return parked::park_on_stack(vm, generator, payload, reg, instr_pc, value);
+    }
     let mut data = vm
         .heap
         .generators
@@ -601,6 +605,9 @@ pub(super) fn yield_value(
     reg: u16,
     instr_pc: u32,
 ) -> ExtOutcome {
+    if vm.parked_gen.is_some() {
+        spill_parked(vm);
+    }
     store(vm, frame, instr_pc + 2, reg, None);
     let consumer = park(vm, frame);
     deliver(vm, consumer, value, false)
@@ -616,6 +623,9 @@ pub(super) fn yield_from(
     reg: u16,
     instr_pc: u32,
 ) -> ExtOutcome {
+    if vm.parked_gen.is_some() {
+        spill_parked(vm);
+    }
     let array = source
         .as_object()
         .is_some_and(|id| builtin::is_plain_array(vm, id));
@@ -789,6 +799,9 @@ fn step(
     sent: Value,
     consumer: Consumer,
 ) -> Result<Step, JsError> {
+    if vm.parked_gen.is_some() {
+        spill_parked(vm);
+    }
     let delegate = match begin(vm, generator, sent, consumer)? {
         ControlFlow::Break(step) => return Ok(step),
         ControlFlow::Continue(delegate) => delegate,
@@ -826,6 +839,9 @@ pub(crate) fn call_next(
     argc: u8,
     resume_pc: u32,
 ) -> Option<CallOutcome> {
+    if vm.parked_gen.is_some() {
+        spill_parked(vm);
+    }
     let generator = vm.regs.get(window + 1)?.as_object()?;
     let argument = vm.regs.get(window + 2).filter(|_| argc > 0);
     let sent = argument.copied().unwrap_or_default();

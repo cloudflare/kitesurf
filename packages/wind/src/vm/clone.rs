@@ -31,6 +31,8 @@ impl Clone for Vm {
             intact_promise_protocol: self.intact_promise_protocol,
             array_iteration: self.array_iteration,
             regs: self.regs.clone(),
+            regs_limit: self.regs_limit,
+            parked_gen: self.parked_gen,
             frames: self.frames.clone(),
             cold_frames: self.cold_frames.clone(),
             handle_stack: self.handle_stack.clone(),

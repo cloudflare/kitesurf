@@ -216,7 +216,7 @@ fn make_room(vm: &mut Vm, end: usize) {
     // What such a collection freed must be gone before anything gets registers again.
     #[cfg(feature = "gc_zeal")]
     vm.drop_unused_registers();
-    if end > vm.regs.len() {
+    if end > vm.regs_limit {
         grow(vm, end);
     }
 }
@@ -224,7 +224,11 @@ fn make_room(vm: &mut Vm, end: usize) {
 #[cold]
 #[inline(never)]
 fn grow(vm: &mut Vm, end: usize) {
-    vm.regs.resize(end + ROOM, Value::UNDEFINED);
+    super::super::iter::spill_parked(vm);
+    if end > vm.regs.len() {
+        vm.regs.resize(end + ROOM, Value::UNDEFINED);
+    }
+    vm.regs_limit = vm.regs.len();
 }
 
 /// A stub has parameters but no registers for them, so they can lie outside of the stack. Its
@@ -352,8 +356,10 @@ impl Vm {
     /// Forgets what is above the registers of all running functions. Every collection must do
     /// this before it frees anything, because the next call starts with whatever is there.
     pub fn drop_unused_registers(&mut self) {
+        super::super::iter::spill_parked(self);
         let live = self.live_registers().len();
         self.regs.truncate(live);
+        self.regs_limit = self.regs.len();
     }
 
     /// Clears the registers of the running function that got no argument. A function that suspends

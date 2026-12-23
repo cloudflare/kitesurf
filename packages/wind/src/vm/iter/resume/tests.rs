@@ -2,7 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::compiler::evict_chunk;
 use crate::counters::{Event, total};
+use crate::error::JsError;
+use crate::host::{CodeStore, HostHooks};
+use crate::value::Value;
+use crate::vm::Vm;
 use crate::{DefaultHost, Engine, eval_fresh};
 
 fn check(cases: &[(&str, &str)]) {
@@ -574,6 +579,7 @@ fn endless_generators_run_out_of_steps() {
         assert!(error.message.contains("iteration loops"), "{error}");
         let vm = &mut engine.realm_mut().vm;
         assert_eq!((vm.frames.len(), vm.handle_stack.len()), (0, 0), "{source}");
+        assert!(vm.parked_gen.is_none(), "{source}");
         vm.reset_fuel(u64::MAX);
         let again = engine.eval_script("[...(function* () { yield 1; yield 2 })()].join()");
         assert_eq!(again.expect("again"), "1,2");
@@ -779,4 +785,191 @@ fn young_collections_after_generator_yield() {
             run_young_yield_case(name, make, read, mode, expected);
         }
     }
+}
+
+fn register_native(engine: &mut Engine, name: &str, function: crate::vm::NativeFnPtr) {
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern(name);
+    let value = vm.register_native(atom, function);
+    vm.declare_global(atom, value, true);
+}
+
+macro_rules! gc_native {
+    ($name:ident, $method:ident) => {
+        fn $name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            _: Value,
+            _: &[Value],
+        ) -> Result<Value, JsError> {
+            vm.$method(host);
+            assert_eq!(vm.heap.miscounted(), []);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+gc_native!(full_gc, collect_garbage);
+gc_native!(young_gc, collect_young);
+
+struct LostStore;
+
+impl CodeStore for LostStore {
+    fn min_bytes(&self) -> usize {
+        0
+    }
+
+    fn put(&self, _: &[u8]) -> Option<u32> {
+        Some(1)
+    }
+
+    fn read(&self, _: u32, _: usize, _: usize, _: &mut Vec<u8>) -> bool {
+        false
+    }
+
+    fn release(&self, _: u32, _: usize) {}
+}
+
+fn evict_native(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let closure = args[0].as_object().expect("closure");
+    let payload = vm.heap.header(closure).payload as u32;
+    let chunk = vm
+        .heap
+        .closures
+        .get_raw(payload)
+        .expect("data")
+        .chunk
+        .expect("chunk");
+    let evicted = evict_chunk(&mut vm.chunks, &vm.frames, chunk, &LostStore)?;
+    assert!(evicted);
+    Ok(Value::UNDEFINED)
+}
+
+#[test]
+fn parked_for_of_generator_with_callbacks_spills_and_reentry() {
+    check(&[
+        (
+            "(() => { function* g(n) { for (let i = 0; i < n; i++) yield i; } const small = (x) => x * 2; const deep = (k) => (k <= 0 ? 1 : 1 + deep(k - 1)); let s1 = 0, s2 = 0; for (const v of g(10)) s1 += small(v); for (const v of g(6)) s2 += v + (v === 3 ? deep(20) : 0); return s1 + '|' + s2; })()",
+            "90|36",
+        ),
+        (
+            "(() => { const log = []; function* range(n) { try { for (let i = 0; i < n; i++) yield i; } finally { log.push('r'); } } function* evens(it) { try { for (const v of it) if (v % 2 === 0) yield v; } finally { log.push('e'); } } const out = []; for (const v of evens(range(10))) { out.push(v); if (v === 4) break; } const g = range(5); g.return = undefined; const part = []; const take2 = (it) => { for (const v of it) { part.push(v); if (v === 1) return; } }; take2(g); part.push(g.next().value); return [out.join(','), part.join(','), log.join(',')].join('|'); })()",
+            "0,2,4|0,1,2|r,e",
+        ),
+        (
+            "(() => { function* g(n) { try { for (let i = 0; i < n; i++) yield i; } catch (e) { yield 'c:' + e; } } const it1 = g(6), a = []; for (const v of it1) { a.push(v); if (v === 1) a.push('n:' + it1.next().value); } const it2 = g(6), b = []; for (const v of it2) { b.push(v); if (v === 1) b.push('t:' + it2.throw('x').value); } const it3 = g(6), c = []; const step = (it) => { for (const v of it) { c.push('s:' + v); break; } }; it3.return = undefined; for (const v of it3) { c.push(v); if (v === 1) step(it3); } return [a.join(','), b.join(','), c.join(',')].join('|'); })()",
+            "0,1,n:2,3,4,5|0,1,t:c:x|0,1,s:2,3,4,5",
+        ),
+    ]);
+}
+
+#[test]
+fn parked_for_of_generator_survives_young_and_full_gc() {
+    let mut engine = Engine::new().expect("engine");
+    register_native(&mut engine, "gcFull", full_gc);
+    register_native(&mut engine, "gcYoung", young_gc);
+    let source = r#"
+        var seq = 0, out = [], step = 0, junk = [];
+        const churn = () => { const kept = []; for (let i = 0; i < 24; i++) kept.push({ i }, 'junk' + i, () => i); junk = kept; };
+        function* g() {
+            yield 0; yield 0;
+            const o = { k: 7 }, s = 's' + (++seq), f = () => 9;
+            yield 1; yield 1; yield 2; yield 2; yield 3; yield 3;
+            out.push([o.k, s, f()].join(':'));
+        }
+        for (const v of g()) {
+            out.push(v); step++;
+            if (step === 2) gcFull();
+            if (step === 3) { gcYoung(); churn(); gcYoung(); }
+        }
+        out.join(',');
+    "#;
+    assert_eq!(
+        engine.eval_script(source).expect(source),
+        "0,0,1,1,2,2,3,3,7:s1:9"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[test]
+fn parked_for_of_generator_handles_chunk_eviction() {
+    let mut engine = Engine::new().expect("engine");
+    register_native(&mut engine, "evict", evict_native);
+    let source =
+        "function* g() { yield 1; yield 2; } for (const v of g()) { if (v === 1) evict(g); }";
+    let error = engine.eval_script(source).expect_err("evicted");
+    assert_eq!(error.message, "chunk is not resident");
+    let vm = &engine.realm().vm;
+    assert!(vm.frames.is_empty());
+    assert!(vm.parked_gen.is_none());
+}
+
+fn check_clean(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let mut engine = Engine::new().expect("engine");
+        let actual = engine
+            .eval_script(source)
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(actual, *expected, "{source}");
+        assert!(engine.realm().vm.parked_gen.is_none(), "{source}");
+    }
+}
+
+fn check_async_clean(cases: &[(&str, &str)]) {
+    for (source, expected) in cases {
+        let mut engine = Engine::new().expect("engine");
+        assert_eq!(engine.eval_script(source).expect(source), "0");
+        let actual = engine.eval_script("out.join(',')").expect(source);
+        assert_eq!(actual, *expected, "{source}");
+        assert!(engine.realm().vm.parked_gen.is_none(), "{source}");
+    }
+}
+
+#[test]
+fn parked_generator_unwinds_suspends_and_aborts() {
+    check_clean(&[
+        (
+            r#"var it, log = []; function* g() { try { yield 1; yield 2; } finally { log.push('f'); } }
+            function outer(cb) { const keep = { a: 7 }; it = g(); try { for (const v of it) cb(v); }
+            catch (e) { log.push('c:' + e + ':' + keep.a); } const r = it.next(); return [log.join(','), r.value, r.done, keep.a].join('|'); }
+            outer((v) => { if (v === 1) throw 'boom'; });"#,
+            "f,c:boom:7||true|7",
+        ),
+        (
+            r#"var it, log = []; function* g() { try { yield 1; yield 2; yield 3; } finally { log.push('f'); } }
+            function outer() { const keep = { a: 7 }; it = g(); it.return = undefined;
+            try { for (const v of it) { log.push(v); if (v === 1) throw 'boom'; } }
+            catch (e) { log.push('c:' + e + ':' + keep.a); } const r = it.next(); return [log.join(','), r.value, r.done, keep.a].join('|'); }
+            outer();"#,
+            "1,c:boom:7|2|false|7",
+        ),
+    ]);
+    check_async_clean(&[
+        (
+            r#"var out = []; async function run(name) { function* g() { for (let i = 0; i < 3; i++) yield i; }
+            for (const v of g()) { out.push(name + v); await null; } out.push(name + 'done'); }
+            Promise.all([run('a'), run('b')]).then(() => out.push('all')); 0"#,
+            "a0,b0,a1,b1,a2,b2,adone,bdone,all",
+        ),
+        (
+            r#"var out = []; async function* ag(name) { function* g() { yield 1; yield 2; }
+            for (const v of g()) { out.push(name + v); yield v; } }
+            const ax = ag('x'), ay = ag('y'); (async () => {
+            out.push((await ax.next()).value); out.push((await ay.next()).value);
+            out.push((await ax.next()).value); out.push((await ay.next()).value);
+            out.push((await ax.next()).done); out.push((await ay.next()).done); out.push('done'); })(); 0"#,
+            "x1,1,y1,1,x2,2,y2,2,true,true,done",
+        ),
+    ]);
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("for (const v of (function* () { yield 1; yield 2 })()) throw 'stop'")
+        .expect_err("abort");
+    let vm = &mut engine.realm_mut().vm;
+    assert!(vm.frames.is_empty() && vm.parked_gen.is_none());
+    assert_eq!(engine.eval_script("1 + 2").expect("recovers"), "3");
 }

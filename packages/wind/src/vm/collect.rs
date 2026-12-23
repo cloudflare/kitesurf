@@ -6,7 +6,7 @@
 //! collection, because they rely on dead host objects and weak references to be noticed.
 
 use super::Vm;
-use super::frame::{MAX_CALL_DEPTH, PendingCompletion};
+use super::frame::{FRAME_IS_GENERATOR, MAX_CALL_DEPTH, PendingCompletion};
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -87,11 +87,22 @@ impl Vm {
     }
 
     pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
-        for &value in self.live_registers() {
-            visit(value);
-        }
         for frame in &self.frames {
+            let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
+            let start = (frame.reg_base as usize).saturating_sub(gen_slot);
+            let end = (frame.reg_end as usize).min(self.regs.len());
+            for &value in self.regs.get(start..end).unwrap_or(&[]) {
+                visit(value);
+            }
             visit(Value::from_object(frame.closure));
+        }
+        if let Some(parked) = self.parked_gen {
+            let start = (parked.frame.reg_base as usize).saturating_sub(1);
+            let end = (parked.frame.reg_end as usize).min(self.regs.len());
+            for &value in self.regs.get(start..end).unwrap_or(&[]) {
+                visit(value);
+            }
+            visit(Value::from_object(parked.frame.closure));
         }
         for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);
