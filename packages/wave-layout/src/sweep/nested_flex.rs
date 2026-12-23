@@ -13,9 +13,9 @@ use crate::fc::flex::helpers::{
 use crate::fc::flex::Cfg;
 use crate::fc::replaced_oof::fills_available;
 use crate::fc::LayoutCtx;
-use crate::geometry::{Direction, PhysicalSize};
+use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap, LengthPctAuto};
-use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch};
+use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch, Space};
 
 impl Child<'_> {
     fn info(&self, boxes: &BoxTree) -> ItemInfo {
@@ -34,7 +34,7 @@ pub(in crate::sweep) struct Answers<'a, 'b> {
     pub ctx: &'a mut LayoutCtx<'b>,
     pub store: &'a mut WidthStore,
     pub children: &'a [Child<'a>],
-    pub cfg: Cfg<'a>,
+    pub cfg: &'a Cfg<'a>,
     pub intrinsic: usize,
     pub at: usize,
 }
@@ -61,14 +61,14 @@ impl ItemSizes for Answers<'_, '_> {
     }
 
     fn notices_height(&mut self, item: usize, given: bool) -> bool {
-        notices_height(self.ctx, &self.cfg, self.children[item].id, given)
+        notices_height(self.ctx, self.cfg, self.children[item].id, given)
     }
 }
 
 impl Answers<'_, '_> {
     fn measure_space(&self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> ConstraintSpace {
         let child = &self.children[item];
-        let mut space = measure_space_cfg(&self.cfg);
+        let mut space = measure_space_cfg(self.cfg);
         if is_oof(child.style) {
             return space;
         }
@@ -127,14 +127,14 @@ impl Answers<'_, '_> {
         let child = &self.children[item];
         let mut space = item_child_space(
             self.ctx,
-            &self.cfg,
+            self.cfg,
             child.id,
             inline,
             block.unwrap_or(0.0),
             block.is_some(),
         );
         if is_oof(child.style) {
-            space = child_space(&self.cfg, inline, 0.0, false);
+            space = child_space(self.cfg, inline, 0.0, false);
         } else if self.cfg.is_row {
             if block.is_none()
                 && (is_table(child.node.kind)
@@ -201,26 +201,73 @@ pub(in crate::sweep) fn config<'a>(
     }
 }
 
-struct Flex<'s, 'i, 'a, 'r> {
+struct Flex<'s, 'i, 'a, 'r, 'c> {
     items: &'s mut Items<'i, 'a, 'r>,
-    container: &'s Container<'a>,
+    cfg: &'s Cfg<'c>,
+    spaces: &'s mut Vec<Space>,
 }
 
-impl Flex<'_, '_, '_, '_> {
+impl Flex<'_, '_, '_, '_, '_> {
     fn ask<T>(&mut self, f: impl FnOnce(&mut Answers<'_, '_>) -> T) -> T {
         let (mut ctx, store) = self.items.sweep.context_and_store();
         f(&mut Answers {
             ctx: &mut ctx,
             store,
             children: self.items.children,
-            cfg: config(self.container, self.items.space),
+            cfg: self.cfg,
             intrinsic: 0,
             at: 0,
         })
     }
+
+    fn place(
+        &mut self,
+        i: usize,
+        inline: f32,
+        block: Option<f32>,
+        rect: PhysicalRect,
+        margins: Option<PhysicalEdges>,
+    ) -> Option<bool> {
+        let space = cached_space(self.items, self.cfg, self.spaces, i, inline, block);
+        self.items.place(i, inline, block, space, rect, margins)
+    }
 }
 
-impl ItemSizes for Flex<'_, '_, '_, '_> {
+/// The item's space for `(inline, block)`, rebuilt only when it differs from the last ask.
+fn cached_space<'s>(
+    items: &mut Items<'_, '_, '_>,
+    cfg: &Cfg<'_>,
+    spaces: &'s mut Vec<Space>,
+    item: usize,
+    inline: f32,
+    block: Option<f32>,
+) -> &'s ConstraintSpace {
+    if spaces.len() <= item {
+        spaces.resize_with(item + 1, || Space {
+            inline: f32::NAN,
+            block: None,
+            space: cfg.space.clone(),
+        });
+    }
+    let slot = &mut spaces[item];
+    if slot.inline != inline || slot.block != block {
+        let (mut ctx, store) = items.sweep.context_and_store();
+        let mut answers = Answers {
+            ctx: &mut ctx,
+            store,
+            children: items.children,
+            cfg,
+            intrinsic: 0,
+            at: 0,
+        };
+        slot.space = answers.item_space(item, inline, block);
+        slot.inline = inline;
+        slot.block = block;
+    }
+    &spaces[item].space
+}
+
+impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
     fn style(&self, item: usize) -> &BoxStyle {
         self.items.children[item].style
     }
@@ -255,8 +302,8 @@ impl ItemSizes for Flex<'_, '_, '_, '_> {
             sweep.tally_old("item", id, || "outOfFlow".to_string());
             return self.ask(|a| a.at(item, inline, block));
         }
-        let space = self.ask(|a| a.item_space(item, inline, block));
-        self.items.answer(item, inline, block, &space, false).size
+        let space = cached_space(self.items, self.cfg, self.spaces, item, inline, block);
+        self.items.answer(item, inline, block, space, false).size
     }
 }
 
@@ -288,20 +335,30 @@ impl Adapter for Scratch {
             cross_reverse: style.flex_wrap == FlexWrap::WrapReverse,
         };
         let count = items.children.len();
-        let mut flex = Flex {
-            items,
-            container: &container,
-        };
-        let size = container.layout(count, &mut flex, self).ok()?;
-        for (i, &rect) in self.rects.iter().enumerate() {
-            let (inline, block) = self.constraint(&container, i);
-            let space = flex.ask(|a| a.item_space(i, inline, block));
-            let margins = self.margins.get(i).copied();
-            if !flex.items.place(i, inline, block, &space, rect, margins)? {
-                break;
-            }
+        let space = items.space;
+        let cfg = config(&container, space);
+        let mut spaces = std::mem::take(&mut self.spaces);
+        for slot in &mut spaces {
+            slot.inline = f32::NAN;
         }
-        Some(size)
+        let result = (|| {
+            let mut flex = Flex {
+                items,
+                cfg: &cfg,
+                spaces: &mut spaces,
+            };
+            let size = container.layout(count, &mut flex, self).ok()?;
+            for (i, &rect) in self.rects.iter().enumerate() {
+                let (inline, block) = self.constraint(&container, i);
+                let margins = self.margins.get(i).copied();
+                if !flex.place(i, inline, block, rect, margins)? {
+                    break;
+                }
+            }
+            Some(size)
+        })();
+        self.spaces = spaces;
+        result
     }
 
     fn positioned(&self, items: &mut Items<'_, '_, '_>) {

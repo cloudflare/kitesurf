@@ -4,7 +4,7 @@
 
 //! Flex geometry in order-modified document order. Only the caller knows what an item contains.
 
-use crate::context::OofStaticPosition;
+use crate::context::{ConstraintSpace, OofStaticPosition};
 use crate::fc::flex::helpers::{
     justify, logical_f32, align_lines, align_offset, aligns_by_baseline, aligns_safely,
     assign_column_offsets, box_border_size, build_lines, clamp_size, effective_align, flex_line,
@@ -75,6 +75,13 @@ pub(super) struct Container<'a> {
     pub cross_reverse: bool,
 }
 
+/// The last space asked for one item of a flex container.
+pub(super) struct Space {
+    pub inline: f32,
+    pub block: Option<f32>,
+    pub space: ConstraintSpace,
+}
+
 #[derive(Default)]
 pub(super) struct Scratch {
     items: Vec<Item>,
@@ -83,6 +90,7 @@ pub(super) struct Scratch {
     pub rects: Vec<PhysicalRect>,
     pub margins: Vec<PhysicalEdges>,
     pub positioned: Vec<OofStaticPosition>,
+    pub spaces: Vec<Space>,
 }
 
 impl Scratch {
@@ -542,6 +550,7 @@ impl Container<'_> {
             rects,
             margins,
             positioned,
+            spaces: _,
         } = scratch;
         positioned.clear();
         items.clear();
