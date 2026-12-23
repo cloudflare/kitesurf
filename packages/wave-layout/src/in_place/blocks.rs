@@ -11,7 +11,7 @@ use wave_text::TextContext;
 use super::waiting::Lifted;
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, MarginStrut};
-use crate::fc::block_flow::{BlockFlow, FlowStart, InPlace, KEPT_FLAGS, KNOWN_FLAGS};
+use crate::fc::block_flow::{BlockFlow, FlowStart, FreshRun, InPlace, KEPT_FLAGS, KNOWN_FLAGS};
 use crate::fc::replaced_oof::PlacedOof;
 use crate::fc::waiting::LinkOrder;
 use crate::fc::{LayoutCtx, CACHE_FLAG_SOLID};
@@ -315,12 +315,22 @@ impl LayoutEngine {
             LinkOrder::ByTree
         };
         let block = self.fragments.get(id)?.box_id;
+        let mut in_flow = content
+            .added
+            .iter()
+            .copied()
+            .filter(|&id| !self.is_waiting_box(id));
+        let fresh = FreshRun::new(
+            in_flow
+                .next()
+                .map(|first| (first, in_flow.next_back().unwrap_or(first))),
+        );
         let in_place = InPlace {
             block,
             fragment: id,
             start,
             is_resumed,
-            fresh: content.added.clone(),
+            fresh,
             flags: entry.flags & KEPT_FLAGS,
             needs_pass: false,
             first_moved: self.first_moved(block, content),
