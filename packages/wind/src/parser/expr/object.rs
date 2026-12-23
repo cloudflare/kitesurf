@@ -26,38 +26,92 @@ pub(crate) struct ParsedKey {
     pub(crate) shorthand: Option<ShorthandInfo>,
 }
 
-fn is_property_key_start(kind: TokenKind) -> bool {
-    matches!(
-        kind,
+/// The modifiers found before a property or class element key.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MethodModifiers {
+    pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
+    pub(crate) accessor: Option<MethodKind>,
+}
+
+impl MethodModifiers {
+    pub(crate) fn has(self) -> bool {
+        self.is_async || self.is_generator || self.accessor.is_some()
+    }
+}
+
+pub(crate) fn method_arity(kind: MethodKind) -> ParamArity {
+    match kind {
+        MethodKind::Get => ParamArity::Zero,
+        MethodKind::Set => ParamArity::One,
+        _ => ParamArity::Any,
+    }
+}
+
+pub(crate) fn is_property_key_start(kind: TokenKind, allow_private: bool) -> bool {
+    match kind {
         TokenKind::Ident { .. }
-            | TokenKind::Keyword(_)
-            | TokenKind::String
-            | TokenKind::Number { .. }
-            | TokenKind::BigInt
-            | TokenKind::Punct(Punct::LBracket)
-    )
+        | TokenKind::Keyword(_)
+        | TokenKind::String
+        | TokenKind::Number { .. }
+        | TokenKind::BigInt
+        | TokenKind::Punct(Punct::LBracket) => true,
+        TokenKind::PrivateIdent { .. } => allow_private,
+        _ => false,
+    }
 }
 
 impl Parser<'_> {
+    /// Parses the `async`, `get`, `set` and `*` modifiers before a method or field key.
+    pub(crate) fn parse_method_modifiers(
+        &mut self,
+        allow_private: bool,
+    ) -> Result<MethodModifiers, JsError> {
+        let mut modifiers = MethodModifiers::default();
+        if self.at_contextual("async") {
+            let next = self.peek()?;
+            if !next.line_terminator_before
+                && (is_property_key_start(next.kind, allow_private)
+                    || matches!(next.kind, TokenKind::Punct(Punct::Star)))
+            {
+                self.bump()?;
+                modifiers.is_async = true;
+                if self.at_punct(Punct::Star) {
+                    self.bump()?;
+                    modifiers.is_generator = true;
+                }
+            }
+        }
+        if !modifiers.has() && (self.at_contextual("get") || self.at_contextual("set")) {
+            let next = self.peek()?;
+            if is_property_key_start(next.kind, allow_private) {
+                let kind = if self.at_contextual("get") {
+                    MethodKind::Get
+                } else {
+                    MethodKind::Set
+                };
+                self.bump()?;
+                modifiers.accessor = Some(kind);
+            }
+        }
+        if !modifiers.has() && self.at_punct(Punct::Star) {
+            self.bump()?;
+            modifiers.is_generator = true;
+        }
+        Ok(modifiers)
+    }
+
     pub(crate) fn parse_prop_key(&mut self) -> Result<ParsedKey, JsError> {
         let token = self.cur;
-        match token.kind {
+        let mut shorthand = None;
+        let key = match token.kind {
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump()?;
                 let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
                 let _ = self.expect_punct(Punct::RBracket)?;
-                Ok(ParsedKey {
-                    key: PropKey::Computed(inner),
-                    shorthand: None,
-                })
+                PropKey::Computed(inner)
             }
-            TokenKind::String => {
-                let (id, _) = self.parse_string_token()?;
-                Ok(ParsedKey {
-                    key: PropKey::String(id),
-                    shorthand: None,
-                })
-            }
+            TokenKind::String => PropKey::String(self.parse_string_token()?.0),
             TokenKind::BigInt => {
                 let span = self.bump()?;
                 let digits = self.slice(span).trim_end_matches('n').replace('_', "");
@@ -70,49 +124,33 @@ impl Parser<'_> {
                 } else {
                     digits
                 };
-                Ok(ParsedKey {
-                    key: PropKey::String(self.arena.intern_str(&name)),
-                    shorthand: None,
-                })
+                PropKey::String(self.arena.intern_str(&name))
             }
             TokenKind::Number {
                 value,
                 legacy_octal,
             } => {
-                if legacy_octal && self.strict {
-                    return Err(JsError::syntax(
-                        "Octal literals are not allowed in strict mode.",
-                        token.span,
-                    ));
-                }
+                self.reject_legacy_octal(legacy_octal, token.span)?;
                 self.bump()?;
-                Ok(ParsedKey {
-                    key: PropKey::Number(value),
-                    shorthand: None,
-                })
+                PropKey::Number(value)
             }
             TokenKind::Ident { has_escape } => {
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
-                Ok(ParsedKey {
-                    key: PropKey::Ident(atom),
-                    shorthand: Some(ShorthandInfo {
-                        atom,
-                        span: token.span,
-                        has_escape,
-                    }),
-                })
+                shorthand = Some(ShorthandInfo {
+                    atom,
+                    span: token.span,
+                    has_escape,
+                });
+                PropKey::Ident(atom)
             }
             TokenKind::Keyword(_) => {
                 self.bump()?;
-                let atom = self.atoms.intern(self.slice(token.span));
-                Ok(ParsedKey {
-                    key: PropKey::Ident(atom),
-                    shorthand: None,
-                })
+                PropKey::Ident(self.atoms.intern(self.slice(token.span)))
             }
-            _ => Err(self.unexpected_token(token)),
-        }
+            _ => return Err(self.unexpected_token(token)),
+        };
+        Ok(ParsedKey { key, shorthand })
     }
 
     pub(crate) fn parse_object_literal(&mut self) -> Result<ExprId, JsError> {
@@ -143,63 +181,21 @@ impl Parser<'_> {
             let arg = self.parse_assignment_expression()?;
             return Ok(self.arena.push_prop(PropAst::Spread { arg }));
         }
-        let mut is_async = false;
-        let mut is_generator = false;
-        let mut accessor: Option<MethodKind> = None;
-        if self.at_contextual("async") {
-            let next = self.peek()?;
-            if !next.line_terminator_before
-                && (is_property_key_start(next.kind)
-                    || matches!(next.kind, TokenKind::Punct(Punct::Star)))
-            {
-                self.bump()?;
-                is_async = true;
-                if self.at_punct(Punct::Star) {
-                    self.bump()?;
-                    is_generator = true;
-                }
-            }
-        }
-        if !is_async
-            && !is_generator
-            && accessor.is_none()
-            && (self.at_contextual("get") || self.at_contextual("set"))
-        {
-            let next = self.peek()?;
-            if is_property_key_start(next.kind) {
-                let kind = if self.at_contextual("get") {
-                    MethodKind::Get
-                } else {
-                    MethodKind::Set
-                };
-                self.bump()?;
-                accessor = Some(kind);
-            }
-        }
-        if !is_async && !is_generator && accessor.is_none() && self.at_punct(Punct::Star) {
-            self.bump()?;
-            is_generator = true;
-        }
+        let modifiers = self.parse_method_modifiers(false)?;
         let parsed = self.parse_prop_key()?;
-        let has_modifiers = is_async || is_generator || accessor.is_some();
-        if has_modifiers || self.at_punct(Punct::LParen) {
+        if modifiers.has() || self.at_punct(Punct::LParen) {
             if !self.at_punct(Punct::LParen) {
                 return Err(self.unexpected());
             }
-            let kind = accessor.unwrap_or(MethodKind::Method);
-            let arity = match kind {
-                MethodKind::Get => ParamArity::Zero,
-                MethodKind::Set => ParamArity::One,
-                _ => ParamArity::Any,
-            };
+            let kind = modifiers.accessor.unwrap_or(MethodKind::Method);
             let func = self.parse_method_function(MethodOptions {
                 start: prop_start,
-                is_async,
-                is_generator,
+                is_async: modifiers.is_async,
+                is_generator: modifiers.is_generator,
                 allow_super: true,
                 allow_super_call: false,
                 strict_override: None,
-                arity,
+                arity: method_arity(kind),
             })?;
             return Ok(self.arena.push_prop(PropAst::Method {
                 key: parsed.key,

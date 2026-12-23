@@ -9,7 +9,9 @@ use smallvec::SmallVec;
 
 use super::{ScopeKind, Validator, check_scope_list};
 use crate::parser::PError as JsError;
-use crate::parser::ast::{ClassElementAst, FunctionAst, Range, Stmt, StmtId, StmtKind};
+use crate::parser::ast::{
+    ClassElementAst, ForHead, ForInit, FunctionAst, Range, Stmt, StmtId, StmtKind,
+};
 
 impl Validator<'_> {
     pub(super) fn check_lists(&self) -> Result<(), JsError> {
@@ -46,9 +48,17 @@ impl Validator<'_> {
     fn check_statement_scope(&self, stmt: &Stmt) -> Result<(), JsError> {
         match &stmt.kind {
             StmtKind::Block { body } => self.check_block_scope(self.arena.stmt_items(*body)),
-            StmtKind::For { init, body, .. } => self.check_for_lexical_conflicts(init, *body),
+            StmtKind::For { init, body, .. } => {
+                if let ForInit::Var(kind, decls) = init {
+                    self.check_head_conflicts(*kind, *decls, *body)?;
+                }
+                Ok(())
+            }
             StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-                self.check_for_head_conflicts(left, *body)
+                if let ForHead::Var(kind, decls) = left {
+                    self.check_head_conflicts(*kind, *decls, *body)?;
+                }
+                Ok(())
             }
             StmtKind::Switch { cases, .. } => {
                 let mut all: SmallVec<[StmtId; 16]> = SmallVec::new();

@@ -7,7 +7,7 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{ExprId, ExprKind, MemberProp, Range};
-use super::super::lexer::{Kw, Punct, TokenKind};
+use super::super::lexer::{Punct, TokenKind};
 use super::super::Parser;
 use crate::parser::PError as JsError;
 use crate::error::Span;
@@ -15,12 +15,18 @@ use crate::error::Span;
 impl Parser<'_> {
     pub(crate) fn parse_lhs_expression(&mut self) -> Result<ExprId, JsError> {
         let base = self.parse_primary_expression()?;
+        self.parse_member_chain(base, false)
+    }
+
+    /// Parses member accesses, calls and tagged templates after a primary expression. A `new`
+    /// callee stops at `(` and rejects optional chains.
+    fn parse_member_chain(&mut self, base: ExprId, for_new: bool) -> Result<ExprId, JsError> {
         let base_is_super = matches!(self.arena.expr(base).kind, ExprKind::Super);
         let mut expr = base;
         // The compiler enters optional-chain mode from the outer node's flag,
         // so continuations after `?.` must carry it too.
         let mut had_optional = false;
-        let mut super_access = !base_is_super;
+        let mut super_access = for_new || !base_is_super;
         loop {
             match self.cur.kind {
                 TokenKind::Punct(Punct::Dot) => {
@@ -36,7 +42,7 @@ impl Parser<'_> {
                     expr = self.make_member(expr, MemberProp::Expr(index), false, end);
                     super_access = true;
                 }
-                TokenKind::Punct(Punct::LParen) => {
+                TokenKind::Punct(Punct::LParen) if !for_new => {
                     let is_super_call = matches!(self.arena.expr(expr).kind, ExprKind::Super);
                     if is_super_call && !self.ctx.allow_super_call {
                         return Err(JsError::syntax(
@@ -52,6 +58,12 @@ impl Parser<'_> {
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
+                    if for_new {
+                        return Err(JsError::syntax(
+                            "Invalid optional chain from new expression",
+                            self.cur.span,
+                        ));
+                    }
                     if matches!(self.arena.expr(expr).kind, ExprKind::Super) {
                         return Err(JsError::syntax(
                             "Invalid optional chain from super expression",
@@ -121,12 +133,7 @@ impl Parser<'_> {
                 self.has_private = true;
                 self.check_expressions = true;
                 self.bump()?;
-                let inner_span = Span::new(token.span.start + 1, token.span.end);
-                let atom = if has_escape {
-                    self.intern_ident_span(inner_span, true)?
-                } else {
-                    self.atoms.intern(self.slice(inner_span))
-                };
+                let atom = self.intern_private_name(token, has_escape)?;
                 Ok((MemberProp::Private(atom), token.span.end))
             }
             TokenKind::Ident { has_escape } => {
@@ -164,10 +171,7 @@ impl Parser<'_> {
     /// Drops the parentheses of `(o.m)`, which change nothing for a call, so that the compiler
     /// sees a method call. They stay around an optional chain, because they end it.
     fn method_callee(&self, callee: ExprId) -> ExprId {
-        let mut inner = callee;
-        while let ExprKind::Paren { inner: next } = self.arena.expr(inner).kind {
-            inner = next;
-        }
+        let inner = self.unwrap_parens(callee);
         if inner == callee || !matches!(self.arena.expr(inner).kind, ExprKind::Member { .. }) {
             return callee;
         }
@@ -185,10 +189,7 @@ impl Parser<'_> {
     }
 
     fn make_call(&mut self, callee: ExprId, args: Range, optional: bool, end: u32) -> ExprId {
-        let mut name = callee;
-        while let ExprKind::Paren { inner } = self.arena.expr(name).kind {
-            name = inner;
-        }
+        let name = self.unwrap_parens(callee);
         if let ExprKind::Identifier(atom) = self.arena.expr(name).kind
             && self.atom_is(atom, "eval")
         {
@@ -255,7 +256,8 @@ impl Parser<'_> {
             self.bump()?;
             return self.finish_new_target(new_tok.start);
         }
-        let callee = self.parse_member_expression_for_new()?;
+        let base = self.parse_primary_expression()?;
+        let callee = self.parse_member_chain(base, true)?;
         self.mark_immediate_callee(callee);
         if matches!(self.arena.expr(callee).kind, ExprKind::Super) {
             return Err(JsError::syntax(
@@ -287,11 +289,7 @@ impl Parser<'_> {
             ));
         }
         self.note_new_target();
-        let meta = self.intern_text("new");
-        let property = self.intern_text("target");
-        Ok(self
-            .arena
-            .push_expr(ExprKind::MetaProperty { meta, property }, span))
+        Ok(self.push_meta("new", "target", span))
     }
 
     /// Makes the enclosing function keep `new.target` for this code. An arrow needs it for
@@ -300,43 +298,6 @@ impl Parser<'_> {
         self.mentions_new_target = true;
         let atom = self.intern_text("new.target");
         self.note_lazy_ref(atom);
-    }
-
-    fn parse_member_expression_for_new(&mut self) -> Result<ExprId, JsError> {
-        let mut expr = self.parse_primary_expression()?;
-        loop {
-            match self.cur.kind {
-                TokenKind::Punct(Punct::Dot) => {
-                    self.bump()?;
-                    let (property, end) = self.parse_member_property()?;
-                    expr = self.make_member(expr, property, false, end);
-                }
-                TokenKind::Punct(Punct::LBracket) => {
-                    self.bump()?;
-                    let index = self.with_in_allowed(|p| p.parse_expression())?;
-                    let end = self.expect_punct(Punct::RBracket)?.end;
-                    expr = self.make_member(expr, MemberProp::Expr(index), false, end);
-                }
-                TokenKind::Punct(Punct::QuestionDot) => {
-                    return Err(JsError::syntax(
-                        "Invalid optional chain from new expression",
-                        self.cur.span,
-                    ));
-                }
-                TokenKind::Keyword(Kw::New) => break,
-                TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
-                    let (parts, tspan) = self.parse_template_literal(true)?;
-                    let start = self.arena.expr(expr).span.start;
-                    let tag = self.method_callee(expr);
-                    expr = self.arena.push_expr(
-                        ExprKind::TaggedTemplate { tag, parts },
-                        Span::new(start, tspan.end),
-                    );
-                }
-                _ => break,
-            }
-        }
-        Ok(expr)
     }
 }
 

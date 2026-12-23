@@ -5,56 +5,59 @@
 //! Binding patterns, formal parameters, and early-error validators.
 
 mod validate;
-pub(crate) use validate::validate_program;
+pub(crate) use validate::{collect_pat_names, validate_program};
 
 use smallvec::SmallVec;
 
 use super::ast::{ArrayElem, ExprId, ExprKind, ForHead, PatId, PatKind, PatProp, PropAst, Range};
+use super::lexer::TokenKind;
 use super::{Parser, Punct};
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
+/// Hard reserved words, sorted for binary search.
+const HARD_KEYWORDS: [&str; 36] = [
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+];
+
 fn is_hard_keyword_name(name: &str) -> bool {
-    matches!(
-        name,
-        "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "new"
-            | "null"
-            | "return"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-    )
+    HARD_KEYWORDS.binary_search(&name).is_ok()
 }
 
 fn is_strict_reserved_name(name: &str) -> bool {
@@ -83,12 +86,29 @@ pub(crate) struct FormalParams {
 
 impl Parser<'_> {
     #[inline]
-    fn token_identifier_text(&self, atom: Atom, span: Span, has_escape: bool) -> &str {
+    pub(crate) fn token_identifier_text(&self, atom: Atom, span: Span, has_escape: bool) -> &str {
         if has_escape {
             self.atom_text(atom)
         } else {
             self.slice(span)
         }
+    }
+
+    /// Rejects `await` or `yield` in a context that reserves it.
+    pub(crate) fn check_reserved_word(
+        &self,
+        name: &str,
+        span: Span,
+        await_reserved: bool,
+        yield_reserved: bool,
+    ) -> Result<(), JsError> {
+        if await_reserved && name == "await" {
+            return Err(JsError::syntax("Unexpected reserved word 'await'", span));
+        }
+        if yield_reserved && name == "yield" {
+            return Err(JsError::syntax("Unexpected reserved word 'yield'", span));
+        }
+        Ok(())
     }
 
     pub(crate) fn check_identifier_reference(
@@ -97,10 +117,7 @@ impl Parser<'_> {
         span: Span,
         has_escape: bool,
     ) -> Result<(), JsError> {
-        let mentions_arguments = {
-            let name = self.token_identifier_text(atom, span, has_escape);
-            name.len() == 9 && name == "arguments"
-        };
+        let mentions_arguments = self.token_identifier_text(atom, span, has_escape) == "arguments";
         if mentions_arguments {
             if self.ctx.class_init {
                 return Err(JsError::syntax(
@@ -117,12 +134,7 @@ impl Parser<'_> {
         if has_escape && is_hard_keyword_name(name) {
             return Err(JsError::syntax("Unexpected reserved word", span));
         }
-        if self.ctx.await_reserved && name == "await" {
-            return Err(JsError::syntax("Unexpected reserved word 'await'", span));
-        }
-        if self.ctx.yield_reserved && name == "yield" {
-            return Err(JsError::syntax("Unexpected reserved word 'yield'", span));
-        }
+        self.check_reserved_word(name, span, self.ctx.await_reserved, self.ctx.yield_reserved)?;
         if self.strict && is_strict_reserved_name(name) {
             return Err(JsError::syntax(
                 "Unexpected strict mode reserved word",
@@ -157,9 +169,8 @@ impl Parser<'_> {
     }
 
     pub(crate) fn check_strict_binding_name(&self, atom: Atom, span: Span) -> Result<(), JsError> {
-        let raw = self.slice(span);
-        let escaped = raw.as_bytes().contains(&b'\\');
-        let name = if escaped { self.atom_text(atom) } else { raw };
+        let escaped = self.slice(span).as_bytes().contains(&b'\\');
+        let name = self.token_identifier_text(atom, span, escaped);
         if escaped && is_hard_keyword_name(name) {
             return Err(JsError::syntax("Unexpected reserved word", span));
         }
@@ -177,11 +188,8 @@ impl Parser<'_> {
         is_lexical: bool,
     ) -> Result<(Atom, Span), JsError> {
         let token = self.cur;
-        let has_escape = match token.kind {
-            super::lexer::TokenKind::Ident { has_escape } => has_escape,
-            _ => {
-                return Err(self.unexpected_token(token));
-            }
+        let TokenKind::Ident { has_escape } = token.kind else {
+            return Err(self.unexpected_token(token));
         };
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
@@ -191,21 +199,28 @@ impl Parser<'_> {
 
     pub(crate) fn parse_binding_pattern(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         self.push_depth(self.cur.span)?;
-        let res = self.parse_binding_pattern_inner(is_lexical);
+        let res = match self.cur.kind {
+            TokenKind::Ident { .. } => match self.parse_binding_identifier(is_lexical) {
+                Ok((atom, span)) => Ok(self.arena.pat_ident(atom, span)),
+                Err(error) => Err(error),
+            },
+            TokenKind::Punct(Punct::LBracket) => self.parse_array_binding(is_lexical),
+            TokenKind::Punct(Punct::LBrace) => self.parse_object_binding(is_lexical),
+            _ => Err(self.unexpected()),
+        };
         self.pop_depth();
         res
     }
 
-    fn parse_binding_pattern_inner(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
-        match self.cur.kind {
-            super::lexer::TokenKind::Ident { .. } => {
-                let (atom, span) = self.parse_binding_identifier(is_lexical)?;
-                Ok(self.arena.pat_ident(atom, span))
-            }
-            super::lexer::TokenKind::Punct(Punct::LBracket) => self.parse_array_binding(is_lexical),
-            super::lexer::TokenKind::Punct(Punct::LBrace) => self.parse_object_binding(is_lexical),
-            _ => Err(self.unexpected()),
-        }
+    /// Parses `...` and the binding pattern that follows it.
+    #[inline(always)]
+    fn parse_rest_element(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
+        let start = self.bump()?.start;
+        let inner = self.parse_binding_pattern(is_lexical)?;
+        let end = self.arena.pat(inner).span.end;
+        Ok(self
+            .arena
+            .push_pat(PatKind::Rest(inner), Span::new(start, end)))
     }
 
     pub(crate) fn parse_binding_element(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
@@ -240,13 +255,7 @@ impl Parser<'_> {
                 continue;
             }
             if self.at_punct(Punct::Ellipsis) {
-                let rest_start = self.bump()?.start;
-                let inner = self.parse_binding_pattern(is_lexical)?;
-                let end = self.arena.pat(inner).span.end;
-                let rest = self
-                    .arena
-                    .push_pat(PatKind::Rest(inner), Span::new(rest_start, end));
-                elems.push(rest);
+                elems.push(self.parse_rest_element(is_lexical)?);
                 if self.at_punct(Punct::Comma) {
                     return Err(JsError::syntax(
                         "Rest element must be last element",
@@ -281,11 +290,10 @@ impl Parser<'_> {
         let mut props: SmallVec<[PatProp; 4]> = SmallVec::new();
         while !self.at_punct(Punct::RBrace) {
             if self.at_punct(Punct::Ellipsis) {
-                let rest_start = self.bump()?.start;
+                self.bump()?;
                 let (atom, span) = self.parse_binding_identifier(is_lexical)?;
                 let rest = self.arena.pat_ident(atom, span);
                 props.push(PatProp::Rest(rest));
-                let _ = rest_start;
                 if self.at_punct(Punct::Comma) {
                     return Err(JsError::syntax(
                         "Rest element must be last element",
@@ -352,13 +360,7 @@ impl Parser<'_> {
         let mut simple = true;
         while !self.at_punct(Punct::RParen) {
             if self.at_punct(Punct::Ellipsis) {
-                let rest_start = self.bump()?.start;
-                let inner = self.parse_binding_pattern(false)?;
-                let end = self.arena.pat(inner).span.end;
-                let rest = self
-                    .arena
-                    .push_pat(PatKind::Rest(inner), Span::new(rest_start, end));
-                params.push(rest);
+                params.push(self.parse_rest_element(false)?);
                 simple = false;
                 if self.at_punct(Punct::Comma) {
                     return Err(JsError::syntax(
@@ -382,12 +384,7 @@ impl Parser<'_> {
         let range = self.arena.append_pats(&params);
         let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
         for &param in &params {
-            let node = self.arena.pat(param);
-            if let PatKind::Ident(atom) = node.kind {
-                names.push((atom, node.span));
-            } else {
-                self.collect_bound_names(param, &mut names);
-            }
+            collect_pat_names(&self.arena, param, None, &mut names);
         }
         Ok(FormalParams {
             range,
@@ -419,33 +416,6 @@ impl Parser<'_> {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn collect_bound_names(&self, pat: PatId, out: &mut SmallVec<[BoundName; 8]>) {
-        if pat.is_none() {
-            return;
-        }
-        let node = self.arena.pat(pat);
-        match &node.kind {
-            PatKind::Ident(atom) => out.push((*atom, node.span)),
-            PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
-                self.collect_bound_names(*inner, out);
-            }
-            PatKind::Array { elems } => {
-                for &elem in self.arena.pat_items(*elems) {
-                    self.collect_bound_names(elem, out);
-                }
-            }
-            PatKind::Object { props } => {
-                for prop in self.arena.pat_props(*props) {
-                    match prop {
-                        PatProp::KeyValue { value, .. } => self.collect_bound_names(*value, out),
-                        PatProp::Shorthand { name, .. } => out.push((*name, node.span)),
-                        PatProp::Rest(rest) => self.collect_bound_names(*rest, out),
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn check_duplicate_names(
@@ -492,64 +462,34 @@ impl Parser<'_> {
                 object,
                 optional: false,
                 ..
-            } => self.check_member_target_chain(*object),
+            } => self.check_target_chain(*object),
             ExprKind::Call {
                 callee,
                 optional: false,
                 ..
-            } if allow_call && !self.strict => self.check_call_target_chain(*callee),
+            } if allow_call && !self.strict => self.check_target_chain(*callee),
             _ => Err(JsError::syntax(super::messages::BAD_TARGET, node.span)),
         }
     }
 
-    /// Rejects a call whose callee chain contains an unparenthesized `?.` continuation.
-    fn check_call_target_chain(&self, callee: ExprId) -> Result<(), JsError> {
-        let mut current = callee;
+    /// Rejects a target chain that contains an unparenthesized `?.` continuation.
+    fn check_target_chain(&self, mut current: ExprId) -> Result<(), JsError> {
         loop {
             let node = self.arena.expr(current);
-            match &node.kind {
+            let (inner, optional) = match &node.kind {
                 ExprKind::Paren { .. } => return Ok(()),
                 ExprKind::Member {
                     object, optional, ..
-                }
-                | ExprKind::Call {
-                    callee: object,
-                    optional,
-                    ..
-                } => {
-                    if *optional {
-                        return Err(JsError::syntax(super::messages::BAD_TARGET, node.span));
-                    }
-                    current = *object;
-                }
+                } => (*object, *optional),
+                ExprKind::Call {
+                    callee, optional, ..
+                } => (*callee, *optional),
                 _ => return Ok(()),
+            };
+            if optional {
+                return Err(JsError::syntax(super::messages::BAD_TARGET, node.span));
             }
-        }
-    }
-
-    fn check_member_target_chain(&self, object: ExprId) -> Result<(), JsError> {
-        let mut current = object;
-        loop {
-            let node = self.arena.expr(current);
-            match &node.kind {
-                ExprKind::Paren { .. } => return Ok(()),
-                ExprKind::Member {
-                    object: inner,
-                    optional,
-                    ..
-                }
-                | ExprKind::Call {
-                    callee: inner,
-                    optional,
-                    ..
-                } => {
-                    if *optional {
-                        return Err(JsError::syntax(super::messages::BAD_TARGET, node.span));
-                    }
-                    current = *inner;
-                }
-                _ => return Ok(()),
-            }
+            current = inner;
         }
     }
 
@@ -705,14 +645,13 @@ impl Parser<'_> {
         let id = self.unwrap_parens(expr);
         let node = self.arena.expr(id);
         match &node.kind {
-            ExprKind::Identifier(atom) => {
+            ExprKind::Identifier(_) => {
                 if self.strict {
                     return Err(JsError::syntax(
                         "Delete of an unqualified identifier in strict mode.",
                         node.span,
                     ));
                 }
-                let _ = atom;
                 Ok(())
             }
             ExprKind::Member {
@@ -738,7 +677,7 @@ impl Parser<'_> {
     pub(crate) fn check_for_in_of_target(&self, head: &ForHead) -> Result<(), JsError> {
         match head {
             ForHead::Expr(expr) => self.check_assign_target(*expr, true, true),
-            ForHead::Var(kind, decls) => {
+            ForHead::Var(_, decls) => {
                 let items = self.arena.declarators(*decls);
                 if items.len() != 1 {
                     return Err(JsError::syntax(
@@ -746,7 +685,6 @@ impl Parser<'_> {
                         Span::new(0, 0),
                     ));
                 }
-                let _ = kind;
                 Ok(())
             }
         }

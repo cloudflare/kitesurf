@@ -14,6 +14,7 @@ use super::super::ast::{
     ForHead, ForInit, FunctionAst, ImportSpecifier, MemberProp, ModuleItem, PatId, PatKind,
     PatProp, Program, PropAst, PropKey, Range, StmtId, StmtKind, TemplatePart, VarKind,
 };
+use super::BoundName;
 use crate::atom::{Atom, AtomTable};
 use crate::parser::messages::{redeclared, undeclared_private};
 use crate::parser::PError as JsError;
@@ -39,6 +40,25 @@ struct LexName {
     span: Span,
     is_function: bool,
     duplicate_ok: bool,
+}
+
+impl LexName {
+    fn new(atom: Atom, span: Span, is_function: bool, duplicate_ok: bool) -> Self {
+        Self {
+            atom,
+            span,
+            is_function,
+            duplicate_ok,
+        }
+    }
+}
+
+/// The statement under a run of labels. Nothing can jump to such a label.
+fn skip_labels(arena: &AstArena, mut stmt: StmtId) -> StmtId {
+    while let StmtKind::Labeled { body, .. } = arena.stmt(stmt).kind {
+        stmt = body;
+    }
+    stmt
 }
 
 /// How many names of a scope are compared one by one. Most scopes have few names, and a table
@@ -80,111 +100,78 @@ pub(crate) fn validate_program(
     Ok(())
 }
 
-fn collect_pat_names(arena: &AstArena, pat: PatId, out: &mut SmallVec<[Atom; 8]>) {
-    if pat.is_none() {
-        return;
-    }
-    let node = arena.pat(pat);
-    match &node.kind {
-        PatKind::Ident(atom) => out.push(*atom),
-        PatKind::Array { elems } => {
-            for &elem in arena.pat_items(*elems) {
-                collect_pat_names(arena, elem, out);
-            }
-        }
-        PatKind::Object { props } => {
-            for prop in arena.pat_props(*props) {
-                match prop {
-                    PatProp::KeyValue { value, .. } => collect_pat_names(arena, *value, out),
-                    PatProp::Shorthand { name, .. } => out.push(*name),
-                    PatProp::Rest(rest) => collect_pat_names(arena, *rest, out),
-                }
-            }
-        }
-        PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
-            collect_pat_names(arena, *inner, out);
-        }
-    }
-}
-
-fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[Atom; 8]>) {
-    for decl in arena.declarators(decls) {
-        collect_pat_names(arena, decl.pat, out);
-    }
-}
-
-fn collect_pat_names_span(
+/// Collects the bound names of a pattern. With `span`, every name reports that span instead
+/// of its own.
+pub(crate) fn collect_pat_names(
     arena: &AstArena,
     pat: PatId,
-    span: Span,
-    out: &mut SmallVec<[(Atom, Span); 8]>,
+    span: Option<Span>,
+    out: &mut SmallVec<[BoundName; 8]>,
 ) {
     if pat.is_none() {
         return;
     }
     let node = arena.pat(pat);
+    let name_span = span.unwrap_or(node.span);
     match &node.kind {
-        PatKind::Ident(atom) => out.push((*atom, span)),
+        PatKind::Ident(atom) => out.push((*atom, name_span)),
         PatKind::Array { elems } => {
             for &elem in arena.pat_items(*elems) {
-                collect_pat_names_span(arena, elem, span, out);
+                collect_pat_names(arena, elem, span, out);
             }
         }
         PatKind::Object { props } => {
             for prop in arena.pat_props(*props) {
                 match prop {
-                    PatProp::KeyValue { value, .. } => {
-                        collect_pat_names_span(arena, *value, span, out);
-                    }
-                    PatProp::Shorthand { name, .. } => out.push((*name, span)),
-                    PatProp::Rest(rest) => collect_pat_names_span(arena, *rest, span, out),
+                    PatProp::KeyValue { value, .. } => collect_pat_names(arena, *value, span, out),
+                    PatProp::Shorthand { name, .. } => out.push((*name, name_span)),
+                    PatProp::Rest(rest) => collect_pat_names(arena, *rest, span, out),
                 }
             }
         }
         PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
-            collect_pat_names_span(arena, *inner, span, out);
+            collect_pat_names(arena, *inner, span, out);
+        }
+    }
+}
+
+fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[Atom; 8]>) {
+    let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
+    for decl in arena.declarators(decls) {
+        if let PatKind::Ident(atom) = arena.pat(decl.pat).kind {
+            out.push(atom);
+        } else {
+            names.clear();
+            collect_pat_names(arena, decl.pat, None, &mut names);
+            out.extend(names.iter().map(|&(atom, _)| atom));
         }
     }
 }
 
 fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec<[LexName; 8]>) {
-    let mut names: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
+    let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     for &stmt in stmts {
         let node = arena.stmt(stmt);
         match &node.kind {
             StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
                 names.clear();
                 for decl in arena.declarators(*decls) {
-                    collect_pat_names_span(arena, decl.pat, node.span, &mut names);
+                    collect_pat_names(arena, decl.pat, Some(node.span), &mut names);
                 }
                 for &(atom, span) in &names {
-                    out.push(LexName {
-                        atom,
-                        span,
-                        is_function: false,
-                        duplicate_ok: false,
-                    });
+                    out.push(LexName::new(atom, span, false, false));
                 }
             }
             StmtKind::ClassDecl { class } => {
                 if let Some(atom) = arena.classes[class.0 as usize].name {
-                    out.push(LexName {
-                        atom,
-                        span: node.span,
-                        is_function: false,
-                        duplicate_ok: false,
-                    });
+                    out.push(LexName::new(atom, node.span, false, false));
                 }
             }
             StmtKind::FunctionDecl { func } => {
                 let function = &arena.functions[func.0 as usize];
                 if let Some(atom) = function.name {
-                    out.push(LexName {
-                        atom,
-                        span: node.span,
-                        is_function: true,
-                        duplicate_ok: !function.is_async && !function.is_generator,
-                    });
+                    let ok = !function.is_async && !function.is_generator;
+                    out.push(LexName::new(atom, node.span, true, ok));
                 }
             }
             _ => {}
@@ -240,14 +227,7 @@ fn collect_var_stmt(arena: &AstArena, stmt: StmtId, out: &mut SmallVec<[Atom; 8]
         | StmtKind::DoWhile { body, .. }
         | StmtKind::With { body, .. } => collect_var_stmt(arena, *body, out),
         StmtKind::Labeled { body, .. } => {
-            let mut cur = *body;
-            loop {
-                let StmtKind::Labeled { body, .. } = arena.stmt(cur).kind else {
-                    collect_var_stmt(arena, cur, out);
-                    break;
-                };
-                cur = body;
-            }
+            collect_var_stmt(arena, skip_labels(arena, *body), out);
         }
         StmtKind::Switch { cases, .. } => {
             for case in arena.cases(*cases) {
@@ -292,23 +272,19 @@ fn check_scope_list(
         lexical.retain(|entry| !entry.is_function);
     }
     for &(atom, span) in extra_lexical {
-        lexical.push(LexName {
-            atom,
-            span,
-            is_function: false,
-            duplicate_ok: false,
-        });
+        lexical.push(LexName::new(atom, span, false, false));
     }
     if lexical.is_empty() {
         return Ok(());
     }
-    let mut param_names: SmallVec<[Atom; 8]> = SmallVec::new();
+    let mut param_names: SmallVec<[BoundName; 8]> = SmallVec::new();
     for &param in arena.pat_items(params) {
-        collect_pat_names(arena, param, &mut param_names);
+        collect_pat_names(arena, param, None, &mut param_names);
     }
+    let many = lexical.len() > FEW_NAMES;
     let mut table: FxHashMap<Atom, bool> = FxHashMap::default();
     for (index, entry) in lexical.iter().enumerate() {
-        let previous = if lexical.len() > FEW_NAMES {
+        let previous = if many {
             table.insert(entry.atom, entry.duplicate_ok)
         } else {
             let mut same = lexical[..index].iter().rev();
@@ -316,7 +292,7 @@ fn check_scope_list(
                 .map(|other| other.duplicate_ok)
         };
         let allowed = previous.is_none_or(|ok| ok && entry.duplicate_ok && !strict);
-        if !allowed || param_names.contains(&entry.atom) {
+        if !allowed || param_names.iter().any(|&(name, _)| name == entry.atom) {
             return Err(redeclared(atoms, entry.atom, entry.span));
         }
     }
@@ -378,9 +354,7 @@ impl Validator<'_> {
             let item = &self.arena.module_items[item_id.0 as usize];
             match item {
                 ModuleItem::Stmt(stmt) => self.visit_stmt(*stmt)?,
-                ModuleItem::Import(import) => {
-                    let _ = import;
-                }
+                ModuleItem::Import(_) => {}
                 ModuleItem::Export(decl) => self.visit_export(decl)?,
             }
         }
@@ -413,10 +387,15 @@ impl Validator<'_> {
         }
     }
 
-    fn visit_stmt_list(&mut self, range: Range, kind: ScopeKind) -> Result<(), JsError> {
-        let stmts = self.arena.stmt_items(range);
-        let (none, strict) = (Range::EMPTY, self.strict);
-        check_scope_list(self.arena, self.atoms, stmts, none, &[], strict, kind)?;
+    #[inline(always)]
+    fn visit_stmt_slice(
+        &mut self,
+        stmts: &[StmtId],
+        params: Range,
+        kind: ScopeKind,
+    ) -> Result<(), JsError> {
+        let strict = self.strict;
+        check_scope_list(self.arena, self.atoms, stmts, params, &[], strict, kind)?;
         for &stmt in stmts {
             self.visit_stmt(stmt)?;
         }
@@ -427,7 +406,10 @@ impl Validator<'_> {
         let _guard = crate::nesting::guard()?;
         let node = self.arena.stmt(stmt);
         match &node.kind {
-            StmtKind::Block { body } => self.visit_stmt_list(*body, ScopeKind::Block),
+            StmtKind::Block { body } => {
+                let stmts = self.arena.stmt_items(*body);
+                self.visit_stmt_slice(stmts, Range::EMPTY, ScopeKind::Block)
+            }
             StmtKind::Empty
             | StmtKind::Break { .. }
             | StmtKind::Continue { .. }
@@ -467,7 +449,11 @@ impl Validator<'_> {
                 update,
                 body,
             } => {
-                self.visit_for_init(init)?;
+                match init {
+                    ForInit::None => {}
+                    ForInit::Expr(expr) => self.visit_expr(*expr, false)?,
+                    ForInit::Var(_, decls) => self.visit_declarators(*decls)?,
+                }
                 if !test.is_none() {
                     self.visit_expr(*test, false)?;
                 }
@@ -475,16 +461,25 @@ impl Validator<'_> {
                     self.visit_expr(*update, false)?;
                 }
                 self.visit_stmt(*body)?;
-                self.check_for_lexical_conflicts(init, *body)
+                if let ForInit::Var(kind, decls) = init {
+                    self.check_head_conflicts(*kind, *decls, *body)?;
+                }
+                Ok(())
             }
             StmtKind::ForIn { left, right, body }
             | StmtKind::ForOf {
                 left, right, body, ..
             } => {
-                self.visit_for_head(left)?;
+                match left {
+                    ForHead::Var(_, decls) => self.visit_declarators(*decls)?,
+                    ForHead::Expr(expr) => self.visit_expr(*expr, true)?,
+                }
                 self.visit_expr(*right, false)?;
                 self.visit_stmt(*body)?;
-                self.check_for_head_conflicts(left, *body)
+                if let ForHead::Var(kind, decls) = left {
+                    self.check_head_conflicts(*kind, *decls, *body)?;
+                }
+                Ok(())
             }
             StmtKind::While { test, body } => {
                 self.visit_expr(*test, false)?;
@@ -508,12 +503,7 @@ impl Validator<'_> {
                         all.push(stmt);
                     }
                 }
-                let (none, kind) = (Range::EMPTY, ScopeKind::Block);
-                check_scope_list(self.arena, self.atoms, &all, none, &[], self.strict, kind)?;
-                for &stmt in &all {
-                    self.visit_stmt(stmt)?;
-                }
-                Ok(())
+                self.visit_stmt_slice(&all, Range::EMPTY, ScopeKind::Block)
             }
             StmtKind::Try {
                 block,
@@ -529,55 +519,32 @@ impl Validator<'_> {
                 }
                 Ok(())
             }
-            StmtKind::Throw { arg } | StmtKind::Return { arg } if !arg.is_none() => {
-                self.visit_expr(*arg, false)
+            StmtKind::Throw { arg } | StmtKind::Return { arg } => {
+                if arg.is_none() {
+                    Ok(())
+                } else {
+                    self.visit_expr(*arg, false)
+                }
             }
-            StmtKind::Throw { .. } | StmtKind::Return { .. } => Ok(()),
             StmtKind::With { object, body } => {
                 self.visit_expr(*object, false)?;
                 self.visit_stmt(*body)
             }
-            StmtKind::Labeled { body, .. } => {
-                let mut cur = *body;
-                loop {
-                    let StmtKind::Labeled { body, .. } = self.arena.stmt(cur).kind else {
-                        return self.visit_stmt(cur);
-                    };
-                    cur = body;
-                }
-            }
+            StmtKind::Labeled { body, .. } => self.visit_stmt(skip_labels(self.arena, *body)),
             StmtKind::FunctionDecl { func } => self.visit_function(*func),
             StmtKind::ClassDecl { class } => self.visit_class(*class),
         }
     }
 
-    fn check_for_lexical_conflicts(&self, init: &ForInit, body: StmtId) -> Result<(), JsError> {
-        let ForInit::Var(kind, decls) = init else {
-            return Ok(());
-        };
-        if *kind == VarKind::Var {
-            return Ok(());
-        }
-        self.check_lexical_names_conflict(*kind, *decls, body)
-    }
-
-    fn check_for_head_conflicts(&self, head: &ForHead, body: StmtId) -> Result<(), JsError> {
-        let ForHead::Var(kind, decls) = head else {
-            return Ok(());
-        };
-        if *kind == VarKind::Var {
-            return Ok(());
-        }
-        self.check_lexical_names_conflict(*kind, *decls, body)
-    }
-
-    fn check_lexical_names_conflict(
+    fn check_head_conflicts(
         &self,
         kind: VarKind,
         decls: Range,
         body: StmtId,
     ) -> Result<(), JsError> {
-        let _ = kind;
+        if kind == VarKind::Var {
+            return Ok(());
+        }
         let mut lexical: SmallVec<[Atom; 8]> = SmallVec::new();
         collect_declarator_names(self.arena, decls, &mut lexical);
         let mut vars: SmallVec<[Atom; 8]> = SmallVec::new();
@@ -590,18 +557,23 @@ impl Validator<'_> {
         Ok(())
     }
 
-    fn catch_names(&self, param: PatId) -> Result<SmallVec<[Atom; 8]>, JsError> {
-        let mut names: SmallVec<[Atom; 8]> = SmallVec::new();
-        collect_pat_names(self.arena, param, &mut names);
-        for (index, atom) in names.iter().enumerate() {
-            if names[..index].contains(atom) {
-                return Err(redeclared(self.atoms, *atom, self.arena.pat(param).span));
+    fn catch_names(&self, param: PatId) -> Result<SmallVec<[BoundName; 8]>, JsError> {
+        let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
+        collect_pat_names(self.arena, param, None, &mut names);
+        for (index, &(atom, _)) in names.iter().enumerate() {
+            if names[..index].iter().any(|&(other, _)| other == atom) {
+                return Err(redeclared(self.atoms, atom, self.arena.pat(param).span));
             }
         }
         Ok(names)
     }
 
-    fn check_catch_body(&self, param: PatId, names: &[Atom], body: StmtId) -> Result<(), JsError> {
+    fn check_catch_body(
+        &self,
+        param: PatId,
+        names: &[BoundName],
+        body: StmtId,
+    ) -> Result<(), JsError> {
         if names.is_empty() {
             return Ok(());
         }
@@ -612,7 +584,7 @@ impl Validator<'_> {
         }
         // Annex B lets a `var` in the block have the name of a plain parameter, which old pages
         // do. The names of a pattern are not part of that exception.
-        if names.iter().any(|name| vars.contains(name)) {
+        if names.iter().any(|&(name, _)| vars.contains(&name)) {
             return Err(JsError::syntax(
                 "Identifier has already been declared",
                 self.arena.pat(param).span,
@@ -622,7 +594,7 @@ impl Validator<'_> {
             let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
             collect_direct_lexical(self.arena, self.arena.stmt_items(*stmts), &mut lexical);
             for entry in &lexical {
-                if names.contains(&entry.atom) {
+                if names.iter().any(|&(name, _)| name == entry.atom) {
                     return Err(redeclared(self.atoms, entry.atom, entry.span));
                 }
             }
@@ -635,21 +607,6 @@ impl Validator<'_> {
         self.visit_pat_defaults(param)?;
         self.check_catch_body(param, &names, body)?;
         self.visit_stmt(body)
-    }
-
-    fn visit_for_init(&mut self, init: &ForInit) -> Result<(), JsError> {
-        match init {
-            ForInit::None => Ok(()),
-            ForInit::Expr(expr) => self.visit_expr(*expr, false),
-            ForInit::Var(_, decls) => self.visit_declarators(*decls),
-        }
-    }
-
-    fn visit_for_head(&mut self, head: &ForHead) -> Result<(), JsError> {
-        match head {
-            ForHead::Var(_, decls) => self.visit_declarators(*decls),
-            ForHead::Expr(expr) => self.visit_expr(*expr, true),
-        }
     }
 
     fn visit_declarators(&mut self, decls: Range) -> Result<(), JsError> {
@@ -680,9 +637,7 @@ impl Validator<'_> {
                 for prop in self.arena.pat_props(*props) {
                     match prop {
                         PatProp::KeyValue { key, value } => {
-                            if let PropKey::Computed(expr) = key {
-                                self.visit_expr(*expr, false)?;
-                            }
+                            self.visit_key(key)?;
                             self.visit_pat_defaults(*value)?;
                         }
                         PatProp::Shorthand { init, .. } => {
@@ -707,8 +662,7 @@ impl Validator<'_> {
         let func: &FunctionAst = &self.arena.functions[id.0 as usize];
         let (params_range, body, expr_body, func_strict) =
             (func.params, func.body, func.expr_body, func.strict);
-        let saved_strict = self.strict;
-        self.strict = func_strict;
+        let saved_strict = std::mem::replace(&mut self.strict, func_strict);
         let result = (|| -> Result<(), JsError> {
             for &param in self.arena.pat_items(params_range) {
                 self.visit_pat_defaults(param)?;
@@ -717,19 +671,7 @@ impl Validator<'_> {
                 return self.visit_expr(expr_body, false);
             }
             let stmts = self.arena.stmt_items(body);
-            check_scope_list(
-                self.arena,
-                self.atoms,
-                stmts,
-                params_range,
-                &[],
-                func_strict,
-                ScopeKind::TopLevel,
-            )?;
-            for &stmt in stmts {
-                self.visit_stmt(stmt)?;
-            }
-            Ok(())
+            self.visit_stmt_slice(stmts, params_range, ScopeKind::TopLevel)
         })();
         self.strict = saved_strict;
         result
@@ -767,15 +709,11 @@ impl Validator<'_> {
         for elem in self.arena.class_elems(range) {
             match elem {
                 ClassElementAst::Method { key, func, .. } => {
-                    if let PropKey::Computed(expr) = key {
-                        self.visit_expr(*expr, false)?;
-                    }
+                    self.visit_key(key)?;
                     self.visit_function(*func)?;
                 }
                 ClassElementAst::Field { key, value, .. } => {
-                    if let PropKey::Computed(expr) = key {
-                        self.visit_expr(*expr, false)?;
-                    }
+                    self.visit_key(key)?;
                     if !value.is_none() {
                         self.visit_expr(*value, false)?;
                     }
@@ -783,9 +721,19 @@ impl Validator<'_> {
                 // The functions of a static block are variables, as in the body of a function.
                 // Two of one name are fine, and so is a `var` beside one.
                 ClassElementAst::StaticBlock { body, .. } => {
-                    self.visit_stmt_list(*body, ScopeKind::TopLevel)?;
+                    let stmts = self.arena.stmt_items(*body);
+                    self.visit_stmt_slice(stmts, Range::EMPTY, ScopeKind::TopLevel)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Visits the expression of a computed property key, which the other keys have none of.
+    #[inline(always)]
+    fn visit_key(&mut self, key: &PropKey) -> Result<(), JsError> {
+        if let PropKey::Computed(expr) = key {
+            self.visit_expr(*expr, false)?;
         }
         Ok(())
     }
@@ -821,7 +769,13 @@ impl Validator<'_> {
                 | ExprKind::Identifier(_)
                 | ExprKind::MetaProperty { .. } => {}
                 ExprKind::PrivateName(atom) => self.check_private_declared(*atom, node.span)?,
-                ExprKind::Array { elems } => self.visit_array(elems, target)?,
+                ExprKind::Array { elems } => {
+                    for elem in self.arena.array_elems(*elems) {
+                        if let ArrayElem::Expr(id) = elem {
+                            self.visit_expr(*id, target)?;
+                        }
+                    }
+                }
                 ExprKind::Object { props } => self.visit_object(props, target, node.span)?,
                 ExprKind::Template { parts } => self.visit_template(*parts)?,
                 ExprKind::TaggedTemplate { tag, parts } => {
@@ -834,11 +788,7 @@ impl Validator<'_> {
                 | ExprKind::Update { arg, .. }
                 | ExprKind::Await { arg } => pending.push((*arg, false)),
                 ExprKind::Spread { arg } => pending.push((*arg, target)),
-                ExprKind::Yield { arg, .. } => {
-                    if !arg.is_none() {
-                        pending.push((*arg, false));
-                    }
-                }
+                ExprKind::Yield { arg, .. } => pending.push((*arg, false)),
                 ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
                     pending.push((*right, false));
                     pending.push((*left, false));
@@ -861,11 +811,7 @@ impl Validator<'_> {
                     pending.push((*consequent, false));
                     pending.push((*test, false));
                 }
-                ExprKind::Sequence { items } => {
-                    for &item in self.arena.expr_items(*items).iter().rev() {
-                        pending.push((item, false));
-                    }
-                }
+                ExprKind::Sequence { items } => self.push_exprs_rev(&mut pending, *items),
                 ExprKind::Member {
                     object, property, ..
                 } => {
@@ -876,36 +822,21 @@ impl Validator<'_> {
                     }
                     pending.push((*object, false));
                 }
-                ExprKind::Call { callee, args, .. } => {
-                    for &arg in self.arena.expr_items(*args).iter().rev() {
-                        pending.push((arg, false));
-                    }
+                ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+                    self.push_exprs_rev(&mut pending, *args);
                     pending.push((*callee, false));
                 }
-                ExprKind::New { callee, args } => {
-                    for &arg in self.arena.expr_items(*args).iter().rev() {
-                        pending.push((arg, false));
-                    }
-                    pending.push((*callee, false));
-                }
-                ExprKind::ImportCall { args } => {
-                    for &arg in self.arena.expr_items(*args).iter().rev() {
-                        pending.push((arg, false));
-                    }
-                }
+                ExprKind::ImportCall { args } => self.push_exprs_rev(&mut pending, *args),
                 ExprKind::Paren { inner } => pending.push((*inner, false)),
             }
         }
         Ok(())
     }
 
-    fn visit_array(&mut self, elems: &Range, target: bool) -> Result<(), JsError> {
-        for elem in self.arena.array_elems(*elems) {
-            if let ArrayElem::Expr(id) = elem {
-                self.visit_expr(*id, target)?;
-            }
+    fn push_exprs_rev(&self, pending: &mut SmallVec<[(ExprId, bool); 8]>, range: Range) {
+        for &item in self.arena.expr_items(range).iter().rev() {
+            pending.push((item, false));
         }
-        Ok(())
     }
 
     fn visit_object(&mut self, props: &Range, target: bool, span: Span) -> Result<(), JsError> {
@@ -927,9 +858,7 @@ impl Validator<'_> {
                         }
                         has_proto = true;
                     }
-                    if let PropKey::Computed(expr) = key {
-                        self.visit_expr(expr, false)?;
-                    }
+                    self.visit_key(&key)?;
                     self.visit_expr(value, target)?;
                 }
                 PropAst::Method { key, func, .. } => {
@@ -939,9 +868,7 @@ impl Validator<'_> {
                             span,
                         ));
                     }
-                    if let PropKey::Computed(expr) = key {
-                        self.visit_expr(*expr, false)?;
-                    }
+                    self.visit_key(key)?;
                     self.visit_function(*func)?;
                 }
                 PropAst::Spread { arg } => self.visit_expr(*arg, target)?,

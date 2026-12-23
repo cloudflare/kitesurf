@@ -131,7 +131,7 @@ type PResult<T> = Result<T, PError>;
 /// recurses in the compiler, whose wasm32 limit is measured at 3874 unary / 5168 `**` nodes.
 pub(crate) const MAX_CHAIN_LENGTH: u32 = 1024;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FuncContext {
     /// Inside a non-arrow function or class initializer, where `new.target` is allowed.
     pub(crate) in_function: bool,
@@ -160,6 +160,22 @@ pub(crate) struct ScopeEnter {
     pub(crate) allow_return: bool,
 }
 
+impl ScopeEnter {
+    /// A plain function scope: no `super` and `return` allowed.
+    pub(crate) fn new(strict: bool, is_async: bool, is_generator: bool) -> Self {
+        Self {
+            strict,
+            is_async,
+            is_generator,
+            is_arrow: false,
+            allow_super: false,
+            allow_super_call: false,
+            allow_return: true,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct SavedContext {
     strict: bool,
     ctx: FuncContext,
@@ -184,19 +200,7 @@ pub(crate) struct Checkpoint {
     prev_end: u32,
     arena: ArenaMark,
     depth: u32,
-    strict: bool,
-    ctx: FuncContext,
-    labels: SmallVec<[(Atom, bool); 4]>,
-    label_names: FxHashSet<Atom>,
-    allow_in: bool,
-    module_top_level: bool,
-    mentions_arguments: bool,
-    mentions_new_target: bool,
-    has_direct_eval: bool,
-    has_var: bool,
-    lazy_refs_len: u32,
-    lazy_depth: u16,
-    lazy_flags: u8,
+    saved: SavedContext,
 }
 
 pub(crate) struct Parser<'a> {
@@ -358,18 +362,9 @@ fn parse_function_body_inner(
 ) -> PResult<Program> {
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, strict, false)?;
-    parser.enter_function_scope(ScopeEnter {
-        strict,
-        is_async,
-        is_generator,
-        is_arrow: false,
-        allow_super: false,
-        allow_super_call: false,
-        allow_return: true,
-    });
-    let (stmts, had_use_strict) = parser.parse_statement_list(false)?;
+    parser.enter_function_scope(ScopeEnter::new(strict, is_async, is_generator));
+    let (stmts, _) = parser.parse_statement_list(false)?;
     let body = parser.arena.append_stmts(&stmts);
-    let _ = had_use_strict;
     let program = Program {
         arena: parser.arena,
         body,
@@ -402,18 +397,10 @@ impl<'a> Parser<'a> {
         };
         let cur = lexer.next_token()?;
         let ctx = FuncContext {
-            in_function: false,
-            class_init: false,
-            in_generator: false,
             allow_await: is_module,
             await_reserved: is_module,
             yield_reserved: strict || is_module,
-            allow_super: false,
-            allow_super_call: false,
-            in_arrow: false,
-            in_loop: 0,
-            in_switch: 0,
-            allow_return: false,
+            ..FuncContext::default()
         };
         Ok(Self {
             source,
@@ -489,22 +476,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn enter_function_scope(&mut self, enter: ScopeEnter) -> SavedContext {
-        let saved = SavedContext {
-            strict: self.strict,
-            ctx: self.ctx,
-            labels: std::mem::take(&mut self.labels),
-            label_names: std::mem::take(&mut self.label_names),
-            allow_in: self.allow_in,
-            module_top_level: self.module_top_level,
-            mentions_arguments: self.mentions_arguments,
-            mentions_new_target: self.mentions_new_target,
-            has_direct_eval: self.has_direct_eval,
-            has_var: self.has_var,
-            inner_is_arrow: enter.is_arrow,
-            lazy_depth: self.lazy_depth as u16,
-            lazy_refs_len: self.lazy_refs_len(),
-            lazy_flags: self.lazy_flags(),
-        };
+        let labels = std::mem::take(&mut self.labels);
+        let label_names = std::mem::take(&mut self.label_names);
+        let saved = self.snapshot(labels, label_names, enter.is_arrow);
         self.mentions_arguments = false;
         self.mentions_new_target = false;
         self.has_direct_eval = false;
@@ -513,7 +487,6 @@ impl<'a> Parser<'a> {
         self.has_dynamic = false;
         self.has_with = false;
         self.has_private = false;
-        let outer_allow_await = self.ctx.allow_await;
         let outer_await_reserved = self.ctx.await_reserved;
         let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
         let outer_super = self.ctx.allow_super;
@@ -521,7 +494,6 @@ impl<'a> Parser<'a> {
         self.strict = enter.strict;
         self.allow_in = true;
         self.module_top_level = false;
-        let _ = outer_allow_await;
         self.ctx = FuncContext {
             in_function: !enter.is_arrow || self.ctx.in_function,
             class_init: enter.is_arrow && self.ctx.class_init,
@@ -573,6 +545,49 @@ impl<'a> Parser<'a> {
         self.ctx.in_switch = 0;
     }
 
+    fn snapshot(
+        &self,
+        labels: SmallVec<[(Atom, bool); 4]>,
+        label_names: FxHashSet<Atom>,
+        inner_is_arrow: bool,
+    ) -> SavedContext {
+        SavedContext {
+            strict: self.strict,
+            ctx: self.ctx,
+            labels,
+            label_names,
+            allow_in: self.allow_in,
+            module_top_level: self.module_top_level,
+            mentions_arguments: self.mentions_arguments,
+            mentions_new_target: self.mentions_new_target,
+            has_direct_eval: self.has_direct_eval,
+            has_var: self.has_var,
+            inner_is_arrow,
+            lazy_depth: self.lazy_depth as u16,
+            lazy_refs_len: self.checkpoint_lazy_len(),
+            lazy_flags: self.lazy_flags(),
+        }
+    }
+
+    /// Restores the fields a function scope and a checkpoint share, returning the lazy state.
+    fn restore_common(&mut self, saved: SavedContext) -> (u32, usize, u8) {
+        self.strict = saved.strict;
+        self.ctx = saved.ctx;
+        self.labels = saved.labels;
+        self.label_names = saved.label_names;
+        self.allow_in = saved.allow_in;
+        self.module_top_level = saved.module_top_level;
+        self.mentions_arguments = saved.mentions_arguments;
+        self.mentions_new_target = saved.mentions_new_target;
+        self.has_direct_eval = saved.has_direct_eval;
+        self.has_var = saved.has_var;
+        (
+            u32::from(saved.lazy_depth),
+            saved.lazy_refs_len as usize,
+            saved.lazy_flags,
+        )
+    }
+
     pub(crate) fn restore_scope(&mut self, saved: SavedContext) -> Range {
         // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
         // the arrow; the enclosing function must store both so the arrow can capture them.
@@ -580,74 +595,41 @@ impl<'a> Parser<'a> {
         let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
         let inner_dynamic =
             self.has_dynamic || self.has_direct_eval || self.has_with || self.has_private;
-        let inner_with = self.has_with;
-        let inner_private = self.has_private;
-        let saved_dynamic = saved.lazy_flags & 1 != 0;
-        let saved_with = saved.lazy_flags & 2 != 0;
-        let saved_private = saved.lazy_flags & 4 != 0;
-        let saved_depth = u32::from(saved.lazy_depth);
-        let saved_refs_len = saved.lazy_refs_len as usize;
-        self.strict = saved.strict;
-        self.ctx = saved.ctx;
-        self.labels = saved.labels;
-        self.label_names = saved.label_names;
-        self.allow_in = saved.allow_in;
-        self.module_top_level = saved.module_top_level;
-        self.mentions_arguments =
-            saved.mentions_arguments || (saved.inner_is_arrow && inner_mentions_arguments);
-        self.mentions_new_target =
-            saved.mentions_new_target || (saved.inner_is_arrow && inner_mentions_new_target);
-        self.has_direct_eval = saved.has_direct_eval;
-        self.has_var = saved.has_var;
-        self.has_dynamic = saved_dynamic || inner_dynamic;
-        self.has_with = saved_with || inner_with;
-        self.has_private = saved_private || inner_private;
-        self.finish_lazy_scope(saved_depth, saved_refs_len, saved.inner_is_arrow)
+        let (inner_with, inner_private) = (self.has_with, self.has_private);
+        let is_arrow = saved.inner_is_arrow;
+        let (depth, refs_len, flags) = self.restore_common(saved);
+        self.mentions_arguments |= is_arrow && inner_mentions_arguments;
+        self.mentions_new_target |= is_arrow && inner_mentions_new_target;
+        self.has_dynamic = flags & 1 != 0 || inner_dynamic;
+        self.has_with = flags & 2 != 0 || inner_with;
+        self.has_private = flags & 4 != 0 || inner_private;
+        self.finish_lazy_scope(depth, refs_len, is_arrow)
     }
+
     pub(crate) fn checkpoint(&mut self) -> Checkpoint {
+        let labels = self.labels.clone();
+        let label_names = self.label_names.clone();
         Checkpoint {
             lexer: self.lexer.state(),
             cur: self.cur,
             prev_end: self.prev_end,
             arena: self.arena.mark(),
             depth: self.depth,
-            strict: self.strict,
-            ctx: self.ctx,
-            labels: self.labels.clone(),
-            label_names: self.label_names.clone(),
-            allow_in: self.allow_in,
-            module_top_level: self.module_top_level,
-            mentions_arguments: self.mentions_arguments,
-            mentions_new_target: self.mentions_new_target,
-            has_direct_eval: self.has_direct_eval,
-            has_var: self.has_var,
-            lazy_refs_len: self.checkpoint_lazy_len(),
-            lazy_depth: self.lazy_depth as u16,
-            lazy_flags: self.lazy_flags(),
+            saved: self.snapshot(labels, label_names, false),
         }
     }
+
     pub(crate) fn restore_checkpoint(&mut self, cp: Checkpoint) {
         self.lexer.restore(cp.lexer);
         self.cur = cp.cur;
         self.prev_end = cp.prev_end;
         self.arena.rewind(cp.arena);
         self.depth = cp.depth;
-        self.strict = cp.strict;
-        self.ctx = cp.ctx;
-        self.labels = cp.labels;
-        self.label_names = cp.label_names;
-        self.allow_in = cp.allow_in;
-        self.module_top_level = cp.module_top_level;
-        self.mentions_arguments = cp.mentions_arguments;
-        self.mentions_new_target = cp.mentions_new_target;
-        self.has_direct_eval = cp.has_direct_eval;
-        self.has_var = cp.has_var;
-        let cp_depth = u32::from(cp.lazy_depth);
-        let cp_refs_len = cp.lazy_refs_len as usize;
-        self.restore_lazy_checkpoint(cp_depth, cp_refs_len);
-        self.has_dynamic = cp.lazy_flags & 1 != 0;
-        self.has_with = cp.lazy_flags & 2 != 0;
-        self.has_private = cp.lazy_flags & 4 != 0;
+        let (depth, refs_len, flags) = self.restore_common(cp.saved);
+        self.restore_lazy_checkpoint(depth, refs_len);
+        self.has_dynamic = flags & 1 != 0;
+        self.has_with = flags & 2 != 0;
+        self.has_private = flags & 4 != 0;
     }
 
     #[inline]
@@ -683,6 +665,15 @@ impl<'a> Parser<'a> {
             return false;
         }
         self.slice(self.cur.span) == name
+    }
+
+    /// Whether the current token is the contextual keyword `async`, checked without a compare.
+    #[inline]
+    pub(crate) fn at_async_keyword(&self) -> bool {
+        let span = self.cur.span;
+        span.end - span.start == 5
+            && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
+            && self.at_contextual("async")
     }
 
     pub(crate) fn slice(&self, span: Span) -> &'a str {
@@ -759,6 +750,15 @@ impl<'a> Parser<'a> {
         Ok(self.atoms.intern(&text))
     }
 
+    /// Interns the name of a private identifier token, without its leading `#`.
+    pub(crate) fn intern_private_name(&mut self, token: Token, has_escape: bool) -> PResult<Atom> {
+        let inner = Span::new(token.span.start + 1, token.span.end);
+        if has_escape {
+            return self.intern_ident_span(inner, true);
+        }
+        Ok(self.atoms.intern(self.slice(inner)))
+    }
+
     pub(crate) fn intern_text(&mut self, text: &str) -> Atom {
         self.atoms.intern(text)
     }
@@ -769,6 +769,14 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn atom_is(&self, atom: Atom, text: &str) -> bool {
         self.atom_text(atom) == text
+    }
+
+    /// Builds a `MetaProperty` expression from the names of its two halves.
+    pub(crate) fn push_meta(&mut self, meta: &str, property: &str, span: Span) -> ExprId {
+        let meta = self.atoms.intern(meta);
+        let property = self.atoms.intern(property);
+        self.arena
+            .push_expr(ExprKind::MetaProperty { meta, property }, span)
     }
 
     #[inline]

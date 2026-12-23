@@ -7,11 +7,11 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{
-    ExprKind, ForHead, ForInit, FunctionAst, FunctionKind, FnId, PatKind, Range, StmtId, StmtKind,
-    VarDeclarator, VarKind,
+    ExprId, ExprKind, ForHead, ForInit, FunctionAst, FunctionKind, FnId, PatKind, Range, StmtId,
+    StmtKind, VarDeclarator, VarKind,
 };
 use super::super::lexer::{Kw, Punct, Token, TokenKind};
-use super::super::pattern::BoundName;
+use super::super::pattern::{BoundName, collect_pat_names};
 use super::super::{Parser, SavedContext, ScopeEnter};
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
@@ -45,7 +45,48 @@ pub(crate) struct MethodOptions {
     pub(crate) arity: ParamArity,
 }
 
+/// What a finished function needs to be stored, apart from the parser state it restores.
+pub(crate) struct FunctionSpec {
+    pub(crate) name: Option<Atom>,
+    pub(crate) params: Range,
+    pub(crate) body: Range,
+    pub(crate) expr_body: ExprId,
+    pub(crate) strict: bool,
+    pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
+    pub(crate) kind: FunctionKind,
+    pub(crate) span: Span,
+    pub(crate) lazy_allowed: bool,
+}
+
 impl Parser<'_> {
+    pub(crate) fn finish_function(&mut self, spec: FunctionSpec, saved: SavedContext) -> FnId {
+        let mentions_arguments = self.mentions_arguments;
+        let mentions_new_target = self.mentions_new_target;
+        let has_direct_eval = self.has_direct_eval;
+        let has_var = self.has_var;
+        let lazy = self.function_lazy_bits(spec.lazy_allowed);
+        let lazy_refs = self.restore_scope(saved);
+        self.arena.push_function(FunctionAst {
+            name: spec.name,
+            params: spec.params,
+            body: spec.body,
+            expr_body: spec.expr_body,
+            strict: spec.strict,
+            is_async: spec.is_async,
+            is_generator: spec.is_generator,
+            is_arrow: spec.kind == FunctionKind::Arrow,
+            kind: spec.kind,
+            span: spec.span,
+            mentions_arguments,
+            mentions_new_target,
+            has_direct_eval,
+            has_var,
+            lazy,
+            lazy_refs,
+        })
+    }
+
     fn peek_after_current(&mut self) -> Result<(Token, Token), JsError> {
         let state = self.lexer.state();
         let outcome = match self.lexer.next_token() {
@@ -61,33 +102,22 @@ impl Parser<'_> {
             && self.slice(token.span) == name
     }
 
-    fn using_starts_declaration(&mut self) -> Result<bool, JsError> {
-        let (first, _) = self.peek_after_current()?;
-        Ok(!first.line_terminator_before && matches!(first.kind, TokenKind::Ident { .. }))
-    }
-
-    fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
-        let (first, second) = self.peek_after_current()?;
-        if first.line_terminator_before
-            || !self.token_is_contextual(&first, "using")
-            || second.line_terminator_before
-        {
-            return Ok(false);
-        }
-        Ok(matches!(second.kind, TokenKind::Ident { .. }))
-    }
-
-    fn using_starts_for_head(&mut self) -> Result<bool, JsError> {
+    /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
+    fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
         if first.line_terminator_before || !matches!(first.kind, TokenKind::Ident { .. }) {
             return Ok(false);
+        }
+        if !for_head {
+            return Ok(true);
         }
         let using_of =
             self.token_is_contextual(&first, "of") && self.token_is_contextual(&second, "of");
         Ok(!using_of)
     }
 
-    fn await_using_starts_for_head(&mut self) -> Result<bool, JsError> {
+    /// Whether an `await using` declaration starts here.
+    fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
         if first.line_terminator_before
             || !self.token_is_contextual(&first, "using")
@@ -102,7 +132,7 @@ impl Parser<'_> {
         &mut self,
         single_position: bool,
     ) -> Result<Option<StmtId>, JsError> {
-        let kind = if self.at_contextual("using") && self.using_starts_declaration()? {
+        let kind = if self.at_contextual("using") && self.using_starts_declaration(false)? {
             VarKind::Using
         } else if self.at_contextual("await") && self.await_using_starts_declaration()? {
             VarKind::AwaitUsing
@@ -136,10 +166,8 @@ impl Parser<'_> {
         Ok(Some(self.parse_var_statement(kind)?))
     }
 
-    pub(crate) fn parse_var_statement(&mut self, kind: VarKind) -> Result<StmtId, JsError> {
-        if kind == VarKind::Var {
-            self.has_var = true;
-        }
+    /// Consumes the keyword of a declaration of `kind` and returns where it starts.
+    fn parse_var_keyword(&mut self, kind: VarKind) -> Result<u32, JsError> {
         let start = match kind {
             VarKind::Var => self.expect_kw(Kw::Var)?.start,
             VarKind::Const => self.expect_kw(Kw::Const)?.start,
@@ -167,6 +195,14 @@ impl Parser<'_> {
                 start
             }
         };
+        Ok(start)
+    }
+
+    pub(crate) fn parse_var_statement(&mut self, kind: VarKind) -> Result<StmtId, JsError> {
+        if kind == VarKind::Var {
+            self.has_var = true;
+        }
+        let start = self.parse_var_keyword(kind)?;
         let decls = self.parse_declarator_list(kind, false)?;
         self.expect_semicolon()?;
         Ok(self.arena.push_stmt(
@@ -191,22 +227,19 @@ impl Parser<'_> {
                 ));
             }
             if kind != VarKind::Var {
-                let node = self.arena.pat(pat);
-                if let PatKind::Ident(atom) = node.kind {
+                let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
+                collect_pat_names(&self.arena, pat, None, &mut names);
+                for &(atom, span) in &names {
                     if lexical_names.iter().any(|&(other, _)| other == atom) {
-                        return Err(self.redeclared(atom, node.span));
+                        return Err(self.redeclared(atom, span));
                     }
-                    lexical_names.push((atom, node.span));
-                } else {
-                    let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
-                    self.collect_bound_names(pat, &mut names);
-                    self.record_lexical_names(&names, &mut lexical_names)?;
+                    lexical_names.push((atom, span));
                 }
             }
             let init = if self.eat_punct(Punct::Assign)? {
                 self.parse_assignment_expression()?
             } else {
-                super::super::ast::ExprId::NONE
+                ExprId::NONE
             };
             if init.is_none() && !in_for_head {
                 self.require_declarator_initializer(kind, pat)?;
@@ -217,20 +250,6 @@ impl Parser<'_> {
             }
         }
         Ok(self.arena.append_declarators(decls))
-    }
-
-    fn record_lexical_names(
-        &self,
-        names: &[BoundName],
-        seen: &mut SmallVec<[BoundName; 8]>,
-    ) -> Result<(), JsError> {
-        for &(atom, span) in names {
-            if seen.iter().any(|&(other, _)| other == atom) {
-                return Err(self.redeclared(atom, span));
-            }
-            seen.push((atom, span));
-        }
-        Ok(())
     }
 
     fn require_declarator_initializer(
@@ -250,15 +269,6 @@ impl Parser<'_> {
                 "Missing initializer in destructuring declaration",
                 self.arena.pat(pat).span,
             ));
-        }
-        Ok(())
-    }
-
-    fn validate_for_declarations(&self, kind: VarKind, decls: Range) -> Result<(), JsError> {
-        for decl in self.arena.declarators(decls) {
-            if decl.init.is_none() {
-                self.require_declarator_initializer(kind, decl.pat)?;
-            }
         }
         Ok(())
     }
@@ -322,198 +332,158 @@ impl Parser<'_> {
                 }
                 self.finish_for_classic(start, ForInit::None)
             }
-            TokenKind::Keyword(Kw::Var | Kw::Const) => self.parse_for_var_head(start, is_await),
+            TokenKind::Keyword(Kw::Var | Kw::Const) => self.parse_for_head(start, is_await, true),
             TokenKind::Ident { .. } => {
                 let declaration = if self.at_contextual("using") {
-                    self.using_starts_for_head()?
+                    self.using_starts_declaration(true)?
                 } else if self.at_contextual("await") {
-                    self.await_using_starts_for_head()?
+                    self.await_using_starts_declaration()?
                 } else {
                     self.at_contextual("let") && self.let_starts_declaration()?
                 };
-                if declaration {
-                    self.parse_for_var_head(start, is_await)
-                } else {
-                    self.parse_for_expr_head(start, is_await)
-                }
+                self.parse_for_head(start, is_await, declaration)
             }
-            _ => self.parse_for_expr_head(start, is_await),
+            _ => self.parse_for_head(start, is_await, false),
         }
     }
 
-    fn parse_for_var_head(&mut self, start: u32, is_await: bool) -> Result<StmtId, JsError> {
+    /// Reads the keyword that starts a `for` head declaration.
+    fn for_var_kind(&mut self) -> Result<VarKind, JsError> {
         let kind = if self.at_kw(Kw::Var) {
-            self.bump()?;
-            self.has_var = true;
             VarKind::Var
         } else if self.at_kw(Kw::Const) {
-            self.bump()?;
             VarKind::Const
         } else if self.at_contextual("using") {
-            self.bump()?;
             VarKind::Using
         } else if self.at_contextual("await") {
-            if !self.ctx.allow_await {
-                return Err(JsError::syntax(
-                    "await using is only allowed in async functions and modules",
-                    self.cur.span,
-                ));
-            }
-            self.bump()?;
-            if !self.at_contextual("using") || self.cur.line_terminator_before {
-                return Err(self.unexpected());
-            }
-            self.bump()?;
             VarKind::AwaitUsing
         } else if self.at_contextual("let") {
-            self.bump()?;
             VarKind::Let
         } else {
             return Err(self.unexpected());
         };
-        let saved_allow_in = self.allow_in;
-        self.allow_in = false;
-        let decls_res = self.parse_declarator_list(kind, true);
-        self.allow_in = saved_allow_in;
-        let decls = decls_res?;
-        if self.at_kw(Kw::In) {
+        if kind == VarKind::AwaitUsing && !self.ctx.allow_await {
+            return Err(JsError::syntax(
+                "await using is only allowed in async functions and modules",
+                self.cur.span,
+            ));
+        }
+        if kind == VarKind::Var {
+            self.has_var = true;
+        }
+        self.parse_var_keyword(kind)?;
+        Ok(kind)
+    }
+
+    /// Parses a `for` head, which is a declaration or an expression, and finishes the statement.
+    fn parse_for_head(
+        &mut self,
+        start: u32,
+        is_await: bool,
+        declaration: bool,
+    ) -> Result<StmtId, JsError> {
+        let left = if declaration {
+            let kind = self.for_var_kind()?;
+            let decls = self.with_in_disallowed(|p| p.parse_declarator_list(kind, true))?;
+            ForHead::Var(kind, decls)
+        } else {
+            let expr = self.with_in_disallowed(|p| p.parse_expression())?;
+            ForHead::Expr(expr)
+        };
+        let is_in = self.at_kw(Kw::In);
+        let is_of = self.at_contextual("of");
+        if !is_in && !is_of {
             if is_await {
                 return Err(JsError::syntax(
                     "for-await can only be used with for-of loops",
                     self.cur.span,
                 ));
             }
-            if kind.is_using() {
+            return match left {
+                ForHead::Var(kind, decls) => {
+                    for decl in self.arena.declarators(decls) {
+                        if decl.init.is_none() {
+                            self.require_declarator_initializer(kind, decl.pat)?;
+                        }
+                    }
+                    self.finish_for_classic(start, ForInit::Var(kind, decls))
+                }
+                ForHead::Expr(expr) => self.finish_for_classic(start, ForInit::Expr(expr)),
+            };
+        }
+        if is_in {
+            if is_await {
+                return Err(JsError::syntax(
+                    "for-await can only be used with for-of loops",
+                    self.cur.span,
+                ));
+            }
+            if let ForHead::Var(kind, _) = &left
+                && kind.is_using()
+            {
                 return Err(JsError::syntax(
                     "using declarations are not allowed in for-in loops",
                     self.cur.span,
                 ));
             }
-            self.bump()?;
-            self.validate_for_in_of_declarators(kind, decls, false)?;
-            let right = self.parse_expression()?;
-            let body = self.parse_for_body()?;
-            let end = self.arena.stmt(body).span.end;
-            return Ok(self.arena.push_stmt(
-                StmtKind::ForIn {
-                    left: ForHead::Var(kind, decls),
-                    right,
-                    body,
-                },
-                Span::new(start, end),
-            ));
-        }
-        if self.at_contextual("of") {
-            self.bump()?;
-            self.validate_for_in_of_declarators(kind, decls, true)?;
-            let right = self.parse_assignment_expression()?;
-            let body = self.parse_for_body()?;
-            let end = self.arena.stmt(body).span.end;
-            return Ok(self.arena.push_stmt(
-                StmtKind::ForOf {
-                    left: ForHead::Var(kind, decls),
-                    right,
-                    body,
-                    is_await,
-                },
-                Span::new(start, end),
-            ));
-        }
-        if is_await {
+        } else if let ForHead::Expr(expr) = &left
+            && !is_await
+            && matches!(self.arena.expr(*expr).kind, ExprKind::Identifier(_))
+            && self.slice(self.arena.expr(*expr).span) == "async"
+        {
             return Err(JsError::syntax(
-                "for-await can only be used with for-of loops",
+                "The left-hand side of a for-of loop may not be 'async'",
                 self.cur.span,
             ));
         }
-        self.validate_for_declarations(kind, decls)?;
-        self.finish_for_classic(start, ForInit::Var(kind, decls))
-    }
-
-    fn parse_for_expr_head(&mut self, start: u32, is_await: bool) -> Result<StmtId, JsError> {
-        let saved_allow_in = self.allow_in;
-        self.allow_in = false;
-        let expr_res = self.parse_expression();
-        self.allow_in = saved_allow_in;
-        let expr = expr_res?;
-        if self.at_kw(Kw::In) {
-            if is_await {
-                return Err(JsError::syntax(
-                    "for-await can only be used with for-of loops",
-                    self.cur.span,
-                ));
+        self.bump()?;
+        match &left {
+            ForHead::Var(kind, decls) => {
+                self.validate_for_in_of_declarators(*kind, *decls, is_of)?;
             }
-            self.bump()?;
-            let left = ForHead::Expr(expr);
-            self.check_for_in_of_target(&left)?;
-            let right = self.parse_expression()?;
-            let body = self.parse_for_body()?;
-            let end = self.arena.stmt(body).span.end;
-            return Ok(self
-                .arena
-                .push_stmt(StmtKind::ForIn { left, right, body }, Span::new(start, end)));
+            ForHead::Expr(_) => self.check_for_in_of_target(&left)?,
         }
-        if self.at_contextual("of") {
-            let of_span = self.cur.span;
-            if !is_await
-                && matches!(self.arena.expr(expr).kind, ExprKind::Identifier(_))
-                && self.slice(self.arena.expr(expr).span) == "async"
-            {
-                return Err(JsError::syntax(
-                    "The left-hand side of a for-of loop may not be 'async'",
-                    of_span,
-                ));
+        let right = if is_of {
+            self.parse_assignment_expression()?
+        } else {
+            self.parse_expression()?
+        };
+        let body = self.parse_for_body()?;
+        let end = self.arena.stmt(body).span.end;
+        let span = Span::new(start, end);
+        let kind = if is_of {
+            StmtKind::ForOf {
+                left,
+                right,
+                body,
+                is_await,
             }
-            self.bump()?;
-            let left = ForHead::Expr(expr);
-            self.check_for_in_of_target(&left)?;
-            let right = self.parse_assignment_expression()?;
-            let body = self.parse_for_body()?;
-            let end = self.arena.stmt(body).span.end;
-            return Ok(self.arena.push_stmt(
-                StmtKind::ForOf {
-                    left,
-                    right,
-                    body,
-                    is_await,
-                },
-                Span::new(start, end),
-            ));
-        }
-        if is_await {
-            return Err(JsError::syntax(
-                "for-await can only be used with for-of loops",
-                self.cur.span,
-            ));
-        }
-        self.finish_for_classic(start, ForInit::Expr(expr))
+        } else {
+            StmtKind::ForIn { left, right, body }
+        };
+        Ok(self.arena.push_stmt(kind, span))
     }
 
     fn parse_for_body(&mut self) -> Result<StmtId, JsError> {
         self.expect_punct(Punct::RParen)?;
-        self.ctx.in_loop += 1;
-        let res = self.parse_statement(true);
-        self.ctx.in_loop -= 1;
-        res
+        self.parse_loop_body()
     }
 
     fn finish_for_classic(&mut self, start: u32, init: ForInit) -> Result<StmtId, JsError> {
         self.expect_punct(Punct::Semicolon)?;
         let test = if self.at_punct(Punct::Semicolon) {
-            super::super::ast::ExprId::NONE
+            ExprId::NONE
         } else {
             self.parse_expression()?
         };
         self.expect_punct(Punct::Semicolon)?;
         let update = if self.at_punct(Punct::RParen) {
-            super::super::ast::ExprId::NONE
+            ExprId::NONE
         } else {
             self.parse_expression()?
         };
         self.expect_punct(Punct::RParen)?;
-        self.ctx.in_loop += 1;
-        let body_res = self.parse_statement(true);
-        self.ctx.in_loop -= 1;
-        let body = body_res?;
+        let body = self.parse_loop_body()?;
         let end = self.arena.stmt(body).span.end;
         Ok(self.arena.push_stmt(
             StmtKind::For {
@@ -526,19 +496,14 @@ impl Parser<'_> {
         ))
     }
 
+    /// `single_position` is checked by the statement parser, which rejects a strict function
+    /// in a single-statement slot before calling this.
     pub(crate) fn parse_function_declaration(
         &mut self,
         start: u32,
         is_async: bool,
-        single_position: bool,
+        _single_position: bool,
     ) -> Result<StmtId, JsError> {
-        if single_position && self.strict {
-            return Err(JsError::syntax(
-                "In strict mode code, functions can only be declared at top level or inside a block",
-                self.cur.span,
-            ));
-        }
-
         if is_async {
             if !self.at_contextual("async") {
                 return Err(self.unexpected());
@@ -579,15 +544,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let saved = self.enter_function_scope(ScopeEnter {
-            strict,
-            is_async,
-            is_generator,
-            is_arrow: false,
-            allow_super: false,
-            allow_super_call: false,
-            allow_return: true,
-        });
+        let saved = self.enter_function_scope(ScopeEnter::new(strict, is_async, is_generator));
         let name = if mode == FunctionMode::Expression {
             self.parse_function_name(mode)?
         } else {
@@ -600,36 +557,26 @@ impl Parser<'_> {
         if final_strict && let Some((atom, span)) = name {
             self.check_strict_binding_name(atom, span)?;
         }
-        let mentions_arguments = self.mentions_arguments;
-        let mentions_new_target = self.mentions_new_target;
-        let has_direct_eval = self.has_direct_eval;
-        let has_var = self.has_var;
-        let lazy = self.function_lazy_bits(true);
-        let lazy_refs = self.restore_scope(saved);
         let span = Span::new(start, body_span.end);
-        let func = self.arena.push_function(FunctionAst {
-            name: name.map(|(atom, _)| atom),
-            params: params.range,
-            body: body_range,
-            expr_body: super::super::ast::ExprId::NONE,
-            strict: final_strict,
-            is_async,
-            is_generator,
-            is_arrow: false,
-            kind: match mode {
-                FunctionMode::Expression => FunctionKind::Expression,
-                FunctionMode::Declaration | FunctionMode::DefaultExport => {
-                    FunctionKind::Declaration
-                }
+        let kind = match mode {
+            FunctionMode::Expression => FunctionKind::Expression,
+            FunctionMode::Declaration | FunctionMode::DefaultExport => FunctionKind::Declaration,
+        };
+        let func = self.finish_function(
+            FunctionSpec {
+                name: name.map(|(atom, _)| atom),
+                params: params.range,
+                body: body_range,
+                expr_body: ExprId::NONE,
+                strict: final_strict,
+                is_async,
+                is_generator,
+                kind,
+                span,
+                lazy_allowed: true,
             },
-            span,
-            mentions_arguments,
-            mentions_new_target,
-            has_direct_eval,
-            has_var,
-            lazy,
-            lazy_refs,
-        });
+            saved,
+        );
         Ok((func, span))
     }
 
@@ -640,19 +587,9 @@ impl Parser<'_> {
         outer_await_reserved: bool,
         outer_yield_reserved: bool,
     ) -> Result<(), JsError> {
-        let raw = self.slice(span);
-        let name = if raw.as_bytes().contains(&b'\\') {
-            self.atom_text(atom)
-        } else {
-            raw
-        };
-        if outer_await_reserved && name == "await" {
-            return Err(JsError::syntax("Unexpected reserved word 'await'", span));
-        }
-        if outer_yield_reserved && name == "yield" {
-            return Err(JsError::syntax("Unexpected reserved word 'yield'", span));
-        }
-        Ok(())
+        let escaped = self.slice(span).as_bytes().contains(&b'\\');
+        let name = self.token_identifier_text(atom, span, escaped);
+        self.check_reserved_word(name, span, outer_await_reserved, outer_yield_reserved)
     }
 
     fn parse_function_name(&mut self, mode: FunctionMode) -> Result<Option<(Atom, Span)>, JsError> {
@@ -680,44 +617,31 @@ impl Parser<'_> {
     pub(crate) fn parse_method_function(&mut self, opts: MethodOptions) -> Result<FnId, JsError> {
         let strict = opts.strict_override.unwrap_or(self.strict);
         let saved: SavedContext = self.enter_function_scope(ScopeEnter {
-            strict,
-            is_async: opts.is_async,
-            is_generator: opts.is_generator,
-            is_arrow: false,
             allow_super: opts.allow_super,
             allow_super_call: opts.allow_super_call,
-            allow_return: true,
+            ..ScopeEnter::new(strict, opts.is_async, opts.is_generator)
         });
         let params = self.parse_formal_parameters()?;
         self.check_param_arity(&params, opts.arity)?;
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
-        let mentions_arguments = self.mentions_arguments;
-        let mentions_new_target = self.mentions_new_target;
-        let has_direct_eval = self.has_direct_eval;
-        let has_var = self.has_var;
-        let lazy = self.function_lazy_bits(false);
-        let lazy_refs = self.restore_scope(saved);
         let span = Span::new(opts.start, body_span.end);
-        Ok(self.arena.push_function(FunctionAst {
-            name: None,
-            params: params.range,
-            body: body_range,
-            expr_body: super::super::ast::ExprId::NONE,
-            strict: final_strict,
-            is_async: opts.is_async,
-            is_generator: opts.is_generator,
-            is_arrow: false,
-            kind: FunctionKind::Method,
-            span,
-            mentions_arguments,
-            mentions_new_target,
-            has_direct_eval,
-            has_var,
-            lazy,
-            lazy_refs,
-        }))
+        Ok(self.finish_function(
+            FunctionSpec {
+                name: None,
+                params: params.range,
+                body: body_range,
+                expr_body: ExprId::NONE,
+                strict: final_strict,
+                is_async: opts.is_async,
+                is_generator: opts.is_generator,
+                kind: FunctionKind::Method,
+                span,
+                lazy_allowed: false,
+            },
+            saved,
+        ))
     }
 
     fn check_param_arity(

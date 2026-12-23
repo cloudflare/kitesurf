@@ -9,20 +9,13 @@ mod lhs;
 mod object;
 mod primary;
 
-pub(crate) use object::ParsedKey;
+pub(crate) use object::{MethodModifiers, ParsedKey, is_property_key_start, method_arity};
 
 use super::ast::{AssignOp, BinaryOp, ExprId, ExprKind, LogicalOp, UnaryOp, UpdateOp};
 use super::lexer::{Kw, Punct, TokenKind};
 use super::{MAX_CHAIN_LENGTH, Parser};
 use crate::parser::PError as JsError;
 use crate::error::Span;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LogicalMask {
-    None,
-    AndOr,
-    Nullish,
-}
 
 /// The test and value of each `a ? b :` in a row. Nearly all have only one, and a vector would
 /// allocate for it.
@@ -43,6 +36,18 @@ impl Parser<'_> {
         parse: impl FnOnce(&mut Self) -> Result<T, JsError>,
     ) -> Result<T, JsError> {
         let saved = std::mem::replace(&mut self.allow_in, true);
+        let result = parse(self);
+        self.allow_in = saved;
+        result
+    }
+
+    /// Parses with `in` banned, as a `for` initializer requires.
+    #[inline(always)]
+    pub(crate) fn with_in_disallowed<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, JsError>,
+    ) -> Result<T, JsError> {
+        let saved = std::mem::replace(&mut self.allow_in, false);
         let result = parse(self);
         self.allow_in = saved;
         result
@@ -85,10 +90,7 @@ impl Parser<'_> {
             let potential = maybe_arrow
                 && arrow::after_ident_arrow_possible(self.lexer.bytes, span.end as usize)
                     .unwrap_or(true);
-            potential
-                || (span.end - span.start == 5
-                    && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
-                    && self.at_contextual("async"))
+            potential || self.at_async_keyword()
         };
         if (ident_candidate || self.at_punct(Punct::LParen))
             && let Some(arrow) = self.try_parse_arrow()?
@@ -206,14 +208,6 @@ impl Parser<'_> {
         min_prec: u8,
         allow_in: bool,
     ) -> Result<ExprId, JsError> {
-        self.parse_binary_expression_inner(min_prec, allow_in)
-    }
-
-    fn parse_binary_expression_inner(
-        &mut self,
-        min_prec: u8,
-        allow_in: bool,
-    ) -> Result<ExprId, JsError> {
         let mut left = self.parse_unary_expression()?;
         while let Some(info) = self.binary_op(allow_in) {
             if info.prec < min_prec {
@@ -316,13 +310,11 @@ impl Parser<'_> {
     }
 
     fn check_nullish_mix(&self, op: LogicalOp, left: ExprId, right: ExprId) -> Result<(), JsError> {
-        let want = match op {
-            LogicalOp::Nullish => LogicalMask::Nullish,
-            LogicalOp::And | LogicalOp::Or => LogicalMask::AndOr,
-        };
+        let nullish = op == LogicalOp::Nullish;
         for id in [left, right] {
-            let mask = self.logical_mask(id);
-            if mask != LogicalMask::None && mask != want {
+            if let ExprKind::Logical { op: inner, .. } = &self.arena.expr(id).kind
+                && (*inner == LogicalOp::Nullish) != nullish
+            {
                 return Err(JsError::syntax(
                     "Cannot mix '??' with '&&' or '||' without parentheses",
                     self.arena.expr(id).span,
@@ -332,16 +324,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn logical_mask(&self, id: ExprId) -> LogicalMask {
-        match &self.arena.expr(id).kind {
-            ExprKind::Logical { op, .. } => match op {
-                LogicalOp::Nullish => LogicalMask::Nullish,
-                LogicalOp::And | LogicalOp::Or => LogicalMask::AndOr,
-            },
-            _ => LogicalMask::None,
-        }
-    }
-
     pub(crate) fn parse_unary_expression(&mut self) -> Result<ExprId, JsError> {
         self.push_depth(self.cur.span)?;
         let res = self.parse_unary_expression_inner();
@@ -349,67 +331,41 @@ impl Parser<'_> {
         res
     }
 
+    fn update_op(&self) -> Option<UpdateOp> {
+        match self.cur.kind {
+            TokenKind::Punct(Punct::PlusPlus) => Some(UpdateOp::Increment),
+            TokenKind::Punct(Punct::MinusMinus) => Some(UpdateOp::Decrement),
+            _ => None,
+        }
+    }
+
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
         let mut ops: smallvec::SmallVec<[PrefixOp; 8]> = smallvec::SmallVec::new();
         loop {
             let start = self.cur.span.start;
-            match self.cur.kind {
-                TokenKind::Punct(Punct::Plus) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Unary(UnaryOp::Plus, start));
-                }
-                TokenKind::Punct(Punct::Minus) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Unary(UnaryOp::Minus, start));
-                }
-                TokenKind::Punct(Punct::Not) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Unary(UnaryOp::Not, start));
-                }
-                TokenKind::Punct(Punct::Tilde) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Unary(UnaryOp::BitNot, start));
-                }
-                TokenKind::Keyword(Kw::Delete) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Delete(start));
-                }
-                TokenKind::Keyword(Kw::Void) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Unary(UnaryOp::Void, start));
-                }
-                TokenKind::Keyword(Kw::Typeof) => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Unary(UnaryOp::Typeof, start));
-                }
-                TokenKind::Punct(Punct::PlusPlus) | TokenKind::Punct(Punct::MinusMinus) => {
-                    let op = if self.at_punct(Punct::PlusPlus) {
-                        UpdateOp::Increment
-                    } else {
-                        UpdateOp::Decrement
-                    };
-                    self.bump()?;
-                    ops.push(PrefixOp::Update(op, start));
-                }
-                _ if self.at_contextual("await") && self.ctx.allow_await => {
-                    self.bump()?;
-                    ops.push(PrefixOp::Await(start));
-                }
+            let op = match self.cur.kind {
+                TokenKind::Punct(Punct::Plus) => PrefixOp::Unary(UnaryOp::Plus, start),
+                TokenKind::Punct(Punct::Minus) => PrefixOp::Unary(UnaryOp::Minus, start),
+                TokenKind::Punct(Punct::Not) => PrefixOp::Unary(UnaryOp::Not, start),
+                TokenKind::Punct(Punct::Tilde) => PrefixOp::Unary(UnaryOp::BitNot, start),
+                TokenKind::Keyword(Kw::Delete) => PrefixOp::Delete(start),
+                TokenKind::Keyword(Kw::Void) => PrefixOp::Unary(UnaryOp::Void, start),
+                TokenKind::Keyword(Kw::Typeof) => PrefixOp::Unary(UnaryOp::Typeof, start),
+                TokenKind::Punct(Punct::PlusPlus) => PrefixOp::Update(UpdateOp::Increment, start),
+                TokenKind::Punct(Punct::MinusMinus) => PrefixOp::Update(UpdateOp::Decrement, start),
+                _ if self.at_contextual("await") && self.ctx.allow_await => PrefixOp::Await(start),
                 _ => break,
-            }
+            };
+            self.bump()?;
+            ops.push(op);
             if ops.len() as u32 > MAX_CHAIN_LENGTH {
                 return Err(self.depth_limit_error(Span::new(start, start)));
             }
         }
         let mut expr = self.parse_lhs_expression()?;
         if !self.cur.line_terminator_before
-            && (self.at_punct(Punct::PlusPlus) || self.at_punct(Punct::MinusMinus))
+            && let Some(op) = self.update_op()
         {
-            let op = if self.at_punct(Punct::PlusPlus) {
-                UpdateOp::Increment
-            } else {
-                UpdateOp::Decrement
-            };
             self.check_simple_assign_target(expr, true)?;
             let end_tok = self.bump()?;
             let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
@@ -481,57 +437,38 @@ impl Parser<'_> {
     }
 
     fn binary_op(&self, allow_in: bool) -> Option<BinInfo> {
-        let kind = match self.cur.kind {
-            TokenKind::Punct(Punct::OrOr) => BinKind::Logical(LogicalOp::Or),
-            TokenKind::Punct(Punct::QuestionQuestion) => BinKind::Logical(LogicalOp::Nullish),
-            TokenKind::Punct(Punct::AndAnd) => BinKind::Logical(LogicalOp::And),
-            TokenKind::Punct(Punct::BitOr) => BinKind::Binary(BinaryOp::BitOr),
-            TokenKind::Punct(Punct::BitXor) => BinKind::Binary(BinaryOp::BitXor),
-            TokenKind::Punct(Punct::BitAnd) => BinKind::Binary(BinaryOp::BitAnd),
-            TokenKind::Punct(Punct::EqEq) => BinKind::Binary(BinaryOp::Eq),
-            TokenKind::Punct(Punct::Neq) => BinKind::Binary(BinaryOp::Neq),
-            TokenKind::Punct(Punct::EqEqEq) => BinKind::Binary(BinaryOp::StrictEq),
-            TokenKind::Punct(Punct::NeqEq) => BinKind::Binary(BinaryOp::StrictNeq),
-            TokenKind::Punct(Punct::Lt) => BinKind::Binary(BinaryOp::Lt),
-            TokenKind::Punct(Punct::Le) => BinKind::Binary(BinaryOp::Le),
-            TokenKind::Punct(Punct::Gt) => BinKind::Binary(BinaryOp::Gt),
-            TokenKind::Punct(Punct::Ge) => BinKind::Binary(BinaryOp::Ge),
-            TokenKind::Keyword(Kw::Instanceof) => BinKind::Binary(BinaryOp::Instanceof),
-            TokenKind::Keyword(Kw::In) if allow_in => BinKind::RelationalIn,
-            TokenKind::Punct(Punct::Shl) => BinKind::Binary(BinaryOp::Shl),
-            TokenKind::Punct(Punct::Shr) => BinKind::Binary(BinaryOp::Shr),
-            TokenKind::Punct(Punct::Ushr) => BinKind::Binary(BinaryOp::Ushr),
-            TokenKind::Punct(Punct::Plus) => BinKind::Binary(BinaryOp::Add),
-            TokenKind::Punct(Punct::Minus) => BinKind::Binary(BinaryOp::Sub),
-            TokenKind::Punct(Punct::Star) => BinKind::Binary(BinaryOp::Mul),
-            TokenKind::Punct(Punct::Slash) => BinKind::Binary(BinaryOp::Div),
-            TokenKind::Punct(Punct::Percent) => BinKind::Binary(BinaryOp::Mod),
-            TokenKind::Punct(Punct::StarStar) => BinKind::Binary(BinaryOp::Exp),
+        let (kind, prec) = match self.cur.kind {
+            TokenKind::Punct(Punct::OrOr) => (BinKind::Logical(LogicalOp::Or), 1),
+            TokenKind::Punct(Punct::QuestionQuestion) => (BinKind::Logical(LogicalOp::Nullish), 1),
+            TokenKind::Punct(Punct::AndAnd) => (BinKind::Logical(LogicalOp::And), 2),
+            TokenKind::Punct(Punct::BitOr) => (BinKind::Binary(BinaryOp::BitOr), 3),
+            TokenKind::Punct(Punct::BitXor) => (BinKind::Binary(BinaryOp::BitXor), 4),
+            TokenKind::Punct(Punct::BitAnd) => (BinKind::Binary(BinaryOp::BitAnd), 5),
+            TokenKind::Punct(Punct::EqEq) => (BinKind::Binary(BinaryOp::Eq), 6),
+            TokenKind::Punct(Punct::Neq) => (BinKind::Binary(BinaryOp::Neq), 6),
+            TokenKind::Punct(Punct::EqEqEq) => (BinKind::Binary(BinaryOp::StrictEq), 6),
+            TokenKind::Punct(Punct::NeqEq) => (BinKind::Binary(BinaryOp::StrictNeq), 6),
+            TokenKind::Punct(Punct::Lt) => (BinKind::Binary(BinaryOp::Lt), 7),
+            TokenKind::Punct(Punct::Le) => (BinKind::Binary(BinaryOp::Le), 7),
+            TokenKind::Punct(Punct::Gt) => (BinKind::Binary(BinaryOp::Gt), 7),
+            TokenKind::Punct(Punct::Ge) => (BinKind::Binary(BinaryOp::Ge), 7),
+            TokenKind::Keyword(Kw::Instanceof) => (BinKind::Binary(BinaryOp::Instanceof), 7),
+            TokenKind::Keyword(Kw::In) if allow_in => (BinKind::RelationalIn, 7),
+            TokenKind::Punct(Punct::Shl) => (BinKind::Binary(BinaryOp::Shl), 8),
+            TokenKind::Punct(Punct::Shr) => (BinKind::Binary(BinaryOp::Shr), 8),
+            TokenKind::Punct(Punct::Ushr) => (BinKind::Binary(BinaryOp::Ushr), 8),
+            TokenKind::Punct(Punct::Plus) => (BinKind::Binary(BinaryOp::Add), 9),
+            TokenKind::Punct(Punct::Minus) => (BinKind::Binary(BinaryOp::Sub), 9),
+            TokenKind::Punct(Punct::Star) => (BinKind::Binary(BinaryOp::Mul), 10),
+            TokenKind::Punct(Punct::Slash) => (BinKind::Binary(BinaryOp::Div), 10),
+            TokenKind::Punct(Punct::Percent) => (BinKind::Binary(BinaryOp::Mod), 10),
+            TokenKind::Punct(Punct::StarStar) => (BinKind::Binary(BinaryOp::Exp), 11),
             _ => return None,
-        };
-        let prec = match kind {
-            BinKind::Logical(LogicalOp::Or | LogicalOp::Nullish) => 1,
-            BinKind::Logical(LogicalOp::And) => 2,
-            BinKind::Binary(BinaryOp::BitOr) => 3,
-            BinKind::Binary(BinaryOp::BitXor) => 4,
-            BinKind::Binary(BinaryOp::BitAnd) => 5,
-            BinKind::Binary(
-                BinaryOp::Eq | BinaryOp::Neq | BinaryOp::StrictEq | BinaryOp::StrictNeq,
-            ) => 6,
-            BinKind::Binary(
-                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Instanceof,
-            )
-            | BinKind::RelationalIn => 7,
-            BinKind::Binary(BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Ushr) => 8,
-            BinKind::Binary(BinaryOp::Add | BinaryOp::Sub) => 9,
-            BinKind::Binary(BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod) => 10,
-            BinKind::Binary(BinaryOp::Exp) => 11,
-            _ => 0,
         };
         Some(BinInfo {
             kind,
             prec,
-            right_assoc: kind == BinKind::Binary(BinaryOp::Exp),
+            right_assoc: prec == 11,
         })
     }
 

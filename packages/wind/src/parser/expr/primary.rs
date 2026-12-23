@@ -6,7 +6,7 @@
 
 use smallvec::SmallVec;
 
-use super::super::ast::{ArrayElem, ExprId, ExprKind, TemplatePart};
+use super::super::ast::{ArrayElem, ExprId, ExprKind, TemplatePart, TemplateQuasi};
 use super::super::lexer::{decode_string, decode_template_quasi, Kw, LexerState, Punct, TokenKind};
 use super::super::stmt::FunctionMode;
 use super::super::{Parser, Range};
@@ -30,25 +30,32 @@ impl Parser<'_> {
             TokenKind::Punct(Punct::Slash) | TokenKind::Punct(Punct::SlashAssign) => {
                 self.parse_regexp_literal()
             }
-            TokenKind::Keyword(Kw::True) => {
+            TokenKind::Keyword(k @ (Kw::True | Kw::False)) => {
                 let span = self.bump()?;
-                Ok(self.arena.push_expr(ExprKind::Boolean(true), span))
-            }
-            TokenKind::Keyword(Kw::False) => {
-                let span = self.bump()?;
-                Ok(self.arena.push_expr(ExprKind::Boolean(false), span))
+                Ok(self.arena.push_expr(ExprKind::Boolean(k == Kw::True), span))
             }
             TokenKind::Keyword(Kw::Null) => {
                 let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::Null, span))
             }
-            TokenKind::Keyword(Kw::This) => {
+            TokenKind::Keyword(k @ (Kw::This | Kw::Super)) => {
+                let is_super = k == Kw::Super;
+                if is_super && !self.ctx.allow_super {
+                    return Err(JsError::syntax(
+                        "'super' keyword unexpected here",
+                        self.cur.span,
+                    ));
+                }
                 let span = self.bump()?;
                 let atom = self.atoms.intern("this");
                 self.note_lazy_ref(atom);
-                Ok(self.arena.push_expr(ExprKind::This, span))
+                let kind = if is_super {
+                    ExprKind::Super
+                } else {
+                    ExprKind::This
+                };
+                Ok(self.arena.push_expr(kind, span))
             }
-            TokenKind::Keyword(Kw::Super) => self.parse_super_expression(),
             TokenKind::Keyword(Kw::Function) => {
                 let (func, span) = self.parse_function_after_keyword(
                     start,
@@ -60,7 +67,19 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Kw::Class) => self.parse_class_expression(),
             TokenKind::Keyword(Kw::Import) => self.parse_import_expression(),
-            TokenKind::Keyword(Kw::New) => self.parse_new_expression_checked(),
+            TokenKind::Keyword(Kw::New) => {
+                let expr = self.parse_new_expression()?;
+                let node = self.arena.expr(expr);
+                if let ExprKind::New { callee, .. } = &node.kind
+                    && self.callee_roots_in_import_call(*callee)
+                {
+                    return Err(JsError::syntax(
+                        "ImportCall cannot be used with 'new'",
+                        node.span,
+                    ));
+                }
+                Ok(expr)
+            }
             TokenKind::Ident { .. } => self.parse_identifier_or_async_function(start),
             TokenKind::PrivateIdent { has_escape } => {
                 self.parse_private_name_expression(has_escape)
@@ -73,11 +92,7 @@ impl Parser<'_> {
     }
 
     fn parse_identifier_or_async_function(&mut self, start: u32) -> Result<ExprId, JsError> {
-        let span = self.cur.span;
-        if span.end - span.start == 5
-            && self.lexer.bytes.get(start as usize) == Some(&b'a')
-            && self.at_contextual("async")
-        {
+        if self.at_async_keyword() {
             let next = self.peek()?;
             if matches!(next.kind, TokenKind::Keyword(Kw::Function)) && !next.line_terminator_before
             {
@@ -102,30 +117,27 @@ impl Parser<'_> {
     fn parse_private_name_expression(&mut self, has_escape: bool) -> Result<ExprId, JsError> {
         self.has_private = true;
         self.check_expressions = true;
+        let token = self.cur;
         let span = self.bump()?;
-        let inner_span = Span::new(span.start + 1, span.end);
-        let atom = if has_escape {
-            self.intern_ident_span(inner_span, true)?
-        } else {
-            self.atoms.intern(self.slice(inner_span))
-        };
+        let atom = self.intern_private_name(token, has_escape)?;
         if !(self.at_kw(Kw::In) && self.allow_in) {
             return Err(JsError::syntax("Unexpected private identifier", span));
         }
         Ok(self.arena.push_expr(ExprKind::PrivateName(atom), span))
     }
 
-    fn parse_super_expression(&mut self) -> Result<ExprId, JsError> {
-        if !self.ctx.allow_super {
+    pub(crate) fn reject_legacy_octal(
+        &self,
+        legacy_octal: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if legacy_octal && self.strict {
             return Err(JsError::syntax(
-                "'super' keyword unexpected here",
-                self.cur.span,
+                "Octal literals are not allowed in strict mode.",
+                span,
             ));
         }
-        let span = self.bump()?;
-        let atom = self.atoms.intern("this");
-        self.note_lazy_ref(atom);
-        Ok(self.arena.push_expr(ExprKind::Super, span))
+        Ok(())
     }
 
     fn parse_number_literal(&mut self) -> Result<ExprId, JsError> {
@@ -136,12 +148,7 @@ impl Parser<'_> {
                 value,
                 legacy_octal,
             } => {
-                if legacy_octal && self.strict {
-                    return Err(JsError::syntax(
-                        "Octal literals are not allowed in strict mode.",
-                        token.span,
-                    ));
-                }
+                self.reject_legacy_octal(legacy_octal, token.span)?;
                 Ok(self.arena.expr_number(value, token.span))
             }
             _ => Err(self.unexpected_token(token)),
@@ -254,37 +261,33 @@ impl Parser<'_> {
             .push_expr(ExprKind::Spread { arg }, Span::new(ellipsis.start, end)))
     }
 
+    fn decode_quasi(&mut self, span: Span, tagged: bool) -> Result<TemplateQuasi, JsError> {
+        decode_template_quasi(
+            &mut self.arena,
+            self.source,
+            span,
+            tagged,
+            self.decode_surrogates,
+        )
+    }
+
     pub(crate) fn parse_template_literal(
         &mut self,
         tagged: bool,
     ) -> Result<(Range, Span), JsError> {
         let first = self.cur;
         let literal_start = first.span.start.saturating_sub(1);
-        if matches!(first.kind, TokenKind::TemplateNoSub) {
+        let no_sub = matches!(first.kind, TokenKind::TemplateNoSub);
+        if no_sub {
             self.bump()?;
-            let quasi = decode_template_quasi(
-                &mut self.arena,
-                self.source,
-                first.span,
-                tagged,
-                self.decode_surrogates,
-            )?;
-            let range = self
-                .arena
-                .append_template_parts([TemplatePart::Quasi(quasi)]);
-            let end = first.span.end + 1;
-            return Ok((range, Span::new(literal_start, end)));
         }
-        let head = self.bump()?;
         let mut parts: SmallVec<[TemplatePart; 4]> = SmallVec::new();
-        let quasi = decode_template_quasi(
-            &mut self.arena,
-            self.source,
-            head,
-            tagged,
-            self.decode_surrogates,
-        )?;
-        parts.push(TemplatePart::Quasi(quasi));
+        let head = if no_sub { first.span } else { self.bump()? };
+        parts.push(TemplatePart::Quasi(self.decode_quasi(head, tagged)?));
+        if no_sub {
+            let range = self.arena.append_template_parts(parts);
+            return Ok((range, Span::new(literal_start, head.end + 1)));
+        }
         loop {
             let expr = self.with_in_allowed(|p| p.parse_expression())?;
             parts.push(TemplatePart::Expr(expr));
@@ -297,46 +300,23 @@ impl Parser<'_> {
                 .lex_template_continuation(brace.span.end as usize)?;
             self.prev_end = brace.span.end;
             self.cur = cont;
-            let quasi = decode_template_quasi(
-                &mut self.arena,
-                self.source,
-                cont.span,
-                tagged,
-                self.decode_surrogates,
-            )?;
-            parts.push(TemplatePart::Quasi(quasi));
-            match cont.kind {
-                TokenKind::TemplateTail => {
-                    let end = cont.span.end + 1;
-                    self.bump()?;
-                    let range = self.arena.append_template_parts(parts);
-                    return Ok((range, Span::new(literal_start, end)));
-                }
-                TokenKind::TemplateMiddle => {
-                    self.bump()?;
-                }
+            let tail = match cont.kind {
+                TokenKind::TemplateTail => true,
+                TokenKind::TemplateMiddle => false,
                 _ => {
                     return Err(JsError::syntax(
                         "Invalid template literal continuation",
                         cont.span,
                     ));
                 }
+            };
+            parts.push(TemplatePart::Quasi(self.decode_quasi(cont.span, tagged)?));
+            self.bump()?;
+            if tail {
+                let range = self.arena.append_template_parts(parts);
+                return Ok((range, Span::new(literal_start, cont.span.end + 1)));
             }
         }
-    }
-
-    fn parse_new_expression_checked(&mut self) -> Result<ExprId, JsError> {
-        let expr = self.parse_new_expression()?;
-        let node = self.arena.expr(expr);
-        if let ExprKind::New { callee, .. } = &node.kind
-            && self.callee_roots_in_import_call(*callee)
-        {
-            return Err(JsError::syntax(
-                "ImportCall cannot be used with 'new'",
-                node.span,
-            ));
-        }
-        Ok(expr)
     }
 
     fn callee_roots_in_import_call(&self, mut id: ExprId) -> bool {
@@ -381,11 +361,7 @@ impl Parser<'_> {
                 span,
             ));
         }
-        let meta = self.intern_text("import");
-        let property = self.intern_text("meta");
-        Ok(self
-            .arena
-            .push_expr(ExprKind::MetaProperty { meta, property }, span))
+        Ok(self.push_meta("import", "meta", span))
     }
 
     fn parse_import_call(&mut self, import_span: Span) -> Result<ExprId, JsError> {
@@ -401,28 +377,22 @@ impl Parser<'_> {
         }
         let mut args: SmallVec<[ExprId; 2]> = SmallVec::new();
         self.parse_import_arg(&mut args)?;
-        self.parse_import_tail_arg(&mut args)?;
+        if self.eat_punct(Punct::Comma)? && !self.at_punct(Punct::RParen) {
+            self.parse_import_arg(&mut args)?;
+            let _ = self.eat_punct(Punct::Comma)?;
+            if !self.at_punct(Punct::RParen) {
+                return Err(JsError::syntax(
+                    "Dynamic import accepts at most two arguments",
+                    self.cur.span,
+                ));
+            }
+        }
         let rparen = self.expect_punct(Punct::RParen)?;
         let range = self.arena.append_exprs(&args);
         Ok(self.arena.push_expr(
             ExprKind::ImportCall { args: range },
             Span::new(import_span.start, rparen.end),
         ))
-    }
-
-    fn parse_import_tail_arg(&mut self, args: &mut SmallVec<[ExprId; 2]>) -> Result<(), JsError> {
-        if !self.eat_punct(Punct::Comma)? || self.at_punct(Punct::RParen) {
-            return Ok(());
-        }
-        self.parse_import_arg(args)?;
-        let _ = self.eat_punct(Punct::Comma)?;
-        if !self.at_punct(Punct::RParen) {
-            return Err(JsError::syntax(
-                "Dynamic import accepts at most two arguments",
-                self.cur.span,
-            ));
-        }
-        Ok(())
     }
 
     fn parse_import_arg(&mut self, args: &mut SmallVec<[ExprId; 2]>) -> Result<(), JsError> {
