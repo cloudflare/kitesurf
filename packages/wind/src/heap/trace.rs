@@ -461,6 +461,8 @@ impl Heap {
     /// Passes on what was written since the last collection, and returns the objects among it.
     /// The pattern names every field, so a new arena does not compile until it is added here.
     pub(crate) fn begin_collection(&mut self, work: &mut Work) -> Vec<ObjectId> {
+        let room = self.marks.next_growth(self.cells.len());
+        self.make_room_below_table(room);
         let full = work.full;
         let Self {
             cells,
@@ -511,6 +513,7 @@ impl Heap {
             gc_count: _,
             gc_threshold: _,
             pace: _,
+            last_room_request: _,
         } = self;
         revisit(&mut strings.dynamic, work);
         revisit(symbols, work);
