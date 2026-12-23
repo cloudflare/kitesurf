@@ -177,7 +177,7 @@ fn bigint_to_i128(big: &crate::bigint::BigInt) -> Option<i128> {
     match sign {
         Sign::Minus => Some((magnitude as i128).wrapping_neg()),
         Sign::Plus => i128::try_from(magnitude).ok(),
-        Sign::NoSign => Some(0),
+        Sign::Zero => Some(0),
     }
 }
 

@@ -64,10 +64,10 @@ pub fn pow(base: &BigInt, exponent: &BigInt) -> Result<BigInt, JsError> {
     if exponent.sign() == Sign::Minus {
         return Err(range_error("BigInt negative exponent"));
     }
-    if exponent.sign() == Sign::NoSign {
+    if exponent.sign() == Sign::Zero {
         return Ok(BigInt::ONE);
     }
-    if base.sign() == Sign::NoSign {
+    if base.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
     }
     if base == &BigInt::ONE {
@@ -124,10 +124,10 @@ pub fn shr(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
 }
 
 fn shift_common(x: &BigInt, amount: &BigInt, right: bool) -> Result<BigInt, JsError> {
-    if x.sign() == Sign::NoSign {
+    if x.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
     }
-    if amount.sign() == Sign::NoSign {
+    if amount.sign() == Sign::Zero {
         return Ok(x.clone());
     }
     let left = (amount.sign() != Sign::Minus) != right;
@@ -256,7 +256,7 @@ pub(crate) fn round_shifted(magnitude: &BigUint, shift: u64) -> u64 {
 
 /// Converts a BigInt to the nearest Number value, rounding ties to even.
 pub fn to_f64(value: &BigInt) -> f64 {
-    if value.sign() == Sign::NoSign {
+    if value.sign() == Sign::Zero {
         return 0.0;
     }
     let negative = value.sign() == Sign::Minus;

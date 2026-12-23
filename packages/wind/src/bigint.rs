@@ -15,7 +15,7 @@ mod radix;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Sign {
     Minus,
-    NoSign,
+    Zero,
     Plus,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -202,7 +202,7 @@ pub struct BigInt {
 
 impl BigInt {
     pub const ZERO: BigInt = BigInt {
-        sign: Sign::NoSign,
+        sign: Sign::Zero,
         mag: BigUint::ZERO,
     };
     pub const ONE: BigInt = BigInt {
@@ -217,7 +217,7 @@ impl BigInt {
         BigInt::from_biguint(sign, BigUint::new(digits))
     }
     pub fn from_biguint(sign: Sign, mag: BigUint) -> BigInt {
-        if sign == Sign::NoSign || mag.is_zero() {
+        if sign == Sign::Zero || mag.is_zero() {
             BigInt::ZERO
         } else {
             BigInt { sign, mag }
@@ -230,14 +230,14 @@ impl BigInt {
         &self.mag
     }
     pub fn is_zero(&self) -> bool {
-        self.sign == Sign::NoSign
+        self.sign == Sign::Zero
     }
     pub fn bits(&self) -> u64 {
         self.mag.bits()
     }
     pub fn bit(&self, bit: u64) -> bool {
         match self.sign {
-            Sign::NoSign => false,
+            Sign::Zero => false,
             Sign::Plus => self.mag.bit(bit),
             Sign::Minus => !(&self.mag - &BigUint::ONE).bit(bit),
         }
@@ -251,7 +251,7 @@ impl BigInt {
     pub fn to_u64(&self) -> Option<u64> {
         match self.sign {
             Sign::Minus => None,
-            Sign::NoSign => Some(0),
+            Sign::Zero => Some(0),
             Sign::Plus => self.mag.to_u64(),
         }
     }
@@ -266,7 +266,7 @@ impl BigInt {
         }
         let mag = BigUint::parse_bytes(rest, radix)?;
         let sign = if mag.is_zero() {
-            Sign::NoSign
+            Sign::Zero
         } else if negative {
             Sign::Minus
         } else {
@@ -292,14 +292,14 @@ impl BigInt {
         BigInt::from_biguint(sign, mag)
     }
     fn shift_left(&self, shift: u64) -> BigInt {
-        if self.sign == Sign::NoSign {
+        if self.sign == Sign::Zero {
             return BigInt::ZERO;
         }
         BigInt::from_biguint(self.sign, BigUint::new(shl_limbs(self.mag.digits(), shift)))
     }
     fn shift_right(&self, shift: u64) -> BigInt {
         match self.sign {
-            Sign::NoSign => BigInt::ZERO,
+            Sign::Zero => BigInt::ZERO,
             Sign::Plus => BigInt::from_biguint(
                 Sign::Plus,
                 BigUint::new(shr_limbs(self.mag.digits(), shift)),
@@ -500,8 +500,8 @@ impl Add<&BigInt> for &BigInt {
     type Output = BigInt;
     fn add(self, rhs: &BigInt) -> BigInt {
         match (self.sign, rhs.sign) {
-            (Sign::NoSign, _) => rhs.clone(),
-            (_, Sign::NoSign) => self.clone(),
+            (Sign::Zero, _) => rhs.clone(),
+            (_, Sign::Zero) => self.clone(),
             (Sign::Plus, Sign::Plus) => BigInt::from_biguint(Sign::Plus, &self.mag + &rhs.mag),
             (Sign::Minus, Sign::Minus) => BigInt::from_biguint(Sign::Minus, &self.mag + &rhs.mag),
             _ => add_opposite(self, rhs),
@@ -613,7 +613,7 @@ impl Neg for &BigInt {
         let sign = match self.sign {
             Sign::Minus => Sign::Plus,
             Sign::Plus => Sign::Minus,
-            Sign::NoSign => Sign::NoSign,
+            Sign::Zero => Sign::Zero,
         };
         BigInt {
             sign,
@@ -631,7 +631,7 @@ impl Not for &BigInt {
     type Output = BigInt;
     fn not(self) -> BigInt {
         match self.sign {
-            Sign::NoSign => BigInt::NEG_ONE,
+            Sign::Zero => BigInt::NEG_ONE,
             Sign::Plus => BigInt::from_biguint(Sign::Minus, &self.mag + &BigUint::ONE),
             Sign::Minus => BigInt::from_biguint(Sign::Plus, &self.mag - &BigUint::ONE),
         }

@@ -573,7 +573,7 @@ fn add_exact(total: &mut BigInt, value: f64) {
 }
 
 fn dyadic_to_f64(total: &BigInt) -> f64 {
-    if total.sign() == Sign::NoSign {
+    if total.sign() == Sign::Zero {
         return 0.0;
     }
     let negative = total.sign() == Sign::Minus;

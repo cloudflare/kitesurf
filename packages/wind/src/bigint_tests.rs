@@ -18,7 +18,7 @@ fn pow2(bits: u32) -> BigInt {
 
 #[test]
 fn zero_and_sign_normalization() {
-    assert_eq!(BigInt::ZERO.sign(), Sign::NoSign);
+    assert_eq!(BigInt::ZERO.sign(), Sign::Zero);
     assert!(BigInt::ZERO.is_zero());
     assert_eq!(BigInt::new(Sign::Minus, vec![0, 0]), BigInt::ZERO);
     assert_eq!(BigInt::new(Sign::Plus, vec![5, 0]), BigInt::from(5));
