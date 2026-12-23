@@ -826,7 +826,7 @@ impl Sweep<'_, '_> {
             let reason = reason.unwrap_or(Reason::Block(key));
             let old = if self.depth == 0 {
                 self.islands.block(node, reason)
-            } else if let Some(old) = self.live_block(index, node, key) {
+            } else if let Some(old) = self.live_block(index, node, style, key) {
                 old
             } else {
                 self.cut_for(index, reason);

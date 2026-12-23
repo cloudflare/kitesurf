@@ -14,12 +14,22 @@ use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ClearSide};
-use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS};
+use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OPEN};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{ParagraphRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_ISLAND};
 use crate::sweep::walk::Top;
 use crate::BoxId;
+
+struct BandInput {
+    clear: ClearSide,
+    margin_top: f32,
+    margins: (f32, f32),
+    start: Option<f32>,
+    end: Option<f32>,
+    parent_width: f32,
+    top_open: bool,
+}
 
 pub(super) struct Open {
     start: Mark,
@@ -58,7 +68,7 @@ impl Sweep<'_, '_> {
         None
     }
 
-    fn flow_space(&self, index: usize, id: BoxId) -> Option<ConstraintSpace> {
+    fn flow_space(&self, index: usize, id: BoxId, band: Option<f32>) -> Option<ConstraintSpace> {
         let parent = &self.state.frames[index];
         let width = parent.used.width;
         let height = parent.used.pct_height;
@@ -84,11 +94,18 @@ impl Sweep<'_, '_> {
         let y = parent.cursor + top.sum() - parent.open.sum();
         space.fragmentainer_offset = parent.bfc_top + y;
         space.bfc_inline_offset = used.margin_left;
+        if let Some(available) = band {
+            space.available.inline = available;
+            space.fixed_inline = Some(available);
+            if style.width.is_auto() {
+                space.pct_inline = Some(available);
+            }
+        }
         Some(space)
     }
 
     fn live_flow(&mut self, index: usize, id: BoxId, why: Reason) -> Option<Island> {
-        let space = self.flow_space(index, id)?;
+        let space = self.flow_space(index, id, None)?;
         self.live_at(id, &space, why)
     }
 
@@ -208,23 +225,158 @@ impl Sweep<'_, '_> {
         &mut self,
         index: usize,
         node: NodeId,
+        style_id: u32,
         key: &'static str,
     ) -> Option<Island> {
         let id = self.islands.layout.box_id(node)?;
-        let mut old = self.live_flow(index, id, Reason::Block(key))?;
-        let parent = &self.state.frames[index];
         let style = self.islands.layout.boxes.style(id)?;
-        let parent_style = &self.styles.get(parent.style).style;
-        let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
-        let used = resolve_in(
+        let (parent_width, parent_height, parent_dir, align, top_open) = {
+            let parent = &self.state.frames[index];
+            let parent_style = &self.styles.get(parent.style).style;
+            (
+                parent.used.width,
+                parent.used.pct_height,
+                parent_style.direction,
+                parent_style.rare.as_ref().and_then(|rare| rare.block_align),
+                parent.has(FRAME_TOP_OPEN),
+            )
+        };
+        let used = resolve_in(style, parent_width, parent_height, parent_dir, align);
+        let auto_inline = style.width.is_auto();
+        let clear = style.clear;
+        let edges = crate::fc::block::resolve_edges(
             style,
-            parent.used.width,
-            parent.used.pct_height,
-            parent_style.direction,
-            align,
+            parent_width,
+            WritingMode::HorizontalTb,
+            parent_dir,
         );
-        old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
+        let margins = (
+            edges.logical.margin.inline_start.unwrap_or(0.0),
+            edges.logical.margin.inline_end.unwrap_or(0.0),
+        );
+        let (start, end) = (
+            edges.logical.margin.inline_start,
+            edges.logical.margin.inline_end,
+        );
+        let bfc = self.is_bfc(node, self.styles.get(style_id).flags);
+        let has_floats = self
+            .floats_of(index)
+            .is_some_and(|floats| !floats.is_empty() && !floats.has_old());
+        let fit = if bfc && auto_inline && has_floats {
+            self.block_band(
+                index,
+                node,
+                id,
+                BandInput {
+                    clear,
+                    margin_top: used.margin_top,
+                    margins,
+                    start,
+                    end,
+                    parent_width,
+                    top_open,
+                },
+            )
+        } else {
+            None
+        };
+        let mut old = match fit {
+            Some((available, ..)) => {
+                let space = self.flow_space(index, id, Some(available))?;
+                self.live_at(id, &space, Reason::Block(key))?
+            }
+            None => self.live_flow(index, id, Reason::Block(key))?,
+        };
+        let parent = &self.state.frames[index];
+        let x = match fit {
+            Some((_, search, margins, start, end)) => {
+                let at = parent.bfc_top + search;
+                let floats = self.floats_of(index)?;
+                let (_, ls, le) = floats.band_for_block(at, old.rect.width, old.rect.height, margins);
+                let inline = match start {
+                    Some(_) => ls,
+                    None => {
+                        let free = (le - ls - old.rect.width).max(0.0);
+                        ls + if end.is_none() { free * 0.5 } else { free }
+                    }
+                };
+                let phys = match parent_dir {
+                    Direction::Ltr => inline,
+                    Direction::Rtl => parent_width - inline - old.rect.width,
+                };
+                parent.used.edge_left + phys + used.shift.0
+            }
+            None => parent.used.edge_left + used.margin_left + used.shift.0,
+        };
+        old.rect.x = x;
         Some(old)
+    }
+
+    /// The free inline width beside the floats for a block that establishes a context.
+    fn block_band(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        id: BoxId,
+        input: BandInput,
+    ) -> Option<(f32, f32, (f32, f32), Option<f32>, Option<f32>)> {
+        let BandInput {
+            clear,
+            margin_top,
+            margins,
+            start,
+            end,
+            parent_width,
+            top_open,
+        } = input;
+        let (bfc_top, cursor, pending, open) = {
+            let parent = &self.state.frames[index];
+            (parent.bfc_top, parent.cursor, parent.pending, parent.open)
+        };
+        let mut top_pending = pending;
+        top_pending.append_start(self.doc, Some(node), margin_top);
+        let closed = open.with(top_pending);
+        let top_shift = closed.sum() - open.sum();
+        let (clears_open, pre, placed) = {
+            let floats = self.floats_of(index)?;
+            let clears_open = clear != ClearSide::None && floats.clears_open_of(clear);
+            let pre = if clears_open {
+                open.with(pending).sum() - open.sum()
+            } else {
+                cursor + top_pending.sum()
+            };
+            let mut placed = pre;
+            if clear != ClearSide::None && floats.clears_below(clear, bfc_top + pre) {
+                placed = floats.clearance_of(clear, bfc_top + pre) - bfc_top;
+            }
+            (clears_open, pre, placed)
+        };
+        let has_clearance = clears_open || placed > pre;
+        let search = if top_open && !has_clearance {
+            top_shift
+        } else {
+            placed
+        };
+        let top_margin = if clears_open {
+            open.with(pending).sum()
+        } else {
+            closed.sum()
+        };
+        if top_open {
+            self.floats_of_mut(index)?.move_open_floats(top_margin);
+        }
+        let full = (parent_width - margins.0 - margins.1).max(0.0);
+        let probe = self.flow_space(index, id, Some(full))?;
+        let height = {
+            let mut ctx = self.context();
+            ctx.probe(id, &probe)
+                .block_size(WritingMode::HorizontalTb)
+                .max(1.0)
+        };
+        let floats = self.floats_of(index)?;
+        let (_, ls, le) = floats.band_for_block(bfc_top + search, 0.0, height, margins);
+        let available = le - ls + margins.0 + margins.1;
+        Some((available, search, margins, start, end))
     }
 
     pub(in crate::sweep) fn live_lines(
