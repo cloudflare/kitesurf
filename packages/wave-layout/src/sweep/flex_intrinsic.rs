@@ -110,9 +110,10 @@ impl Container<'_> {
                 if reads_basis
                     && (s.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
                         || s.margin.iter().any(|v| v.has_percentage())
+                        || s.flex_basis.has_percentage()
+                        || child_inline.has_percentage()
                         || child_min.has_percentage()
-                        || child_max.has_percentage()
-                        || (node_kind == BoxKind::Replaced && child_inline.has_percentage()))
+                        || child_max.has_percentage())
                 {
                     *reads = true;
                 }

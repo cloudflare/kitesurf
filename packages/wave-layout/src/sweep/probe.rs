@@ -151,6 +151,12 @@ impl SweepProbe {
                 &last.counter_pieces,
                 &mut marks,
             );
+            if marks.roots.is_empty() && last.blocks.len() > 0 {
+                for byte in &mut marks.bytes {
+                    *byte |= dirty::DIRTY;
+                }
+                marks.roots.push(0);
+            }
             width_store.retain(|node| !marked_below(doc, node, &marks, &node_index));
         }
         self.last_damage = damage;

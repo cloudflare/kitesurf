@@ -448,7 +448,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         let result = self.compute(node, space);
         let read = self.reads_room;
         self.reads_room = saved || read;
-        if let Some(style_hash) = style_hash {
+        if let (Some(style_hash), Ok(_)) = (style_hash, &result) {
             let key = width_store::own_key(node, space, style_hash, read);
             self.cache.put(node, key, result);
         }
