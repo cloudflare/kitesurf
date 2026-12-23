@@ -903,6 +903,7 @@ pub(super) fn ta_fill(
     if start >= end {
         return Ok(this);
     }
+    vm.charge_work(u64::from(end - start))?;
     let mut data = buffer_mut(vm, current.buf)?;
     ops::fill(&mut data, &current.view, start, end, element)?;
     Ok(this)
@@ -918,6 +919,7 @@ pub(super) fn ta_reverse(
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
     }
+    vm.charge_work(u64::from(parts.view.length))?;
     ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }

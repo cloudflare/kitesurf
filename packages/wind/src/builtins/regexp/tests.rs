@@ -186,7 +186,7 @@ fn source_escaping_and_tostring_constructor_order() {
 }
 #[test]
 #[rustfmt::skip]
-fn compile_reinitializes_regexp_instances() {
+fn compile_reinitializes_direct_instances_only() {
     check("[RegExp.prototype.compile.name,RegExp.prototype.compile.length,typeof RegExp.prototype.compile].join('|')", "compile|2|function");
     check("var d=Object.getOwnPropertyDescriptor(RegExp.prototype,'compile');[d.writable,d.enumerable,d.configurable].join('|')", "true|false|true");
     check("var r=/abc/gim;r.lastIndex=5;var out=r.compile('def','u');[out===r,r.source,r.flags,r.lastIndex,r.test('def')].join('|')", "true|def|u|0|true");
@@ -194,7 +194,7 @@ fn compile_reinitializes_regexp_instances() {
     check("var r=/abc/ig;try{r.compile('{','u')}catch(e){};try{r.compile('a','gg')}catch(e){};[r.source,r.flags,r.test('AbC')].join('|')", "abc|gi|true");
     check("var r=/a/;var ok=true;try{r.compile(r,'g')}catch(e){ok=false};ok", "false");
     check("var c=RegExp.prototype.compile;var ok=true;for(var v of [undefined,null,23,true,'x',{},[]]){try{c.call(v);ok=false}catch(e){if(!(e instanceof TypeError))ok=false}};ok", "true");
-    check("class S extends RegExp{};var r=new S('a');var out=r.compile('b','g');[out===r,r.source,r.flags,r instanceof S,r.test('b')].join('|')", "true|b|g|true|true");
+    check("class R extends RegExp{};var r=new R('a');var ok=false;try{r.compile('b')}catch(e){ok=e instanceof TypeError};ok", "true");
     check("var r=/initial/;Object.defineProperty(r,'lastIndex',{value:45,writable:false});var threw=false;try{r.compile(/updated/gi)}catch(e){threw=e instanceof TypeError};[threw,r.source,r.flags,r.lastIndex].join('|')", "true|updated|gi|45");
 }
 #[test]

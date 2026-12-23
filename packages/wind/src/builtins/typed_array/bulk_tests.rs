@@ -90,7 +90,7 @@ fn search_and_copy_within_coerce_from_index_without_touching_search() {
 }
 
 #[test]
-fn detached_buffers_and_mid_call_detach_throw_type_error() {
+fn detached_buffers_throw_type_error() {
     let detached = [
         "var b=new ArrayBuffer(16);var a=new Uint8Array(b);b.transfer();a.indexOf(0)",
         "var b=new ArrayBuffer(16);var a=new Uint8Array(b);b.transfer();a.lastIndexOf(0)",
@@ -100,13 +100,93 @@ fn detached_buffers_and_mid_call_detach_throw_type_error() {
     for src in detached {
         assert_eq!(failure(src), ErrorKind::TypeError, "{src}");
     }
+}
+
+#[test]
+fn mid_call_search_keeps_initial_bounds() {
+    let rows = [
+        (
+            "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
+             String(a.indexOf(0,{valueOf:function(){b.transfer();return 0}}))",
+            "-1",
+        ),
+        (
+            "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
+             String(a.indexOf(undefined,{valueOf:function(){b.transfer();return 0}}))",
+            "0",
+        ),
+        (
+            "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
+             String(a.lastIndexOf(0,{valueOf:function(){b.transfer();return 0}}))",
+            "-1",
+        ),
+        (
+            "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
+             String(a.includes(0,{valueOf:function(){b.transfer();return 0}}))",
+            "false",
+        ),
+        (
+            "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
+             String(a.includes(undefined,{valueOf:function(){b.transfer();return 0}}))",
+            "true",
+        ),
+        (
+            "var b=new ArrayBuffer(8,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;\
+             String(a.indexOf(9,{valueOf:function(){b.resize(16);a[2]=9;return 0}}))",
+            "-1",
+        ),
+        (
+            "var b=new ArrayBuffer(8,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;\
+             String(a.includes(9,{valueOf:function(){b.resize(16);a[2]=9;return 0}}))",
+            "false",
+        ),
+        (
+            "var b=new ArrayBuffer(8,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;\
+             String(a.lastIndexOf(9,{valueOf:function(){b.resize(16);a[2]=9;return 1}}))",
+            "-1",
+        ),
+        (
+            "var b=new ArrayBuffer(8,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;\
+             String(a.includes(undefined,{valueOf:function(){b.resize(16);return 0}}))",
+            "false",
+        ),
+        (
+            "var b=new ArrayBuffer(16,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;a[2]=3;a[3]=4;\
+             String(a.indexOf(3,{valueOf:function(){b.resize(8);return 0}}))",
+            "-1",
+        ),
+        (
+            "var b=new ArrayBuffer(16,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;a[2]=3;a[3]=4;\
+             String(a.lastIndexOf(2,{valueOf:function(){b.resize(8);return 3}}))",
+            "1",
+        ),
+        (
+            "var b=new ArrayBuffer(16,{maxByteLength:32});var a=new Int32Array(b);\
+             a[0]=1;a[1]=2;a[2]=3;a[3]=4;\
+             String(a.includes(undefined,{valueOf:function(){b.resize(8);return 0}}))",
+            "true",
+        ),
+        (
+            "var b=new ArrayBuffer(16,{maxByteLength:32});var a=new Int32Array(b,0,4);\
+             a[0]=1;\
+             String(a.indexOf(1,{valueOf:function(){b.resize(8);return 0}}))",
+            "-1",
+        ),
+    ];
+    for (src, expected) in rows {
+        check(src, expected);
+    }
+}
+
+#[test]
+fn mid_call_copy_within_checks_bounds_only_when_copying() {
     let mid_call = [
-        "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
-         a.indexOf(0,{valueOf:function(){b.transfer();return 0}})",
-        "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
-         a.lastIndexOf(0,{valueOf:function(){b.transfer();return 0}})",
-        "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
-         a.includes(0,{valueOf:function(){b.transfer();return 0}})",
         "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
          a.copyWithin({valueOf:function(){b.transfer();return 0}},0,1)",
         "var b=new ArrayBuffer(16);var a=new Int32Array(b);\
@@ -114,6 +194,23 @@ fn detached_buffers_and_mid_call_detach_throw_type_error() {
     ];
     for src in mid_call {
         assert_eq!(failure(src), ErrorKind::TypeError, "{src}");
+    }
+    let rows = [
+        (
+            "var b=new ArrayBuffer(16,{maxByteLength:32});var a=new Int32Array(b,0,4);\
+             var r=a.copyWithin(0,2,{valueOf:function(){b.resize(8);return 2}});\
+             [r===a,a.length].join(',')",
+            "true,0",
+        ),
+        (
+            "var b=new ArrayBuffer(16,{maxByteLength:32});var a=new Int32Array(b,0,4);\
+             var r=a.copyWithin({valueOf:function(){b.resize(8);return 4}},0,1);\
+             [r===a,a.length].join(',')",
+            "true,0",
+        ),
+    ];
+    for (src, expected) in rows {
+        check(src, expected);
     }
 }
 

@@ -5,7 +5,9 @@
 //! `Array.from` and `Array.of` constructors over iterables and array-likes.
 
 use super::*;
-use crate::vm::{advance_builtin, construct_value_inner, value_is_constructor};
+use crate::vm::{
+    NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor,
+};
 
 pub(super) fn array_of(
     vm: &mut Vm,
@@ -169,6 +171,7 @@ fn from_iterable(
         let mut index = 0u64;
         loop {
             let roots = vm.heap.roots.len();
+            vm.charge_work(NATIVE_WORK_PER_STEP)?;
             let Some(value) = next_item(vm, host, iterator, next)? else {
                 return set_length(vm, host, target, index);
             };
@@ -361,5 +364,19 @@ mod tests {
         let error = crate::eval_fresh("Array.prototype.toReversed.call({ length: 4294967295 })")
             .expect_err("huge length");
         assert_eq!(error.kind, ErrorKind::RangeError);
+    }
+
+    #[test]
+    fn infinite_iterator_hits_the_runtime_limit() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine
+            .eval_script(
+                "var it={ [Symbol.iterator](){ return { next(){ return { value:{}, done:false }; } }; } }; \
+                 Array.from(it);",
+            )
+            .expect_err("infinite iterator");
+        assert_eq!(error.kind, ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     }
 }

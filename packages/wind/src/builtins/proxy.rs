@@ -3,6 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! ECMAScript `Proxy` exotic object: traps, invariants, and `Proxy.revocable`.
+use rustc_hash::FxHashSet;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
@@ -260,6 +262,10 @@ fn get_trap(
     handler: Value,
     atom: Atom,
 ) -> R<Option<Value>> {
+    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+        return Err(err(ErrorKind::RangeError, "Maximum call stack size exceeded"));
+    };
+    let vm = &mut *guard.vm;
     let value = object_get(vm, host, handler, atom, handler)?;
     if value.is_nullish() {
         return Ok(None);
@@ -279,7 +285,9 @@ enum Hop {
 fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R<Hop> {
     let mut current = id;
     loop {
+        let roots = vm.heap.roots.len();
         vm.root_temp(Value::from_object(current));
+        vm.charge_work(1)?;
         let data = active_proxy(vm, current)?;
         vm.root_temp(data.target);
         vm.root_temp(data.handler);
@@ -288,7 +296,10 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
             return Ok(Hop::Trap { data, trap });
         }
         match data.target.as_object() {
-            Some(next) if super::reflect::is_proxy(vm, next) => current = next,
+            Some(next) if super::reflect::is_proxy(vm, next) => {
+                current = next;
+                vm.heap.roots.truncate(roots);
+            }
             _ => return Ok(Hop::Target(data.target)),
         }
     }
@@ -469,7 +480,9 @@ pub fn proxy_apply(
         }
         let mut current = id;
         let (data, trap) = loop {
+            let roots = vm.heap.roots.len();
             vm.root_temp(Value::from_object(current));
+            vm.charge_work(1)?;
             let data = active_proxy(vm, current)?;
             vm.root_temp(data.target);
             vm.root_temp(data.handler);
@@ -481,7 +494,10 @@ pub fn proxy_apply(
                 break (data, trap);
             }
             match data.target.as_object() {
-                Some(next) if super::reflect::is_proxy(vm, next) => current = next,
+                Some(next) if super::reflect::is_proxy(vm, next) => {
+                    current = next;
+                    vm.heap.roots.truncate(roots);
+                }
                 _ => return call_function(vm, host, data.target, this_value, args),
             }
         };
@@ -506,20 +522,27 @@ pub fn proxy_construct(
             vm.root_temp(value);
         }
         let mut current = id;
+        let mut first = true;
         let (data, trap) = loop {
+            let roots = vm.heap.roots.len();
             vm.root_temp(Value::from_object(current));
+            vm.charge_work(1)?;
             let data = active_proxy(vm, current)?;
             vm.root_temp(data.target);
             vm.root_temp(data.handler);
-            if !is_constructor_value(vm, data.target) {
+            if first && !is_constructor_value(vm, data.target) {
                 return Err(not_constructible(vm, Value::from_object(current)));
             }
+            first = false;
             if let Some(trap) = get_trap(vm, host, data.handler, Atom::CONSTRUCT)? {
                 vm.root_temp(trap);
                 break (data, trap);
             }
             match data.target.as_object() {
-                Some(next) if super::reflect::is_proxy(vm, next) => current = next,
+                Some(next) if super::reflect::is_proxy(vm, next) => {
+                    current = next;
+                    vm.heap.roots.truncate(roots);
+                }
                 _ => return construct_function(vm, host, data.target, args, new_target),
             }
         };
@@ -902,16 +925,14 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         for &key in &trap_result {
             vm.root_temp(key);
         }
-        let duplicate = (0..trap_result.len()).any(|index| {
-            let key = trap_result[index];
-            trap_result[index + 1..]
-                .iter()
-                .any(|&other| same_value(vm, key, other))
-        });
-        if duplicate {
-            return Err(type_error(
-                "'ownKeys' on proxy: trap returned duplicate entries",
-            ));
+        let mut seen: FxHashSet<Atom> = FxHashSet::default();
+        for &key in &trap_result {
+            vm.charge_work(1)?;
+            if !seen.insert(key_to_atom(vm, host, key)?) {
+                return Err(type_error(
+                    "'ownKeys' on proxy: trap returned duplicate entries",
+                ));
+            }
         }
         let extensible = object_is_extensible(vm, host, data.target)?;
         let target_keys = object_own_keys(vm, host, data.target)?;

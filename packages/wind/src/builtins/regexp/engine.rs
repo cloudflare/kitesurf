@@ -22,6 +22,7 @@ use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
 const PATTERN_CACHE_CAPACITY: usize = 1024;
+const PATTERN_CACHE_MAX_UNITS: usize = 2048;
 
 /// The matches of one operation. Most texts are short and have only a few, which then need no
 /// memory of their own.
@@ -220,21 +221,26 @@ fn same_units(heap: &mut Heap, id: StringId, units: &[u16]) -> bool {
 }
 
 fn find_or_compile(
-    heap: &mut Heap,
+    vm: &mut Vm,
     source: StringId,
     flags: RegExpFlags,
 ) -> R<(CompiledHandle, Rc<CompiledPattern>)> {
-    let key = (heap.strings.hash_of(source), flags.0);
+    let key = (vm.heap.strings.hash_of(source), flags.0);
     PATTERN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(handle) = cache.by_source(heap, key, source)
+        if let Some(handle) = cache.by_source(&mut vm.heap, key, source)
             && let Some(compiled) = cache.by_handle(handle)
         {
             return Ok((handle, compiled));
         }
-        let units = heap.strings.code_units(source);
+        let units = vm.heap.strings.code_units(source);
+        vm.charge_work(units.len() as u64)?;
         let compiled = Rc::new(compile_variants(&units, flags)?);
-        let handle = cache.insert(key, &units, Rc::clone(&compiled));
+        let handle = if units.len() <= PATTERN_CACHE_MAX_UNITS {
+            cache.insert(key, &units, Rc::clone(&compiled))
+        } else {
+            CompiledHandle::default()
+        };
         Ok((handle, compiled))
     })
 }
@@ -242,7 +248,7 @@ fn find_or_compile(
 /// Compiles a pattern that belongs to no object yet, caching by pattern and flags. Constructors
 /// use it to report syntax errors before they allocate anything.
 pub fn compile(vm: &mut Vm, source: StringId, flags: RegExpFlags) -> R<Rc<CompiledPattern>> {
-    Ok(find_or_compile(&mut vm.heap, source, flags)?.1)
+    Ok(find_or_compile(vm, source, flags)?.1)
 }
 
 fn remember_handle(vm: &mut Vm, regexp: ObjectId, handle: CompiledHandle) {
@@ -290,10 +296,14 @@ pub(super) fn with_compiled<T>(
         Err(run) => run,
     };
     let units = vm.heap.strings.code_units(data.source);
+    vm.charge_work(units.len() as u64)?;
     let compiled = Rc::new(compile_variants(&units, flags)?);
-    let key = (source_hash, flags.0);
-    let handle =
-        PATTERN_CACHE.with(|cell| cell.borrow_mut().insert(key, &units, Rc::clone(&compiled)));
+    let handle = if units.len() <= PATTERN_CACHE_MAX_UNITS {
+        let key = (source_hash, flags.0);
+        PATTERN_CACHE.with(|cell| cell.borrow_mut().insert(key, &units, Rc::clone(&compiled)))
+    } else {
+        CompiledHandle::default()
+    };
     remember_handle(vm, regexp, handle);
     run(vm, &compiled)
 }

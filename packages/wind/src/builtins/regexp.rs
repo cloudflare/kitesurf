@@ -707,6 +707,7 @@ pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 #[rustfmt::skip]
 fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     with_roots(vm, |vm| {
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
         vm.root_temp(this);
         let state = iterator::iterator_state(vm, this)?; vm.root_temp(state);
         let done = get_element(vm, host, state, V4)?;

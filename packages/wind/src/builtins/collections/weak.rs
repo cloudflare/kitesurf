@@ -19,7 +19,7 @@ use crate::heap::{
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_element, get_property};
+use crate::vm::{NATIVE_WORK_PER_STEP, NativeFnPtr, Vm, get_element, get_property};
 
 pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
@@ -229,6 +229,7 @@ pub(super) fn for_each_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, f:
     let outcome = (|| -> R<()> {
         let next = iterator_next(vm, host, iterator)?;
         loop {
+            vm.charge_work(NATIVE_WORK_PER_STEP)?;
             let Some(value) = iterator_step_value(vm, host, iterator, next)? else { return Ok(()); };
             let item_base = vm.enter_roots();
             vm.root_temp(value);

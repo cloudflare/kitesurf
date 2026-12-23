@@ -333,3 +333,12 @@ fn deep_trapless_proxy_chains_do_not_overflow() {
         [Reflect.get(getter, 'x'), fn(41)].join('|')";
     assert_eq!(eval(source), "7|42");
 }
+
+#[test]
+fn deep_proxy_handler_chains_throw_range_error() {
+    let source = "var h = {}; for (var i = 0; i < 2000; i++) h = new Proxy({}, h); \
+        new Proxy({ x: 7 }, h).x";
+    let error = crate::eval_fresh(source).expect_err("handler chain");
+    assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
+    assert_eq!(error.message, "Maximum call stack size exceeded");
+}

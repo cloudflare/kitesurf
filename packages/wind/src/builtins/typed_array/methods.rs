@@ -10,11 +10,11 @@ pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
 use super::bytes::{copy_view_as, load_element, store_bytes, store_element};
 use super::view::{
-    TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable,
-    buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value, external_buffer_handle,
-    from_end, from_start, norm_rel, re, read_values, resolve_ta, sync_external_buffer,
-    sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index, to_typed_array_length,
-    to_length, typed_array_proto_for_kind, value_to_element,
+    ResolvedView, TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_byte_len,
+    buffer_is_immutable, buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value,
+    external_buffer_handle, from_end, from_start, norm_rel, re, read_values, resolve_ta,
+    sync_external_buffer, sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index,
+    to_length, to_typed_array_length, typed_array_proto_for_kind, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -628,16 +628,19 @@ pub(super) fn ta_copyin(
     let target = norm_rel(vm, host, arg(args, 0), len, 0)?;
     let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    let current = ta_checked_write(vm, this)?;
-    let view_len = current.view.length;
-    if start < end && target < view_len {
-        let count = (end - start)
-            .min(len - target)
-            .min(view_len.saturating_sub(start))
-            .min(view_len - target);
-        if count > 0 {
-            let mut data = buffer_mut(vm, current.buf)?;
-            typed_array_ops::copy_within(&mut data, &current.view, start, target, count)?;
+    if start < end && target < len {
+        let current = ta_checked_write(vm, this)?;
+        let view_len = current.view.length;
+        if target < view_len {
+            let count = (end - start)
+                .min(len - target)
+                .min(view_len.saturating_sub(start))
+                .min(view_len - target);
+            if count > 0 {
+                vm.charge_work(u64::from(count))?;
+                let mut data = buffer_mut(vm, current.buf)?;
+                typed_array_ops::copy_within(&mut data, &current.view, start, target, count)?;
+            }
         }
     }
     Ok(this)
@@ -817,6 +820,22 @@ pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
     Ok(!data.detached && !parts.oob && index < parts.view.length)
 }
 
+fn refresh_view(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> R<(ResolvedView, u32)> {
+    let parts = resolve_ta(vm, this)?;
+    sync_external_buffer(vm, host, parts.buf);
+    let parts = resolve_ta(vm, this)?;
+    let valid = if buffer_ref(vm, parts.buf)?.detached || parts.oob {
+        0
+    } else {
+        parts.view.length
+    };
+    Ok((parts, valid))
+}
+
 pub(super) fn ta_index_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -828,12 +847,27 @@ pub(super) fn ta_index_of(
         return Ok(Value::from_i32(-1));
     }
     let from = from_start(vm, host, arg(args, 1), len)?;
-    let parts = ta_checked(vm, this)?;
-    let Some(target) = search_element(vm, parts.kind, arg(args, 0), false) else {
+    let search = arg(args, 0);
+    let (parts, valid_len) = refresh_view(vm, host, this)?;
+    if search.is_undefined() {
+        return Ok(if from < len && valid_len < len {
+            Value::from_number(f64::from(from.max(valid_len)))
+        } else {
+            Value::from_i32(-1)
+        });
+    }
+    let Some(target) = search_element(vm, parts.kind, search, false) else {
         return Ok(Value::from_i32(-1));
     };
+    let scan_end = len.min(valid_len);
+    if from >= scan_end {
+        return Ok(Value::from_i32(-1));
+    }
+    vm.charge_work(u64::from(scan_end - from))?;
+    let mut scan_view = parts.view;
+    scan_view.length = scan_end;
     let data = buffer_ref(vm, parts.buf)?;
-    let found = typed_array_ops::index_of(data, &parts.view, target, from)?;
+    let found = typed_array_ops::index_of(data, &scan_view, target, from)?;
     Ok(found.map_or(Value::from_i32(-1), |index| {
         Value::from_number(f64::from(index))
     }))
@@ -857,12 +891,25 @@ pub(super) fn ta_rindex(
             None => return Ok(Value::from_i32(-1)),
         }
     };
-    let parts = ta_checked(vm, this)?;
-    let Some(target) = search_element(vm, parts.kind, arg(args, 0), false) else {
+    let search = arg(args, 0);
+    let (parts, valid_len) = refresh_view(vm, host, this)?;
+    if search.is_undefined() {
+        return Ok(if start >= valid_len && start < len {
+            Value::from_number(f64::from(start))
+        } else {
+            Value::from_i32(-1)
+        });
+    }
+    let Some(target) = search_element(vm, parts.kind, search, false) else {
         return Ok(Value::from_i32(-1));
     };
+    if valid_len == 0 {
+        return Ok(Value::from_i32(-1));
+    }
+    let last = start.min(valid_len - 1);
+    vm.charge_work(u64::from(last) + 1)?;
     let data = buffer_ref(vm, parts.buf)?;
-    let found = typed_array_ops::last_index_of(data, &parts.view, target, start)?;
+    let found = typed_array_ops::last_index_of(data, &parts.view, target, last)?;
     Ok(found.map_or(Value::from_i32(-1), |index| {
         Value::from_number(f64::from(index))
     }))
@@ -879,12 +926,23 @@ pub(super) fn ta_includes(
         return Ok(FALSE);
     }
     let from = from_start(vm, host, arg(args, 1), len)?;
-    let parts = ta_checked(vm, this)?;
-    let Some(target) = search_element(vm, parts.kind, arg(args, 0), true) else {
+    let search = arg(args, 0);
+    let (parts, valid_len) = refresh_view(vm, host, this)?;
+    if search.is_undefined() {
+        return Ok(if from < len && valid_len < len { TRUE } else { FALSE });
+    }
+    let Some(target) = search_element(vm, parts.kind, search, true) else {
         return Ok(FALSE);
     };
+    let scan_end = len.min(valid_len);
+    if from >= scan_end {
+        return Ok(FALSE);
+    }
+    vm.charge_work(u64::from(scan_end - from))?;
+    let mut scan_view = parts.view;
+    scan_view.length = scan_end;
     let data = buffer_ref(vm, parts.buf)?;
-    let found = typed_array_ops::includes(data, &parts.view, target, from)?;
+    let found = typed_array_ops::includes(data, &scan_view, target, from)?;
     Ok(if found.is_some() { TRUE } else { FALSE })
 }
 
@@ -900,6 +958,7 @@ pub(super) fn ta_join(
     } else {
         to_text(vm, host, arg(args, 0))?
     };
+    vm.charge_work(u64::from(len))?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let mut out = String::new();
