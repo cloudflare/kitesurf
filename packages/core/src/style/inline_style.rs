@@ -10,7 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use style::context::QuirksMode;
 use style::font_face::DescriptorId;
 use style::properties::declaration_block::{parse_style_attribute, Importance};
-use style::properties::{PropertyDeclarationBlock, PropertyId};
+use style::properties::{LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId};
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use wasm_bindgen::prelude::*;
 
@@ -32,7 +32,72 @@ fn property_id(name: &str, url_data: &UrlExtraData) -> Option<PropertyId> {
 fn value_of(block: &PropertyDeclarationBlock, id: &PropertyId) -> String {
     let mut value = String::new();
     let _ = block.property_value_to_css(id, &mut value);
+    if value.is_empty() && matches!(id.as_shorthand(), Ok(ShorthandId::Grid)) {
+        value = grid_shorthand(block);
+    }
     value
+}
+
+/// The grid shorthand serializer drops a track list that holds a repeat, so compose it from the
+/// longhands in the same grammar.
+fn grid_shorthand(block: &PropertyDeclarationBlock) -> String {
+    let longhand = |id: LonghandId| {
+        let mut text = String::new();
+        let _ = block.property_value_to_css(&PropertyId::NonCustom(id.into()), &mut text);
+        text
+    };
+    let rows = longhand(LonghandId::GridTemplateRows);
+    let cols = longhand(LonghandId::GridTemplateColumns);
+    let areas = longhand(LonghandId::GridTemplateAreas);
+    let auto_rows = longhand(LonghandId::GridAutoRows);
+    let auto_cols = longhand(LonghandId::GridAutoColumns);
+    let flow = longhand(LonghandId::GridAutoFlow);
+    if rows.is_empty()
+        || cols.is_empty()
+        || areas.is_empty()
+        || auto_rows.is_empty()
+        || auto_cols.is_empty()
+        || flow.is_empty()
+        || areas != "none"
+    {
+        return String::new();
+    }
+    let dense = flow
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("dense"));
+    let column = flow
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("column"));
+    let mut out = String::new();
+    if column {
+        if auto_rows != "auto" || cols != "none" {
+            return String::new();
+        }
+        out.push_str(&rows);
+        out.push_str(" / auto-flow");
+        if dense {
+            out.push_str(" dense");
+        }
+        if auto_cols != "auto" {
+            out.push(' ');
+            out.push_str(&auto_cols);
+        }
+    } else {
+        if auto_cols != "auto" || rows != "none" {
+            return String::new();
+        }
+        out.push_str("auto-flow");
+        if dense {
+            out.push_str(" dense");
+        }
+        if auto_rows != "auto" {
+            out.push(' ');
+            out.push_str(&auto_rows);
+        }
+        out.push_str(" / ");
+        out.push_str(&cols);
+    }
+    out
 }
 
 impl DomHandle {

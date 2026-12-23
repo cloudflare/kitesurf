@@ -5,8 +5,8 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-// At 13.3333px the default sans face has a 0.529em average character advance and a 14px
-// ascent: 20 characters give ceil(7.0533 * 19) + 14, plus 2px padding and 2px border per side.
+// The width counts average character advances of the default sans face at 13.3333px, and one
+// character is as wide as the widest of the face. Padding and border add 4px per side.
 test("a text field with no width is as wide as its size attribute", async ({ page }) => {
   await setContent(
     page,
@@ -28,7 +28,7 @@ test("a text field with no width is as wide as its size attribute", async ({ pag
         ]),
       ),
     ),
-  ).resolves.toEqual({ default: 157, ten: 86, zero: 157, search: 86 });
+  ).resolves.toEqual({ default: 156, ten: 86, zero: 156, search: 86 });
 }, 120_000);
 
 test("a size set after the first layout resizes the field", async ({ page }) => {
@@ -53,11 +53,16 @@ test("a size set after the first layout resizes the field", async ({ page }) => 
       late.removeAttribute("size");
       return { before, resized, early: width("early"), restored: width("late") };
     }),
-  ).resolves.toEqual({ before: 157, resized: 51, early: 51, restored: 157 });
+  ).resolves.toEqual({ before: 156, resized: 51, early: 51, restored: 156 });
 
-  // A field wider than its container shrinks to it with its padding and border inside: sized
-  // against the container's border box it came out 6px too wide.
-  await expect(
-    page.evaluate(() => document.getElementById("boxed")!.getBoundingClientRect().width),
-  ).resolves.toBe(200);
+  // A narrow container does not shrink a field: it is as wide as one with room.
+  const [boxed, free] = await page.evaluate(() => {
+    const late = document.getElementById("late") as HTMLInputElement;
+    late.size = 60;
+    const width = (id: string): number =>
+      document.getElementById(id)!.getBoundingClientRect().width;
+    return [width("boxed"), width("late")];
+  });
+  expect(boxed).toBeGreaterThan(200);
+  expect(boxed).toBe(free);
 }, 120_000);

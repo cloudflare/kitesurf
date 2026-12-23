@@ -861,9 +861,13 @@ impl WaveDoc {
                     *natural_height,
                     *aspect_ratio,
                 );
+                let scale_w =
+                    natural_width.is_some() || (natural_height.is_some() && aspect_ratio.is_some());
+                let scale_h =
+                    natural_height.is_some() || (natural_width.is_some() && aspect_ratio.is_some());
                 Some((
-                    to_u32(per_css_px(w, density)),
-                    to_u32(per_css_px(h, density)),
+                    to_u32(if scale_w { per_css_px(w, density) } else { w }),
+                    to_u32(if scale_h { per_css_px(h, density) } else { h }),
                 ))
             }
         }
@@ -1244,7 +1248,7 @@ impl WaveDoc {
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn layout_only(&mut self) {
         let restyled = std::mem::take(&mut self.restyled);
-        // Styles that wait for a render-blocking sheet are no work for a layout, and a pass on every
+        // Styles that wait for a render-blocking sheet are no work for a layout, and a pass on each
         // read would find nothing to do. Their damage has to come back, because the resolution that
         // follows the sheet reports no layout damage without it.
         let holds_styles = self.has_pending_critical_resources()
@@ -3372,6 +3376,8 @@ fn collect_css_image_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
 fn collect_background_urls(styles: &style::properties::ComputedValues, urls: &mut Vec<String>) {
     let background = styles.get_background();
     collect_image_urls(&background.background_image.0, urls);
+    let border = styles.get_border();
+    collect_image_urls(std::slice::from_ref(&border.border_image_source), urls);
     let svg = styles.get_svg();
     collect_image_urls(&svg.mask_image.0, urls);
 }

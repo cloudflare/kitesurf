@@ -1097,12 +1097,12 @@ const FUNCTIONS = new Map<string, Fn>(
     lang: {
       arity: [1, 1],
       run: (c, a) => {
-        const want = str(c, a, 0).toLowerCase();
+        const want = asciiLowercase(str(c, a, 0));
         for (let n = isAttr(c.node) ? c.node.ownerElement : c.node; n; n = parentOf(n)) {
           if (n.nodeType !== ELEMENT_NODE) continue;
           const lang = n.getAttributeNS?.(XML_NS, "lang") ?? n.getAttribute?.("xml:lang");
           if (lang === null || lang === undefined) continue;
-          const l = String(lang).toLowerCase();
+          const l = asciiLowercase(String(lang));
           return l === want || l.startsWith(want + "-");
         }
         return false;

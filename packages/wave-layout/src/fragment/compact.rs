@@ -154,7 +154,7 @@ impl FragmentTree {
     fn free_replaced(&mut self, id: FragmentId) {
         self.collapsed_margins.remove(&id);
         self.subgrid_baselines.remove(&id);
-        self.ruby_annotations.remove(&id);
+        self.ruby_extents.remove(&id);
         self.inline_bottom_gaps.remove(&id);
         self.pending_oofs.remove(&id);
         self.left_floats.remove(&id);

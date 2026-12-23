@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 14:50:08 +0000
+Subject: [PATCH] Add the ruby-overhang property
+
+It takes auto, spaces and none, and is inherited like ruby-align.
+---
+ properties/data.py        |  1 +
+ properties/longhands.toml |  9 +++++++++
+ values/computed/mod.rs    | 30 +++++++++++++-----------------
+ values/computed/text.rs   | 12 ++++++------
+ values/specified/mod.rs   |  8 ++++----
+ values/specified/text.rs  | 28 ++++++++++++++++++++++++++++
+ 6 files changed, 61 insertions(+), 27 deletions(-)
+
+diff --git a/properties/data.py b/properties/data.py
+index cd58cea..4adbd7b 100644
+--- a/properties/data.py
++++ b/properties/data.py
+@@ -597,6 +597,7 @@ class Longhand(Property):
+                 "TextRendering",
+                 "TextCombineUpright",
+                 "RubyAlign",
++                "RubyOverhang",
+                 "TextSizeAdjust",
+                 "Hyphens",
+                 "EmptyCells",
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index 8afb84e..8c85293 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -4108,6 +4108,15 @@ affects = "layout"
+ type = "RubyAlign"
+ initial = "computed::RubyAlign::SpaceAround"
+
++[ruby-overhang]
++struct = "inherited_text"
++servo_pref = "layout.css.ruby.enabled"
++spec = "https://drafts.csswg.org/css-ruby/#ruby-overhang-property"
++animation_type = "discrete"
++affects = "layout"
++type = "RubyOverhang"
++initial = "computed::RubyOverhang::Auto"
++
+ [text-combine-upright]
+ struct = "inherited_text"
+ servo_pref = "layout.css.text-combine-upright.enabled"
+diff --git a/values/computed/mod.rs b/values/computed/mod.rs
+index e8ab539..eddcf8f 100644
+--- a/values/computed/mod.rs
++++ b/values/computed/mod.rs
+@@ -27,9 +27,7 @@ use crate::properties;
+ use crate::properties::{ComputedValues, StyleBuilder};
+ use crate::rule_cache::RuleCacheConditions;
+ use crate::rule_tree::{CascadeLevel, RuleCascadeFlags};
+-use crate::stylesheets::container_rule::{
+-    ContainerInfo, ContainerSizeQuery, ContainerSizeQueryResult,
+-};
++use crate::stylesheets::container_rule::{ContainerInfo, ContainerSizeQuery, ContainerSizeQueryResult};
+ use crate::stylist::Stylist;
+ use crate::values::generics::ClampToNonNegative;
+ use crate::values::specified::font::QueryFontMetricsFlags;
+@@ -123,7 +121,7 @@ pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPaintKind};
+ pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
+ pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
+ pub use self::text::{
+-    HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, TextCombineUpright,
++    HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, RubyOverhang, TextCombineUpright,
+     TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextWrapMode, TextWrapStyle,
+     UnicodeBidi, WhiteSpaceCollapse,
+ };
+@@ -133,9 +131,7 @@ pub use self::text::{TextAlign, TextAlignAll, TextAlignLast, TextGroupAlign};
+ pub use self::text::{TextEmphasisPosition, TextEmphasisStyle};
+ pub use self::text::{TextAutospace, TextUnderlinePosition};
+ pub use self::text::{TextBoxEdge, TextBoxTrim};
+-pub use self::text::{
+-    TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify,
+-};
++pub use self::text::{TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify};
+ pub use self::time::Time;
+ pub use self::transform::{Rotate, Scale, Transform, TransformBox, TransformOperation};
+ pub use self::transform::{TransformOrigin, TransformStyle, Translate};
+@@ -464,13 +460,13 @@ impl<'a> Context<'a> {
+             // This is only used for font-size computation.
+             FontBaseSize::InheritedStyle => {
+                 (*style.inherited_writing_mode(), style.get_parent_font())
+-            },
++            }
+         };
+
+         let vertical = match orientation {
+             FontMetricsOrientation::MatchContextPreferHorizontal => {
+                 wm.is_vertical() && wm.is_upright()
+-            },
++            }
+             FontMetricsOrientation::MatchContextPreferVertical => wm.is_text_vertical(),
+             FontMetricsOrientation::Horizontal => false,
+         };
+@@ -901,10 +897,10 @@ impl ToComputedValue for specified::AngleOrPercentage {
+         match self {
+             specified::AngleOrPercentage::Percentage(percentage) => {
+                 AngleOrPercentage::Percentage(percentage.to_computed_value(context))
+-            },
++            }
+             specified::AngleOrPercentage::Angle(angle) => {
+                 AngleOrPercentage::Angle(angle.to_computed_value(context))
+-            },
++            }
+         }
+     }
+     #[inline]
+@@ -915,7 +911,7 @@ impl ToComputedValue for specified::AngleOrPercentage {
+             ),
+             AngleOrPercentage::Angle(angle) => {
+                 specified::AngleOrPercentage::Angle(ToComputedValue::from_computed_value(&angle))
+-            },
++            }
+         }
+     }
+ }
+@@ -1055,7 +1051,7 @@ impl ClampToNonNegative for NumberOrPercentage {
+         match self {
+             NumberOrPercentage::Percentage(p) => {
+                 NumberOrPercentage::Percentage(p.clamp_to_non_negative())
+-            },
++            }
+             NumberOrPercentage::Number(n) => NumberOrPercentage::Number(n.clamp_to_non_negative()),
+         }
+     }
+@@ -1069,10 +1065,10 @@ impl ToComputedValue for specified::NumberOrPercentage {
+         match self {
+             specified::NumberOrPercentage::Percentage(percentage) => {
+                 NumberOrPercentage::Percentage(percentage.to_computed_value(context))
+-            },
++            }
+             specified::NumberOrPercentage::Number(number) => {
+                 NumberOrPercentage::Number(number.to_computed_value(context))
+-            },
++            }
+         }
+     }
+     #[inline]
+@@ -1082,10 +1078,10 @@ impl ToComputedValue for specified::NumberOrPercentage {
+                 specified::NumberOrPercentage::Percentage(ToComputedValue::from_computed_value(
+                     &percentage,
+                 ))
+-            },
++            }
+             NumberOrPercentage::Number(number) => {
+                 specified::NumberOrPercentage::Number(ToComputedValue::from_computed_value(&number))
+-            },
++            }
+         }
+     }
+ }
+diff --git a/values/computed/text.rs b/values/computed/text.rs
+index 136232c..cf4968e 100644
+--- a/values/computed/text.rs
++++ b/values/computed/text.rs
+@@ -26,11 +26,11 @@ use thin_vec::ThinVec;
+
+ pub use crate::values::specified::text::{
+     HyphenateCharacter, Hyphens, LineBreak, MozControlCharacterVisibility, OverflowWrap, RubyAlign,
+-    RubyPosition, TextAlignAll, TextAlignLast, TextAutospace, TextBoxEdge, TextBoxTrim,
+-    TextCombineUpright, TextDecorationLine, TextDecorationSkipInk, TextDecorationStyle,
+-    TextEmphasisPosition, TextGroupAlign, TextJustify, TextOverflow, TextRendering, TextSecurity,
+-    TextSizeAdjust, TextTransform, TextUnderlinePosition, TextWrapMode, TextWrapStyle, UnicodeBidi,
+-    WhiteSpaceCollapse, WordBreak,
++    RubyOverhang, RubyPosition, TextAlignAll, TextAlignLast, TextAutospace, TextBoxEdge,
++    TextBoxTrim, TextCombineUpright, TextDecorationLine, TextDecorationSkipInk,
++    TextDecorationStyle, TextEmphasisPosition, TextGroupAlign, TextJustify, TextOverflow,
++    TextRendering, TextSecurity, TextSizeAdjust, TextTransform, TextUnderlinePosition,
++    TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse, WordBreak,
+ };
+
+ /// A computed value for the `initial-letter` property.
+@@ -72,7 +72,7 @@ impl ToAnimatedValue for TextDecorationInset {
+                     end: LengthPercentage::new_length(auto_length),
+                     is_auto: true,
+                 }
+-            },
++            }
+             Self::LengthPercentage { start, end } => Self::AnimatedValue {
+                 start: start.to_animated_value(context),
+                 end: end.to_animated_value(context),
+diff --git a/values/specified/mod.rs b/values/specified/mod.rs
+index bf6ea9e..9f60796 100644
+--- a/values/specified/mod.rs
++++ b/values/specified/mod.rs
+@@ -116,9 +116,9 @@ pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
+ pub use self::svg_path::SVGPathData;
+ pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
+ pub use self::text::{
+-    HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, RubyPosition, TextCombineUpright,
+-    TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextWrapMode, TextWrapStyle,
+-    UnicodeBidi, WhiteSpaceCollapse,
++    HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, RubyOverhang, RubyPosition,
++    TextCombineUpright, TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust,
++    TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse,
+ };
+ pub use self::text::{InitialLetter, LetterSpacing, LineBreak, TextAlign, TextIndent};
+ pub use self::text::{OverflowWrap, TextEmphasisPosition, TextEmphasisStyle, WordBreak};
+@@ -309,7 +309,7 @@ impl NumberOrPercentage {
+             ),
+             NumberOrPercentage::Number(number) => {
+                 computed::NumberOrPercentage::Number(number.resolve().ok_or(())?)
+-            },
++            }
+         })
+     }
+ }
+diff --git a/values/specified/text.rs b/values/specified/text.rs
+index 84a9c8e..ba3726d 100644
+--- a/values/specified/text.rs
++++ b/values/specified/text.rs
+@@ -1718,6 +1718,34 @@ pub enum RubyAlign {
+     SpaceBetween,
+ }
+
++/// https://drafts.csswg.org/css-ruby/#ruby-overhang-property
++#[allow(missing_docs)]
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Deserialize,
++    Eq,
++    FromPrimitive,
++    Hash,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    Serialize,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
++pub enum RubyOverhang {
++    Auto,
++    Spaces,
++    None,
++}
++
+ /// https://drafts.csswg.org/css-writing-modes-3/#text-combine-upright
+ #[allow(missing_docs)]
+ #[derive(

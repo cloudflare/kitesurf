@@ -22,6 +22,7 @@ import {
   hasParsedHandle,
   liveAdoptedWrapper,
   nodeListCache,
+  localNameSelector,
   nodeListSources,
   parsedHandle,
   parsedHandleExactNames,
@@ -821,7 +822,7 @@ abstract class ParsedTreeNode extends KsEventTarget {
     const local = String(name);
     const isNamed = ({ namespaceURI, localName }: ParsedElement): boolean =>
       (uri === "*" || namespaceURI === uri) && (local === "*" || localName === local);
-    const read = () => queryAll(this, selectorForName(local)).filter(isNamed);
+    const read = () => queryAll(this, localNameSelector(uri, local)).filter(isNamed);
     return liveElements(this, read, () => this.getElementsByTagNameNS(uri, local));
   }
   getElementsByClassName(names: unknown): ParsedCollection {
@@ -1369,6 +1370,8 @@ Object.assign(ParsedElement.prototype, {
   DOCUMENT_FRAGMENT_NODE: 11,
   NOTATION_NODE: 12,
 });
+shareMember(Element.prototype, "focus", ParsedElement.prototype);
+shareMember(Element.prototype, "blur", ParsedElement.prototype);
 
 // Parsed documents own separate wasm handles; release one when nothing can reach the document or
 // a wrapper of its nodes any more.
@@ -1811,9 +1814,14 @@ function parseXml(input: string, baseUrl: string): XmlDocument {
 
 // A frame's document comes here as the HTML form of its tree, which is seldom well-formed XML. The
 // frame has no error for that, so the HTML parser reads it, and its handle has no exact names.
-function parseFrameDocument(markup: string, mime: Idl.DOMParserSupportedType): ParsedDocument {
+// With `isSource` it is what the server sent, and shows its own errors.
+function parseFrameDocument(
+  markup: string,
+  mime: Idl.DOMParserSupportedType,
+  isSource = false,
+): ParsedDocument {
   return ksSpan("dom.parseFromString", { html_bytes: markup.length }, () => {
-    if (mime === "text/html") return parseDocument(markup, mime);
+    if (isSource || mime === "text/html") return parseDocument(markup, mime);
     const baseUrl = parserBaseUrl();
     const parsed = parseXml(markup, baseUrl);
     if (parsed.error === undefined) return wrapXmlDocument(parsed, baseUrl, mime);
@@ -1889,7 +1897,7 @@ function wrapXmlDocument(parsed: XmlDocument, url: string, contentType: string):
 }
 
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true, [KEYED_BY_OBJECT]: true });
-Object.assign(ParsedFragment.prototype, { [KEYED_BY_OBJECT]: true });
+Object.assign(ParsedFragment.prototype, { __ks_isParsedFragment: true, [KEYED_BY_OBJECT]: true });
 
 export {
   DOMParser,

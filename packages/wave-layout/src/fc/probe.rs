@@ -20,6 +20,30 @@ pub(crate) struct Probed {
 }
 
 impl Probed {
+    /// Whether two probes hold the same bits, so one pooled value answers for both.
+    pub(crate) fn same_bits(&self, other: &Self) -> bool {
+        self.size.width.to_bits() == other.size.width.to_bits()
+            && self.size.height.to_bits() == other.size.height.to_bits()
+            && self.first_baseline.map(f32::to_bits) == other.first_baseline.map(f32::to_bits)
+            && self.last_baseline.map(f32::to_bits) == other.last_baseline.map(f32::to_bits)
+            && self.mode == other.mode
+    }
+
+    /// A hash of the bits that [`Self::same_bits`] compares.
+    pub(crate) fn bits_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |bits: u32| {
+            hash ^= u64::from(bits);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.size.width.to_bits());
+        mix(self.size.height.to_bits());
+        mix(self.first_baseline.map_or(u32::MAX, f32::to_bits));
+        mix(self.last_baseline.map_or(u32::MAX, f32::to_bits));
+        mix(self.mode as u32);
+        hash
+    }
+
     /// Border-box size on the block axis of `mode`.
     pub(crate) fn block_size(&self, mode: WritingMode) -> f32 {
         if mode.is_vertical() {
@@ -73,7 +97,7 @@ impl LayoutCtx<'_> {
     /// Lay out `id` in its own formatting context and keep only the measurements.
     /// A container probes its child and then lays it out, so a repeated probe of the same
     /// key would double the cost at every nesting level.
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(crate) fn probe(&mut self, id: BoxId, space: &ConstraintSpace) -> Probed {
         let hash = self.trial_hash(id, space);
         if let Some(probed) = self.cache.measures.get_probed(id, hash) {
@@ -149,11 +173,16 @@ impl LayoutCtx<'_> {
     /// The fragment of a trial that is the layout of its box after all. Sticky boxes read the size
     /// of the boxes around them, which nobody knows during a trial, so one with them has to go.
     pub(crate) fn settle(&mut self, trial: Trial, can_stay: bool) -> Option<FragmentId> {
-        if can_stay && !self.has_sticky_since(trial.mark) {
+        if self.can_settle(trial, can_stay) {
             return Some(trial.fragment);
         }
         self.give_up(trial);
         None
+    }
+
+    /// Whether a trial can be the layout of its box, without giving it up.
+    pub(crate) fn can_settle(&self, trial: Trial, can_stay: bool) -> bool {
+        can_stay && !self.has_sticky_since(trial.mark)
     }
 
     pub(crate) fn measure_fragment(&self, id: FragmentId) -> Probed {

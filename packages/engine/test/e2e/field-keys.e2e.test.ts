@@ -322,7 +322,10 @@ test("a framework that mirrors the value keeps the text and the caret", async ({
   }
 }, 120_000);
 
-test("a password shows its letters once a page makes it plain text", async ({ page }) => {
+test("a password shows its letters once a page makes it plain text", async ({ browserFactory }) => {
+  // The offsets are those of Arial, which only this font profile has.
+  const browser = await browserFactory({ query: "?ks_font_profile=macos" });
+  const page = (await browser.pages())[0] ?? (await browser.newPage());
   await setContent(page, PAGE);
   await page.evaluate(() => document.getElementById("text")!.setAttribute("type", "password"));
   await start(page, "text", "", 0);
@@ -334,5 +337,5 @@ test("a password shows its letters once a page makes it plain text", async ({ pa
   await page.evaluate(() => document.getElementById("text")!.setAttribute("type", "text"));
   await page.mouse.click(76, 135);
   const [behindLetters] = await selected(page, "text");
-  expect([behindMarks, behindLetters]).toEqual([7, 9]);
+  expect([behindMarks, behindLetters]).toEqual([8, 9]);
 }, 120_000);

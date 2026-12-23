@@ -39,7 +39,10 @@ fn is_fixed(length: &LengthPct) -> bool {
 fn has_plain_rows(style: &BoxStyle) -> bool {
     let has_no_template =
         matches!(&style.grid_template_rows, GridTrackList::Tracks(tracks) if tracks.is_empty());
-    has_no_template && style.grid_auto_rows == TrackSize::Auto && style.padding.iter().all(is_fixed)
+    has_no_template
+        && style.grid_auto_rows == TrackSize::Auto
+        && is_fixed(&style.row_gap)
+        && style.padding.iter().all(is_fixed)
 }
 
 impl LayoutCtx<'_> {
@@ -83,8 +86,24 @@ impl LayoutCtx<'_> {
                     || !is_fixed(&style.row_gap)
                     || children.any(|child| self.reads_height_as_item(child, is_column, space))
             }
+            BoxKind::Grid => {
+                !has_plain_rows(style)
+                    || children
+                        .any(|child| !self.is_placed(child) && self.reads_outer_height(child))
+            }
             _ => true,
         }
+    }
+
+    /// Whether the box can be given a taller height without moving what is in it.
+    pub(super) fn stretches_blank(&self, id: BoxId, space: &ConstraintSpace) -> bool {
+        let Some(node) = self.boxes.get(id) else {
+            return false;
+        };
+        matches!(
+            node.kind,
+            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock
+        ) && !self.reads_own_height(id, space)
     }
 
     /// Whether an item notices that its flex container got a height. A row then measures its items

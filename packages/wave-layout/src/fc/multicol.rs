@@ -6,12 +6,12 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::box_tree::BoxTree;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::OofCandidate;
 use crate::fragment::{ColumnInfo, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, WritingMode};
-use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap};
-use crate::FragmentId;
+use crate::style_extract::{BoxStyle, BreakValue, ColumnFill, ColumnWrap, FloatSide, PositionKind};
+use crate::{BoxId, FragmentId};
 
 mod slice;
 mod spanner;
@@ -136,6 +136,8 @@ struct RowSpec {
     wraps: bool,
     /// The rows are the columns of an outer multi-column box, which cuts this box between them.
     outer: bool,
+    /// Block size of the outer column this box is in, when it wraps its own rows of columns.
+    outer_block: Option<f32>,
     /// Whether content that does not fit in the rest of the first outer column may skip it.
     may_restart: bool,
     /// Block size that earlier segments already used in the first row.
@@ -165,6 +167,7 @@ impl RowSpec {
             gap,
             wraps,
             outer: false,
+            outer_block: None,
             may_restart: false,
             used: 0.0,
             taken: 0.0,
@@ -179,6 +182,7 @@ impl RowSpec {
             gap: 0.0,
             wraps: true,
             outer: true,
+            outer_block: None,
             may_restart: true,
             used: 0.0,
             taken: 0.0,
@@ -338,6 +342,7 @@ fn place_segment_columns(
     if restarted {
         rows.used = 0.0;
     }
+    let phase = rows.used;
     let mut places = vec![RowPlace {
         height,
         restarted,
@@ -378,8 +383,14 @@ fn place_segment_columns(
                     };
                     *place
                 });
+                let offset = last.offset + last.height + rows.gap;
+                let boundary = rows.outer_block.map(|block| {
+                    ((last.offset + phase) / block).floor() * block + block - phase
+                });
+                let row_end = offset + rows.height.unwrap_or(0.0);
+                let offset = boundary.filter(|end| row_end > end + EPS).unwrap_or(offset);
                 places.push(RowPlace {
-                    offset: last.offset + last.height + rows.gap,
+                    offset,
                     ..RowPlace::default()
                 });
                 row_columns = 0;
@@ -411,7 +422,20 @@ fn place_segment_columns(
             let child_extent = axis.extent(child.border_rect);
             let child_top = child_flow;
             let child_bottom = child_top + child_extent;
-            if child_top >= cut - EPS {
+            // A negative margin lets a box that starts a column begin before the break.
+            let starts_next = forced && starts_column(boxes, child.box_id) && {
+                let margin_start = boxes
+                    .get(child.box_id)
+                    .map(|node| boxes.style_by_id(node.style_id))
+                    .map_or(0.0, |style| {
+                        child
+                            .margin(tree)
+                            .to_logical(style.writing_mode, style.direction)
+                            .block_start
+                    });
+                child_top - margin_start >= cut - EPS
+            };
+            if child_top >= cut - EPS || starts_next {
                 next_remaining.push(child_id);
                 continue;
             }
@@ -431,7 +455,7 @@ fn place_segment_columns(
             if let Some(continuation) = split_fragment(
                 boxes,
                 tree,
-                &mut breaks.overflow,
+                (&mut breaks.overflow, &mut breaks.made_cuts),
                 child_id,
                 child_top,
                 ColumnCut {
@@ -511,8 +535,12 @@ fn place_segment_columns(
     }
     let mut used_height = 0.0f32;
     let mut column_shifts: Vec<(f32, f32, f32)> = Vec::with_capacity(columns.len());
-    for column in &columns {
+    for (index, column) in columns.iter().enumerate() {
         let col_start = column.start;
+        let next_start = columns.get(index + 1).map_or(breaks.end, |next| next.start);
+        if let Some(bottom) = breaks.last_bottom(col_start, next_start) {
+            used_height = used_height.max(bottom - col_start);
+        }
         let row_offset = places.get(column.row).map_or(0.0, |place| place.offset);
         let inline_offset = column.index as f32 * (spec.width + spec.gap);
         let inline_shift = if inline_reversed {
@@ -545,7 +573,11 @@ fn place_segment_columns(
         }
     }
     for candidate in oof.iter_mut() {
-        if candidate.origin.is_some_and(|origin| origin != container) {
+        if let Some(origin) = candidate.origin.filter(|&origin| origin != container) {
+            let point = (candidate.static_pos.x, candidate.static_pos.y);
+            let (piece, (x, y)) = breaks.made_cuts.find(origin, point, axis);
+            candidate.origin = Some(piece);
+            (candidate.static_pos.x, candidate.static_pos.y) = (x, y);
             continue;
         }
         let flow = candidate.static_pos.y - content_block_origin - seg_origin_flow;
@@ -565,6 +597,7 @@ fn place_segment_columns(
     ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let ordered_ids = ordered.into_iter().map(|(_, _, id)| id).collect();
     let mut last = places.last().copied().unwrap_or_default();
+    last.restarted |= restarted;
     if breaks.holds_columns {
         last.around_columns = height;
     }
@@ -577,6 +610,29 @@ fn place_segment_columns(
     };
     let used_columns = columns.iter().map(|column| column.index + 1).max();
     (last, used_columns.unwrap_or(0) as u32, ordered_ids)
+}
+
+/// Whether a forced break comes before a box. One before its first child counts for the box.
+pub(crate) fn starts_column(boxes: &BoxTree, mut id: BoxId) -> bool {
+    loop {
+        let (Some(node), Some(style)) = (boxes.get(id), boxes.style(id)) else {
+            return false;
+        };
+        if style.break_before.is_forced_in_columns() {
+            return true;
+        }
+        if !matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+            return false;
+        }
+        let first = boxes.children(id).find(|&child| {
+            boxes.style(child).is_some_and(|style| {
+                style.float == FloatSide::None
+                    && !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
+            })
+        });
+        let Some(first) = first else { return false };
+        id = first;
+    }
 }
 
 enum Segment {
@@ -698,12 +754,16 @@ pub(crate) fn layout_columns(
         rows.may_restart = style.break_before != BreakValue::Avoid;
         row_start = -offset;
     }
+    if let Some((block, _)) = fragmentainer.filter(|_| rows.wraps && !rows.outer) {
+        rows.outer_block = Some(block.max(1.0));
+    }
     let mut output_block = 0.0f32;
     let mut tall_cursor = 0.0f32;
     let mut used_columns = 0u32;
     let mut final_children: Vec<FragmentId> = Vec::new();
     let is_single = segments.len() == 1;
     let mut around_columns = 0.0f32;
+    let mut starts_next_column = false;
     let mut segments = segments.into_iter().peekable();
     while let Some(segment) = segments.next() {
         match segment {
@@ -760,6 +820,9 @@ pub(crate) fn layout_columns(
                     rows,
                     &mut slice_budget,
                 );
+                if last_row.restarted && final_children.is_empty() {
+                    starts_next_column = true;
+                }
                 used_columns = used_columns.max(columns);
                 if is_single {
                     around_columns = last_row.around_columns;
@@ -807,6 +870,7 @@ pub(crate) fn layout_columns(
         gap: spec.gap,
         content_height: output_block,
         around_columns,
+        starts_next_column,
     };
     let index = tree.push_column_info(info);
     if let Some(fragment) = tree.get_mut(container) {

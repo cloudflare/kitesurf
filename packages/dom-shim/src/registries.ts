@@ -5,6 +5,7 @@
 // Holds the shared node, form, collection, and mutation registries used by the shim.
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
+import { HTML_NS } from "./constants.js";
 import type { MutationHint } from "./mutations/seq.js";
 import type { MutationObserverImpl } from "./mutations/observer.js";
 import type { NodeBase } from "./node-base.js";
@@ -198,6 +199,13 @@ export function tagNameSelector(name: string): string {
   if (wasmNamesHoldPrefix || !PLAIN_TAG_NAME.test(name)) return "*";
   const lower = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
   return lower === name ? name : name + "," + lower;
+}
+
+// The same for a local name, which counts as it is written. No type selector finds an HTML element
+// with an upper case name.
+export function localNameSelector(namespace: string | null, name: string): string {
+  const canBeHtml = namespace === "*" || namespace === HTML_NS;
+  return canBeHtml && /[A-Z]/.test(name) ? "*" : tagNameSelector(name);
 }
 
 export const hostIdToDoc = new Map<number, DetachedDocument>();

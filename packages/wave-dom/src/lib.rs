@@ -998,8 +998,8 @@ impl Document {
                     )
                 });
                 if media_changed {
-                    if let Some(old_device) = old_device.as_ref() {
-                        if data.author_stylesheets.iter().any(|sheet| {
+                    shadow_rules_need_epoch |= old_device.as_ref().is_some_and(|old_device| {
+                        data.author_stylesheets.iter().any(|sheet| {
                             sheet_conditional_rules_need_epoch(
                                 &sheet.0,
                                 &guard,
@@ -1007,10 +1007,8 @@ impl Document {
                                 &shadow_device,
                                 quirks,
                             )
-                        }) {
-                            shadow_rules_need_epoch = true;
-                        }
-                    }
+                        })
+                    });
                     data.author_styles_dirty = true;
                     data.author_stylesheets.force_dirty();
                 }
@@ -3114,6 +3112,11 @@ impl Document {
         let old_name = fragment_key
             .and_then(|_| self.attr(node, &local))
             .map(str::to_owned);
+        // A link that gets the value it has keeps its sheet: its load handler may set rel again.
+        let changes_sheet = ns == NamespaceId::None
+            && matches!(&*local, "href" | "rel" | "disabled")
+            && self.is_html_tag(node, &local_name!("link"))
+            && self.attr(node, &local) != Some(value);
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
         let is_dir = ns == NamespaceId::None && local == local_name!("dir");
         let is_html = self.is_html_element(node);
@@ -3239,10 +3242,7 @@ impl Document {
             }
             self.index_add_name(key, node, value);
         }
-        if ns == NamespaceId::None
-            && matches!(&*local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, &local_name!("link"))
-        {
+        if changes_sheet {
             if let Some(rare) = self.rare_doc.as_mut() {
                 rare.linked_stylesheet_urls.remove(&node);
             }
@@ -8230,6 +8230,7 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.color-mix-multi-color.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-size-adjust.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.light-dark.images.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);

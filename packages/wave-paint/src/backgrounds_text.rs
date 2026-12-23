@@ -1904,10 +1904,30 @@ fn paint_inline_box<S: PaintSink>(
         }
     }
     paint_inline_inset_shadows(sink, cv, target, &edges);
-    if edges.border.top > 0.0
-        || edges.border.right > 0.0
-        || edges.border.bottom > 0.0
-        || edges.border.left > 0.0
+    let border_image_painted = if crate::border_image::has_border_image_source(cv) {
+        if let Some(part) = part {
+            sink.begin_part(part, PaintPartKind::Border);
+        }
+        let painted = crate::border_image::paint_border_image(
+            sink,
+            cv,
+            Some(element),
+            target,
+            edges.border,
+            ctx.provider,
+        );
+        if part.is_some() {
+            sink.end_part();
+        }
+        painted
+    } else {
+        false
+    };
+    if !border_image_painted
+        && (edges.border.top > 0.0
+            || edges.border.right > 0.0
+            || edges.border.bottom > 0.0
+            || edges.border.left > 0.0)
     {
         let mut spec = extract_border_spec(cv, edges.border, target);
         spec.radii = edges.radii;

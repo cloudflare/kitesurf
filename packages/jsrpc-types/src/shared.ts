@@ -23,7 +23,7 @@ export type PackedResultType =
 export interface PackedResult {
   ok: true;
   type: PackedResultType;
-  subtype?: "null" | "array" | "error";
+  subtype?: "null" | "array" | "error" | "node";
   className?: string;
   description?: string;
   valueJson?: string;

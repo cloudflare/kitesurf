@@ -97,7 +97,7 @@ fn editing_hosts_without_content_are_one_line_high() {
     let node = dom.resolve_node_id(empty_id as u32).expect("live node");
     let doc = dom.doc_for_test().borrow();
     assert_eq!(
-        crate::dom::inner_text::inner_text(&doc.dom, node).as_deref(),
+        crate::dom::inner_text::inner_text(&doc.dom, node, Some(&doc.layout)).as_deref(),
         Some(""),
         "the placeholder adds no innerText"
     );

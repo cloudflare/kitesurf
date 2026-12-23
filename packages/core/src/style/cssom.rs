@@ -55,6 +55,7 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.color-mix-multi-color.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-size-adjust.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.light-dark.images.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
         // Stylo 0.24 puts these behind prefs that blitz-dom leaves off; Stylo 0.22 parsed them.

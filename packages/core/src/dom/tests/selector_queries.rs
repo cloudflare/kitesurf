@@ -154,7 +154,7 @@ fn bare_tag_query_selector_all_matches_stylo_across_html_svg_template_and_shadow
     );
     assert_eq!(
         ext_to_id(dom.query_selector_all("foreignobject").unwrap()),
-        Vec::<String>::new()
+        ["fo"]
     );
 
     let wrap = dom.query_selector("#wrap").expect("query ok") as u32;
@@ -303,8 +303,8 @@ fn subtree_first_match_heads_the_full_subtree_query() {
     assert_eq!(first(gone, "p"), -1);
 }
 
-/// getElementsByTagName asks for `Foo,foo` and filters the answer, so the list must reach every
-/// element stored under either spelling, whatever its namespace.
+/// getElementsByTagName asks for `Foo,foo` and filters the answer. The list must reach every
+/// element that it can return, which an HTML element with an upper case name is not.
 #[test]
 fn both_spellings_of_a_tag_reach_every_namespace() {
     let html = "http://www.w3.org/1999/xhtml";
@@ -326,10 +326,16 @@ fn both_spellings_of_a_tag_reach_every_namespace() {
         assert!(dom.append_child_node(root, node));
     }
     let both = subtree_tag_ids(&dom, root, "Foo,foo");
-    assert_eq!(both.len(), 7, "{both:?}");
-    assert!(!both.contains(&"other".to_string()));
-    let lower = subtree_tag_ids(&dom, root, "foo");
-    assert_eq!(lower, ["html-lower", "none-lower", "custom-prefixed"]);
+    let all = [
+        "html-lower",
+        "svg-upper",
+        "none-upper",
+        "none-lower",
+        "custom-upper",
+        "custom-prefixed",
+    ];
+    assert_eq!(both, all);
+    assert_eq!(subtree_tag_ids(&dom, root, "foo"), all);
 }
 
 #[test]

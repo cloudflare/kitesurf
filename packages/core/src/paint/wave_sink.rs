@@ -1120,12 +1120,16 @@ impl<'a> WaveRecordingSink<'a> {
             self.fill_rect(rect, stops[0].color);
             return;
         }
-        let mut gradient = Gradient::new_linear(
-            (f64::from(start[0]), f64::from(start[1])),
-            (f64::from(end[0]), f64::from(end[1])),
-        );
+        let window = gradient_window(stops, extend);
+        let along = |t: f32| {
+            (
+                f64::from(start[0] + (end[0] - start[0]) * t),
+                f64::from(start[1] + (end[1] - start[1]) * t),
+            )
+        };
+        let mut gradient = Gradient::new_linear(along(window.0), along(window.1));
         gradient.extend = extend;
-        fill_gradient_stops(&mut gradient, stops);
+        fill_gradient_stops(&mut gradient, stops, window);
         self.paint_gradient_rect(rect, gradient, None);
     }
 
@@ -1151,14 +1155,21 @@ impl<'a> WaveRecordingSink<'a> {
         if radius <= 0.0 {
             return;
         }
-        let mut gradient =
-            Gradient::new_radial((f64::from(center[0]), f64::from(center[1])), radius);
-        gradient.extend = if repeating {
+        let extend = if repeating {
             Extend::Repeat
         } else {
             Extend::Pad
         };
-        fill_gradient_stops(&mut gradient, stops);
+        let window = gradient_window(stops, extend);
+        let at = (f64::from(center[0]), f64::from(center[1]));
+        let mut gradient = Gradient::new_two_point_radial(
+            at,
+            radius * window.0.max(0.0),
+            at,
+            radius * window.1,
+        );
+        gradient.extend = extend;
+        fill_gradient_stops(&mut gradient, stops, window);
         let brush_transform = elliptical.then(|| {
             let scale_y = f64::from(ry / rx);
             Affine::new([
@@ -1189,28 +1200,23 @@ impl<'a> WaveRecordingSink<'a> {
             return;
         }
         let base = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
-        let (start_angle, end_angle, extend) = if repeating {
-            let first = stops[0].offset;
-            let last = stops[stops.len() - 1].offset;
-            if last > first {
-                (
-                    base + first * core::f32::consts::TAU,
-                    base + last * core::f32::consts::TAU,
-                    Extend::Repeat,
-                )
-            } else {
-                (base, base + core::f32::consts::TAU, Extend::Repeat)
-            }
+        let extend = if repeating {
+            Extend::Repeat
         } else {
-            (base, base + core::f32::consts::TAU, Extend::Pad)
+            Extend::Pad
         };
+        let window = gradient_window(stops, extend);
+        let (start_angle, end_angle) = (
+            base + window.0 * core::f32::consts::TAU,
+            base + window.1 * core::f32::consts::TAU,
+        );
         let mut gradient = Gradient::new_sweep(
             (f64::from(center[0]), f64::from(center[1])),
             start_angle,
             end_angle,
         );
         gradient.extend = extend;
-        fill_gradient_stops(&mut gradient, stops);
+        fill_gradient_stops(&mut gradient, stops, window);
         self.paint_gradient_rect(rect, gradient, None);
     }
 
@@ -1964,11 +1970,25 @@ fn to_u32(value: f32) -> u32 {
     }
 }
 
-fn fill_gradient_stops(gradient: &mut Gradient, stops: &[GradientStop]) {
+/// The parameter window the stops span: vello keeps every offset in 0..1 and repeats only that
+/// range, so a repeat uses the stops' own span and a pad widens to cover the outer stops.
+fn gradient_window(stops: &[GradientStop], extend: Extend) -> (f32, f32) {
+    let first = stops[0].offset;
+    let last = stops[stops.len() - 1].offset;
+    if matches!(extend, Extend::Repeat) && last > first {
+        (first, last)
+    } else {
+        (first.min(0.0), last.max(1.0))
+    }
+}
+
+fn fill_gradient_stops(gradient: &mut Gradient, stops: &[GradientStop], window: (f32, f32)) {
+    let (lo, hi) = window;
+    let span = (hi - lo).max(f32::EPSILON);
     gradient.stops.0.reserve(stops.len());
     for stop in stops {
         gradient.stops.0.push(peniko::ColorStop {
-            offset: stop.offset,
+            offset: ((stop.offset - lo) / span).clamp(0.0, 1.0),
             color: peniko::color::DynamicColor::from_alpha_color(to_peniko_color(stop.color)),
         });
     }

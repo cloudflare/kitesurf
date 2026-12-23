@@ -10,7 +10,7 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use crate::box_tree::BoxKind;
-use crate::style_extract::{extract_box_style, paints_own_box, BoxStyle, DisplayMode, PositionKind};
+use crate::style_extract::{extract_box_style, paints_own_box, BoxStyle, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
 /// What a restyle of an element changes in its boxes and fragments. `Opacity` only changes the
@@ -40,7 +40,7 @@ impl RestyleEffect {
         }
         // An inline element has no fragment of its own, and its lines hold copies of the opacity.
         // Those are not worth a search, so it takes a layout.
-        let is_inline = new_box.display == DisplayMode::Inline;
+        let is_inline = new_box.display.is_inline_element();
         if !is_inline && is_same_style(&old_box.with_opacity_of(&new_box), &new_box) {
             Self::Opacity
         } else {

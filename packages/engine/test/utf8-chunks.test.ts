@@ -132,6 +132,31 @@ describe("forEachUtf8ByteChunk", () => {
   });
 });
 
+describe("decodeHtmlBytes meta declarations", () => {
+  const meta = '<meta charset="windows-1251">';
+  const fill = " ".repeat(1024);
+  const charsetOf = (html: string) =>
+    decodeHtmlBytes(new TextEncoder().encode(html), "text/html").charset;
+
+  it.each([
+    ["in the head after the first bytes", `<head>${fill}${meta}`],
+    ["after the head in the first bytes", `<head></head>${meta}`],
+    ["in an unknown element", `<svg>${meta}</svg>`],
+    ["with a character reference", '<meta charset="&#119;indows-1251">'],
+  ])("reads one %s", (_name, html) => {
+    expect(charsetOf(html)).toBe("windows-1251");
+  });
+
+  it.each([
+    ["in a comment", `<!-- ${meta} -->`],
+    ["in a script", `<script>"${meta}"</script>`],
+    ["in a title", `<title>${meta}</title>`],
+    ["after the head and the first bytes", `<head></head>${fill}${meta}`],
+  ])("ignores one %s", (_name, html) => {
+    expect(charsetOf(html)).toBe("utf-8");
+  });
+});
+
 describe("decodeHtmlBytes UTF-8 BOM bytes", () => {
   const bom = [0xef, 0xbb, 0xbf];
   const body = [...new TextEncoder().encode("<a>")];

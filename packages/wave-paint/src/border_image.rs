@@ -1,0 +1,535 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Paints `border-image` sources, sliced and repeated into the border image area.
+
+use style::properties::ComputedValues;
+use style::values::computed::image::Image;
+use style::values::computed::{
+    BorderImageSideWidth, BorderImageSlice, BorderImageWidth, Length, NonNegativeLengthOrNumber,
+    NonNegativeLengthOrNumberRect, NumberOrPercentage,
+};
+use style::values::generics::border::GenericBorderImageSideWidth;
+use style::values::generics::length::GenericLengthOrNumber;
+use style::values::specified::border::BorderImageRepeatKeyword;
+use wave_dom::NodeId;
+use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
+
+use crate::backgrounds_text::{linear_gradient_endpoints, BackgroundLayer};
+use crate::{ClipShape, GradientSpace, GradientStop, PaintResourceProvider, PaintSink, Rgba8};
+
+const MAX_BORDER_IMAGE_TILES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepeatMode {
+    Stretch,
+    Repeat,
+    Round,
+    Space,
+}
+
+enum Source {
+    Image {
+        hash: u64,
+        size: [f32; 2],
+    },
+    Linear {
+        rect: PhysicalRect,
+        angle_deg: f32,
+        stops: Vec<GradientStop>,
+        space: GradientSpace,
+        repeating: bool,
+    },
+    Radial {
+        center: [f32; 2],
+        radii: [f32; 2],
+        stops: Vec<GradientStop>,
+        space: GradientSpace,
+        repeating: bool,
+    },
+    Conic {
+        center: [f32; 2],
+        angle_deg: f32,
+        stops: Vec<GradientStop>,
+        space: GradientSpace,
+        repeating: bool,
+    },
+    Solid(Rgba8),
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+    PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn repeat_mode(keyword: BorderImageRepeatKeyword) -> RepeatMode {
+    match keyword {
+        BorderImageRepeatKeyword::Stretch => RepeatMode::Stretch,
+        BorderImageRepeatKeyword::Repeat => RepeatMode::Repeat,
+        BorderImageRepeatKeyword::Round => RepeatMode::Round,
+        BorderImageRepeatKeyword::Space => RepeatMode::Space,
+    }
+}
+
+/// Whether the box has a `border-image-source` that replaces its border styles.
+pub fn has_border_image_source(cv: &ComputedValues) -> bool {
+    !matches!(&cv.get_border().border_image_source, Image::None)
+}
+
+fn resolve_slice_side(
+    value: &style::values::generics::NonNegative<NumberOrPercentage>,
+    basis: f32,
+) -> f32 {
+    let resolved = match &value.0 {
+        NumberOrPercentage::Number(number) => *number,
+        NumberOrPercentage::Percentage(percentage) => percentage.0 * basis,
+    };
+    if resolved.is_finite() {
+        resolved.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn resolve_outset_side(value: &NonNegativeLengthOrNumber, border_width: f32) -> f32 {
+    let resolved = match value {
+        GenericLengthOrNumber::Number(number) => number.0 * border_width,
+        GenericLengthOrNumber::Length(length) => length.0.px(),
+    };
+    if resolved.is_finite() {
+        resolved.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn resolve_width_side(value: &BorderImageSideWidth, border_width: f32, basis: f32) -> f32 {
+    let resolved = match value {
+        GenericBorderImageSideWidth::Auto => border_width,
+        GenericBorderImageSideWidth::Number(number) => number.0 * border_width,
+        GenericBorderImageSideWidth::LengthPercentage(lp) => {
+            lp.0.resolve(Length::new(basis.max(0.0))).px()
+        }
+    };
+    if resolved.is_finite() {
+        resolved.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_pair(first: f32, second: f32, total: f32) -> (f32, f32) {
+    let (mut a, mut b) = (first.max(0.0), second.max(0.0));
+    let sum = a + b;
+    if total >= 0.0 && sum > total && sum > 0.0 {
+        let scale = total / sum;
+        a *= scale;
+        b *= scale;
+    }
+    (a, b)
+}
+
+fn source_from_layer(layer: BackgroundLayer) -> Option<Source> {
+    match layer {
+        BackgroundLayer::Solid { color, .. } => Some(Source::Solid(color)),
+        BackgroundLayer::LinearGradient {
+            rect,
+            angle_deg,
+            stops,
+            space,
+            repeating,
+            ..
+        } => Some(Source::Linear {
+            rect,
+            angle_deg,
+            stops,
+            space,
+            repeating,
+        }),
+        BackgroundLayer::RadialGradient {
+            center,
+            radii,
+            stops,
+            space,
+            repeating,
+            ..
+        } => Some(Source::Radial {
+            center,
+            radii,
+            stops,
+            space,
+            repeating,
+        }),
+        BackgroundLayer::ConicGradient {
+            center,
+            angle_deg,
+            stops,
+            space,
+            repeating,
+            ..
+        } => Some(Source::Conic {
+            center,
+            angle_deg,
+            stops,
+            space,
+            repeating,
+        }),
+        BackgroundLayer::TiledImage { .. } => None,
+    }
+}
+
+fn paint_sub<S: PaintSink>(sink: &mut S, source: &Source, src: PhysicalRect, dst: PhysicalRect) {
+    if src.width <= 0.0 || src.height <= 0.0 || dst.width <= 0.0 || dst.height <= 0.0 {
+        return;
+    }
+    let sx = dst.width / src.width;
+    let sy = dst.height / src.height;
+    match source {
+        Source::Solid(color) => sink.fill_rect(dst, *color),
+        Source::Image { hash, size } => {
+            let full = rect(
+                dst.x - src.x * sx,
+                dst.y - src.y * sy,
+                size[0] * sx,
+                size[1] * sy,
+            );
+            sink.push_clip(ClipShape::Rect(dst));
+            sink.draw_image_ref(full, *hash);
+            sink.pop_clip();
+        }
+        Source::Linear {
+            rect,
+            angle_deg,
+            stops,
+            space,
+            repeating,
+        } => {
+            let (start, end) = linear_gradient_endpoints(*rect, *angle_deg);
+            let map = |p: [f32; 2]| [dst.x + (p[0] - src.x) * sx, dst.y + (p[1] - src.y) * sy];
+            sink.set_gradient_space(*space);
+            if *repeating {
+                sink.draw_linear_gradient_repeating(dst, map(start), map(end), stops);
+            } else {
+                sink.draw_linear_gradient(dst, map(start), map(end), stops);
+            }
+        }
+        Source::Radial {
+            center,
+            radii,
+            stops,
+            space,
+            repeating,
+        } => {
+            let mapped = [
+                dst.x + (center[0] - src.x) * sx,
+                dst.y + (center[1] - src.y) * sy,
+            ];
+            let mapped_radii = [radii[0] * sx, radii[1] * sy];
+            sink.set_gradient_space(*space);
+            if *repeating {
+                sink.draw_radial_gradient_repeating(dst, mapped, mapped_radii, stops);
+            } else {
+                sink.draw_radial_gradient(dst, mapped, mapped_radii, stops);
+            }
+        }
+        Source::Conic {
+            center,
+            angle_deg,
+            stops,
+            space,
+            repeating,
+        } => {
+            let mapped = [
+                dst.x + (center[0] - src.x) * sx,
+                dst.y + (center[1] - src.y) * sy,
+            ];
+            sink.set_gradient_space(*space);
+            if *repeating {
+                sink.draw_conic_gradient_repeating(dst, mapped, *angle_deg, stops);
+            } else {
+                sink.draw_conic_gradient(dst, mapped, *angle_deg, stops);
+            }
+        }
+    }
+}
+
+fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Vec<(f32, f32)> {
+    if length <= 0.0 {
+        return Vec::new();
+    }
+    if natural <= 0.0 || mode == RepeatMode::Stretch {
+        return vec![(start, length)];
+    }
+    match mode {
+        RepeatMode::Stretch => vec![(start, length)],
+        RepeatMode::Repeat => {
+            let count = ((length / natural).ceil() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
+            (0..count)
+                .map(|index| (start + index as f32 * natural, natural))
+                .collect()
+        }
+        RepeatMode::Round => {
+            let count = ((length / natural).round() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
+            let size = length / count as f32;
+            (0..count)
+                .map(|index| (start + index as f32 * size, size))
+                .collect()
+        }
+        RepeatMode::Space => {
+            let count = ((length / natural).floor() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
+            if count == 1 {
+                let offset = ((length - natural) * 0.5).max(0.0);
+                vec![(start + offset, natural.min(length))]
+            } else {
+                let gap = (length - count as f32 * natural) / (count as f32 - 1.0);
+                (0..count)
+                    .map(|index| (start + index as f32 * (natural + gap), natural))
+                    .collect()
+            }
+        }
+    }
+}
+
+fn paint_piece<S: PaintSink>(
+    sink: &mut S,
+    source: &Source,
+    src: PhysicalRect,
+    dst: PhysicalRect,
+    modes: [RepeatMode; 2],
+    scale: [f32; 2],
+) {
+    if src.width <= 0.0 || src.height <= 0.0 || dst.width <= 0.0 || dst.height <= 0.0 {
+        return;
+    }
+    let natural = [src.width * scale[0], src.height * scale[1]];
+    let cols = tile_axis(modes[0], dst.x, dst.width, natural[0]);
+    let rows = tile_axis(modes[1], dst.y, dst.height, natural[1]);
+    let tile_count = cols.len().saturating_mul(rows.len());
+    if cols.is_empty() || rows.is_empty() || tile_count > MAX_BORDER_IMAGE_TILES {
+        return;
+    }
+    let clipped = modes != [RepeatMode::Stretch, RepeatMode::Stretch];
+    if clipped {
+        sink.push_clip(ClipShape::Rect(dst));
+    }
+    for &(y, height) in &rows {
+        for &(x, width) in &cols {
+            paint_sub(sink, source, src, rect(x, y, width, height));
+        }
+    }
+    if clipped {
+        sink.pop_clip();
+    }
+}
+
+fn ratio(destination: f32, source: f32) -> f32 {
+    if source > 0.0 && destination.is_finite() && destination > 0.0 {
+        destination / source
+    } else {
+        1.0
+    }
+}
+
+/// Paint the border image of `cv` into `bounds`; false when there is nothing to paint.
+pub fn paint_border_image<S: PaintSink>(
+    sink: &mut S,
+    cv: &ComputedValues,
+    node: Option<NodeId>,
+    bounds: PhysicalRect,
+    border: PhysicalEdges,
+    provider: Option<&dyn PaintResourceProvider>,
+) -> bool {
+    let style = cv.get_border();
+    let border_widths = [border.top, border.right, border.bottom, border.left];
+    let outset: &NonNegativeLengthOrNumberRect = &style.border_image_outset;
+    let out_top = resolve_outset_side(&outset.0, border_widths[0]);
+    let out_right = resolve_outset_side(&outset.1, border_widths[1]);
+    let out_bottom = resolve_outset_side(&outset.2, border_widths[2]);
+    let out_left = resolve_outset_side(&outset.3, border_widths[3]);
+    let area = rect(
+        bounds.x - out_left,
+        bounds.y - out_top,
+        bounds.width + out_left + out_right,
+        bounds.height + out_top + out_bottom,
+    );
+    if area.width <= 0.0 || area.height <= 0.0 {
+        return false;
+    }
+    let current = crate::style_extract::current_color(cv);
+    let (source, source_rect) = match &style.border_image_source {
+        Image::None => return false,
+        Image::Url(url) => {
+            let url_str = url.url().map(|u| u.as_str()).unwrap_or("");
+            let Some((hash, natural_width, natural_height)) =
+                provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str)))
+            else {
+                return false;
+            };
+            if natural_width <= 0.0 || natural_height <= 0.0 {
+                return false;
+            }
+            (
+                Source::Image {
+                    hash,
+                    size: [natural_width, natural_height],
+                },
+                rect(0.0, 0.0, natural_width, natural_height),
+            )
+        }
+        image => {
+            let Some(layer) =
+                crate::style_extract::image_layer_filling(image, node, area, &current, provider)
+            else {
+                return false;
+            };
+            let Some(source) = source_from_layer(layer) else {
+                return false;
+            };
+            (source, area)
+        }
+    };
+    let slice: &BorderImageSlice = &style.border_image_slice;
+    let raw_top = resolve_slice_side(&slice.offsets.0, source_rect.height);
+    let raw_right = resolve_slice_side(&slice.offsets.1, source_rect.width);
+    let raw_bottom = resolve_slice_side(&slice.offsets.2, source_rect.height);
+    let raw_left = resolve_slice_side(&slice.offsets.3, source_rect.width);
+    let (st, sb) = clamp_pair(raw_top, raw_bottom, source_rect.height);
+    let (sl, sr) = clamp_pair(raw_left, raw_right, source_rect.width);
+    let widths: &BorderImageWidth = &style.border_image_width;
+    let raw_widths = [
+        resolve_width_side(&widths.0, border_widths[0], area.height),
+        resolve_width_side(&widths.1, border_widths[1], area.width),
+        resolve_width_side(&widths.2, border_widths[2], area.height),
+        resolve_width_side(&widths.3, border_widths[3], area.width),
+    ];
+    let (wt, wb) = clamp_pair(raw_widths[0], raw_widths[2], area.height);
+    let (wl, wr) = clamp_pair(raw_widths[3], raw_widths[1], area.width);
+    let repeat = &style.border_image_repeat;
+    let modes = [repeat_mode(repeat.0), repeat_mode(repeat.1)];
+    let fill = slice.fill;
+    paint_slices(
+        sink,
+        &source,
+        area,
+        source_rect,
+        [st, sr, sb, sl],
+        [wt, wr, wb, wl],
+        modes,
+        fill,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_slices<S: PaintSink>(
+    sink: &mut S,
+    source: &Source,
+    area: PhysicalRect,
+    src_rect: PhysicalRect,
+    slice: [f32; 4],
+    widths: [f32; 4],
+    repeat: [RepeatMode; 2],
+    fill: bool,
+) {
+    let [st, sr, sb, sl] = slice;
+    let [wt, wr, wb, wl] = widths;
+    let sx0 = src_rect.x;
+    let sy0 = src_rect.y;
+    let sx1 = sx0 + src_rect.width;
+    let sy1 = sy0 + src_rect.height;
+    let dx0 = area.x;
+    let dy0 = area.y;
+    let dx1 = dx0 + area.width;
+    let dy1 = dy0 + area.height;
+    let dxl = dx0 + wl;
+    let dxr = dx1 - wr;
+    let dyt = dy0 + wt;
+    let dyb = dy1 - wb;
+    let stretch = [RepeatMode::Stretch, RepeatMode::Stretch];
+    let corners = [
+        (rect(sx0, sy0, sl, st), rect(dx0, dy0, dxl - dx0, dyt - dy0)),
+        (
+            rect(sx1 - sr, sy0, sr, st),
+            rect(dxr, dy0, dx1 - dxr, dyt - dy0),
+        ),
+        (
+            rect(sx0, sy1 - sb, sl, sb),
+            rect(dx0, dyb, dxl - dx0, dy1 - dyb),
+        ),
+        (
+            rect(sx1 - sr, sy1 - sb, sr, sb),
+            rect(dxr, dyb, dx1 - dxr, dy1 - dyb),
+        ),
+    ];
+    for (src, dst) in corners {
+        paint_piece(sink, source, src, dst, stretch, [1.0, 1.0]);
+    }
+    let top_src = rect(sx0 + sl, sy0, (sx1 - sr) - (sx0 + sl), st);
+    let top_dst = rect(dxl, dy0, dxr - dxl, dyt - dy0);
+    let top_scale = ratio(top_dst.height, top_src.height);
+    paint_piece(
+        sink,
+        source,
+        top_src,
+        top_dst,
+        [repeat[0], RepeatMode::Stretch],
+        [top_scale, top_scale],
+    );
+    let bottom_src = rect(sx0 + sl, sy1 - sb, (sx1 - sr) - (sx0 + sl), sb);
+    let bottom_dst = rect(dxl, dyb, dxr - dxl, dy1 - dyb);
+    let bottom_scale = ratio(bottom_dst.height, bottom_src.height);
+    paint_piece(
+        sink,
+        source,
+        bottom_src,
+        bottom_dst,
+        [repeat[0], RepeatMode::Stretch],
+        [bottom_scale, bottom_scale],
+    );
+    let left_src = rect(sx0, sy0 + st, sl, (sy1 - sb) - (sy0 + st));
+    let left_dst = rect(dx0, dyt, dxl - dx0, dyb - dyt);
+    let left_scale = ratio(left_dst.width, left_src.width);
+    paint_piece(
+        sink,
+        source,
+        left_src,
+        left_dst,
+        [RepeatMode::Stretch, repeat[1]],
+        [left_scale, left_scale],
+    );
+    let right_src = rect(sx1 - sr, sy0 + st, sr, (sy1 - sb) - (sy0 + st));
+    let right_dst = rect(dxr, dyt, dx1 - dxr, dyb - dyt);
+    let right_scale = ratio(right_dst.width, right_src.width);
+    paint_piece(
+        sink,
+        source,
+        right_src,
+        right_dst,
+        [RepeatMode::Stretch, repeat[1]],
+        [right_scale, right_scale],
+    );
+    if fill {
+        let center_src = rect(
+            sx0 + sl,
+            sy0 + st,
+            (sx1 - sr) - (sx0 + sl),
+            (sy1 - sb) - (sy0 + st),
+        );
+        let center_dst = rect(dxl, dyt, dxr - dxl, dyb - dyt);
+        let scale_x = if sl > 0.0 { wl / sl } else { ratio(wr, sr) };
+        let scale_y = if st > 0.0 { wt / st } else { ratio(wb, sb) };
+        paint_piece(
+            sink,
+            source,
+            center_src,
+            center_dst,
+            repeat,
+            [scale_x, scale_y],
+        );
+    }
+}

@@ -246,6 +246,8 @@ impl Drop for DocGuard {
 #[derive(Clone, Copy)]
 pub struct WaveNode<'a> {
     id: NodeId,
+    /// Pads the handle to a pointer where those are larger than an id.
+    pointer_sized: [usize; 0],
     marker: PhantomData<&'a Document>,
 }
 
@@ -253,6 +255,7 @@ pub struct WaveNode<'a> {
 fn handle<'a>(id: NodeId) -> WaveNode<'a> {
     WaveNode {
         id,
+        pointer_sized: [],
         marker: PhantomData,
     }
 }
@@ -286,7 +289,7 @@ pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5
     el.local_name == *expected || local_name_matches_slow(doc, el, expected)
 }
 
-// Chrome folds names of non-HTML elements in an HTML document, but not of HTML elements.
+// An HTML document folds the names of its foreign elements, but not of its HTML elements.
 #[inline(never)]
 fn local_name_matches_slow(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
     if doc.is_xml() || el.ns.is_html() {
@@ -587,31 +590,33 @@ impl<'a> WaveNode<'a> {
 fn element_lang_interned(doc: &Document, start: NodeId) -> Option<crate::text_buf::InternedStr> {
     let lang_name = local_name!("lang");
     let mut cur = Some(start);
+    let own_lang = |el: &ElementData| {
+        let accepts = matches!(
+            el.ns,
+            NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
+        );
+        let mut plain = None;
+        for attr in el.attrs(&doc.attr_pool) {
+            if attr.local != lang_name {
+                continue;
+            }
+            if attr.ns == NamespaceId::Xml {
+                return Some(attr.value);
+            }
+            if attr.ns == NamespaceId::None && accepts {
+                plain = Some(attr.value);
+            }
+        }
+        plain
+    };
     while let Some(id) = cur {
         let Some(links) = doc.links(id) else {
             break;
         };
         if links.kind == NodeKind::Element {
-            if let Some(el) = doc.element(id) {
-                let accepts = matches!(
-                    el.ns,
-                    NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
-                );
-                let mut plain = None;
-                for attr in el.attrs(&doc.attr_pool) {
-                    if attr.local != lang_name {
-                        continue;
-                    }
-                    if attr.ns == NamespaceId::Xml {
-                        return Some(attr.value);
-                    }
-                    if attr.ns == NamespaceId::None && accepts {
-                        plain = Some(attr.value);
-                    }
-                }
-                if plain.is_some() {
-                    return plain;
-                }
+            let own = doc.element(id).and_then(own_lang);
+            if own.is_some() {
+                return own;
             }
         }
         let Some(parent) = links.parent else {
@@ -2396,6 +2401,15 @@ pub fn set_font_metrics_hook(hook: FontMetricsHook) {
     FONT_METRICS_HOOK.with(|cell| cell.set(Some(hook)));
 }
 
+/// Query the host font metrics for a computed `font` struct.
+pub fn query_font_metrics(
+    font: &Font,
+    base_size: CSSPixelLength,
+    flags: QueryFontMetricsFlags,
+) -> Option<FontMetrics> {
+    FONT_METRICS_HOOK.with(|cell| cell.get().and_then(|hook| hook(font, base_size, flags)))
+}
+
 #[derive(Debug)]
 pub(crate) struct WaveFontMetricsProvider;
 
@@ -2430,6 +2444,7 @@ impl FontMetricsProvider for WaveFontMetricsProvider {
             cap_height: Some(Length::new(px * 0.7)),
             ic_width: Some(Length::new(px)),
             ascent: Length::new(px * 0.8),
+            line_height: None,
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
         }
@@ -3150,6 +3165,27 @@ impl Document {
             }
         }
         false
+    }
+
+    /// Whether the page itself gives `node` a border or a background. A form control does not look
+    /// native any more then, even where the values are the ones of the user agent style sheet.
+    pub fn has_page_look(&self, node: NodeId) -> bool {
+        let Some(style) = computed_style(self, node) else {
+            return false;
+        };
+        let guard = self.shared_lock.read();
+        let rules = style.rules.as_ref().map(|rules| rules.self_and_ancestors());
+        rules.into_iter().flatten().any(|rule| {
+            rule.cascade_level().origin().origin() == style::stylesheets::Origin::Author
+                && rule.style_source().is_some_and(|source| {
+                    let mut declarations = source.read(&guard).declarations().iter();
+                    declarations.any(|declaration| {
+                        let is_look = matches!(declaration.id(), PropertyDeclarationId::Longhand(id)
+                            if id.name().starts_with("border-") || id.name().starts_with("background-"));
+                        is_look && declaration.get_css_wide_keyword() != Some(CSSWideKeyword::Revert)
+                    })
+                })
+        })
     }
 
     /// The shadow root or document whose styles give `node`, or its `pseudo`, its `property`. Names
@@ -4300,9 +4336,9 @@ mod tests {
         );
         assert_eq!(
             matches_selector(&doc, grad, "[viewbox=\"0 0 10 10\"]"),
-            Ok(false)
+            Ok(true)
         );
-        assert_eq!(matches_selector(&doc, grad, "[VIEWBOX]"), Ok(false));
+        assert_eq!(matches_selector(&doc, grad, "[VIEWBOX]"), Ok(true));
 
         let mut xml = Document::new();
         xml.set_xml(true);

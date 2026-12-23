@@ -5,7 +5,7 @@
 //! Ruby box construction: wrap base and annotation children into ruby containers.
 
 use super::Builder;
-use crate::box_tree::{BoxKind, StyleId};
+use crate::box_tree::{BoxKind, BoxNode, StyleId};
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 use crate::BoxId;
 
@@ -23,120 +23,116 @@ impl Builder<'_> {
         })
     }
 
-    fn is_collapsible_whitespace(&self, id: BoxId) -> bool {
-        let Some(node) = self.tree.get(id) else {
-            return false;
-        };
-        if node.kind != BoxKind::Text {
-            return false;
+    fn is_br_box(&self, id: BoxId) -> bool {
+        self.tree
+            .get(id)
+            .and_then(|node| node.node_id)
+            .and_then(|node| self.doc.element(node))
+            .is_some_and(|el| &*el.local_name == "br")
+    }
+
+    fn is_ruby_br_host(&self, id: BoxId) -> bool {
+        self.tree
+            .get(id)
+            .and_then(|node| node.node_id)
+            .and_then(|node| self.doc.element(node))
+            .is_some_and(|el| matches!(&*el.local_name, "rb" | "rbc" | "rt" | "rtc"))
+    }
+
+    fn replace_ruby_br(&mut self, child: BoxId) -> BoxId {
+        if self.is_br_box(child) {
+            let style = self
+                .tree
+                .get(child)
+                .map_or(StyleId::default(), |node| node.style_id);
+            let text_style = self.text_style_for(style);
+            return self.tree.alloc_synthetic_text(" ".to_owned(), text_style);
         }
-        if !self
-            .tree
-            .style_by_id(node.style_id)
-            .white_space
-            .collapses_spaces()
-        {
-            return false;
+        if !self.is_ruby_br_host(child) {
+            return child;
         }
-        node.node_id
-            .and_then(|n| self.doc.text(n))
-            .is_some_and(|text| {
-                text.chars()
-                    .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
-            })
-    }
-
-    fn run_is_collapsible_whitespace(&self, run: &[BoxId]) -> bool {
-        !run.is_empty() && run.iter().all(|&id| self.is_collapsible_whitespace(id))
-    }
-
-    fn is_out_of_flow(&self, id: BoxId) -> bool {
-        let Some(node) = self.tree.get(id) else {
-            return false;
+        let original: Vec<BoxId> = self.tree.children(child).collect();
+        let rewritten: Vec<BoxId> = original
+            .iter()
+            .map(|&kid| self.replace_ruby_br(kid))
+            .collect();
+        if rewritten == original {
+            return child;
+        }
+        let Some(node) = self.tree.get(child) else {
+            return child;
         };
-        let style = self.tree.style_by_id(node.style_id);
-        matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
-            || style.float != FloatSide::None
+        let (kind, node_id, style_id, extra_idx, flags) = (
+            node.kind,
+            node.node_id,
+            node.style_id,
+            node.extra_idx,
+            node.flags,
+        );
+        let mut fresh = BoxNode::new(kind, node_id, style_id);
+        fresh.extra_idx = extra_idx;
+        fresh.flags = flags;
+        let new_id = self.tree.alloc_box(fresh);
+        for kid in rewritten {
+            self.tree.append_child(new_id, kid);
+        }
+        new_id
     }
 
+    /// Split the children of a ruby into columns. Each annotation takes the content since the
+    /// previous one as its base; content without an annotation stays ordinary inline content.
     pub(super) fn fixup_ruby_children(
         &mut self,
         children: Vec<BoxId>,
         style: StyleId,
     ) -> Vec<BoxId> {
-        let mut flow = Vec::with_capacity(children.len());
-        let mut out_of_flow = Vec::new();
-        for &child in &children {
-            if self.is_out_of_flow(child) {
-                out_of_flow.push(child);
+        let mut out = Vec::with_capacity(children.len());
+        let mut base = Vec::new();
+        for child in children {
+            let child = self.replace_ruby_br(child);
+            if self.is_ruby_text(child) {
+                let column = self.ruby_column(&base, child, style);
+                base.clear();
+                out.push(column);
             } else {
-                flow.push(child);
+                base.push(child);
             }
         }
-        let mut kept: Vec<BoxId> = Vec::with_capacity(flow.len());
-        let mut seen_annotation = false;
-        let mut index = 0usize;
-        while index < flow.len() {
-            if self.box_display(flow[index]) == Some(DisplayMode::RubyText) {
-                kept.push(flow[index]);
-                seen_annotation = true;
-                index += 1;
-                continue;
-            }
-            let start = index;
-            while index < flow.len() && self.box_display(flow[index]) != Some(DisplayMode::RubyText)
-            {
-                index += 1;
-            }
-            let run = &flow[start..index];
-            if seen_annotation && self.run_is_collapsible_whitespace(run) {
-                continue;
-            }
-            kept.extend_from_slice(run);
-        }
-        let mut out = Vec::new();
-        let mut index = 0usize;
-        while index < kept.len() {
-            let base_start = index;
-            while index < kept.len() && self.box_display(kept[index]) != Some(DisplayMode::RubyText)
-            {
-                index += 1;
-            }
-            let annotations_start = index;
-            while index < kept.len() && self.box_display(kept[index]) == Some(DisplayMode::RubyText)
-            {
-                index += 1;
-            }
-            if base_start == index {
-                break;
-            }
-            let base_container = self.alloc_anonymous_display(
-                BoxKind::Inline,
-                style,
-                DisplayMode::RubyBaseContainer,
-            );
-            if base_start < annotations_start {
-                let base =
-                    self.alloc_anonymous_display(BoxKind::Inline, style, DisplayMode::RubyBase);
-                for &child in &kept[base_start..annotations_start] {
-                    self.tree.append_child(base, child);
-                }
-                self.tree.append_child(base_container, base);
-            }
-            out.push(base_container);
-            if annotations_start < index {
-                let text_container = self.alloc_anonymous_display(
-                    BoxKind::Inline,
-                    style,
-                    DisplayMode::RubyTextContainer,
-                );
-                for &child in &kept[annotations_start..index] {
-                    self.tree.append_child(text_container, child);
-                }
-                out.push(text_container);
-            }
-        }
-        out.extend(out_of_flow);
+        out.extend(base);
         out
+    }
+
+    /// Give each annotation outside a ruby a column of its own, with an empty base.
+    pub(super) fn wrap_orphan_annotations(
+        &mut self,
+        children: Vec<BoxId>,
+        style: StyleId,
+    ) -> Vec<BoxId> {
+        children
+            .into_iter()
+            .map(|child| {
+                if self.is_ruby_text(child) {
+                    self.ruby_column(&[], child, style)
+                } else {
+                    child
+                }
+            })
+            .collect()
+    }
+
+    fn is_ruby_text(&self, id: BoxId) -> bool {
+        self.box_display(id) == Some(DisplayMode::RubyText)
+    }
+
+    fn ruby_column(&mut self, content: &[BoxId], annotation: BoxId, style: StyleId) -> BoxId {
+        let column = self.alloc_anonymous_display(BoxKind::Ruby, style, DisplayMode::Ruby);
+        let base =
+            self.alloc_anonymous_display(BoxKind::Inline, style, DisplayMode::RubyBaseContainer);
+        for &child in content {
+            self.tree.append_child(base, child);
+        }
+        self.tree.append_child(column, base);
+        self.tree.append_child(column, annotation);
+        column
     }
 }

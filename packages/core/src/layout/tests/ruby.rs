@@ -119,6 +119,32 @@ impl Page {
             .collect()
     }
 
+    fn text_range_rects(&self, selector: &str, start: usize, end: usize) -> Vec<[f32; 4]> {
+        let ids = self
+            .dom
+            .query_selector_all(selector)
+            .expect("valid selector");
+        assert_eq!(ids.len(), 1, "{selector} must match once");
+        let el = self
+            .dom
+            .resolve_node_id(ids[0] as u32)
+            .expect("live element");
+        let doc = self.dom.doc_for_test();
+        let mut doc = doc.borrow_mut();
+        let text = doc
+            .children(el)
+            .into_iter()
+            .find(|&node| {
+                doc.links(node)
+                    .is_some_and(|links| links.kind == wave_dom::NodeKind::Text)
+            })
+            .expect("text child");
+        crate::layout::client_rects::range_rects(&mut doc, (text, start), (text, end))
+            .into_iter()
+            .map(|rect| [rect.x, rect.y, rect.width, rect.height])
+            .collect()
+    }
+
     fn display_count(&self, display: DisplayMode) -> usize {
         let doc = self.dom.doc_for_test();
         let doc = doc.borrow();
@@ -215,7 +241,7 @@ fn case_6_ruby_without_annotation() {
     let d = page.rect("#d");
     let r = page.rect("#r");
     assert_close(r[2], 38.53, 0.6, "ruby width");
-    assert_close(d[3], 22.0, 0.05, "div height");
+    assert_close(d[3], 20.0, 0.05, "div height");
 }
 
 #[test]
@@ -226,7 +252,7 @@ fn case_8_ruby_position_under() {
     let d = page.rect("#d");
     let r = page.rect("#r");
     let t = page.rect("#t");
-    assert_close(d[3], 28.0, 0.05, "div height");
+    assert_close(d[3], 29.0, 0.05, "div height");
     assert_close(r[2], 38.53, 0.6, "ruby width");
     assert!(t[1] > r[1], "annotation {t:?} below base {r:?}");
 }
@@ -260,7 +286,7 @@ fn case_10_display_ruby_and_ruby_text() {
 
 #[test]
 fn case_11_base_line_heights() {
-    for (line_height, height) in [(10.0, 26.0), (20.0, 26.0), (30.0, 30.0)] {
+    for (line_height, height) in [(10.0, 21.0), (20.0, 26.0), (30.0, 31.0)] {
         let page = Page::new(&format!(
             "<div id=d style=\"line-height:{line_height}px\"><ruby id=r>base<rt id=t>text</rt></ruby></div>"
         ));
@@ -289,7 +315,7 @@ fn case_12_annotation_above_base_and_width_max() {
     let t = page.rect("#t");
     let an = page.rect("#an");
     assert_close(d[2], 800.0, 0.02, "div width");
-    assert_close(d[3], 22.0, 0.02, "div height");
+    assert_close(d[3], 20.0, 0.02, "div height");
     assert_close(r[2], 30.0, 0.02, "ruby width");
     assert_close(b[2], 30.0, 0.02, "base width");
     assert_close(t[2], 30.0, 0.02, "annotation width");
@@ -343,7 +369,8 @@ fn ruby_trailing_whitespace_is_not_a_base_container() {
          <rt id=t1><span style=\"display:inline-block;width:10px;height:5px\"></span></rt> \
          <rt id=t2><span style=\"display:inline-block;width:15px;height:5px\"></span></rt></ruby></div>",
     );
-    assert_eq!(page.display_count(DisplayMode::RubyBaseContainer), 2);
+    // The second annotation of the second ruby has an empty base of its own.
+    assert_eq!(page.display_count(DisplayMode::RubyBaseContainer), 3);
     let r2 = page.rect("#r2");
     let t1 = page.rect("#t1");
     let t2 = page.rect("#t2");
@@ -401,11 +428,6 @@ fn ruby_display_keywords_match_reference() {
          <span id=s2 style=\"display:ruby-text\">b</span></ruby></div>\
          <div id=u7><ruby id=r7 style=\"display:block ruby\"><span id=b7 style=\"display:inline-block;width:16px;height:16px\"></span><rt id=t7><span style=\"display:inline-block;width:32px;height:8px\"></span></rt></ruby></div>",
     );
-    let doc = page.dom.doc_for_test();
-    let doc = doc.borrow();
-    let boxes = doc.layout.boxes();
-    let displays: Vec<(Option<u32>, DisplayMode)> = Vec::new();
-    drop(displays);
     assert_close(page.rect("#d1")[2], 9.6, 0.6, "rt inside span is inline");
     assert_close(
         page.rect("#d5")[2],
@@ -419,7 +441,7 @@ fn ruby_display_keywords_match_reference() {
         0.6,
         "display:ruby-base rejected on span",
     );
-    assert_close(page.rect("#r7")[2], 32.0, 1.0, "block ruby width");
+    assert_close(page.rect("#r7")[2], 800.0, 1.0, "block ruby width");
 }
 
 #[test]
@@ -458,7 +480,7 @@ fn ruby_annotation_does_not_expand_line_box() {
     );
     let d = page.rect("#d");
     let t = page.rect("#t");
-    assert_close(d[3], 22.0, 0.05, "line height is the ruby font box");
+    assert_close(d[3], 16.0, 0.05, "the line keeps its line height");
     assert!(
         t[1] < d[1],
         "annotation top {t:?} is above container top {d:?}"
@@ -505,10 +527,11 @@ fn ruby_blockified_rt_is_not_an_annotation() {
     let page = Page::new(
         "<div><ruby id=r><span id=b style=\"display:inline-block;width:40px;height:16px\"></span>\
          <rt id=abs style=\"position:absolute\">a</rt>\
-         <rt id=fl style=\"float:left\">b</rt></ruby></div>",
+         <rt id=fl style=\"float:left\"><span style=\"display:inline-block;width:20px;height:9px\"></span></rt></ruby></div>",
     );
     let r = page.rect("#r");
-    assert_close(r[2], 40.0, 0.05, "abs and float rt do not widen the ruby");
+    assert_close(r[2], 60.0, 0.05, "only the float rt stands beside the base");
+    assert_close(page.rect("#fl")[0], 40.0, 0.05, "float rt follows the base");
     assert_close(page.rect("#b")[3], 16.0, 0.05, "base height");
 }
 
@@ -694,4 +717,419 @@ fn ruby_annotation_uses_space_above_block() {
             &format!("{name}: rt height"),
         );
     }
+}
+
+#[test]
+fn ruby_annotations_of_one_level_share_a_bottom_edge() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:20px/20px Ahem}",
+        "<div id=d><ruby id=r><rb id=c style=\"font-size:32px\">X</rb>\
+         <rt id=a>x</rt><rt id=b>x</rt></ruby></div>",
+    );
+    let a = page.rect("#a");
+    let b = page.rect("#b");
+    let c = page.rect("#c");
+    assert_close(a[1], b[1], 0.05, "annotation tops match");
+    assert!(a[1] < c[1], "annotation {a:?} sits above base {c:?}");
+}
+
+#[test]
+fn ruby_empty_base_has_the_font_em_box_height() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:50px/3 Ahem}",
+        "X<ruby><rbc><rb id=b><span style=\"position:absolute\">X</span></rb></rbc></ruby>",
+    );
+    assert_close(page.rect("#b")[3], 50.0, 0.05, "empty base height");
+}
+
+#[test]
+fn ruby_line_includes_the_base_inline_box() {
+    let page = Page::with_ahem(
+        "body{margin:0}",
+        "<div id=d style=\"line-height:16px;font-family:Ahem\"><ruby style=\"font-size:16px\">\
+         <rb id=b style=\"font-size:32px\">X</rb></ruby></div>",
+    );
+    assert_close(page.rect("#d")[3], 21.0, 0.6, "line height");
+    assert_close(page.rect("#b")[3], 32.0, 0.05, "base height");
+}
+
+#[test]
+fn ruby_align_space_between_justifies_the_base() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:16px/16px Ahem}",
+        "<div id=d><ruby id=r style=\"ruby-align:space-between\">X X X\
+         <rt id=t><div style=\"width:160px;height:16px\"></div></rt></ruby></div>",
+    );
+    let first = page.text_range_rects("#r", 0, 1);
+    let second = page.text_range_rects("#r", 2, 3);
+    let third = page.text_range_rects("#r", 4, 5);
+    assert_eq!(first.len(), 1, "first glyph rect");
+    assert_eq!(second.len(), 1, "second glyph rect");
+    assert_eq!(third.len(), 1, "third glyph rect");
+    assert_close(first[0][0], 0.0, 0.05, "first X");
+    assert_close(second[0][0], 72.0, 0.05, "second X");
+    assert_close(third[0][0], 144.0, 0.05, "third X");
+}
+
+#[test]
+fn ruby_tab_in_base_uses_the_line_origin() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:25px/1 Ahem;white-space:pre;tab-size:100px}",
+        "<div id=d>X<ruby id=r>&#9;Y<rt>z</rt></ruby></div>",
+    );
+    assert_close(page.rect("#r")[2], 100.0, 0.05, "ruby width");
+}
+
+#[test]
+fn ruby_br_child_is_a_space() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:16px/20px Ahem}",
+        "<div style=\"width:max-content\"><ruby id=r1>a<br>b</ruby></div>\
+         <div style=\"width:max-content\"><ruby id=r2>a b</ruby></div>",
+    );
+    assert_close(
+        page.rect("#r1")[2],
+        page.rect("#r2")[2],
+        0.05,
+        "br ruby width matches space ruby width",
+    );
+}
+
+/// Compare the horizontal position and width of each element with the browser's.
+fn assert_columns(page: &Page, expected: &[(&str, f32, f32)]) {
+    for &(selector, x, width) in expected {
+        let rect = page.rect(selector);
+        assert_close(rect[0], x, 0.05, &format!("{selector} x"));
+        assert_close(rect[2], width, 0.05, &format!("{selector} width"));
+    }
+}
+
+#[test]
+fn annotation_with_an_empty_box_keeps_its_font_box() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:16px/3 Ahem}ruby{line-height:0}section{display:flow-root}",
+        "<section id=a><ruby id=r><rb>X X X</rb><rt id=t><div></div></rt></ruby></section>\
+         <section id=b><ruby><rb>X X X</rb><rt id=u></rt></ruby></section>",
+    );
+    assert_close(page.rect("#a")[3], 48.0, 0.05, "line does not grow");
+    assert_close(page.rect("#r")[1], 16.0, 0.05, "ruby y");
+    assert_close(page.rect("#t")[1], 10.0, 0.05, "annotation y");
+    assert_close(page.rect("#t")[3], 8.0, 0.05, "annotation height");
+    assert_close(page.rect("#u")[3], 0.0, 0.05, "empty annotation height");
+}
+
+#[test]
+fn annotation_over_an_empty_base_stands_clear_of_the_line() {
+    let page = Page::with_ahem(
+        "body{margin:0;font:16px/3 Ahem}ruby{line-height:0}rt{font-size:100%}rb{font-size:0}section{display:flow-root}",
+        "<section id=a><ruby id=r><rb id=b><div style=\"width:160px\"></div></rb><rt id=t>X X X</rt></ruby></section>\
+         <section id=c><ruby><rb style=\"font-size:16px\">a</rb><rt>X X X</rt></ruby></section>",
+    );
+    assert_close(
+        page.rect("#a")[3],
+        64.0,
+        0.05,
+        "line grows by the annotation",
+    );
+    let boxes = [
+        ("#r", [0.0, 32.0, 160.0, 16.0]),
+        ("#b", [0.0, 45.0, 160.0, 0.0]),
+        ("#t", [0.0, 0.0, 160.0, 16.0]),
+    ];
+    for (selector, expected) in boxes {
+        for (actual, expected) in page.rect(selector).into_iter().zip(expected) {
+            assert_close(actual, expected, 0.05, selector);
+        }
+    }
+    assert_close(page.rect("#c")[3], 48.0, 0.05, "line with a base");
+}
+
+#[test]
+fn empty_base_is_as_tall_as_its_font() {
+    for (name, ruby, base, content, x, width) in [
+        (
+            "line-height 3",
+            "line-height:3",
+            "",
+            "<div></div>",
+            0.0,
+            16.0,
+        ),
+        (
+            "line-height 0",
+            "line-height:0",
+            "",
+            "<div></div>",
+            0.0,
+            16.0,
+        ),
+        (
+            "tall base",
+            "line-height:0",
+            "line-height:3",
+            "<div></div>",
+            0.0,
+            16.0,
+        ),
+        ("no content", "line-height:0", "", "", 8.0, 0.0),
+    ] {
+        let page = Page::with_ahem(
+            "body{margin:0;font:16px/3 Ahem}rt{font-size:16px}section{display:flow-root}",
+            &format!(
+                "<section id=a><ruby style=\"{ruby}\"><rb id=b style=\"{base}\">{content}</rb>\
+                 <rt>X</rt></ruby></section>"
+            ),
+        );
+        assert_close(
+            page.rect("#a")[3],
+            64.0,
+            0.05,
+            &format!("{name}: line height"),
+        );
+        let b = page.rect("#b");
+        assert_close(b[1], 32.0, 0.05, &format!("{name}: base y"));
+        assert_close(b[3], 16.0, 0.05, &format!("{name}: base height"));
+        assert_close(b[0], x, 0.05, &format!("{name}: base x"));
+        assert_close(b[2], width, 0.05, &format!("{name}: base width"));
+    }
+}
+
+#[test]
+fn base_loses_its_last_space_where_the_line_wraps() {
+    let page = Page::with_ahem(
+        "body{margin:0}p{font:20px/1 Ahem;width:240px;margin:0}",
+        "<p>nihongo | <ruby id=a>n <rt>n</rt></ruby><ruby id=b>hon<rt>hon</rt></ruby>\
+         <ruby id=c>go <rt>go</rt></ruby>|</p>\
+         <p>aaaa <ruby id=d>a <rt>x</rt></ruby><ruby id=e>bbbb<rt>y</rt></ruby></p>",
+    );
+    let expected = [
+        ("#a", 200.0, 20.0),
+        ("#b", 0.0, 60.0),
+        ("#c", 60.0, 60.0),
+        ("#d", 100.0, 40.0),
+        ("#e", 140.0, 80.0),
+    ];
+    assert_columns(&page, &expected);
+}
+
+const BOXES_STYLE: &str = "body{margin:0;font:16px/20px monospace}div{width:200px}i{display:inline-block;width:20px;height:10px}i.s{width:8px;height:5px}";
+
+#[test]
+fn justified_line_spreads_the_bases() {
+    let page = Page::with_style(
+        BOXES_STYLE,
+        "<div style=\"text-align-last:justify\"><ruby id=a><i></i> <i id=a2></i><rt id=at><i class=s></i></rt></ruby></div>\
+         <div style=\"text-align-last:justify\"><i></i> <ruby id=b><i id=b1></i> <i id=b2></i><rt><i class=s></i></rt></ruby> <i id=b3></i></div>\
+         <div style=\"text-align-last:justify\"><ruby id=c><i></i><rt id=ct><i class=s></i></rt> <i id=c2></i><rt id=cu><i class=s></i></rt></ruby></div>\
+         <div style=\"text-align:right\"><ruby id=d><i></i><i></i><rt><i id=d2 class=s></i></rt></ruby></div>",
+    );
+    let expected = [
+        ("#a", 0.0, 200.0),
+        ("#a2", 180.0, 20.0),
+        ("#at", 0.0, 200.0),
+        ("#b", 60.0, 80.0),
+        ("#b1", 60.0, 20.0),
+        ("#b2", 120.0, 20.0),
+        ("#b3", 180.0, 20.0),
+        ("#c", 0.0, 200.0),
+        ("#ct", 0.0, 20.0),
+        ("#c2", 180.0, 20.0),
+        ("#cu", 20.0, 180.0),
+        ("#d", 160.0, 40.0),
+        ("#d2", 176.0, 8.0),
+    ];
+    assert_columns(&page, &expected);
+}
+
+#[test]
+fn annotation_container_is_ordinary_inline_content() {
+    let page = Page::with_style(
+        BOXES_STYLE,
+        "<div><ruby id=a><rb id=a1><i></i></rb><rb id=a2><i></i></rb><rtc id=ac><rt id=at><i class=s></i></rt><rt id=au><i class=s></i></rt></rtc></ruby></div>\
+         <div><ruby id=d><rb><i></i></rb><rt id=dt><i class=s></i></rt><rtc id=dc><rt id=du><i class=s></i></rt></rtc></ruby></div>\
+         <div><ruby id=e><rb><i></i></rb><rtc id=ec><i class=s></i></rtc><rt id=et><i class=s></i></rt></ruby></div>",
+    );
+    let expected = [
+        ("#a", 0.0, 56.0),
+        ("#a2", 20.0, 20.0),
+        ("#ac", 40.0, 16.0),
+        ("#at", 40.0, 8.0),
+        ("#au", 48.0, 8.0),
+        ("#d", 0.0, 28.0),
+        ("#dt", 0.0, 20.0),
+        ("#dc", 20.0, 8.0),
+        ("#du", 20.0, 8.0),
+        ("#e", 0.0, 28.0),
+        ("#ec", 20.0, 8.0),
+        ("#et", 0.0, 28.0),
+    ];
+    assert_columns(&page, &expected);
+    assert_close(
+        page.rect("#at")[1],
+        page.rect("#a1")[1],
+        0.05,
+        "rt in an rtc is on the line",
+    );
+}
+
+#[test]
+fn floats_in_a_ruby_stay_in_its_line() {
+    let page = Page::with_style(
+        BOXES_STYLE,
+        "<style>b{float:left;width:10px;height:10px}</style>\
+         <div><ruby id=a><i></i><b id=af></b><i id=a2></i><rt><i class=s></i></rt></ruby></div>\
+         <div><ruby id=b><i></i><rt><b id=bf></b><i class=s></i></rt></ruby></div>\
+         <div><i></i><ruby id=d><i></i><rt id=dt style=\"float:left;width:30px;height:5px\"></rt></ruby><i id=d2></i></div>\
+         <div><i id=g></i><span><i></i><b id=gf></b></span></div>",
+    );
+    let expected = [
+        ("#a", 0.0, 50.0),
+        ("#af", 20.0, 10.0),
+        ("#a2", 30.0, 20.0),
+        ("#b", 0.0, 20.0),
+        ("#bf", 1.0, 10.0),
+        ("#d", 20.0, 50.0),
+        ("#dt", 40.0, 30.0),
+        ("#d2", 70.0, 20.0),
+        ("#gf", 0.0, 10.0),
+        ("#g", 10.0, 20.0),
+    ];
+    assert_columns(&page, &expected);
+}
+
+const RUBY_FONT_STYLE: &str =
+    "body{margin:0;font:20px/20px monospace}rt{font:10px/10px monospace}div{margin:0}";
+
+#[test]
+fn vertical_annotations_do_not_use_the_space_before_the_block() {
+    let p = "<p id=p style=\"margin:0;writing-mode:vertical-rl;width:fit-content\"><ruby>X<rt>x</rt></ruby></p>";
+    let after = Page::with_style(
+        RUBY_FONT_STYLE,
+        &format!("<div style=\"height:40px\"></div>{p}"),
+    );
+    let alone = Page::with_style(RUBY_FONT_STYLE, p);
+    assert_close(
+        after.rect("#p")[2],
+        alone.rect("#p")[2],
+        0.05,
+        "paragraph width",
+    );
+}
+
+#[test]
+fn space_between_widens_the_spaces() {
+    let page = Page::with_style(
+        RUBY_FONT_STYLE,
+        "<ruby id=r style=\"ruby-align:space-between\">X X X\
+         <rt><i style=\"display:inline-block;width:160px;height:5px\"></i></rt></ruby>",
+    );
+    assert_close(page.rect("#r")[2], 160.0, 0.6, "ruby width");
+}
+
+#[test]
+fn annotations_in_columns_make_their_line_taller() {
+    let page = Page::with_style(
+        RUBY_FONT_STYLE,
+        "<div style=\"columns:2;width:400px\">\
+         <p style=\"margin:0;line-height:24px\">a</p>\
+         <p class=k style=\"margin:0;line-height:24px\"><ruby>b<rt>x</rt></ruby></p>\
+         <p style=\"margin:0;line-height:24px\">c</p>\
+         <p style=\"margin:0;line-height:24px\">d</p></div>",
+    );
+    let k = page.rect(".k");
+    assert!(
+        k[3] > 24.0,
+        ".k height {} is taller than the 24px line",
+        k[3]
+    );
+}
+
+#[test]
+fn a_right_to_left_base_is_centred_under_its_annotation() {
+    let page = Page::new(
+        "<div style=\"width:200px;text-align:center\"><ruby id=a><i id=a1 style=\"display:inline-block;width:20px;height:10px\"></i>\
+         <rt id=at><i style=\"display:inline-block;width:80px;height:5px\"></i></rt></ruby></div>\
+         <div dir=rtl style=\"width:200px\"><ruby id=e><i id=e1 style=\"display:inline-block;width:20px;height:10px\"></i>\
+         <rt id=et><i style=\"display:inline-block;width:80px;height:5px\"></i></rt></ruby></div>",
+    );
+    assert_close(page.rect("#a")[0], 60.0, 0.05, "left-to-right ruby x");
+    assert_close(page.rect("#a1")[0], 90.0, 0.05, "left-to-right base x");
+    assert_close(page.rect("#e")[0], 120.0, 0.05, "right-to-left ruby x");
+    assert_close(page.rect("#e1")[0], 150.0, 0.05, "right-to-left base x");
+}
+
+#[test]
+fn deep_blocks_inside_ruby_are_inline_level() {
+    let page = Page::with_style(
+        BASE_STYLE,
+        "<div id=d1 style=\"width:200px\"><ruby id=r1><rb><span><b>\
+         <div id=block style=\"display:block;width:20px;height:10px\"></div>\
+         <div id=flex style=\"display:flex;width:30px;height:10px\"></div>\
+         <div id=table style=\"display:table;width:40px;height:10px\"></div>\
+         <li id=list style=\"display:inline flow list-item;list-style-type:none\"><i id=li style=\"display:inline-block;width:50px;height:10px\"></i></li>\
+         </b></span></rb></ruby></div>\
+         <div id=d2 style=\"width:200px\"><ruby id=r2><rb>base</rb><rt id=t><span><b>\
+         <div id=rtblock style=\"display:block;width:20px;height:10px\"></div>\
+         <div id=rtflex style=\"display:flex;width:30px;height:10px\"></div>\
+         </b></span></rt></ruby></div>\
+         <div id=d3 style=\"width:200px\"><rt id=t3 style=\"display:ruby-text\"><span>\
+         <div id=a3 style=\"display:block;width:20px;height:10px\"></div>\
+         <div id=b3 style=\"display:block;width:20px;height:10px\"></div>\
+         </span></rt></div>",
+    );
+    assert_close(page.rect("#r1")[2], 140.0, 0.05, "base ruby width");
+    for (id, x, width) in [
+        ("#block", 0.0, 20.0),
+        ("#flex", 20.0, 30.0),
+        ("#table", 50.0, 40.0),
+        ("#li", 90.0, 50.0),
+    ] {
+        let rect = page.rect(id);
+        assert_close(rect[0], x, 0.05, &format!("{id} x"));
+        assert_close(rect[2], width, 0.05, &format!("{id} width"));
+        assert_close(rect[1], 6.0, 0.05, &format!("{id} y"));
+    }
+    let list = page.rect("#list");
+    assert_close(list[0], 90.0, 0.05, "list x");
+    assert_close(list[2], 50.0, 0.05, "list width");
+    let rtblock = page.rect("#rtblock");
+    let rtflex = page.rect("#rtflex");
+    assert_close(rtblock[0], 0.0, 0.05, "annotation block x");
+    assert_close(rtflex[0], 20.0, 0.05, "annotation flex x");
+    assert_close(rtblock[1], rtflex[1], 0.05, "annotation boxes share a line");
+    let a3 = page.rect("#a3");
+    let b3 = page.rect("#b3");
+    assert_close(a3[0], 0.0, 0.05, "standalone annotation first x");
+    assert_close(b3[0], 20.0, 0.05, "standalone annotation second x");
+    assert_close(
+        a3[1],
+        b3[1],
+        0.05,
+        "standalone annotation boxes share a line",
+    );
+}
+
+#[test]
+fn first_line_moves_annotations_under_the_base() {
+    let style = "body{margin:0;font:20px/20px monospace}rt{font:10px/10px monospace}div::first-line{ruby-position:under}";
+    let page = Page::with_style(
+        style,
+        "<div>a <ruby>b<rt>x</rt></ruby><br>c <ruby>d<rt>y</rt></ruby></div>",
+    );
+    let rubies = page.rects("ruby");
+    let notes = page.rects("rt");
+    assert_eq!(rubies.len(), 2, "two rubies");
+    assert_eq!(notes.len(), 2, "two annotations");
+    assert!(
+        notes[0][1] > rubies[0][1],
+        "first annotation {:?} below ruby top {:?}",
+        notes[0],
+        rubies[0]
+    );
+    assert!(
+        notes[1][1] < rubies[1][1],
+        "second annotation {:?} above ruby top {:?}",
+        notes[1],
+        rubies[1]
+    );
 }

@@ -10,8 +10,8 @@ use crate::fc::table::{
     apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, caption_extra,
     cell_block_edges, cell_border, distribute_fixed_span, distribute_row_extra, edges,
     fixed_cell_target, margin_edges, padding_edges, relative_offset_dir, relative_offset_table,
-    resolve_fixed_columns, spanned_size, specified_px, table_edges, width_is_definite, Cell,
-    Collapsed, Columns, FixedColumn,
+    resolve_fixed_columns, spanned_size, specified_px, table_edges, track_spacing,
+    width_is_definite, Cell, Collapsed, Columns, FixedColumn,
 };
 use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BorderCollapse, BoxStyle, LengthPctAuto, TableLayoutMode};
@@ -259,7 +259,7 @@ pub(super) fn layout(
             .map(|v| v.max(min_h).min(max_h)),
     };
     let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
-    let spacing = sx * (input.cols as f32 + 1.0);
+    let spacing = track_spacing(sx, input.cols);
     let (min_b, max_b) = measure_columns(input, sizes, scratch, out);
     let avail = input.available.max(0.0);
     let width = match input.imposed {
@@ -402,7 +402,7 @@ pub(super) fn layout(
 
     cell_width.clear();
     for cell in input.cells {
-        cell_width.push(spanned_size(widths, cell.col, cell.col_span, sx));
+        cell_width.push(spanned_size(widths, &[], cell.col, cell.col_span, sx));
     }
 
     // The heights of the rows, in the order of `layout_table`.
@@ -518,7 +518,7 @@ pub(super) fn layout(
         }
         start = end;
     }
-    let base_grid_border = pb_block + rows.iter().sum::<f32>() + sy * (nrows as f32 + 1.0);
+    let base_grid_border = pb_block + rows.iter().sum::<f32>() + track_spacing(sy, nrows);
     // A height or a maximum height never makes a table shorter than its rows.
     let desired_grid = explicit_border_h.unwrap_or(base_grid_border);
     let target_grid_border = desired_grid
@@ -561,9 +561,9 @@ pub(super) fn layout(
     let grid_top = grid_border_top + border[0] + padding[0];
     let grid_x = border[3] + padding[3] + sx;
     row_y.clear();
-    row_y.extend(axis_positions(rows, grid_top + sy, sy));
+    row_y.extend(axis_positions(rows, &[], grid_top + sy, sy));
     col_x.clear();
-    col_x.extend(axis_positions(widths, grid_x, sx));
+    col_x.extend(axis_positions(widths, &[], grid_x, sx));
 
     let table_inline = specified_px(style.width);
     offsets.clear();
@@ -590,7 +590,7 @@ pub(super) fn layout(
         let cs = sizes.style(cell.item);
         let row_def = definite.get(cell.row).copied().unwrap_or(false);
         let explicit_h = !cs.height.is_auto();
-        let spanned = spanned_size(rows, cell.row, cell.row_span, sy);
+        let spanned = spanned_size(rows, &[], cell.row, cell.row_span, sy);
         let h = if row_def || !explicit_h || definite_width {
             spanned.max(natural[idx])
         } else {
@@ -744,7 +744,7 @@ fn measure_columns(
     };
     let (border, padding, sx, _) = table_edges(style, collapsed, input.basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
-    let spacing = sx * (input.cols as f32 + 1.0);
+    let spacing = track_spacing(sx, input.cols);
     let TableScratch {
         columns,
         singles,

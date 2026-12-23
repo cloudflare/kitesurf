@@ -386,10 +386,13 @@ function rootBounds(observer: ObserverInstance, win: any): Rect | null {
 }
 
 function emptyEntry(observer: ObserverInstance, target: any): EntryData {
+  const root = observer._root;
+  // Nothing in another document has a place in this one, and there the root has no rect either.
+  const isElsewhere = root?.nodeType === 9 && root !== target.ownerDocument;
   return {
     time: Number(ksGlobal.performance?.now?.()) || Date.now(),
     target,
-    rootBounds: rootBounds(observer, installedWindow),
+    rootBounds: isElsewhere ? zeroRect() : rootBounds(observer, installedWindow),
     boundingClientRect: zeroRect(),
     intersectionRect: zeroRect(),
     isIntersecting: false,

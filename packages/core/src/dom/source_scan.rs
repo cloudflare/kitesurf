@@ -2219,7 +2219,7 @@ impl SourceScanState {
         let maybe_match = match b0 {
             b'o' => !self.event_handler_attributes,
             b'l' | b'x' => (self.flags & FLAG_CJK_JP) == 0 || !self.cjk_tc,
-            b'c' | b's' => !self.mono,
+            b'c' | b's' | b'f' => !self.mono,
             _ => false,
         };
         if maybe_match {
@@ -2244,6 +2244,9 @@ impl SourceScanState {
                 self.mono = true;
             }
             b's' if name.eq_ignore_ascii_case(b"style") && has_mono_face(val) => {
+                self.mono = true;
+            }
+            b'f' if name.eq_ignore_ascii_case(b"font-family") && has_mono_face(val) => {
                 self.mono = true;
             }
             _ => {}

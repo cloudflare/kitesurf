@@ -74,10 +74,11 @@ fn resolve_replaced_size_inner(
     let ratio = effective_ratio(style, meta);
     let natural = natural_replaced_size(meta.natural_width, meta.natural_height, ratio);
     let (extra_w, extra_h) = padding_border_extents(style, space.pct_inline);
+    let block = space.replaced_block.or(space.pct_block);
     let (wb, hb) = if space.writing_mode.is_vertical() {
-        (space.pct_block, space.pct_inline)
+        (block, space.pct_inline)
     } else {
-        (space.pct_inline, space.pct_block)
+        (space.pct_inline, block)
     };
     let sizing = style.box_sizing;
     let border_box = ratio_border_box(style);
@@ -226,12 +227,15 @@ pub(crate) fn control_metadata_of(
             width = width.max(size.width);
             height = height.max(size.height);
         }
-        if !is_listbox && super::inline::has_native_look(doc, id) {
-            width += 16.0;
-            // The native look leaves one pixel over and under the font's box and ignores the
-            // line height.
+        if !is_listbox {
+            // The line of a closed select leaves out the line gap of its font.
             let (ascent, descent) = super::inline::style_font_box(&text.fonts, style);
-            height = ascent + descent + 2.0;
+            height = style.line_height.unwrap_or(ascent + descent);
+            if super::inline::has_native_look(doc, id) {
+                width += 16.0;
+                // This look leaves one pixel over and under the line and ignores the line height.
+                height = ascent + descent + 2.0;
+            }
         }
         meta.natural_width = Some(width.ceil());
         meta.natural_height = Some(height);
@@ -609,6 +613,18 @@ pub(crate) fn place_oof_candidates(
         let cb_direction = boxes
             .style(cb_box)
             .map_or(Direction::Ltr, |style| style.direction);
+        let cb_mode = boxes
+            .style(cb_box)
+            .map_or(WritingMode::HorizontalTb, |style| style.writing_mode);
+        let sides = PhysicalEdges {
+            top: 0.0,
+            right: 1.0,
+            bottom: 2.0,
+            left: 3.0,
+        }
+        .to_logical(cb_mode, cb_direction);
+        let x_reversed = sides.inline_start == 1.0 || sides.block_start == 1.0;
+        let y_reversed = sides.inline_start == 2.0 || sides.block_start == 2.0;
         let anchors = anchor::Anchors::resolve(
             ctx,
             candidate.box_id,
@@ -665,7 +681,7 @@ pub(crate) fn place_oof_candidates(
                 .map(|v| to_border_box(v.max(0.0), extra_w, style.box_sizing)),
             margins: [margin[3], margin[1]],
             static_offset: static_pos.x + origin.x - cb.x,
-            reversed: cb_direction == Direction::Rtl,
+            reversed: x_reversed,
             block: mode.is_vertical(),
             static_end: static_pos.x_end,
         };
@@ -676,7 +692,7 @@ pub(crate) fn place_oof_candidates(
                 .map(|v| to_border_box(v.max(0.0), extra_h, style.box_sizing)),
             margins: [margin[0], margin[2]],
             static_offset: static_pos.y + origin.y - cb.y,
-            reversed: false,
+            reversed: y_reversed,
             block: !mode.is_vertical(),
             static_end: static_pos.y_end,
         };
@@ -716,9 +732,6 @@ pub(crate) fn place_oof_candidates(
         let is_table = matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
         let mut content_w = pref_w;
         let mut content_h = pref_h;
-        let cb_mode = boxes
-            .style(cb_box)
-            .map_or(WritingMode::HorizontalTb, |style| style.writing_mode);
         let align_h = align::between_insets(style, cb_mode, &anchors, true);
         let align_v = align::between_insets(style, cb_mode, &anchors, false);
         // Controls stretch like blocks. Other replaced boxes have the size that they have in the
@@ -903,23 +916,38 @@ pub(crate) fn place_oof_candidates(
             pending.extend(ctx.oof_candidates.drain(oof_before..));
         }
         let frag = ctx.fragments.get(frag_id);
-        let width = border_w.unwrap_or_else(|| {
-            let w = frag.map_or(0.0, |f| f.border_rect.width);
-            if mode.is_vertical() {
-                (w - extra_w).clamp(eff_min_w, eff_max_w) + extra_w
-            } else {
-                w
-            }
+        // A table is laid out at its own size, including its outer collapsed border.
+        let use_laid = is_table && frag.is_some();
+        let laid = frag.map_or(PhysicalSize::default(), |f| PhysicalSize {
+            width: f.border_rect.width,
+            height: f.border_rect.height,
         });
-        let height = if ratio_auto_block {
-            frag.map_or(0.0, |f| f.border_rect.height)
+        let width = if use_laid {
+            laid.width
         } else {
-            border_h.unwrap_or_else(|| frag.map_or(0.0, |f| f.border_rect.height))
+            border_w.unwrap_or_else(|| {
+                let w = laid.width;
+                if mode.is_vertical() {
+                    (w - extra_w).clamp(eff_min_w, eff_max_w) + extra_w
+                } else {
+                    w
+                }
+            })
         };
-        horizontal.size = horizontal.size.or(border_w).or(Some(width));
+        let height = if use_laid {
+            laid.height
+        } else if ratio_auto_block {
+            laid.height
+        } else {
+            border_h.unwrap_or(laid.height)
+        };
+        horizontal.size = horizontal
+            .size
+            .or(if use_laid { Some(width) } else { border_w })
+            .or(Some(width));
         vertical.size = vertical
             .size
-            .or(if ratio_auto_block {
+            .or(if ratio_auto_block || use_laid {
                 Some(height)
             } else {
                 border_h
@@ -2026,14 +2054,13 @@ fn initial_containing_block(
     root_fragment: FragmentId,
     viewport: PhysicalSize,
 ) -> PhysicalRect {
-    let margin = ctx
+    let (x, y) = ctx
         .fragments
         .get(root_fragment)
-        .map(|f| f.margin(ctx.fragments))
-        .unwrap_or_default();
+        .map_or((0.0, 0.0), |f| (f.border_rect.x, f.border_rect.y));
     PhysicalRect {
-        x: -margin.left,
-        y: -margin.top,
+        x: -x,
+        y: -y,
         width: viewport.width,
         height: viewport.height,
     }

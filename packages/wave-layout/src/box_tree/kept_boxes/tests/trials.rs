@@ -263,6 +263,10 @@ fn a_kept_trial_has_the_lines_of_the_place_where_its_item_ends_up() {
             "<!doctype html><style>{BASE_CSS}{css}</style><body>{}</body>",
             article_page(&rows)
         ));
+        // A grid keeps a trial wherever it guessed its item. Only which lines are kept differs.
+        if container.contains("grid") {
+            twins.check(container, show_all);
+        }
         twins.check(container, |_| {});
         for height in ["100px", "2500px", "700px"] {
             twins.check(&format!("{container}, {height}"), |page| {

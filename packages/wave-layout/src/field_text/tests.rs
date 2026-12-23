@@ -295,7 +295,11 @@ fn a_field_shows_its_start_when_a_script_or_a_blur_leaves_the_end() {
 
 #[test]
 fn a_password_counts_the_letters_behind_its_marks() {
-    let mut page = Page::new("", "<input id=x type=password>", "<p id=ref>***</p>");
+    let mut page = Page::new(
+        "",
+        "<input id=x type=password>",
+        "<p id=ref>\u{2022}\u{2022}\u{2022}</p>",
+    );
     page.set_value("W\u{1f600}i");
     let marks = page.letters();
     let clicks = |side: f32| {
@@ -309,8 +313,25 @@ fn a_password_counts_the_letters_behind_its_marks() {
     assert_eq!(clicks(0.75), [1, 3, 4]);
     let (_, text) = page.field();
     let field = page.node("#x");
-    let end = (3, Caret::from(3));
+    let shown = 3 * '\u{2022}'.len_utf8();
+    let end = (shown, Caret::from(shown));
     assert_eq!(text.selection(&page.doc, field), end, "after three marks");
+}
+
+#[test]
+fn a_password_that_becomes_plain_text_counts_its_letters() {
+    let value = "Will iii mmm";
+    let mut page = Page::new("", "<input id=x type=password>", "<p id=ref></p>");
+    page.set_value(value);
+    let field = page.node("#x");
+    let name = markup5ever::LocalName::from("type");
+    let none = wave_dom::element::NamespaceId::None;
+    assert!(page.doc.set_attr(field, name, none, None, "text"));
+    page.layout();
+    let plain = Page::input("", value);
+    for x in [10.0, 30.0, 56.0, 75.0] {
+        assert_eq!(page.click(x, 15.0), plain.click(x, 15.0), "at {x}");
+    }
 }
 
 #[test]

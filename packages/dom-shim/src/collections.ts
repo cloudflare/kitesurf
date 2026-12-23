@@ -415,6 +415,11 @@ function makeNodeList(
 // DocumentFragment wrappers use a detached div as backing storage and track
 // its ID so nodeFor recreates the fragment wrapper.
 class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
+  static [Symbol.hasInstance](v: unknown): boolean {
+    if (typeof v !== "object" || v === null) return false;
+    if (this.prototype.isPrototypeOf(v)) return true;
+    return this === DocumentFragmentImpl && Reflect.get(v, "__ks_isParsedFragment") === true;
+  }
   // A page-created fragment needs its own backing div. Without this
   // constructor, Element's `(nodeId, info)` setup reads node 0 (`<html>`) as
   // its first child instead of the fragment child.

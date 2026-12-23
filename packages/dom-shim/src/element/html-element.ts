@@ -80,11 +80,18 @@ interface HTMLElement extends InstalledHTMLElementMembers {
 
 const nonceSlots = new WeakMap<object, string>();
 
+// Prototypes of the elements that extend HTMLElement here and are no HTML elements.
+const notHtml = new Set<object>();
+
 class HTMLElement extends Element implements Idl.HTMLElement {
   declare attachInternals: () => Idl.ElementInternals;
   static [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
-    if (this.prototype.isPrototypeOf(v)) return true;
+    if (this.prototype.isPrototypeOf(v)) {
+      if (this !== HTMLElement) return true;
+      for (const prototype of notHtml) if (prototype.isPrototypeOf(v)) return false;
+      return true;
+    }
     return parsedClasses.get(this)?.prototype.isPrototypeOf(v) ?? false;
   }
   get accessKey() {
@@ -302,4 +309,4 @@ defineReflectedNullableEnum(
   "manual",
 );
 
-export { HTMLElement, InternalElementCtorToken, checkInternalConstruct, defineHTMLClass };
+export { HTMLElement, InternalElementCtorToken, checkInternalConstruct, defineHTMLClass, notHtml };

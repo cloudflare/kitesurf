@@ -2350,6 +2350,23 @@ fn image_layer(
     }
 }
 
+/// Extract a CSS image as one layer that fills `rect`, for a border-image source.
+pub(crate) fn image_layer_filling(
+    image: &Image,
+    node: Option<NodeId>,
+    rect: PhysicalRect,
+    current: &AbsoluteColor,
+    provider: Option<&dyn PaintResourceProvider>,
+) -> Option<BackgroundLayer> {
+    image_layer(image, node, current, provider, |_| LayerGeometry {
+        paint_rect: rect,
+        tile_size: [rect.width, rect.height],
+        tile_position: [rect.x, rect.y],
+        repeat: [false, false],
+        clip: ClipShape::Rect(rect),
+    })
+}
+
 /// Extract all computed background layers bottom-to-top for a box.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_background_layers(

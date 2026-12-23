@@ -393,7 +393,6 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.text_transform_uppercase()
         || style.text_transform_lowercase()
         || style.text_transform_capitalize()
-        || style.text_transform_full_width()
     {
         return fail(fails, 4);
     }
@@ -424,7 +423,7 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.uses_central_baseline() {
         return fail(fails, 10);
     }
-    if style.text_indent_each_line {
+    if style.indented_lines != crate::style_extract::IndentedLines::First {
         return fail(fails, 11);
     }
     match style.text_indent {
@@ -451,6 +450,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             features: ShapeFeatures {
                 small_caps: false,
                 caps: wave_text::shape::CapsMode::Normal,
+                unicase_small_caps: false,
                 synthetic_caps: false,
                 extra_features: Box::new([]),
                 language: None,

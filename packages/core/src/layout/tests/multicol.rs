@@ -351,6 +351,139 @@ fn column_span_all_breaks_segments() {
 }
 
 #[test]
+fn a_spanner_keeps_a_definite_height_box_at_its_size() {
+    let html = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=m style='columns:4;column-gap:0;width:400px'>\
+        <div id=z style='height:0'>\
+        <div style='height:20px'></div>\
+        <div style='break-before:column;height:10px'></div>\
+        <div style='break-before:column;height:10px'></div>\
+        <div style='column-span:all;height:10px'></div></div>\
+        <div id=tall style='height:320px'></div></div>";
+    assert_rects(
+        &doc_client_rects(html, "#z"),
+        &[
+            (0.0, 0.0, 100.0, 0.0),
+            (100.0, 0.0, 100.0, 0.0),
+            (200.0, 0.0, 100.0, 0.0),
+            (300.0, 0.0, 100.0, 0.0),
+            (0.0, 20.0, 100.0, 0.0),
+        ],
+        &[
+            "zero piece 1",
+            "zero piece 2",
+            "zero piece 3",
+            "zero piece 4",
+            "zero piece 5",
+        ],
+    );
+    assert_rects(
+        &doc_client_rects(html, "#tall"),
+        &[
+            (0.0, 20.0, 100.0, 80.0),
+            (100.0, 20.0, 100.0, 80.0),
+            (200.0, 20.0, 100.0, 80.0),
+            (300.0, 20.0, 100.0, 80.0),
+        ],
+        &[
+            "tall piece 1",
+            "tall piece 2",
+            "tall piece 3",
+            "tall piece 4",
+        ],
+    );
+    let nested = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=m style='columns:2;width:100px;height:100px;column-gap:0'>\
+        <div id=a style='height:0'><div style='height:150px'></div></div></div>\
+        <div id=m2 style='columns:2;width:100px;height:100px;column-gap:0;margin-top:10px'>\
+        <div id=b style='height:20px'><div style='height:150px'></div></div></div>";
+    assert_rects(
+        &doc_client_rects(nested, "#a"),
+        &[(0.0, 0.0, 50.0, 0.0), (50.0, 0.0, 50.0, 0.0)],
+        &["zero height piece 1", "zero height piece 2"],
+    );
+    assert_rects(
+        &doc_client_rects(nested, "#b"),
+        &[(0.0, 110.0, 50.0, 20.0), (50.0, 110.0, 50.0, 0.0)],
+        &["short height piece 1", "short height piece 2"],
+    );
+}
+
+#[test]
+fn nested_columns_skip_the_rest_of_an_outer_column() {
+    let case = |name: &str, height: f32, top: f32| {
+        format!(
+            "<div id=m{name} style='columns:2;column-fill:auto;column-gap:0;width:200px;height:100px;margin-top:{top}px'>\
+             <div style='height:8px'></div>\
+             <div id=i{name} style='columns:2;column-fill:auto;column-gap:0'>\
+             <div id=ib{name} style='height:{height}px;break-inside:avoid'></div></div></div>"
+        )
+    };
+    let outside = format!(
+        "<!DOCTYPE html><style>body{{margin:0}}</style>{}{}{}",
+        case("1", 93.0, 0.0),
+        case("2", 100.0, 10.0),
+        case("3", 50.0, 10.0)
+    );
+    assert_rects(
+        &doc_client_rects(&outside, "#i1"),
+        &[(100.0, 0.0, 100.0, 93.0)],
+        &["nested columns that do not fit"],
+    );
+    assert_rects(
+        &doc_client_rects(&outside, "#i2"),
+        &[(100.0, 110.0, 100.0, 100.0)],
+        &["nested columns as tall as the column"],
+    );
+    assert_rects(
+        &doc_client_rects(&outside, "#i3"),
+        &[(0.0, 228.0, 100.0, 50.0)],
+        &["nested columns that fit"],
+    );
+}
+
+#[test]
+fn nested_column_rows_break_at_the_outer_column_top() {
+    let html = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=o style='columns:2;column-fill:auto;height:100px;gap:0;width:100px'>\
+        <div id=i style='columns:2;column-fill:auto;column-height:60px;column-wrap:wrap;gap:13px 0'>\
+        <div id=a style='height:100px'></div><div id=b style='height:80px'></div></div></div>";
+    assert_rects(
+        &doc_client_rects(html, "#i"),
+        &[(0.0, 0.0, 50.0, 100.0), (50.0, 0.0, 50.0, 60.0)],
+        &["row container 1", "row container 2"],
+    );
+    assert_rects(
+        &doc_client_rects(html, "#a"),
+        &[(0.0, 0.0, 25.0, 60.0), (25.0, 0.0, 25.0, 40.0)],
+        &["row 1 column 1", "row 1 column 2"],
+    );
+    assert_rects(
+        &doc_client_rects(html, "#b"),
+        &[(25.0, 40.0, 25.0, 20.0), (50.0, 0.0, 25.0, 60.0)],
+        &["row 2 column 1", "row 2 column 2"],
+    );
+}
+
+#[test]
+fn a_negative_margin_keeps_its_box_above_the_column_start() {
+    let html = "<!DOCTYPE html><style>body{margin:0}</style>\
+        <div id=m style='columns:2;column-fill:auto;column-gap:0;width:200px;height:100px'>\
+        <div id=a style='height:20px'></div>\
+        <div id=b style='height:20px;break-before:column;margin-top:-10px'></div></div>";
+    assert_rects(
+        &doc_client_rects(html, "#a"),
+        &[(0.0, 0.0, 100.0, 20.0)],
+        &["first box"],
+    );
+    assert_rects(
+        &doc_client_rects(html, "#b"),
+        &[(100.0, -10.0, 100.0, 20.0)],
+        &["negative margin box"],
+    );
+}
+
+#[test]
 fn forced_and_avoid_column_breaks() {
     let k = "<div id=case style='width:300px;column-count:3;column-gap:10px;height:100px'>\
         <div class=item id=Ka></div>\

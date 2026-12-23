@@ -262,13 +262,15 @@ fn first_line_overlay(base: &BoxStyle, line: &BoxStyle) -> BoxStyle {
     style.tab_size_is_length = line.tab_size_is_length;
     style.line_break = line.line_break;
     style.visibility_hidden = line.visibility_hidden;
+    style.ruby_under = line.ruby_under;
+    style.ruby_align = line.ruby_align;
+    style.ruby_overhang = line.ruby_overhang;
     style.border = line.border;
     style.padding = line.padding;
     style.margin = line.margin;
     let text_flags = crate::style_extract::FLAG_TEXT_TRANSFORM_UPPERCASE
         | crate::style_extract::FLAG_TEXT_TRANSFORM_LOWERCASE
-        | crate::style_extract::FLAG_TEXT_TRANSFORM_CAPITALIZE
-        | crate::style_extract::FLAG_TEXT_TRANSFORM_FULL_WIDTH;
+        | crate::style_extract::FLAG_TEXT_TRANSFORM_CAPITALIZE;
     style.flags = (style.flags & !text_flags) | (line.flags & text_flags);
     style
 }

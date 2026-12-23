@@ -135,6 +135,7 @@ impl LayoutCache {
     /// End a layout pass: give copied fragments their new ids, and drop the layouts that the next
     /// pass cannot use. They have no fragment in the new tree.
     pub(crate) fn finish_pass(&mut self, copy_of: impl Fn(FragmentId) -> Option<FragmentId>) {
+        self.measures.finish_pass(self.laid_out.len());
         self.is_open = false;
         self.last.rename_fragments(copy_of);
         let laid_out = std::mem::take(&mut self.laid_out);

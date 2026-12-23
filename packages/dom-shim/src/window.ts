@@ -57,6 +57,7 @@ import {
 } from "./events/dispatch.js";
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
+import type { NodeBase } from "./node-base.js";
 import { getInternalState } from "./internal-state.js";
 import { ksInternals } from "./internals.js";
 import {
@@ -1042,6 +1043,60 @@ function buildWindow(document: DocumentImpl) {
       assertWindowReceiver(this);
       return selectionSingleton();
     }, "getSelection"),
+    find(
+      text: string,
+      caseSensitive?: boolean,
+      _backwards?: boolean,
+      _wrap?: boolean,
+      _wholeWord?: boolean,
+      _searchInFrames?: boolean,
+      _showDialog?: boolean,
+    ): boolean {
+      const doc = documentImpl;
+      if (!doc) return false;
+      const root = doc.documentElement;
+      if (!root || typeof text !== "string" || text.length === 0) return false;
+      const needle = caseSensitive ? text : text.toLowerCase();
+      const pending: unknown[] = [root];
+      while (pending.length > 0) {
+        const node = pending.pop();
+        if (!node || typeof node !== "object") continue;
+        const nodeType = Reflect.get(node, "nodeType");
+        if (nodeType === 1) {
+          const name = String(Reflect.get(node, "localName") ?? "").toLowerCase();
+          if (name === "script" || name === "style" || name === "head" || name === "template") {
+            continue;
+          }
+          const children = Reflect.get(node, "childNodes");
+          if (children && typeof children === "object") {
+            const list = Array.from(children as Iterable<unknown>);
+            for (let index = list.length - 1; index >= 0; index--) pending.push(list[index]);
+          }
+          continue;
+        }
+        if (nodeType !== 3) continue;
+        const data = Reflect.get(node, "nodeValue");
+        if (typeof data !== "string") continue;
+        const haystack = caseSensitive ? data : data.toLowerCase();
+        const index = haystack.indexOf(needle);
+        if (index < 0) continue;
+        const range = doc.createRange();
+        range.setStart(node as NodeBase, index);
+        range.setEnd(node as NodeBase, index + text.length);
+        const selection = selectionSingleton();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        const parent = Reflect.get(node, "parentElement") ?? Reflect.get(node, "parentNode");
+        if (parent && typeof parent === "object") {
+          const scroll = Reflect.get(parent, "scrollIntoView");
+          if (typeof scroll === "function") {
+            (scroll as (arg?: unknown) => void).call(parent);
+          }
+        }
+        return true;
+      }
+      return false;
+    },
     addEventListener(
       type: string,
       listener: Idl.EventListener | null,

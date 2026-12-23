@@ -7,6 +7,7 @@
 mod requests;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use wave_dom::Document;
 
 use super::probe::Probed;
@@ -24,7 +25,8 @@ pub(crate) struct MeasureCache {
     /// By box index: the first pass whose measurements of that box still hold.
     valid_from: Vec<u32>,
     intrinsic: FxHashMap<(BoxId, u64), Stamped<IntrinsicSizes>>,
-    probed: FxHashMap<(BoxId, u64), Stamped<Probed>>,
+    probed: FxHashMap<(BoxId, u64), Stamped<u32>>,
+    probed_values: ProbedPool,
     requests: Requests,
     open_trials: Marks, // Boxes that were as high as their content in a trial layout.
     probed_boxes: Marks,
@@ -39,6 +41,57 @@ struct Stamped<T> {
     value: T,
     measured: u32,
     used: u32,
+}
+
+/// One copy of each distinct probe result, so the map keeps only a slot index per box.
+#[derive(Clone, Debug, Default)]
+struct ProbedPool {
+    values: Vec<Probed>,
+    index: FxHashMap<u64, SmallVec<[u32; 1]>>,
+}
+
+impl ProbedPool {
+    fn intern(&mut self, value: Probed) -> u32 {
+        let hash = value.bits_hash();
+        if let Some(bucket) = self.index.get(&hash) {
+            for &at in bucket {
+                if self
+                    .values
+                    .get(at as usize)
+                    .is_some_and(|known| known.same_bits(&value))
+                {
+                    return at;
+                }
+            }
+        }
+        let at = u32::try_from(self.values.len()).unwrap_or(u32::MAX);
+        self.values.push(value);
+        self.index.entry(hash).or_default().push(at);
+        at
+    }
+
+    fn get(&self, at: u32) -> Probed {
+        self.values.get(at as usize).copied().unwrap_or_default()
+    }
+}
+
+/// Smallest hashbrown capacity that holds `len` entries.
+fn min_capacity(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut buckets = 8usize;
+    while buckets - buckets / 8 < len {
+        buckets *= 2;
+    }
+    buckets - buckets / 8
+}
+
+/// Give back the buckets that a map no longer needs.
+pub(super) fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>) {
+    if map.capacity() > min_capacity(map.len()) {
+        map.shrink_to_fit();
+    }
 }
 
 fn valid_from_at(valid_from: &[u32], box_id: BoxId) -> u32 {
@@ -81,15 +134,17 @@ impl MeasureCache {
             return None;
         }
         entry.used = pass;
-        Some(entry.value)
+        let value = self.probed_values.get(entry.value);
+        Some(value)
     }
 
     pub(crate) fn insert_probed(&mut self, box_id: BoxId, hash: u64, value: Probed) {
         let pass = self.pass;
+        let at = self.probed_values.intern(value);
         self.probed.insert(
             (box_id, hash),
             Stamped {
-                value,
+                value: at,
                 measured: pass,
                 used: pass,
             },
@@ -188,6 +243,31 @@ impl MeasureCache {
     /// Whether what was derived from the content of `box_id` in pass `measured` still holds.
     pub(crate) fn holds(&self, box_id: BoxId, measured: u32) -> bool {
         measured >= valid_from_at(&self.valid_from, box_id)
+    }
+
+    /// Drop stale requests, give back map and pool room, and shrink maps that grew for old entries.
+    /// This reads all of them, so a pass that laid out only a few boxes leaves it to a later one.
+    pub(crate) fn finish_pass(&mut self, laid_out: usize) {
+        if laid_out < self.requests.len() / 4 {
+            return;
+        }
+        let from = |id: BoxId| valid_from_at(&self.valid_from, id);
+        self.requests.finish_pass(from);
+        self.shrink_probed_values();
+        shrink_map(&mut self.intrinsic);
+        shrink_map(&mut self.probed);
+    }
+
+    fn shrink_probed_values(&mut self) {
+        if self.probed_values.values.len() <= 2 * self.probed.len() + 64 {
+            return;
+        }
+        let mut pool = ProbedPool::default();
+        let old = &self.probed_values;
+        for entry in self.probed.values_mut() {
+            entry.value = pool.intern(old.get(entry.value));
+        }
+        self.probed_values = pool;
     }
 
     /// `is_shared` says that something outside this cache relies on [`Self::holds`].

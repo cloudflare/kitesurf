@@ -45,6 +45,7 @@ const WHOLE: Ends = Ends {
 
 impl Builder<'_> {
     /// Give the boxes above `mark` to the inline element `node`, in as many boxes as they need.
+    #[inline(never)]
     pub(super) fn push_inline_element(&mut self, node: NodeId, style: StyleId, mark: usize) {
         let has_float = self.child_stack[mark..]
             .iter()

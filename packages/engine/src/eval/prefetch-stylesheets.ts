@@ -231,7 +231,7 @@ function skipTemplateBlock(html: string, from: number, limit: number): number {
   return pos;
 }
 
-const TAG_OPEN_RE = /<(link|meta)(?=[\t\n\f\r />])/gi;
+const TAG_OPEN_RE = /<(link|meta|base)(?=[\t\n\f\r />])/gi;
 
 type LinkScanPending =
   | { kind: "comment" }
@@ -243,7 +243,7 @@ type LinkScanPending =
 const RAW_BLOCK_TAIL_CHARS = 16;
 
 /**
- * Walks `<link>` and `<meta>` tags over text that arrives in pieces. An unfinished tag, comment
+ * Walks `<link>`, `<meta>` and `<base>` tags over text that arrives in pieces. An unfinished tag, comment
  * or raw block waits for the next push.
  */
 export class LinkTagScanner {
@@ -259,6 +259,7 @@ export class LinkTagScanner {
   constructor(
     private readonly visit: (attrs: Map<string, string>) => boolean | void,
     private readonly onMetaCsp?: () => boolean | void,
+    private readonly onBase?: (href: string) => void,
   ) {}
 
   get sawMetaCsp(): boolean {
@@ -414,6 +415,9 @@ export class LinkTagScanner {
             return;
           }
         }
+      } else if (rawName === "base") {
+        const href = attrs.get("href");
+        if (href !== undefined) this.onBase?.(href);
       } else if (this.visit(attrs) === false) {
         this.stopped = true;
         return;
@@ -540,11 +544,19 @@ export class LinkPrefetchCollector {
   readonly preloadScripts: string[] = [];
   private readonly seenStylesheets = new Set<string>();
   private readonly seenPreloads = new Set<string>();
+  private hasBase = false;
 
   constructor(
-    private readonly baseUrl: string,
+    private baseUrl: string,
     private readonly onStylesheet?: (link: ScannedStylesheetLink) => void,
   ) {}
+
+  /** Only the first base of a document counts, and only for the links after it. */
+  setBase(baseUrl: string): void {
+    if (this.hasBase) return;
+    this.hasBase = true;
+    this.baseUrl = baseUrl;
+  }
 
   visit(attrs: Map<string, string>): boolean {
     const relTokens = (attrs.get("rel") ?? "").trim().toLowerCase().split(/\s+/);

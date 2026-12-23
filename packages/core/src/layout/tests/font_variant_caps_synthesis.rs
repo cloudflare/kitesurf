@@ -103,3 +103,65 @@ fn synthetic_small_caps_scale_by_seven_tenths() {
         "titling-caps leaves uppercase alone: {titling_upper} vs {normal_upper}"
     );
 }
+
+const NOTO_SERIF: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSerif.ttf");
+
+fn laid_out_serif() -> DomHandle {
+    let html = "<!DOCTYPE html><style>html,body{margin:0}\
+        @font-face{font-family:plain;src:url(\"/plain.ttf\")}\
+        span{display:inline-block;font-family:plain;font-size:16px;line-height:20px}\
+        </style>\
+        <span id=small style=\"font-variant-caps:small-caps\">alpha beta</span>\
+        <span id=all_small style=\"font-variant-caps:all-small-caps\">alpha beta</span>\
+        <span id=petite style=\"font-variant-caps:petite-caps\">alpha beta</span>\
+        <span id=all_petite style=\"font-variant-caps:all-petite-caps\">alpha beta</span>\
+        <span id=unicase_upper style=\"font-variant-caps:unicase\">ALPHA</span>\
+        <span id=unicase_lower style=\"font-variant-caps:unicase\">alpha</span>\
+        <span id=normal_lower>alpha</span>\
+        <span id=small_lower style=\"font-variant-caps:small-caps\">alpha</span>\
+        <span id=unicase_mixed style=\"font-variant-caps:unicase\">ALPHA beta</span>";
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(2000, 400);
+    dom.doc_for_test()
+        .borrow_mut()
+        .deliver_font("plain", NOTO_SERIF.to_vec());
+    dom.layout_dirty.set(true);
+    dom.resolve_layout();
+    dom
+}
+
+#[test]
+fn petite_caps_falls_back_to_small_caps_and_unicase_uses_smcp() {
+    let dom = laid_out_serif();
+    let small = width(&dom, "#small");
+    let petite = width(&dom, "#petite");
+    let all_small = width(&dom, "#all_small");
+    let all_petite = width(&dom, "#all_petite");
+    assert!(
+        close(petite, small),
+        "petite-caps uses small-caps: {petite} vs {small}"
+    );
+    assert!(
+        close(all_petite, all_small),
+        "all-petite-caps uses all-small-caps: {all_petite} vs {all_small}"
+    );
+    assert!(close(small, 85.23), "small-caps reference width: {small}");
+    assert!(
+        close(all_petite, 85.23),
+        "all-petite reference width: {all_petite}"
+    );
+    let unicase_upper = width(&dom, "#unicase_upper");
+    let small_lower = width(&dom, "#small_lower");
+    let unicase_lower = width(&dom, "#unicase_lower");
+    let normal_lower = width(&dom, "#normal_lower");
+    assert!(
+        close(unicase_upper, small_lower),
+        "unicase uppercase is a small cap: {unicase_upper} vs {small_lower}"
+    );
+    assert!(
+        close(unicase_lower, normal_lower),
+        "unicase leaves lowercase alone: {unicase_lower} vs {normal_lower}"
+    );
+    let mixed = width(&dom, "#unicase_mixed");
+    assert!(close(mixed, 83.7), "unicase reference width: {mixed}");
+}

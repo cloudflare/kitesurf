@@ -11,17 +11,83 @@ use super::{FragmentMark, FragmentPayload, FragmentTree, FLAG_CUSTOM_INK, FLAG_C
 use crate::geometry::{PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId};
 
+const LOOK_BASELINE_IN_CHILDREN: u8 = 1 << 0;
+const LOOK_HAS_FIRST: u8 = 1 << 1;
+const LOOK_HAS_LAST: u8 = 1 << 2;
+const LOOK_HAS_INK: u8 = 1 << 3;
+const LOOK_HAS_SCROLL: u8 = 1 << 4;
+
 /// All that a container reads of a text that it laid out: the size, where the lines are, and how
 /// far they reach out of the box. An overflow is only there if the box has one of its own.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Look {
+    size: PhysicalSize,
+    first_baseline: f32,
+    last_baseline: f32,
+    ink: PhysicalRect,
+    scroll: PhysicalSize,
     pub(crate) keeps_lines: bool,
     pub(crate) has_lines: bool,
-    size: PhysicalSize,
-    baselines: [Option<f32>; 2],
-    is_baseline_in_children: bool,
-    ink: Option<PhysicalRect>,
-    scroll: Option<PhysicalSize>,
+    flags: u8,
+}
+
+fn option_f32_eq(a: bool, x: f32, b: bool, y: f32) -> bool {
+    match (a, b) {
+        (true, true) => x == y,
+        (false, false) => true,
+        _ => false,
+    }
+}
+
+impl PartialEq for Look {
+    fn eq(&self, other: &Self) -> bool {
+        let has = |flags: u8, bit: u8| flags & bit != 0;
+        self.keeps_lines == other.keeps_lines
+            && self.has_lines == other.has_lines
+            && self.size == other.size
+            && option_f32_eq(
+                has(self.flags, LOOK_HAS_FIRST),
+                self.first_baseline,
+                has(other.flags, LOOK_HAS_FIRST),
+                other.first_baseline,
+            )
+            && option_f32_eq(
+                has(self.flags, LOOK_HAS_LAST),
+                self.last_baseline,
+                has(other.flags, LOOK_HAS_LAST),
+                other.last_baseline,
+            )
+            && has(self.flags, LOOK_BASELINE_IN_CHILDREN)
+                == has(other.flags, LOOK_BASELINE_IN_CHILDREN)
+            && option_rect_eq(
+                has(self.flags, LOOK_HAS_INK),
+                self.ink,
+                has(other.flags, LOOK_HAS_INK),
+                other.ink,
+            )
+            && option_size_eq(
+                has(self.flags, LOOK_HAS_SCROLL),
+                self.scroll,
+                has(other.flags, LOOK_HAS_SCROLL),
+                other.scroll,
+            )
+    }
+}
+
+fn option_rect_eq(a: bool, x: PhysicalRect, b: bool, y: PhysicalRect) -> bool {
+    match (a, b) {
+        (true, true) => x == y,
+        (false, false) => true,
+        _ => false,
+    }
+}
+
+fn option_size_eq(a: bool, x: PhysicalSize, b: bool, y: PhysicalSize) -> bool {
+    match (a, b) {
+        (true, true) => x == y,
+        (false, false) => true,
+        _ => false,
+    }
 }
 
 impl Look {
@@ -40,14 +106,42 @@ impl FragmentTree {
             _ => return None,
         };
         let has = |flag: u32| fragment.flags & flag != 0;
+        let (first, last) = (fragment.first_baseline(), fragment.last_baseline());
+        let mut flags = 0u8;
+        if fragment.baseline_in_children() {
+            flags |= LOOK_BASELINE_IN_CHILDREN;
+        }
+        if first.is_some() {
+            flags |= LOOK_HAS_FIRST;
+        }
+        if last.is_some() {
+            flags |= LOOK_HAS_LAST;
+        }
+        let ink = has(FLAG_CUSTOM_INK);
+        if ink {
+            flags |= LOOK_HAS_INK;
+        }
+        let scroll = has(FLAG_CUSTOM_SCROLL);
+        if scroll {
+            flags |= LOOK_HAS_SCROLL;
+        }
         Some(Look {
             keeps_lines,
             has_lines: lines > 0,
             size: fragment.border_size(),
-            baselines: [fragment.first_baseline(), fragment.last_baseline()],
-            is_baseline_in_children: fragment.baseline_in_children(),
-            ink: has(FLAG_CUSTOM_INK).then(|| fragment.ink_overflow(self)),
-            scroll: has(FLAG_CUSTOM_SCROLL).then(|| fragment.scroll_overflow(self)),
+            first_baseline: first.unwrap_or(0.0),
+            last_baseline: last.unwrap_or(0.0),
+            ink: if ink {
+                fragment.ink_overflow(self)
+            } else {
+                PhysicalRect::default()
+            },
+            scroll: if scroll {
+                fragment.scroll_overflow(self)
+            } else {
+                PhysicalSize::default()
+            },
+            flags,
         })
     }
 

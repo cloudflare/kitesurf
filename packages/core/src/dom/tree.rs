@@ -2628,7 +2628,7 @@ impl DomHandle {
             Err(_) => return JsValue::NULL,
         };
         let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            crate::dom::inner_text::inner_text(&doc, internal_id)
+            crate::dom::inner_text::inner_text(&doc, internal_id, Some(&doc.layout))
         }))
         .unwrap_or(None);
         drop(doc);

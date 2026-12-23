@@ -97,6 +97,7 @@ pub(crate) fn shape(
             para_base: &s.para_base,
             annotation_space: 0.0,
             track_ruby: false,
+            line_ends: &[],
         },
         &mut s.alignment,
         &mut s.floats,

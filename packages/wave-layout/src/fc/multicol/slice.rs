@@ -11,10 +11,12 @@ use crate::fragment::{
     ColumnInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
 };
 use crate::geometry::{ceil_to_layout_unit, Direction, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, BreakValue, OverflowMode, PositionKind};
+use crate::style_extract::{
+    BoxSizing, BoxStyle, BreakValue, DisplayMode, OverflowMode, PositionKind,
+};
 use crate::FragmentId;
 
-use super::{EPS, MAX_COLUMNS};
+use super::{starts_column, EPS, MAX_COLUMNS};
 
 #[derive(Default)]
 pub(super) struct Breaks {
@@ -23,7 +25,8 @@ pub(super) struct Breaks {
     pub(super) avoid: Vec<(f32, f32)>,
     pub(super) monolithic: Vec<(f32, f32)>,
     pub(super) avoid_before: Vec<f32>,
-    pub(super) min_first: Vec<(f32, f32)>,
+    /// Borders and paddings of boxes at their start and end. None of them is cut.
+    pub(super) edges: Vec<(f32, f32)>,
     /// Block size of the tallest line, uncut box or box edge. Balanced columns are as tall.
     pub(super) tallest: f32,
     /// Where content touches the edges of its box. Balanced columns are not cut there.
@@ -36,6 +39,7 @@ pub(super) struct Breaks {
     pub(super) end_margin: f32,
     pub(super) paragraphs: Vec<Paragraph>,
     pub(super) overflow: Overflow,
+    pub(super) made_cuts: Cuts,
     /// Block margins between boxes. The rest of a margin does not continue in the next column.
     margins: Vec<(f32, f32)>,
     /// Whether a multi-column box is among the content.
@@ -80,6 +84,55 @@ impl Paragraph {
 /// Collected once, so a cut does not have to walk a subtree again at every level.
 #[derive(Default)]
 pub(super) struct Overflow(FxHashMap<FragmentId, f32>);
+
+/// Where the content of a box went that a column break cut.
+#[derive(Clone, Copy)]
+struct Cut {
+    rest: FragmentId,
+    at: f32,
+    old_extent: f32,
+    first_extent: f32,
+}
+
+/// The cuts of the boxes in some columns, by the piece before the cut.
+#[derive(Default)]
+pub(super) struct Cuts(FxHashMap<FragmentId, Cut>);
+
+impl Cuts {
+    /// The piece that has the place `point` of a box, and the place in that piece.
+    pub(super) fn find(
+        &self,
+        mut piece: FragmentId,
+        mut point: (f32, f32),
+        axis: BlockAxis,
+    ) -> (FragmentId, (f32, f32)) {
+        while let Some(cut) = self.0.get(&piece) {
+            let place = if axis.vertical {
+                &mut point.0
+            } else {
+                &mut point.1
+            };
+            let is_reversed = axis.vertical && axis.reversed;
+            let along = if is_reversed {
+                cut.old_extent - *place
+            } else {
+                *place
+            };
+            if along < cut.at - EPS {
+                // Places count from the left edge, which moved to the right in this piece.
+                *place -= if is_reversed {
+                    cut.old_extent - cut.first_extent
+                } else {
+                    0.0
+                };
+                break;
+            }
+            *place -= if is_reversed { 0.0 } else { cut.at };
+            piece = cut.rest;
+        }
+        (piece, point)
+    }
+}
 
 impl Overflow {
     pub(super) fn bottom_of(&self, id: FragmentId, own_bottom: f32) -> f32 {
@@ -230,6 +283,20 @@ impl Breaks {
         least
     }
 
+    /// End of the last piece of content from `start` to `end`, also of content that is taller than
+    /// the box around it.
+    pub(super) fn last_bottom(&self, start: f32, end: f32) -> Option<f32> {
+        let next = self.bottoms.partition_point(|&bottom| bottom <= end + EPS);
+        let bottom = *self.bottoms.get(next.checked_sub(1)?)?;
+        (bottom > start).then_some(bottom)
+    }
+
+    /// A forced break before a box at `top`. It comes right after the box before, so that the
+    /// margin of the box is at the top of its column.
+    fn force_before(&mut self, previous: Option<f32>, top: f32) {
+        self.forced.push(previous.unwrap_or(top));
+    }
+
     fn note_margin(&mut self, start: Option<f32>, end: f32) {
         if let Some(start) = start.filter(|&start| end > start + EPS) {
             self.margins.push((start, end));
@@ -258,13 +325,6 @@ fn flow_place(boxes: &BoxTree, fragment: &Fragment) -> FlowPlace {
     }
 }
 
-fn is_forced(value: BreakValue) -> bool {
-    matches!(
-        value,
-        BreakValue::Always | BreakValue::Page | BreakValue::Column
-    )
-}
-
 fn is_scroll_container(overflow: OverflowMode) -> bool {
     matches!(
         overflow,
@@ -273,7 +333,15 @@ fn is_scroll_container(overflow: OverflowMode) -> bool {
 }
 
 fn is_monolithic(kind: BoxKind, style: &BoxStyle) -> bool {
+    let is_atomic_inline = matches!(
+        style.display,
+        DisplayMode::InlineBlock
+            | DisplayMode::InlineFlex
+            | DisplayMode::InlineGrid
+            | DisplayMode::InlineTable
+    );
     kind == BoxKind::Replaced
+        || is_atomic_inline
         || style.has_size_containment()
         || is_scroll_container(style.overflow_x)
         || is_scroll_container(style.overflow_y)
@@ -286,7 +354,7 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     breaks.forced.dedup_by(|a, b| (*a - *b).abs() < EPS);
     breaks.avoid_before.sort_by(f32::total_cmp);
     breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    breaks.min_first.sort_by(|a, b| a.0.total_cmp(&b.0));
+    breaks.edges.sort_by(|a, b| a.0.total_cmp(&b.0));
     breaks.glued.sort_by(f32::total_cmp);
     breaks.bottoms.sort_by(f32::total_cmp);
     breaks.margins.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -307,6 +375,9 @@ pub(super) fn collect_breaks(
             continue;
         };
         let top = axis.flow(fragment.border_rect) - origin_flow;
+        if starts_column(boxes, fragment.box_id) {
+            breaks.force_before(previous, top);
+        }
         visit_breaks(boxes, tree, child, top, axis, breaks);
         match flow_place(boxes, fragment) {
             FlowPlace::InFlow => {
@@ -332,7 +403,12 @@ fn visit_breaks(
     };
     let height = axis.extent(fragment.border_rect);
     let bottom = top + height;
-    breaks.holds_columns |= matches!(fragment.payload(), FragmentPayload::Columns(_));
+    if let FragmentPayload::Columns(index) = fragment.payload() {
+        breaks.holds_columns = true;
+        if tree.column_info(index).is_some_and(|info| info.starts_next_column) {
+            breaks.forced.push(top);
+        }
+    }
     breaks.end = breaks.end.max(bottom);
     if height > EPS {
         breaks.cuts.push(top);
@@ -349,7 +425,10 @@ fn visit_breaks(
     let block_end_bp = border.block_end + padding.block_end;
     if height > EPS {
         if block_start_bp > EPS {
-            breaks.min_first.push((top, top + block_start_bp));
+            breaks.edges.push((top, top + block_start_bp));
+        }
+        if block_end_bp > EPS {
+            breaks.edges.push((bottom - block_end_bp, bottom));
         }
         if block_start_bp + block_end_bp > height - EPS && tree.children(id).next().is_none() {
             breaks.avoid.push((top, bottom));
@@ -370,10 +449,7 @@ fn visit_breaks(
     }
     let mut is_uncut = false;
     if let Some(style) = style {
-        if is_forced(style.break_before) {
-            breaks.forced.push(top);
-        }
-        if is_forced(style.break_after) {
+        if style.break_after.is_forced_in_columns() {
             breaks.forced.push(bottom);
         }
         if style.break_before == BreakValue::Avoid {
@@ -435,11 +511,17 @@ fn visit_breaks(
             continue;
         };
         let child_top = top + axis.child_offset(height, child_fragment.border_rect);
+        let place = flow_place(boxes, child_fragment);
+        // A break before the first child of a block comes before the block.
+        let counts_for_parent = holds_blocks && is_first && place != FlowPlace::OutOfFlow;
+        if !counts_for_parent && starts_column(boxes, child_fragment.box_id) {
+            let end = previous.filter(|_| place != FlowPlace::OutOfFlow);
+            breaks.force_before(end, child_top);
+        }
         let child_bottom = visit_breaks(boxes, tree, child, child_top, axis, breaks);
         if !clips {
             deepest = deepest.max(child_bottom);
         }
-        let place = flow_place(boxes, child_fragment);
         if holds_blocks
             && place != FlowPlace::OutOfFlow
             && axis.extent(child_fragment.border_rect) > EPS
@@ -527,7 +609,7 @@ fn earlier_cut(breaks: &Breaks, start: f32, avoided: f32) -> Option<f32> {
             .avoid
             .iter()
             .chain(breaks.monolithic.iter())
-            .chain(breaks.min_first.iter())
+            .chain(breaks.edges.iter())
             .filter(|&&(a, b)| a < cut - EPS && b > cut + EPS)
             .map(|&(a, _)| a)
             .min_by(f32::total_cmp);
@@ -566,7 +648,7 @@ pub(super) fn choose_cut(breaks: &Breaks, start: f32, height: f32) -> f32 {
         return b.min(end);
     }
     let mut before = bottom;
-    for &(a, b) in &breaks.min_first {
+    for &(a, b) in &breaks.edges {
         if a < before - EPS && b > before + EPS {
             if a <= start + EPS {
                 before = before.max(b.min(end));
@@ -634,7 +716,7 @@ pub(super) fn fill_strict(
         } else {
             let mut candidate = bottom;
             if let Some(&(a, _)) = breaks
-                .min_first
+                .edges
                 .iter()
                 .filter(|&&(a, b)| a < candidate - EPS && b > candidate + EPS)
                 .min_by(|x, y| x.0.total_cmp(&y.0))
@@ -871,6 +953,7 @@ fn columns_of_piece(
     }
     Some(ColumnInfo {
         used_columns: used.min(info.used_columns),
+        starts_next_column: false,
         ..info
     })
 }
@@ -889,13 +972,22 @@ pub(super) fn continue_box(
         .map(|node| boxes.style_by_id(node.style_id));
     let mode = style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
     let dir = style.map_or(Direction::Ltr, |s| s.direction);
+    let clone = style.is_some_and(|s| s.clones_decoration());
+    let keep = |keep_start: bool, keep_end: bool| {
+        if clone {
+            (true, true)
+        } else {
+            (keep_start, keep_end)
+        }
+    };
     let padding = fragment.padding(tree);
     let border = fragment.border(tree);
     let margin = fragment.margin(tree);
+    let (next_start, next_end) = keep(false, true);
     let init = FragmentInit::new(fragment.box_id, fragment.node_id, rect)
-        .padding(slice_edges(padding, mode, dir, false, true))
-        .border(slice_edges(border, mode, dir, false, true))
-        .margin(slice_edges(margin, mode, dir, false, true))
+        .padding(slice_edges(padding, mode, dir, next_start, next_end))
+        .border(slice_edges(border, mode, dir, next_start, next_end))
+        .margin(slice_edges(margin, mode, dir, next_start, next_end))
         .baselines(fragment.first_baseline(), fragment.last_baseline())
         .z_index(fragment.z_index(tree))
         .stacking_context(fragment.is_stacking_context())
@@ -918,9 +1010,10 @@ pub(super) fn continue_box(
         tree.set_perspective_transform(next, Some(perspective.matrix), perspective.origin_pct);
     }
     tree.order_continuation(id, next);
-    tree.set_padding(id, slice_edges(padding, mode, dir, true, false));
-    tree.set_border(id, slice_edges(border, mode, dir, true, false));
-    tree.set_margin(id, slice_edges(margin, mode, dir, true, false));
+    let (first_start, first_end) = keep(true, false);
+    tree.set_padding(id, slice_edges(padding, mode, dir, first_start, first_end));
+    tree.set_border(id, slice_edges(border, mode, dir, first_start, first_end));
+    tree.set_margin(id, slice_edges(margin, mode, dir, first_start, first_end));
     Some(next)
 }
 
@@ -968,7 +1061,7 @@ fn update_piece_baselines(
 pub(super) fn split_fragment(
     boxes: &BoxTree,
     tree: &mut FragmentTree,
-    overflow: &mut Overflow,
+    (overflow, made): (&mut Overflow, &mut Cuts),
     frag_id: FragmentId,
     frag_flow: f32,
     cut: ColumnCut,
@@ -1028,9 +1121,15 @@ pub(super) fn split_fragment(
             bottom_children.push(child_id);
         } else {
             top_children.push(child_id);
-            if let Some(continuation) =
-                split_fragment(boxes, tree, overflow, child_id, child_top, cut, axis)
-            {
+            if let Some(continuation) = split_fragment(
+                boxes,
+                tree,
+                (overflow, made),
+                child_id,
+                child_top,
+                cut,
+                axis,
+            ) {
                 if let Some(child) = tree.get_mut(continuation) {
                     axis.shift_continuation(&mut child.border_rect, cut_local);
                 }
@@ -1041,15 +1140,35 @@ pub(super) fn split_fragment(
     // A box that goes on in the next column fills this one down to its end.
     let goes_on = cut_local < old_extent - EPS
         || (cut.forced && cut_local <= old_extent + EPS && !bottom_children.is_empty());
-    let has_height = style.is_some_and(|s| {
-        let height = if axis.vertical { s.width } else { s.height };
-        !height.is_auto() && !height.has_percentage()
+    let own_extent = style.and_then(|s| {
+        let (height, min, max) = if axis.vertical {
+            (s.width, s.min_width, s.max_width)
+        } else {
+            (s.height, s.min_height, s.max_height)
+        };
+        if height.is_auto() || height.has_percentage() {
+            return None;
+        }
+        let lo = min.resolve(None).unwrap_or(0.0);
+        let hi = max.resolve(None).unwrap_or(f32::INFINITY);
+        let value = height.resolve(None)?.clamp(lo, hi.max(lo)).max(0.0);
+        let logical_padding = padding.to_logical(mode, dir);
+        let logical_border = border.to_logical(mode, dir);
+        let extra = logical_padding.block_start
+            + logical_padding.block_end
+            + logical_border.block_start
+            + logical_border.block_end;
+        Some(if s.box_sizing == BoxSizing::BorderBox { value } else { value + extra })
     });
     let filled = (cut.end - frag_flow).max(0.0);
-    let (top_extent, bottom_extent) = match (goes_on, has_height) {
-        (false, _) => (old_extent, 0.0),
-        (true, true) => (filled.min(old_extent), (old_extent - filled).max(0.0)),
-        (true, false) => (filled, old_extent - cut_local),
+    let (top_extent, bottom_extent) = match (own_extent, goes_on) {
+        (None, false) => (old_extent, 0.0),
+        (None, true) => (filled, old_extent - cut_local),
+        (Some(own), true) => {
+            let own = own.min(old_extent);
+            (filled.min(own), (own - filled).max(0.0))
+        }
+        (Some(own), false) => (own.min(old_extent), 0.0),
     };
     let bottom_extent = bottom_extent.max(0.0);
     let bottom_rect = if axis.vertical {
@@ -1077,6 +1196,13 @@ pub(super) fn split_fragment(
         }
     };
     let bottom_id = continue_box(boxes, tree, frag_id, bottom_rect)?;
+    let made_cut = Cut {
+        rest: bottom_id,
+        at: cut_local,
+        old_extent,
+        first_extent: top_extent,
+    };
+    made.0.insert(frag_id, made_cut);
     if let Some(&deepest) = overflow.0.get(&frag_id) {
         overflow.0.insert(bottom_id, deepest);
     }

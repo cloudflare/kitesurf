@@ -408,6 +408,8 @@ pub struct ConstraintSpace {
     pub fixed_inline: Option<f32>,
     pub fixed_block: Option<f32>,
     pub writing_mode: WritingMode,
+    /// The writing mode of the containing block, before this space was reprojected.
+    pub cb_writing_mode: WritingMode,
     pub direction: Direction,
     pub is_new_bfc: bool,
     pub quirks_mode: bool,
@@ -438,6 +440,9 @@ pub struct ConstraintSpace {
     pub(crate) grown_box: Option<BoxId>,
     /// `pct_block` came from a table cell's own height and stops at this box's children.
     pub pct_block_from_cell: bool,
+    /// What percentage heights of images and other replaced children of a table cell refer to: the
+    /// height that is set on the cell, even when the row makes it taller.
+    pub replaced_block: Option<f32>,
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
@@ -445,6 +450,16 @@ pub struct ConstraintSpace {
     pub(crate) content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
+    /// Inline offset of the start of the line that contains this box, for tab stops.
+    pub tab_origin: f32,
+    /// Whether the content before a ruby base lets the base keep its leading space.
+    pub ruby_keeps_space: bool,
+    /// The side of the annotation when `::first-line` sets one.
+    pub ruby_under: Option<bool>,
+    /// Whether no content follows the ruby column of this base on its line.
+    pub ruby_ends_line: bool,
+    /// Space that the base of a ruby column takes on a justified line.
+    pub ruby_extra: f32,
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
     pub(crate) subgrid_gaps: Option<std::rc::Rc<SubgridGaps>>,
@@ -467,6 +482,7 @@ impl ConstraintSpace {
             fixed_inline: Some(available.inline),
             fixed_block: Some(available.block),
             writing_mode,
+            cb_writing_mode: writing_mode,
             direction,
             is_new_bfc: true,
             quirks_mode,
@@ -487,10 +503,16 @@ impl ConstraintSpace {
             quirk_pct_block: false,
             grown_box: None,
             pct_block_from_cell: false,
+            replaced_block: None,
             orthogonal: false,
             ignore_preferred_inline: false,
             content_sized: None,
             annotation_space: 0.0,
+            tab_origin: 0.0,
+            ruby_keeps_space: false,
+            ruby_under: None,
+            ruby_ends_line: false,
+            ruby_extra: 0.0,
             subgrid_cols: None,
             subgrid_rows: None,
             subgrid_gaps: None,
@@ -561,17 +583,24 @@ impl ConstraintSpace {
         hasher.write_option_f32(self.fixed_block);
         hasher.write_option_f32(self.span_inline);
         hasher.write_byte(self.writing_mode as u8);
+        hasher.write_byte(self.cb_writing_mode as u8);
         hasher.write_byte(self.direction as u8);
         hasher.write_bool(self.is_new_bfc);
         hasher.write_bool(self.quirks_mode);
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.pct_block_from_cell);
+        hasher.write_option_f32(self.replaced_block);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_bool(self.content_sized.is_some());
         hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
+        hasher.write_f32(self.tab_origin);
+        hasher.write_bool(self.ruby_keeps_space);
+        hasher.write_byte(self.ruby_under.map_or(2, u8::from));
+        hasher.write_bool(self.ruby_ends_line);
+        hasher.write_f32(self.ruby_extra);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

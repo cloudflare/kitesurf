@@ -24,7 +24,7 @@ pub(super) struct BaselineShift {
 
 /// Leading-inclusive extents of an inline box above and below its baseline.
 #[derive(Clone, Copy, Default)]
-pub(super) struct BoxExtents {
+pub(crate) struct BoxExtents {
     pub over: f32,
     pub under: f32,
     pub line_height: f32,

@@ -61,7 +61,7 @@ body { display: block; margin: 8px; }
 p, blockquote, figure, ul, ol, dir, menu, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
 :is(ul, ol, dir, menu, dl) :is(ul, ol, dir, menu, dl) { margin-block: 0; }
 blockquote, figure { margin-inline: 40px; }
-center { text-align: -moz-center; }
+center { text-align: -webkit-center; }
 dd { margin-inline-start: 40px; }
 h1 { font-size: 2em; font-weight: bold; margin-block: 0.67em; }
 h2 { font-size: 1.5em; font-weight: bold; margin-block: 0.83em; }
@@ -77,7 +77,7 @@ ol { list-style-type: decimal; }
 :is(ul, ol, dir, menu) :is(ul, ol, dir, menu) :is(ul, dir, menu) { list-style-type: square; }
 b, strong { font-weight: bolder; }
 optgroup { font-weight: bold; }
-option { padding: 0 2px 1px; white-space: nowrap; }
+option { padding: 0 2px 1px; min-height: 1.2em; white-space: nowrap; }
 optgroup > option { padding-left: 20px; }
 i, em, cite, dfn, var, address { font-style: italic; }
 u, ins { text-decoration: underline; }
@@ -127,7 +127,7 @@ meter, progress { display: inline-block; box-sizing: border-box; vertical-align:
 meter { width: 5em; }
 progress { width: 10em; }
 table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; text-indent: 0; }
-caption { display: table-caption; text-align: -moz-center; }
+caption { display: table-caption; text-align: -webkit-center; }
 colgroup { display: table-column-group; }
 col { display: table-column; }
 thead { display: table-header-group; }
@@ -225,7 +225,7 @@ input[type="button" i], input[type="submit" i], input[type="reset" i], button {
     color: ButtonText;
     text-align: center;
 }
-input[type="button" i], input[type="submit" i], input[type="reset" i] { white-space: pre; }
+input[type="button" i], input[type="submit" i], input[type="reset" i] { appearance: auto; white-space: pre; }
 textarea {
     padding: 2px;
     border: 1px solid #767676;
@@ -267,7 +267,9 @@ iframe { border: 2px inset; }
 rp { display: none; }
 video { object-fit: contain; }
 ruby { display: ruby; }
-ruby > rt, ruby > rb > rt { display: ruby-text; font-size: 50%; }
+ruby, rt { text-indent: 0; }
+rt { line-height: normal; text-emphasis: none; }
+ruby > rt { display: ruby-text; font-size: 50%; }
 [dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }
 bdo, bdo[dir] { unicode-bidi: isolate-override; }
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, search,

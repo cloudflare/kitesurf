@@ -7,7 +7,7 @@
 use html5ever::local_name;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::{CaretHint, FormControlState};
-use wave_dom::NodeId;
+use wave_dom::{Damage, NodeId};
 use wave_layout::field_text::{Step, Unit, Way};
 
 use crate::paint::damage::DamageArea;
@@ -216,8 +216,12 @@ impl DomHandle {
         if changed {
             leave_field(&mut doc, before);
         }
+        let auto_changed = doc.layout.set_auto_focus(Some(node_id));
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
         drop(doc);
-        if changed {
+        if changed || auto_changed {
             self.layout_dirty.set(true);
         }
         changed
@@ -245,8 +249,12 @@ impl DomHandle {
         let had_focus = before.is_some();
         doc.clear_focus();
         leave_field(&mut doc, before);
+        let auto_changed = doc.layout.set_auto_focus(None);
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
         drop(doc);
-        if had_focus {
+        if had_focus || auto_changed {
             self.layout_dirty.set(true);
         }
     }

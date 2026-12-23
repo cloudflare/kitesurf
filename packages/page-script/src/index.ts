@@ -10,6 +10,7 @@ import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import { pdfScenePages } from "./pdf-stream.ts";
 import { resolveInitialLayoutAtDcl } from "./initial-layout.ts";
 import { createFrameBitmapDeliveryGate } from "./frame-bitmap-gate.ts";
+import { installFrameAbortSignal, releaseFrameAbortSignal } from "./frame-abort-signal.js";
 import type {
   ArgSpec,
   CallFunctionOnOptions,
@@ -606,6 +607,10 @@ function wrapStartupElements(ids: readonly number[]): ShimElement[] {
   }
   return out;
 }
+
+// Messages to the engine that it has not taken yet.
+const upstreamSends = new Set<Promise<void>>();
+const UNLOAD_SENDS_MAX_MS = 1_000;
 
 // A parser-inserted <link rel=preload as=style> fetches at parse time, and its
 // onload handler is how pages swap rel to stylesheet. Start the fetch here and
@@ -1479,6 +1484,7 @@ function __decorateContentWindow(contentWindow: any) {
     }
   } catch {}
   __installFrameBroadcastChannel(contentWindow as Record<string, unknown>);
+  installFrameAbortSignal(contentWindow as Record<string, unknown>);
 }
 
 // A same-origin child shares this realm's BroadcastChannel registry, which the shim
@@ -1755,6 +1761,36 @@ function queueSrcdocLoad(
   });
 }
 
+const deferredLazyIframes = new WeakSet<object>();
+
+function isLazyIframe(iframeEl: any): boolean {
+  try {
+    return String(iframeEl?.getAttribute?.("loading") ?? "").toLowerCase() === "lazy";
+  } catch {
+    return false;
+  }
+}
+
+function isIframeRendered(iframeEl: any): boolean {
+  try {
+    if (iframeEl?.hidden === true || iframeEl?.hasAttribute?.("hidden") === true) return false;
+    const inline = String(iframeEl?.getAttribute?.("style") ?? "");
+    if (/display\s*:\s*none/i.test(inline)) return false;
+    const getStyle = ksGlobal.getComputedStyle;
+    if (typeof getStyle === "function") {
+      if (getStyle.call(ksGlobal, iframeEl).display === "none") return false;
+    }
+  } catch {}
+  return true;
+}
+
+function deferLazyIframe(iframeEl: any, src: string, resolvedUrl: string): boolean {
+  if (!src || isAboutBlankUrl(resolvedUrl) || !isLazyIframe(iframeEl)) return false;
+  if (isIframeRendered(iframeEl)) return false;
+  deferredLazyIframes.add(iframeEl);
+  return true;
+}
+
 function handleDynamicIframeInsert(iframeEl: any) {
   if (!iframeEl) return;
   // Null once the frame was removed: inserting the iframe again makes another frame.
@@ -1840,6 +1876,11 @@ function handleDynamicIframeInsert(iframeEl: any) {
     fireIframeLoad(iframeEl);
     return;
   }
+  if (deferLazyIframe(iframeEl, src, resolvedUrl)) {
+    // The frame shows its first empty document until then, and nothing waits for it.
+    emitFrameLifecycle(frameId, "about:blank", sandboxAttr);
+    return;
+  }
   if (facadeMustBeCrossOrigin(sandbox, resolvedUrl)) {
     Promise.resolve().then(() => {
       installCrossOriginFacade(iframeEl, resolvedUrl);
@@ -1896,6 +1937,8 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
       }
     }
   }
+  if (deferLazyIframe(iframeEl, src, resolvedUrl)) return;
+  deferredLazyIframes.delete(iframeEl);
   const frameId = (iframeEl as any).__ks_iframeFrameId;
   const isCrossOriginNav =
     facadeMustBeCrossOrigin(sandbox, resolvedUrl) && !isAboutBlankUrl(resolvedUrl) && !!src;
@@ -2004,6 +2047,7 @@ function installPlaceholderContentDocument(
       });
     } catch {}
   }
+  releaseFrameAbortSignal(iframeEl.__ks_iframeContentWindow);
   iframeEl.__ks_iframeContentDocument = contentDoc;
   iframeEl.__ks_iframeContentWindow = contentWindow;
 }
@@ -2118,7 +2162,12 @@ async function loadDynamicIframe(
       }
     }
     if (bytes !== null) {
-      const decoded = decodeHtmlBytes(bytes, contentType ?? "");
+      const mime = pickDomParserMime(contentType);
+      const decoded = decodeHtmlBytes(
+        bytes,
+        contentType ?? "",
+        mime === "text/html" ? state.documentCharset : undefined,
+      );
       html = decoded.html;
       characterSet = ks_encoding_name(decoded.charset) ?? "UTF-8";
       decodedResponse = true;
@@ -2135,7 +2184,8 @@ async function loadDynamicIframe(
   let newDoc: Record<string, unknown> | null = null;
   if (decodedResponse) {
     try {
-      const parsedDocument: unknown = parseFrameDocument(html, pickDomParserMime(contentType));
+      const mime = pickDomParserMime(contentType);
+      const parsedDocument: unknown = parseFrameDocument(html, mime, true);
       if (isObjectRecord(parsedDocument)) {
         parsedDocument._mutable = true;
         parsedDocument._characterSet = characterSet;
@@ -4566,7 +4616,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
     };
     getInternalState().afterIframeRemove = (iframeEl: unknown) => {
-      if (isObjectRecord(iframeEl)) frameDocuments.delete(iframeEl);
+      if (isObjectRecord(iframeEl)) {
+        frameDocuments.delete(iframeEl);
+        releaseFrameAbortSignal(iframeEl.__ks_iframeContentWindow);
+      }
       try {
         const frameId = (iframeEl as { __ks_iframeFrameId?: unknown } | null)?.__ks_iframeFrameId;
         if (typeof frameId !== "string" || frameId.length === 0) return;
@@ -5333,8 +5386,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     };
     if (upstream) {
       registerUpstreamSender((message) => {
-        const upstreamPromise = upstream(withNavigationCookies(message));
-        if (upstreamPromise && upstreamPromise.catch) upstreamPromise.catch(() => {});
+        const sent = Promise.resolve(upstream(withNavigationCookies(message)));
+        const settled = sent.then(
+          () => {},
+          () => {},
+        );
+        upstreamSends.add(settled);
+        void settled.then(() => upstreamSends.delete(settled));
       });
     }
     installWasmTerminatedHandler();
@@ -5365,6 +5423,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
   async unload(): Promise<UnloadReply> {
     dispatchWindowUnload();
+    // What the page stores while it goes away has to arrive before the next document reads it.
+    const deadline = new Promise((resolve) => setTimeout(resolve, UNLOAD_SENDS_MAX_MS));
+    await Promise.race([Promise.all(upstreamSends), deadline]);
     const history = ksInternals.historyEntries?.();
     if (state.dom) {
       try {
@@ -7105,7 +7166,6 @@ interface QueryDomRecordSceneContext {
   rawImages: boolean;
   omitBg: boolean;
   clientWire: boolean;
-  allowPartial: boolean;
   baseSeq: number;
   paint: DomHandle;
   clip: ReturnType<typeof readSceneClip>;
@@ -7283,7 +7343,6 @@ function prepareQueryDomRecordScene(
     rawImages,
     omitBg,
     clientWire,
-    allowPartial,
     baseSeq,
     paint,
     clip,
@@ -7424,7 +7483,7 @@ function finishQueryDomRecordScene(
   internalState.layoutDirtySinceRecord = false;
   internalState.lastRecordSeq = outSeq;
   pinnedAtRecord =
-    !context.hasClip && context.allowPartial && context.allowScrollShift
+    !context.hasClip && context.allowScrollShift
       ? (pinnedNow ?? readPinnedRects(paint))
       : undefined;
   state.lastRecordScrollX = state.scrollX;

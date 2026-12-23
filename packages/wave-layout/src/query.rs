@@ -747,7 +747,7 @@ pub fn bounding_client_rect(
     let rects = node_rects(tree, node, scroll);
     // Empty pieces do not stretch the bounds of a box that has others.
     let shown = |rect: &PhysicalRect| rect.width > 0.0 && rect.height > 0.0;
-    union_rects(rects.iter().copied().filter(shown)).or_else(|| rects.first().copied())
+    union_rects(rects.iter().copied().filter(shown)).or_else(|| rects.last().copied())
 }
 
 pub fn client_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {

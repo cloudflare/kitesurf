@@ -164,7 +164,7 @@ test("the SVG animation timing API exists and stays at zero", async ({ page }) =
       const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
       let notSvg = "no throw";
       const div = document.createElement("div");
-      const getCurrentTime: unknown = Reflect.get(div, "getCurrentTime");
+      const getCurrentTime: unknown = Reflect.get(SVGSVGElement.prototype, "getCurrentTime");
       try {
         if (typeof getCurrentTime === "function") getCurrentTime.call(div);
       } catch (error) {

@@ -66,10 +66,14 @@ impl SimpleQuery {
     ) -> Option<NodeId> {
         match self {
             Self::Tag { html, foreign } => find_element(doc, scope, |id, el| {
-                el.local_name == *(if el.ns.is_html() { html } else { foreign }) && found(id)
+                let is_match = if el.ns.is_html() {
+                    el.local_name == *html
+                } else {
+                    // This also folds the case of SVG and MathML names.
+                    local_name_matches(doc, el, foreign)
+                };
+                is_match && found(id)
             }),
-            // Stylo compares a lone tag exactly, but a tag beside a class through the matcher,
-            // which also folds the case of SVG and MathML names. Keep each as it is.
             Self::Class {
                 class,
                 fold_case,
@@ -271,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_and_verbatim_names_keep_stylo_case_rules() {
+    fn foreign_names_fold_case_and_verbatim_names_do_not() {
         let mut doc = page(concat!(
             "<svg id=svg class=k><linearGradient id=grad class='k g'></linearGradient>",
             "<foreignObject id=fo class=k><div id=div class=k></div></foreignObject></svg>",
@@ -284,10 +288,10 @@ mod tests {
         assert_eq!(matched(&doc, "linearGradient.g"), ["grad"]);
         assert_eq!(matched(&doc, "lineargradient.g"), ["grad"]);
         assert_eq!(matched(&doc, "linearGradient"), ["grad"]);
-        assert!(matched(&doc, "lineargradient").is_empty());
+        assert_eq!(matched(&doc, "lineargradient"), ["grad"]);
         assert_eq!(matched(&doc, "div"), ["div"]);
         assert_eq!(matched(&doc, "DIV"), ["div"]);
-        assert_eq!(matched(&doc, "div.k"), ["div", "verbatim"]);
+        assert_eq!(matched(&doc, "div.k"), ["div"]);
         assert_eq!(matched(&doc, "MATH.k"), ["math"]);
     }
 

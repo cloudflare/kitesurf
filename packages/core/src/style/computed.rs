@@ -1440,6 +1440,26 @@ fn resolved_definite_axis(
             _ => return None,
         }
     }
+    if horizontal {
+        let view = doc.layout.view();
+        let grid_item = view
+            .own_pieces(node)
+            .next()
+            .and_then(|piece| view.parent(piece))
+            .is_some_and(|parent| view.grid_info(parent).is_some());
+        if grid_item {
+            let depends_on_basis = match lp.0.unpack() {
+                Unpacked::Percentage(_) => true,
+                Unpacked::Calc(calc) => {
+                    calc.resolve(Length::new(0.0)).px() != calc.resolve(Length::new(100.0)).px()
+                }
+                _ => false,
+            };
+            if depends_on_basis {
+                return None;
+            }
+        }
+    }
     let (width, height) = containing_block_size(doc, node)?;
     let basis = if horizontal { width } else { height };
     let raw = lp.0.resolve(Length::new(basis)).px();

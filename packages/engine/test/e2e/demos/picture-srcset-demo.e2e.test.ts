@@ -81,10 +81,13 @@ test("picture-srcset-demo", async ({ page }) => {
   console.log("[srcset] rendered intrinsic sizes:", probe);
 
   expect(probe.t1, "t1 plain src loads PNG_8 (10x10)").toStrictEqual({ w: 10, h: 10 });
-  expect(probe.t2, "t2 srcset largest-width loads PNG_32 (30x30)").toStrictEqual({ w: 30, h: 30 });
+  expect(probe.t2, "t2 srcset 400w for 800px loads PNG_32 at density 0.5").toStrictEqual({
+    w: 60,
+    h: 60,
+  });
   expect(probe.t3, "t3 picture source beats img src").toStrictEqual({ w: 30, h: 30 });
   expect(probe.t4, "t4 avif skipped, png source picked").toStrictEqual({ w: 30, h: 30 });
-  expect(probe.t5, "t5 picture source beats img srcset").toStrictEqual({ w: 30, h: 30 });
+  expect(probe.t5, "t5 picture source beats img srcset").toStrictEqual({ w: 25, h: 25 });
 
   await page.evaluate((p16) => {
     const pic = document.getElementById("t3").parentElement;

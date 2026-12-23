@@ -14,7 +14,7 @@ use crate::fc::inline::baseline::AlignGroup;
 /// at least the number of boxes the old limit did.
 const MAX_KEPT_BYTES: usize = 6 << 20;
 /// Content beyond that is dropped as a whole at this size, and at the end of the pass.
-const MAX_RECENT_BYTES: usize = 2 << 20;
+const MAX_RECENT_BYTES: usize = 1 << 20;
 
 /// What the content of a box depends on besides the box.
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +24,9 @@ pub(super) struct ContentKey {
     pub(super) plaintext: bool,
     pub(super) base_rtl: bool,
     pub(super) central_baseline: bool,
+    /// What the space at the two ends of a ruby base depends on.
+    pub(super) ruby_keeps_space: bool,
+    pub(super) ruby_ends_line: bool,
     /// Bases of percentages and relative offsets. Compared only for content that uses them.
     pub(super) basis: f32,
     pub(super) relative_block: Option<f32>,
@@ -41,13 +44,15 @@ pub(super) struct SizeUse {
     pub(super) widest_word: f32,
 }
 
-const EDGE_BREAK_AFTER: u8 = 1 << 0;
-const EDGE_START: u8 = 1 << 1;
-const EDGE_RTL: u8 = 1 << 2;
-const EDGE_CUT_START: u8 = 1 << 3;
-const EDGE_CUT_END: u8 = 1 << 4;
-const EDGE_PLAIN: u8 = 1 << 5;
-const EDGE_COUNTS_UP: u8 = 1 << 6;
+const EDGE_BREAK_AFTER: u16 = 1 << 0;
+const EDGE_START: u16 = 1 << 1;
+const EDGE_RTL: u16 = 1 << 2;
+const EDGE_CUT_START: u16 = 1 << 3;
+const EDGE_CUT_END: u16 = 1 << 4;
+const EDGE_PLAIN: u16 = 1 << 5;
+const EDGE_COUNTS_UP: u16 = 1 << 6;
+const EDGE_IS_RUBY: u16 = 1 << 7;
+const EDGE_CLONE: u16 = 1 << 8;
 
 #[derive(Clone, Copy)]
 struct StoredEdge {
@@ -59,11 +64,12 @@ struct StoredEdge {
     offset_x: f32,
     offset_y: f32,
     border: f32,
+    other_width: f32,
     ascent: f32,
     descent: f32,
     extents: BoxExtents,
     level: u8,
-    flags: u8,
+    flags: u16,
 }
 
 impl StoredEdge {
@@ -90,6 +96,12 @@ impl StoredEdge {
         if edge.counts_up {
             flags |= EDGE_COUNTS_UP;
         }
+        if edge.is_ruby {
+            flags |= EDGE_IS_RUBY;
+        }
+        if edge.clone {
+            flags |= EDGE_CLONE;
+        }
         Self {
             node_id: edge.node_id,
             generated_by: edge.generated_by,
@@ -99,6 +111,7 @@ impl StoredEdge {
             offset_x: edge.offset_x,
             offset_y: edge.offset_y,
             border: edge.border,
+            other_width: edge.other_width,
             ascent: edge.ascent,
             descent: edge.descent,
             extents: edge.extents,
@@ -121,6 +134,8 @@ impl StoredEdge {
             offset_x: self.offset_x,
             offset_y: self.offset_y,
             border: self.border,
+            clone: self.flags & EDGE_CLONE != 0,
+            other_width: self.other_width,
             ascent: self.ascent,
             descent: self.descent,
             extents: self.extents,
@@ -129,14 +144,119 @@ impl StoredEdge {
             cut_end: self.flags & EDGE_CUT_END != 0,
             plain: self.flags & EDGE_PLAIN != 0,
             counts_up: self.flags & EDGE_COUNTS_UP != 0,
+            is_ruby: self.flags & EDGE_IS_RUBY != 0,
+        }
+    }
+}
+
+const TEXT_VISIBLE: u16 = 1 << 0;
+const TEXT_BREAK_AFTER: u16 = 1 << 1;
+const TEXT_MANDATORY: u16 = 1 << 2;
+const TEXT_FORCED_BREAK: u16 = 1 << 3;
+const TEXT_CONDITIONAL: u16 = 1 << 4;
+const TEXT_CLEAR_SHIFT: u16 = 5;
+const TEXT_IS_CUT: u16 = 1 << 7;
+/// The space at the end hangs, or stays in the line. It has one width, whichever of them it does.
+const TEXT_HANGS: u16 = 1 << 8;
+const TEXT_KEEPS_SPACE: u16 = 1 << 9;
+const TEXT_STARTS_SPACE: u16 = 1 << 10;
+
+#[derive(Clone, Copy)]
+struct StoredText {
+    part_start: u32,
+    space: f32,
+    break_metrics: (f32, f32),
+    part_len: u16,
+    flags: u16,
+}
+
+fn clear_code(clear: ClearSide) -> u16 {
+    match clear {
+        ClearSide::None => 0,
+        ClearSide::Left => 1,
+        ClearSide::Right => 2,
+        ClearSide::Both => 3,
+    }
+}
+
+fn clear_from_code(code: u16) -> ClearSide {
+    match code & 3 {
+        1 => ClearSide::Left,
+        2 => ClearSide::Right,
+        3 => ClearSide::Both,
+        _ => ClearSide::None,
+    }
+}
+
+impl StoredText {
+    fn from_text(text: TextAtom) -> Self {
+        let mut flags = clear_code(text.clear) << TEXT_CLEAR_SHIFT;
+        if text.visible {
+            flags |= TEXT_VISIBLE;
+        }
+        if text.break_after {
+            flags |= TEXT_BREAK_AFTER;
+        }
+        if text.mandatory {
+            flags |= TEXT_MANDATORY;
+        }
+        if text.forced_break {
+            flags |= TEXT_FORCED_BREAK;
+        }
+        if text.conditional_hyphen {
+            flags |= TEXT_CONDITIONAL;
+        }
+        if text.is_cut {
+            flags |= TEXT_IS_CUT;
+        }
+        if text.trailing_width != 0.0 {
+            flags |= TEXT_HANGS;
+        }
+        if text.kept_space != 0.0 {
+            flags |= TEXT_KEEPS_SPACE;
+        }
+        if text.starts_space {
+            flags |= TEXT_STARTS_SPACE;
+        }
+        let space = text.trailing_space;
+        debug_assert!([0.0, space].contains(&text.trailing_width));
+        debug_assert!([0.0, space].contains(&text.kept_space));
+        Self {
+            part_start: text.part_start,
+            space,
+            break_metrics: text.break_metrics,
+            part_len: text.part_len,
+            flags,
+        }
+    }
+
+    fn to_text(self, newline: Option<(NodeId, u32)>) -> TextAtom {
+        let f = self.flags;
+        let space_if = |flag: u16| if f & flag != 0 { self.space } else { 0.0 };
+        TextAtom {
+            part_start: self.part_start,
+            part_len: self.part_len,
+            trailing_width: space_if(TEXT_HANGS),
+            trailing_space: self.space,
+            starts_space: f & TEXT_STARTS_SPACE != 0,
+            kept_space: space_if(TEXT_KEEPS_SPACE),
+            is_cut: f & TEXT_IS_CUT != 0,
+            visible: f & TEXT_VISIBLE != 0,
+            break_after: f & TEXT_BREAK_AFTER != 0,
+            mandatory: f & TEXT_MANDATORY != 0,
+            forced_break: f & TEXT_FORCED_BREAK != 0,
+            conditional_hyphen: f & TEXT_CONDITIONAL != 0,
+            clear: clear_from_code(f >> TEXT_CLEAR_SHIFT),
+            break_metrics: self.break_metrics,
+            newline,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 enum StoredItem {
-    Text(TextAtom),
-    Edge(StoredEdge),
+    Text(StoredText),
+    Edge(u32),
     Pending(BoxId, Option<NodeId>, BaselineShift, u32, (f32, f32)),
     Atomic(u32),
     Oof(BoxId, bool, Option<NodeId>, (f32, f32)),
@@ -147,7 +267,9 @@ enum StoredItem {
 
 struct StoredItemsRare {
     atomics: Box<[Atomic]>,
+    edges: Box<[StoredEdge]>,
     edge_bases: Box<[(u32, BaselineShift)]>,
+    newlines: Box<[(u32, NodeId, u32)]>,
 }
 
 struct StoredItems {
@@ -159,15 +281,24 @@ impl StoredItems {
     fn new(items: &[Item]) -> Self {
         let mut stored = Vec::with_capacity(items.len());
         let mut atomics = Vec::new();
+        let mut edges = Vec::new();
         let mut edge_bases = Vec::new();
+        let mut newlines = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let item = match *item {
-                Item::Text(text) => StoredItem::Text(text),
+                Item::Text(text) => {
+                    if let Some((node, offset)) = text.newline {
+                        newlines.push((index as u32, node, offset));
+                    }
+                    StoredItem::Text(StoredText::from_text(text))
+                }
                 Item::Edge(edge) => {
                     if edge.base != BaselineShift::default() {
                         edge_bases.push((index as u32, edge.base));
                     }
-                    StoredItem::Edge(StoredEdge::from_edge(edge))
+                    let at = u32::try_from(edges.len()).unwrap_or(u32::MAX);
+                    edges.push(StoredEdge::from_edge(edge));
+                    StoredItem::Edge(at)
                 }
                 Item::Pending(id, owner, base, offset, position) => {
                     StoredItem::Pending(id, owner, base, offset, position)
@@ -186,10 +317,16 @@ impl StoredItems {
             };
             stored.push(item);
         }
-        let rare = (!atomics.is_empty() || !edge_bases.is_empty()).then(|| {
+        let has_rare = !atomics.is_empty()
+            || !edges.is_empty()
+            || !edge_bases.is_empty()
+            || !newlines.is_empty();
+        let rare = has_rare.then(|| {
             Box::new(StoredItemsRare {
                 atomics: atomics.into_boxed_slice(),
+                edges: edges.into_boxed_slice(),
                 edge_bases: edge_bases.into_boxed_slice(),
+                newlines: newlines.into_boxed_slice(),
             })
         });
         Self {
@@ -202,19 +339,28 @@ impl StoredItems {
         out.reserve(self.items.len());
         let rare = self.rare.as_deref();
         let atomics = rare.map_or(&[][..], |rare| rare.atomics.as_ref());
-        let mut bases = rare.map_or(&[][..], |rare| rare.edge_bases.as_ref()).iter();
-        let mut next_base = bases.next().copied();
+        let edges = rare.map_or(&[][..], |rare| rare.edges.as_ref());
+        let bases = rare.map_or(&[][..], |rare| rare.edge_bases.as_ref());
+        let newlines = rare.map_or(&[][..], |rare| rare.newlines.as_ref());
+        let (mut base_at, mut newline_at) = (0usize, 0usize);
         for (index, item) in self.items.iter().enumerate() {
             let mut base = BaselineShift::default();
-            if let Some((at, value)) = next_base {
+            if let Some(&(at, value)) = bases.get(base_at) {
                 if at as usize == index {
                     base = value;
-                    next_base = bases.next().copied();
+                    base_at += 1;
+                }
+            }
+            let mut newline = None;
+            if let Some(&(at, node, offset)) = newlines.get(newline_at) {
+                if at as usize == index {
+                    newline = Some((node, offset));
+                    newline_at += 1;
                 }
             }
             out.push(match *item {
-                StoredItem::Text(text) => Item::Text(text),
-                StoredItem::Edge(edge) => Item::Edge(edge.to_edge(base)),
+                StoredItem::Text(text) => Item::Text(text.to_text(newline)),
+                StoredItem::Edge(at) => Item::Edge(edges[at as usize].to_edge(base)),
                 StoredItem::Pending(id, owner, base, offset, position) => {
                     Item::Pending(id, owner, base, offset, position)
                 }
@@ -234,7 +380,224 @@ impl StoredItems {
             + self.rare.as_deref().map_or(0, |rare| {
                 size_of::<StoredItemsRare>()
                     + rare.atomics.len() * size_of::<Atomic>()
+                    + rare.edges.len() * size_of::<StoredEdge>()
                     + rare.edge_bases.len() * size_of::<(u32, BaselineShift)>()
+                    + rare.newlines.len() * size_of::<(u32, NodeId, u32)>()
+            })
+    }
+}
+
+const PART_SOFT_HYPHEN: u8 = 1 << 0;
+const PART_BIDI_ONLY: u8 = 1 << 1;
+const PART_HIDDEN: u8 = 1 << 2;
+const PART_SPACING_TRIM: u8 = 1 << 3;
+
+#[derive(Clone, Copy)]
+struct StoredPart {
+    run: ShapedRun,
+    node_id: Option<NodeId>,
+    span_owner: Option<NodeId>,
+    text_base: u32,
+    trailing_width: f32,
+    trailing_start: u16,
+    trailing_len: u16,
+    metrics: u16,
+    level: u8,
+    flags: u8,
+}
+
+struct StoredPartsRare {
+    tabs: Box<[(u32, Tab)]>,
+    bases: Box<[(u32, BaselineShift)]>,
+    offsets: Box<[(u32, f32, f32)]>,
+    first_lines: Box<[(u32, BoxId)]>,
+    trims: Box<[(u32, f32, f32)]>,
+}
+
+struct StoredParts {
+    parts: Box<[StoredPart]>,
+    /// Distinct `(line_height, ascent, descent)` triples the parts use.
+    metrics: Box<[(f32, f32, f32)]>,
+    rare: Option<Box<StoredPartsRare>>,
+}
+
+fn same_metrics(a: (f32, f32, f32), b: (f32, f32, f32)) -> bool {
+    a.0.to_bits() == b.0.to_bits()
+        && a.1.to_bits() == b.1.to_bits()
+        && a.2.to_bits() == b.2.to_bits()
+}
+
+impl StoredParts {
+    fn new(parts: &[Part]) -> Self {
+        let mut stored = Vec::with_capacity(parts.len());
+        let mut metrics: Vec<(f32, f32, f32)> = Vec::new();
+        let mut tabs = Vec::new();
+        let mut bases = Vec::new();
+        let mut offsets = Vec::new();
+        let mut first_lines = Vec::new();
+        let mut trims = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let index = index as u32;
+            if let Some(tab) = part.tab {
+                tabs.push((index, tab));
+            }
+            if part.base != BaselineShift::default() {
+                bases.push((index, part.base));
+            }
+            if part.offset_x != 0.0 || part.offset_y != 0.0 {
+                offsets.push((index, part.offset_x, part.offset_y));
+            }
+            if let Some(first_line) = part.first_line {
+                first_lines.push((index, first_line));
+            }
+            if part.trim_leading != 0.0 || part.trim_trailing != 0.0 {
+                trims.push((index, part.trim_leading, part.trim_trailing));
+            }
+            let own = (part.line_height, part.ascent, part.descent);
+            let at = match metrics.iter().position(|&known| same_metrics(known, own)) {
+                Some(at) => at,
+                None => {
+                    let at = metrics.len();
+                    metrics.push(own);
+                    at
+                }
+            };
+            let mut flags = 0u8;
+            if part.soft_hyphen {
+                flags |= PART_SOFT_HYPHEN;
+            }
+            if part.bidi_only {
+                flags |= PART_BIDI_ONLY;
+            }
+            if part.hidden {
+                flags |= PART_HIDDEN;
+            }
+            if part.spacing_trim {
+                flags |= PART_SPACING_TRIM;
+            }
+            stored.push(StoredPart {
+                run: part.run,
+                node_id: part.node_id,
+                span_owner: part.span_owner,
+                text_base: part.text_base,
+                trailing_width: part.trailing_width,
+                trailing_start: part.trailing_start,
+                trailing_len: part.trailing_len,
+                metrics: u16::try_from(at).unwrap_or(u16::MAX),
+                level: part.level,
+                flags,
+            });
+        }
+        let has_rare = !tabs.is_empty()
+            || !bases.is_empty()
+            || !offsets.is_empty()
+            || !first_lines.is_empty()
+            || !trims.is_empty();
+        let rare = has_rare.then(|| {
+            Box::new(StoredPartsRare {
+                tabs: tabs.into_boxed_slice(),
+                bases: bases.into_boxed_slice(),
+                offsets: offsets.into_boxed_slice(),
+                first_lines: first_lines.into_boxed_slice(),
+                trims: trims.into_boxed_slice(),
+            })
+        });
+        Self {
+            parts: stored.into_boxed_slice(),
+            metrics: metrics.into_boxed_slice(),
+            rare,
+        }
+    }
+
+    fn restore(&self, out: &mut Vec<Part>) {
+        out.reserve(self.parts.len());
+        let rare = self.rare.as_deref();
+        let tabs = rare.map_or(&[][..], |rare| rare.tabs.as_ref());
+        let bases = rare.map_or(&[][..], |rare| rare.bases.as_ref());
+        let offsets = rare.map_or(&[][..], |rare| rare.offsets.as_ref());
+        let first_lines = rare.map_or(&[][..], |rare| rare.first_lines.as_ref());
+        let trims = rare.map_or(&[][..], |rare| rare.trims.as_ref());
+        let (mut tab_at, mut base_at, mut offset_at, mut first_at) = (0, 0, 0, 0);
+        let mut trim_at = 0;
+        for (index, part) in self.parts.iter().enumerate() {
+            let mut tab = None;
+            if let Some(&(at, value)) = tabs.get(tab_at) {
+                if at as usize == index {
+                    tab = Some(value);
+                    tab_at += 1;
+                }
+            }
+            let mut base = BaselineShift::default();
+            if let Some(&(at, value)) = bases.get(base_at) {
+                if at as usize == index {
+                    base = value;
+                    base_at += 1;
+                }
+            }
+            let mut offset = (0.0, 0.0);
+            if let Some(&(at, x, y)) = offsets.get(offset_at) {
+                if at as usize == index {
+                    offset = (x, y);
+                    offset_at += 1;
+                }
+            }
+            let mut first_line = None;
+            if let Some(&(at, value)) = first_lines.get(first_at) {
+                if at as usize == index {
+                    first_line = Some(value);
+                    first_at += 1;
+                }
+            }
+            let mut trim = (0.0, 0.0);
+            if let Some(&(at, leading, trailing)) = trims.get(trim_at) {
+                if at as usize == index {
+                    trim = (leading, trailing);
+                    trim_at += 1;
+                }
+            }
+            let (line_height, ascent, descent) = self
+                .metrics
+                .get(part.metrics as usize)
+                .copied()
+                .unwrap_or_default();
+            let f = part.flags;
+            out.push(Part {
+                run: part.run,
+                node_id: part.node_id,
+                level: part.level,
+                tab,
+                trailing_start: part.trailing_start,
+                trailing_len: part.trailing_len,
+                trailing_width: part.trailing_width,
+                line_height,
+                ascent,
+                descent,
+                base,
+                offset_x: offset.0,
+                offset_y: offset.1,
+                soft_hyphen: f & PART_SOFT_HYPHEN != 0,
+                text_base: part.text_base,
+                span_owner: part.span_owner,
+                bidi_only: f & PART_BIDI_ONLY != 0,
+                hidden: f & PART_HIDDEN != 0,
+                first_line,
+                spacing_trim: f & PART_SPACING_TRIM != 0,
+                trim_leading: trim.0,
+                trim_trailing: trim.1,
+            });
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.parts.len() * size_of::<StoredPart>()
+            + self.metrics.len() * size_of::<(f32, f32, f32)>()
+            + self.rare.as_deref().map_or(0, |rare| {
+                size_of::<StoredPartsRare>()
+                    + rare.tabs.len() * size_of::<(u32, Tab)>()
+                    + rare.bases.len() * size_of::<(u32, BaselineShift)>()
+                    + rare.offsets.len() * size_of::<(u32, f32, f32)>()
+                    + rare.first_lines.len() * size_of::<(u32, BoxId)>()
+                    + rare.trims.len() * size_of::<(u32, f32, f32)>()
             })
     }
 }
@@ -355,31 +718,34 @@ impl StoredGlyphs {
 }
 
 struct ContentRare {
+    raw: Box<[Raw]>,
     generated: Box<[(u32, BoxId)]>,
     pieces: Box<[TextPiece]>,
     source_offsets: Box<[(u32, u32)]>,
     owners: Box<[(NodeId, RelativeOwner)]>,
     breakable: Box<[(u32, Clusters)]>,
     align_groups: Box<[AlignGroup]>,
+    rubies: Box<[RubyMark]>,
 }
 
 impl ContentRare {
     fn bytes(&self) -> usize {
         size_of::<Self>()
+            + self.raw.len() * size_of::<Raw>()
             + self.generated.len() * size_of::<(u32, BoxId)>()
             + self.pieces.len() * size_of::<TextPiece>()
             + self.source_offsets.len() * size_of::<(u32, u32)>()
             + self.owners.len() * size_of::<(NodeId, RelativeOwner)>()
             + self.breakable.len() * size_of::<(u32, Clusters)>()
             + self.align_groups.len() * size_of::<AlignGroup>()
+            + self.rubies.len() * size_of::<RubyMark>()
     }
 }
 
 struct ContentData {
     text: Box<str>,
-    raw: Box<[Raw]>,
     items: StoredItems,
-    parts: Box<[Part]>,
+    parts: StoredParts,
     glyphs: StoredGlyphs,
     para_bidi: Box<[BidiRun]>,
     para_base: Box<[(u32, bool)]>,
@@ -390,9 +756,8 @@ impl ContentData {
     fn bytes(&self) -> usize {
         size_of::<Self>()
             + self.text.len()
-            + self.raw.len() * size_of::<Raw>()
             + self.items.bytes()
-            + self.parts.len() * size_of::<Part>()
+            + self.parts.bytes()
             + self.glyphs.bytes()
             + self.para_bidi.len() * size_of::<BidiRun>()
             + self.para_base.len() * size_of::<(u32, bool)>()
@@ -428,6 +793,8 @@ impl Content {
             && own.plaintext == key.plaintext
             && own.base_rtl == key.base_rtl
             && own.central_baseline == key.central_baseline
+            && own.ruby_keeps_space == key.ruby_keeps_space
+            && own.ruby_ends_line == key.ruby_ends_line
             // Ids of styles outside the box tree count on from those in it.
             && (self.styles == 0 || self.style_count == style_count)
     }
@@ -732,11 +1099,13 @@ pub(super) fn prepare(
     };
     collect(ctx, root, &space, key.relative_block, s);
     shape_items(ctx, s, false, key.available, key.plaintext, key.base_rtl);
+    // Ruby overhang reads the raw items after a restore; nothing else does.
+    let keep_raw = s.raw.iter().any(|raw| matches!(raw, Raw::Ruby(..)));
     let has_data = !s.collapsed_buf.is_empty()
         || !s.generated_texts.is_empty()
         || !s.text_pieces.is_empty()
         || !s.source_offsets.is_empty()
-        || !s.raw.is_empty()
+        || (keep_raw && !s.raw.is_empty())
         || !s.items.is_empty()
         || !s.parts_pool.is_empty()
         || !s.shaped.glyphs.is_empty()
@@ -746,14 +1115,22 @@ pub(super) fn prepare(
         || !s.breakable.is_empty()
         || !s.alignment.groups().is_empty();
     let data = has_data.then(|| {
-        let has_rare = !s.generated_texts.is_empty()
+        let keep_raw = keep_raw && !s.raw.is_empty();
+        let has_rare = keep_raw
+            || !s.generated_texts.is_empty()
             || !s.text_pieces.is_empty()
             || !s.source_offsets.is_empty()
             || !s.relative_owners.is_empty()
             || !s.breakable.is_empty()
-            || !s.alignment.groups().is_empty();
+            || !s.alignment.groups().is_empty()
+            || !s.rubies.is_empty();
         let rare = has_rare.then(|| {
             Box::new(ContentRare {
+                raw: if keep_raw {
+                    s.raw.as_slice().into()
+                } else {
+                    Box::default()
+                },
                 generated: s.generated_texts.as_slice().into(),
                 pieces: s.text_pieces.as_slice().into(),
                 source_offsets: s.source_offsets.as_slice().into(),
@@ -765,16 +1142,29 @@ pub(super) fn prepare(
                     .into_boxed_slice(),
                 breakable: s.breakable.as_slice().into(),
                 align_groups: s.alignment.groups().into(),
+                rubies: s.rubies.as_slice().into(),
             })
         });
+        let para_bidi: Box<[BidiRun]> = if key.plaintext || s.collapsed_buf.is_empty() {
+            s.para_bidi.as_slice().into()
+        } else if !key.base_rtl && s.collapsed_buf.is_ascii() {
+            // Restore rebuilds the single level-0 run of ASCII left-to-right text.
+            Box::default()
+        } else {
+            s.para_bidi.as_slice().into()
+        };
+        let para_base: Box<[(u32, bool)]> = if key.plaintext {
+            s.para_base.as_slice().into()
+        } else {
+            Box::default()
+        };
         Box::new(ContentData {
             text: s.collapsed_buf.as_str().into(),
-            raw: s.raw.as_slice().into(),
             items: StoredItems::new(&s.items),
-            parts: s.parts_pool.as_slice().into(),
+            parts: StoredParts::new(&s.parts_pool),
             glyphs: StoredGlyphs::new(&s.shaped.glyphs),
-            para_bidi: s.para_bidi.as_slice().into(),
-            para_base: s.para_base.as_slice().into(),
+            para_bidi,
+            para_base,
             rare,
         })
     });
@@ -802,13 +1192,27 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         return;
     };
     s.collapsed_buf.push_str(&data.text);
-    s.raw.extend_from_slice(&data.raw);
     data.items.restore(&mut s.items);
-    s.parts_pool.extend_from_slice(&data.parts);
+    data.parts.restore(&mut s.parts_pool);
     data.glyphs.restore(&mut s.shaped.glyphs);
-    s.para_bidi.extend_from_slice(&data.para_bidi);
-    s.para_base.extend_from_slice(&data.para_base);
+    if data.para_bidi.is_empty() {
+        if !data.text.is_empty() {
+            s.para_bidi.push(BidiRun {
+                start: 0,
+                end: u32::try_from(data.text.len()).unwrap_or(u32::MAX),
+                level: 0,
+            });
+        }
+    } else {
+        s.para_bidi.extend_from_slice(&data.para_bidi);
+    }
+    if content.key.plaintext {
+        s.para_base.extend_from_slice(&data.para_base);
+    } else if !data.text.is_empty() {
+        s.para_base.push((0, content.key.base_rtl));
+    }
     if let Some(rare) = data.rare.as_deref() {
+        s.raw.extend_from_slice(&rare.raw);
         s.generated_texts.extend_from_slice(&rare.generated);
         s.text_pieces.extend_from_slice(&rare.pieces);
         s.source_offsets.extend_from_slice(&rare.source_offsets);
@@ -820,5 +1224,6 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         );
         s.breakable.extend_from_slice(&rare.breakable);
         s.alignment.restore(&rare.align_groups);
+        s.rubies.extend_from_slice(&rare.rubies);
     }
 }

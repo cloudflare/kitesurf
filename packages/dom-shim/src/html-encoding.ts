@@ -24,7 +24,11 @@ export interface DecodedHtmlBytes {
 }
 
 /** Uses a BOM, valid response charset, then a meta declaration; defaults to UTF-8. */
-export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): DecodedHtmlBytes {
+export function decodeHtmlBytes(
+  bytes: Uint8Array,
+  contentType: string,
+  fallbackEncoding?: string,
+): DecodedHtmlBytes {
   const decode = (label: string, body: Uint8Array) => {
     const decoder = new NativeTextDecoder(label);
     return { html: decoder.decode(body), charset: decoder.encoding };
@@ -50,8 +54,12 @@ export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): Decoded
   }
 
   const headerLabel = parseCharsetFromContentType(contentType);
+  const fallback =
+    fallbackEncoding === undefined ? "utf-8" : (getEncoding(fallbackEncoding) ?? "utf-8");
   const encoding =
-    (headerLabel === null ? null : getEncoding(headerLabel)) ?? sniffMetaEncoding(bytes) ?? "utf-8";
+    (headerLabel === null ? null : getEncoding(headerLabel)) ??
+    sniffMetaEncoding(bytes) ??
+    fallback;
   if (encoding === "replacement") {
     return { html: bytes.length === 0 ? "" : "\uFFFD", charset: encoding };
   }
@@ -112,19 +120,109 @@ function stylesheetEncoding(bytes: Uint8Array, contentType: string, environment:
   return fallback === "utf-16le" || fallback === "utf-16be" ? "utf-8" : fallback;
 }
 
+// Their content is text, so a tag in it does not count.
+const TEXT_ONLY_TAGS = new Set([
+  "iframe",
+  "noembed",
+  "noframes",
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+]);
+// The head goes on after these. Any other tag ends it.
+const HEAD_TAGS = new Set([
+  "base",
+  "link",
+  "meta",
+  "noscript",
+  "object",
+  "script",
+  "style",
+  "title",
+]);
+
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
-  const prefix = new NativeTextDecoder("latin1").decode(
-    bytes.subarray(0, META_CHARSET_SNIFF_BYTES),
-  );
-  for (const tag of prefix.matchAll(/<meta(?=[\s/])([^>]*)/gi)) {
-    const label = metaCharsetLabel(tag[1] ?? "");
-    const encoding = label === null ? null : getEncoding(label);
-    if (encoding === null) continue;
-    if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
-    if (encoding === "x-user-defined") return "windows-1252";
-    return encoding;
+  const latin1 = new NativeTextDecoder("latin1");
+  const start = latin1.decode(bytes.subarray(0, META_CHARSET_SNIFF_BYTES));
+  const found = declaredEncoding(start);
+  if (found !== undefined || bytes.length <= META_CHARSET_SNIFF_BYTES) return found ?? null;
+  return declaredEncoding(latin1.decode(bytes)) ?? null;
+}
+
+/**
+ * The encoding a meta tag of `text` declares, or null when none does. Tags count while the head
+ * goes on, and always in the first bytes. Undefined when `text` ends before that is settled.
+ */
+function declaredEncoding(text: string): string | null | undefined {
+  let inHead = true;
+  let at = 0;
+  while (true) {
+    const open = text.indexOf("<", at);
+    if (open < 0) return undefined;
+    if (!inHead && open >= META_CHARSET_SNIFF_BYTES) return null;
+    if (text.startsWith("<!--", open)) {
+      at = endOf(text, "-->", open + 2);
+      continue;
+    }
+    const tag = /<(\/?)([a-z][^\s/>]*)/iy;
+    tag.lastIndex = open;
+    const match = tag.exec(text);
+    if (match === null) {
+      at = /[!?/]/.test(text[open + 1] ?? "") ? endOf(text, ">", open) : open + 1;
+      continue;
+    }
+    const isClosing = match[1] === "/";
+    const name = (match[2] ?? "").toLowerCase();
+    const close = tagEnd(text, tag.lastIndex);
+    if (close >= text.length) return undefined;
+    if (!isClosing && name === "meta") {
+      const encoding = metaEncoding(text.slice(tag.lastIndex, close));
+      if (encoding !== null) return encoding;
+    }
+    const isRoot = !isClosing && (name === "html" || name === "head");
+    if (!isRoot && !HEAD_TAGS.has(name)) inHead = false;
+    at = close + 1;
+    if (!isClosing && TEXT_ONLY_TAGS.has(name)) {
+      const end = new RegExp(`</${name}(?=[\\s/>])`, "gi");
+      end.lastIndex = at;
+      at = end.exec(text)?.index ?? text.length;
+    }
   }
-  return null;
+}
+
+function endOf(text: string, mark: string, from: number): number {
+  const index = text.indexOf(mark, from);
+  return index < 0 ? text.length : index + mark.length;
+}
+
+// Labels are ASCII, so other characters cannot make one.
+function asciiReference(reference: string, digits: string): string {
+  const code = Number(digits.replace(/^x/i, "0x"));
+  return code < 0x80 ? String.fromCharCode(code) : reference;
+}
+
+function metaEncoding(attributes: string): string | null {
+  const label = metaCharsetLabel(attributes.replace(/&#(x[0-9a-f]+|[0-9]+);?/gi, asciiReference));
+  const encoding = label === null ? null : getEncoding(label);
+  if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
+  return encoding === "x-user-defined" ? "windows-1252" : encoding;
+}
+
+function tagEnd(text: string, from: number): number {
+  let quote = "";
+  for (let i = from; i < text.length; i++) {
+    const c = text[i] ?? "";
+    if (quote !== "") {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === ">") {
+      return i;
+    }
+  }
+  return text.length;
 }
 
 function metaCharsetLabel(attributes: string): string | null {

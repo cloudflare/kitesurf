@@ -38,6 +38,25 @@ pub(crate) fn is_skipped_by_parent(doc: &Document, node: NodeId) -> bool {
     })
 }
 
+/// Whether `node` or a flat-tree ancestor is an `auto` element whose contents are skipped now.
+pub(crate) fn is_auto_content_skipped(
+    doc: &Document,
+    node: NodeId,
+    layout: &wave_layout::LayoutEngine,
+) -> bool {
+    let mut current = Some(node);
+    for _ in 0..MAX_ANCESTOR_HOPS {
+        let Some(id) = current else {
+            return false;
+        };
+        if layout.is_auto_skipped(id) {
+            return true;
+        }
+        current = flat_parent(doc, id);
+    }
+    false
+}
+
 /// Whether `node`'s own computed style skips its contents.
 pub(crate) fn skips_own_contents(doc: &Document, node: NodeId) -> bool {
     doc.primary_styles(node)

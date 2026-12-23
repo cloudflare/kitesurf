@@ -231,15 +231,14 @@ impl<'a> Hints<'a> {
     }
 
     fn push_text_align(&self, css: &mut String, align: &str) {
-        // These also align block-level descendants, which the `-moz-` keywords do in Stylo.
         let aligns_blocks = matches!(
             self.name,
             "p" | "div" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "col" | "colgroup"
         );
         let value = match (align, aligns_blocks) {
-            ("left", true) => "-moz-left",
-            ("right", true) => "-moz-right",
-            ("center" | "middle", true) => "-moz-center",
+            ("left", true) => "-webkit-left",
+            ("right", true) => "-webkit-right",
+            ("center" | "middle", true) => "-webkit-center",
             ("left", false) => "left",
             ("right", false) => "right",
             ("center" | "middle", false) | ("absmiddle", true) => "center",

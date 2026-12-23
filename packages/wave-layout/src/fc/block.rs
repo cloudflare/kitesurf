@@ -19,8 +19,8 @@ use crate::geometry::{
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
-    OverflowMode, PositionKind, TextAlign,
+    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPct,
+    LengthPctAuto, OverflowMode, PositionKind, TextAlign,
 };
 use std::rc::Rc;
 
@@ -38,6 +38,17 @@ pub(crate) use inner::{
     ratio_inline_from_block, relative_offset, reproject_space, root_effective_mode_dir,
     solve_auto_margins,
 };
+
+/// How long the lines of a box on the other axis are. `room` is what its container has there.
+pub(crate) fn orthogonal_fit(ctx: &LayoutCtx<'_>, sizes: IntrinsicSizes, vertical: bool, room: Option<f32>, outer: f32) -> f32 {
+    let room = (room.unwrap_or_else(|| screen_extent(ctx, vertical)) - outer).max(0.0);
+    sizes.max_content.min(room).max(sizes.min_content).max(0.0)
+}
+
+fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
+    let screen = ctx.doc.map(|doc| doc.viewport());
+    screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width })
+}
 
 #[rustfmt::skip]
 mod inner {
@@ -280,6 +291,21 @@ mod inner {
         explicit_block_size(style, space, pb_block, mode).or(from_space)
     }
 
+    fn style_uses_room(style: &BoxStyle) -> bool {
+        let room = |value: LengthPctAuto| {
+            value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+        };
+        style.writing_mode.is_vertical()
+            || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+            || style.margin.iter().any(|value| value.has_percentage())
+            || room(style.width)
+            || room(style.min_width)
+            || room(style.max_width)
+            || room(style.height)
+            || room(style.min_height)
+            || room(style.max_height)
+    }
+
     /// Measure the content-box min-content and max-content inline sizes of a block.
     pub fn measure_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let boxes = ctx.boxes;
@@ -287,6 +313,11 @@ mod inner {
         let node_style = boxes.style_by_id(node.style_id);
         let mode = node_style.writing_mode;
         let dir = node_style.direction;
+        if style_uses_room(node_style)
+            || (space.quirks_mode && crate::fc::given_height::follows_container(node_style))
+        {
+            ctx.reads_room = true;
+        }
         let local_space;
         let space = if space.writing_mode != mode || space.direction != dir {
             local_space = reproject_space(space, mode, dir); &local_space
@@ -311,6 +342,13 @@ mod inner {
                 let Some(child_node) = boxes.get(child) else { continue };
                 let child_style = boxes.style_by_id(child_node.style_id);
                 if is_oof(child_style) { continue; }
+                if matches!(child_style.float, FloatSide::Left | FloatSide::Right)
+                    || child_style.writing_mode.is_vertical() != mode.is_vertical()
+                    || child_style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+                    || child_style.margin.iter().any(|value| value.has_percentage())
+                {
+                    ctx.reads_room = true;
+                }
                 let child_edges = resolve_edges(child_style, basis, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
                 let margin = child_edges.logical.margin;
@@ -452,7 +490,7 @@ mod inner {
         };
         let cb_dir = if is_root_box { box_dir } else { space.direction };
         // A margin that leaves the box moves it only along the block axis of its container.
-        let has_same_axis = is_root_box || space.writing_mode == mode;
+        let has_same_axis = is_root_box || space.cb_writing_mode == mode;
         let mut local_space;
         let space = if space.writing_mode != mode || space.direction != cb_dir {
             local_space = reproject_space(space, mode, cb_dir);
@@ -687,7 +725,7 @@ mod inner {
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
             scroll_end, reverse_x, reverse_y,
-            container_frag: fragment_id, cursor: 0.0, pending,
+            container_frag: fragment_id, cursor: 0.0, pending, column_start: 0.0, column_ended: false,
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
             quirk_pct_block: explicit_content.or(definite_basis(space, node.kind)).is_none(),
@@ -705,9 +743,11 @@ mod inner {
             skip_child: None,
             fieldset_content: if is_fieldset { crate::fc::fieldset::content_container(boxes, box_id) } else { None },
             fieldset_limit: max_h,
-            prev_border_bottom: None, prev_gap: 0.0,
+            prev_border_bottom: None, prev_gap: 0.0, moved_by_child: 0.0,
         };
-        let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, border[0], explicit_content, max_h));
+        let legend_border_block = if vertical { if mode.starts_right() { border[1] } else { border[3] } } else { border[0] };
+        let legend_inline_start = if vertical { border[0] + padding[0] } else { border[3] + padding[3] };
+        let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, legend_border_block, explicit_content, max_h, mode));
         let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
         let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_top_open, cleared_end, collapse_bottom_allowed, mut collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
@@ -716,7 +756,7 @@ mod inner {
         }
         let legend_inset = legend_layout.map_or(0.0, |legend| legend.inset);
         if let Some(legend) = legend_layout {
-            legend.place(ctx, border[0], border[3] + padding[3], content_inline, box_dir);
+            legend.place(ctx, legend_border_block, legend_inline_start, content_inline, box_dir, mode);
             ctx.fragments.append_child(fragment_id, legend.fragment);
             cursor += legend_inset;
             has_solid_child = true;
@@ -848,6 +888,15 @@ mod inner {
                 shift_children(ctx, fragment_id, delta, 0.0);
             }
         }
+        if let Some(legend) = legend_layout.filter(|_| vertical) {
+            if let Some(fragment) = ctx.fragments.get_mut(legend.fragment) {
+                fragment.border_rect.x = if mode.starts_right() {
+                    (border_block - fragment.border_rect.width).max(0.0)
+                } else {
+                    0.0
+                };
+            }
+        }
         let align_shift = if multicol_spec.is_some() {
             0.0
         } else {
@@ -948,13 +997,15 @@ mod inner {
         border_start: LogicalPoint,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
         mode: WritingMode, dir: Direction,
-        container_frag: FragmentId, cursor: f32, pending: MarginStrut,
+        container_frag: FragmentId, cursor: f32, pending: MarginStrut, column_start: f32, column_ended: bool,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         stretch_collapses: (bool, bool),
         quirk_pct_block: bool,
         pct_block_from_cell: bool,
         /// Margins already counted in `bfc_block_offset` while the top edge can still collapse.
         open_strut: MarginStrut,
+        /// How far the margins of the first in-flow child moved this block.
+        moved_by_child: f32,
         parent_margin_bottom: f32,
         bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
@@ -1044,16 +1095,18 @@ mod inner {
         }
 
         #[inline(never)]
-        fn lay_out_legend(&mut self, legend: BoxId, border_top: f32, explicit: Option<f32>, max_h: f32) -> Option<crate::fc::fieldset::Legend> {
+        fn lay_out_legend(&mut self, legend: BoxId, border_block: f32, explicit: Option<f32>, max_h: f32, mode: WritingMode) -> Option<crate::fc::fieldset::Legend> {
             let boxes = self.ctx.boxes;
             let mut space = self.child_space(boxes.style_by_id(boxes.get(legend)?.style_id));
             let available = self.span_inline.unwrap_or(self.content_inline);
             space.available.inline = available;
             space.pct_inline = Some(available);
             space.fixed_inline = Some(available);
-            let prepared = crate::fc::fieldset::prepare_legend(self.ctx, legend, &mut space, self.exclusions, available, border_top)?;
-            // The content starts below the legend and a set height includes both.
-            self.content_origin_y += prepared.inset;
+            let prepared = crate::fc::fieldset::prepare_legend(self.ctx, legend, &mut space, self.exclusions, available, border_block, mode)?;
+            // The content starts past the legend and a set size includes both.
+            let (dx, dy) = physical_shift(prepared.inset, mode);
+            self.content_origin_x += dx;
+            self.content_origin_y += dy;
             self.logical_padding.block_start += prepared.inset;
             self.fieldset_limit = max_h - prepared.inset;
             if let Some(height) = explicit {
@@ -1097,16 +1150,24 @@ mod inner {
         fn child_space(&self, child_style: &BoxStyle) -> ConstraintSpace {
             let mut space = self.space.clone();
             space.writing_mode = self.mode;
+            space.cb_writing_mode = self.mode;
             space.direction = self.dir;
             space.stretch_collapses = self.stretch_collapses;
             space.quirk_pct_block = self.quirk_pct_block;
             space.grown_box = None;
             space.pct_block_from_cell = self.pct_block_from_cell;
+            let holds_items = matches!(child_style.display, DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table);
+            space.replaced_block = space.replaced_block.filter(|_| self.pct_block_from_cell && !holds_items);
             space.orthogonal = false;
             space.ignore_preferred_inline = false;
             space.available.inline = self.content_inline;
             if self.mode.is_vertical() {
-                space.available.block = self.definite_content_block.unwrap_or(self.content_phys.width);
+                // An auto block size has no width yet: a child on the other axis fits the screen.
+                space.available.block = match self.definite_content_block {
+                    Some(block) => block,
+                    None if self.content_phys.width > 0.0 => self.content_phys.width,
+                    None => screen_extent(self.ctx, false),
+                };
             } else if let Some(block) = self.definite_content_block {
                 space.available.block = block;
             }
@@ -1357,10 +1418,25 @@ mod inner {
             has_lines && self.exclusions.settle(plan.top_strut.sum())
         }
 
+        /// Before a child that a forced break puts in a new column: the margins above stay in the
+        /// last column, and only the ones of the child count at the top of the new one.
+        fn start_forced_column(&mut self, child: BoxId) {
+            let is_first = self.cursor == 0.0 && self.pending.sum() == 0.0;
+            if self.span_inline.is_none() || self.collapse_top_open || is_first {
+                return;
+            }
+            let after = std::mem::take(&mut self.column_ended);
+            if after || crate::fc::multicol::starts_column(self.ctx.boxes, child) {
+                self.pending = MarginStrut::default();
+                self.column_start = self.bfc_block_offset + self.cursor;
+            }
+        }
+
         /// Resolve the constraints an in-flow child is laid out with. Kept out of the recursive
         /// frame, as is `place_in_flow`, so deep trees use less stack.
         #[inline(never)]
         fn plan_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind) -> InFlowPlan {
+            self.start_forced_column(child);
             let floats_before = self.exclusions.len();
             let edges = resolve_edges(style, self.content_inline, self.mode, self.dir);
             let margin_block_start = edges.logical.margin.block_start.unwrap_or(0.0);
@@ -1396,6 +1472,7 @@ mod inner {
             }
             space.fragmentainer_offset = self.bfc_block_offset + provisional_border_top;
             if let Some(block) = self.multicol_block {
+                space.fragmentainer_offset -= self.column_start;
                 space.fragmentainer_block_size = Some(block);
             }
             space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
@@ -1436,14 +1513,8 @@ mod inner {
                     space.bfc_container_inline = span;
                 }
             }
-            if self.ctx.boxes.has_ruby() && self.ctx.has_only_inline_children(child) {
-                let has_clearance = clears_open || provisional_border_top > provisional_top;
-                let predicted_top = if self.collapse_top_open && !avoid_floats && !has_clearance {
-                    0.0
-                } else {
-                    provisional_border_top
-                };
-                space.annotation_space = self.annotation_space_for(predicted_top, &edges);
+            if self.ctx.boxes.has_ruby() {
+                space.annotation_space = self.annotation_space_for(provisional_border_top, &edges, child_bfc);
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
@@ -1478,13 +1549,25 @@ mod inner {
             layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
         }
 
-        /// Empty space above a child's first line: the distance from its content top to the
-        /// previous sibling's border box bottom, or to this block's content top, plus that
-        /// sibling's last line gap.
-        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges) -> f32 {
-            let reference = self.prev_border_bottom.unwrap_or(0.0);
-            let inset = edges.logical.border.block_start + edges.logical.padding.block_start;
-            (border_top + inset - reference + self.prev_gap).max(0.0)
+        /// Empty space above a child's first line: its own padding, and the distance from its
+        /// border box to the previous sibling's, plus that sibling's last line gap. A border on
+        /// the child, or a formatting context of its own, leaves only the padding. A first child
+        /// adds the space above this block, unless a border or padding here lies between.
+        fn annotation_space_for(&self, border_top: f32, edges: &ResolvedEdges, child_bfc: bool) -> f32 {
+            let padding = edges.logical.padding.block_start;
+            if child_bfc || edges.logical.border.block_start > 0.0 { return padding; }
+            let before = match self.prev_border_bottom {
+                // Every block in a column keeps its annotations inside its own lines.
+                Some(_) if self.multicol_block.is_some() || self.span_inline.is_some() => 0.0,
+                Some(bottom) => border_top - bottom + self.prev_gap,
+                None if self.multicol_block.is_some() || self.span_inline.is_some() => 0.0,
+                None => {
+                    let edge = self.border_start.block + self.logical_padding.block_start;
+                    let above = if edge > 0.0 { 0.0 } else { self.space.annotation_space };
+                    border_top + self.moved_by_child + above
+                }
+            };
+            (before + padding).max(0.0)
         }
 
         #[inline(never)]
@@ -1616,8 +1699,9 @@ mod inner {
                 }
                 placed_border_top = band_y_bfc - self.bfc_block_offset;
                 let used_start = margin_logical.inline_start.unwrap_or(0.0);
-                if start.is_some() {
-                    inline_shift = local_start - used_start;
+                if let Some(specified) = start {
+                    // The band was found for the specified margins, not for an aligned one.
+                    inline_shift = local_start - specified;
                 } else if !self.exclusions.is_empty() {
                     let free = (local_end - local_start - child_inline).max(0.0);
                     inline_shift = local_start + if end.is_none() { free / 2.0 } else { free } - used_start;
@@ -1650,6 +1734,7 @@ mod inner {
                     // The child's margins moved this block, so later floats use its final offset.
                     self.exclusions.settle(closed_strut.sum());
                     self.bfc_block_offset += top_shift;
+                    self.moved_by_child = top_shift;
                     self.open_strut = MarginStrut::default();
                     if !avoid_floats {
                         placed_border_top = 0.0;
@@ -1660,7 +1745,7 @@ mod inner {
             }
             placed_border_top += self.marker_push(fragment, child_block, self_collapsing);
             if self.ctx.boxes.has_ruby() && self.exclusions.len() == *floats_before && self.ctx.has_only_inline_children(child) {
-                let wanted = self.annotation_space_for(placed_border_top, edges);
+                let wanted = self.annotation_space_for(placed_border_top, edges, child_bfc);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
                     self.ctx.take_back(mark);
                     (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
@@ -1677,7 +1762,7 @@ mod inner {
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
             if !self.ctx.is_linked(fragment) { self.ctx.fragments.append_child(self.container_frag, fragment); }
-            if self.ctx.boxes.has_ruby() {
+            if self.ctx.boxes.has_ruby() && !self_collapsing {
                 self.prev_border_bottom = Some(placed_border_top + child_block.max(0.0));
                 self.prev_gap = self.ctx.fragments.inline_bottom_gap(fragment).unwrap_or(0.0);
             }
@@ -1705,6 +1790,7 @@ mod inner {
                     self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 }
             }
+            self.column_ended |= style.break_after.is_forced_in_columns();
             if style.position == PositionKind::Sticky && !self.ctx.is_kept(fragment) {
                 let cb_rect = container_padding_rect(self.ctx, self.container_frag);
                 let scroll = self.ctx.scroll_container_fragment(child);
@@ -1810,7 +1896,11 @@ mod inner {
 
     pub(crate) fn measure_orthogonal_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle, space: &ConstraintSpace) -> f32 {
         let intrinsic = ctx.measure_intrinsic(box_id, space);
-        let inline = intrinsic.max_content.max(intrinsic.min_content).max(0.0);
+        let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
+        let edges = resolve_edges(style, basis, style.writing_mode, style.direction);
+        let margin = edges.logical.margin;
+        let outer = logical_inline_extent(&edges) + margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
+        let inline = orthogonal_fit(ctx, intrinsic, style.writing_mode.is_vertical(), space.pct_inline, outer);
         let mut cs = space.clone();
         cs.writing_mode = style.writing_mode;
         cs.direction = style.direction;

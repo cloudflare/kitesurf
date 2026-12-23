@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 03:26:33 +0000
+Subject: [PATCH] Parse text-spacing-trim
+
+Add the text-spacing-trim longhand of CSS Text 4 with the keywords normal, space-all, space-first and trim-start. Layout reads it to decide whether full-width punctuation loses its blank half beside other punctuation.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/data.py        |  1 +
+ properties/longhands.toml |  9 +++++++++
+ values/computed/mod.rs    |  4 ++--
+ values/computed/text.rs   |  4 ++--
+ values/specified/mod.rs   |  2 +-
+ values/specified/text.rs  | 29 +++++++++++++++++++++++++++++
+ 6 files changed, 44 insertions(+), 5 deletions(-)
+
+diff --git a/properties/data.py b/properties/data.py
+index 634d40d..ae1f6ef 100644
+--- a/properties/data.py
++++ b/properties/data.py
+@@ -587,6 +587,7 @@ class Longhand(Property):
+                 "ListStylePosition",
+                 "TextWrapStyle",
+                 "TextWrapMode",
++                "TextSpacingTrim",
+                 "TextAlignAll",
+                 "TextGroupAlign",
+                 "ReadingFlow",
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index 8c85293..9219723 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -4161,6 +4161,15 @@ affects = "layout"
+ type = "TextWrapStyle"
+ initial = "computed::TextWrapStyle::Auto"
+
++[text-spacing-trim]
++struct = "inherited_text"
++spec = "https://drafts.csswg.org/css-text-4/#text-spacing-trim"
++animation_type = "discrete"
++affects = "layout"
++servo_restyle_damage = "rebuild_box"
++type = "TextSpacingTrim"
++initial = "computed::TextSpacingTrim::Normal"
++
+ [text-align-all]
+ struct = "inherited_text"
+ spec = "https://drafts.csswg.org/css-text-4/#text-align-all-property"
+diff --git a/values/computed/mod.rs b/values/computed/mod.rs
+index eddcf8f..f726359 100644
+--- a/values/computed/mod.rs
++++ b/values/computed/mod.rs
+@@ -122,8 +122,8 @@ pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
+ pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
+ pub use self::text::{
+     HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, RubyOverhang, TextCombineUpright,
+-    TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextWrapMode, TextWrapStyle,
+-    UnicodeBidi, WhiteSpaceCollapse,
++    TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust, TextSpacingTrim,
++    TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse,
+ };
+ pub use self::text::{InitialLetter, LetterSpacing, LineBreak, TextIndent};
+ pub use self::text::{OverflowWrap, RubyPosition, TextOverflow, WordBreak, WordSpacing};
+diff --git a/values/computed/text.rs b/values/computed/text.rs
+index cf4968e..3a50ab1 100644
+--- a/values/computed/text.rs
++++ b/values/computed/text.rs
+@@ -29,8 +29,8 @@ pub use crate::values::specified::text::{
+     RubyOverhang, RubyPosition, TextAlignAll, TextAlignLast, TextAutospace, TextBoxEdge,
+     TextBoxTrim, TextCombineUpright, TextDecorationLine, TextDecorationSkipInk,
+     TextDecorationStyle, TextEmphasisPosition, TextGroupAlign, TextJustify, TextOverflow,
+-    TextRendering, TextSecurity, TextSizeAdjust, TextTransform, TextUnderlinePosition,
+-    TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse, WordBreak,
++    TextRendering, TextSecurity, TextSizeAdjust, TextSpacingTrim, TextTransform,
++    TextUnderlinePosition, TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse, WordBreak,
+ };
+
+ /// A computed value for the `initial-letter` property.
+diff --git a/values/specified/mod.rs b/values/specified/mod.rs
+index 9f60796..bac7f47 100644
+--- a/values/specified/mod.rs
++++ b/values/specified/mod.rs
+@@ -118,7 +118,7 @@ pub use self::table::{BorderCollapse, EmptyCells, TableLayout};
+ pub use self::text::{
+     HyphenateCharacter, HyphenateLimitChars, Hyphens, RubyAlign, RubyOverhang, RubyPosition,
+     TextCombineUpright, TextDecorationStyle, TextRendering, TextSecurity, TextSizeAdjust,
+-    TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse,
++    TextSpacingTrim, TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse,
+ };
+ pub use self::text::{InitialLetter, LetterSpacing, LineBreak, TextAlign, TextIndent};
+ pub use self::text::{OverflowWrap, TextEmphasisPosition, TextEmphasisStyle, WordBreak};
+diff --git a/values/specified/text.rs b/values/specified/text.rs
+index ba3726d..bbe2210 100644
+--- a/values/specified/text.rs
++++ b/values/specified/text.rs
+@@ -1900,6 +1900,35 @@ pub enum TextWrapStyle {
+     Pretty,
+ }
+
++/// https://drafts.csswg.org/css-text-4/#propdef-text-spacing-trim
++#[allow(missing_docs)]
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Deserialize,
++    Eq,
++    FromPrimitive,
++    Hash,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    Serialize,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
++pub enum TextSpacingTrim {
++    Normal,
++    SpaceAll,
++    SpaceFirst,
++    TrimStart,
++}
++
+ /// https://drafts.csswg.org/css-writing-modes/#propdef-unicode-bidi
+ #[allow(missing_docs)]
+ #[derive(

@@ -121,6 +121,20 @@ export function setInlineHandlerGate(gate: ((name: string) => boolean) | null): 
   inlineHandlerGate = gate;
 }
 
+/**
+ * Compiles the handler that an element's attribute names, unless a script set the property: also
+ * after `el.onload = null` the attribute is still there, and must not come back.
+ */
+function installHandlerOfAttribute(
+  element: { tagName?: unknown; getAttribute(name: string): string | null },
+  type: string,
+): void {
+  const slots = Reflect.get(element, idlHandlerSym);
+  if (isObjectLike(slots) && type in slots) return;
+  const source = element.getAttribute("on" + type);
+  if (source) installAttrEventHandler(element, "on" + type, source);
+}
+
 function installAttrEventHandler(
   element: { tagName?: unknown },
   name: string,
@@ -264,4 +278,9 @@ function installIdlHandlersOn(
   Object.defineProperties(proto, descs);
 }
 
-export { idlEventHandlerNameSet, installAttrEventHandler, installIdlHandlersOn };
+export {
+  idlEventHandlerNameSet,
+  installAttrEventHandler,
+  installHandlerOfAttribute,
+  installIdlHandlersOn,
+};

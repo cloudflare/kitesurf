@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 06:22:58 +0000
+Subject: [PATCH] Fold the case of foreign tag names in fast queries
+
+A query whose last part is a tag compares names directly. It did not find a
+linearGradient under the lower case spelling, which the matcher accepts.
+---
+ dom_apis.rs | 19 ++++++++-----------
+ 1 file changed, 8 insertions(+), 11 deletions(-)
+
+diff --git a/dom_apis.rs b/dom_apis.rs
+index 52ec9bf..2562835 100644
+--- a/dom_apis.rs
++++ b/dom_apis.rs
+@@ -25,6 +25,7 @@ use selectors::parser::{Combinator, Component, LocalName};
+ use selectors::subtree_filter::hash_for_subtree_filter;
+ use selectors::{Element, OpaqueElement, SelectorList};
+ use smallvec::SmallVec;
++use std::borrow::Borrow;
+
+ /// <https://dom.spec.whatwg.org/#dom-element-matches>
+ pub fn element_matches<E>(
+@@ -488,14 +489,10 @@ where
+                 {
+                     return Operation::RejectSkippingChildren;
+                 }
+-                Operation::from(
+-                    *element.local_name()
+-                        == ***matching::select_name(
+-                            element,
+-                            &local_name.name,
+-                            &local_name.lower_name,
+-                        ),
+-                )
++                Operation::from(element.has_local_name(
++                    matching::select_name(element, &local_name.name, &local_name.lower_name)
++                        .borrow(),
++                ))
+             })
+         },
+         Component::AttributeInNoNamespaceExists {
+@@ -801,9 +798,9 @@ where
+                 {
+                     return Operation::RejectSkippingChildren;
+                 }
+-                if *element.local_name()
+-                    != ***matching::select_name(element, &local_name.name, &local_name.lower_name)
+-                {
++                let name =
++                    matching::select_name(element, &local_name.name, &local_name.lower_name);
++                if !element.has_local_name(name.borrow()) {
+                     return Operation::Reject;
+                 }
+                 Operation::from(matching::matches_selector_list(

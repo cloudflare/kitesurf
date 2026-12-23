@@ -36,7 +36,7 @@ pub use moves::{Caret, Step, Unit, Way};
 pub use paragraphs::FieldLine;
 use paragraphs::{Paragraphs, Shaper};
 
-const PASSWORD_LETTER: char = '*';
+const PASSWORD_LETTER: char = '\u{2022}';
 
 /// How much of its own height a textarea goes on by for a page key. The rest still shows where the
 /// caret was.
@@ -399,7 +399,8 @@ impl FieldText {
         read(doc, node, |content| {
             if content.is_password {
                 let readable = content.readable(content.value);
-                readable.chars().take(offset).map(char::len_utf16).sum()
+                let letters = offset / PASSWORD_LETTER.len_utf8();
+                readable.chars().take(letters).map(char::len_utf16).sum()
             } else {
                 utf8_to_utf16_offset(self.value.text(), offset)
             }
@@ -460,7 +461,10 @@ impl LayoutEngine {
         let edges = self.round_backup.unrounded_edges(id);
         let border = edges.map_or_else(|| fragment.border(&self.fragments), |edges| edges.0);
         let shown = fragment.border_rect;
-        let rect = self.round_backup.unrounded_rect(id).unwrap_or(shown);
+        let rect = self
+            .round_backup
+            .unrounded_rect(&self.fragments, id)
+            .unwrap_or(shown);
         let size = PhysicalSize {
             width: rect.width,
             height: rect.height,

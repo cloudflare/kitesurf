@@ -6,7 +6,7 @@
 
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
-use crate::fc::block::{intrinsic_block_basis, solve_auto_margins};
+use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins};
 use crate::fc::probe::Trial;
 use crate::fc::LayoutCtx;
 use crate::fragment::FragmentInit;
@@ -50,7 +50,7 @@ pub(crate) struct Tried {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Line {
     pub(crate) start: usize, pub(crate) end: usize, pub(crate) cross: f32, pub(crate) origin: f32, pub(crate) baseline: f32, pub(crate) has_baseline: bool,
-    pub(crate) last_baseline: f32, pub(crate) has_last_baseline: bool, pub(crate) main_size: f32,
+    pub(crate) last_baseline: f32, pub(crate) has_last_baseline: bool, pub(crate) main_size: f32, pub(crate) max_cross: f32,
 }
 
 /// Reusable per-container flex scratch buffers pooled on [`LayoutCtx`].
@@ -293,7 +293,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         effective_style = { let mut own = style.clone(); own.writing_mode = mode; own.direction = dir; own };
         &effective_style
     } else { style };
-    let mut local_space;
+    let local_space;
     let space = if space.writing_mode != mode || space.direction != dir {
         local_space = super::block::reproject_space(space, mode, dir);
         &local_space
@@ -531,6 +531,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 last_descent = last_descent.max(total - base);
             }
         }
+        line.max_cross = outer;
         let mut line_cross = outer;
         if has_baseline { line_cross = line_cross.max(baseline + descent); }
         if has_last_baseline { line_cross = line_cross.max(last_baseline + last_descent); }
@@ -630,6 +631,18 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let (line_base, item_base, has_base) = match align {
                 AlignValue::Baseline if is_row => (line.baseline, item.baseline, line.has_baseline),
                 AlignValue::LastBaseline if is_row => (line.last_baseline, item.last_baseline, line.has_last_baseline),
+                AlignValue::Baseline | AlignValue::LastBaseline => {
+                    let outer = item.border_cross + margin_sum(item.cross_margin);
+                    let widest = line.cross - line.max_cross;
+                    let rtl = (dir == Direction::Rtl) != cross_reverse;
+                    let offset = match (align == AlignValue::LastBaseline, rtl) {
+                        (false, false) => 0.0,
+                        (false, true) => line.max_cross - outer,
+                        (true, false) => widest,
+                        (true, true) => line.cross - outer,
+                    };
+                    (offset, 0.0, true)
+                }
                 _ => (0.0, 0.0, false),
             };
             let local = if auto_cross > 0 { 0.0 } else {
@@ -796,7 +809,11 @@ pub(crate) mod helpers {
         }
         let (ortho, ortho_main, ortho_cross) = if orthogonal {
             let sizes = ctx.measure_intrinsic(child, &measure);
-            let inline_size = sizes.max_content.max(sizes.min_content).max(0.0);
+            let inline_phys = if style.writing_mode.is_vertical() { (0usize, 2usize) } else { (3usize, 1usize) };
+            let outer = pad[inline_phys.0] + pad[inline_phys.1] + border[inline_phys.0] + border[inline_phys.1]
+                + margin_phys[inline_phys.0].unwrap_or(0.0) + margin_phys[inline_phys.1].unwrap_or(0.0);
+            let room = if cfg.is_row { cross_basis } else { main_basis };
+            let inline_size = orthogonal_fit(ctx, sizes, style.writing_mode.is_vertical(), room, outer);
             let size = probe_orthogonal_size(ctx, child, cfg, inline_size);
             let main_axis_is_inline = cfg.is_row != mode.is_vertical();
             let (main, cross) = if main_axis_is_inline { (size.width, size.height) } else { (size.height, size.width) };
@@ -814,7 +831,12 @@ pub(crate) mod helpers {
             let mut content_space = measure.clone();
             content_space.ignore_preferred_inline = true;
             let intrinsic_min = if ortho { ortho_main.max(0.0) } else if has_content {
-                if node.kind == BoxKind::Replaced && pct_main && boxes.meta_of(node).is_form_control {
+                if node.kind == BoxKind::Replaced && pct_main && !boxes.meta_of(node).is_form_control {
+                    // A cyclic percentage leaves the content size suggestion at the natural size.
+                    let size = crate::fc::replaced_oof::natural_size_in(style, boxes.meta_of(node), &content_space);
+                    let main = if mode.is_vertical() { size.height } else { size.width };
+                    (main - main_pb).max(0.0)
+                } else if node.kind == BoxKind::Replaced && pct_main && boxes.meta_of(node).is_form_control {
                     content_space.pct_inline = None;
                     content_space.fixed_inline = None;
                     ctx.measure_intrinsic(child, &content_space).min_content.max(0.0)
@@ -1488,7 +1510,12 @@ pub(crate) mod helpers {
         let free_main = main_size - (main_border + main_m[0] + main_m[1]);
         let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
         let main_ctx = AxisCtx { is_inline: cfg.is_row, reverse: cfg.main_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
-        let (justify_offset, _) = justify((style.justify_content, style.justify_content_safe()), free_main, 1, main_ctx);
+        // Space around the only item centres it, also where it has no room.
+        let main_align = match style.justify_content {
+            AlignValue::SpaceAround | AlignValue::SpaceEvenly => AlignValue::Center,
+            other => other,
+        };
+        let (justify_offset, _) = justify((main_align, style.justify_content_safe()), free_main, 1, main_ctx);
         let cross_ctx = AxisCtx { is_inline: !cfg.is_row, reverse: cfg.cross_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
         let cross_offset = align_offset((align, aligns_safely(s, style)), free_cross, 0.0, 0.0, 0.0, false, cross_ctx);
         let main_coord = justify_offset;

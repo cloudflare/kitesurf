@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 02:15:40 +0000
+Subject: [PATCH] Let ruby-position apply to a first line
+
+---
+ properties/data.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/properties/data.py b/properties/data.py
+index 4adbd7b..634d40d 100644
+--- a/properties/data.py
++++ b/properties/data.py
+@@ -1282,6 +1282,7 @@ class PropertyRestrictions:
+                 "background-blend-mode",
+                 # Not yet in css-text spec, but coming
+                 "text-autospace-size",
++                "ruby-position",
+             ]
+             + PropertyRestrictions.spec(data, "css-fonts")
+             + PropertyRestrictions.spec(data, "css-backgrounds")

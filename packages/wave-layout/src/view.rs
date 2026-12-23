@@ -5,7 +5,8 @@
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
-use crate::box_tree::BoxTree;
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::style_extract::BoxStyle;
 use crate::fragment::{DetailedGridInfo, FragmentGlyph, FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, ScrollState};
@@ -285,6 +286,19 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn box_id(self, piece: Piece) -> Option<BoxId> {
         Some(self.fragments.get(piece.0)?.box_id)
+    }
+
+    #[inline]
+    pub fn box_kind(self, piece: Piece) -> Option<BoxKind> {
+        let fragment = self.fragments.get(piece.0)?;
+        Some(self.boxes.get(fragment.box_id)?.kind)
+    }
+
+    #[inline]
+    pub fn box_style(self, piece: Piece) -> Option<&'a BoxStyle> {
+        let fragment = self.fragments.get(piece.0)?;
+        let node = self.boxes.get(fragment.box_id)?;
+        Some(self.boxes.style_by_id(node.style_id))
     }
 
     #[inline]

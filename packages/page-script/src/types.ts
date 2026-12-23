@@ -140,6 +140,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   Headers: typeof Headers;
   URL: typeof URL;
   AbortController: typeof AbortController;
+  AbortSignal: typeof AbortSignal;
   origin: string;
   // workerd's until globals.ts swaps in its writable shim; both have these.
   performance: Pick<Performance, "now" | "timeOrigin">;

@@ -21,6 +21,7 @@ fn is_out_of_flow(style: &BoxStyle) -> bool {
 
 impl Builder<'_> {
     /// The first `<legend>` child of the fieldset `node` that is in flow.
+    #[inline(never)]
     pub(super) fn rendered_legend(&mut self, node: NodeId, el: &ElementData) -> Option<NodeId> {
         if !el.ns.is_html() || &*el.local_name != "fieldset" {
             return None;
@@ -41,6 +42,7 @@ impl Builder<'_> {
     }
 
     /// A fieldset is no table, whatever its `display` says.
+    #[inline(never)]
     pub(super) fn fieldset_style(&mut self, el: &ElementData, base: StyleId) -> StyleId {
         let display = match self.tree.style_by_id(base).display {
             DisplayMode::Table => DisplayMode::FlowRoot,
@@ -54,6 +56,7 @@ impl Builder<'_> {
     }
 
     /// The style of a rendered legend, which is always block-level.
+    #[inline(never)]
     pub(super) fn legend_style(&mut self, base: StyleId) -> StyleId {
         let display = match self.tree.style_by_id(base).display {
             DisplayMode::Inline | DisplayMode::InlineBlock => DisplayMode::Block,
@@ -90,6 +93,7 @@ impl Builder<'_> {
     }
 
     /// Style and kind of the box around the legend and the content of a flex or grid fieldset.
+    #[inline(never)]
     pub(super) fn fieldset_frame(&mut self, base: StyleId) -> (StyleId, BoxKind) {
         let mut frame = self.tree.style_by_id(base).clone();
         let kind = match frame.display {
@@ -106,6 +110,7 @@ impl Builder<'_> {
 
     /// Move the boxes on the stack from `mark` into an anonymous container of `kind`, all but
     /// the legend, which stays before it.
+    #[inline(never)]
     pub(super) fn wrap_fieldset_content(
         &mut self,
         legend: Option<NodeId>,

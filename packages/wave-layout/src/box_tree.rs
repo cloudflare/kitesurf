@@ -74,8 +74,11 @@ impl BoxKind {
     pub const fn from_display(display: DisplayMode) -> Option<Self> {
         match display {
             DisplayMode::None | DisplayMode::Contents => None,
-            DisplayMode::Block | DisplayMode::ListItem | DisplayMode::FlowRoot => Some(Self::Block),
-            DisplayMode::Inline => Some(Self::Inline),
+            DisplayMode::Block
+            | DisplayMode::ListItem
+            | DisplayMode::FlowRoot
+            | DisplayMode::BlockRuby => Some(Self::Block),
+            DisplayMode::Inline | DisplayMode::Ruby => Some(Self::Inline),
             DisplayMode::InlineBlock => Some(Self::InlineBlock),
             DisplayMode::Flex | DisplayMode::InlineFlex => Some(Self::Flex),
             DisplayMode::Grid | DisplayMode::InlineGrid => Some(Self::Grid),
@@ -88,7 +91,6 @@ impl BoxKind {
             DisplayMode::TableCaption => Some(Self::TableCaption),
             DisplayMode::TableColumn => Some(Self::TableColumn),
             DisplayMode::TableColumnGroup => Some(Self::TableColumnGroup),
-            DisplayMode::Ruby | DisplayMode::BlockRuby => Some(Self::Ruby),
             DisplayMode::RubyBase
             | DisplayMode::RubyBaseContainer
             | DisplayMode::RubyText
@@ -303,6 +305,12 @@ pub struct BoxTree {
     /// Boxes with a natural size that follows the state of their control. Every layout compares
     /// it, and most pages have few of them.
     form_controls: Vec<BoxId>,
+    /// Elements whose computed `content-visibility` is `auto`.
+    auto_nodes: FxHashSet<NodeId>,
+    /// The `auto` elements whose contents the current box styles skip.
+    auto_skipped: FxHashSet<NodeId>,
+    /// Last rendered content size of the `auto` elements that were rendered.
+    auto_sizes: FxHashMap<NodeId, (f32, f32)>,
     counters: splice::CounterUse,
     dropped: usize,
     root: Option<BoxId>,
@@ -329,9 +337,60 @@ impl BoxTree {
         self.split_nodes.clear();
         self.has_ruby = false;
         self.form_controls.clear();
+        self.auto_nodes.clear();
+        self.auto_skipped.clear();
+        self.auto_sizes.clear();
         self.counters = splice::CounterUse::default();
         self.dropped = 0;
         self.root = None;
+    }
+
+    /// Record an element whose computed `content-visibility` is `auto`.
+    #[inline]
+    pub(crate) fn record_auto_node(&mut self, node: NodeId) {
+        self.auto_nodes.insert(node);
+    }
+
+    /// The elements whose computed `content-visibility` is `auto`.
+    #[inline]
+    pub fn auto_nodes(&self) -> &FxHashSet<NodeId> {
+        &self.auto_nodes
+    }
+
+    /// Set the `auto` elements whose contents the box styles skip.
+    #[inline]
+    pub(crate) fn set_auto_skipped(&mut self, skipped: FxHashSet<NodeId>) {
+        self.auto_skipped = skipped;
+    }
+
+    /// The `auto` elements whose contents the current box styles skip.
+    #[inline]
+    pub fn auto_skipped(&self) -> &FxHashSet<NodeId> {
+        &self.auto_skipped
+    }
+
+    /// Whether the box of `node` skips its contents while it is off screen.
+    #[inline]
+    pub(crate) fn skips_auto(&self, node: NodeId) -> bool {
+        self.auto_skipped.contains(&node)
+    }
+
+    /// The last rendered content size of an `auto` element.
+    #[inline]
+    pub(crate) fn auto_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.auto_sizes.get(&node).copied()
+    }
+
+    /// Set the remembered sizes that the next box styles may use.
+    #[inline]
+    pub(crate) fn set_auto_sizes(&mut self, sizes: FxHashMap<NodeId, (f32, f32)>) {
+        self.auto_sizes = sizes;
+    }
+
+    /// Remember the content size of one rendered `auto` element.
+    #[inline]
+    pub(crate) fn set_auto_size(&mut self, node: NodeId, size: (f32, f32)) {
+        self.auto_sizes.insert(node, size);
     }
 
     /// Look up or insert a [`StyleId`] keyed by a Stylo `ComputedValues` pointer.
@@ -490,9 +549,10 @@ impl BoxTree {
     /// Allocate a detached box and return its id.
     #[inline]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
-        if node.kind == BoxKind::Ruby {
-            self.has_ruby = true;
-        }
+        let display = self.styles.get(node.style_id).map(|style| style.display);
+        self.has_ruby |= display.is_some_and(|display| {
+            display.is_ruby_part() || display == DisplayMode::BlockRuby
+        });
         let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
         let idx = self.boxes.alloc(node);
         let id = BoxId::from_index(idx).expect("box arena index must fit in BoxId");
@@ -523,7 +583,7 @@ impl BoxTree {
         }
     }
 
-    /// Whether any box in the tree is a ruby container.
+    /// Whether any box in the tree is a ruby container or a part of one.
     #[inline]
     pub fn has_ruby(&self) -> bool {
         self.has_ruby

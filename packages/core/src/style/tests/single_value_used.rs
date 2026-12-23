@@ -92,6 +92,22 @@ fn single_value_matches_bulk_for_used_value_longhands() {
 }
 
 #[test]
+fn a_grid_items_percentage_width_resolves_against_its_area() {
+    let html = "<!DOCTYPE html><style>body{margin:0}\
+        .g{display:inline-grid;grid-template-columns:auto;width:200px;justify-content:start}\
+        img{width:100%}</style>\
+        <div class=g id=g><img id=img src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'/>\"></div>";
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let img = crate::test_support::query_selector_id(&dom, "#img");
+    assert_eq!(
+        dom.computed_style_value(img, "width").as_deref(),
+        Some("50px"),
+    );
+}
+
+#[test]
 fn auto_margins_resolve_to_used_pixels() {
     let dom = DomHandle::new(PAGE, "https://example.com/");
     dom.set_viewport(800, 600);
