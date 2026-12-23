@@ -26,8 +26,6 @@ const WORD_BYTES: usize = 8;
 const SIMD_THRESHOLD: usize = 32;
 const REPLACEMENT: u16 = 0xFFFD;
 const MAX_STRING_UNITS: u64 = crate::string::MAX_STRING_UNITS as u64;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-const SIMD_BYTES: usize = 16;
 
 pub const fn is_whitespace(unit: u16) -> bool {
     matches!(
@@ -36,10 +34,10 @@ pub const fn is_whitespace(unit: u16) -> bool {
             | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF
     )
 }
-const fn is_lead(unit: u16) -> bool {
+pub(crate) const fn is_lead(unit: u16) -> bool {
     unit & 0xFC00 == 0xD800
 }
-const fn is_trail(unit: u16) -> bool {
+pub(crate) const fn is_trail(unit: u16) -> bool {
     unit & 0xFC00 == 0xDC00
 }
 fn load_u64(chunk: &[u8]) -> u64 {
@@ -54,12 +52,9 @@ fn eq_mask(word: u64, byte: u8) -> u64 {
 fn ge_mask(word: u64, byte: u8) -> u64 {
     (word | HIGH_BITS).wrapping_sub(u64::from(byte) * ONES) & HIGH_BITS
 }
-fn le_mask(word: u64, byte: u8) -> u64 {
-    HIGH_BITS & !ge_mask(word, byte.saturating_add(1))
-}
 fn case_mask(word: u64, to_upper: bool) -> u64 {
     let (low, high) = if to_upper { (b'a', b'z') } else { (b'A', b'Z') };
-    ge_mask(word, low) & le_mask(word, high)
+    ge_mask(word, low) & HIGH_BITS & !ge_mask(word, high.saturating_add(1))
 }
 fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let mut offset = 0usize;
@@ -87,67 +82,17 @@ fn rfind_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     }
     haystack[..end].iter().rposition(|&b| b == needle)
 }
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn load_v128(chunk: &[u8]) -> Option<core::arch::wasm32::v128> {
-    let lane = <&[u8; SIMD_BYTES]>::try_from(chunk).ok()?;
-    let lo = u64::from_le_bytes(lane[..8].try_into().ok()?);
-    let hi = u64::from_le_bytes(lane[8..].try_into().ok()?);
-    Some(core::arch::wasm32::u64x2(lo, hi))
-}
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_byte_simd(haystack: &[u8], needle: u8) -> Option<usize> {
-    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat};
-    let target = i8x16_splat(needle as i8);
-    let mut offset = 0usize;
-    for chunk in haystack.chunks_exact(SIMD_BYTES) {
-        let Some(vector) = load_v128(chunk) else {
-            break;
-        };
-        let mask = i8x16_bitmask(i8x16_eq(vector, target));
-        if mask != 0 {
-            return Some(offset + mask.trailing_zeros() as usize);
-        }
-        offset += SIMD_BYTES;
-    }
-    haystack[offset..]
-        .iter()
-        .position(|&b| b == needle)
-        .map(|rel| offset + rel)
-}
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn rfind_byte_simd(haystack: &[u8], needle: u8) -> Option<usize> {
-    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat};
-    let target = i8x16_splat(needle as i8);
-    let mut end = haystack.len();
-    while end >= SIMD_BYTES {
-        let Some(vector) = load_v128(&haystack[end - SIMD_BYTES..end]) else {
-            break;
-        };
-        let mask = i8x16_bitmask(i8x16_eq(vector, target));
-        if mask != 0 {
-            return Some(end - SIMD_BYTES + u32::from(mask).ilog2() as usize);
-        }
-        end -= SIMD_BYTES;
-    }
-    haystack[..end].iter().rposition(|&b| b == needle)
-}
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     if haystack.len() < SIMD_THRESHOLD {
         return find_byte_swar(haystack, needle);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    return find_byte_simd(haystack, needle);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    return memchr::memchr(needle, haystack);
+    memchr::memchr(needle, haystack)
 }
 pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     if haystack.len() < SIMD_THRESHOLD {
         return rfind_byte_swar(haystack, needle);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    return rfind_byte_simd(haystack, needle);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    return memchr::memrchr(needle, haystack);
+    memchr::memrchr(needle, haystack)
 }
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
@@ -177,16 +122,33 @@ fn rfind_units(hay: &[u16], needle: &[u16]) -> Option<usize> {
         _ => hay.windows(needle.len()).rposition(|w| w == needle),
     }
 }
-fn pair_op<T>(
+fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
+    match heap.strings.read_pair(hay, needle) {
+        (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
+        (hay, pat) => {
+            let (hay, pat) = (hay.units(), pat.units());
+            hay[start..start + pat.len()] == pat[..]
+        }
+    }
+}
+fn find_pair(
     heap: &mut Heap,
-    left: StringId,
-    right: StringId,
-    on_bytes: impl FnOnce(&[u8], &[u8]) -> T,
-    on_units: impl FnOnce(&[u16], &[u16]) -> T,
-) -> T {
-    match heap.strings.read_pair(left, right) {
-        (Text::Latin1(a), Text::Latin1(b)) => on_bytes(a, b),
-        (a, b) => on_units(&a.units(), &b.units()),
+    hay: StringId,
+    needle: StringId,
+    start: usize,
+    end: usize,
+    backward: bool,
+) -> Option<usize> {
+    match heap.strings.read_pair(hay, needle) {
+        (Text::Latin1(hay), Text::Latin1(pat)) => {
+            let find: Find<u8> = if backward { rfind_bytes } else { find_bytes };
+            find(&hay[start..end], pat).map(|at| at + start)
+        }
+        (hay, pat) => {
+            let (hay, pat) = (hay.units(), pat.units());
+            let find: Find<u16> = if backward { rfind_units } else { find_units };
+            find(&hay[start..end], &pat).map(|at| at + start)
+        }
     }
 }
 fn dec(units: &[u16], index: usize) -> (Option<char>, usize) {
@@ -214,11 +176,10 @@ fn is_cased_context(units: &[u16], index: usize, forward: bool) -> bool {
             prev(units, at)
         };
         let Some(ch) = scalar else { return false };
-        if ignorable.contains(ch) {
-            at = next
-        } else {
+        if !ignorable.contains(ch) {
             return cased.contains(ch);
         }
+        at = next;
     }
     false
 }
@@ -295,6 +256,14 @@ fn unicode_case(units: &[u16], to_upper: bool) -> Vec<u16> {
 fn clamp_position(position: i64, len: usize) -> usize {
     (position.max(0) as u64).min(len as u64) as usize
 }
+fn clamped(heap: &Heap, hay: StringId, needle: StringId, pos: i64) -> (usize, usize, usize) {
+    let len = heap.strings.len(hay) as usize;
+    (
+        len,
+        clamp_position(pos, len),
+        heap.strings.len(needle) as usize,
+    )
+}
 fn relative_index(index: i64, len: usize) -> usize {
     if index >= 0 {
         return (index as u64).min(len as u64) as usize;
@@ -303,27 +272,17 @@ fn relative_index(index: i64, len: usize) -> usize {
     if shifted <= 0 { 0 } else { shifted as usize }
 }
 pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> Option<usize> {
-    let len = heap.strings.len(hay) as usize;
-    let start = clamp_position(pos, len);
-    let needle_len = heap.strings.len(needle) as usize;
+    let (len, start, needle_len) = clamped(heap, hay, needle, pos);
     if needle_len == 0 {
         return Some(start);
     }
     if needle_len > len - start {
         return None;
     }
-    pair_op(
-        heap,
-        hay,
-        needle,
-        |hay, pat| find_bytes(&hay[start..], pat).map(|rel| start + rel),
-        |hay, pat| find_units(&hay[start..], pat).map(|rel| start + rel),
-    )
+    find_pair(heap, hay, needle, start, len, false)
 }
 pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> Option<usize> {
-    let len = heap.strings.len(hay) as usize;
-    let limit = clamp_position(pos, len);
-    let needle_len = heap.strings.len(needle) as usize;
+    let (len, limit, needle_len) = clamped(heap, hay, needle, pos);
     if needle_len == 0 {
         return Some(limit);
     }
@@ -331,52 +290,30 @@ pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64)
         return None;
     }
     let prefix = len.min(limit.saturating_add(needle_len));
-    pair_op(
-        heap,
-        hay,
-        needle,
-        |hay, pat| rfind_bytes(&hay[..prefix], pat),
-        |hay, pat| rfind_units(&hay[..prefix], pat),
-    )
+    find_pair(heap, hay, needle, 0, prefix, true)
 }
 pub fn includes(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> bool {
     index_of(heap, hay, needle, pos).is_some()
 }
 pub fn starts_with(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> bool {
-    let len = heap.strings.len(hay) as usize;
-    let start = clamp_position(pos, len);
-    let needle_len = heap.strings.len(needle) as usize;
+    let (len, start, needle_len) = clamped(heap, hay, needle, pos);
     if needle_len == 0 {
         return true;
     }
     if needle_len > len - start {
         return false;
     }
-    pair_op(
-        heap,
-        hay,
-        needle,
-        |hay, pat| hay[start..start + pat.len()] == *pat,
-        |hay, pat| hay[start..start + pat.len()] == *pat,
-    )
+    equals_at(heap, hay, needle, start)
 }
 pub fn ends_with(heap: &mut Heap, hay: StringId, needle: StringId, end_pos: i64) -> bool {
-    let len = heap.strings.len(hay) as usize;
-    let end = clamp_position(end_pos, len);
-    let needle_len = heap.strings.len(needle) as usize;
+    let (_, end, needle_len) = clamped(heap, hay, needle, end_pos);
     if needle_len == 0 {
         return true;
     }
     if needle_len > end {
         return false;
     }
-    pair_op(
-        heap,
-        hay,
-        needle,
-        |hay, pat| hay[end - pat.len()..end] == *pat,
-        |hay, pat| hay[end - pat.len()..end] == *pat,
-    )
+    equals_at(heap, hay, needle, end - needle_len)
 }
 fn trim_bounds<T: Copy>(slice: &[T], unit: impl Fn(T) -> u16, head: bool, tail: bool) -> Bounds {
     let mut start = 0usize;
@@ -524,15 +461,8 @@ pub fn to_well_formed(heap: &mut Heap, id: StringId) -> StringId {
     }
     heap.strings.intern_utf16(&out)
 }
-fn invalid_length<T>() -> JsResult<T> {
+fn invalid_length() -> JsResult<StringId> {
     Err(JsError::new(ErrorKind::RangeError, "Invalid string length"))
-}
-fn reserve<T>(count: usize) -> JsResult<Vec<T>> {
-    let mut out = Vec::new();
-    if out.try_reserve_exact(count).is_err() {
-        return invalid_length();
-    }
-    Ok(out)
 }
 fn extend_pattern<T: Copy>(out: &mut Vec<T>, pattern: &[T], total: usize) {
     if total == 0 || pattern.is_empty() {
@@ -549,12 +479,12 @@ fn extend_pattern<T: Copy>(out: &mut Vec<T>, pattern: &[T], total: usize) {
     }
 }
 fn place_padded<T: Copy>(out: &mut Vec<T>, text: &[T], fill: &[T], need: usize, at_start: bool) {
+    if !at_start {
+        out.extend_from_slice(text);
+    }
+    extend_pattern(out, fill, need);
     if at_start {
-        extend_pattern(out, fill, need);
         out.extend_from_slice(text);
-    } else {
-        out.extend_from_slice(text);
-        extend_pattern(out, fill, need);
     }
 }
 fn pad_impl(
@@ -578,11 +508,17 @@ fn pad_impl(
     let need = target - len;
     let (text, fill) = heap.strings.read_pair(id, pad);
     if let (Text::Latin1(text), Text::Latin1(fill)) = (text, fill) {
-        let mut out = reserve::<u8>(target)?;
+        let mut out = Vec::new();
+        if out.try_reserve_exact(target).is_err() {
+            return invalid_length();
+        }
         place_padded(&mut out, text, fill, need, at_start);
         return Ok(heap.strings.adopt_latin1(out));
     }
-    let mut out = reserve::<u16>(target)?;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(target).is_err() {
+        return invalid_length();
+    }
     place_padded(&mut out, &text.units(), &fill.units(), need, at_start);
     Ok(heap.strings.intern_utf16(&out))
 }
@@ -622,12 +558,9 @@ pub fn slice(heap: &mut Heap, id: StringId, start: i64, end: Option<i64>) -> Str
 }
 pub fn substring(heap: &mut Heap, id: StringId, start: i64, end: Option<i64>) -> StringId {
     let len = heap.strings.len(id) as usize;
-    let mut start = clamp_position(start, len);
-    let mut end = end.map_or(len, |value| clamp_position(value, len));
-    if start > end {
-        core::mem::swap(&mut start, &mut end);
-    }
-    slice_units(heap, id, start, end)
+    let start = clamp_position(start, len);
+    let end = end.map_or(len, |value| clamp_position(value, len));
+    slice_units(heap, id, start.min(end), start.max(end))
 }
 pub fn substr(heap: &mut Heap, id: StringId, start: i64, length: Option<i64>) -> StringId {
     let len = heap.strings.len(id) as usize;
@@ -652,11 +585,8 @@ fn scan<T>(hay: &[T], needle: &[T], limit: usize, find: Find<T>) -> Starts {
 /// An empty needle is found before every unit and at the end.
 pub fn match_starts(heap: &mut Heap, hay: StringId, needle: StringId, limit: usize) -> Starts {
     const PREPARED_SEARCH: usize = 64;
-    pair_op(
-        heap,
-        hay,
-        needle,
-        |hay, pat| match pat.len() {
+    match heap.strings.read_pair(hay, needle) {
+        (Text::Latin1(hay), Text::Latin1(pat)) => match pat.len() {
             0 => (0..=hay.len() as u32).take(limit).collect(),
             // Preparing a search pays off over a long text, and only when it is done once for
             // all matches.
@@ -666,11 +596,14 @@ pub fn match_starts(heap: &mut Heap, hay: StringId, needle: StringId, limit: usi
             }
             _ => scan(hay, pat, limit, find_bytes),
         },
-        |hay, pat| match pat.len() {
-            0 => (0..=hay.len() as u32).take(limit).collect(),
-            _ => scan(hay, pat, limit, find_units),
-        },
-    )
+        (hay, pat) => {
+            let (hay, pat) = (hay.units(), pat.units());
+            match pat.len() {
+                0 => (0..=hay.len() as u32).take(limit).collect(),
+                _ => scan(&hay, &pat, limit, find_units),
+            }
+        }
+    }
 }
 fn piece(heap: &mut Heap, id: StringId, start: u32, len: u32) -> Value {
     Value::from_string(heap.strings.slice(id, start, len))

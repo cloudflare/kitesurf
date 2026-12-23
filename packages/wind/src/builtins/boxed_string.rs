@@ -29,8 +29,7 @@ pub(crate) fn make_string_wrapper(vm: &mut Vm, proto: Option<ObjectId>, id: Stri
     header.kind = ObjectKind::BoxedString;
     vm.heap.set_header(object, &header);
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
-        let flags = PropertyFlags::NONE;
-        dict.insert(Atom::LENGTH, flags, length, Value::UNDEFINED);
+        dict.insert(Atom::LENGTH, PropertyFlags::NONE, length, Value::UNDEFINED);
     }
     Ok(value)
 }

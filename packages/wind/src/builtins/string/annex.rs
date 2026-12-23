@@ -4,11 +4,11 @@
 
 //! Annex B HTML wrapper methods and the `escape`/`unescape` globals.
 
+use super::extra::uri_global;
 use super::this_string_id;
 use crate::builtins::annex_b_string as ab;
 use crate::builtins::uri;
-use crate::builtins::{R, arg, global_fn, method, to_str};
-use crate::host::HostHooks;
+use crate::builtins::{Host, R, arg, global_fn, method, to_str};
 use crate::value::Value;
 use crate::vm::{NativeFnPtr, Vm};
 
@@ -19,13 +19,7 @@ enum Wrap {
     Attr(fn(&[u16], &[u16]) -> Vec<u16>),
 }
 
-fn wrap_html(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    wrap: Wrap,
-) -> R<Value> {
+fn wrap_html(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], wrap: Wrap) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     let units = match wrap {
         Wrap::Simple(wrap) => wrap(&vm.heap.strings.code_units(id)),
@@ -42,12 +36,7 @@ fn wrap_html(
 macro_rules! html_methods {
     ($($js:literal => $name:ident: $kind:ident($wrap:path)),* $(,)?) => {
         $(
-            fn $name(
-                vm: &mut Vm,
-                host: &mut dyn HostHooks<Vm>,
-                this: Value,
-                args: &[Value],
-            ) -> R<Value> {
+            fn $name(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
                 wrap_html(vm, host, this, args, Wrap::$kind($wrap))
             }
         )*
@@ -71,20 +60,10 @@ html_methods! {
     "link" => h_link: Attr(ab::link),
 }
 
-macro_rules! uri_global {
-    ($name:ident, $func:path) => {
-        fn $name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {
-            let id = to_str(vm, host, arg(args, 0))?;
-            let result = $func(&mut vm.heap, id)?;
-            Ok(Value::from_string(result))
-        }
-    };
-}
-
 uri_global!(g_escape, uri::escape_id);
 uri_global!(g_unescape, uri::unescape_id);
 
-pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
+pub(super) fn install(vm: &mut Vm, host: Host<'_>, proto: Value) {
     for &(name, func) in HTML_METHODS {
         method(vm, host, proto, name, func);
     }

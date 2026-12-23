@@ -283,7 +283,8 @@ fn s_locale_compare(
         vm.root_temp(ctor);
         let collator = crate::vm::construct_value_inner(vm, host, ctor, &[locales, options])?;
         vm.root_temp(collator);
-        let compare = super::fget(vm, &mut *host, collator, "compare")?;
+        let compare_atom = vm.atoms.intern("compare");
+        let compare = crate::vm::get_property(vm, &mut *host, collator, compare_atom)?;
         vm.root_temp(compare);
         vm.call_value(compare, collator, &[left_value, right_value], &mut *host)
     })

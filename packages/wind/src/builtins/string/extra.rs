@@ -10,26 +10,25 @@
 mod collator;
 
 use crate::atom::Atom;
-use crate::builtins::object::{define_data, set_function_meta};
+use crate::builtins::object::{define_data, get_global, own_entry, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
 use crate::builtins::regexp::replace_text;
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
 use crate::builtins::uri;
-use crate::error::{ErrorKind, JsError};
+use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
-use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
 use super::replace::{Replacement, replace, replace_first};
 use super::string_ops;
-use super::SYMBOL_ITERATOR;
+use super::{SYMBOL_ITERATOR, require_coercible};
 use crate::builtins::{
-    R, arg, err, fresh_object, global_fn, make_array_owned, method, to_bool, to_num, to_str,
-    with_roots,
+    Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_bool, to_num,
+    to_str, with_roots,
 };
 
 const METHOD_FLAGS: PropertyFlags =
@@ -39,53 +38,12 @@ fn sv(id: StringId) -> Value {
     Value::from_string(id)
 }
 
-fn vnum(n: u32) -> Value {
-    Value::from_number(f64::from(n))
-}
-
-fn terr(msg: &str) -> JsError {
-    err(ErrorKind::TypeError, msg)
-}
-
-fn require_coercible(this: Value) -> R<Value> {
-    if this.is_nullish() {
-        return Err(terr("String method called on null or undefined"));
-    }
-    Ok(this)
-}
-
-fn fget(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, name: &str) -> R<Value> {
-    let atom = vm.atoms.intern(name);
-    crate::vm::get_property(vm, host, target, atom)
-}
-
-fn symbol_property(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    symbol: SymbolId,
-) -> R<Value> {
+fn symbol_property(vm: &mut Vm, host: Host<'_>, target: Value, symbol: SymbolId) -> R<Value> {
     let key = Atom::from_symbol(symbol);
     crate::vm::get_property(vm, host, target, key)
 }
 
-fn get_method(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    symbol: SymbolId,
-) -> R<Value> {
-    let method = symbol_property(vm, host, target, symbol)?;
-    if method.is_nullish() {
-        return Ok(Value::UNDEFINED);
-    }
-    if !is_callable(vm, method) {
-        return Err(terr("Symbol method is not a function"));
-    }
-    Ok(method)
-}
-
-pub(super) fn is_regexp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
+pub(super) fn is_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<bool> {
     let Some(id) = value.as_object() else {
         return Ok(false);
     };
@@ -96,17 +54,12 @@ pub(super) fn is_regexp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     Ok(vm.heap.kind_of(id) == ObjectKind::RegExp)
 }
 
-fn regexp_create(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    pattern: Value,
-    flags: Value,
-) -> R<Value> {
+fn regexp_create(vm: &mut Vm, host: Host<'_>, pattern: Value, flags: Value) -> R<Value> {
     let atom = vm.atoms.intern("RegExp");
     let ctor = vm
         .global_binding(atom)
         .map(|binding| binding.value)
-        .ok_or_else(|| terr("RegExp constructor is missing"))?;
+        .ok_or_else(|| err(ErrorKind::TypeError, "RegExp constructor is missing"))?;
     with_roots(vm, |vm| {
         vm.root_temp(ctor);
         vm.root_temp(pattern);
@@ -114,8 +67,7 @@ fn regexp_create(
         let pattern = if pattern.is_undefined() {
             pattern
         } else {
-            let id = to_str(vm, host, pattern)?;
-            let value = sv(id);
+            let value = Value::from_string(to_str(vm, host, pattern)?);
             vm.root_temp(value);
             value
         };
@@ -125,14 +77,17 @@ fn regexp_create(
 
 fn call_symbol_method(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     target: Value,
     symbol: SymbolId,
     args: &[Value],
 ) -> R<Option<Value>> {
-    let method = get_method(vm, host, target, symbol)?;
-    if method.is_undefined() {
+    let method = symbol_property(vm, host, target, symbol)?;
+    if method.is_nullish() {
         return Ok(None);
+    }
+    if !is_callable(vm, method) {
+        return Err(err(ErrorKind::TypeError, "Symbol method is not a function"));
     }
     let result = with_roots(vm, |vm| {
         vm.root_temp(method);
@@ -144,84 +99,75 @@ fn call_symbol_method(
     Ok(Some(result))
 }
 
-fn regexp_symbol_call(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    symbol: SymbolId,
-    missing: &str,
-) -> R<Value> {
+/// The well-known-symbol protocol shared by `match`, `search` and `matchAll`.
+enum SymbolOp {
+    Match,
+    Search,
+    MatchAll,
+}
+
+fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: SymbolOp) -> R<Value> {
+    let (symbol, create_flags, global_check, missing) = match op {
+        SymbolOp::Match => (SYMBOL_MATCH, None, None, "RegExp @@match is not a function"),
+        SymbolOp::Search => (
+            SYMBOL_SEARCH,
+            None,
+            None,
+            "RegExp @@search is not a function",
+        ),
+        SymbolOp::MatchAll => (
+            SYMBOL_MATCH_ALL,
+            Some("g"),
+            Some("String.prototype.matchAll called with a non-global RegExp argument"),
+            "RegExp @@matchAll is not a function",
+        ),
+    };
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(regexp);
-        if regexp.is_object()
-            && let Some(result) = call_symbol_method(vm, &mut *host, regexp, symbol, &[receiver])?
-        {
-            return Ok(result);
+        if regexp.is_object() {
+            if let Some(message) = global_check
+                && is_regexp(vm, &mut *host, regexp)?
+            {
+                require_global_flags(vm, &mut *host, regexp, message)?;
+            }
+            if let Some(result) = call_symbol_method(vm, &mut *host, regexp, symbol, &[receiver])? {
+                return Ok(result);
+            }
         }
         let input = to_str(vm, &mut *host, receiver)?;
         let input_value = sv(input);
         vm.root_temp(input_value);
-        let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
+        let flags = match create_flags {
+            Some(text) => sval(vm, text),
+            None => Value::UNDEFINED,
+        };
+        let rx = regexp_create(vm, &mut *host, regexp, flags)?;
         vm.root_temp(rx);
-        match call_symbol_method(vm, &mut *host, rx, symbol, &[input_value])? {
-            Some(result) => Ok(result),
-            None => Err(terr(missing)),
-        }
+        call_symbol_method(vm, &mut *host, rx, symbol, &[input_value])?
+            .ok_or_else(|| err(ErrorKind::TypeError, missing))
     })
 }
 
-fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let missing = "RegExp @@match is not a function";
-    regexp_symbol_call(vm, host, this, args, SYMBOL_MATCH, missing)
+fn s_match(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    symbol_call(vm, host, this, args, SymbolOp::Match)
 }
 
-fn s_search(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let missing = "RegExp @@search is not a function";
-    regexp_symbol_call(vm, host, this, args, SYMBOL_SEARCH, missing)
+fn s_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    symbol_call(vm, host, this, args, SymbolOp::Search)
 }
 
-fn define_symbol_method(
-    vm: &mut Vm,
-    id: crate::value::ObjectId,
-    symbol: SymbolId,
-    name: &str,
-    func: NativeFnPtr,
-    length: u32,
-) {
-    let atom = Atom::from_symbol(symbol);
-    let name_atom = vm.atoms.intern(name);
-    let native = vm.register_native(name_atom, func);
-    set_function_meta(vm, native, name, length);
-    if let Some(fn_id) = native.as_object() {
-        let mut header = vm.heap.header(fn_id);
-        header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-        vm.heap.set_header(fn_id, &header);
-    }
-    let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
+fn s_match_all(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    symbol_call(vm, host, this, args, SymbolOp::MatchAll)
 }
 
-fn sym_method(
-    vm: &mut Vm,
-    target: Value,
-    symbol: SymbolId,
-    name: &str,
-    func: NativeFnPtr,
-    length: u32,
-) {
-    if let Some(id) = target.as_object() {
-        define_symbol_method(vm, id, symbol, name, func, length);
-    }
-}
-
-fn to_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
+fn to_index(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u32> {
     Ok(to_num(vm, host, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
 }
 
-fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let input = to_str(vm, host, receiver)?;
     let proto = vm
@@ -246,23 +192,23 @@ fn s_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) 
         vm.root_temp(object);
         let flags = PropertyFlags::WRITABLE;
         let _ = define_data(vm, id, Atom::STRING_ITER_TARGET, sv(input), flags);
-        let _ = define_data(vm, id, Atom::STRING_ITER_INDEX, vnum(0), flags);
+        let _ = define_data(vm, id, Atom::STRING_ITER_INDEX, Value::from_i32(0), flags);
         Ok(object)
     })
 }
 
-fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
-        return Err(terr("bad iterator receiver"));
+        return Err(err(ErrorKind::TypeError, "bad iterator receiver"));
     };
-    let target = crate::builtins::object::own_entry(vm, id, Atom::STRING_ITER_TARGET)
-        .ok_or_else(|| terr("bad iterator receiver"))?
+    let target = own_entry(vm, id, Atom::STRING_ITER_TARGET)
+        .ok_or_else(|| err(ErrorKind::TypeError, "bad iterator receiver"))?
         .value;
     let input = target
         .as_string()
-        .ok_or_else(|| terr("invalid String iterator"))?;
-    let index_value = crate::builtins::object::own_entry(vm, id, Atom::STRING_ITER_INDEX)
-        .ok_or_else(|| terr("bad iterator receiver"))?
+        .ok_or_else(|| err(ErrorKind::TypeError, "invalid String iterator"))?;
+    let index_value = own_entry(vm, id, Atom::STRING_ITER_INDEX)
+        .ok_or_else(|| err(ErrorKind::TypeError, "bad iterator receiver"))?
         .value;
     let index = to_index(vm, host, index_value)?;
     let Some((id, next)) = vm.heap.strings.next_code_point(input, index) else {
@@ -272,20 +218,16 @@ fn s_iter_next(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Val
     with_roots(vm, |vm| {
         vm.root_temp(piece);
         let index = Atom::STRING_ITER_INDEX;
-        crate::vm::set_property(vm, host, this, index, vnum(next), false)?;
+        crate::vm::set_property(vm, host, this, index, Value::from_u32(next), false)?;
         crate::vm::make_iter_result(vm, piece, false)
     })
 }
 
-fn require_global_flags(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    regexp: Value,
-    message: &str,
-) -> R<()> {
-    let flags = fget(vm, host, regexp, "flags")?;
+fn require_global_flags(vm: &mut Vm, host: Host<'_>, regexp: Value, message: &str) -> R<()> {
+    let flags_atom = vm.atoms.intern("flags");
+    let flags = crate::vm::get_property(vm, host, regexp, flags_atom)?;
     if flags.is_nullish() {
-        return Err(terr("flags is not coercible"));
+        return Err(err(ErrorKind::TypeError, "flags is not coercible"));
     }
     vm.root_temp(flags);
     let flags_id = to_str(vm, host, flags)?;
@@ -295,62 +237,12 @@ fn require_global_flags(
         .code_units(flags_id)
         .contains(&u16::from(b'g'))
     {
-        return Err(terr(message));
+        return Err(err(ErrorKind::TypeError, message));
     }
     Ok(())
 }
 
-fn call_match_all(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    input: Value,
-) -> R<Value> {
-    let method = get_method(vm, host, target, SYMBOL_MATCH_ALL)?;
-    if method.is_undefined() {
-        return Err(terr("RegExp @@matchAll is not a function"));
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(method);
-        vm.root_temp(input);
-        vm.call_value(method, target, &[input], &mut *host)
-    })
-}
-
-fn s_match_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = require_coercible(this)?;
-    let regexp = arg(args, 0);
-    with_roots(vm, |vm| {
-        vm.root_temp(receiver);
-        vm.root_temp(regexp);
-        if regexp.is_object() {
-            if is_regexp(vm, &mut *host, regexp)? {
-                let message = "String.prototype.matchAll called with a non-global RegExp argument";
-                require_global_flags(vm, &mut *host, regexp, message)?;
-            }
-            let matcher = get_method(vm, &mut *host, regexp, SYMBOL_MATCH_ALL)?;
-            if !matcher.is_undefined() {
-                vm.root_temp(matcher);
-                return vm.call_value(matcher, regexp, &[receiver], &mut *host);
-            }
-        }
-        let input = to_str(vm, &mut *host, receiver)?;
-        let input_value = sv(input);
-        vm.root_temp(input_value);
-        let flags = sv(vm.heap.strings.intern_latin1(b"g"));
-        let rx = regexp_create(vm, &mut *host, regexp, flags)?;
-        vm.root_temp(rx);
-        call_match_all(vm, &mut *host, rx, input_value)
-    })
-}
-
-fn do_replace(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    all: bool,
-) -> R<Value> {
+fn do_replace(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], all: bool) -> R<Value> {
     let receiver = require_coercible(this)?;
     let search = arg(args, 0);
     let replace_value = arg(args, 1);
@@ -359,12 +251,10 @@ fn do_replace(
         search.as_string(),
         replace_value.as_string(),
     ) {
-        let short = if all {
-            None
-        } else {
-            replace_first(&mut vm.heap.strings, [input, pattern, template])
-        };
-        if let Some((result, work)) = short {
+        if !all
+            && let Some((result, work)) =
+                replace_first(&mut vm.heap.strings, [input, pattern, template])
+        {
             vm.charge_work(work)?;
             return Ok(sv(result));
         }
@@ -410,20 +300,15 @@ fn do_replace(
     })
 }
 
-fn s_replace(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_replace(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     do_replace(vm, host, this, args, false)
 }
 
-fn s_replace_all(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn s_replace_all(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     do_replace(vm, host, this, args, true)
 }
 
-fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let separator = arg(args, 0);
     let limit = arg(args, 1);
@@ -461,20 +346,20 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
 
 macro_rules! uri_global {
     ($name:ident, $func:path) => {
-        fn $name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {
+        fn $name(vm: &mut Vm, host: Host<'_>, _t: Value, args: &[Value]) -> R<Value> {
             let id = to_str(vm, host, arg(args, 0))?;
-            let result = $func(&mut vm.heap, id)?;
-            Ok(Value::from_string(result))
+            Ok(Value::from_string($func(&mut vm.heap, id)?))
         }
     };
 }
+pub(super) use uri_global;
 
 uri_global!(g_encode_uri, uri::encode_uri_id);
 uri_global!(g_encode_comp, uri::encode_uri_component_id);
 uri_global!(g_decode_uri, uri::decode_uri_id);
 uri_global!(g_decode_comp, uri::decode_uri_component_id);
 
-pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
+pub(super) fn install_extra(vm: &mut Vm, host: Host<'_>, proto: Value) {
     let methods: &[(&str, NativeFnPtr)] = &[
         ("match", s_match),
         ("matchAll", s_match_all),
@@ -486,10 +371,21 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
     for &(name, func) in methods {
         method(vm, host, proto, name, func);
     }
-    sym_method(vm, proto, SYMBOL_ITERATOR, "[Symbol.iterator]", s_iter, 0);
-    let prototype_atom = crate::atom::Atom::PROTOTYPE;
-    let iterator_proto = crate::builtins::object::get_global(vm, "Iterator")
-        .and_then(|value| crate::vm::get_property(vm, host, value, prototype_atom).ok())
+    let proto_id = proto.as_object();
+    if let Some(id) = proto_id {
+        let atom = Atom::from_symbol(SYMBOL_ITERATOR);
+        let name_atom = vm.atoms.intern("[Symbol.iterator]");
+        let native = vm.register_native(name_atom, s_iter);
+        set_function_meta(vm, native, "[Symbol.iterator]", 0);
+        if let Some(fn_id) = native.as_object() {
+            let mut header = vm.heap.header(fn_id);
+            header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+            vm.heap.set_header(fn_id, &header);
+        }
+        let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
+    }
+    let iterator_proto = get_global(vm, "Iterator")
+        .and_then(|value| crate::vm::get_property(vm, host, value, Atom::PROTOTYPE).ok())
         .and_then(Value::as_object);
     let string_iter_proto = fresh_object(
         vm,
@@ -502,7 +398,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
     vm.root_temp(string_iter_proto_value);
     method(vm, host, string_iter_proto_value, "next", s_iter_next);
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    let tag_value = crate::builtins::sval(vm, "String Iterator");
+    let tag_value = sval(vm, "String Iterator");
     let _ = define_data(
         vm,
         string_iter_proto,
@@ -510,13 +406,10 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
         tag_value,
         PropertyFlags::CONFIGURABLE,
     );
-    if let Some(proto_id) = proto.as_object() {
-        let next_atom = crate::atom::Atom::NEXT;
+    if let Some(id) = proto_id {
         let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
-        let orig_fn =
-            crate::builtins::object::own_entry(vm, proto_id, iter_atom).map(|entry| entry.value);
-        let orig_next = crate::builtins::object::own_entry(vm, string_iter_proto, next_atom)
-            .map(|entry| entry.value);
+        let orig_fn = own_entry(vm, id, iter_atom).map(|entry| entry.value);
+        let orig_next = own_entry(vm, string_iter_proto, Atom::NEXT).map(|entry| entry.value);
         if let (Some(orig_fn), Some(orig_next)) = (orig_fn, orig_next) {
             vm.root_temp(orig_fn);
             vm.root_temp(orig_next);
