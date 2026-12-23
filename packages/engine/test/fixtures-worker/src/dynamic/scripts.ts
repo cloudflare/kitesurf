@@ -80,7 +80,8 @@ scripts.all("/dropped-script.js", () => {
   return new Response(dropped, { headers: { "content-type": JS } });
 });
 
-scripts.all("/policy-doc.html", (c) => {
+scripts.all("/policy-doc.html", async (c) => {
+  await sleep(intQuery(c, "ms", { fallback: 0, min: 0, max: 3000 }));
   const headers: Record<string, string> = {};
   const csp = c.req.query("csp");
   if (csp) headers["content-security-policy"] = csp;
@@ -115,6 +116,8 @@ scripts.all("/corp-script-page.html", (c) => {
 });
 
 const SLOW_PROBE_MS = 6000;
+// Within the time limit of a prefetch, but long after a page whose document came at once starts.
+const LATE_PROBE_MS = 700;
 // Learned on the first hit as a benign body, then served hostile on later hits so the
 // speculative bake and the runtime fetch see the same bytes.
 const HOSTILE_PROBE = `window.__insertedNative = typeof Error.captureStackTrace === "function";
@@ -127,7 +130,7 @@ import("file:///bundle/internal-state.js").then(function (ns) {
 const insertedProbeHits = new Map<string, number>();
 const insertedProbeHeaders = new Map<string, Array<string | null>>();
 scripts.all(
-  "/inserted-probe/:mode{stable|volatile|gone|slow|hostile}/:file{[\\w-]+\\.js}",
+  "/inserted-probe/:mode{stable|volatile|gone|slow|late|hostile}/:file{[\\w-]+\\.js}",
   async (c) => {
     const mode = c.req.param("mode");
     const key = c.req.param("file").slice(0, -".js".length);
@@ -139,6 +142,7 @@ scripts.all(
     if (hit > 1) {
       if (mode === "gone") return c.text("gone", 404);
       if (mode === "slow") await sleep(SLOW_PROBE_MS);
+      if (mode === "late") await sleep(LATE_PROBE_MS);
     }
     const headers: Record<string, string> = { "content-type": JS };
     if (mode === "stable" && hit > 1) headers["set-cookie"] = `probe_${key}=${hit}; Path=/`;
