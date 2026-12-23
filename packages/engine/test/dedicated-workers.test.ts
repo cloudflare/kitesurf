@@ -13,6 +13,7 @@ type SpawnOpts = {
 const spawned: Array<{
   terminate: ReturnType<typeof vi.fn>;
   deliverMessage: ReturnType<typeof vi.fn>;
+  deliverBroadcastMessage: ReturnType<typeof vi.fn>;
   opts: SpawnOpts;
 }> = [];
 vi.mock("../src/eval/dedicated-worker.ts", () => ({
@@ -21,6 +22,7 @@ vi.mock("../src/eval/dedicated-worker.ts", () => ({
       opts,
       start: vi.fn(async () => ({ ok: true })),
       deliverMessage: vi.fn(async () => {}),
+      deliverBroadcastMessage: vi.fn(async () => {}),
       terminate: vi.fn(async () => {}),
     };
     spawned.push(handle);
@@ -50,14 +52,19 @@ const PAGE_ORIGIN = "https://example.test";
 
 function fakeStub() {
   const delivered: unknown[] = [];
+  const broadcasts: unknown[] = [];
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial worker-event RPC fixture.
   const stub = {
     deliverWorkerEvent: vi.fn(async (p: unknown) => {
       delivered.push(p);
       return { ok: true };
     }),
+    deliverBroadcastMessage: vi.fn(async (p: unknown) => {
+      broadcasts.push(p);
+      return { ok: true };
+    }),
   } as unknown as PageScriptStub;
-  return { stub, delivered };
+  return { stub, delivered, broadcasts };
 }
 
 function setup(env: Record<string, string> = {}) {
@@ -95,7 +102,16 @@ function setup(env: Record<string, string> = {}) {
       source: "postMessage(1)",
       navigator: {},
     });
-  return { budget, workers, delivered: page.delivered, target, ctx, owner, create };
+  return {
+    budget,
+    workers,
+    delivered: page.delivered,
+    broadcasts: page.broadcasts,
+    target,
+    ctx,
+    owner,
+    create,
+  };
 }
 
 const settle = async () => {
@@ -376,5 +392,62 @@ describe("DedicatedWorkers", () => {
     await settle();
     expect(spawned).toHaveLength(0);
     expect(delivered[0]).toMatchObject({ workerId: 1, type: "error" });
+  });
+
+  it("relays BroadcastChannel across page and worker isolates for matching tuple origins only", async () => {
+    const { workers, create, ctx, owner, broadcasts } = setup();
+    create(1);
+    create(2, owner, "data:text/javascript,postMessage(1)");
+    await settle();
+
+    workers.relayBroadcastChannel(ctx, {
+      name: "ch",
+      origin: PAGE_ORIGIN,
+      data: "from-page",
+      excludeOwner: owner,
+    });
+    expect(spawned[0]!.deliverBroadcastMessage).toHaveBeenCalledWith({
+      name: "ch",
+      origin: PAGE_ORIGIN,
+      data: "from-page",
+    });
+    // Opaque data: worker does not receive tuple-origin broadcasts.
+    expect(spawned[1]!.deliverBroadcastMessage).not.toHaveBeenCalled();
+
+    // Worker-originated broadcast reaches page owner and other same-origin workers, not sender.
+    spawned[0]!.opts.onUpstream({
+      event: "worker.broadcastChannelPost",
+      params: { name: "ch", data: "from-worker" },
+    });
+    expect(broadcasts).toEqual([{ name: "ch", origin: PAGE_ORIGIN, data: "from-worker" }]);
+    expect(spawned[0]!.deliverBroadcastMessage).toHaveBeenCalledTimes(1);
+
+    // Opaque data: worker broadcasts never leak to the page.
+    spawned[1]!.opts.onUpstream({
+      event: "worker.broadcastChannelPost",
+      params: { name: "ch", data: "opaque-leak" },
+    });
+    expect(broadcasts).toHaveLength(1);
+  });
+
+  it("forwards includeUserActivation to worker deliverMessage only when true", async () => {
+    const { workers, create, ctx, owner } = setup();
+    create(1);
+    await settle();
+
+    workers.handle(ctx, owner, "kitesurf.workerPostMessage", {
+      workerId: 1,
+      data: "with-ua",
+      includeUserActivation: true,
+    });
+    workers.handle(ctx, owner, "kitesurf.workerPostMessage", {
+      workerId: 1,
+      data: "without-ua",
+    });
+
+    expect(spawned[0]!.deliverMessage).toHaveBeenNthCalledWith(1, "with-ua", {
+      includeUserActivation: true,
+    });
+    expect(spawned[0]!.deliverMessage).toHaveBeenNthCalledWith(2, "without-ua");
   });
 });
