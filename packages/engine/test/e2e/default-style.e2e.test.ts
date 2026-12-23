@@ -98,14 +98,16 @@ test("HTTP Default-Style header picks the preferred set and meta overrides it", 
   });
 
   await page.goto("https://ks.invalid/default-style/header", { waitUntil: "load" });
-  await expect.poll(() => readState(page)).toEqual({
-    color: LIME,
-    sheets: [
-      ["light", true],
-      ["dark", false],
-      [null, false],
-    ],
-  });
+  await expect
+    .poll(() => readState(page))
+    .toEqual({
+      color: LIME,
+      sheets: [
+        ["light", true],
+        ["dark", false],
+        [null, false],
+      ],
+    });
 
   await page.goto("https://ks.invalid/default-style/meta-wins", { waitUntil: "load" });
   expect(await readState(page)).toEqual({
