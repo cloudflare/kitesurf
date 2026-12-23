@@ -214,6 +214,9 @@ fn refresh_link_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
 }
 
 fn refresh_image_attr(doc: &mut WaveDoc, node: NodeId, name: &str) {
+    if !matches!(name, "src" | "srcset" | "sizes" | "media" | "type") {
+        return;
+    }
     let (is_img, is_source) =
         doc.element(node)
             .filter(|el| el.ns.is_html())
@@ -687,6 +690,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setAttribute")]
     pub fn set_attribute(&self, node_id: u32, name: &str, value: &str) -> bool {
+<<<<<<< HEAD
         self.mutate_node(node_id, |doc, node_id| {
             let qname = attr_name_for_key(doc, node_id, name);
             doc.note_svg_change(node_id);
@@ -694,6 +698,31 @@ impl DomHandle {
             refresh_link_attr(doc, node_id, name);
             refresh_image_attr(doc, node_id, name);
         })
+=======
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        if doc.links(node_id).is_none() {
+            drop(doc);
+            return false;
+        }
+        let qname = attr_name_for_key(&doc, node_id, name);
+        let outcome = doc.set_attribute_by_qname_outcome(node_id, &qname, value);
+        if outcome == wave_dom::SetAttrOutcome::Changed {
+            if doc.element(node_id).is_some_and(|el| el.ns.is_svg()) {
+                doc.note_svg_change(node_id);
+            }
+            self.layout_dirty.set(true);
+        }
+        refresh_link_attr(&mut doc, node_id, name);
+        refresh_image_attr(&mut doc, node_id, name);
+        drop(doc);
+        true
+>>>>>>> 9aee2cabb (wave-dom, core: skip core invalidation on equal and detached attribute writes)
     }
 
     /// Write an attribute with its real namespace. The shim calls this for
@@ -1697,5 +1726,26 @@ fn copy_attributes(from: &Document, to: &mut Document, from_id: NodeId, to_id: N
         } else {
             to.set_attr(to_id, attr.local.clone(), attr.ns, prefix, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::query_selector_id;
+
+    #[test]
+    fn set_attribute_unchanged_skips_layout_dirty_and_svg_change() {
+        let dom = DomHandle::new(
+            "<!doctype html><svg><rect id='r' width='10'/></svg>",
+            "https://test.example/",
+        );
+        dom.resolve_layout();
+        dom.layout_dirty.set(false);
+        let rect = query_selector_id(&dom, "#r");
+        assert!(dom.set_attribute(rect, "width", "10"));
+        assert!(!dom.layout_dirty.get());
+        assert!(dom.set_attribute(rect, "width", "20"));
+        assert!(dom.layout_dirty.get());
     }
 }

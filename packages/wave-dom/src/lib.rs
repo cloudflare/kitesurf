@@ -766,6 +766,15 @@ pub(crate) struct AuthorSheetEntry {
     pub load: u32,
 }
 
+/// Result of writing an attribute on a node.
+/// Tells a missing element, an unchanged write, and an applied change apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetAttrOutcome {
+    Missing,
+    Unchanged,
+    Changed,
+}
+
 /// SoA DOM tree, text/string arenas, Shadow DOM slot maps, and Stylo 0.25 stylist.
 pub struct Document {
     pub(crate) nodes: NodeArena,
@@ -2155,9 +2164,9 @@ impl Document {
     }
 
     fn is_template_contents(&self, node: NodeId) -> bool {
-        self.rare_doc
-            .as_ref()
-            .is_some_and(|rare| rare.template_owners.contains_key(&node))
+        self.rare_doc.as_ref().is_some_and(|rare| {
+            !rare.template_owners.is_empty() && rare.template_owners.contains_key(&node)
+        })
     }
 
     fn next_parent_or_host(&self, node: NodeId) -> Option<NodeId> {
@@ -2172,11 +2181,11 @@ impl Document {
     }
 
     fn next_ancestor_for_dirty(&self, node: NodeId) -> Option<NodeId> {
-        if self.is_template_contents(node) {
-            return None;
-        }
         let links = self.links(node)?;
         if let Some(parent) = links.parent {
+            if links.kind == NodeKind::Document && self.is_template_contents(node) {
+                return None;
+            }
             return Some(parent);
         }
         if links.kind == NodeKind::ShadowRoot {
@@ -2189,6 +2198,16 @@ impl Document {
     /// so a slotted node that only flagged its host stayed stale in a clean shadow wrapper.
     fn propagate_descendant_flags(&mut self, from: NodeId, needed: u8) {
         if needed == 0 {
+            return;
+        }
+        if self.assigned_slot.is_empty() {
+            let mut current = self.next_ancestor_for_dirty(from);
+            while let Some(parent) = current {
+                if !self.add_descendant_flags(parent, needed) {
+                    return;
+                }
+                current = self.next_ancestor_for_dirty(parent);
+            }
             return;
         }
         let mut slots = Vec::new();
@@ -2232,6 +2251,67 @@ impl Document {
             0
         });
         self.propagate_descendant_flags(node, descendant_bits);
+    }
+
+    fn mark_layout_dirty_if_needed(&mut self, node: NodeId) {
+        if self.assigned_slot.is_empty() {
+            if let Some(links) = self.links(node) {
+                if links.flags & NODE_LAYOUT_DIRTY != 0 {
+                    let parent_marked = links.parent.is_none_or(|parent| {
+                        self.links(parent)
+                            .is_some_and(|p| p.flags & NODE_LAYOUT_DESCENDANT_DIRTY != 0)
+                    });
+                    if parent_marked {
+                        return;
+                    }
+                }
+            }
+        }
+        self.mark_node_dirty(node, false, true);
+    }
+
+    fn mark_attr_dirty(
+        &mut self,
+        node: NodeId,
+        is_in_doc: bool,
+        layout_dirty: bool,
+        precise: bool,
+        is_dir: bool,
+    ) {
+        if !is_in_doc {
+            let self_bits = NODE_STYLE_DIRTY
+                | NODE_STYLE_SUBTREE_DIRTY
+                | if layout_dirty { NODE_LAYOUT_DIRTY } else { 0 };
+            let has_parent = if let Some(links) = self.links_mut(node) {
+                links.flags |= self_bits;
+                links.parent.is_some()
+            } else {
+                false
+            };
+            if has_parent || !self.assigned_slot.is_empty() {
+                let desc_bits = NODE_STYLE_DESCENDANT_DIRTY
+                    | if layout_dirty {
+                        NODE_LAYOUT_DESCENDANT_DIRTY
+                    } else {
+                        0
+                    };
+                self.propagate_descendant_flags(node, desc_bits);
+            }
+            return;
+        }
+        if self.full_restyle_needed {
+            if layout_dirty {
+                self.mark_layout_dirty_if_needed(node);
+            }
+            return;
+        }
+        self.mark_node_dirty(node, true, layout_dirty);
+        if !precise {
+            self.mark_style_change_at(node);
+        }
+        if is_dir {
+            self.mark_style_subtree_dirty(node);
+        }
     }
 
     /// Whether `node` itself is marked layout dirty.
@@ -3352,11 +3432,14 @@ impl Document {
         prefix: Option<Prefix>,
         value: &str,
     ) -> bool {
-        self.set_attr_inner(node, local, ns, prefix, None, value)
+        self.set_attr_inner(node, local, ns, prefix, None, value) != SetAttrOutcome::Missing
     }
 
+<<<<<<< HEAD
     /// Set an attribute with an exact custom XML namespace.
     pub fn set_attr_with_custom_ns(
+=======
+    pub(crate) fn set_attr_with_custom_ns(
         &mut self,
         node: NodeId,
         local: LocalName,
@@ -3365,26 +3448,61 @@ impl Document {
         custom_ns: Option<&Namespace>,
         value: &str,
     ) -> bool {
-        self.set_attr_inner(node, local, ns, prefix, custom_ns, value)
+        self.set_attr_inner(node, local, ns, prefix, custom_ns, value) != SetAttrOutcome::Missing
     }
 
-    /// Set an attribute from a qualified name and string value.
-    pub fn set_attribute_by_qname(&mut self, node: NodeId, name: &QualName, value: &str) -> bool {
+    /// Public wrapper for setting an attribute with an exact custom XML namespace.
+    pub fn set_attr_with_custom_ns_public(
+>>>>>>> 9aee2cabb (wave-dom, core: skip core invalidation on equal and detached attribute writes)
+        &mut self,
+        node: NodeId,
+        local: LocalName,
+        ns: NamespaceId,
+        prefix: Option<Prefix>,
+        custom_ns: Option<&Namespace>,
+        value: &str,
+    ) -> bool {
+        self.set_attr_inner(node, local, ns, prefix, custom_ns, value) != SetAttrOutcome::Missing
+    }
+
+    pub fn set_attr_outcome(
+        &mut self,
+        node: NodeId,
+        local: LocalName,
+        ns: NamespaceId,
+        prefix: Option<Prefix>,
+        custom_ns: Option<&Namespace>,
+        value: &str,
+    ) -> SetAttrOutcome {
+        let is_style = ns == NamespaceId::None && local == local_name!("style");
+        let outcome = self.set_attr_inner(node, local, ns, prefix, custom_ns, value);
+        if outcome == SetAttrOutcome::Changed && is_style {
+            self.flush_pending_inline_style(node);
+        }
+        outcome
+    }
+
+    pub fn set_attribute_by_qname_outcome(
+        &mut self,
+        node: NodeId,
+        name: &QualName,
+        value: &str,
+    ) -> SetAttrOutcome {
         let ns = NamespaceId::from_markup5ever(&name.ns);
         let custom = (ns == NamespaceId::Custom).then_some(&name.ns);
-        let is_style = ns == NamespaceId::None && name.local == local_name!("style");
-        let changed = self.set_attr_inner(
+        self.set_attr_outcome(
             node,
             name.local.clone(),
             ns,
             name.prefix.clone(),
             custom,
             value,
-        );
-        if changed && is_style {
-            self.flush_pending_inline_style(node);
-        }
-        changed
+        )
+    }
+
+    /// Set an attribute from a qualified name and string value.
+    pub fn set_attribute_by_qname(&mut self, node: NodeId, name: &QualName, value: &str) -> bool {
+        self.set_attribute_by_qname_outcome(node, name, value) != SetAttrOutcome::Missing
     }
 
     /// Parse a pending inline `style` attribute on `node`, if any.
@@ -3471,7 +3589,7 @@ impl Document {
             None,
             custom_ns,
             AttrOp::Remove { exact_custom },
-        )
+        ) == SetAttrOutcome::Changed
     }
 
     fn set_attr_inner(
@@ -3482,7 +3600,7 @@ impl Document {
         prefix: Option<Prefix>,
         custom_ns: Option<&Namespace>,
         value: &str,
-    ) -> bool {
+    ) -> SetAttrOutcome {
         self.mutate_attr(node, &local, ns, prefix, custom_ns, AttrOp::Set(value))
     }
 
@@ -3495,10 +3613,40 @@ impl Document {
         prefix: Option<Prefix>,
         custom_ns: Option<&Namespace>,
         op: AttrOp<'_>,
-    ) -> bool {
+    ) -> SetAttrOutcome {
         let Some(idx) = self.element_payload_idx(node) else {
-            return false;
+            return SetAttrOutcome::Missing;
         };
+        if let AttrOp::Set(value) = op {
+            let is_style = ns == NamespaceId::None && local == &local_name!("style");
+            if !is_style {
+                if let Some(el) = self.elements.get(idx) {
+                    let start = el.attr_start as usize;
+                    let len = el.attr_len() as usize;
+                    for rel in 0..len {
+                        let slot = (start + rel) as u32;
+                        let attr = &self.attr_pool.attrs[start + rel];
+                        if &attr.local != local || attr.ns != ns {
+                            continue;
+                        }
+                        if ns == NamespaceId::Custom
+                            && self.attr_pool.custom_attr_ns(slot) != custom_ns
+                        {
+                            continue;
+                        }
+                        let same_prefix = if self.attr_pool.prefixes.is_empty() {
+                            prefix.is_none()
+                        } else {
+                            self.attr_pool.prefixes.get(&slot) == prefix.as_ref()
+                        };
+                        if same_prefix && self.strings.get(attr.value) == value {
+                            return SetAttrOutcome::Unchanged;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         let added = matches!(op, AttrOp::Set(_));
         let new_value = match op {
             AttrOp::Set(value) => Some(value),
@@ -3540,8 +3688,11 @@ impl Document {
             && (local == &local_name!("media") || local == &local_name!("type"));
         let is_shown_text = self.attr_is_shown_text(node, local, ns);
         let style_only = Self::attr_only_reaches_layout_through_style(local, ns);
+        let is_in_doc = self.is_in_document_fast(node);
         let is_only_shown = self.attr_is_only_shown(node, local, ns);
         let precise = is_only_shown
+            || !is_in_doc
+            || self.full_restyle_needed
             || self.snapshot_before_attribute_change(
                 node,
                 local,
@@ -3565,7 +3716,7 @@ impl Document {
         };
         let changed = {
             let Some(el) = self.elements.get_mut(idx) else {
-                return false;
+                return SetAttrOutcome::Missing;
             };
             if is_style {
                 el.set_inline_style(None);
@@ -3595,7 +3746,7 @@ impl Document {
             }
         };
         if !changed {
-            return false;
+            return SetAttrOutcome::Unchanged;
         }
         if let Some(value) = removed_value {
             // Forget the removed value's deferred text once nothing else holds it.
@@ -3612,7 +3763,7 @@ impl Document {
             self.follow_attributes(node);
             self.note_field_change(node);
             self.compact_grown_attr_pools();
-            return true;
+            return SetAttrOutcome::Changed;
         }
         if is_contenteditable && is_html && added != had_attr {
             let rare = self.rare_doc_mut();
@@ -3634,13 +3785,13 @@ impl Document {
             self.follow_attributes(node);
         }
         self.refresh_element_state(node);
-        self.mark_node_dirty(node, true, !is_shown_text && !style_only);
-        if !precise {
-            self.mark_style_change_at(node);
-        }
-        if is_dir {
-            self.mark_style_subtree_dirty(node);
-        }
+        self.mark_attr_dirty(
+            node,
+            is_in_doc,
+            !is_shown_text && !style_only,
+            precise,
+            is_dir,
+        );
         if is_option_selected {
             if added {
                 if !had_attr {
@@ -3660,6 +3811,8 @@ impl Document {
         }
         if is_shown_text && !affects_generated_content {
             self.damage.insert(Damage::STYLE);
+        } else if !is_in_doc {
+            self.damage.insert(Damage::TEXT);
         } else {
             let changes_boxes =
                 affects_generated_content || self.attr_changes_boxes(node, local, ns);
@@ -3688,7 +3841,7 @@ impl Document {
         }
         self.sync_url_target_if_dirty();
         self.compact_grown_attr_pools();
-        true
+        SetAttrOutcome::Changed
     }
 
     /// The interned value of the attribute an update is about to remove, so its
@@ -3731,7 +3884,7 @@ impl Document {
             AttrOp::Remove {
                 exact_custom: false,
             },
-        )
+        ) == SetAttrOutcome::Changed
     }
 
     /// Whether any stylesheet rule depends on the given element state bits.
@@ -4522,6 +4675,29 @@ impl Document {
         });
     }
 
+    fn index_remove_current(&mut self, key: FragmentKey, node: NodeId) {
+        let Some(rare) = self.rare_doc.as_mut() else {
+            return;
+        };
+        let mut index = std::mem::take(rare.fragment_index_mut(key));
+        let url_dirty = if let Some(name) = self.fragment_name(key, node) {
+            if !name.is_empty() {
+                index.remove(name, node, &|entry| self.fragment_name(key, entry));
+                self.rare_doc
+                    .as_deref()
+                    .is_some_and(|rare| rare.url_fragment_names.iter().any(|own| own == name))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Some(rare) = self.rare_doc.as_mut() {
+            *rare.fragment_index_mut(key) = index;
+            rare.url_target_dirty |= url_dirty;
+        }
+    }
+
     /// Run `edit` on the index for `key`, taken out so it can read the document's attributes.
     fn edit_fragment_index(
         &mut self,
@@ -4641,6 +4817,12 @@ impl Document {
         ns: NamespaceId,
     ) {
         if ns != NamespaceId::None {
+            return;
+        }
+        if !matches!(
+            &**local,
+            "contenteditable" | "disabled" | "multiple" | "required" | "selected"
+        ) {
             return;
         }
         let Some(el) = self.element(node) else {
@@ -4841,6 +5023,17 @@ impl Document {
                 self.push_children(id, &mut stack);
             }
         }
+    }
+
+    #[inline]
+    fn is_in_document_fast(&self, node: NodeId) -> bool {
+        let Some(links) = self.links(node) else {
+            return false;
+        };
+        if links.parent.is_none() && links.kind == NodeKind::Element {
+            return false;
+        }
+        self.is_node_connected(node)
     }
 
     fn is_node_connected(&self, node: NodeId) -> bool {
@@ -8245,6 +8438,9 @@ impl Document {
 
     /// Return the stored XML prefix for attribute `attr_index` on `node`.
     pub fn attr_prefix(&self, node: NodeId, attr_index: usize) -> Option<&Prefix> {
+        if self.attr_pool.prefixes.is_empty() {
+            return None;
+        }
         let el = self.element(node)?;
         if attr_index >= el.attr_len() as usize {
             return None;
@@ -9746,9 +9942,12 @@ fn make_stylo_device(
 
 #[cfg(test)]
 mod tests {
-    use super::{Damage, Document, FormControlState, NodeId, NodeKind, TreeLinks, Viewport};
+    use super::{
+        Damage, Document, FormControlState, NodeId, NodeKind, SetAttrOutcome, TreeLinks, Viewport,
+        NODE_STYLE_DIRTY,
+    };
     use crate::element::{CaretHint, NamespaceId, ShadowRootMode};
-    use markup5ever::{local_name, LocalName};
+    use markup5ever::{local_name, LocalName, Namespace, Prefix};
     use std::mem::size_of;
     use stylo_dom::ElementState;
     use url::Url;
@@ -12022,5 +12221,321 @@ mod tests {
         assert!(doc.is_dark_color_scheme());
         doc.resolve_styles();
         assert_eq!(computed_color(&doc, x), green);
+    }
+
+    #[test]
+    fn equal_attr_write_returns_unchanged_and_skips_dirty() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>.a { color: red; }</style>\
+             <div id=\"x\" class=\"a\" title=\"t\"></div>",
+        );
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        let div = doc.get_element_by_id("x").expect("div");
+        for (name, value) in [
+            (local_name!("id"), "x"),
+            (local_name!("class"), "a"),
+            (local_name!("title"), "t"),
+        ] {
+            assert_eq!(
+                doc.set_attr_outcome(div, name, NamespaceId::None, None, None, value),
+                SetAttrOutcome::Unchanged
+            );
+            assert_eq!(doc.links(div).expect("links").flags & NODE_STYLE_DIRTY, 0);
+            assert!(!doc.is_layout_dirty(div));
+        }
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local_name!("class"),
+                NamespaceId::None,
+                None,
+                None,
+                "b"
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_ne!(doc.links(div).expect("links").flags & NODE_STYLE_DIRTY, 0);
+
+        let blue = style::color::AbsoluteColor::srgb_legacy(0, 0, 255, 1.0);
+        for _ in 0..2 {
+            assert_eq!(
+                doc.set_attr_outcome(
+                    div,
+                    local_name!("style"),
+                    NamespaceId::None,
+                    None,
+                    None,
+                    "color: blue"
+                ),
+                SetAttrOutcome::Changed
+            );
+            doc.resolve_styles();
+            assert_eq!(computed_color(&doc, div), blue);
+        }
+
+        let custom = Namespace::from("urn:test:a");
+        let local = LocalName::from("custom");
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local.clone(),
+                NamespaceId::Custom,
+                Some(Prefix::from("a")),
+                Some(&custom),
+                "v"
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local.clone(),
+                NamespaceId::Custom,
+                Some(Prefix::from("a")),
+                Some(&custom),
+                "v"
+            ),
+            SetAttrOutcome::Unchanged
+        );
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local.clone(),
+                NamespaceId::Custom,
+                Some(Prefix::from("b")),
+                Some(&custom),
+                "v"
+            ),
+            SetAttrOutcome::Changed
+        );
+        let index = doc
+            .element(div)
+            .expect("element")
+            .attrs(&doc.attr_pool)
+            .iter()
+            .position(|attr| attr.local == local)
+            .expect("custom attr");
+        assert_eq!(doc.attr_prefix(div, index), Some(&Prefix::from("b")));
+    }
+
+    #[test]
+    fn id_change_updates_fragment_index_without_losing_duplicates() {
+        let mut doc = Document::from_html("<div id=\"dup\"></div><span id=\"dup\"></span>");
+        let div = doc
+            .query_selector(doc.root(), "div")
+            .expect("selector")
+            .expect("div");
+        let span = doc
+            .query_selector(doc.root(), "span")
+            .expect("selector")
+            .expect("span");
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local_name!("id"),
+                NamespaceId::None,
+                None,
+                None,
+                "moved"
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_eq!(doc.get_element_by_id("moved"), Some(div));
+        assert_eq!(doc.get_element_by_id("dup"), Some(span));
+
+        let long_a = "a".repeat(80);
+        let long_b = "b".repeat(80);
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local_name!("id"),
+                NamespaceId::None,
+                None,
+                None,
+                &long_a
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_eq!(doc.get_element_by_id(&long_a), Some(div));
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local_name!("id"),
+                NamespaceId::None,
+                None,
+                None,
+                &long_b
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_eq!(doc.get_element_by_id(&long_b), Some(div));
+        assert_eq!(doc.get_element_by_id("dup"), Some(span));
+    }
+
+    #[test]
+    fn styled_element_detached_changed_and_reinserted_restyles() {
+        let mut doc = Document::from_html(
+            "<!doctype html><style>.hot { color: rgb(1, 2, 3); } \
+             .warm { color: rgb(4, 5, 6); }</style>\
+             <body><div id=\"p\"><span id=\"c\">x</span></div></body>",
+        );
+        doc.resolve_styles();
+        doc.clear_all_layout_dirty();
+        let p = doc.get_element_by_id("p").expect("p");
+        let c = doc.get_element_by_id("c").expect("c");
+        let body = doc
+            .query_selector(doc.root(), "body")
+            .expect("selector")
+            .expect("body");
+        doc.detach_node(p);
+        assert_eq!(
+            doc.set_attr_outcome(
+                c,
+                local_name!("class"),
+                NamespaceId::None,
+                None,
+                None,
+                "hot"
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_eq!(
+            doc.set_attr_outcome(
+                p,
+                local_name!("class"),
+                NamespaceId::None,
+                None,
+                None,
+                "warm"
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert_eq!(
+            doc.set_attr_outcome(
+                p,
+                local_name!("align"),
+                NamespaceId::None,
+                None,
+                None,
+                "center"
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert!(doc.append_child(body, p));
+        assert!(doc.is_layout_dirty(p));
+        assert!(doc.has_dirty_layout_descendants(doc.root()));
+        doc.resolve_styles();
+        assert_eq!(
+            computed_color(&doc, c),
+            style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0)
+        );
+        assert_eq!(
+            computed_color(&doc, p),
+            style::color::AbsoluteColor::srgb_legacy(4, 5, 6, 1.0)
+        );
+    }
+
+    #[test]
+    fn attr_change_between_style_pass_and_layout_pass_keeps_marks() {
+        let run = |clear_layout: bool| {
+            let mut doc = Document::from_html(
+                "<!doctype html><style>.a { color: rgb(10, 20, 30); }</style>\
+                 <div id=\"d\" title=\"t1\">x</div>",
+            );
+            doc.resolve_styles();
+            let d = doc.get_element_by_id("d").expect("d");
+            assert_eq!(doc.links(d).expect("links").flags & NODE_STYLE_DIRTY, 0);
+            if clear_layout {
+                doc.clear_all_layout_dirty();
+                doc.resolve_styles();
+            }
+            assert_eq!(
+                doc.set_attr_outcome(d, local_name!("class"), NamespaceId::None, None, None, "a"),
+                SetAttrOutcome::Changed
+            );
+            assert_eq!(
+                doc.set_attr_outcome(d, local_name!("title"), NamespaceId::None, None, None, "t2"),
+                SetAttrOutcome::Changed
+            );
+            assert_ne!(doc.links(d).expect("links").flags & NODE_STYLE_DIRTY, 0);
+            assert!(doc.is_layout_dirty(d));
+            assert!(doc.has_dirty_layout_descendants(doc.root()));
+            doc.resolve_styles();
+            assert_eq!(
+                computed_color(&doc, d),
+                style::color::AbsoluteColor::srgb_legacy(10, 20, 30, 1.0)
+            );
+        };
+        run(false);
+        run(true);
+
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body>\
+             <div id=\"connected\" title=\"old\">x</div>\
+             <div id=\"host\"><span id=\"slotted\" title=\"old\">s</span></div>\
+             </body></html>",
+        );
+        let connected = doc.get_element_by_id("connected").expect("connected");
+        let host = doc.get_element_by_id("host").expect("host");
+        let slotted = doc.get_element_by_id("slotted").expect("slotted");
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow");
+        let in_shadow = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        doc.set_attr(
+            in_shadow,
+            LocalName::from("id"),
+            NamespaceId::None,
+            None,
+            "in-shadow",
+        );
+        doc.set_attr(
+            in_shadow,
+            LocalName::from("title"),
+            NamespaceId::None,
+            None,
+            "old",
+        );
+        let slot = doc.create_element(LocalName::from("slot"), NamespaceId::Html, None);
+        doc.append_child(shadow, slot);
+        doc.append_child(shadow, in_shadow);
+        doc.add_author_stylesheet(
+            "#connected[title=\"new\"] { color: rgb(1, 2, 3); } \
+             #slotted[title=\"new\"] { color: rgb(4, 5, 6); }",
+        );
+        doc.add_shadow_stylesheet(shadow, "#in-shadow[title=\"new\"] { color: rgb(7, 8, 9); }");
+        doc.resolve_styles();
+        assert_eq!(doc.assigned_slot.get(&slotted), Some(&slot));
+        doc.clear_all_layout_dirty();
+        doc.request_full_restyle();
+        for node in [connected, in_shadow, slotted] {
+            assert_eq!(
+                doc.set_attr_outcome(
+                    node,
+                    local_name!("title"),
+                    NamespaceId::None,
+                    None,
+                    None,
+                    "new"
+                ),
+                SetAttrOutcome::Changed
+            );
+            assert!(doc.is_layout_dirty(node));
+            assert!(doc.has_dirty_layout_descendants(doc.root()));
+        }
+        doc.resolve_styles();
+        assert_eq!(
+            computed_color(&doc, connected),
+            style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0)
+        );
+        assert_eq!(
+            computed_color(&doc, in_shadow),
+            style::color::AbsoluteColor::srgb_legacy(7, 8, 9, 1.0)
+        );
+        assert_eq!(
+            computed_color(&doc, slotted),
+            style::color::AbsoluteColor::srgb_legacy(4, 5, 6, 1.0)
+        );
     }
 }
