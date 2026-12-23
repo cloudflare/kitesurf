@@ -201,7 +201,8 @@ async function run() {
     throw new Error(`esbuild reported ${result.errors.length} error(s); aborting`);
   }
 
-  const bundled = CAPTURED_BUILTINS + minifyBundle(dropRedundantNames(await readFile(BUNDLE_OUT, "utf8")));
+  const bundled =
+    CAPTURED_BUILTINS + minifyBundle(dropRedundantNames(await readFile(BUNDLE_OUT, "utf8")));
   await writeFile(BUNDLE_OUT, bundled);
 
   // Publish the shared singleton separately for PageScript and the DOM shim.
