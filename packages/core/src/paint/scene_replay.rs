@@ -681,7 +681,9 @@ fn validate_gif_frames(bytes: &[u8], max_dim: u32, budget: u64) -> bool {
         match bytes[pos] {
             0x3b => break,
             0x21 => {
-                let Some(next) = pos.checked_add(2).and_then(|p| skip_gif_sub_blocks(bytes, p))
+                let Some(next) = pos
+                    .checked_add(2)
+                    .and_then(|p| skip_gif_sub_blocks(bytes, p))
                 else {
                     return false;
                 };
@@ -729,7 +731,9 @@ fn validate_gif_frames(bytes: &[u8], max_dim: u32, budget: u64) -> bool {
                     pos = next;
                 }
                 // Skip 1-byte LZW minimum code size plus image data sub-blocks.
-                let Some(next) = pos.checked_add(1).and_then(|p| skip_gif_sub_blocks(bytes, p))
+                let Some(next) = pos
+                    .checked_add(1)
+                    .and_then(|p| skip_gif_sub_blocks(bytes, p))
                 else {
                     return false;
                 };
