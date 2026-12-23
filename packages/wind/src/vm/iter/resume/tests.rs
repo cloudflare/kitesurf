@@ -144,6 +144,30 @@ fn most_steps_take_the_short_way() {
     }
 }
 
+#[test]
+fn for_of_loop_with_large_body_and_yield_after_delegate() {
+    check(&[
+        (
+            "function* g(n) { for (let i = 0; i < n; i++) yield i }
+             let s = 0; for (const v of g(20)) s += v; s",
+            "190",
+        ),
+        (
+            "function* inner() { yield 1 } function* outer() { yield* inner(); yield 2; yield 3 }
+             const it = outer();
+             [it.next().value, it.next().value, it.next().value, it.next().done].join()",
+            "1,2,3,true",
+        ),
+        (
+            "function* g() { yield 1 } g();
+             g.prototype = Object.create(Object.getPrototypeOf(g).prototype);
+             g.prototype.tag = 7;
+             const it = g(); [it.tag, it.next().value].join()",
+            "7,1",
+        ),
+    ]);
+}
+
 /// The short way leaves the list of saved registers as it is, and the general way cuts it. A
 /// generator can change between them at every step, and collections come in between.
 #[test]

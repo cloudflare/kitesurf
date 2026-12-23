@@ -11,6 +11,7 @@ use crate::compiler::bytecode::ExtOp;
 use crate::host::HostHooks;
 use crate::vm::Vm;
 
+#[inline(never)]
 pub(super) fn iterator_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -43,6 +44,7 @@ pub(super) fn iterator_op(
     }
 }
 
+#[inline(never)]
 pub(super) fn yield_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

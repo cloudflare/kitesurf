@@ -107,7 +107,7 @@ fn own_prototype(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> 
 /// Reads the prototype that `new` gives an instance, which is `Some(None)` when `prototype` is
 /// not an object. `None` means that reading it could run code of the page.
 #[inline]
-pub(super) fn constructor_prototype(vm: &mut Vm, id: ObjectId) -> Option<Option<ObjectId>> {
+pub(crate) fn constructor_prototype(vm: &mut Vm, id: ObjectId) -> Option<Option<ObjectId>> {
     let header = vm.heap.header(id);
     let known = vm.constructor_shapes.0[header.shape.0 as usize % REMEMBERED];
     if known.shape == header.shape {

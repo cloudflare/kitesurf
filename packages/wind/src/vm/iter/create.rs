@@ -24,7 +24,7 @@ pub(super) fn create_plain(
         return None;
     }
     let shared = vm.intrinsics.generator.proto?;
-    let proto = crate::vm::fast_prototype(vm, closure, vm.atom_prototype)??;
+    let proto = crate::vm::instance_of::constructor_prototype(vm, closure)??;
     if vm.heap.proto_of(proto) != Some(shared) {
         return None;
     }
