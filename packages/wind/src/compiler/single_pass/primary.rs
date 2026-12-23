@@ -454,7 +454,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let start = self.alloc_temps(count as u16, span)?;
         let items = arena.template_parts(parts);
-        let last_effect = self.last_template_effect(items);
+        let last_effect = self.last_template_effect(items)?;
         for (index, part) in items.iter().enumerate() {
             let target = start + index as u8;
             match part {

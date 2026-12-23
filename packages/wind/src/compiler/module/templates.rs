@@ -4,8 +4,6 @@
 
 //! Template literal and tagged-template lowering.
 
-use smallvec::{SmallVec, smallvec};
-
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
@@ -68,12 +66,20 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::ToPropertyKey, u16::from(reg), u32::from(reg), span);
     }
 
-    /// The last part that can change an object, so every object before it is converted early.
+    /// The last part that can run page code, so every object before it is converted early.
     /// Joining all parts at once is faster, and right as long as the later ones only read.
-    pub(crate) fn last_template_effect(&self, parts: &[TemplatePart]) -> Option<usize> {
-        parts
-            .iter()
-            .rposition(|part| matches!(part, TemplatePart::Expr(expr) if !self.only_reads(*expr)))
+    pub(crate) fn last_template_effect(
+        &mut self,
+        parts: &[TemplatePart],
+    ) -> Result<Option<usize>, JsError> {
+        for (index, part) in parts.iter().enumerate().rev() {
+            if let TemplatePart::Expr(expr) = part
+                && !self.only_reads(*expr)?
+            {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn is_primitive(&self, expr: ExprId) -> bool {
@@ -91,41 +97,21 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    /// Whether `expr` neither calls nor assigns anything. A getter can still do both, but nearly
-    /// every template reads properties, and hardly any has a getter with such effects.
-    fn only_reads(&self, expr: ExprId) -> bool {
-        let mut pending: SmallVec<[ExprId; 8]> = smallvec![expr];
-        while let Some(expr) = pending.pop() {
-            match self.arena.expr(expr).kind {
-                ExprKind::Identifier(_)
-                | ExprKind::This
-                | ExprKind::Number(_)
-                | ExprKind::BigInt(_)
-                | ExprKind::String(_)
-                | ExprKind::Boolean(_)
-                | ExprKind::Null => {}
-                ExprKind::Paren { inner } => pending.push(inner),
-                ExprKind::Unary { op, arg } if op != UnaryOp::Delete => pending.push(arg),
-                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                    pending.extend([left, right]);
-                }
-                ExprKind::Conditional {
-                    test,
-                    consequent,
-                    alternate,
-                } => pending.extend([test, consequent, alternate]),
-                ExprKind::Member {
-                    object, property, ..
-                } => {
-                    pending.push(object);
-                    if let MemberProp::Expr(key) = property {
-                        pending.push(key);
-                    }
-                }
-                _ => return false,
-            }
+    /// Whether `expr` runs no page code and cannot throw before its value is converted.
+    fn only_reads(&mut self, expr: ExprId) -> Result<bool, JsError> {
+        let inner = unwrap_paren(self.arena, expr);
+        let unary = match &self.arena.expr(inner).kind {
+            ExprKind::Unary { op, arg } => Some((*op, *arg)),
+            _ => None,
+        };
+        if let Some((op, arg)) = unary {
+            return match op {
+                UnaryOp::Typeof => self.is_inert(arg),
+                UnaryOp::Not => self.only_reads(arg),
+                _ => Ok(false),
+            };
         }
-        true
+        self.is_inert(inner)
     }
 
     pub(crate) fn emit_tagged_template(

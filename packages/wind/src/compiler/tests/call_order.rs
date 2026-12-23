@@ -125,3 +125,97 @@ fn a_template_converts_each_value_before_it_evaluates_the_next() {
         ),
     ]);
 }
+
+#[test]
+fn a_template_converts_before_a_later_getter_or_operator() {
+    let object = "var l = []; \
+        var a = { toString() { l.push('a'); return 'a'; } };";
+    let calls = "a.toString = function () { l.push('new'); return 'A'; };";
+    check(&[
+        (
+            &format!(
+                "{object} var b = {{ get x() {{ l.push('get'); {calls} return 'b'; }} }}; \
+                 var r = `${{a}}${{b.x}}`; r + ':' + l.join()"
+            ),
+            "ab:a,get",
+        ),
+        (
+            &format!(
+                "{object} var c = {{ valueOf() {{ l.push('c'); {calls} return 1; }} }}; \
+                 var r = `${{a}}${{+c}}`; r + ':' + l.join()"
+            ),
+            "a1:a,c",
+        ),
+        (
+            &format!(
+                "(function(){{ {object} var r; try {{ r = `${{a}}${{t}}`; }} \
+                 catch (e) {{ r = e.name; }} let t = 9; return r + ':' + l.join(); }})()"
+            ),
+            "ReferenceError:a",
+        ),
+        (
+            &format!(
+                "(function(){{ {object} var r; try {{ r = `${{a}}${{typeof t}}`; }} \
+                 catch (e) {{ r = e.name; }} let t = 9; return r + ':' + l.join(); }})()"
+            ),
+            "ReferenceError:a",
+        ),
+        (
+            &format!(
+                "{object} Object.defineProperty(globalThis, 'gx', {{ get() {{ l.push('get'); \
+                 {calls} return 'x'; }} }}); var r = `${{a}}${{gx}}`; r + ':' + l.join()"
+            ),
+            "ax:a,get",
+        ),
+        (
+            &format!(
+                "{object} var b = {{ get x() {{ l.push('get'); {calls} return false; }} }}; \
+                 var r = `${{a}}${{!b.x}}`; r + ':' + l.join()"
+            ),
+            "atrue:a,get",
+        ),
+        (
+            &format!(
+                "{object} var x = {{ valueOf() {{ l.push('val'); return 0; }} }}; \
+                 var r = `${{a}}${{!x}}`; r + ':' + l.join()"
+            ),
+            "afalse:a",
+        ),
+    ]);
+}
+
+#[test]
+fn template_conversions_stay_bounded() {
+    let count = |source: &str| {
+        let (chunks, _, _) = super::compile_source(source).expect("compile");
+        let mut count = 0;
+        for index in 1..=chunks.len() {
+            let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+            let id = crate::value::ChunkId::new(raw);
+            if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident()) {
+                let mut pc = 0;
+                while pc < body.code.len() {
+                    let word = body.code[pc];
+                    let to_property_key = crate::compiler::bytecode::decode_op(word)
+                        == crate::compiler::bytecode::Opcode::Ext
+                        && crate::compiler::bytecode::decode_a(word)
+                            == crate::compiler::bytecode::ExtOp::ToPropertyKey as u8;
+                    if to_property_key {
+                        count += 1;
+                        pc += 2;
+                    } else {
+                        pc += 1;
+                    }
+                }
+            }
+        }
+        count
+    };
+    assert_eq!(count("function f(a, c) { return `${a.b} ${c.d}`; }"), 1);
+    assert_eq!(
+        count("function f(a, c, e) { return `${a.b}${c.d}${e.f}`; }"),
+        2
+    );
+    assert_eq!(count("function f(a, c) { return `${1 + 2}${a.b}`; }"), 0);
+    assert_eq!(count("function f(a, c) { return `${a.b}${c}`; }"), 0);
+}
