@@ -71,6 +71,7 @@ pub struct Intrinsics {
     pub array_ctor: Option<ObjectId>,
     pub string_proto: Option<ObjectId>,
     pub number_proto: Option<ObjectId>,
+    pub symbol_proto: Option<ObjectId>,
     pub boolean_proto: Option<ObjectId>,
     pub error_proto: Option<ObjectId>,
     pub type_error_proto: Option<ObjectId>,
@@ -217,6 +218,7 @@ impl Intrinsics {
             throw_type_error,
             host_classes,
             promise,
+            typed_array_length_getter,
         } = *self;
         for id in [
             object_proto,
@@ -227,6 +229,7 @@ impl Intrinsics {
             array_proto,
             array_ctor,
             string_proto,
+            typed_array_length_getter,
             number_proto,
             boolean_proto,
             error_proto,

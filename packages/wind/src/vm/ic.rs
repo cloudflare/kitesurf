@@ -500,7 +500,7 @@ fn typed_length(vm: &Vm, id: ObjectId) -> Option<Value> {
                 .heap
                 .array_buffers
                 .get_raw(vm.heap.header(buffer).payload as u32)
-                .is_some_and(|data| data.detached)
+                .is_some_and(|data| data.is_detached())
     });
     Some(if oob || detached {
         Value::ZERO

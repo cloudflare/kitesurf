@@ -140,10 +140,7 @@ pub(super) fn alloc_buffer_parts(
     growable: bool,
     proto: Option<ObjectId>,
 ) -> ObjectId {
-    let raw = vm
-        .heap
-        .array_buffers
-        .alloc_raw(ArrayBufferData::new(bytes));
+    let raw = vm.heap.array_buffers.alloc_raw(ArrayBufferData::new(bytes));
     vm.heap.notice_buffers();
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
     header.proto = proto;
