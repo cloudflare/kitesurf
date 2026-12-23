@@ -156,10 +156,7 @@ fn try_render(
 
     let scale: f32 = 1.0;
 
-    let resolved_base = match url::Url::parse(base_url) {
-        Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
-        _ => "https://kitesurf.local/".to_string(),
-    };
+    let resolved_base = crate::resolve_document_base_url(base_url);
 
     let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
 

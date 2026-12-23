@@ -901,6 +901,19 @@ impl blitz_traits::shell::ShellProvider for RedrawTrackingShellProvider {
 // style snapshots and rebuilds inline trees stranded by a panic.
 impl std::panic::RefUnwindSafe for DomHandle {}
 
+pub(crate) fn resolve_document_base_url(base_url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(base_url) else {
+        return "https://kitesurf.local/".to_string();
+    };
+    if !parsed.cannot_be_a_base() {
+        return base_url.to_string();
+    }
+    match parsed.fragment() {
+        Some(fragment) => format!("https://kitesurf.local/#{fragment}"),
+        None => "https://kitesurf.local/".to_string(),
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[inline]
@@ -958,10 +971,7 @@ impl DomHandle {
         let shell_provider: Arc<dyn blitz_traits::shell::ShellProvider> =
             Arc::new(RedrawTrackingShellProvider(pending_redraw.clone()));
 
-        let resolved_base = match url::Url::parse(base_url) {
-            Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
-            _ => "https://kitesurf.local/".to_string(),
-        };
+        let resolved_base = resolve_document_base_url(base_url);
 
         let config = DocumentConfig {
             base_url: Some(resolved_base.clone()),

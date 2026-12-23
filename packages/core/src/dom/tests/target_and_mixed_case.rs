@@ -154,3 +154,24 @@ fn deep_clone_clears_url_target_state() {
         "detached clone must not inherit :target"
     );
 }
+
+#[test]
+fn data_url_fragment_targets_the_matching_element() {
+    let dom = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><p id="foo">visible</p><p id="bar">other</p></body></html>"#,
+        "data:text/html,<p id=\"foo\">visible</p>#foo",
+    );
+    let foo = element(&dom, "#foo");
+    let bar = element(&dom, "#bar");
+
+    assert!(matches(&dom, foo, ":target"));
+    assert!(!matches(&dom, bar, ":target"));
+    assert_eq!(target_ids(&dom), vec![i32::try_from(foo).unwrap()]);
+
+    let plain = DomHandle::new(
+        r#"<!DOCTYPE html><html><body><p id="foo">visible</p></body></html>"#,
+        "data:text/html,<p id=\"foo\">visible</p>",
+    );
+    assert_eq!(plain.base_url(), "https://kitesurf.local/");
+    assert!(target_ids(&plain).is_empty());
+}
