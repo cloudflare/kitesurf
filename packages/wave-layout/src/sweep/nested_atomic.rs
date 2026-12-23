@@ -108,20 +108,20 @@ impl Sweep<'_, '_> {
         inline: f32,
         height_basis: Option<f32>,
     ) -> Result<(u32, AtomicSpec), String> {
-        let style = self.styles.get(style_id).style.clone();
-        let space = self.atomic_space(&style, inline, height_basis);
-        let meta = replaced::meta(self.doc, node, &style, self.finder.text)
+        let style = &self.styles.get(style_id).style;
+        let space = self.atomic_space(style, inline, height_basis);
+        let meta = replaced::meta(self.doc, node, style, self.finder.text)
             .map_err(|_| "meta".to_string())?;
-        let size = replaced::size(&style, &meta, &space);
+        let size = replaced::size(style, &meta, &space);
         let (first, last) = replaced::baselines(
             Some(self.doc),
             Some(node),
-            &style,
+            style,
             &meta,
             &space,
             self.finder.text,
         );
-        let margins = margins_of(&style, inline);
+        let margins = margins_of(style, inline);
         let tag = self
             .doc
             .element(node)
@@ -171,46 +171,57 @@ impl Sweep<'_, '_> {
         height_basis: Option<f32>,
         line_style: u32,
     ) -> Result<(u32, AtomicSpec), String> {
-        let style = self.styles.get(style_id).style.clone();
         let el = self.doc.element(node).ok_or("missing".to_string())?;
         let control = el.ns.is_html() && &*el.local_name == "button";
         if is_replaced_tag(el) && !shows_alt_text(self.doc, node, el) {
             return self.replaced_atomic(node, style_id, parent, inline, height_basis);
         }
-        let edges = resolve_edges(&style, inline, WritingMode::HorizontalTb, style.direction);
-        let pb_inline = logical_inline_extent(&edges);
-        let margin = edges.logical.margin;
-        let (ms, me) = (
-            margin.inline_start.unwrap_or(0.0),
-            margin.inline_end.unwrap_or(0.0),
-        );
+        let (direction, display, writing_mode, pb_inline, ms, me) = {
+            let style = &self.styles.get(style_id).style;
+            let edges = resolve_edges(style, inline, WritingMode::HorizontalTb, style.direction);
+            let margin = edges.logical.margin;
+            (
+                style.direction,
+                style.display,
+                style.writing_mode,
+                logical_inline_extent(&edges),
+                margin.inline_start.unwrap_or(0.0),
+                margin.inline_end.unwrap_or(0.0),
+            )
+        };
         let width = self.content_width(
             node,
             style_id,
             inline,
             height_basis,
-            style.direction,
+            direction,
             (pb_inline, ms, me),
         );
-        let mut used = resolve_in(&style, inline, height_basis, style.direction, None);
+        let mut used = resolve_in(
+            &self.styles.get(style_id).style,
+            inline,
+            height_basis,
+            direction,
+            None,
+        );
         used.width = width;
-        let flex = style.display == DisplayMode::InlineFlex;
-        if matches!(
-            style.display,
-            DisplayMode::InlineGrid | DisplayMode::InlineTable
-        ) {
-            let reason = if style.display == DisplayMode::InlineGrid {
+        let flex = display == DisplayMode::InlineFlex;
+        if matches!(display, DisplayMode::InlineGrid | DisplayMode::InlineTable) {
+            let reason = if display == DisplayMode::InlineGrid {
                 "inline-grid"
             } else {
                 "inline-table"
             };
             return Err(reason.to_string());
         }
-        let line = &self.styles.get(line_style).style.clone();
-        let mut space = self.atomic_space(line, inline, height_basis);
-        if style.direction != space.direction {
-            space = reproject_space(&space, style.writing_mode, style.direction);
-        }
+        let mut space = {
+            let line = &self.styles.get(line_style).style;
+            let mut space = self.atomic_space(line, inline, height_basis);
+            if direction != space.direction {
+                space = reproject_space(&space, writing_mode, direction);
+            }
+            space
+        };
         space.fixed_inline = Some(width);
         space.used_inline = Some(width);
         space.available.inline = width;
@@ -219,7 +230,8 @@ impl Sweep<'_, '_> {
         } else {
             space.pct_block
         };
-        let auto = style.height.fits_content() || style.height.has_percentage() && basis.is_none();
+        let height_style = &self.styles.get(style_id).style.height;
+        let auto = height_style.fits_content() || height_style.has_percentage() && basis.is_none();
         let height = used.height.unwrap_or(0.0);
         space.fixed_block = None;
         space.used_block = (!auto).then_some(height);
@@ -246,7 +258,8 @@ impl Sweep<'_, '_> {
             .get(record)
             .copied()
             .ok_or("missing".to_string())?;
-        let margins = margins_of(&style, inline);
+        let style = &self.styles.get(style_id).style;
+        let margins = margins_of(style, inline);
         let content_bottom = control.then(|| {
             root.height
                 - style.padding[2].resolve_or_zero(Some(inline)).max(0.0)
@@ -261,8 +274,8 @@ impl Sweep<'_, '_> {
             root.height,
             first,
             last,
-            style.display,
-            &style,
+            display,
+            style,
             margins.bottom,
             content_bottom,
         );

@@ -275,13 +275,13 @@ impl Sweep<'_, '_> {
             return;
         };
         let origin = frame.record;
-        let own = self.styles.get(style).style.clone();
-        let is_fixed = own.position == PositionKind::Fixed;
+        let is_fixed = self.styles.get(style).style.position == PositionKind::Fixed;
         let block = self.resolve_cb_for(node, is_fixed, origin);
         let mut position = None;
         let (mut index, mut offset, mut logical) = (0, 0.0, true);
         if paragraph == NO_RECORD {
-            let point = self.flow_static_position(&frame, &own);
+            let own = &self.styles.get(style).style;
+            let point = self.flow_static_position(&frame, own);
             position = Some(OofStaticPosition {
                 x: point.0,
                 y: point.1,
@@ -307,9 +307,9 @@ impl Sweep<'_, '_> {
     }
 
     /// The logical static position in the border box of the block that holds the flow position.
-    fn flow_static_position(&mut self, frame: &super::flow::Frame, own: &BoxStyle) -> (f32, f32) {
+    fn flow_static_position(&self, frame: &super::flow::Frame, own: &BoxStyle) -> (f32, f32) {
         let index = self.state.frames.len().saturating_sub(1);
-        let origin_style = self.styles.get(frame.style).style.clone();
+        let origin_style = &self.styles.get(frame.style).style;
         let (mode, dir) = (origin_style.writing_mode, origin_style.direction);
         let used = frame.used;
         let inline_start = if dir == Direction::Ltr {
