@@ -14,53 +14,39 @@ pub(crate) const INDEX_CHILD_THRESHOLD: usize = 4;
 
 #[derive(Debug)]
 pub struct ParentIndex {
-    ids: Vec<FragmentId>,
-    prefix_max_bottom: Vec<f32>,
-    suffix_min_top: Vec<f32>,
+    /// (child, suffix min top, prefix max bottom); unbounded slots carry the running values.
+    spans: Vec<(FragmentId, f32, f32)>,
     /// Slots whose subtree moves on its own, visited whatever the band is.
     unbounded: Vec<u32>,
 }
 
 impl ParentIndex {
-    fn new(spans: Vec<(FragmentId, f32, f32)>) -> Self {
-        let mut ids = Vec::with_capacity(spans.len());
-        let mut prefix_max_bottom = Vec::with_capacity(spans.len());
-        let mut suffix_min_top = Vec::with_capacity(spans.len());
+    fn new(mut spans: Vec<(FragmentId, f32, f32)>) -> Self {
         let mut unbounded = Vec::new();
-        for (slot, (id, top, bottom)) in spans.into_iter().enumerate() {
-            ids.push(id);
-            if top.is_finite() && bottom.is_finite() {
-                prefix_max_bottom.push(bottom);
-                suffix_min_top.push(top);
+        let mut max_bottom = f32::NEG_INFINITY;
+        for (slot, span) in spans.iter_mut().enumerate() {
+            if span.1.is_finite() && span.2.is_finite() {
+                max_bottom = max_bottom.max(span.2);
             } else {
                 unbounded.push(slot as u32);
-                prefix_max_bottom.push(f32::NEG_INFINITY);
-                suffix_min_top.push(f32::INFINITY);
             }
-        }
-        let mut max_bottom = f32::NEG_INFINITY;
-        for value in &mut prefix_max_bottom {
-            max_bottom = max_bottom.max(*value);
-            *value = max_bottom;
+            span.2 = max_bottom;
         }
         let mut min_top = f32::INFINITY;
-        for value in suffix_min_top.iter_mut().rev() {
-            min_top = min_top.min(*value);
-            *value = min_top;
+        for span in spans.iter_mut().rev() {
+            if span.1.is_finite() {
+                min_top = min_top.min(span.1);
+            }
+            span.1 = min_top;
         }
-        Self {
-            ids,
-            prefix_max_bottom,
-            suffix_min_top,
-            unbounded,
-        }
+        Self { spans, unbounded }
     }
 
     /// Visit the children that can cross `[top, bottom]`, in descending slot order, with the
     /// unbounded ones always included.
     pub fn visit_rev(&self, top: f32, bottom: f32, mut visit: impl FnMut(FragmentId)) {
-        let lo = self.prefix_max_bottom.partition_point(|&v| v < top);
-        let hi = self.suffix_min_top.partition_point(|&v| v <= bottom);
+        let lo = self.spans.partition_point(|span| span.2 < top);
+        let hi = self.spans.partition_point(|span| span.1 <= bottom);
         let mut bounded = hi;
         let mut moving = self.unbounded.len();
         loop {
@@ -92,7 +78,7 @@ impl ParentIndex {
                     }
                 },
             };
-            visit(self.ids[slot]);
+            visit(self.spans[slot].0);
         }
     }
 }
