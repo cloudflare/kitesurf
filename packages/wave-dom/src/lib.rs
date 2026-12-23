@@ -42,6 +42,7 @@ use std::cell::{Cell, RefCell};
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use arena::{ChunkedArena, NodeArena};
 use child_changes::ChildPlace;
@@ -5273,13 +5274,25 @@ impl Document {
         media: Option<&str>,
         base_url: Option<&Url>,
     ) -> (ServoArc<Stylesheet>, attr_references::AttrReferences) {
-        #[cfg(test)]
-        SHEET_PARSES.set(SHEET_PARSES.get() + 1);
         let scan = css_compat::SheetScan::of(css);
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
         let css = rewritten.as_deref().unwrap_or(css);
-        let sheet = Stylesheet::from_str(
-            css,
+        let sheet = self.parse_sheet_source(Arc::from(css), 0..css.len(), media, base_url);
+        (sheet, scan.attr_references)
+    }
+
+    fn parse_sheet_source(
+        &self,
+        source: Arc<str>,
+        range: std::ops::Range<usize>,
+        media: Option<&str>,
+        base_url: Option<&Url>,
+    ) -> ServoArc<Stylesheet> {
+        #[cfg(test)]
+        SHEET_PARSES.set(SHEET_PARSES.get() + 1);
+        let sheet = Stylesheet::from_shared(
+            source,
+            range,
             self.sheet_url_data(base_url),
             Origin::Author,
             self.parse_media_list(media),
@@ -5290,7 +5303,7 @@ impl Document {
             AllowImportRules::No,
         );
         self.share_media_lists(&sheet);
-        (ServoArc::new(sheet), scan.attr_references)
+        ServoArc::new(sheet)
     }
 
     /// Replace the media list of every `@media` rule in `sheet` with the page's list for the
@@ -6181,7 +6194,18 @@ impl Document {
             0 => self.containing_shadow_root_for(node),
             _ => None,
         };
-        let (sheet, references) = self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+        let (sheet, references, css) = match css {
+            Cow::Borrowed(text) if text.len() >= 256 => {
+                let (sheet, references) =
+                    self.parse_buffered_sheet(node, media.as_deref(), base.as_ref());
+                (sheet, references, self.collect_element_text(node))
+            }
+            css => {
+                let (sheet, references) =
+                    self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+                (sheet, references, css)
+            }
+        };
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
         let is_page_text = self.full_restyle_needed && load == 0;
@@ -6231,6 +6255,24 @@ impl Document {
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
         self.insert_parsed_stylesheet(node, entry, insert_at);
         self.restyle_for_rules(is_local);
+    }
+
+    // collect_element_text borrows only a single text child, buffered before parsing.
+    fn parse_buffered_sheet(
+        &mut self,
+        node: NodeId,
+        media: Option<&str>,
+        base: Option<&Url>,
+    ) -> (ServoArc<Stylesheet>, attr_references::AttrReferences) {
+        let [span] = self.style_text_spans(node)[..] else {
+            unreachable!("borrowed sheet text has one span")
+        };
+        let css = self.text_buf.get(span);
+        let scan = css_compat::SheetScan::of(css);
+        let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
+        let (source, range) = self.text_buf.sheet_source(span, rewritten);
+        let sheet = self.parse_sheet_source(source, range, media, base);
+        (sheet, scan.attr_references)
     }
 
     /// Give back the space that the text of a `<style>` keeps for more rules. Each append may have
@@ -7116,7 +7158,7 @@ impl Document {
             let Some(span) = links.text_span() else {
                 continue;
             };
-            let new_span = new_text.push(old_text.get(span));
+            let new_span = new_text.compact_from(&old_text, span);
             if has_written {
                 moved.insert(span, new_span);
             }

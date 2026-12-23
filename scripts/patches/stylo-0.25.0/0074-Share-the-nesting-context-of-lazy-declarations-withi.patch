@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 21:17:26 +0000
+Subject: [PATCH] Share the nesting context of lazy declarations within each
+ sheet
+
+A rule only needs a byte range and a pointer. Sharing the rule types leaves the locked allocation at 32 bytes including the Servo Arc header.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ properties/declaration_block.rs | 34 ++++++++++++++++++++++-----------
+ stylesheets/mod.rs              |  2 +-
+ 2 files changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
+index c90a620..d379584 100644
+--- a/properties/declaration_block.rs
++++ b/properties/declaration_block.rs
+@@ -236,18 +236,22 @@ pub(crate) struct LazyCssSource {
+     quirks_mode: QuirksMode,
+ }
+
++struct LazyRuleContext {
++    source: Arc<LazyCssSource>,
++    rule_types: CssRuleTypes,
++}
++
+ /// Deferred flat style-rule declaration block waiting for first read/write access.
+ pub(crate) struct LazyDeclarationBlock {
+-    source: Arc<LazyCssSource>,
++    context: Arc<LazyRuleContext>,
+     start: u32,
+     len: u32,
+-    rule_types: CssRuleTypes,
+ }
+
+ impl LazyDeclarationBlock {
+     fn parse(&self) -> PropertyDeclarationBlock {
+-        let buf = self
+-            .source
++        let source = &self.context.source;
++        let buf = source
+             .buffer
+             .get()
+             .expect("LazyCssSource finalized before any rule is exposed");
+@@ -255,17 +259,17 @@ impl LazyDeclarationBlock {
+         let end = start + self.len as usize;
+         let slice = &buf.css[start..end];
+         let mut context = ParserContext::new(
+-            self.source.origin,
+-            &self.source.url_data,
++            source.origin,
++            &source.url_data,
+             Some(CssRuleType::Style),
+             ParsingMode::DEFAULT,
+-            self.source.quirks_mode,
++            source.quirks_mode,
+             Cow::Borrowed(&buf.namespaces),
+             None,
+             None,
+             Default::default(),
+         );
+-        context.nesting_context.rule_types = self.rule_types;
++        context.nesting_context.rule_types = self.context.rule_types;
+         let mut input = Parser::new(slice);
+         parse_property_declaration_list(&mut context, &mut input, &[])
+     }
+@@ -274,6 +278,7 @@ impl LazyDeclarationBlock {
+ /// Accumulates flat style-rule declaration bodies during a single `Stylesheet::parse_rules` call.
+ pub(crate) struct LazyParseState {
+     source: Arc<LazyCssSource>,
++    contexts: crate::FxHashMap<CssRuleTypes, Arc<LazyRuleContext>>,
+     buf: String,
+ }
+
+@@ -286,6 +291,7 @@ impl LazyParseState {
+                 origin,
+                 quirks_mode,
+             }),
++            contexts: Default::default(),
+             buf: String::new(),
+         }
+     }
+@@ -303,11 +309,16 @@ impl LazyParseState {
+             self.buf.reserve(4096.max(body.len()));
+         }
+         self.buf.push_str(body);
++        let context = self.contexts.entry(rule_types).or_insert_with(|| {
++            Arc::new(LazyRuleContext {
++                source: self.source.clone(),
++                rule_types,
++            })
++        });
+         LazyDeclarationBlock {
+-            source: self.source.clone(),
++            context: context.clone(),
+             start,
+             len,
+-            rule_types,
+         }
+     }
+
+@@ -351,7 +362,8 @@ pub struct PropertyDeclarationBlock {
+ }
+
+ #[cfg(target_arch = "wasm32")]
+-const _: () = assert!(std::mem::size_of::<Locked<PropertyDeclarationBlock>>() <= 28);
++// Leave eight bytes for the reference count and allocation size in servo_arc.
++const _: () = assert!(std::mem::size_of::<Locked<PropertyDeclarationBlock>>() <= 24);
+
+ impl Lockable for PropertyDeclarationBlock {}
+
+diff --git a/stylesheets/mod.rs b/stylesheets/mod.rs
+index 54d8e0b..d413673 100644
+--- a/stylesheets/mod.rs
++++ b/stylesheets/mod.rs
+@@ -626,7 +626,7 @@ impl CssRuleType {
+ }
+
+ /// Set of rule types.
+-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+ pub struct CssRuleTypes(u32);
+
+ impl From<CssRuleType> for CssRuleTypes {
