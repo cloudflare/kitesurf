@@ -12,6 +12,8 @@ use crate::value::{ObjectId, Value};
 pub(crate) use code::{Code, ReachedCode};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
 pub(crate) use mark::Work;
+pub(crate) use sweep::free_contents;
+use sweep::Sweep;
 
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod burst_tests;
@@ -27,6 +29,8 @@ mod pace_tests;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod part_tests;
 mod sweep;
+#[cfg(test)]
+mod sweep_tests;
 mod weak;
 #[cfg(test)]
 mod young_job_tests;
@@ -267,6 +271,7 @@ fn run<V>(
     kind: Kind,
     code: Option<Code<'_>>,
 ) -> GcStats {
+    heap.complete_sweep();
     let full = kind != Kind::Young;
     #[cfg(test)]
     if !full {
@@ -284,15 +289,23 @@ fn run<V>(
     };
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
-    let stats = GcStats {
-        chunks_freed,
-        ..sweep::sweep(heap, &work, host)
+    let how = if kind == Kind::Full {
+        Sweep::InPieces
+    } else {
+        Sweep::AtOnce
     };
-    if full {
-        heap.trim(kind == Kind::FullAndTrim);
+    GcStats {
+        chunks_freed,
+        ..sweep::sweep(
+            heap,
+            &work,
+            host,
+            bytes_before,
+            young_died,
+            how,
+            kind == Kind::FullAndTrim,
+        )
     }
-    heap.finish_collection(full, bytes_before, young_died);
-    stats
 }
 
 impl Heap {

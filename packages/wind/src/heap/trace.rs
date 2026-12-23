@@ -420,6 +420,7 @@ impl Heap {
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
     /// which lets a dead one leave its list of captured variables to the next.
+    #[inline]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
         if let Some(elements) = header.elements {
             self.elements.free(elements);
@@ -500,6 +501,10 @@ impl Heap {
             gc_count: _,
             gc_threshold: _,
             pace: _,
+            watched: _,
+            unswept: _,
+            #[cfg(test)]
+                longest_sweep_step: _,
         } = self;
         revisit(&mut strings.dynamic, work);
         revisit(symbols, work);

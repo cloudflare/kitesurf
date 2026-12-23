@@ -11,28 +11,93 @@ use crate::heap::{Heap, ObjHeader, ObjectKind, payload_index};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::ObjectId;
 
-pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>) -> GcStats {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sweep {
+    AtOnce,
+    InPieces,
+}
+
+#[inline(always)]
+pub(crate) fn free_contents(
+    heap: &mut Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+) -> Option<HostHandle> {
+    let handle = release_external(heap, id, header);
+    heap.free_slots(id, header);
+    handle
+}
+
+#[inline(always)]
+fn dispose_object<V>(
+    heap: &mut Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+    host: &mut dyn HostHooks<V>,
+) {
+    if let Some(handle) = free_contents(heap, id, header) {
+        host.on_external_object_swept(handle);
+    }
+    if header.kind == ObjectKind::Host {
+        heap.external.remove_wrapper();
+        host.on_host_object_swept(header.host_handle());
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn try_lazy_sweep<V>(
+    heap: &mut Heap,
+    work: &Work,
+    host: &mut dyn HostHooks<V>,
+    bytes_before: usize,
+    young_died: bool,
+) -> Option<GcStats> {
+    let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
+        dispose_object(heap, id, header, host);
+    };
+    let released = heap.try_begin_sweep(bytes_before, young_died, &mut dispose)?;
+    Some(GcStats {
+        full: true,
+        objects_visited: work.visited,
+        objects_freed: released,
+        total_freed: released,
+        objects_live: heap.object_count(),
+        live_bytes: heap.live_bytes(),
+        ..GcStats::default()
+    })
+}
+
+pub(super) fn sweep<V>(
+    heap: &mut Heap,
+    work: &Work,
+    host: &mut dyn HostHooks<V>,
+    bytes_before: usize,
+    young_died: bool,
+    how: Sweep,
+    trim_at_once: bool,
+) -> GcStats {
     let full = work.full;
     let mut stats = GcStats {
         full,
         objects_visited: work.visited,
         ..GcStats::default()
     };
+    if full
+        && how == Sweep::InPieces
+        && let Some(stats) = try_lazy_sweep(heap, work, host, bytes_before, young_died)
+    {
+        return stats;
+    }
     let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
-        if let Some(handle) = release_external(heap, id, header) {
-            host.on_external_object_swept(handle);
-        }
-        heap.free_slots(id, header);
-        if header.kind == ObjectKind::Host {
-            heap.external.remove_wrapper();
-            host.on_host_object_swept(header.host_handle());
-        }
+        dispose_object(heap, id, header, host);
     };
     for page in heap.pages_to_sweep(full).into_iter().rev() {
         let swept = heap.sweep_page(page, &mut dispose);
         stats.cells_swept += swept.cells;
         stats.objects_freed += swept.freed;
     }
+    heap.prune_watched(full);
     if stats.objects_freed > 0 {
         heap.shapes.bump_all_proto_epochs();
     }
@@ -52,12 +117,24 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         + stats.closures_freed;
     stats.objects_live = heap.object_count();
     stats.live_bytes = heap.live_bytes();
+    if full {
+        heap.trim(trim_at_once);
+    }
+    heap.finish_collection(full, bytes_before, young_died);
     stats
 }
 
-/// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
-/// can let go of. This comes before `free_slots`, because the slot of a view names its buffer.
+#[inline(always)]
 fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
+    if header.kind == ObjectKind::ArrayBuffer || header.kind == ObjectKind::TypedArray {
+        return release_external_slow(heap, id, header);
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn release_external_slow(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
     let slot = payload_index(header);
     if header.kind == ObjectKind::ArrayBuffer {
         return heap.external.remove_buffer(slot).map(|entry| entry.handle);

@@ -133,6 +133,28 @@ impl ExternalBinary {
         }
     }
 
+    pub(crate) fn dead_view_objects(&self, marks: &super::bits::BitSet) -> Vec<ObjectId> {
+        if self.views.is_empty() {
+            return Vec::new();
+        }
+        self.views
+            .values()
+            .filter(|view| !marks.contains(view.object.raw()))
+            .map(|view| view.object)
+            .collect()
+    }
+
+    pub(crate) fn has_dead_buffers(
+        &self,
+        array_buffers: &super::Arena<super::ArrayBufferData>,
+    ) -> bool {
+        !self.buffers.is_empty()
+            && self
+                .buffers
+                .keys()
+                .any(|&slot| !array_buffers.is_clean(slot))
+    }
+
     pub(super) fn recompute_bytes(&self) -> usize {
         let buffers = self.buffers.values();
         let lengths: usize = buffers.map(|buffer| buffer.len as usize).sum();

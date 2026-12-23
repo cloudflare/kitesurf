@@ -18,10 +18,15 @@ mod parts;
 pub mod promise;
 mod trace;
 mod trim;
+mod unswept;
+mod watched;
+#[cfg(test)]
+pub(crate) use unswept::SWEEP_STEP;
 #[cfg(test)]
 mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
+pub(crate) use arena::ArenaSweep;
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
     FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackFrame,
@@ -366,6 +371,10 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    watched: watched::Watched,
+    unswept: Option<Box<unswept::Unswept>>,
+    #[cfg(test)]
+    longest_sweep_step: usize,
 }
 
 impl Default for Heap {
@@ -426,6 +435,10 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            watched: watched::Watched::default(),
+            unswept: None,
+            #[cfg(test)]
+            longest_sweep_step: 0,
         }
     }
 
@@ -470,12 +483,26 @@ impl Heap {
     }
 
     pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
+        self.note_collection();
+        let (live, external) = (self.live_bytes(), self.external.bytes());
+        self.set_pace(full, bytes_before, live, external, young_died);
+    }
+
+    pub(super) fn note_collection(&mut self) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
-        let live = self.live_bytes();
+    }
+
+    pub(super) fn set_pace(
+        &mut self,
+        full: bool,
+        bytes_before: usize,
+        live: usize,
+        external: usize,
+        young_died: bool,
+    ) {
         if full {
-            self.pace
-                .after_full(live, self.external.bytes(), young_died);
+            self.pace.after_full(live, external, young_died);
         } else {
             self.pace.after_young(bytes_before, live);
         }
@@ -750,7 +777,7 @@ impl Heap {
         if self.class_of_granule(id.raw()).is_none() {
             return false;
         }
-        self.kind_of(id) != ObjectKind::Free
+        self.kind_of(id) != ObjectKind::Free && !self.is_condemned(id)
     }
 
     fn reserve_granules(&mut self, additional: usize) {

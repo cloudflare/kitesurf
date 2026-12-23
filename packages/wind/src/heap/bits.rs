@@ -88,6 +88,13 @@ impl BitSet {
             }
         }
     }
+
+    pub(crate) fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
 }
 
 pub(crate) fn take_highest(word: &mut u64) -> Option<u32> {
@@ -104,13 +111,16 @@ mod tests {
     fn a_set_remembers_members_and_ignores_what_is_beyond_its_end() {
         let mut set = BitSet::with_len(70);
         assert!(set.insert(0) && set.insert(69));
+        assert_eq!(set.count(), 2);
         assert!(!set.insert(69));
         assert!(!set.insert(200) && !set.contains(200));
         set.remove(0);
         set.remove(200);
         assert!(!set.contains(0) && set.contains(69));
+        assert_eq!(set.count(), 1);
         set.resize(300);
         assert!(set.contains(69) && set.insert(200));
+        assert_eq!(set.count(), 2);
         assert_eq!(set.last(), Some(200));
         set.remove(200);
         assert_eq!(set.last(), Some(69));
@@ -119,6 +129,7 @@ mod tests {
         assert_eq!(set.capacity_bytes(), 16);
         set.clear();
         assert!(!set.contains(69) && set.last().is_none());
+        assert_eq!(set.count(), 0);
     }
 
     #[test]

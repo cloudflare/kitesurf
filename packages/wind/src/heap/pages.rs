@@ -50,6 +50,12 @@ pub(crate) struct Swept {
     pub(crate) freed: usize,
 }
 
+impl Swept {
+    pub(super) fn cost(self) -> usize {
+        1 + self.cells + self.freed
+    }
+}
+
 impl Heap {
     #[inline]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
@@ -73,6 +79,9 @@ impl Heap {
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
         self.ask_for_look();
         let index = class.index();
+        if self.unswept.is_some() {
+            self.sweep_for_page(class);
+        }
         if let Some(head) = self.pages.free[index].pop() {
             self.pages.used.push(head >> PAGE_SHIFT);
             self.free_heads[index] = self.cells[head as usize][0] as u32;
@@ -90,6 +99,14 @@ impl Heap {
         start
     }
 
+    pub(crate) fn reset_active_pages_for_full_sweep(&mut self) {
+        self.free_heads = [0; 4];
+        self.bump_next = [0; 4];
+        self.bump_end = [0; 4];
+        self.pages.used.clear();
+        self.pages.free = Default::default();
+    }
+
     /// Takes all pages out of use that have to be swept, which puts them back into the lists.
     /// The rest of a page that was never handed out joins its free cells there.
     pub(crate) fn pages_to_sweep(&mut self, full: bool) -> Vec<u32> {
@@ -102,6 +119,22 @@ impl Heap {
         }
         self.pages.free = Default::default();
         (1..self.page_class.len() as u32).collect()
+    }
+
+    // Frees one dead object before its page is swept; its cell stays unlinked until `sweep_page`.
+    // When `sweep_page` later visits it, `ObjectKind::Free` prevents double-disposal.
+    pub(super) fn free_early(
+        &mut self,
+        id: ObjectId,
+        dispose: &mut impl FnMut(&mut Self, ObjectId, &ObjHeader),
+    ) {
+        if let Some(class) = self.class_of_granule(id.raw())
+            && self.free_cell(id.raw(), class, dispose)
+        {
+            let bytes = class.cell_bytes() as usize;
+            self.live_bytes = self.live_bytes.saturating_sub(bytes);
+            self.freed_count += 1;
+        }
     }
 
     /// Frees the cells of `page` without a mark. `dispose` has to free what they own first.
@@ -145,6 +178,8 @@ impl Heap {
             return;
         }
         let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
+        let used = self.pages.used.iter().copied().max().unwrap_or(0);
+        let last = last.max(used);
         let len_for = |last: u32| (last as usize + 1) * PAGE_GRANULES as usize;
         if len_for(last) * 2 > self.cells.capacity() {
             return;
@@ -165,6 +200,7 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
     fn free_cell(
         &mut self,
         granule: u32,

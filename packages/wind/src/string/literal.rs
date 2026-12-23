@@ -48,12 +48,24 @@ impl StringArena {
 
     /// Only keeps the table from growing for ever, as nothing trusts an old id. So it is enough
     /// after a full collection, while the frequent small ones would visit every literal.
+    #[cfg(test)]
     pub(super) fn forget_freed_literals(&mut self) {
         let dynamic = &self.dynamic;
         self.literals.retain(|&hash, &mut id| {
             Self::raw(id)
                 .and_then(|raw| dynamic.get_raw(raw))
                 .is_some_and(|data| data.hash == hash)
+        });
+    }
+
+    // Drops dead literals right after marking so `literal()` cannot hand out a condemned slot.
+    // Checking `is_clean` works both before an eager sweep and before a lazy sweep.
+    pub(super) fn forget_dead_literals(&mut self) {
+        let dynamic = &self.dynamic;
+        self.literals.retain(|&hash, &mut id| {
+            Self::raw(id).is_some_and(|raw| {
+                dynamic.is_clean(raw) && dynamic.get_raw(raw).is_some_and(|data| data.hash == hash)
+            })
         });
     }
 
