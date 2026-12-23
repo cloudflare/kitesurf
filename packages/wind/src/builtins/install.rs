@@ -27,8 +27,7 @@ pub(super) fn global_eval(
     let Some(string) = value.as_string() else {
         return Ok(value);
     };
-    let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, string);
-    crate::vm::cold_ops::indirect_eval(vm, host, &source, decode_surrogates)
+    crate::vm::cold_ops::indirect_eval(vm, host, string)
 }
 
 fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {

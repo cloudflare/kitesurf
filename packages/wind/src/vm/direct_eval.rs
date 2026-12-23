@@ -4,6 +4,8 @@
 
 //! Direct eval runtime execution and arguments object construction.
 
+use std::sync::Arc;
+
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
@@ -301,21 +303,56 @@ fn declare_eval_functions(
     Ok(())
 }
 
+/// Attaches eval source text to chunks since `mark` without double-counting JS strings.
+/// Shared buffers are counted in `StringArena`; fresh buffers count in `ChunkArena`.
+fn attach_eval_source(
+    vm: &mut Vm,
+    mark: crate::compiler::bytecode::ChunkMark,
+    source: &Arc<str>,
+    shared: bool,
+) {
+    if shared {
+        vm.chunks.set_source_text(mark, source);
+    } else {
+        vm.chunks.add_source(mark, source);
+        let bytes = vm.chunks.page_bytes();
+        vm.heap.external.set_code_bytes(bytes);
+    }
+}
+
+/// Runs a due collection before parsing an eval whose compiled code would cross the threshold.
+/// Sharing source text removes duplicate `text_bytes`, which otherwise delays that collection.
+fn collect_before_eval(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source_len: usize) {
+    if vm.installing_builtins {
+        return;
+    }
+    if cfg!(feature = "gc_zeal") {
+        vm.collect_garbage(host);
+    } else if vm
+        .heap
+        .live_bytes()
+        .saturating_add(source_len.saturating_mul(2))
+        >= vm.heap.gc_threshold()
+    {
+        vm.collect_due(host);
+    }
+}
+
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
 /// belong to the code itself, and only sloppy `var` and functions become globals.
 pub(crate) fn indirect_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    source: &str,
-    decode_surrogates: bool,
+    source_id: crate::value::StringId,
 ) -> Result<Value, JsError> {
+    let (source, decode_surrogates, shared) = vm.heap.strings.share_eval_source(source_id);
     let rules = crate::parser::EvalRules {
         decode_surrogates,
         proposals: vm.proposals,
         ..Default::default()
     };
-    vm.collect_if_due(host);
-    let mut program = crate::parser::parse_direct_eval(source, &mut vm.atoms, false, rules)?;
+    collect_before_eval(vm, host, source.len());
+    let mut program = crate::parser::parse_direct_eval(&source, &mut vm.atoms, false, rules)?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
     let scope = EvalScope {
@@ -326,19 +363,12 @@ pub(crate) fn indirect_eval(
         && !vm.installing_builtins
         && !decode_surrogates
         && source.len() >= MIN_LAZY_EVAL_SOURCE;
-    let (script, text) = if lazy {
-        let text: std::sync::Arc<str> = std::sync::Arc::from(source);
-        let script = vm.lazy_store.add_script(std::sync::Arc::clone(&text));
-        (Some(script), Some(text))
-    } else {
-        (None, None)
-    };
+    let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(&source)));
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
-    if let Some(text) = &text {
-        vm.chunks.set_source_text(first, text);
-    } else if !decode_surrogates {
-        vm.attach_source(first, source);
+    if !decode_surrogates {
+        attach_eval_source(vm, first, &source, shared);
     }
+    drop(source);
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -456,8 +486,9 @@ fn prepare_direct_eval(
     frame: CallFrame,
     frame_index: usize,
     strict: bool,
-    source: &str,
+    source: &Arc<str>,
     decode_surrogates: bool,
+    shared: bool,
     args: ExtArgs,
     source_reg: u8,
 ) -> Result<(Value, Value), JsError> {
@@ -494,7 +525,7 @@ fn prepare_direct_eval(
     let first = vm.chunks.mark();
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
     if !decode_surrogates {
-        vm.attach_source(first, source);
+        attach_eval_source(vm, first, source, shared);
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
     let this = vm
@@ -553,7 +584,7 @@ pub(super) fn direct_eval(
         set_dest(vm, base + window, arg);
         return ExtOutcome::Continue;
     };
-    let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    let (source, decode_surrogates, shared) = vm.heap.strings.share_eval_source(source_id);
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Unhandled;
     };
@@ -570,7 +601,7 @@ pub(super) fn direct_eval(
             *entry = Value::from_object(global);
         }
     }
-    vm.collect_if_due(host);
+    collect_before_eval(vm, host, source.len());
     let result = (|| -> Result<Value, JsError> {
         let frame_index = vm.frames.len() - 1;
         let (closure, this) = prepare_direct_eval(
@@ -581,9 +612,11 @@ pub(super) fn direct_eval(
             strict,
             &source,
             decode_surrogates,
+            shared,
             args,
             source_reg,
         )?;
+        drop(source);
         vm.call_value(closure, this, &[], host)
     })();
     match result {

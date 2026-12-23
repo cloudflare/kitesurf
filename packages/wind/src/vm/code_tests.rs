@@ -93,6 +93,64 @@ fn outlives(setup: &str, steps: &[(&str, &str)]) {
 }
 
 #[test]
+fn shared_eval_text_is_counted_once_and_survives_gc() {
+    let mut engine = engine();
+    run(
+        &mut engine,
+        "var src = '(function () { /* ' + 'a'.repeat(60000) + ' */ return 7; })'; 0",
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let code_before = code_bytes(&engine);
+    assert_eq!(
+        run(
+            &mut engine,
+            "var fnA = eval(src), fnB = (0, eval)(src); fnA() + fnB()"
+        ),
+        "14"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    assert!(code_bytes(&engine) < code_before + 16_384);
+    assert_eq!(
+        run(
+            &mut engine,
+            "fnA.toString() === src.slice(1, -1) && fnB.toString() === src.slice(1, -1)"
+        ),
+        "true"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "var j = '[\"' + 'z'.repeat(200) + '\"]'; eval(j); JSON.parse(j)[0].length"
+        ),
+        "200"
+    );
+    run(
+        &mut engine,
+        &format!(
+            "var keptScript = () => {{ /* {} */ return 9; }}; 0",
+            "b".repeat(40_000)
+        ),
+    );
+    let with_kept = code_bytes(&engine);
+    assert!(with_kept >= 40_000);
+    run(&mut engine, "src = null; fnB = null; 0");
+    collect(&mut engine);
+    assert_eq!(
+        run(&mut engine, "fnA() + ',' + fnA.toString().length"),
+        "7,60032"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    run(&mut engine, "fnA = null; 0");
+    collect(&mut engine);
+    assert!(code_bytes(&engine) >= 40_000);
+    assert_eq!(run(&mut engine, "keptScript()"), "9");
+    run(&mut engine, "keptScript = null; 0");
+    collect(&mut engine);
+    assert!(code_bytes(&engine) < with_kept - 35_000);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
 fn code_that_ran_once_leaves_nothing_behind() {
     for (body, count) in [
         ("eval('var a = ' + i + '; a + 1')", 10_000),

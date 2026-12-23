@@ -97,6 +97,7 @@ impl StringArena {
         };
         let stored = match &data.kind {
             StringKind::Ascii(text) => text.get(range).map(Stored::Ascii),
+            StringKind::Shared(text) => text.get(range).map(Stored::Ascii),
             StringKind::Latin1(bytes) => bytes.get(range).map(Stored::Latin1),
             StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
