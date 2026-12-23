@@ -66,8 +66,10 @@ pub(super) struct TableInput<'a> {
     pub(super) style: &'a BoxStyle,
     /// The content inline size that the containing block gives the table.
     pub(super) available: f32,
-    /// The definite content block size, if the table has one.
+    /// The definite content block size, if the parent imposes one.
     pub(super) content_block: Option<f32>,
+    /// What percentage block sizes of the table refer to: its containing block's block size.
+    pub(super) pct_block: Option<f32>,
     /// What percentage paddings of the table refer to: its containing block's inline size.
     pub(super) basis: f32,
     pub(super) quirks: bool,
@@ -114,12 +116,10 @@ pub(super) enum Refusal {
     CollapsedTrack,
     PercentPadding,
     PercentHeight,
-    GroupHeight,
-    DefiniteHeight,
     NotHorizontal,
 }
 
-pub(super) const REFUSALS: [(Refusal, &str); 10] = [
+pub(super) const REFUSALS: [(Refusal, &str); 8] = [
     (Refusal::Empty, "empty"),
     (Refusal::FixedLayout, "fixedLayout"),
     (Refusal::CollapsedBorders, "collapsedBorders"),
@@ -127,8 +127,6 @@ pub(super) const REFUSALS: [(Refusal, &str); 10] = [
     (Refusal::CollapsedTrack, "collapsedTrack"),
     (Refusal::PercentPadding, "percentPadding"),
     (Refusal::PercentHeight, "percentHeight"),
-    (Refusal::GroupHeight, "groupHeight"),
-    (Refusal::DefiniteHeight, "definiteHeight"),
     (Refusal::NotHorizontal, "notHorizontal"),
 ];
 
@@ -150,6 +148,8 @@ pub(super) struct TableScratch {
     spanning: Vec<usize>,
     singles: Vec<usize>,
     caption_rects: Vec<PhysicalRect>,
+    row_percent: Vec<f32>,
+    missing: Vec<f32>,
 }
 
 impl Default for TableScratch {
@@ -171,6 +171,8 @@ impl Default for TableScratch {
             spanning: Vec::new(),
             singles: Vec::new(),
             caption_rects: Vec::new(),
+            row_percent: Vec::new(),
+            missing: Vec::new(),
         }
     }
 }
@@ -193,12 +195,12 @@ pub(super) fn layout(
     if style.border_collapse == BorderCollapse::Collapse && input.collapsed.is_none() {
         return Err(Refusal::CollapsedBorders);
     }
-    if input.content_block.is_some()
-        || !style.height.is_auto()
-        || !style.min_height.is_auto()
-        || !style.max_height.is_auto()
-    {
-        return Err(Refusal::DefiniteHeight);
+    // The probe cannot know the block basis of a percentage table height, so it stays refused.
+    if matches!(
+        style.height,
+        LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
+    ) {
+        return Err(Refusal::PercentHeight);
     }
     if padding_edges(style, 0.0) != padding_edges(style, 100.0) {
         return Err(Refusal::PercentPadding);
@@ -220,23 +222,43 @@ pub(super) fn layout(
         if padding_edges(s, 0.0) != padding_edges(s, 100.0) {
             return Err(Refusal::PercentPadding);
         }
-        if matches!(
-            s.height,
-            LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
-        ) {
-            return Err(Refusal::PercentHeight);
-        }
-    }
-    for row in input.rows {
-        if let Some(group) = row.group {
-            if !sizes.style(group).height.is_auto() {
-                return Err(Refusal::GroupHeight);
-            }
-        }
     }
     let (border, padding, sx, sy) = table_edges(style, collapsed, input.basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let pb_block = border[0] + border[2] + padding[0] + padding[2];
+    let own_limit = |value: LengthPctAuto| {
+        if input.content_block.is_some() && value.has_percentage() {
+            LengthPctAuto::Auto
+        } else {
+            value
+        }
+    };
+    let min_h = own_limit(style.min_height)
+        .resolve(input.pct_block)
+        .filter(|v| v.is_finite())
+        .map(|v| box_border_size(style, v.max(0.0), pb_block))
+        .unwrap_or(pb_block)
+        .max(pb_block);
+    let max_h = own_limit(style.max_height)
+        .resolve(input.pct_block)
+        .filter(|v| v.is_finite())
+        .map(|v| box_border_size(style, v.max(0.0), pb_block))
+        .unwrap_or(f32::INFINITY)
+        .max(min_h);
+    let block_basis = match input.content_block {
+        Some(used) => Some(used.max(0.0)),
+        None => style
+            .height
+            .resolve(input.pct_block)
+            .filter(|v| v.is_finite()),
+    };
+    let explicit_border_h = match input.content_block {
+        Some(used) => Some((used.max(0.0) + pb_block).max(min_h).min(max_h)),
+        None => block_basis
+            .map(|v| box_border_size(style, v.max(0.0), pb_block))
+            .map(|v| v.max(min_h).min(max_h)),
+    };
+    let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
     let spacing = sx * (input.cols as f32 + 1.0);
     let (min_b, max_b) = measure_columns(input, sizes, scratch, out);
     let avail = input.available.max(0.0);
@@ -279,6 +301,8 @@ pub(super) fn layout(
         spanning,
         singles,
         caption_rects,
+        row_percent,
+        missing,
     } = scratch;
 
     // The captions, top ones and bottom ones, each from their own edge of the table.
@@ -296,7 +320,7 @@ pub(super) fn layout(
             Some(v) => box_border_size(cs, v.max(0.0), inset),
             None => auto_w.max(inset),
         };
-        let offset = relative_offset_dir(cs, Some(border_box_width), None, style.direction);
+        let offset = relative_offset_dir(cs, Some(border_box_width), table_block, style.direction);
         let size = sizes.at(cap.item, width, None);
         out.questions[1] += 1;
         let height = size.block;
@@ -386,9 +410,16 @@ pub(super) fn layout(
     rows.resize(nrows, 0.0);
     definite.clear();
     definite.resize(nrows, false);
+    row_percent.clear();
+    row_percent.resize(nrows, 0.0);
     for (i, row) in input.rows.iter().enumerate() {
-        let h = specified_px(sizes.style(row.item).height);
-        rows[i] = h.unwrap_or(0.0).max(0.0);
+        let height = sizes.style(row.item).height;
+        if let LengthPctAuto::Percent(percent) = height {
+            row_percent[i] = percent.max(0.0);
+        } else if let Some(h) = height.resolve(block_basis).filter(|v| v.is_finite()) {
+            rows[i] = rows[i].max(h.max(0.0));
+            definite[i] = true;
+        }
     }
     natural.clear();
     natural.resize(input.cells.len(), 0.0);
@@ -422,7 +453,12 @@ pub(super) fn layout(
             continue;
         }
         let cs = sizes.style(cell.item);
-        let Some(h) = cs.height.resolve(None).filter(|v| v.is_finite()) else {
+        if let LengthPctAuto::Percent(percent) = cs.height {
+            let slot = &mut row_percent[cell.row];
+            *slot = slot.max(percent);
+            continue;
+        }
+        let Some(h) = cs.height.resolve(block_basis).filter(|v| v.is_finite()) else {
             continue;
         };
         let p = padding_edges(cs, content_width);
@@ -455,7 +491,68 @@ pub(super) fn layout(
             natural[idx] - spanned,
         );
     }
-    let grid_border_h = pb_block + rows.iter().sum::<f32>() + sy * (nrows as f32 + 1.0);
+    // A row group with a height of its own shares the extra height out among its rows.
+    let mut start = 0;
+    while start < nrows {
+        let group = input.rows[start].group;
+        let mut end = start + 1;
+        while end < nrows && input.rows[end].group == group {
+            end += 1;
+        }
+        if let Some(gid) = group {
+            let h = sizes
+                .style(gid)
+                .height
+                .resolve(block_basis)
+                .filter(|v| v.is_finite());
+            if let Some(h) = h {
+                let spanned = rows[start..end].iter().sum::<f32>()
+                    + sy * (end - start).saturating_sub(1) as f32;
+                if h > spanned + 1e-4 {
+                    distribute_row_extra(&mut rows[start..end], &definite[start..end], h - spanned);
+                }
+                for slot in &mut definite[start..end] {
+                    *slot = true;
+                }
+            }
+        }
+        start = end;
+    }
+    let base_grid_border = pb_block + rows.iter().sum::<f32>() + sy * (nrows as f32 + 1.0);
+    // A height or a maximum height never makes a table shorter than its rows.
+    let desired_grid = explicit_border_h.unwrap_or(base_grid_border);
+    let target_grid_border = desired_grid
+        .max(min_h)
+        .min(max_h.max(min_h))
+        .max(base_grid_border);
+    if target_grid_border > base_grid_border + 1e-4 && !rows.is_empty() {
+        let mut extra = target_grid_border - base_grid_border;
+        if explicit_border_h.is_some() {
+            let share_basis = target_grid_border - pb_block - 2.0 * sy;
+            missing.clear();
+            missing.extend(
+                rows.iter()
+                    .zip(row_percent.iter())
+                    .map(|(row, percent)| (percent * share_basis - row).max(0.0)),
+            );
+            let asked: f32 = missing.iter().sum();
+            if asked > 0.0 {
+                let given = asked.min(extra);
+                for (row, missing) in rows.iter_mut().zip(missing.iter()) {
+                    *row += missing * given / asked;
+                }
+                for (definite, percent) in definite.iter_mut().zip(row_percent.iter()) {
+                    *definite |= *percent > 0.0;
+                }
+                extra -= given;
+            }
+        }
+        distribute_row_extra(rows, definite, extra);
+        for slot in definite.iter_mut() {
+            *slot = true;
+        }
+    }
+    let grid_border_h = target_grid_border;
     let phys_table_size = PhysicalSize {
         width: border_box_width,
         height: grid_border_h,
@@ -473,7 +570,7 @@ pub(super) fn layout(
     for row in input.rows {
         let group = row.group.map(|g| sizes.style(g));
         let (gx, gy) = group.map_or((0.0, 0.0), |s| {
-            relative_offset_dir(s, table_inline, None, style.direction)
+            relative_offset_dir(s, table_inline, table_block, style.direction)
         });
         let group_block = group.and_then(|s| specified_px(s.height));
         let (rx, ry) = relative_offset_dir(
@@ -540,7 +637,7 @@ pub(super) fn layout(
         let top = row_y[i];
         let bottom = row_y[end - 1] + rows[end - 1];
         let offset = group.map_or((0.0, 0.0), |g| {
-            relative_offset_dir(sizes.style(g), table_inline, None, style.direction)
+            relative_offset_dir(sizes.style(g), table_inline, table_block, style.direction)
         });
         let group_rect = if group.is_some() {
             LogicalRect {

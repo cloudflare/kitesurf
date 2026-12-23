@@ -63,6 +63,7 @@ struct Gathered {
     structure: Structure,
     content_inline: f32,
     available: f32,
+    pct_block: Option<f32>,
     old_width: f32,
     imposed: Option<f32>,
     unknown_available: bool,
@@ -178,6 +179,30 @@ fn gather(
         let (border, padding, ..) = table_edges(style, collapsed.as_ref(), 0.0);
         let bp = border[1] + border[3] + padding[1] + padding[3];
         let content_inline = (table_rect.width - bp).max(0.0);
+        let parent = fragments.get(table_frag).and_then(|f| f.parent);
+        // A block child's percentage block basis is the content height of its nearest ancestor with
+        // a definite height; an auto-height box passes its own basis on.
+        let mut pct_block = None;
+        let mut walk = parent;
+        for _ in 0..32 {
+            let Some(id) = walk else { break };
+            let Some(fragment) = fragments.get(id) else {
+                break;
+            };
+            let Some(style) = boxes.style(fragment.box_id) else {
+                break;
+            };
+            if !style.height.is_auto() {
+                if let Some(rect) = old.exact_rect(id) {
+                    let border = fragment.border(fragments);
+                    let padding = fragment.padding_rect(fragments);
+                    pct_block =
+                        Some((rect.height - border.top - border.bottom - padding.height).max(0.0));
+                }
+                break;
+            }
+            walk = fragment.parent;
+        }
         let parent_content = fragments
             .get(table_frag)
             .and_then(|f| f.parent)
@@ -320,6 +345,7 @@ fn gather(
             structure,
             content_inline,
             available,
+            pct_block,
             old_width: table_rect.width,
             imposed,
             unknown_available,
@@ -436,6 +462,7 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             style,
             available,
             content_block: None,
+            pct_block: table.pct_block,
             basis,
             imposed: table.imposed,
             quirks,
