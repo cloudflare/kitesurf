@@ -10,7 +10,7 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, RubyExtents, FragmentGlyph, FragmentInit, FragmentPayload, LineBox, LineItem};
-use crate::geometry::{IntrinsicSizes, PhysicalRect, WritingMode};
+use crate::geometry::{Direction, IntrinsicSizes, PhysicalRect, WritingMode};
 use crate::style_extract::{BoxStyle, RubyAlign, RubyOverhang};
 use crate::{BoxId, FragmentId};
 
@@ -577,7 +577,11 @@ fn align_fragment(
         .sum();
     let gaps = glyph_gaps(&line_items, &texts, &all_glyphs);
     let whitespace_count = gaps.iter().flatten().filter(|&&gap| gap).count();
-    let (offset, per_glyph, per_space) = match align {
+    let box_id = ctx.fragments.get(frag).map(|fragment| fragment.box_id);
+    let rtl = box_id
+        .and_then(|box_id| ctx.boxes.style(box_id))
+        .is_some_and(|style| style.direction == Direction::Rtl);
+    let (mut offset, per_glyph, per_space) = match align {
         RubyAlign::Start => (0.0, 0.0, 0.0),
         RubyAlign::Center => (extra * 0.5, 0.0, 0.0),
         RubyAlign::SpaceBetween => {
@@ -598,6 +602,21 @@ fn align_fragment(
             }
         }
     };
+    // The content of a right-to-left part starts at the inline end, so the space beside it
+    // moves it back toward the start instead of forward.
+    if rtl {
+        offset = match align {
+            RubyAlign::Start => 0.0,
+            RubyAlign::Center => -extra * 0.5,
+            RubyAlign::SpaceBetween if whitespace_count > 0 || total_glyphs > 0 => -extra,
+            RubyAlign::SpaceBetween => -extra * 0.5,
+            RubyAlign::SpaceAround if whitespace_count > 0 => {
+                let inner = extra / (whitespace_count as f32 + 1.0);
+                inner * 0.5 - extra
+            }
+            RubyAlign::SpaceAround => -extra * 0.5,
+        };
+    }
     let marks = StretchMarks::new(ctx.fragments, &line_items, &all_glyphs, &gaps, (offset, per_glyph, per_space), target, vertical);
     let mut runs = gaps.into_iter();
     let mut new_items = Vec::new();

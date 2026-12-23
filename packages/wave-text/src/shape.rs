@@ -207,6 +207,8 @@ pub enum CapsMode {
 pub struct ShapeFeatures {
     pub small_caps: bool,
     pub caps: CapsMode,
+    /// `unicase` with a small-caps fallback: lowercase uppercase letters and apply `smcp`.
+    pub unicase_small_caps: bool,
     /// Set on the segments a missing caps feature synthesizes, to keep their cache apart.
     pub synthetic_caps: bool,
     pub extra_features: Box<[([u8; 4], u32)]>,
@@ -637,10 +639,43 @@ impl Shaper {
         features: &ShapeFeatures,
         out: &mut ShapedBuffer,
     ) {
+        let resolved = self.resolve_caps_features(&params, features);
+        let features = resolved.as_ref().unwrap_or(features);
         if features.caps != CapsMode::Normal && self.shape_synthetic_caps(params, features, out) {
             return;
         }
         self.shape_run_plain(params, features, out);
+    }
+
+    /// Replace a caps mode the font has no feature for with the mode the reference falls back to.
+    fn resolve_caps_features(
+        &mut self,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+    ) -> Option<ShapeFeatures> {
+        if features.caps == CapsMode::Normal || !has_font_data(params) {
+            return None;
+        }
+        let entry = self.base_font_for(params);
+        let font = entry.font.as_ref()?;
+        let caps = match features.caps {
+            CapsMode::PetiteCaps if !gsub_has_feature(font, *b"pcap") => CapsMode::SmallCaps,
+            CapsMode::AllPetiteCaps if !gsub_has_feature(font, *b"pcap") => CapsMode::AllSmallCaps,
+            CapsMode::Unicase
+                if !gsub_has_feature(font, *b"unic") && gsub_has_feature(font, *b"smcp") =>
+            {
+                let mut resolved = features.clone();
+                resolved.unicase_small_caps = true;
+                return Some(resolved);
+            }
+            caps => caps,
+        };
+        if caps == features.caps {
+            return None;
+        }
+        let mut resolved = features.clone();
+        resolved.caps = caps;
+        Some(resolved)
     }
 
     fn shape_run_plain(
@@ -711,14 +746,21 @@ impl Shaper {
                 .source_offset
                 .saturating_add(u32::try_from(segment.start).unwrap_or(u32::MAX));
             if segment.synth {
-                let (upper, map) = uppercase_with_map(segment_text);
+                let (mapped, map, scale, caps) = if features.unicase_small_caps {
+                    let (lower, map) = lowercase_with_map(segment_text);
+                    (lower, map, 1.0, CapsMode::SmallCaps)
+                } else {
+                    let (upper, map) = uppercase_with_map(segment_text);
+                    (upper, map, SYNTHETIC_CAPS_SCALE, CapsMode::Normal)
+                };
                 let mut segment_features = features.clone();
-                segment_features.caps = CapsMode::Normal;
+                segment_features.caps = caps;
+                segment_features.unicase_small_caps = false;
                 segment_features.synthetic_caps = true;
                 let segment_params = ShapeRunParams {
-                    text: &upper,
+                    text: &mapped,
                     source_offset: segment_offset,
-                    font_size_px: params.font_size_px * SYNTHETIC_CAPS_SCALE,
+                    font_size_px: params.font_size_px * scale,
                     ..params
                 };
                 let glyph_mark = out.glyphs.len();
@@ -730,7 +772,14 @@ impl Shaper {
                     source_offset: segment_offset,
                     ..params
                 };
-                self.shape_run_plain(segment_params, features, out);
+                if features.unicase_small_caps {
+                    let mut segment_features = features.clone();
+                    segment_features.caps = CapsMode::Normal;
+                    segment_features.unicase_small_caps = false;
+                    self.shape_run_plain(segment_params, &segment_features, out);
+                } else {
+                    self.shape_run_plain(segment_params, features, out);
+                }
             }
         }
         true
@@ -762,21 +811,28 @@ impl Shaper {
                 .source_offset
                 .saturating_add(u32::try_from(segment.start).unwrap_or(u32::MAX));
             let (segment_total, segment_trailing) = if segment.synth {
-                let (upper, map) = uppercase_with_map(&text[segment.start..segment.end]);
-                let upper_trim = map_original_to_upper(&map, trim, upper.len());
+                let (mapped, map, scale, caps) = if features.unicase_small_caps {
+                    let (lower, map) = lowercase_with_map(&text[segment.start..segment.end]);
+                    (lower, map, 1.0, CapsMode::SmallCaps)
+                } else {
+                    let (upper, map) = uppercase_with_map(&text[segment.start..segment.end]);
+                    (upper, map, SYNTHETIC_CAPS_SCALE, CapsMode::Normal)
+                };
+                let mapped_trim = map_original_to_transformed(&map, trim, mapped.len());
                 let mut segment_features = features.clone();
-                segment_features.caps = CapsMode::Normal;
+                segment_features.caps = caps;
+                segment_features.unicase_small_caps = false;
                 segment_features.synthetic_caps = true;
                 let segment_params = ShapeRunParams {
-                    text: &upper,
+                    text: &mapped,
                     source_offset: segment_offset,
-                    font_size_px: params.font_size_px * SYNTHETIC_CAPS_SCALE,
+                    font_size_px: params.font_size_px * scale,
                     ..params
                 };
                 self.measure_run_advance_split_plain(
                     segment_params,
                     &segment_features,
-                    upper_trim,
+                    mapped_trim,
                     known_single_word,
                     scratch,
                 )
@@ -786,13 +842,26 @@ impl Shaper {
                     source_offset: segment_offset,
                     ..params
                 };
-                self.measure_run_advance_split_plain(
-                    segment_params,
-                    features,
-                    trim,
-                    known_single_word,
-                    scratch,
-                )
+                if features.unicase_small_caps {
+                    let mut segment_features = features.clone();
+                    segment_features.caps = CapsMode::Normal;
+                    segment_features.unicase_small_caps = false;
+                    self.measure_run_advance_split_plain(
+                        segment_params,
+                        &segment_features,
+                        trim,
+                        known_single_word,
+                        scratch,
+                    )
+                } else {
+                    self.measure_run_advance_split_plain(
+                        segment_params,
+                        features,
+                        trim,
+                        known_single_word,
+                        scratch,
+                    )
+                }
             };
             total += segment_total;
             trailing += segment_trailing;
@@ -888,6 +957,8 @@ impl Shaper {
         features: &ShapeFeatures,
         out: &mut ShapedBuffer,
     ) {
+        let resolved = self.resolve_caps_features(&params, features);
+        let features = resolved.as_ref().unwrap_or(features);
         if features.caps != CapsMode::Normal && self.shape_synthetic_caps(params, features, out) {
             return;
         }
@@ -992,6 +1063,8 @@ impl Shaper {
         features: &ShapeFeatures,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
+        let resolved = self.resolve_caps_features(&params, features);
+        let features = resolved.as_ref().unwrap_or(features);
         if features.caps != CapsMode::Normal
             && self.caps_synthesis_targets_for(&params, features).is_some()
         {
@@ -1196,6 +1269,8 @@ impl Shaper {
         known_single_word: bool,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
+        let resolved = self.resolve_caps_features(&params, features);
+        let features = resolved.as_ref().unwrap_or(features);
         if features.caps != CapsMode::Normal {
             if let Some(measured) = self.measure_synthetic_caps(
                 params,
@@ -1648,6 +1723,9 @@ fn features_key(features: &ShapeFeatures) -> u64 {
     if features.small_caps {
         hash = (hash.rotate_left(5) ^ 1).wrapping_mul(WORD_KEY_MIX);
     }
+    if features.unicase_small_caps {
+        hash = (hash.rotate_left(5) ^ 4).wrapping_mul(WORD_KEY_MIX);
+    }
     if let Some(language) = &features.language {
         for &byte in language.as_bytes() {
             hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(WORD_KEY_MIX);
@@ -1686,7 +1764,8 @@ fn shape_features(params: &ShapeRunParams<'_>, extra: &ShapeFeatures) -> SmallVe
             features.push(Feature::new(PCAP_TAG, 1, ..));
             features.push(Feature::new(C2PC_TAG, 1, ..));
         }
-        CapsMode::Unicase => features.push(Feature::new(UNIC_TAG, 1, ..)),
+        CapsMode::Unicase if !extra.unicase_small_caps => features.push(Feature::new(UNIC_TAG, 1, ..)),
+        CapsMode::Unicase => {}
         CapsMode::TitlingCaps => features.push(Feature::new(TITL_TAG, 1, ..)),
     }
     for &(tag, value) in extra.extra_features.iter() {
@@ -1788,30 +1867,42 @@ fn char_caps_synthesized(ch: char, lower_synth: bool, upper_synth: bool) -> bool
 
 /// Uppercase `text` and record where each source byte starts in the result.
 fn uppercase_with_map(text: &str) -> (String, Vec<(u32, u32)>) {
-    let mut upper = String::with_capacity(text.len());
-    let mut map: Vec<(u32, u32)> = Vec::with_capacity(text.len() + 1);
-    for (original, ch) in text.char_indices() {
-        map.push((upper.len() as u32, original as u32));
-        for mapped in ch.to_uppercase() {
-            upper.push(mapped);
-        }
-    }
-    map.push((upper.len() as u32, text.len() as u32));
-    (upper, map)
+    case_map(text, |ch| ch.to_uppercase())
 }
 
-fn map_original_to_upper(map: &[(u32, u32)], original: usize, fallback: usize) -> usize {
+/// Lowercase `text` and record where each source byte starts in the result.
+fn lowercase_with_map(text: &str) -> (String, Vec<(u32, u32)>) {
+    case_map(text, |ch| ch.to_lowercase())
+}
+
+fn case_map<I: Iterator<Item = char>>(
+    text: &str,
+    mut map_char: impl FnMut(char) -> I,
+) -> (String, Vec<(u32, u32)>) {
+    let mut mapped = String::with_capacity(text.len());
+    let mut map: Vec<(u32, u32)> = Vec::with_capacity(text.len() + 1);
+    for (original, ch) in text.char_indices() {
+        map.push((mapped.len() as u32, original as u32));
+        for next in map_char(ch) {
+            mapped.push(next);
+        }
+    }
+    map.push((mapped.len() as u32, text.len() as u32));
+    (mapped, map)
+}
+
+fn map_original_to_transformed(map: &[(u32, u32)], original: usize, fallback: usize) -> usize {
     let target = u32::try_from(original).unwrap_or(u32::MAX);
     map.iter()
         .find(|(_, source)| *source >= target)
-        .map_or(fallback, |(upper, _)| *upper as usize)
+        .map_or(fallback, |(mapped, _)| *mapped as usize)
 }
 
-/// Rebase glyph clusters shaped on an uppercase segment back onto the source segment.
+/// Rebase glyph clusters shaped on a transformed segment back onto the source segment.
 fn remap_synthetic_clusters(glyphs: &mut [ShapedGlyph], source_offset: u32, map: &[(u32, u32)]) {
     for glyph in glyphs {
         let local = glyph.cluster.saturating_sub(source_offset);
-        let index = map.partition_point(|(upper, _)| *upper <= local);
+        let index = map.partition_point(|(mapped, _)| *mapped <= local);
         if index > 0 {
             glyph.cluster = source_offset.saturating_add(map[index - 1].1);
         }

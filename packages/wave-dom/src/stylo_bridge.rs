@@ -1997,6 +1997,15 @@ pub fn set_font_metrics_hook(hook: FontMetricsHook) {
     FONT_METRICS_HOOK.with(|cell| cell.set(Some(hook)));
 }
 
+/// Query the host font metrics for a computed `font` struct.
+pub fn query_font_metrics(
+    font: &Font,
+    base_size: CSSPixelLength,
+    flags: QueryFontMetricsFlags,
+) -> Option<FontMetrics> {
+    FONT_METRICS_HOOK.with(|cell| cell.get().and_then(|hook| hook(font, base_size, flags)))
+}
+
 #[derive(Debug)]
 struct WaveFontMetricsProvider;
 

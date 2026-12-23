@@ -75,8 +75,7 @@ fn build_segments(
     let mut scratch = ShapedBuffer::default();
     let mut segments = Vec::new();
     let mut start = 0usize;
-    let break_count = breaks.len();
-    for (idx, br) in breaks.iter().copied().enumerate() {
+    for br in breaks.iter().copied() {
         let end = usize::try_from(br.byte_offset).unwrap_or(collapsed.len());
         if end < start || end > collapsed.len() {
             continue;
@@ -91,13 +90,11 @@ fn build_segments(
         if br.soft_hyphen && visible_end >= 2 {
             visible_end -= 2;
         }
-        let is_sentinel = idx + 1 == break_count && !final_mandatory;
-        let trim =
-            if mode.collapses_spaces() || (mode.allows_wrap() && !br.mandatory && !is_sentinel) {
-                trim_end_ws_len(&collapsed[..visible_end])
-            } else {
-                visible_end
-            };
+        let trim = if mode.collapses_spaces() || mode.allows_wrap() {
+            trim_end_ws_len(&collapsed[..visible_end])
+        } else {
+            visible_end
+        };
         let value = &collapsed[start..visible_end];
         let trim_local = trim.saturating_sub(start).min(value.len());
         let (width, trailing) = if value.is_empty() {

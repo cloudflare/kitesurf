@@ -72,6 +72,8 @@ pub struct ColumnInfo {
     pub content_height: f32,
     /// Height of the columns when other multi-column boxes are cut between them, else zero.
     pub around_columns: f32,
+    /// The first row did not fit in the rest of the outer column: the box starts in the next one.
+    pub starts_next_column: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum LineItem {

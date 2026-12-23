@@ -485,6 +485,39 @@ fn todomvc_footer_topology_emits_three_correctly_positioned_fragments() {
 }
 
 #[test]
+fn cloned_inline_box_keeps_both_edges_on_every_line() {
+    let html = "<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}</style>\
+         <div style='width:160px'><span id=sp style='padding:2px 8px;box-decoration-break:clone'>\
+         one two three four five</span></div>";
+    let dom = layout(html);
+    let decos = decorations(&dom, "#sp");
+    assert_eq!(decos.len(), 2, "the span spans two lines: {decos:?}");
+    assert!(
+        (decos[0].x - 0.0).abs() < 0.05 && (decos[0].w - 140.8).abs() < 0.05,
+        "first line: {:?}",
+        decos[0]
+    );
+    assert!(
+        (decos[1].x - 0.0).abs() < 0.05 && (decos[1].w - 102.4).abs() < 0.05,
+        "second line: {:?}",
+        decos[1]
+    );
+    let sliced = layout(&html.replace("box-decoration-break:clone", "box-decoration-break:slice"));
+    let sliced_decos = decorations(&sliced, "#sp");
+    assert_eq!(sliced_decos.len(), 2);
+    assert!(
+        (sliced_decos[0].w - 132.8).abs() < 0.05,
+        "slice first line: {:?}",
+        sliced_decos[0]
+    );
+    assert!(
+        (sliced_decos[1].w - 94.4).abs() < 0.05,
+        "slice second line: {:?}",
+        sliced_decos[1]
+    );
+}
+
+#[test]
 fn block_only_padding_does_not_change_line_metrics() {
     let padded = layout(
         "<div id=root style='width:800px;font:16px/20px sans-serif'>\

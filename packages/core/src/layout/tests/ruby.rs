@@ -1045,6 +1045,71 @@ fn annotations_in_columns_make_their_line_taller() {
 }
 
 #[test]
+fn a_right_to_left_base_is_centred_under_its_annotation() {
+    let page = Page::new(
+        "<div style=\"width:200px;text-align:center\"><ruby id=a><i id=a1 style=\"display:inline-block;width:20px;height:10px\"></i>\
+         <rt id=at><i style=\"display:inline-block;width:80px;height:5px\"></i></rt></ruby></div>\
+         <div dir=rtl style=\"width:200px\"><ruby id=e><i id=e1 style=\"display:inline-block;width:20px;height:10px\"></i>\
+         <rt id=et><i style=\"display:inline-block;width:80px;height:5px\"></i></rt></ruby></div>",
+    );
+    assert_close(page.rect("#a")[0], 60.0, 0.05, "left-to-right ruby x");
+    assert_close(page.rect("#a1")[0], 90.0, 0.05, "left-to-right base x");
+    assert_close(page.rect("#e")[0], 120.0, 0.05, "right-to-left ruby x");
+    assert_close(page.rect("#e1")[0], 150.0, 0.05, "right-to-left base x");
+}
+
+#[test]
+fn deep_blocks_inside_ruby_are_inline_level() {
+    let page = Page::with_style(
+        BASE_STYLE,
+        "<div id=d1 style=\"width:200px\"><ruby id=r1><rb><span><b>\
+         <div id=block style=\"display:block;width:20px;height:10px\"></div>\
+         <div id=flex style=\"display:flex;width:30px;height:10px\"></div>\
+         <div id=table style=\"display:table;width:40px;height:10px\"></div>\
+         <li id=list style=\"display:inline flow list-item;list-style-type:none\"><i id=li style=\"display:inline-block;width:50px;height:10px\"></i></li>\
+         </b></span></rb></ruby></div>\
+         <div id=d2 style=\"width:200px\"><ruby id=r2><rb>base</rb><rt id=t><span><b>\
+         <div id=rtblock style=\"display:block;width:20px;height:10px\"></div>\
+         <div id=rtflex style=\"display:flex;width:30px;height:10px\"></div>\
+         </b></span></rt></ruby></div>\
+         <div id=d3 style=\"width:200px\"><rt id=t3 style=\"display:ruby-text\"><span>\
+         <div id=a3 style=\"display:block;width:20px;height:10px\"></div>\
+         <div id=b3 style=\"display:block;width:20px;height:10px\"></div>\
+         </span></rt></div>",
+    );
+    assert_close(page.rect("#r1")[2], 140.0, 0.05, "base ruby width");
+    for (id, x, width) in [
+        ("#block", 0.0, 20.0),
+        ("#flex", 20.0, 30.0),
+        ("#table", 50.0, 40.0),
+        ("#li", 90.0, 50.0),
+    ] {
+        let rect = page.rect(id);
+        assert_close(rect[0], x, 0.05, &format!("{id} x"));
+        assert_close(rect[2], width, 0.05, &format!("{id} width"));
+        assert_close(rect[1], 6.0, 0.05, &format!("{id} y"));
+    }
+    let list = page.rect("#list");
+    assert_close(list[0], 90.0, 0.05, "list x");
+    assert_close(list[2], 50.0, 0.05, "list width");
+    let rtblock = page.rect("#rtblock");
+    let rtflex = page.rect("#rtflex");
+    assert_close(rtblock[0], 0.0, 0.05, "annotation block x");
+    assert_close(rtflex[0], 20.0, 0.05, "annotation flex x");
+    assert_close(rtblock[1], rtflex[1], 0.05, "annotation boxes share a line");
+    let a3 = page.rect("#a3");
+    let b3 = page.rect("#b3");
+    assert_close(a3[0], 0.0, 0.05, "standalone annotation first x");
+    assert_close(b3[0], 20.0, 0.05, "standalone annotation second x");
+    assert_close(
+        a3[1],
+        b3[1],
+        0.05,
+        "standalone annotation boxes share a line",
+    );
+}
+
+#[test]
 fn first_line_moves_annotations_under_the_base() {
     let style = "body{margin:0;font:20px/20px monospace}rt{font:10px/10px monospace}div::first-line{ruby-position:under}";
     let page = Page::with_style(

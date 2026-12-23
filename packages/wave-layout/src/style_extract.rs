@@ -24,7 +24,8 @@ use style::values::computed::length_percentage::{CalcLengthPercentage, Unpacked}
 use style::values::computed::table::CaptionSide as StyloCaptionSide;
 use style::values::computed::{
     AlignmentBaseline, AspectRatio, BaselineShift, Blend, BorderCollapse as StyloBorderCollapse,
-    BorderSideWidth, BorderStyle, BoxOrient, BoxSizing as StyloBoxSizing, BreakBetween,
+    BorderSideWidth, BorderStyle, BoxDecorationBreak, BoxOrient, BoxSizing as StyloBoxSizing,
+    BreakBetween,
     BreakWithin, Clear, ColumnCount, ColumnFill as StyloColumnFill, ColumnSpan as StyloColumnSpan,
     Contain, ContainIntrinsicSize, ContainerType, Content, ContentItem, ContentVisibility,
     DirectionProperty, Display as StyloDisplay, FlexBasis, FlexDirection as StyloFlexDirection,
@@ -36,6 +37,7 @@ use style::values::computed::{
     OverflowWrap as StyloOverflowWrap, Perspective, PointerEvents, PositionProperty, Rotate, Scale,
     Size, TableLayout as StyloTableLayout, TextAlign as StyloTextAlign, TextAlignLast,
     TextTransform, TextOrientation as StyloTextOrientation, TextWrapMode,
+    TextSpacingTrim as StyloTextSpacingTrim, TextWrapStyle as StyloTextWrapStyle,
     TrackList as StyloTrackList, TransformOperation, Translate, Visibility, WhiteSpaceCollapse,
     WillChange, WordBreak as StyloWordBreak, WritingModeProperty, ZIndex,
 };
@@ -108,6 +110,29 @@ simple_enums! {
     #[doc = "CSS `text-orientation` value."] TextOrientation default Mixed { Mixed, Upright, Sideways };
     #[doc = "CSS `ruby-align` value."] RubyAlign default SpaceAround { Start, Center, SpaceBetween, SpaceAround };
     #[doc = "CSS `ruby-overhang` value."] RubyOverhang default Auto { Auto, Spaces, None };
+    #[doc = "CSS `text-wrap-style` value."] TextWrapStyle default Auto { Auto, Balance, Pretty };
+    #[doc = "The lines that `text-indent` applies to."] IndentedLines default First { First, EachFirst, Hanging, HangingEachFirst };
+}
+
+impl IndentedLines {
+    fn new(hanging: bool, each_line: bool) -> Self {
+        match (hanging, each_line) {
+            (false, false) => Self::First,
+            (false, true) => Self::EachFirst,
+            (true, false) => Self::Hanging,
+            (true, true) => Self::HangingEachFirst,
+        }
+    }
+
+    /// Whether a line after a forced break counts as a first line.
+    pub(crate) fn is_each_line(self) -> bool {
+        matches!(self, Self::EachFirst | Self::HangingEachFirst)
+    }
+
+    /// Whether the indented lines are the ones that are not first.
+    pub(crate) fn is_hanging(self) -> bool {
+        matches!(self, Self::Hanging | Self::HangingEachFirst)
+    }
 }
 
 impl BreakValue {
@@ -163,7 +188,7 @@ pub const FLAG_SAFE_JUSTIFY_SELF: u32 = 1 << 22;
 pub const FLAG_TEXT_TRANSFORM_UPPERCASE: u32 = 1 << 23;
 pub const FLAG_TEXT_TRANSFORM_LOWERCASE: u32 = 1 << 24;
 pub const FLAG_TEXT_TRANSFORM_CAPITALIZE: u32 = 1 << 25;
-pub const FLAG_TEXT_TRANSFORM_FULL_WIDTH: u32 = 1 << 26;
+pub const FLAG_TEXT_SPACING_TRIM_NONE: u32 = 1 << 26;
 pub const FLAG_HAS_INLINE_SIZE_CONTAINMENT: u32 = 1 << 27;
 pub const FLAG_COLUMN_GAP_NORMAL: u32 = 1 << 28;
 pub const FLAG_ROW_GAP_NORMAL: u32 = 1 << 29;
@@ -172,7 +197,7 @@ pub const FLAG_SKIPS_CONTENTS: u32 = 1 << 31;
 const INHERITED_TEXT_TRANSFORM_FLAGS: u32 = FLAG_TEXT_TRANSFORM_UPPERCASE
     | FLAG_TEXT_TRANSFORM_LOWERCASE
     | FLAG_TEXT_TRANSFORM_CAPITALIZE
-    | FLAG_TEXT_TRANSFORM_FULL_WIDTH;
+    | FLAG_TEXT_SPACING_TRIM_NONE;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -704,6 +729,8 @@ pub struct RareBoxStyle {
     pub column_wrap: ColumnWrap,
     pub column_span: ColumnSpan,
     pub text_overflow_ellipsis: bool,
+    /// `box-decoration-break: clone`: every line fragment gets both inline edges.
+    pub clone_decoration: bool,
     /// How `<center>` and the `align` attributes align the block-level children: `Left`, `Center`
     /// or `Right`.
     pub block_align: Option<AlignValue>,
@@ -811,9 +838,10 @@ pub struct BoxStyle {
     /// How the last line and lines with a forced break are aligned, unless that is `auto`.
     pub text_align_last: Option<TextAlign>,
     pub white_space: WhiteSpaceMode,
+    /// How lines are distributed in the block, as `text-wrap-style` asks.
+    pub text_wrap: TextWrapStyle,
     pub text_indent: LengthPct,
-    pub text_indent_hanging: bool,
-    pub text_indent_each_line: bool,
+    pub indented_lines: IndentedLines,
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreakStrictnessMode,
@@ -907,9 +935,9 @@ impl Default for BoxStyle {
             text_align: TextAlign::Start,
             text_align_last: None,
             white_space: WhiteSpaceMode::Normal,
+            text_wrap: TextWrapStyle::Auto,
             text_indent: LengthPct::Px(0.0),
-            text_indent_hanging: false,
-            text_indent_each_line: false,
+            indented_lines: IndentedLines::First,
             word_break: WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreakStrictnessMode::Auto,
@@ -1125,6 +1153,12 @@ impl BoxStyle {
         self.flag(FLAG_SKIPS_CONTENTS)
     }
 
+    /// Whether every line fragment of the inline box gets its own inline edges.
+    #[inline]
+    pub fn clones_decoration(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.clone_decoration)
+    }
+
     /// Whether this box is an inline-level list item.
     #[inline]
     pub fn is_inline_list_item(&self) -> bool {
@@ -1205,6 +1239,12 @@ impl BoxStyle {
         self.rare.as_ref().and_then(|rare| rare.anchor.as_deref())
     }
 
+    /// Whether adjacent fullwidth punctuation may trim half an em.
+    #[inline]
+    pub fn text_spacing_trim(&self) -> bool {
+        !self.flag(FLAG_TEXT_SPACING_TRIM_NONE)
+    }
+
     /// Whether `text-transform` requests uppercase mapping.
     #[inline]
     pub fn text_transform_uppercase(&self) -> bool {
@@ -1221,12 +1261,6 @@ impl BoxStyle {
     #[inline]
     pub fn text_transform_capitalize(&self) -> bool {
         self.flag(FLAG_TEXT_TRANSFORM_CAPITALIZE)
-    }
-
-    /// Whether `text-transform` requests full-width mapping.
-    #[inline]
-    pub fn text_transform_full_width(&self) -> bool {
-        self.flag(FLAG_TEXT_TRANSFORM_FULL_WIDTH)
     }
 
     /// Whether a clipped single-line block truncates with an ellipsis.
@@ -1570,9 +1604,9 @@ impl BoxStyle {
         h.hash(&self.text_align);
         h.hash(&self.text_align_last);
         h.white_space(self.white_space);
+        h.hash(&self.text_wrap);
         h.lp(self.text_indent);
-        h.bool(self.text_indent_hanging);
-        h.bool(self.text_indent_each_line);
+        h.hash(&self.indented_lines);
         h.word_break(self.word_break);
         h.overflow_wrap(self.overflow_wrap);
         h.line_break(self.line_break);
@@ -1680,9 +1714,9 @@ impl BoxStyle {
             text_align: parent.text_align,
             text_align_last: parent.text_align_last,
             white_space: parent.white_space,
+            text_wrap: parent.text_wrap,
             text_indent: parent.text_indent,
-            text_indent_hanging: parent.text_indent_hanging,
-            text_indent_each_line: parent.text_indent_each_line,
+            indented_lines: parent.indented_lines,
             word_break: parent.word_break,
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
@@ -2112,6 +2146,7 @@ impl StyleHasher {
         self.u8(rare.column_wrap as u8);
         self.u8(rare.column_span as u8);
         self.bool(rare.text_overflow_ellipsis);
+        self.bool(rare.clone_decoration);
         self.opt_f32(rare.contain_intrinsic_width);
         self.opt_f32(rare.contain_intrinsic_height);
         match &rare.anchor {
@@ -2339,6 +2374,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let svg = cv.get_svg();
 
     let font_size = font.font_size.used_size.0.px();
+    let adjusted_font_size = adjusted_font_size(font, font_size);
     let direction = direction(*inherited_box.get_direction());
     let ltr = direction == Direction::Ltr;
     let aspect_ratio_value = aspect_ratio(pos.aspect_ratio);
@@ -2524,15 +2560,15 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         flags |= FLAG_SAFE_JUSTIFY_SELF;
     }
     let white_space_value = text_white_space(cv);
+    if matches!(text.text_spacing_trim, StyloTextSpacingTrim::SpaceAll) {
+        flags |= FLAG_TEXT_SPACING_TRIM_NONE;
+    }
     if text.text_transform.contains(TextTransform::UPPERCASE) {
         flags |= FLAG_TEXT_TRANSFORM_UPPERCASE;
     } else if text.text_transform.contains(TextTransform::LOWERCASE) {
         flags |= FLAG_TEXT_TRANSFORM_LOWERCASE;
     } else if text.text_transform.contains(TextTransform::CAPITALIZE) {
         flags |= FLAG_TEXT_TRANSFORM_CAPITALIZE;
-    }
-    if text.text_transform.contains(TextTransform::FULL_WIDTH) {
-        flags |= FLAG_TEXT_TRANSFORM_FULL_WIDTH;
     }
     let overflow_x_value = overflow_mode(*cv.get_overflow_x());
     let text_overflow = &cv.get_text().text_overflow;
@@ -2544,6 +2580,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let text_overflow_ellipsis = ellipsis_end
         && !white_space_value.allows_wrap()
         && !matches!(overflow_x_value, OverflowMode::Visible);
+    let clone_decoration = matches!(border.box_decoration_break, BoxDecorationBreak::Clone);
     if matches!(&pos.column_gap, NonNegativeLengthPercentageOrNormal::Normal) {
         flags |= FLAG_COLUMN_GAP_NORMAL;
     }
@@ -2690,6 +2727,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || column_wrap != ColumnWrap::Auto
         || column_span != ColumnSpan::None
         || text_overflow_ellipsis
+        || clone_decoration
         || block_align.is_some()
         || contain_intrinsic_width.is_some()
         || contain_intrinsic_height.is_some()
@@ -2712,6 +2750,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             column_wrap,
             column_span,
             text_overflow_ellipsis,
+            clone_decoration,
             block_align,
             contain_intrinsic_width,
             contain_intrinsic_height,
@@ -2797,7 +2836,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             inherited_table.border_spacing.0.height.px(),
         ),
         caption_side: caption_side(inherited_table.caption_side),
-        font_size: used_font_size(font_size),
+        font_size: used_font_size(adjusted_font_size),
         line_height: line_height(font.line_height, font_size),
         font_families: FontFamilies::new(font_families, font_caps, font_settings),
         generic_family,
@@ -2809,9 +2848,9 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         text_align: text_align(*cv.get_text_align()),
         text_align_last: text_align_last(text.text_align_last),
         white_space: white_space_value,
+        text_wrap: text_wrap_style(text.text_wrap_style),
         text_indent: length_pct(&text.text_indent.length),
-        text_indent_hanging: text.text_indent.hanging,
-        text_indent_each_line: text.text_indent.each_line,
+        indented_lines: IndentedLines::new(text.text_indent.hanging, text.text_indent.each_line),
         word_break: word_break(text.word_break),
         overflow_wrap: if matches!(text.word_break, StyloWordBreak::BreakWord) {
             OverflowWrap::Anywhere
@@ -4096,6 +4135,52 @@ fn track_list(value: &GridTemplateComponent, subgrid_allowed: bool) -> GridTrack
 map_fn!(table_layout(value: StyloTableLayout) -> TableLayoutMode; StyloTableLayout::Auto => TableLayoutMode::Auto, StyloTableLayout::Fixed => TableLayoutMode::Fixed);
 map_fn!(border_collapse(value: StyloBorderCollapse) -> BorderCollapse; StyloBorderCollapse::Separate => BorderCollapse::Separate, StyloBorderCollapse::Collapse => BorderCollapse::Collapse);
 map_fn!(caption_side(value: StyloCaptionSide) -> CaptionSide; StyloCaptionSide::Top => CaptionSide::Top, StyloCaptionSide::Bottom => CaptionSide::Bottom);
+/// The font size after `font-size-adjust` scales it by the first available font's metric ratio.
+fn adjusted_font_size(font: &style::properties::style_structs::Font, size: f32) -> f32 {
+    use style::values::computed::font::FontSizeAdjust;
+    use style::values::specified::font::QueryFontMetricsFlags;
+    if size <= 0.0 {
+        return size;
+    }
+    let (factor, flags) = match font.font_size_adjust {
+        FontSizeAdjust::None => return size,
+        FontSizeAdjust::ExHeight(value) => (value.0, QueryFontMetricsFlags::empty()),
+        FontSizeAdjust::CapHeight(value) => (value.0, QueryFontMetricsFlags::empty()),
+        FontSizeAdjust::ChWidth(value) => (value.0, QueryFontMetricsFlags::NEEDS_CH),
+        FontSizeAdjust::IcWidth(value) | FontSizeAdjust::IcHeight(value) => {
+            (value.0, QueryFontMetricsFlags::NEEDS_IC)
+        }
+    };
+    let metrics = wave_dom::stylo_bridge::query_font_metrics(
+        font,
+        style::values::computed::CSSPixelLength::new(size),
+        flags,
+    );
+    let ratio = metrics.and_then(|metrics| {
+        let metric = match font.font_size_adjust {
+            FontSizeAdjust::ExHeight(_) => metrics.x_height,
+            FontSizeAdjust::CapHeight(_) => metrics.cap_height,
+            FontSizeAdjust::ChWidth(_) => metrics.zero_advance_measure,
+            FontSizeAdjust::IcWidth(_) | FontSizeAdjust::IcHeight(_) => metrics.ic_width,
+            FontSizeAdjust::None => None,
+        };
+        metric.map(|value| value.px() / size).or_else(|| match font.font_size_adjust {
+            FontSizeAdjust::CapHeight(_) => Some(metrics.ascent.px() / size),
+            _ => None,
+        })
+    });
+    let fallback = match font.font_size_adjust {
+        FontSizeAdjust::ChWidth(_) => 0.5,
+        FontSizeAdjust::IcWidth(_) | FontSizeAdjust::IcHeight(_) => 1.0,
+        FontSizeAdjust::ExHeight(_) | FontSizeAdjust::CapHeight(_) | FontSizeAdjust::None => 0.5,
+    };
+    let ratio = ratio.unwrap_or(fallback);
+    if !(ratio > 0.0) || !factor.is_finite() {
+        return size;
+    }
+    size * factor / ratio
+}
+
 /// The size text is shaped and painted at: whole hundredths of a pixel, rounded down. Lengths in
 /// `em` and unitless line heights keep the computed size.
 pub fn used_font_size(computed: f32) -> f32 {
@@ -4106,6 +4191,7 @@ pub fn used_font_size(computed: f32) -> f32 {
 
 map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some(font_size * number.0), LineHeight::Length(length) => Some(length.px()));
 map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start => TextAlign::Start, StyloTextAlign::End => TextAlign::End, StyloTextAlign::Left | StyloTextAlign::MozLeft => TextAlign::Left, StyloTextAlign::Right | StyloTextAlign::MozRight => TextAlign::Right, StyloTextAlign::Center | StyloTextAlign::MozCenter => TextAlign::Center, StyloTextAlign::Justify => TextAlign::Justify);
+map_fn!(text_wrap_style(value: StyloTextWrapStyle) -> TextWrapStyle; StyloTextWrapStyle::Balance => TextWrapStyle::Balance, StyloTextWrapStyle::Pretty => TextWrapStyle::Pretty, _ => TextWrapStyle::Auto);
 map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);
 map_fn!(overflow_wrap(value: StyloOverflowWrap) -> OverflowWrap; StyloOverflowWrap::Normal => OverflowWrap::Normal, StyloOverflowWrap::BreakWord => OverflowWrap::BreakWord, StyloOverflowWrap::Anywhere => OverflowWrap::Anywhere);
 map_fn!(line_break(value: StyloLineBreak) -> LineBreakStrictnessMode; StyloLineBreak::Auto => LineBreakStrictnessMode::Auto, StyloLineBreak::Loose => LineBreakStrictnessMode::Loose, StyloLineBreak::Normal => LineBreakStrictnessMode::Normal, StyloLineBreak::Strict => LineBreakStrictnessMode::Strict, StyloLineBreak::Anywhere => LineBreakStrictnessMode::Anywhere);

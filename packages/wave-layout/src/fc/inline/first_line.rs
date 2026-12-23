@@ -270,8 +270,7 @@ fn first_line_overlay(base: &BoxStyle, line: &BoxStyle) -> BoxStyle {
     style.margin = line.margin;
     let text_flags = crate::style_extract::FLAG_TEXT_TRANSFORM_UPPERCASE
         | crate::style_extract::FLAG_TEXT_TRANSFORM_LOWERCASE
-        | crate::style_extract::FLAG_TEXT_TRANSFORM_CAPITALIZE
-        | crate::style_extract::FLAG_TEXT_TRANSFORM_FULL_WIDTH;
+        | crate::style_extract::FLAG_TEXT_TRANSFORM_CAPITALIZE;
     style.flags = (style.flags & !text_flags) | (line.flags & text_flags);
     style
 }

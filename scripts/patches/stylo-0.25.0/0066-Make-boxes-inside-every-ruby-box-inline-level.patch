@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 03:25:23 +0000
+Subject: [PATCH] Make boxes inside every ruby box inline-level
+
+A box in a ruby base or a ruby text is inline-level at every depth, also when the ruby text stands alone.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ style_adjuster.rs | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/style_adjuster.rs b/style_adjuster.rs
+index 742b81e..b394c07 100644
+--- a/style_adjuster.rs
++++ b/style_adjuster.rs
+@@ -728,11 +728,12 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+     #[cfg(feature = "servo")]
+     fn adjust_for_ruby_content(&mut self) {
+         let parent = *self.style.get_parent_box().get_display();
+-        let is_inside = self
+-            .style
+-            .get_parent_flags()
+-            .contains(ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
+-            && (parent.is_inline_flow() || parent.is_contents() || parent == Display::RubyText);
++        let is_inside = parent == Display::RubyText
++            || (self
++                .style
++                .get_parent_flags()
++                .contains(ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
++                && (parent.is_inline_flow() || parent.is_contents() || parent.is_ruby_type()));
+         if (!is_inside && parent.inside() != crate::values::specified::box_::DisplayInside::Ruby)
+             || self.style.is_absolutely_positioned()
+         {

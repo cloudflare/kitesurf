@@ -44,14 +44,15 @@ pub(super) struct SizeUse {
     pub(super) widest_word: f32,
 }
 
-const EDGE_BREAK_AFTER: u8 = 1 << 0;
-const EDGE_START: u8 = 1 << 1;
-const EDGE_RTL: u8 = 1 << 2;
-const EDGE_CUT_START: u8 = 1 << 3;
-const EDGE_CUT_END: u8 = 1 << 4;
-const EDGE_PLAIN: u8 = 1 << 5;
-const EDGE_COUNTS_UP: u8 = 1 << 6;
-const EDGE_IS_RUBY: u8 = 1 << 7;
+const EDGE_BREAK_AFTER: u16 = 1 << 0;
+const EDGE_START: u16 = 1 << 1;
+const EDGE_RTL: u16 = 1 << 2;
+const EDGE_CUT_START: u16 = 1 << 3;
+const EDGE_CUT_END: u16 = 1 << 4;
+const EDGE_PLAIN: u16 = 1 << 5;
+const EDGE_COUNTS_UP: u16 = 1 << 6;
+const EDGE_IS_RUBY: u16 = 1 << 7;
+const EDGE_CLONE: u16 = 1 << 8;
 
 #[derive(Clone, Copy)]
 struct StoredEdge {
@@ -63,11 +64,12 @@ struct StoredEdge {
     offset_x: f32,
     offset_y: f32,
     border: f32,
+    other_width: f32,
     ascent: f32,
     descent: f32,
     extents: BoxExtents,
     level: u8,
-    flags: u8,
+    flags: u16,
 }
 
 impl StoredEdge {
@@ -97,6 +99,9 @@ impl StoredEdge {
         if edge.is_ruby {
             flags |= EDGE_IS_RUBY;
         }
+        if edge.clone {
+            flags |= EDGE_CLONE;
+        }
         Self {
             node_id: edge.node_id,
             generated_by: edge.generated_by,
@@ -106,6 +111,7 @@ impl StoredEdge {
             offset_x: edge.offset_x,
             offset_y: edge.offset_y,
             border: edge.border,
+            other_width: edge.other_width,
             ascent: edge.ascent,
             descent: edge.descent,
             extents: edge.extents,
@@ -128,6 +134,8 @@ impl StoredEdge {
             offset_x: self.offset_x,
             offset_y: self.offset_y,
             border: self.border,
+            clone: self.flags & EDGE_CLONE != 0,
+            other_width: self.other_width,
             ascent: self.ascent,
             descent: self.descent,
             extents: self.extents,
