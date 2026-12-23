@@ -139,7 +139,7 @@ fn quick_widths(
             return None;
         }
     };
-    if quick::overflow_refused(quick, style, inline, true) {
+    if quick::overflow_refused(quick, style, inline) {
         quick.fail(doc, nodes, quick::R_OVERFLOW);
         return None;
     }
@@ -168,7 +168,15 @@ fn quick_widths(
             item.width
         };
         line += width;
-        segment += width;
+        if item.kind == Kind::Text && item.cluster_widest >= 0.0 {
+            min = min
+                .max(segment + item.cluster_first + if first { indent } else { 0.0 })
+                .max(item.cluster_widest);
+            segment = item.cluster_last;
+            first = false;
+        } else {
+            segment += width;
+        }
         if item.kind != Kind::Text {
             continue;
         }

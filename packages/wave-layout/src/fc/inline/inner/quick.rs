@@ -17,10 +17,10 @@ pub(super) use super::quick_boxes::FloatBand;
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 
-const SLOT_BYTES: usize = 16;
+const SLOT_BYTES: usize = 32;
 const INITIAL_SLOTS: usize = 4096;
-/// 65,536 slots of 16 bytes is 1 MB, the most that the table may take.
-const MAX_SLOTS: usize = 1 << 16;
+/// 32,768 slots of 32 bytes is 1 MB, the most that the table may take.
+const MAX_SLOTS: usize = 1 << 15;
 const LOAD_NUM: usize = 3;
 const LOAD_DEN: usize = 4;
 
@@ -77,12 +77,18 @@ struct Slot {
     key: u64,
     width: f32,
     trailing: f32,
+    first: f32,
+    last: f32,
+    widest: f32,
 }
 
 const EMPTY_SLOT: Slot = Slot {
     key: 0,
     width: 0.0,
     trailing: 0.0,
+    first: 0.0,
+    last: 0.0,
+    widest: 0.0,
 };
 
 const _: () = assert!(std::mem::size_of::<Slot>() <= SLOT_BYTES);
@@ -104,17 +110,17 @@ impl WordWidths {
     }
 
     #[inline]
-    fn lookup(&self, key: u64) -> Option<(f32, f32)> {
+    fn lookup(&self, key: u64) -> Option<Slot> {
         let mask = (self.slots.len() / 2).checked_sub(1)?;
         let mut bucket = Self::home(key, mask);
         loop {
             let low = self.slots[bucket * 2];
             let high = self.slots[bucket * 2 + 1];
             if low.key == key {
-                return Some((low.width, low.trailing));
+                return Some(low);
             }
             if high.key == key {
-                return Some((high.width, high.trailing));
+                return Some(high);
             }
             if low.key == 0 || high.key == 0 {
                 return None;
@@ -123,12 +129,8 @@ impl WordWidths {
         }
     }
 
-    fn insert(&mut self, key: u64, width: f32, trailing: f32) {
-        let slot = Slot {
-            key,
-            width,
-            trailing,
-        };
+    fn insert(&mut self, slot: Slot) {
+        let key = slot.key;
         if (self.len + 1) * LOAD_DEN >= self.slots.len() * LOAD_NUM {
             if self.slots.len() >= MAX_SLOTS {
                 // At the cap a new word takes the older of the two slots of its home bucket.
@@ -257,6 +259,10 @@ pub(super) struct QItem {
     pub(super) width: f32,
     pub(super) trailing: f32,
     pub(super) kept_space: f32,
+    pub(super) cluster_first: f32,
+    pub(super) cluster_last: f32,
+    /// Negative when the item has no anywhere clusters.
+    pub(super) cluster_widest: f32,
     pub(super) visible: bool,
     pub(super) break_after: bool,
     base: BaselineShift,
@@ -659,8 +665,41 @@ fn simple_text(text: &str) -> bool {
     text.chars().all(|ch| ch.is_ascii() || simple_non_ascii(ch))
 }
 
+#[derive(Clone, Copy)]
+struct Measured {
+    width: f32,
+    trailing: f32,
+    over: f32,
+    under: f32,
+    line_height: f32,
+    first: f32,
+    last: f32,
+    widest: f32,
+}
+
+/// Widths of the glyph clusters of a shaped segment, as `Clusters::of` finds them.
+fn cluster_extents(runs: &[ShapedRun], glyphs: &[ShapedGlyph]) -> (f32, f32, f32) {
+    let (mut first, mut last, mut widest, mut seen) = (0.0f32, 0.0f32, 0.0f32, false);
+    for run in runs {
+        let start = run.glyph_start as usize;
+        let end = start.saturating_add(run.glyph_len as usize);
+        let Some(slice) = glyphs.get(start..end) else {
+            continue;
+        };
+        for cluster in slice.chunk_by(|a, b| a.cluster == b.cluster) {
+            let width: f32 = cluster.iter().map(|glyph| glyph.x_advance).sum();
+            if !seen {
+                first = width;
+                seen = true;
+            }
+            last = width;
+            widest = widest.max(width);
+        }
+    }
+    (first, last, widest)
+}
+
 /// A segment width from the table, or from the same shaping call that the full path uses.
-/// Returns `(width, trailing, ascent, descent, line_height)`.
 fn measure_segment(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -670,10 +709,10 @@ fn measure_segment(
     segment: &str,
     trim: usize,
     context: ShapeContext<'_>,
-) -> Option<(f32, f32, f32, f32, f32)> {
+) -> Option<Measured> {
     let style = boxes.style_by_id(style_id);
-    let first = segment.chars().next().unwrap_or(' ');
-    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first);
+    let first_char = segment.chars().next().unwrap_or(' ');
+    let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first_char);
     if !segment.is_ascii() {
         for ch in segment.chars().skip(1) {
             let (other, other_weight) = resolve_pick(quick, text, boxes, style_id, qs_index, ch);
@@ -731,9 +770,18 @@ fn measure_segment(
     if key == 0 {
         key = 1;
     }
-    if let Some((width, trailing)) = quick.table.lookup(key) {
+    if let Some(slot) = quick.table.lookup(key) {
         quick.table_hits += 1;
-        return Some((width, trailing, over, under, line_height));
+        return Some(Measured {
+            width: slot.width,
+            trailing: slot.trailing,
+            over,
+            under,
+            line_height,
+            first: slot.first,
+            last: slot.last,
+            widest: slot.widest,
+        });
     }
     quick.table_misses += 1;
     let font_id = if font_key == 0 {
@@ -789,10 +837,43 @@ fn measure_segment(
     } else {
         0.0
     };
+    let (first, last, widest) = cluster_extents(
+        &quick.shaped.runs[run_mark..],
+        &quick.shaped.glyphs[glyph_mark..],
+    );
     quick.shaped.glyphs.truncate(glyph_mark);
     quick.shaped.runs.truncate(run_mark);
-    quick.table.insert(key, width, trailing);
-    Some((width, trailing, over, under, line_height))
+    quick.table.insert(Slot {
+        key,
+        width,
+        trailing,
+        first,
+        last,
+        widest,
+    });
+    Some(Measured {
+        width,
+        trailing,
+        over,
+        under,
+        line_height,
+        first,
+        last,
+        widest,
+    })
+}
+
+fn multi_char(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some() && chars.next().is_some()
+}
+
+fn clusters_for(style: &BoxStyle, wrap: bool, segment: &str, m: &Measured) -> (f32, f32, f32) {
+    if style.overflow_wrap == OverflowWrap::Anywhere && wrap && multi_char(segment) {
+        (m.first, m.last, m.widest)
+    } else {
+        (0.0, 0.0, -1.0)
+    }
 }
 
 fn is_word_byte(byte: u8) -> bool {
@@ -928,10 +1009,9 @@ fn boundary_break(
 }
 
 /// Whether overflow-wrap needs a word cut, or anywhere changes min-content widths.
-pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32, widths: bool) -> bool {
+pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32) -> bool {
     match style.overflow_wrap {
         OverflowWrap::Normal => false,
-        OverflowWrap::Anywhere if widths => true,
         OverflowWrap::Anywhere | OverflowWrap::BreakWord => quick
             .items
             .iter()
@@ -969,6 +1049,9 @@ fn newline_item() -> QItem {
         width: 0.0,
         trailing: 0.0,
         kept_space: 0.0,
+        cluster_first: 0.0,
+        cluster_last: 0.0,
+        cluster_widest: -1.0,
         visible: true,
         break_after: false,
         base: BaselineShift::default(),
@@ -1387,6 +1470,9 @@ fn segment_events_inner(
                         width,
                         trailing: 0.0,
                         kept_space: 0.0,
+                        cluster_first: 0.0,
+                        cluster_last: 0.0,
+                        cluster_widest: -1.0,
                         visible: width != 0.0,
                         break_after: false,
                         base,
@@ -1407,6 +1493,9 @@ fn segment_events_inner(
                         width,
                         trailing: 0.0,
                         kept_space: 0.0,
+                        cluster_first: 0.0,
+                        cluster_last: 0.0,
+                        cluster_widest: -1.0,
                         visible: width != 0.0,
                         break_after: false,
                         base: BaselineShift::default(),
@@ -1511,7 +1600,7 @@ fn segment_events_inner(
                                 },
                                 after: "",
                             };
-                            let (width, trailing, over, under, line_height) = measure_segment(
+                            let m = measure_segment(
                                 quick,
                                 text,
                                 boxes,
@@ -1522,17 +1611,22 @@ fn segment_events_inner(
                                 context,
                             )
                             .ok_or(R_WORD_NONASCII)?;
+                            let (cluster_first, cluster_last, cluster_widest) =
+                                clusters_for(style, wrap, segment, &m);
                             quick.items.push(QItem {
                                 kind: Kind::Text,
-                                width,
-                                trailing,
-                                kept_space: if prewrap { trailing } else { 0.0 },
+                                width: m.width,
+                                trailing: m.trailing,
+                                kept_space: if prewrap { m.trailing } else { 0.0 },
+                                cluster_first,
+                                cluster_last,
+                                cluster_widest,
                                 visible: keep,
                                 break_after: wrap,
                                 base,
-                                over,
-                                under,
-                                line_height,
+                                over: m.over,
+                                under: m.under,
+                                line_height: m.line_height,
                             });
                             last_item = Some(quick.items.len() - 1);
                             last_char = ' ';
@@ -1576,7 +1670,7 @@ fn segment_events_inner(
                             },
                             after: after.unwrap_or(""),
                         };
-                        let (width, trailing, over, under, line_height) = measure_segment(
+                        let m = measure_segment(
                             quick,
                             text,
                             boxes,
@@ -1587,17 +1681,22 @@ fn segment_events_inner(
                             context,
                         )
                         .ok_or(R_WORD_NONASCII)?;
+                        let (cluster_first, cluster_last, cluster_widest) =
+                            clusters_for(style, wrap, segment, &m);
                         quick.items.push(QItem {
                             kind: Kind::Text,
-                            width,
-                            trailing,
-                            kept_space: if prewrap { trailing } else { 0.0 },
+                            width: m.width,
+                            trailing: m.trailing,
+                            kept_space: if prewrap { m.trailing } else { 0.0 },
+                            cluster_first,
+                            cluster_last,
+                            cluster_widest,
                             visible: true,
                             break_after: wrap,
                             base,
-                            over,
-                            under,
-                            line_height,
+                            over: m.over,
+                            under: m.under,
+                            line_height: m.line_height,
                         });
                         last_item = Some(quick.items.len() - 1);
                         last_char = segment.chars().next().unwrap_or(' ');
@@ -1672,7 +1771,7 @@ fn segment_events_inner(
                                 },
                                 after: after.unwrap_or(""),
                             };
-                            let (width, trailing, over, under, line_height) = measure_segment(
+                            let m = measure_segment(
                                 quick,
                                 text,
                                 boxes,
@@ -1683,17 +1782,22 @@ fn segment_events_inner(
                                 context,
                             )
                             .ok_or(R_WORD_NONASCII)?;
+                            let (cluster_first, cluster_last, cluster_widest) =
+                                clusters_for(style, wrap, segment, &m);
                             quick.items.push(QItem {
                                 kind: Kind::Text,
-                                width,
-                                trailing: if br.mandatory { 0.0 } else { trailing },
-                                kept_space: if prewrap { trailing } else { 0.0 },
+                                width: m.width,
+                                trailing: if br.mandatory { 0.0 } else { m.trailing },
+                                kept_space: if prewrap { m.trailing } else { 0.0 },
+                                cluster_first,
+                                cluster_last,
+                                cluster_widest,
                                 visible: content(segment, style.white_space),
                                 break_after,
                                 base,
-                                over,
-                                under,
-                                line_height,
+                                over: m.over,
+                                under: m.under,
+                                line_height: m.line_height,
                             });
                             last_char = segment.chars().next().unwrap_or(' ');
                             first_segment = false;
@@ -2210,7 +2314,7 @@ pub(super) fn find(
     quick.flow = flow;
     quick.events = events;
     quick.breaks = breaks;
-    if overflow_refused(quick, style, inline, false) {
+    if overflow_refused(quick, style, inline) {
         quick.fail(doc, nodes, R_OVERFLOW);
         return None;
     }
