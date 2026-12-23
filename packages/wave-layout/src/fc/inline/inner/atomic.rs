@@ -18,6 +18,81 @@ pub(crate) struct AtomicLayout<'a> {
     pub(crate) block_basis: Option<f32>,
 }
 
+/// Lay out an atomic box as a line of `parent_style` in `space` does. Returns its fragment, its
+/// margins and its baseline, or nothing for a box that this cannot answer.
+pub(crate) fn live_atomic(
+    ctx: &mut LayoutCtx<'_>,
+    id: BoxId,
+    space: &ConstraintSpace,
+    parent_style: &BoxStyle,
+) -> Option<(FragmentId, PhysicalEdges, f32)> {
+    let mode = WritingMode::HorizontalTb;
+    let boxes = ctx.boxes;
+    let (node, style) = (boxes.get(id)?, boxes.style(id)?);
+    if style.writing_mode != mode || matches!(node.kind, BoxKind::Ruby | BoxKind::Replaced) {
+        return None;
+    }
+    let atom = atomic_dimensions(ctx, id, space, mode, false);
+    let edges = phys_extent(atom.padding, atom.border, mode, style.direction);
+    let width = (atom.inline - edges.inline_start - edges.inline_end).max(0.0);
+    let height = (atom.block - edges.block_start - edges.block_end).max(0.0);
+    let basis = if space.quirks_mode {
+        space.pct_block.or(space.fixed_block)
+    } else {
+        space.pct_block
+    };
+    let auto = style.height.fits_content() || style.height.has_percentage() && basis.is_none();
+    let mut inner = if style.direction == space.direction {
+        space.clone()
+    } else {
+        reproject_space(space, mode, style.direction)
+    };
+    inner.fixed_inline = Some(width);
+    inner.used_inline = Some(width);
+    inner.fixed_block = None;
+    inner.used_block = (!auto).then_some(height);
+    inner.available = LogicalSize {
+        inline: width,
+        block: if auto { 0.0 } else { height },
+    };
+    inner.definite_block = !auto;
+    inner.replaced_block = None;
+    inner.annotation_space = 0.0;
+    let fragment = ctx.layout_child(id, &inner, &mut ExclusionSpace::new());
+    let laid = ctx.fragments.get(fragment)?;
+    let laid_block = laid.border_rect.height;
+    let looks_inside = laid.baseline_in_children();
+    let (first, last) = (laid.first_baseline(), laid.last_baseline());
+    let is_control = boxes.meta_of(node).is_form_control
+        || node
+            .node_id
+            .and_then(|node| ctx.doc?.element(node))
+            .is_some_and(|el| &*el.local_name == "button");
+    let margin_edge = if parent_style.uses_central_baseline() {
+        (laid_block + atom.margin_after - atom.margin_before) * 0.5
+    } else {
+        laid_block + atom.margin_after
+    };
+    let bottom = if is_control && node.kind != BoxKind::Table {
+        laid_block - edges.block_end
+    } else {
+        margin_edge
+    };
+    let clips = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
+    let baseline = if node.kind != BoxKind::InlineBlock {
+        first.or(last).unwrap_or(bottom)
+    } else if clips(style.overflow_x) || clips(style.overflow_y) {
+        margin_edge
+    } else if looks_inside {
+        inline_block_baseline(ctx, fragment)
+            .or(last.filter(|_| is_control))
+            .unwrap_or(bottom)
+    } else {
+        last.or(first).unwrap_or(bottom)
+    };
+    Some((fragment, atom.margin, baseline.max(0.0)))
+}
+
 /// Turn the pending atomic boxes of `s` into line items. Returns item index and node.
 pub(super) fn make_atomics(
     ctx: &mut LayoutCtx<'_>,

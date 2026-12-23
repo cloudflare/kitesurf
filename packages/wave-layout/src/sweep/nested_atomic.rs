@@ -10,11 +10,11 @@ use super::Sweep;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::context::ConstraintSpace;
 use crate::fc::block::{logical_inline_extent, resolve_edges};
-use crate::fc::inline::AtomicSpec;
+use crate::fc::inline::{live_atomic, AtomicSpec};
 use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
 use crate::sweep::flow::resolve_in;
-use crate::sweep::island::Reason;
+use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{BlockRecord, RECORD_ATOMIC, NO_BASELINE};
 use crate::sweep::replaced;
 
@@ -221,50 +221,46 @@ impl Sweep<'_, '_> {
         ))
     }
 
+    /// The old engine lays the box out, at the place in the line where the sweep needs it.
     fn atomic_leaf(
         &mut self,
         node: NodeId,
-        style_id: u32,
         parent: u32,
         inline: f32,
         height_basis: Option<f32>,
+        line_style: u32,
     ) -> Result<(u32, AtomicSpec), String> {
-        let style = self.styles.get(style_id).style.clone();
-        let old = if self.depth == 0 {
-            if self.islands.layout.fragment_of(node).is_none() {
-                return Err("missing".to_string());
-            }
-            self.islands.block(node, Reason::Atomic("leaf"))
-        } else {
-            let id = self
-                .islands
-                .layout
-                .box_id(node)
-                .ok_or("missing".to_string())?;
-            let space = self.atomic_space(&style, inline, height_basis);
-            self.live_at(id, &space, Reason::Atomic("leaf"))
-                .ok_or("missing".to_string())?
-        };
-        let margins = margins_of(&style, inline);
-        let baseline = baseline_of(
-            old.rect.height,
-            old.first_baseline,
-            old.last_baseline,
-            &style,
-            margins.bottom,
+        let id = self.islands.layout.box_id(node).ok_or("missing")?;
+        let line_style = &self.styles.get(line_style).style.clone();
+        let space = self.atomic_space(line_style, inline, height_basis);
+        let mut ctx = self.context();
+        let mark = ctx.mark();
+        ctx.suppress_cache = true;
+        let found = live_atomic(&mut ctx, id, &space, line_style).and_then(
+            |(fragment, margins, baseline)| {
+                let old = Island::from_fragment(ctx.fragments, fragment)?;
+                Some((old, margins, baseline))
+            },
         );
+        ctx.take_back(mark);
+        drop(ctx);
+        let (old, margins, baseline) = found.ok_or("missing")?;
+        let stats = &mut self.records.stats;
+        stats.live += 1;
+        stats.leaf(Reason::Atomic("leaf").key());
         let record = self.push_island_at(parent, node, &old);
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.flags |= RECORD_ATOMIC;
         }
+        let size = PhysicalSize {
+            width: old.rect.width,
+            height: old.rect.height,
+        };
         Ok((
             record,
             AtomicSpec {
                 node,
-                size: PhysicalSize {
-                    width: old.rect.width,
-                    height: old.rect.height,
-                },
+                size,
                 margins,
                 baseline,
             },
@@ -277,6 +273,7 @@ impl Sweep<'_, '_> {
         parent: u32,
         inline: f32,
         height_basis: Option<f32>,
+        line_style: u32,
     ) -> Result<Vec<(u32, AtomicSpec)>, String> {
         let mut out = Vec::with_capacity(list.len());
         for &(node, style_id) in list {
@@ -285,7 +282,7 @@ impl Sweep<'_, '_> {
                 Ok(found) => out.push(found),
                 Err(_) => {
                     self.records.rollback(mark);
-                    out.push(self.atomic_leaf(node, style_id, parent, inline, height_basis)?);
+                    out.push(self.atomic_leaf(node, parent, inline, height_basis, line_style)?);
                 }
             }
         }

@@ -105,7 +105,8 @@ impl Sweep<'_, '_> {
             let width = self.state.frames[index].used.width;
             let height = self.state.frames[index].used.height;
             mark = Some(self.records.mark());
-            match self.inline_atomics(&run.atomics, parent, width, height) {
+            let style = self.state.frames[index].style;
+            match self.inline_atomics(&run.atomics, parent, width, height, style) {
                 Ok(list) => placed = list,
                 Err(_) => {
                     if let Some(mark) = mark.take() {
