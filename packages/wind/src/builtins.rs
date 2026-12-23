@@ -26,10 +26,12 @@ pub mod function;
 pub(crate) mod function_legacy;
 pub mod generator;
 pub mod install;
+#[cfg(feature = "intl")]
 pub mod intl;
 pub mod json;
 pub mod json_codec;
 mod json_errors;
+pub(crate) mod locale_number;
 pub mod math;
 pub mod math_ops;
 mod meta;

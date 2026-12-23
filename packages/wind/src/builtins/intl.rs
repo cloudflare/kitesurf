@@ -9,7 +9,7 @@ mod formatter;
 #[cfg(test)]
 mod gaps_tests;
 mod misc;
-mod number_format;
+pub(crate) mod number_format;
 mod parts;
 #[cfg(test)]
 mod reuse_tests;
@@ -877,53 +877,11 @@ const OPTION_KEYS: &[&str] = &[
 #[rustfmt::skip] fn date_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "full") }
 #[rustfmt::skip] fn date_to_locale_date_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "date") }
 #[rustfmt::skip] fn date_to_locale_time_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "time") }
-#[rustfmt::skip] fn number_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let number = this.as_f64().or_else(|| crate::builtins::number::boxed_number_value(vm, this))
-        .ok_or_else(|| err(ErrorKind::TypeError, "Number.prototype.toLocaleString called on non-Number"))?;
-    format_with_intl_number_format(vm, host, Value::from_number(number), args)
-}
 #[rustfmt::skip] fn intrinsic_intl_ctor(vm: &mut Vm, hidden: &str) -> Option<Value> {
     let atom = vm.atoms.intern(hidden);
     vm.global_binding(atom).map(|binding| binding.value)
 }
-
-/// Formats `value` (Number or BigInt) with the intrinsic `Intl.NumberFormat`.
-#[rustfmt::skip] pub(crate) fn format_with_intl_number_format(
-    vm: &mut Vm,
-    host: Host<'_>,
-    value: Value,
-    args: &[Value],
-) -> R<Value> {
-    if let Some(ctor) = intrinsic_intl_ctor(vm, "__ks_intl_number_format")
-        && ctor.as_object().is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host)
-    {
-        return with_roots(vm, |vm| {
-            vm.root_temp(ctor);
-            vm.root_temp(value);
-            let locales = arg(args, 0);
-            let options = arg(args, 1);
-            vm.root_temp(locales);
-            vm.root_temp(options);
-            let formatter = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
-            vm.root_temp(formatter);
-            let format = get_prop(vm, host, formatter, "format")?;
-            vm.root_temp(format);
-            vm.call_value(format, formatter, &[value], host)
-        });
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let locales = arg(args, 0);
-        let options = arg(args, 1);
-        vm.root_temp(locales);
-        vm.root_temp(options);
-        number_format::to_locale_string(vm, host, value, locales, options)
-    })
-}
 #[rustfmt::skip] fn install_locale_string_overrides(vm: &mut Vm) {
-    if let Some(number) = get_global_value(vm, "Number") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, number, "prototype").ok().and_then(Value::as_object) {
-        add_method(vm, Value::from_object(proto), "toLocaleString", number_to_locale_string, 0);
-    }
     if let Some(date) = get_global_value(vm, "Date") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, date, "prototype").ok().and_then(Value::as_object) {
         add_method(vm, Value::from_object(proto), "toLocaleString", date_to_locale_string, 0);
         add_method(vm, Value::from_object(proto), "toLocaleDateString", date_to_locale_date_string, 0);

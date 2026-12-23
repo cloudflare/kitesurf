@@ -554,13 +554,25 @@ fn number_value_of(
 
 fn number_to_locale_string(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> R<Value> {
-    let value = this_number(vm, this)?;
-    let text = number_ops::number_to_string(value, 10);
-    Ok(sval(vm, &text))
+    let value = this
+        .as_f64()
+        .or_else(|| boxed_number_value(vm, this))
+        .ok_or_else(|| {
+            err(
+                ErrorKind::TypeError,
+                "Number.prototype.toLocaleString called on non-Number",
+            )
+        })?;
+    crate::builtins::locale_number::format_with_intl_number_format(
+        vm,
+        host,
+        Value::from_number(value),
+        args,
+    )
 }
 
 fn install_proto_methods(vm: &mut Vm, host: &mut BuiltinHost, proto: Value) {

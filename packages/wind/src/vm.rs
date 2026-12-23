@@ -313,6 +313,7 @@ pub struct Vm {
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
     /// Functions that many objects use, made on first use. A native function is never freed.
+    #[cfg(feature = "intl")]
     pub(crate) shared_natives: Vec<(NativeFnPtr, Value)>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
@@ -390,6 +391,7 @@ impl Vm {
             natives: Vec::new(),
             native_objects: Vec::new(),
             host_roots: HostRoots::default(),
+            #[cfg(feature = "intl")]
             shared_natives: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),

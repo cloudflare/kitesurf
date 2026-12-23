@@ -204,6 +204,7 @@ pub fn install_all(
     super::disposable::install_disposable_builtins(vm);
     #[cfg(feature = "temporal")]
     super::temporal::install_temporal_builtins(vm);
+    #[cfg(feature = "intl")]
     super::intl::install_intl_builtins(vm);
     super::string::install_string_builtins(vm, &mut intrinsics);
     super::regexp::install_regexp_builtins_core(vm);
@@ -353,14 +354,20 @@ mod tests {
                 "(function(){return [Iterator.from([1,2,3]).map(function(x){return x*2}).toArray().join(','),typeof Promise.resolve(1).then].join('|')})()",
                 "2,4,6|function",
             ),
-            (
-                "(function(){return [(1234567).toLocaleString('en-US'),'a'.localeCompare('b')<0,typeof new Proxy({},{}).x].join('|')})()",
-                "1,234,567|true|undefined",
-            ),
         ];
         for (source, expected) in rows {
             assert_eq!(eval(source), *expected, "{source}");
         }
+        #[cfg(feature = "intl")]
+        let locale_expected = "1,234,567|true|undefined";
+        #[cfg(not(feature = "intl"))]
+        let locale_expected = "1234567|true|undefined";
+        assert_eq!(
+            eval(
+                "(function(){return [(1234567).toLocaleString('en-US'),'a'.localeCompare('b')<0,typeof new Proxy({},{}).x].join('|')})()"
+            ),
+            locale_expected
+        );
     }
 
     #[test]

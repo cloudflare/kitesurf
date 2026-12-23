@@ -15,7 +15,11 @@ const RUN = `(function () {
   out.push(new Intl.DateTimeFormat("en-US", { timeZone: ny.timeZone, timeZoneName: "shortOffset" })
     .formatToParts(summer).filter(function (p) { return p.type === "timeZoneName"; })[0].value);
   out.push((1234567.891).toLocaleString("de-DE"), 12n.toLocaleString("ar-EG"));
+  out.push((1234.5).toLocaleString("de-DE", { style: "currency", currency: "EUR" }));
   out.push(Object(1234.5).toLocaleString("en-US"));
+  out.push(Object(1234.5).toLocaleString("de-DE", { style: "currency", currency: "EUR" }));
+  out.push([Object(1234.5), 123456n].toLocaleString("de-DE"));
+  out.push("a".localeCompare("b", "sv"));
   out.push(new Intl.PluralRules("pl-PL").select(3));
   out.push(["z", "ä", "a", "B"].sort(function (a, b) { return a.localeCompare(b, "de"); }).join(""));
   out.push(["z", "ä", "a"].sort(new Intl.Collator("sv").compare).join(""));
@@ -40,7 +44,11 @@ const EXPECTED = [
   "GMT-4",
   "1.234.567,891",
   "١٢",
+  (1234.5).toLocaleString("de-DE", { style: "currency", currency: "EUR" }),
   "1,234.5",
+  (1234.5).toLocaleString("de-DE", { style: "currency", currency: "EUR" }),
+  [1234.5, 123456n].toLocaleString("de-DE"),
+  "a".localeCompare("b", "sv"),
   "few",
   "aäBz",
   "azä",

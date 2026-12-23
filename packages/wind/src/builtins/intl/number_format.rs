@@ -387,7 +387,7 @@ fn number_format_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
 
 /// Formats a Number or BigInt as a new formatter would. It only becomes an object if the page
 /// could notice that, because `toLocaleString` runs in loops and the object is garbage at once.
-pub(super) fn to_locale_string(
+pub(crate) fn to_locale_string(
     vm: &mut Vm,
     host: Host<'_>,
     value: Value,

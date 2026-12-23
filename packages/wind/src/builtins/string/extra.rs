@@ -4,6 +4,7 @@
 
 //! RegExp-aware string methods, string iterators, Annex B HTML, and URI globals.
 
+#[cfg(feature = "intl")]
 #[rustfmt::skip]
 #[path = "../intl/collator.rs"]
 mod collator;
@@ -546,6 +547,7 @@ pub(super) fn install_extra(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Va
     let _ = global_fn(vm, "encodeURIComponent", g_encode_comp);
     let _ = global_fn(vm, "decodeURI", g_decode_uri);
     let _ = global_fn(vm, "decodeURIComponent", g_decode_comp);
+    #[cfg(feature = "intl")]
     collator::install(vm, host, proto);
 }
 

@@ -233,7 +233,7 @@ fn bigint_to_locale_string(
         let id = vm.heap.alloc_bigint(value);
         Value::from_bigint(id)
     };
-    crate::builtins::intl::format_with_intl_number_format(vm, host, bigint, args)
+    crate::builtins::locale_number::format_with_intl_number_format(vm, host, bigint, args)
 }
 
 /// Installs the `BigInt` constructor, `asIntN`/`asUintN`, and prototype methods.

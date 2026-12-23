@@ -489,6 +489,7 @@ pub(crate) fn bound_name(vm: &mut Vm, name: StringId) -> Value {
 }
 
 /// Binds a native function of ours to `bound_this`. The result has no name and is no constructor.
+#[cfg(feature = "intl")]
 pub(crate) fn bind_native(vm: &mut Vm, target: Value, bound_this: Value, length: u32) -> R<Value> {
     let proto = vm.intrinsics.function_proto;
     with_roots(vm, |vm| {
