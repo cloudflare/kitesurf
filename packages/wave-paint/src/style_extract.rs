@@ -30,8 +30,8 @@ use style::values::specified::box_::WillChangeBits;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{Fragment, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
+use wave_layout::view::{LayoutView, Piece, Rounded};
 use wave_text::fonts::FontStyle;
 
 use crate::backgrounds_text::{
@@ -1345,17 +1345,18 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
 }
 
 fn filter_layer_bounds(
-    fragment: &Fragment,
-    tree: &FragmentTree,
+    view: LayoutView,
+    piece: Piece,
     abs_origin: wave_layout::geometry::PhysicalPoint,
     border_rect: PhysicalRect,
 ) -> Option<PhysicalRect> {
-    let ink = fragment.ink_overflow(tree);
+    let Rounded(border_box) = view.border_box(piece)?;
+    let ink = view.ink_overflow(piece)?;
     let border_local = PhysicalRect {
         x: 0.0,
         y: 0.0,
-        width: fragment.border_rect.width,
-        height: fragment.border_rect.height,
+        width: border_box.width,
+        height: border_box.height,
     };
     if ink == border_local {
         return None;
@@ -1415,20 +1416,24 @@ fn build_effect_spec(
 pub fn extract_effect_spec(
     cv: &ComputedValues,
     doc: &Document,
-    tree: &FragmentTree,
-    fragment_id: wave_layout::FragmentId,
-    fragment: &Fragment,
+    view: LayoutView,
+    piece: Piece,
     abs_origin: wave_layout::geometry::PhysicalPoint,
 ) -> EffectLayerSpec {
+    let Some(Rounded(border_box)) = view.border_box(piece) else {
+        return EffectLayerSpec::default();
+    };
     let border_rect = PhysicalRect {
         x: abs_origin.x,
         y: abs_origin.y,
-        width: fragment.border_rect.width,
-        height: fragment.border_rect.height,
+        width: border_box.width,
+        height: border_box.height,
     }
     .pixel_snapped();
-    let border = fragment.border(tree);
-    let padding = fragment.padding(tree);
+    let Some(edges) = view.edges(piece) else {
+        return EffectLayerSpec::default();
+    };
+    let (border, padding) = (edges.border, edges.padding);
     let padding_rect = PhysicalRect {
         x: border_rect.x + border.left,
         y: border_rect.y + border.top,
@@ -1441,25 +1446,27 @@ pub fn extract_effect_spec(
         width: (padding_rect.width - padding.left - padding.right).max(0.0),
         height: (padding_rect.height - padding.top - padding.bottom).max(0.0),
     };
-    let margin = fragment.margin(tree);
+    let Some(margin) = view.margin(piece) else {
+        return EffectLayerSpec::default();
+    };
     let margin_rect = PhysicalRect {
         x: border_rect.x - margin.left,
         y: border_rect.y - margin.top,
         width: border_rect.width + margin.left + margin.right,
         height: border_rect.height + margin.top + margin.bottom,
     };
-    let transform = tree.transform(fragment_id).map(|m| {
+    let transform = view.transform(piece).map(|m| {
         let matrix = m.map(f64::from);
-        let pct = tree.transform_origin_pct(fragment_id);
-        let ox = abs_origin.x + pct[0] * fragment.border_rect.width;
-        let oy = abs_origin.y + pct[1] * fragment.border_rect.height;
+        let pct = view.transform_origin_pct(piece);
+        let ox = abs_origin.x + pct[0] * border_box.width;
+        let oy = abs_origin.y + pct[1] * border_box.height;
         bake_transform_origin(matrix, ox, oy)
     });
     let radii = border_radii(cv, border_rect);
     let explicit_clip =
-        fragment.clips_overflow() || !matches!(cv.get_svg().clip_path, ClipPath::None);
+        view.clips_overflow(piece) || !matches!(cv.get_svg().clip_path, ClipPath::None);
     let filter_bounds = if explicit_clip {
-        filter_layer_bounds(fragment, tree, abs_origin, border_rect)
+        filter_layer_bounds(view, piece, abs_origin, border_rect)
     } else {
         None
     };
@@ -3176,15 +3183,11 @@ mod tests {
             .query_selector(doc.root(), "#t")
             .expect("selector")
             .expect("node");
-        let fragments = layout.fragments();
-        let fragment_id = *fragments
-            .fragments_for_node(node)
-            .first()
-            .expect("fragment");
-        let fragment = *fragments.get(fragment_id).expect("fragment data");
+        let view = layout.view();
+        let piece = view.first_piece(node).expect("fragment");
         let origin = PhysicalPoint { x: 0.0, y: 0.0 };
         doc.with_computed_style(node, |cv| {
-            extract_effect_spec(cv, &doc, fragments, fragment_id, &fragment, origin)
+            extract_effect_spec(cv, &doc, view, piece, origin)
         })
         .expect("computed style")
     }

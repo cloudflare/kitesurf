@@ -854,14 +854,7 @@ fn begin_effect_scope<S: PaintSink>(
         }
         let mut spec = match border_rect_override {
             Some(rect) => style_extract::extract_effect_spec_with_border_rect(cv, doc, rect),
-            None => style_extract::extract_effect_spec(
-                cv,
-                doc,
-                fragments,
-                fragment_id,
-                frag,
-                abs_origin,
-            ),
+            None => style_extract::extract_effect_spec(cv, doc, view, piece, abs_origin),
         };
         if foreign_anchor {
             spec.transform = None;
