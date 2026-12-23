@@ -229,6 +229,7 @@ struct QuickStyle {
     font_weight: f32,
     kerning: bool,
     ligatures: bool,
+    white_space: WhiteSpaceMode,
     features: ShapeFeatures,
     /// Font choices by the first byte of a piece.
     picks: Vec<FontPick>,
@@ -401,7 +402,10 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.word_break != WordBreak::Normal {
         return fail(fails, 6);
     }
-    if style.white_space != WhiteSpaceMode::Normal {
+    if !matches!(
+        style.white_space,
+        WhiteSpaceMode::Normal | WhiteSpaceMode::Nowrap
+    ) {
         return fail(fails, 7);
     }
     if style.line_break == LineBreakStrictnessMode::Anywhere {
@@ -433,6 +437,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             font_weight: 0.0,
             kerning: false,
             ligatures: false,
+            white_space: WhiteSpaceMode::Normal,
             features: ShapeFeatures {
                 small_caps: false,
                 caps: wave_text::shape::CapsMode::Normal,
@@ -483,6 +488,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         font_weight: style.font_weight,
         kerning: style.font_kerning,
         ligatures: style.font_ligatures,
+        white_space: style.white_space,
         features: shape_features_for(style),
         picks: vec![UNRESOLVED; 128],
         wide_picks: Vec::new(),
@@ -814,6 +820,9 @@ fn boundary_break(
     source: &str,
     cfg: LineBreakConfig,
 ) -> bool {
+    if !cfg.white_space.allows_wrap() {
+        return false;
+    }
     if source.is_empty() {
         return false;
     }
@@ -940,12 +949,8 @@ fn collect_events(
                         }
                         let trims = !seen || prior_space;
                         let start = flow.len();
-                        collapse_whitespace_into_ascii_flag(
-                            raw,
-                            WhiteSpaceMode::Normal,
-                            trims,
-                            flow,
-                        );
+                        let white_space = quick.style_list[parent_qs as usize].white_space;
+                        collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
                         let len = flow.len() - start;
                         if len == 0 {
                             continue;
@@ -1209,7 +1214,7 @@ fn segment_events(
                     word_break: WordBreak::Normal,
                     overflow_wrap: style.overflow_wrap,
                     line_break: style.line_break,
-                    white_space: WhiteSpaceMode::Normal,
+                    white_space: style.white_space,
                     ja_zh_locale: false,
                 };
                 let boundary = boundary_break(quick, flow, events, index, source, cfg);
@@ -1395,6 +1400,7 @@ fn break_lines(
     inline: f32,
     indent: f32,
     strut_height: f32,
+    wrap: bool,
     base: (f32, f32, f32),
 ) -> Lines {
     let mut lines = Lines {
@@ -1422,9 +1428,10 @@ fn break_lines(
             let hangs = tail > 0.0 && item.kind == Kind::EdgeEnd;
             let trailing_break = if hangs { tail } else { item.trailing };
             let threshold = used + width - trailing_break + first_indent - FIT_SLACK;
-            let over =
-                !(hangs && after_end_edges(items, index).0 < items.len()) && threshold > inline;
-            if shown && index > start && over {
+            let over = wrap
+                && !(hangs && after_end_edges(items, index).0 < items.len())
+                && threshold > inline;
+            if wrap && shown && index > start && over {
                 if prev_break_after {
                     if let Some((open_index, _, open_height)) = open_edge {
                         index = open_index;
@@ -1448,7 +1455,7 @@ fn break_lines(
                     break;
                 }
             }
-            if !over && threshold > lo {
+            if wrap && !over && threshold > lo {
                 lo = threshold;
             }
             match item.kind {
@@ -1467,7 +1474,7 @@ fn break_lines(
                 tail = item.trailing;
                 let last = after_end_edges(items, index + 1).0;
                 let closes = tail > 0.0 && last > index + 1 && last == items.len();
-                prev_break_after = item.break_after && !closes;
+                prev_break_after = wrap && item.break_after && !closes;
                 if prev_break_after {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
                 }
@@ -1487,7 +1494,7 @@ fn break_lines(
     }
     lines.height = block.max(0.0);
     lines.count = count;
-    lines.widths = [lo, hi];
+    lines.widths = if wrap { [lo, hi] } else { [inline, inline] };
     lines
 }
 
@@ -1593,6 +1600,7 @@ pub(super) fn find(
         inline,
         indent,
         strut_height,
+        style.white_space.allows_wrap(),
         (extents.over, extents.under, extents.line_height),
     );
     Some(lines)
