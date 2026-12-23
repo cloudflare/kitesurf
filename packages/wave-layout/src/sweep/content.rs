@@ -793,28 +793,28 @@ impl Sweep<'_, '_> {
     }
 
     pub(super) fn float(&mut self, index: usize, node: NodeId) {
-        if self.depth != 0 {
-            self.cut_float_context(index, Reason::Float);
-            return;
-        }
         let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
             return;
         };
-        let (vertical, dir, is_float) = {
+        let (vertical, is_float) = {
             let style = &self.styles.get(style_id).style;
             (
                 style.writing_mode.is_vertical(),
-                style.direction,
                 style.float != FloatSide::None,
             )
         };
-        if vertical || dir != Direction::Ltr || !is_float {
-            self.old_float(index, node);
+        if vertical || !is_float {
+            if self.depth != 0 {
+                self.cut_float_context(index, Reason::Float);
+            } else {
+                self.old_float(index, node);
+            }
             return;
         }
         let frame = &self.state.frames[index];
         let (parent, parent_width, parent_height) =
             (frame.record, frame.used.width, frame.used.height);
+        let parent_dir = self.styles.get(frame.style).style.direction;
         let (bfc_top, cursor, pending, open, top_open) = (
             frame.bfc_top,
             frame.cursor,
@@ -824,7 +824,7 @@ impl Sweep<'_, '_> {
         );
         let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
         let (used, pb_inline, ms, me, mb_start, mb_end) =
-            self.float_size(node, style_id, parent_width, parent_height);
+            self.float_size(node, style_id, parent_width, parent_height, parent_dir);
         let laid = self.float_box(parent, node, style_id, used);
         let (record, border_width, border_height) = match laid {
             Ok(record) => {
@@ -835,7 +835,17 @@ impl Sweep<'_, '_> {
             }
             Err(reason) => {
                 self.records.stats.leaf(reason);
-                let old = self.islands.block(node, Reason::Float);
+                let old = if self.depth == 0 {
+                    self.islands.block(node, Reason::Float)
+                } else {
+                    match self.live_float(index, node, &used, Reason::Float) {
+                        Some(old) => old,
+                        None => {
+                            self.cut_float_context(index, Reason::Float);
+                            return;
+                        }
+                    }
+                };
                 let record = self.push_island_at(parent, node, &old);
                 (record, old.rect.width, old.rect.height)
             }
@@ -864,8 +874,9 @@ impl Sweep<'_, '_> {
             floats.place(style, margin_box, bfc_top + cursor, pending.sum())
         };
         let block_origin = y - bfc_top - top_shift;
+        let phys = super::flow::physical_x(parent_dir, parent_width, x, border_width);
         if let Some(root) = self.records.blocks.get_mut(record) {
-            root.x = edge_left + x + used.shift.0;
+            root.x = edge_left + phys + used.shift.0;
             root.y = edge_top + block_origin + used.shift.1;
         }
     }
@@ -877,9 +888,10 @@ impl Sweep<'_, '_> {
         style_id: u32,
         basis: f32,
         height_basis: Option<f32>,
+        dir: Direction,
         (pb_inline, ms, me): (f32, f32, f32),
     ) -> f32 {
-        let (min_w, max_w, explicit, mode, dir) = {
+        let (min_w, max_w, explicit, mode) = {
             let style = &self.styles.get(style_id).style;
             let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing)
                 .unwrap_or(0.0)
@@ -888,7 +900,7 @@ impl Sweep<'_, '_> {
                 .unwrap_or(f32::INFINITY)
                 .max(min_w);
             let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);
-            (min_w, max_w, explicit, style.writing_mode, style.direction)
+            (min_w, max_w, explicit, style.writing_mode)
         };
         let content = match explicit {
             Some(width) => width,
@@ -922,10 +934,11 @@ impl Sweep<'_, '_> {
         style_id: u32,
         parent_width: f32,
         parent_height: Option<f32>,
+        parent_dir: Direction,
     ) -> (super::flow::Used, f32, f32, f32, f32, f32) {
         let (pb_inline, ms, me, mb_start, mb_end) = {
             let style = &self.styles.get(style_id).style;
-            let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
+            let edges = resolve_edges(style, parent_width, style.writing_mode, parent_dir);
             let pb_inline = logical_inline_extent(&edges);
             let margin = edges.logical.margin;
             (
@@ -941,10 +954,12 @@ impl Sweep<'_, '_> {
             style_id,
             parent_width,
             parent_height,
+            parent_dir,
             (pb_inline, ms, me),
         );
         let style = &self.styles.get(style_id).style;
-        let mut used = resolve(style, parent_width, parent_height);
+        let mut used =
+            super::flow::resolve_in(style, parent_width, parent_height, parent_dir, None);
         used.width = content_width;
         used.margin_left = ms;
         used.margin_top = mb_start;
@@ -1005,7 +1020,7 @@ impl Sweep<'_, '_> {
             let reason = reason.unwrap_or(Reason::Block(key));
             let old = if self.depth == 0 {
                 self.islands.block(node, reason)
-            } else if let Some(old) = self.live_block(index, node, key) {
+            } else if let Some(old) = self.live_block(index, node, style, key) {
                 old
             } else {
                 self.cut_for(index, reason);
@@ -1023,6 +1038,7 @@ impl Sweep<'_, '_> {
         let clear = entry.style.clear;
         let parent = &self.state.frames[index];
         let parent_width = parent.used.width;
+        let parent_dir = self.styles.get(parent.style).style.direction;
         let shift = resolve(&entry.style, parent_width, parent.used.pct_height)
             .shift
             .1;
@@ -1030,7 +1046,7 @@ impl Sweep<'_, '_> {
             &entry.style,
             parent_width,
             crate::geometry::WritingMode::HorizontalTb,
-            crate::geometry::Direction::Ltr,
+            parent_dir,
         );
         let margins = (
             edges.logical.margin.inline_start.unwrap_or(0.0),

@@ -172,7 +172,14 @@ impl Sweep<'_, '_> {
             margin.inline_start.unwrap_or(0.0),
             margin.inline_end.unwrap_or(0.0),
         );
-        let width = self.content_width(node, style_id, inline, height_basis, (pb_inline, ms, me));
+        let width = self.content_width(
+            node,
+            style_id,
+            inline,
+            height_basis,
+            style.direction,
+            (pb_inline, ms, me),
+        );
         let mut used = resolve_in(&style, inline, height_basis, style.direction, None);
         used.width = width;
         if matches!(

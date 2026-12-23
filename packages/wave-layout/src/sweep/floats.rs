@@ -70,6 +70,11 @@ impl Floats {
         self.band = band;
     }
 
+    /// The direction of the block whose children are about to be laid out.
+    pub fn set_direction(&mut self, direction: Direction) {
+        self.direction = direction;
+    }
+
     pub fn len(&self) -> usize {
         self.space.len()
     }

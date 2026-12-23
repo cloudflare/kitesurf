@@ -252,6 +252,14 @@ fn relative_shift(style: &BoxStyle, width: f32, height: Option<f32>) -> (f32, f3
     (x.unwrap_or(0.0), y.unwrap_or(0.0))
 }
 
+/// Where an inline-start offset becomes a physical x inside a content box.
+pub(super) fn physical_x(dir: Direction, inline: f32, offset: f32, width: f32) -> f32 {
+    match dir {
+        Direction::Ltr => offset,
+        Direction::Rtl => inline - offset - width,
+    }
+}
+
 pub(super) const FRAME_BFC: u16 = 1;
 /// The margins of the first children still collapse with that of the block.
 pub(super) const FRAME_TOP_OPEN: u16 = 1 << 1;
@@ -329,7 +337,8 @@ pub(super) struct Ending {
 }
 
 impl Frame {
-    pub(super) fn ending(&self, doc: &Document) -> Ending {
+    /// `floats_end` is the end of the floats that this box has to contain, or zero.
+    pub(super) fn ending(&self, doc: &Document, floats_end: f32) -> Ending {
         let used = &self.used;
         let has_edges = used.has_top_edge || used.has_bottom_edge;
         let least = used.height.unwrap_or(0.0).max(used.min_height);
@@ -361,7 +370,7 @@ impl Frame {
         let fill = used
             .fill
             .map(|basis| (basis - top_margin - margin_bottom - used.edges_y).max(0.0));
-        let content = used.height.unwrap_or(content);
+        let content = used.height.unwrap_or(content.max(floats_end));
         let content = content.max(fill.unwrap_or(0.0));
         let content = content.max(used.min_height).min(used.max_height).max(0.0);
         Ending {
