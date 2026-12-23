@@ -92,6 +92,13 @@ impl Floats {
         }
     }
 
+    /// Whether a box at `y` sees a narrower band at some height than at height one.
+    pub fn needs_height(&self, y: f32) -> bool {
+        let within = (self.band.origin, self.band.origin + self.band.inline);
+        self.space.available_band(y, 1.0, within)
+            != self.space.available_band(y, f32::INFINITY, within)
+    }
+
     /// Where a box with a context of its own fits beside the floats: its block position and its
     /// local inline band. `margins` may overlap floats, so each only counts where it reaches past
     /// them. This is `local_float_band` of `fc/block.rs`.
@@ -228,6 +235,11 @@ impl Floats {
             return y;
         }
         self.space.clearance_offset(clear_start, clear_end, y)
+    }
+
+    /// Whether clearing the sides reaches a float below `y`.
+    pub fn clears_below(&self, clear: ClearSide, y: f32) -> bool {
+        self.clearance_of(clear, y) > y
     }
 
     /// Whether clearing the sides of `style` clears a float that a margin can still move.

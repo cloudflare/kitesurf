@@ -41,6 +41,8 @@ pub(super) enum Reason {
     Marker,
     /// A block that ends with an inline element around blocks, or with generated blocks.
     Cut,
+    /// A block beside a float whose band depends on its final height.
+    BandHeight,
 }
 
 impl Reason {
@@ -57,6 +59,7 @@ impl Reason {
             Reason::BesideFloat => "besideFloat",
             Reason::Marker => "marker",
             Reason::Cut => "cut",
+            Reason::BandHeight => "bandHeight",
         };
         match self {
             Reason::Atomic(condition) | Reason::Block(condition) => format!("{base}:{condition}"),

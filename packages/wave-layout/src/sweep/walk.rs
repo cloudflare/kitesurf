@@ -261,10 +261,28 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let dir = parent.map_or(entry.style.direction, |parent| {
             self.styles.get(parent.style).style.direction
         });
+        let parent_record = parent.map_or(NO_RECORD, |parent| parent.record);
         let used = resolve_in(&entry.style, basis.max(0.0), height_basis, dir);
         let is_bfc = is_root || self.is_bfc(node, entry.flags);
-        let parent = parent.map_or(NO_RECORD, |parent| parent.record);
-        let index = self.build_frame(node, style_id, used, parent, is_bfc);
+        if is_bfc && !is_root && !self.state.frames.is_empty() {
+            let parent_index = self.state.frames.len() - 1;
+            self.set_band(parent_index);
+            let parent = &self.state.frames[parent_index];
+            let margins = parent
+                .open
+                .with(parent.pending)
+                .with(Strut::of(used.margin_top));
+            let provisional = parent.cursor + margins.sum() - parent.open.sum();
+            let band_top = parent.bfc_top + provisional;
+            if self
+                .floats_of(parent_index)
+                .is_some_and(|floats| !floats.is_empty() && floats.needs_height(band_top))
+            {
+                self.island_with_reason(parent_index, node, style_id, Reason::BandHeight);
+                return;
+            }
+        }
+        let index = self.build_frame(node, style_id, used, parent_record, is_bfc);
         if !self.state.frames[index].has(FRAME_TOP_OPEN) {
             self.settle(index, None);
         }
@@ -514,121 +532,230 @@ impl<'a, 'r> Sweep<'a, 'r> {
             record.margin_top = margin;
         }
     }
+}
 
-    /// Place the top of a child that margins do not collapse through, and close the top of the
-    /// parent. Returns where the border box of the child starts in the content box.
+/// The top edge state of a parent while a child is placed.
+struct TopEdge {
+    combined: Strut,
+    closed: Strut,
+    top_shift: f32,
+    is_open: bool,
+}
+
+fn open_moves(
+    parent: &Frame,
+    space: &mut Option<&mut Floats>,
+    top: Top,
+    edge: &TopEdge,
+    clears_open: bool,
+) {
+    if !edge.is_open || !(top.is_bfc || top.clears) {
+        return;
+    }
+    let margin = if clears_open {
+        parent.open.with(parent.pending).sum()
+    } else {
+        edge.closed.sum()
+    };
+    if let Some(space) = space.as_deref_mut() {
+        space.move_open_floats(margin);
+    }
+}
+
+fn clear_position(
+    parent: &Frame,
+    space: Option<&Floats>,
+    top: Top,
+    pre: f32,
+    clears_open: bool,
+) -> (f32, bool) {
+    let mut placed = pre;
+    if top.clears {
+        let clear_y = parent.bfc_top + pre;
+        placed = space.map_or_else(
+            || (parent.bfc_top + pre) - parent.bfc_top,
+            |space| {
+                if space.clears_below(top.clear, clear_y) {
+                    space.clearance_of(top.clear, clear_y) - parent.bfc_top
+                } else {
+                    (parent.bfc_top + pre) - parent.bfc_top
+                }
+            },
+        );
+    }
+    let has_clearance = clears_open || placed > pre;
+    (placed, has_clearance)
+}
+
+fn band_position(
+    parent: &Frame,
+    space: &mut Option<&mut Floats>,
+    top: Top,
+    search: f32,
+    edge: &mut TopEdge,
+    has_clearance: bool,
+) -> (f32, Option<(f32, f32)>) {
+    let Some(floats) = space.as_ref() else {
+        return ((parent.bfc_top + search) - parent.bfc_top, None);
+    };
+    if floats.is_empty() {
+        return ((parent.bfc_top + search) - parent.bfc_top, None);
+    }
+    let at = parent.bfc_top + search;
+    let (by, ls, le) = floats.band_for_block(at, top.width, top.height, top.margins);
+    if edge.is_open && !has_clearance && by > at {
+        edge.combined = parent.pending;
+        edge.closed = parent.open.with(parent.pending);
+        edge.top_shift = edge.closed.sum() - parent.open.sum();
+        if let Some(floats) = space.as_deref_mut() {
+            floats.move_open_floats(edge.closed.sum());
+        }
+        if let Some(floats) = space.as_ref() {
+            let at = parent.bfc_top + edge.top_shift;
+            let (by, ls, le) = floats.band_for_block(at, top.width, top.height, top.margins);
+            let placed = if by == at {
+                (parent.bfc_top + edge.top_shift) - parent.bfc_top
+            } else {
+                by - parent.bfc_top
+            };
+            return (placed, Some((ls, le)));
+        }
+    }
+    let placed = if by == at {
+        (parent.bfc_top + search) - parent.bfc_top
+    } else {
+        by - parent.bfc_top
+    };
+    (placed, Some((ls, le)))
+}
+
+fn close_edge(
+    parent: &mut Frame,
+    space: &mut Option<&mut Floats>,
+    edge: &TopEdge,
+    top: Top,
+    placed: f32,
+    has_clearance: bool,
+) -> f32 {
+    let mut placed = placed;
+    if edge.is_open {
+        let margin = if has_clearance {
+            parent.open.with(parent.pending).sum()
+        } else {
+            edge.closed.sum()
+        };
+        if let Some(floats) = space.as_deref_mut() {
+            floats.settle(margin);
+        }
+        let shift = if has_clearance {
+            let shift = parent.open.with(parent.pending).sum() - parent.open.sum();
+            parent.collapsed_top = parent.collapsed_top.with(parent.pending);
+            shift
+        } else {
+            parent.collapsed_top = parent.collapsed_top.with(edge.combined);
+            parent.pending = Strut::default();
+            edge.top_shift
+        };
+        parent.bfc_top += shift;
+        parent.flags &= !FRAME_TOP_OPEN;
+        placed = if top.is_bfc || has_clearance {
+            placed - shift
+        } else {
+            0.0
+        };
+    }
+    parent.open = if edge.is_open || has_clearance {
+        Strut::default()
+    } else {
+        parent.open
+    };
+    placed
+}
+
+fn adjust_band_child(
+    frames: &mut [Frame],
+    styles: &Styles,
+    records: &mut Records,
+    top: Top,
+    band: Option<(f32, f32)>,
+    edge_left: f32,
+    parent_height: Option<f32>,
+) {
+    let (Some((ls, le)), Some(child)) = (band, top.child) else {
+        return;
+    };
+    let frame = &mut frames[child];
+    let style = &styles.get(frame.style).style;
+    let start_auto = matches!(style.margin[3], crate::style_extract::LengthPctAuto::Auto);
+    let end_auto = matches!(style.margin[1], crate::style_extract::LengthPctAuto::Auto);
+    let available = le - ls + top.margins.0 + top.margins.1;
+    if style.width.is_auto() {
+        frame.used = super::flow::resolve(style, available, parent_height);
+    }
+    let child_inline = frame.used.width + frame.used.edges_x;
+    let inline_origin = if !start_auto {
+        ls
+    } else {
+        let free = (le - ls - child_inline).max(0.0);
+        ls + if end_auto { free * 0.5 } else { free }
+    };
+    if let Some(record) = records.blocks.get_mut(frame.record) {
+        record.x = edge_left + inline_origin + frame.used.shift.0;
+        record.width = child_inline;
+    }
+}
+
+impl<'a, 'r> Sweep<'a, 'r> {
     pub(super) fn place_top(&mut self, index: usize, top: Top) -> f32 {
         self.set_band(index);
         let State { frames, floats, .. } = &mut *self.state;
         let parent = &mut frames[index];
         let combined = parent.pending.with(Strut::of(top.margin));
-        let before = parent.cursor + combined.sum();
         let closed = parent.open.with(combined);
-        let top_shift = closed.sum() - parent.open.sum();
-        let is_open = parent.has(FRAME_TOP_OPEN);
+        let mut edge = TopEdge {
+            combined,
+            closed,
+            top_shift: closed.sum() - parent.open.sum(),
+            is_open: parent.has(FRAME_TOP_OPEN),
+        };
         let context = parent.context as usize;
         let mut space = floats.get_mut(context).and_then(|f| f.as_mut());
         let clears_open = top.clears
             && space
                 .as_deref()
                 .is_some_and(|space| space.clears_open_of(top.clear));
+        let before = parent.cursor + edge.combined.sum();
         let pre = if clears_open {
             parent.open.with(parent.pending).sum() - parent.open.sum()
         } else {
             before
         };
-        let mut placed = pre;
-        if top.clears {
-            placed = space.as_deref().map_or_else(
-                || (parent.bfc_top + pre) - parent.bfc_top,
-                |space| space.clearance_of(top.clear, parent.bfc_top + pre) - parent.bfc_top,
-            );
-        }
-        let has_clearance = clears_open || placed > pre;
-        if is_open && (top.is_bfc || top.clears) {
-            let margin = if clears_open {
-                parent.open.with(parent.pending).sum()
-            } else {
-                closed.sum()
-            };
-            if let Some(space) = &mut space {
-                space.move_open_floats(margin);
-            }
-        }
+        open_moves(parent, &mut space, top, &edge, clears_open);
+        let (mut placed, has_clearance) =
+            clear_position(parent, space.as_deref(), top, pre, clears_open);
         let mut band_placed = None;
         if top.is_bfc {
-            let search = if is_open && !has_clearance {
-                top_shift
+            let search = if edge.is_open && !has_clearance {
+                edge.top_shift
             } else {
                 placed
             };
-            if let Some(space) = space.as_ref() {
-                let (by, ls, le) = space.band_for_block(
-                    parent.bfc_top + search,
-                    top.width,
-                    top.height,
-                    top.margins,
-                );
-                placed = by - parent.bfc_top;
-                band_placed = Some((ls, le));
-            } else {
-                placed = (parent.bfc_top + search) - parent.bfc_top;
-            }
+            let (band_y, band) =
+                band_position(parent, &mut space, top, search, &mut edge, has_clearance);
+            placed = band_y;
+            band_placed = band;
         }
-        if is_open {
-            let margin = if has_clearance {
-                parent.open.with(parent.pending).sum()
-            } else {
-                closed.sum()
-            };
-            if let Some(space) = &mut space {
-                space.settle(margin);
-            }
-            let shift = if has_clearance {
-                let shift = parent.open.with(parent.pending).sum() - parent.open.sum();
-                parent.collapsed_top = parent.collapsed_top.with(parent.pending);
-                shift
-            } else {
-                parent.collapsed_top = parent.collapsed_top.with(combined);
-                parent.pending = Strut::default();
-                top_shift
-            };
-            parent.bfc_top += shift;
-            parent.flags &= !FRAME_TOP_OPEN;
-            placed = if top.is_bfc || has_clearance {
-                placed - shift
-            } else {
-                0.0
-            };
-        }
-        parent.open = if is_open || has_clearance {
-            Strut::default()
-        } else {
-            parent.open
-        };
-        let edge_left = parent.used.edge_left;
-        if let (Some((ls, le)), Some(child)) = (band_placed, top.child) {
-            let frame = &mut frames[child];
-            let style = &self.styles.get(frame.style).style;
-            let auto = style.width.is_auto();
-            let edges_x = frame.used.edges_x;
-            if auto {
-                frame.used.width = (le - ls - edges_x).max(0.0);
-            }
-            let child_inline = frame.used.width + edges_x;
-            let start_auto = matches!(style.margin[3], crate::style_extract::LengthPctAuto::Auto);
-            let end_auto = matches!(style.margin[1], crate::style_extract::LengthPctAuto::Auto);
-            let inline_origin = if start_auto {
-                let free = (le - ls - child_inline).max(0.0);
-                ls + if end_auto { free * 0.5 } else { free }
-            } else {
-                ls
-            };
-            if let Some(record) = self.records.blocks.get_mut(frame.record) {
-                record.x = edge_left + inline_origin + frame.used.shift.0;
-                record.width = child_inline;
-            }
-        }
+        placed = close_edge(parent, &mut space, &edge, top, placed, has_clearance);
+        let (edge_left, parent_height) = (parent.used.edge_left, parent.used.height);
+        adjust_band_child(
+            frames,
+            self.styles,
+            self.records,
+            top,
+            band_placed,
+            edge_left,
+            parent_height,
+        );
         self.settle(index, top.line);
         placed + self.marker_push(index, top, placed)
     }
