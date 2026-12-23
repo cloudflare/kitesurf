@@ -44,9 +44,7 @@ impl Container<'_> {
         }
         .max(0.0);
         let block_style = if vertical { style.width } else { style.height };
-        let block_basis = block_style
-            .resolve(space.pct_block)
-            .or_else(|| space.used_block);
+        let block_basis = block_style.resolve(space.pct_block).or(space.used_block);
         let (cpad, cborder) = (
             style.padding.map(|v| v.resolve(basis).max(0.0)),
             style.border.map(|v| v.max(0.0)),
