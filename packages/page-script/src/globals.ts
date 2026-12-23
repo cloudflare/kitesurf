@@ -4204,6 +4204,8 @@ export function installGlobals(
         declare _timedOut: boolean;
         declare _method: string;
         declare _url: string;
+        declare _blob: Blob | null;
+        declare _blobUrl: string;
         declare _overrideMimeType: string | undefined;
         declare _gen: number;
         declare _ctrl: AbortController | null | undefined;
@@ -4420,6 +4422,19 @@ export function installGlobals(
           this._gen = (this._gen | 0) + 1;
           this._method = requestMethod;
           this._url = resolved.toString();
+          this._blob = null;
+          this._blobUrl = "";
+          if (resolved.protocol === "blob:") {
+            // Snapshot the blob URL entry at open() with fragment stripped so a later
+            // URL.revokeObjectURL() before send() does not break an opened request.
+            const lookup = new URL(resolved.href);
+            lookup.hash = "";
+            this._blobUrl = lookup.href;
+            const expectedOrigin = state.documentOrigin === "" ? "null" : state.documentOrigin;
+            if (lookup.origin === expectedOrigin) {
+              this._blob = state.blobUrls.get(lookup.href) ?? null;
+            }
+          }
           this._async = async_ !== false;
           this._reqHeaders = [];
           this._sent = false;
@@ -4477,7 +4492,8 @@ export function installGlobals(
             this._fire("loadend");
           };
           if (url && url.slice(0, 5) === "blob:") {
-            const blob = state.blobUrls.get(url);
+            const blob = this._blob;
+            const responseUrl = this._blobUrl || url;
             (async () => {
               try {
                 if (!blob || method !== "GET") {
@@ -4488,7 +4504,7 @@ export function installGlobals(
                 if (!live()) return;
                 this.status = 200;
                 this.statusText = "OK";
-                this.responseURL = url;
+                this.responseURL = responseUrl;
                 this._resHeaders = newHeaders({
                   "content-type": blob.type || "",
                   "content-length": String(blob.size ?? 0),
