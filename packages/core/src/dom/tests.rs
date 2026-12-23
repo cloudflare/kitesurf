@@ -19,6 +19,7 @@ mod node_identity;
 mod noscript;
 mod outer_html;
 mod pending_images;
+mod reclaim;
 mod scan;
 mod selector_queries;
 mod shadow_dom;

@@ -467,6 +467,55 @@ fn is_inclusive_ancestor_node(doc: &Document, ancestor: NodeId, mut cur: NodeId)
     true
 }
 
+const RECLAIM_FLAG_PENDING: u32 = 1 << 28;
+const RECLAIM_FLAG_GONE: u32 = 1 << 29;
+const RECLAIM_FLAG_HAS_NAMES: u32 = 1 << 30;
+const RECLAIM_FLAG_OVERFLOW: u32 = 1 << 31;
+const RECLAIM_MAX_VISIT_NODES: usize = 16_384;
+
+fn is_detached_root(doc: &Document, doc_root: NodeId, root: NodeId) -> bool {
+    if root == doc_root {
+        return false;
+    }
+    let Some(links) = doc.links(root) else {
+        return false;
+    };
+    links.parent.is_none() && doc.shadow_root_data(root).is_none()
+}
+
+fn push_subtree_children(doc: &Document, id: NodeId, stack: &mut Vec<NodeId>) {
+    if let Some(links) = doc.links(id) {
+        let mut child = links.first_child();
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = doc.links(cid).and_then(|l| l.next_sibling);
+        }
+    }
+    if let Some(shadow) = doc.attached_shadow_root_id(id) {
+        stack.push(shadow);
+    }
+    if let Some(tpl) = doc.template_contents(id) {
+        stack.push(tpl);
+    }
+}
+
+fn has_unprefixed_id(doc: &Document, node: NodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let attrs = doc.attr_pool().attrs(el);
+    for (index, attr) in attrs.iter().enumerate() {
+        if doc.attr_prefix(node, index).is_none()
+            && attr.ns == NamespaceId::None
+            && attr.local == local_name!("id")
+            && !doc.strings().get(attr.value).is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "applyOps")]
@@ -1120,6 +1169,200 @@ impl DomHandle {
         doc.dom.release_scratch();
         self.layout_dirty.set(true);
         true
+    }
+
+    /// Lists existing external ids for each eligible detached root up to `max_ids` total ids.
+    /// Format: `[processed_count, (root, flags_or_count, ...ids)*]`.
+    #[wasm_bindgen(js_name = "reclaimCandidates")]
+    pub fn reclaim_candidates(&self, roots: Vec<u32>, max_ids: u32) -> Vec<u32> {
+        let mut out = vec![0u32];
+        if roots.is_empty() {
+            return out;
+        }
+        let Some(doc_root) = self.resolve_node_id(0) else {
+            return out;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return out,
+        };
+        let mut handles = self.node_handles.borrow_mut();
+        let has_pending_images = doc.pending_images_count() > 0;
+        let max_ids = max_ids as usize;
+        let mut emitted_ids: usize = 0;
+        let mut visited_nodes: usize = 0;
+        let mut processed: u32 = 0;
+        let mut stack = Vec::new();
+        let mut root_ids = Vec::new();
+
+        for (index, ext_root) in roots.into_iter().enumerate() {
+            if index > 0 && (emitted_ids >= max_ids || visited_nodes >= RECLAIM_MAX_VISIT_NODES) {
+                break;
+            }
+            let Some(root) = handles.resolve(ext_root) else {
+                out.push(ext_root);
+                out.push(RECLAIM_FLAG_GONE);
+                processed += 1;
+                continue;
+            };
+            if !is_detached_root(&doc, doc_root, root) {
+                out.push(ext_root);
+                out.push(RECLAIM_FLAG_GONE);
+                processed += 1;
+                continue;
+            }
+            stack.clear();
+            root_ids.clear();
+            stack.push(root);
+            let mut has_pending = false;
+            let mut has_names = false;
+            let mut overflowed = false;
+            let mut root_visited: usize = 0;
+
+            while let Some(id) = stack.pop() {
+                root_visited += 1;
+                if has_pending_images && doc.node_has_pending_image(id) {
+                    has_pending = true;
+                    break;
+                }
+                let node_has_id = has_unprefixed_id(&doc, id);
+                if node_has_id {
+                    has_names = true;
+                }
+                let ext = handles
+                    .existing_external(id)
+                    .or_else(|| node_has_id.then(|| handles.external_for(id)));
+                if let Some(ext) = ext {
+                    if root_ids.len() >= max_ids {
+                        overflowed = true;
+                        break;
+                    }
+                    root_ids.push(ext);
+                }
+                push_subtree_children(&doc, id, &mut stack);
+            }
+
+            if has_pending {
+                out.push(ext_root);
+                out.push(RECLAIM_FLAG_PENDING);
+                visited_nodes += root_visited;
+                processed += 1;
+                continue;
+            }
+            if overflowed {
+                if index > 0 {
+                    break;
+                }
+                out.push(ext_root);
+                out.push(RECLAIM_FLAG_OVERFLOW);
+                processed += 1;
+                break;
+            }
+            if index > 0 && emitted_ids + root_ids.len() > max_ids {
+                break;
+            }
+            let mut meta = u32::try_from(root_ids.len()).unwrap_or(0);
+            if has_names {
+                meta |= RECLAIM_FLAG_HAS_NAMES;
+            }
+            out.push(ext_root);
+            out.push(meta);
+            out.extend_from_slice(&root_ids);
+            emitted_ids += root_ids.len();
+            visited_nodes += root_visited;
+            processed += 1;
+        }
+
+        drop(handles);
+        drop(doc);
+        out[0] = processed;
+        out
+    }
+
+    /// Drops each detached root in `roots` that is still a detached non-shadow root without
+    /// pending images, retiring handles once. Returns external ids of dropped roots.
+    #[wasm_bindgen(js_name = "dropDetachedRoots")]
+    pub fn drop_detached_roots(&self, roots: Vec<u32>) -> Vec<u32> {
+        if roots.is_empty() {
+            return Vec::new();
+        }
+        let Some(doc_root) = self.resolve_node_id(0) else {
+            return Vec::new();
+        };
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut resolved = Vec::with_capacity(roots.len());
+        {
+            let handles = self.node_handles.borrow();
+            for ext in roots {
+                if let Some(id) = handles.resolve(ext) {
+                    if id != doc_root && seen.insert(id) {
+                        resolved.push((ext, id));
+                    }
+                }
+            }
+            drop(handles);
+        }
+        if resolved.is_empty() {
+            return Vec::new();
+        }
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        let has_pending_images = doc.pending_images_count() > 0;
+        let mut stack = Vec::new();
+        let mut to_drop = Vec::with_capacity(resolved.len());
+        for (ext, root) in resolved {
+            if !is_detached_root(&doc, doc_root, root) {
+                continue;
+            }
+            if has_pending_images {
+                let mut pending = false;
+                stack.clear();
+                stack.push(root);
+                while let Some(id) = stack.pop() {
+                    if doc.node_has_pending_image(id) {
+                        pending = true;
+                        break;
+                    }
+                    push_subtree_children(&doc, id, &mut stack);
+                }
+                if pending {
+                    continue;
+                }
+            }
+            to_drop.push((ext, root));
+        }
+        if to_drop.is_empty() {
+            drop(doc);
+            return Vec::new();
+        }
+        for &(_, root) in &to_drop {
+            doc.on_subtree_detached(root);
+        }
+        let mut node_handles = self.node_handles.borrow_mut();
+        let mut template_contents = self.template_contents.borrow_mut();
+        let mut dropped_roots = Vec::with_capacity(to_drop.len());
+        for (ext, root) in to_drop {
+            if doc.links(root).is_none() {
+                continue;
+            }
+            let dropped = doc.remove_and_drop_node_with(root, &mut |id| {
+                node_handles.retire(id);
+                template_contents.remove(&id);
+            });
+            if dropped {
+                dropped_roots.push(ext);
+            }
+        }
+        drop(template_contents);
+        drop(node_handles);
+        if !dropped_roots.is_empty() {
+            doc.dom.release_scratch();
+            self.layout_dirty.set(true);
+        }
+        drop(doc);
+        dropped_roots
     }
 
     #[wasm_bindgen(js_name = "replaceChildNode")]
