@@ -47,6 +47,8 @@ pub(crate) fn shape(
     exclusions: &mut ExclusionSpace,
     specs: &[AtomicSpec],
     block_basis: Option<f32>,
+    pieces: &[Piece],
+    buffer: &str,
 ) -> Option<ShapedLines> {
     let Pass {
         text,
@@ -78,8 +80,8 @@ pub(crate) fn shape(
         mode,
         false,
         &mut is_atomic,
-        &[],
-        "",
+        pieces,
+        buffer,
         &mut s,
     );
     shape_items(
@@ -142,7 +144,12 @@ pub(crate) fn shape(
         atomic_ranges: Vec::new(),
         height: 0.0,
         scroll,
-        ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+        ink: PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
     };
     let mut plan_atomics: Vec<(bool, u32)> = Vec::with_capacity(s.plans.len());
     for index in 0..s.plans.len() {

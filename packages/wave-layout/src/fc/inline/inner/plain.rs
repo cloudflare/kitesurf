@@ -275,6 +275,8 @@ impl<'t> LineFinder<'t> {
         exclusions: &mut crate::context::ExclusionSpace,
         atomics: &[AtomicSpec],
         block_basis: Option<f32>,
+        pieces: &[Piece],
+        buffer: &str,
     ) -> Option<super::lines::ShapedLines> {
         let out = super::lines::shape(
             super::lines::Pass {
@@ -292,6 +294,8 @@ impl<'t> LineFinder<'t> {
             exclusions,
             atomics,
             block_basis,
+            pieces,
+            buffer,
         )?;
         // Glyphs and items of this paragraph are in the caller's buffer now.
         self.fragments = FragmentTree::new();
