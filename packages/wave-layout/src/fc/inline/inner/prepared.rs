@@ -133,23 +133,27 @@ impl StoredEdge {
     }
 }
 
-const TEXT_VISIBLE: u8 = 1 << 0;
-const TEXT_BREAK_AFTER: u8 = 1 << 1;
-const TEXT_MANDATORY: u8 = 1 << 2;
-const TEXT_FORCED_BREAK: u8 = 1 << 3;
-const TEXT_CONDITIONAL: u8 = 1 << 4;
-const TEXT_CLEAR_SHIFT: u8 = 5;
+const TEXT_VISIBLE: u16 = 1 << 0;
+const TEXT_BREAK_AFTER: u16 = 1 << 1;
+const TEXT_MANDATORY: u16 = 1 << 2;
+const TEXT_FORCED_BREAK: u16 = 1 << 3;
+const TEXT_CONDITIONAL: u16 = 1 << 4;
+const TEXT_CLEAR_SHIFT: u16 = 5;
+const TEXT_IS_CUT: u16 = 1 << 7;
+/// The space at the end hangs, or stays in the line. It has one width, whichever of them it does.
+const TEXT_HANGS: u16 = 1 << 8;
+const TEXT_KEEPS_SPACE: u16 = 1 << 9;
 
 #[derive(Clone, Copy)]
 struct StoredText {
     part_start: u32,
-    trailing_width: f32,
+    space: f32,
     break_metrics: (f32, f32),
     part_len: u16,
-    flags: u8,
+    flags: u16,
 }
 
-fn clear_code(clear: ClearSide) -> u8 {
+fn clear_code(clear: ClearSide) -> u16 {
     match clear {
         ClearSide::None => 0,
         ClearSide::Left => 1,
@@ -158,8 +162,8 @@ fn clear_code(clear: ClearSide) -> u8 {
     }
 }
 
-fn clear_from_code(code: u8) -> ClearSide {
-    match code {
+fn clear_from_code(code: u16) -> ClearSide {
+    match code & 3 {
         1 => ClearSide::Left,
         2 => ClearSide::Right,
         3 => ClearSide::Both,
@@ -185,9 +189,24 @@ impl StoredText {
         if text.conditional_hyphen {
             flags |= TEXT_CONDITIONAL;
         }
+        if text.is_cut {
+            flags |= TEXT_IS_CUT;
+        }
+        if text.trailing_width != 0.0 {
+            flags |= TEXT_HANGS;
+        }
+        if text.kept_space != 0.0 {
+            flags |= TEXT_KEEPS_SPACE;
+        }
+        let hangs = flags & TEXT_HANGS != 0;
+        debug_assert!(!hangs || text.kept_space == 0.0 || text.kept_space == text.trailing_width);
         Self {
             part_start: text.part_start,
-            trailing_width: text.trailing_width,
+            space: if hangs {
+                text.trailing_width
+            } else {
+                text.kept_space
+            },
             break_metrics: text.break_metrics,
             part_len: text.part_len,
             flags,
@@ -196,10 +215,13 @@ impl StoredText {
 
     fn to_text(self, newline: Option<(NodeId, u32)>) -> TextAtom {
         let f = self.flags;
+        let space_if = |flag: u16| if f & flag != 0 { self.space } else { 0.0 };
         TextAtom {
             part_start: self.part_start,
             part_len: self.part_len,
-            trailing_width: self.trailing_width,
+            trailing_width: space_if(TEXT_HANGS),
+            kept_space: space_if(TEXT_KEEPS_SPACE),
+            is_cut: f & TEXT_IS_CUT != 0,
             visible: f & TEXT_VISIBLE != 0,
             break_after: f & TEXT_BREAK_AFTER != 0,
             mandatory: f & TEXT_MANDATORY != 0,

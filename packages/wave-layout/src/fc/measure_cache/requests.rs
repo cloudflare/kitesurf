@@ -61,15 +61,11 @@ impl Marks {
     }
 
     pub(super) fn clear(&mut self, id: BoxId) {
-        if let Some(pass) = self.0.get_mut(id.index() as usize) {
-            *pass = 0;
-        }
+        self.0.remove(&id);
     }
 
     pub(super) fn is_set(&self, id: BoxId, valid_from: u32) -> bool {
-        self.0
-            .get(&id)
-            .is_some_and(|&pass| pass != 0 && pass >= valid_from)
+        self.0.get(&id).is_some_and(|&pass| pass >= valid_from)
     }
 
     pub(super) fn keep_boxes(
@@ -81,7 +77,6 @@ impl Marks {
         self.0 = old
             .into_iter()
             .filter_map(|(id, pass)| {
-                let pass = pass.max(1);
                 if pass < valid_from(id) {
                     return None;
                 }
