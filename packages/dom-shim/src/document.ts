@@ -1930,7 +1930,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   // Unsupported editing commands and internal failures return false.
-  __ksExecCommandQuiet(command: string, showUI: boolean = false, value: string = "") {
+  __ksExecCommandQuiet(command: string, showUI: boolean = false, value: string = ""): boolean {
     try {
       return editingEngine(this).execCommand(String(command), !!showUI, String(value));
     } catch {

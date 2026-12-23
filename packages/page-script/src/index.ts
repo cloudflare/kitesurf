@@ -546,6 +546,7 @@ function scrollToFragment(url: string): void {
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
 let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
+let __ks_modifySelectionAsUser: BuildDocumentResult["__ks_modifySelectionAsUser"] | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -3582,14 +3583,21 @@ function navigateTextControl(control: ShimElement, key: string, init: Record<str
 
 function navigateContentEditable(key: string, init: Record<string, any>): void {
   const sel = state.document?.getSelection?.();
-  const fn = sel && (typeof sel.__ksUserModify === "function" ? sel.__ksUserModify : sel.modify);
-  if (!sel || typeof fn !== "function") return;
+  if (!sel) return;
   const alter = init?.shiftKey ? "extend" : "move";
+  let direction: string;
+  let granularity: string;
   if (key === "ArrowLeft" || key === "ArrowRight") {
-    const gran = init?.ctrlKey || init?.altKey ? "word" : "character";
-    fn.call(sel, alter, key === "ArrowLeft" ? "left" : "right", gran);
+    direction = key === "ArrowLeft" ? "left" : "right";
+    granularity = init?.ctrlKey || init?.altKey ? "word" : "character";
   } else if (key === "Home" || key === "End") {
-    fn.call(sel, alter, key === "Home" ? "backward" : "forward", "lineboundary");
+    direction = key === "Home" ? "backward" : "forward";
+    granularity = "lineboundary";
+  } else {
+    return;
+  }
+  if (!__ks_modifySelectionAsUser?.(sel, alter, direction, granularity)) {
+    if (typeof sel.modify === "function") sel.modify(alter, direction, granularity);
   }
 }
 
@@ -4716,6 +4724,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
     __ks_activateLabel = built.__ks_activateLabel;
     __ks_commitTextChange = built.__ks_commitTextChange;
+    __ks_modifySelectionAsUser = built.__ks_modifySelectionAsUser;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
     const resourceTimings: ResourceTimingSeed[] = [];
     {

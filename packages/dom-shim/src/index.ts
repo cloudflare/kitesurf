@@ -103,6 +103,7 @@ import {
   StaticRangeImpl,
   SelectionImpl,
   getSelection,
+  modifySelectionAsUser,
 } from "./range.js";
 import { DocumentImpl, DOMImplementationCls, DetachedDocument, XMLDocument } from "./document.js";
 import { DOMParser, ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
@@ -842,6 +843,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     __ks_commitTextChange: (target: unknown) => {
       if (target instanceof Element) fireChangeOnFocusLoss(target);
     },
+    __ks_modifySelectionAsUser: modifySelectionAsUser,
     applyDeclarativeShadowRoots: () =>
       applyDeclarativeShadowRoots(document, undefined, startupScan.shadowTemplates),
     startupScan,

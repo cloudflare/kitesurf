@@ -995,6 +995,12 @@ let notifyRangeMutated!: (
   range: Idl.Range,
   changedEndpoint?: string,
 ) => void;
+let userModifySelection!: (
+  selection: SelectionImpl,
+  alter?: string,
+  direction?: string,
+  granularity?: string,
+) => void;
 function selNotifyRangeMutated(range: Idl.Range, changedEndpoint?: string) {
   const selection = rangeToSelection.get(range);
   if (selection) notifyRangeMutated(selection, range, changedEndpoint);
@@ -1991,6 +1997,9 @@ class SelectionImpl implements Idl.Selection {
       selection.#changed();
       selection.#pushToWasm();
     };
+    userModifySelection = (selection, alter, direction, granularity) => {
+      selection.#userModify(alter, direction, granularity);
+    };
   }
 
   constructor(ownerDoc: BoundaryNode = liveDocument()) {
@@ -2631,7 +2640,7 @@ class SelectionImpl implements Idl.Selection {
   }
 
   // User-initiated extension out of a collapsed caret fires cancelable selectstart.
-  __ksUserModify(alter?: string, direction?: string, granularity?: string): void {
+  #userModify(alter?: string, direction?: string, granularity?: string): void {
     const target = this.#computeModifyTarget(alter, direction, granularity);
     if (!target) return;
     if (target.alt === "extend" && this.isCollapsed) {
@@ -2684,6 +2693,16 @@ function getSelectionForDocument(ownerDoc: BoundaryNode | ParsedDocument): Selec
 }
 function getSelection(): SelectionImpl {
   return getSelectionForDocument(liveDocument());
+}
+function modifySelectionAsUser(
+  selection: unknown,
+  alter?: string,
+  direction?: string,
+  granularity?: string,
+): boolean {
+  if (!(selection instanceof SelectionImpl)) return false;
+  userModifySelection(selection, alter, direction, granularity);
+  return true;
 }
 
 // StaticRange requires all four init members; DocumentType and Attr boundaries throw.
@@ -2873,6 +2892,7 @@ export {
   SelectionImpl,
   getSelection,
   getSelectionForDocument,
+  modifySelectionAsUser,
   nodeIndexOf,
   childArray,
   hasLiveRanges,
