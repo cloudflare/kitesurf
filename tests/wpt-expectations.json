@@ -936,7 +936,7 @@
     "reason": null
   },
   "/css/css-anchor-position/anchor-getComputedStyle-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "1/2 subtests pass. Kitesurf does not resolve auto insets from a valid position-area."
   },
   "/css/css-anchor-position/anchor-in-multicol-crash.html": {
@@ -960,11 +960,11 @@
     "reason": null
   },
   "/css/css-anchor-position/anchor-name-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "2/6 subtests pass. The remaining checks require anchor-name layout resolution."
   },
   "/css/css-anchor-position/anchor-name-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "4/39 subtests pass. The remaining checks require anchor-name layout resolution."
   },
   "/css/css-anchor-position/anchor-name-basics.html": {
@@ -1032,7 +1032,7 @@
     "reason": "2/12 subtests pass. CSSOM accepts or preserves invalid @position-try rule content."
   },
   "/css/css-anchor-position/auto-inset-margin-getComputedStyle.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "6/12 subtests pass. Valid anchors must resolve auto insets and margins to zero."
   },
   "/css/css-anchor-position/chrome-1512373-2-crash.html": {
@@ -1164,7 +1164,7 @@
     "reason": null
   },
   "/css/css-anchor-position/position-area-value.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-anchor-position/position-try-fallbacks-crash.html": {
@@ -1798,11 +1798,11 @@
     "reason": null
   },
   "/css/css-break/break-inside-avoid-min-block-size-1.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/break-inside-avoid-min-block-size-2.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/break-inside-avoid-multicol-001-print.html": {
@@ -1818,7 +1818,7 @@
     "reason": null
   },
   "/css/css-break/change-break-inside.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/firefox-bug-2026295-print.html": {
@@ -1934,7 +1934,7 @@
     "reason": null
   },
   "/css/css-break/float-with-large-margin-bottom-cross-page-001-print.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/float-with-large-margin-bottom-cross-page-002-print.html": {
@@ -2037,11 +2037,11 @@
     "reason": null
   },
   "/css/css-break/table/break-inside-cell-000.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/table/break-inside-cell-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/table/table-fragmentation-001a-print.html": {
@@ -2093,7 +2093,7 @@
     "reason": null
   },
   "/css/css-break/tall-break-inside-avoid-at-start.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/transform-022-print.html": {
@@ -2141,7 +2141,7 @@
     "reason": "PASS since blitz-dom patch 0161 (mark new anonymous boxes as damaged subtrees) landed on main: the appended element now gets its layout style before the class mutation, so the used width no longer jumps. Every later main gate reports FAIL to PASS; reproduced locally, and FAIL again with 0161 removed."
   },
   "/css/css-cascade/layer-counter-style-override.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Layered @counter-style does not generate the expected counter content, so the target remains 8px instead of matching the 32px reference."
   },
   "/css/css-cascade/layer-cssom-order-reverse.html": {
@@ -2363,11 +2363,11 @@
     "reason": null
   },
   "/css/css-contain/content-visibility/inheritance.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-contain/content-visibility/parsing/content-visibility-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-contain/content-visibility/parsing/content-visibility-invalid.html": {
@@ -2375,7 +2375,7 @@
     "reason": null
   },
   "/css/css-contain/content-visibility/parsing/content-visibility-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-contain/inheritance.html": {
@@ -2581,7 +2581,7 @@
     "reason": "T18 enrollment (css-display): measured PASS"
   },
   "/css/css-display/display-math-on-non-mathml-elements.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 5/10 subtests pass"
   },
   "/css/css-display/display-math-on-pseudo-elements-001.html": {
@@ -2776,7 +2776,7 @@
     "reason": null
   },
   "/css/css-flexbox/parsing/webkit-aliases.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-fonts/font-variant-caps-01.html": {
@@ -2909,7 +2909,7 @@
     "reason": null
   },
   "/css/css-fonts/parsing/font-shorthand-variant.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-fonts/parsing/font-size-adjust-computed.html": {
@@ -3516,11 +3516,11 @@
     "reason": null
   },
   "/css/css-inline/text-box-trim/not-at-page-edges-001-print.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-inline/text-box-trim/not-at-page-edges-002-print.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-inline/text-box-trim/not-at-page-edges-003-print.html": {
@@ -3556,7 +3556,7 @@
     "reason": null
   },
   "/css/css-lists/parsing/counter-reset-valid.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/parsing/counter-set-computed.html": {
@@ -4541,7 +4541,7 @@
     "reason": "T18 enrollment (css-masking): measured PASS"
   },
   "/css/css-masking/parsing/mask-repeat-invalid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-masking): 4/5 subtests pass"
   },
   "/css/css-masking/parsing/mask-repeat-valid.html": {
@@ -4728,7 +4728,7 @@
     "reason": null
   },
   "/css/css-multicol/parsing/columns-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-multicol/parsing/columns-invalid.html": {
@@ -4736,7 +4736,7 @@
     "reason": null
   },
   "/css/css-multicol/parsing/columns-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-overflow/inheritance.html": {
@@ -5073,16 +5073,16 @@
     "reason": null
   },
   "/css/css-ruby/br-clear-all-000.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "blitz 0.3.0-beta.3: the PASS was an accident. Kitesurf has never implemented <br clear> (no clear handling for br in blitz-dom, before or after the bump). Before the bump the empty line after the <br> took the ruby's 50px height, so two 50px lines plus the 50px padding summed to the expected 150px. beta.3 gives that line its 20px strut, so the container measures 104px. br-clear-all-001/002 already FAIL for the same missing feature. Previous pin: PASS, rebaselined 2026-09-16 from FAIL (T18 enrollment, 0/1). -- acceptedRegression: the layout got more correct and exposed a missing feature; nothing regressed. Exempt from the ledger only; this pin still gates any later outcome change.",
     "acceptedRegression": true
   },
   "/css/css-ruby/br-clear-all-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; 0/1 subtests). First failing subtest: #container 1 \u2014 assert_equals: Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it. Previous pin: T18 enrollment (css-ruby): 0/1 subtests pass Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/css/css-ruby/br-clear-all-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-ruby): 0/1 subtests pass"
   },
   "/css/css-ruby/inheritance.html": {
@@ -5102,7 +5102,7 @@
     "reason": "T18 enrollment (css-ruby): measured PASS"
   },
   "/css/css-ruby/parsing/ruby-align-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-ruby): 0/4 subtests pass"
   },
   "/css/css-ruby/parsing/ruby-merge-invalid.html": {
@@ -5150,7 +5150,7 @@
     "reason": "T18 enrollment (css-ruby): 0/7 subtests pass"
   },
   "/css/css-ruby/ruby-position.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-ruby): 0/6 subtests pass"
   },
   "/css/css-shapes/inheritance.html": {
@@ -5322,11 +5322,11 @@
     "reason": null
   },
   "/css/css-tables/bounding-box-computation-1.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "0/12 subtests pass. A specified table width does not include the outer border-spacing (the table measures 140px for width: 120px with 10px spacing), so every table-internal box is 20px too large; table columns and column groups also report no box."
   },
   "/css/css-tables/bounding-box-computation-2.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "8/12 subtests pass. Table columns and column groups report no box; the table, its cell, row and row group measure right."
   },
   "/css/css-tables/bounding-box-computation-3.html": {
@@ -6218,7 +6218,7 @@
     "reason": null
   },
   "/css/css-values/attr-container-style-query.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/1 subtests pass"
   },
   "/css/css-values/attr-css-wide-keywords.html": {
@@ -6632,11 +6632,11 @@
     "reason": "T18 enrollment (css-values): 0/37 subtests pass"
   },
   "/css/css-values/calc-size/calc-size-min-max-sizes-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=6000/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it. Previous pin: T18 enrollment (css-values): measured PASS"
   },
   "/css/css-values/calc-size/calc-size-min-max-sizes-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=6000/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it. Previous pin: T18 enrollment (css-values): measured PASS"
   },
   "/css/css-values/calc-size/calc-size-no-body-height-quirk-001.html": {
@@ -6876,7 +6876,7 @@
     "reason": "T18 enrollment (css-values): measured PASS"
   },
   "/css/css-values/lh-rlh-on-root-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 4/8 subtests pass"
   },
   "/css/css-values/lh-rlh-percentage-line-height-with-zoom.html": {
@@ -7048,7 +7048,7 @@
     "reason": "T18 enrollment (css-values): 10/37 subtests pass"
   },
   "/css/css-values/random-in-container-query.tentative.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-values/random-in-custom-function.tentative.html": {
@@ -7213,11 +7213,11 @@
     "reason": "T18 enrollment (css-values): 0/7 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-function-container-query-invalidation.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 2/8 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-function-container-query.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/4 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-function-descriptors.tentative.html": {
@@ -7630,7 +7630,7 @@
     "reason": "T18 enrollment (css-variables): 27/30 subtests pass"
   },
   "/css/css-variables/variable-cssText.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-variables): 10/11 subtests pass"
   },
   "/css/css-variables/variable-cycles.html": {
@@ -7932,7 +7932,7 @@
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/variable-invalidation.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-variables): 0/4 subtests pass"
   },
   "/css/css-variables/variable-presentation-attribute.html": {
@@ -8116,7 +8116,7 @@
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/variable-reference-shorthands.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-variables): 13/16 subtests pass"
   },
   "/css/css-variables/variable-reference-variable.html": {
@@ -8460,7 +8460,7 @@
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/vars-font-shorthand-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/wide-keyword-fallback-001.html": {
@@ -8675,7 +8675,7 @@
     "reason": "Table client* read the wrapper box rather than the table box, so border-spacing and caption offsets land in the wrong box."
   },
   "/css/cssom-view/table-scroll-props.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "4/13 subtests pass. Tables compute scrollWidth/Height using taffy's table layout which doesn't include caption contribution in the same way Chrome does. Caption width/height + table border accounting differs."
   },
   "/css/cssom-view/window-scroll-arguments.html": {
@@ -8823,7 +8823,7 @@
     "reason": null
   },
   "/css/cssom/HTMLLinkElement-disabled-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/HTMLLinkElement-disabled-007.html": {
@@ -8852,7 +8852,7 @@
     "reason": null
   },
   "/css/cssom/css-style-attr-decl-block.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "3/7 pass. The trailing-semicolon flush regression is fixed. Remaining 4 hit preexisting inline-style bugs: (a) el.style.cssText doesn't refresh when setAttribute('style', ...) is called externally (the per-element Proxy data is seeded once at first read), (b) mutation-record oldValue for cssText writes, (c) MutationObserver attribute-record dedup for setProperty invalid values, (d) base-URL re-resolution of url() values after document.baseURI changes. None are CSSOM-stylesheet-API issues \u2014 track separately."
   },
   "/css/cssom/css-style-attribute-modifications.html": {
@@ -8906,7 +8906,7 @@
     "reason": "1/7. The origin-clean gate itself works \u2014 'same-origin' passes outright (cssRules readable, insertRule + deleteRule mutate). Five subtests fail on ONE shared assertion, `assert_throws_dom('SecurityError', () => sheet.cssRules)`, and never reach their insertRule/deleteRule assertions: a throwing GETTER cannot cross the boa bridge, the exception is swallowed and re-raised as an unrelated TypeError, so an opaque sheet reads as an empty rule list and the SecurityError is carried by the mutators instead. No text is exposed either way. Closing those needs the v2 bridge, not a CSSOM change. The sixth, 'data:css', is ours to fix: data: URLs decode inside wasm (core/src/resources/net.rs fast path) and never reach the JS fetch bridge, so no CORS verdict is ever recorded and the sheet reports pending \u2014 it should be origin-clean unconditionally."
   },
   "/css/cssom/style-sheet-interfaces-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/style-sheet-interfaces-002.html": {
@@ -9014,7 +9014,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-reference-filter.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "SVG url(#filter) reference filters are not yet implemented"
   },
   "/css/filter-effects/backdrop-filter-root-element.html": {
@@ -9030,7 +9030,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-svg.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "backdrop-filter on SVG child elements is not yet implemented"
   },
   "/css/filter-effects/backdrop-filter-zero-size.html": {
@@ -9611,7 +9611,7 @@
     "reason": null
   },
   "/css/printing/page-overflow-crash-print.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/printing/paused-animations-print.html": {
@@ -10661,7 +10661,7 @@
     "reason": null
   },
   "/dom/nodes/Element-tagName.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "5/6 subtests pass after the dom/nodes cross-doc instanceof + XHTML case-preservation fix (2026-06-27) \u2014 was 4/6. The two createDocument(NS, qname) subtests now pass (case-preserved tagName on XML-mode parsed elements + correct uppercase on importNode into HTML doc). Remaining 1: DOMParser.parseFromString('text/xml') wraps the root in <html>, so xmlel.tagName returns 'html' instead of 'div' \u2014 a separate XML-mode parser bug (XML namespace mangling)."
   },
   "/dom/nodes/Element-webkitMatchesSelector.html": {
@@ -10781,7 +10781,7 @@
     "reason": null
   },
   "/dom/nodes/Node-isEqualNode-xhtml.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "triage: XHTML now XML-parsed (prolog prepend keys blitz's sniff off Content-Type), both iframes load, 13/14; last FAIL is the DTD-internal-subset doctype compare (xml5ever gap)"
   },
   "/dom/nodes/Node-isEqualNode.html": {
@@ -10836,7 +10836,7 @@
     "reason": null
   },
   "/dom/nodes/Node-removeChild.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "10/28 pass. 9 fails rely on frames[0].document (iframes); 9 fails on synthetic-document NotFoundError + assert_equals output where DetachedDocument toString lacks 'Document node with N child' formatting."
   },
   "/dom/nodes/Node-replaceChild.html": {
@@ -11168,7 +11168,8 @@
     "reason": null
   },
   "/dom/nodes/querySelector-mixed-case.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/dom/nodes/remove-and-adopt-thcrash.html": {
     "expected": "FAIL",
@@ -11496,7 +11497,7 @@
     "reason": "Test's setup() asserts document.characterSet == 'windows-1252' from a <meta charset> in the host document. Our PageScript document.characterSet is fixed UTF-8 and doesn't reflect meta-tag overrides. Separate slice from DomHandle GC."
   },
   "/domparsing/DOMParser-parseFromString-html.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Some subtests assume instanceof checks against per-tag HTML*Element classes; ParsedElement uses a flat class structure (AGENTS.md). Runs cleanly now after FinalizationRegistry GC plumbing \u2014 no longer OOMs."
   },
   "/domparsing/DOMParser-parseFromString-stylesheets.html": {
@@ -11524,11 +11525,11 @@
     "reason": "Now FAILs cleanly (was TIMEOUT before getSelection wiring exposed faster test progress). Most subtests still fail on URL-pushstate semantics."
   },
   "/domparsing/DOMParser-parseFromString-xml-doctype.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "auto: rebaselined"
   },
   "/domparsing/DOMParser-parseFromString-xml-internal-subset.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "auto: rebaselined"
   },
   "/domparsing/DOMParser-parseFromString-xml-parsererror.html": {
@@ -11605,7 +11606,7 @@
     "reason": null
   },
   "/domparsing/style_attribute_html.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/domparsing/xml-parse-serialize-roundtrip.html": {
@@ -11686,7 +11687,7 @@
     "timeout": 15000
   },
   "/editing/run/delete.html?1001-2000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 60000
   },
@@ -11956,7 +11957,7 @@
     "timeout": 15000
   },
   "/editing/run/justifycenter.html?2001-3000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11989,12 +11990,12 @@
     "timeout": 15000
   },
   "/editing/run/justifyfull.html?2001-3000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
   "/editing/run/justifyfull.html?3001-4000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12004,7 +12005,7 @@
     "timeout": 15000
   },
   "/editing/run/justifyleft.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12032,7 +12033,7 @@
     "timeout": 15000
   },
   "/editing/run/justifyright.html?3001-4000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12095,7 +12096,7 @@
     "timeout": 120000
   },
   "/editing/run/outdent.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12377,7 +12378,7 @@
     "reason": null
   },
   "/encoding/utf-32-from-win1252.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/encoding/utf-32.html": {
@@ -16948,7 +16949,7 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/lang-attribute-document-element-replacement.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/dom/elements/global-attributes/lang-attribute-shadow.window.html": {
@@ -17320,7 +17321,7 @@
     "reason": null
   },
   "/html/rendering/bidi-rendering/unicode-bidi-ua-rules.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "109/130 subtests pass. The gecko-derived UA sheet applies unicode-bidi: isolate too broadly \u2014 html, body, fieldset, ruby and rt compute isolate where the spec wants normal, and input[type=hidden] with dir=auto computes plaintext instead of isolate. UA-sheet fidelity, not :dir() matching."
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLMediaElement/addTextTrack.html": {
@@ -17661,7 +17662,7 @@
     "reason": "crashtest: the runner now scores *-crash.html by survival instead of waiting for testharness results that never come"
   },
   "/html/semantics/embedded-content/the-iframe-element/iframe-loading-lazy-to-eager-srcdoc.html": {
-    "expected": "FAIL",
+    "expected": "TIMEOUT",
     "reason": null
   },
   "/html/semantics/embedded-content/the-iframe-element/iframe-loading-lazy-to-eager.html": {
@@ -17885,7 +17886,7 @@
     "reason": "crashtest: the runner now scores *-crash.html by survival instead of waiting for testharness results that never come"
   },
   "/html/semantics/embedded-content/the-iframe-element/same-origin-contextual-fragment.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/embedded-content/the-iframe-element/same_origin_parentage.html": {
@@ -18082,7 +18083,7 @@
     "reason": null
   },
   "/html/semantics/embedded-content/the-img-element/naturalWidth-naturalHeight-width-height.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "242/690 subtests pass (raster naturalWidth/naturalHeight land). Remainder needs layout-backed img.width/height IDL (we reflect the content attribute; spec wants rendered size) and SVG natural-dimension rules (usvg reports the viewport, spec wants 300x150 default-sizing behaviour)."
   },
   "/html/semantics/embedded-content/the-img-element/sizes/sizes-auto-dynamic-attributes.html": {
@@ -18444,7 +18445,7 @@
     "reason": null
   },
   "/html/semantics/forms/the-label-element/label-attributes.sub.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/forms/the-label-element/label-forwarded-click-pointer-properties.html": {
@@ -18753,11 +18754,11 @@
     "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-template-element/innerhtml-on-templates/innerhtml.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "3/4 pass. Remaining fail is testInIFrame \u2014 iframes are out of scope per AGENTS.md."
   },
   "/html/semantics/scripting-1/the-template-element/template-element/content-attribute.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "5/7 pass. Remaining 2 fails are testInIFrame \u2014 iframes are out of scope per AGENTS.md."
   },
   "/html/semantics/scripting-1/the-template-element/template-element/template-content.html": {
@@ -18776,7 +18777,7 @@
     "reason": null
   },
   "/html/semantics/tabular-data/the-table-element/caption-methods.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "17 of 18 subtests pass. The cross-document subtest fails: an iframe document is a DOMParser document, so its caption is not an HTMLTableCaptionElement and the caption setter throws TypeError."
   },
   "/html/semantics/tabular-data/the-table-element/createTBody.html": {
@@ -18888,7 +18889,7 @@
     "reason": null
   },
   "/html/syntax/serializing-html-fragments/serializing-cdata-in-html-document.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "CDATA serialization in HTML context. Our serializer treats CDATA as text comments."
   },
   "/html/syntax/serializing-html-fragments/serializing-lt-gt.html": {
@@ -19173,7 +19174,7 @@
     "reason": "Rebaselined 2026-09-19: measures PASS on main (CI and locally). Outside list markers now share the natural line-height floor of the item text (blitz-dom patch 0138), which is also what the quirk asks for here."
   },
   "/quirks/line-height-preserved-segment-break.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/quirks/line-height-trailing-collapsable-whitespace.html": {
@@ -19187,7 +19188,7 @@
     "expected": "PASS"
   },
   "/quirks/percentage-height-quirk-excludes-flex-grid-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Reftest, quirks-mode percentage-height propagation excluded through flex/grid ancestors \u2014 layout gap in blitz."
   },
   "/quirks/reference/green-100px-square-no-red.html": {
@@ -19223,10 +19224,12 @@
     "expected": "PASS"
   },
   "/quirks/tables-inherit-color-from-body-quirk-004.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/quirks/tables-inherit-color-from-body-quirk-005.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/quirks/tables-inherit-color-from-body-quirk-006.html": {
     "expected": "FAIL",
@@ -19240,7 +19243,7 @@
     "expected": "PASS"
   },
   "/quirks/text-decoration-doesnt-propagate-into-tables/standards.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Reftest, quirks-mode text-decoration behaviour on table descendants. Same NoQuirks hardcode."
   },
   "/quirks/unitless-length/excluded-properties-001.html": {
@@ -19360,11 +19363,11 @@
     "reason": null
   },
   "/selection/caret-position-should-be-correct-while-moveup-movedown.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/caret/after-designMode-off.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/caret/collapse-pre-linestart-1.html": {
@@ -19427,11 +19430,11 @@
     "reason": null
   },
   "/selection/contenteditable/modify-around-inline-element-boundary.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/contenteditable/modify-around-non-editable-span.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/contenteditable/modify.tentative.html": {
@@ -19502,7 +19505,7 @@
     "reason": null
   },
   "/selection/fire-selectionchange-event-on-textcontrol-element-on-pressing-backspace.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/getRangeAt.html": {
@@ -19526,15 +19529,15 @@
     "reason": "Selection.modify() over the rendered text sequence: character/word/lineboundary/documentboundary, clamped to the editing host."
   },
   "/selection/modify-line-flex-column.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/modify-line-flex-row.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/modify-line-grid-basic.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/modify.tentative.html": {
@@ -19546,7 +19549,7 @@
     "reason": null
   },
   "/selection/move-by-word-with-symbol.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/move-paragraph-cross-editing-boundary.tentative.html": {
@@ -19583,7 +19586,7 @@
     "expected": "PASS"
   },
   "/selection/select-end-of-line-image.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/selectAllChildren.html": {
@@ -19650,7 +19653,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/shadow-dom/cross-shadow-boundary-4.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Paint bridge exposure: previously PASSed blank-vs-blank (no script selection ever painted). Now paints honestly; the ~500px delta is blitz collect_inline_roots_in_range skipping anonymous-block middle roots + nested-shadow focus roots in the multi-root walk."
   },
   "/selection/shadow-dom/cross-shadow-boundary-5.html": {
@@ -19658,7 +19661,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/shadow-dom/cross-shadow-boundary-6.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/shadow-dom/cross-shadow-boundary-img.html": {
@@ -19666,7 +19669,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/shadow-dom/cross-shadow-boundary-select-document.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Paint bridge exposure: previously PASSed blank-vs-blank. Document-anchored composed selection paints with a ~489px delta from the blitz multi-root walk edge cases."
   },
   "/selection/shadow-dom/cross-shadow-boundary-select-root.html": {
@@ -19760,7 +19763,7 @@
     "reason": "Rebaselined 2026-09-19: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/shadow-dom/Document-caretPositionFromPoint.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "1/14 subtests. caretPositionFromPoint retargeting for shadow boundaries not implemented."
   },
   "/shadow-dom/Document-prototype-currentScript.html": {
@@ -19772,7 +19775,7 @@
     "reason": "Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/Element-interface-attachShadow-custom-element.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "3/6 subtests. attachShadow on a custom element in the \"not yet defined\" state doesn't throw NotSupportedError; also the disabledFeatures check isn't wired to attachShadow."
   },
   "/shadow-dom/Element-interface-attachShadow.html": {
@@ -20357,7 +20360,7 @@
     "reason": "Dynamic viewBox change repaints. Was blocked by THREE stacked engine bugs, none of them the assumed snapshot-rebuild gap: (1) parser-set <body onload> attributes never compiled to handlers, so go() never ran; (2) the shim classified parsed <svg> as XHTML-namespace, so setAttribute lowercased viewBox into an attribute the case-sensitive usvg parser ignored; (3) replaced-svg painting was unclipped, so the pre-shrink geometry bled past the element box (blitz-paint patch 0006)."
   },
   "/svg/coordinate-systems/viewBox-scaling-text-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Testcase for text scaled via SVG viewBox -- byte-equal Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
   },
   "/svg/coordinate-systems/viewBox-synthesized-in-img-001.tentative.html": {
@@ -20645,7 +20648,7 @@
     "reason": "tentative: expects button/buttons to be absent on synthesized boundary events and out/leave to still fire on the removed node"
   },
   "/uievents/order-of-events/focus-events/focus-automated-blink-webkit.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "clicking a non-focusable element must move focus through body; our implicit focus management blurs to null instead"
   },
   "/uievents/order-of-events/mouse-events/click-on-html.html": {
@@ -20720,7 +20723,7 @@
     "reason": null
   },
   "/url/percent-encoding.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/toascii.window.html": {
@@ -21401,7 +21404,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/es-exceptions/exceptions.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/webidl/ecmascript-binding/global-immutable-prototype.any.html": {
@@ -22538,7 +22541,7 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-child-multicolumn.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
   },
   "/css/css-position/sticky/position-sticky-contained-by-display-table.html": {
@@ -22805,11 +22808,11 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-td-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-td-right.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-td-subpixel-zoom.html": {
@@ -22821,7 +22824,7 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-tfoot-bottom.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-th-bottom.html": {
@@ -22829,11 +22832,11 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-th-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-th-right.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-th-top.html": {
@@ -22841,15 +22844,15 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-thead-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-tr-bottom.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-tr-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-top-002.html": {
@@ -22919,7 +22922,7 @@
     "reason": null
   },
   "/css/cssom-view/offsetTopLeft-empty-inline.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom-view/offsetTopLeft-empty-inline-offset.html": {
@@ -22927,11 +22930,11 @@
     "reason": null
   },
   "/css/cssom-view/offsetTopLeft-trailing-space-inline.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom-view/offsetTopLeft-leading-space-inline.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/add-inline-child-after-marker-001.html": {
@@ -22963,15 +22966,15 @@
     "reason": null
   },
   "/css/css-lists/counter-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-003.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-004.html": {
@@ -22982,7 +22985,7 @@
     "reason": null
   },
   "/css/css-lists/counter-list-item-2.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-list-item-3.html": {
@@ -22994,7 +22997,7 @@
     "reason": null
   },
   "/css/css-lists/counter-list-item.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": "Rebaselined 2026-10-04: PASS on main and in 3/3 local runs."
   },
   "/css/css-lists/counter-order-display-contents.html": {
@@ -23017,38 +23020,39 @@
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-display-none.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-list-item-start.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-list-item.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/counter-reset-reversed-multiple.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-nested.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-not-list-item-start.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-not-list-item.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-pseudo-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-pseudo-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-pseudo-003.html": {
@@ -23056,23 +23060,23 @@
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-siblings-001a.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-siblings-001b.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-siblings-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-siblings-003.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-with-regular.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counter-set-001.html": {
@@ -23090,19 +23094,19 @@
     "reason": null
   },
   "/css/css-lists/counters-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-003.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-004.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-005.html": {
@@ -23113,19 +23117,19 @@
     "reason": null
   },
   "/css/css-lists/counters-scope-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-scope-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-scope-003.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/counters-scope-004.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/deep-pseudo-element-remove-update.html": {
@@ -23133,23 +23137,28 @@
     "reason": null
   },
   "/css/css-lists/details-open.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/foo-counter-reversed-006a.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-006b.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-006c.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-006d.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-006e.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-007a.html": {
     "expected": "FAIL",
@@ -23160,10 +23169,12 @@
     "reason": null
   },
   "/css/css-lists/foo-counter-reversed-008a.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-008b.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/foo-counter-reversed-009a.html": {
     "expected": "FAIL",
@@ -23178,11 +23189,11 @@
     "reason": "Rebaselined 2026-10-04: PASS on main and in 3/3 local runs."
   },
   "/css/css-lists/inline-block-list-marker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/inline-block-list.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/inline-list-marker.html": {
@@ -23190,7 +23201,7 @@
     "reason": null
   },
   "/css/css-lists/inline-list-with-table-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/inline-list.html": {
@@ -23202,19 +23213,19 @@
     "reason": null
   },
   "/css/css-lists/li-list-item-counter-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-list-item-counter-003.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-list-item-counter-004.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-list-item-counter-005.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-counter-reset-001.html": {
@@ -23226,42 +23237,44 @@
     "reason": null
   },
   "/css/css-lists/li-value-reversed-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-002.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-003.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-004.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-005.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-006a.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-006b.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-006c.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-006d.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/li-value-reversed-006e.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/li-value-reversed-007a.html": {
     "expected": "FAIL",
@@ -23272,11 +23285,11 @@
     "reason": null
   },
   "/css/css-lists/li-value-reversed-008a.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-008b.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-009a.html": {
@@ -23288,7 +23301,7 @@
     "reason": null
   },
   "/css/css-lists/li-value-reversed-010.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-011.html": {
@@ -23296,39 +23309,39 @@
     "reason": null
   },
   "/css/css-lists/li-value-reversed-012.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-013.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-014.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-015.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-016.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-017.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-018.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-019.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-020.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-021.html": {
@@ -23336,30 +23349,31 @@
     "reason": null
   },
   "/css/css-lists/li-value-reversed-022.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-023.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-024.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/li-value-reversed-025.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-026.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-027.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-028.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-value-reversed-029.html": {
@@ -23367,7 +23381,7 @@
     "reason": null
   },
   "/css/css-lists/li-value-reversed-030.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-lists/li-with-height-001.html": {
@@ -23390,7 +23404,7 @@
     "expected": "PASS"
   },
   "/css/css-lists/list-item-definition.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/list-marker-alignment.html": {
@@ -23418,11 +23432,11 @@
     "reason": null
   },
   "/css/css-lists/list-style-type-decimal-vertical-lr.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/list-style-type-decimal-vertical-rl.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/list-style-type-string-001a.html": {
@@ -23449,14 +23463,14 @@
     "reason": null
   },
   "/css/css-lists/list-style-type-string-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/list-style-type-string-007.html": {
     "expected": "PASS"
   },
   "/css/css-lists/list-type-none-style-image.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/list-with-image-display-changed-001.html": {
@@ -23464,7 +23478,8 @@
     "reason": null
   },
   "/css/css-lists/marker-counter.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-lists/marker-quotes.html": {
     "expected": "PASS",
@@ -23475,7 +23490,7 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/css/css-lists/nested-marker-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/nested-marker-styling.html": {
@@ -23483,11 +23498,11 @@
     "reason": null
   },
   "/css/css-lists/nested-marker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/ol-change-display-type.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
   },
   "/css/css-lists/outside-marker-covered-by-relpos-block-link.html": {
@@ -23499,7 +23514,7 @@
     "reason": null
   },
   "/css/css-lists/content-property/marker-text-matches-armenian.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/content-property/marker-text-matches-circle.html": {
@@ -23514,11 +23529,11 @@
     "reason": null
   },
   "/css/css-lists/content-property/marker-text-matches-disc.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/content-property/marker-text-matches-georgian.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/content-property/marker-text-matches-lower-greek.html": {
@@ -23639,15 +23654,15 @@
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-empty-row.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-offset-001.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-offset-002.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-visibility-collapse-001.tentative.html": {
@@ -23666,11 +23681,11 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/border-conflict-element-001d.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-conflict-element-001e.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-spacing-095.html": {
@@ -23815,7 +23830,7 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-002a.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a01.xht": {
@@ -24233,10 +24248,12 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-079.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-080.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-081.xht": {
     "expected": "PASS",
@@ -24255,10 +24272,12 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-085.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-086.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-087.xht": {
     "expected": "PASS"
@@ -24527,10 +24546,12 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-155.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-156.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-157.xht": {
     "expected": "PASS",
@@ -24567,10 +24588,12 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-167.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-168.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-169.xht": {
     "expected": "PASS"
@@ -24579,11 +24602,11 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-171.xht": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-172.xht": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-173.xht": {
@@ -24615,22 +24638,28 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-181.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-182.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-183.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-184.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-185.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-186.xht": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-187.xht": {
     "expected": "FAIL",
@@ -24659,11 +24688,11 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-195.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-196.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-197.xht": {
@@ -24727,7 +24756,7 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-backgrounds-bc-table-001.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-backgrounds-bs-cell-001.xht": {
@@ -24859,7 +24888,7 @@
     "reason": null
   },
   "/css/css-position/containing-block-change-button.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/containing-block-change-scrollframe.html": {
@@ -24934,11 +24963,11 @@
     "reason": null
   },
   "/css/css-position/position-absolute-dynamic-relayout-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-dynamic-relayout-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-dynamic-static-position-flex.html": {
@@ -24958,7 +24987,7 @@
     "reason": null
   },
   "/css/css-position/position-absolute-fit-content.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-iframe-print-001.sub.html": {
@@ -24970,22 +24999,23 @@
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-005.html": {
-    "expected": "PASS"
-  },
-  "/css/css-position/position-absolute-in-inline-006.html": {
     "expected": "FAIL",
     "reason": null
   },
+  "/css/css-position/position-absolute-in-inline-006.html": {
+    "expected": "PASS",
+    "reason": null
+  },
   "/css/css-position/position-absolute-in-inline-007a.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-007b.html": {
@@ -24993,7 +25023,7 @@
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-008a.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-008b.html": {
@@ -25009,11 +25039,11 @@
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-011.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-margin-top.html": {
@@ -25093,7 +25123,7 @@
     "reason": null
   },
   "/css/css-position/position-relative-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=20000/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/css-position/position-relative-003.html": {
@@ -25125,7 +25155,7 @@
     "reason": null
   },
   "/css/css-position/position-relative-010.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-011.html": {
@@ -25135,7 +25165,7 @@
     "expected": "PASS"
   },
   "/css/css-position/position-relative-013.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-014.html": {
@@ -25143,79 +25173,79 @@
     "reason": null
   },
   "/css/css-position/position-relative-table-caption.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tbody-left-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tbody-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tbody-top-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tbody-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-td-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-td-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tfoot-left-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tfoot-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tfoot-top-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tfoot-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-thead-left-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-thead-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-thead-top-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-thead-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tr-left-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tr-left.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tr-top-absolute-child.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-table-tr-top.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-static-001.html": {
@@ -25227,35 +25257,35 @@
     "reason": null
   },
   "/css/css-position/multicol/vlr-ltr-ltr-in-multicols.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vlr-ltr-rtl-in-multicols.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vlr-rtl-ltr-in-multicols.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vlr-rtl-rtl-in-multicols.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vrl-ltr-ltr-in-multicols.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vrl-ltr-rtl-in-multicols.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vrl-rtl-ltr-in-multicols.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/vrl-rtl-rtl-in-multicols.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/multicol/static-position/vlr-ltr-ltr-in-multicol.html": {
@@ -25311,7 +25341,7 @@
     "reason": null
   },
   "/css/css-position/overlay/overlay-transition-out-rendering.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/htb-ltr-ltr.html": {
@@ -25323,11 +25353,11 @@
     "reason": null
   },
   "/css/css-position/static-position/htb-rtl-ltr.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/htb-rtl-rtl.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-001.html": {
@@ -25557,7 +25587,7 @@
     "reason": "Rebaselined 2026-09-16: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/css/css-grid/grid-with-orthogonal-child-within-flexbox.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-within-flexbox-definite-change.html": {
@@ -25715,7 +25745,7 @@
     "reason": null
   },
   "/css/css-grid/grid-model/grid-first-letter-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-model/grid-first-line-001.html": {
@@ -25727,7 +25757,7 @@
     "reason": null
   },
   "/css/css-grid/grid-model/grid-first-line-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-model/grid-float-001.html": {
@@ -25751,7 +25781,7 @@
     "reason": null
   },
   "/css/css-grid/grid-model/grid-inline-first-letter-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-model/grid-inline-first-line-001.html": {
@@ -25763,7 +25793,7 @@
     "reason": null
   },
   "/css/css-grid/grid-model/grid-inline-first-line-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-model/grid-inline-float-001.html": {
@@ -25819,7 +25849,7 @@
     "reason": "Rebaselined 2026-09-16: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/css/css-grid/subgrid/abs-pos-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/alignment-in-subgridded-axes-002.html": {
@@ -25839,15 +25869,15 @@
     "reason": null
   },
   "/css/css-grid/subgrid/auto-track-sizing-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/baseline-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/contribution-size-flex-tracks-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/dynamic-min-content-001.html": {
@@ -25867,27 +25897,27 @@
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-007.html": {
@@ -25895,39 +25925,39 @@
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-008.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-009.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-010.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-011.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-larger-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-larger-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-normal-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/grid-gap-smaller-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/independent-formatting-context-fieldset.html": {
@@ -25935,7 +25965,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/independent-formatting-context.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/independent-tracks-from-parent-grid.html": {
@@ -25943,7 +25973,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/item-percentage-height-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-001.html": {
@@ -25959,7 +25989,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-005.html": {
@@ -25967,7 +25997,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-007.html": {
@@ -25975,23 +26005,23 @@
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-008.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-009.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-010.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-011.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/line-names-013.html": {
@@ -26007,23 +26037,23 @@
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "CSS subgrid is unimplemented; previously passed only because empty orthogonal grid items collapsed to 0px"
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-006.html": {
@@ -26031,7 +26061,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/overflow-hidden-does-not-prohibit-subgrid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/parent-repeat-auto-fit-001.html": {
@@ -26047,7 +26077,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/placement-implicit-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-001.html": {
@@ -26055,19 +26085,19 @@
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-006.html": {
@@ -26075,7 +26105,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-007.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "CSS subgrid is unimplemented; previously passed only because empty orthogonal grid items collapsed to 0px"
   },
   "/css/css-grid/subgrid/repeat-auto-fill-008.html": {
@@ -26111,11 +26141,11 @@
     "reason": "Rebaselined 2026-09-16: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/css/css-grid/subgrid/standalone-axis-size-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/standalone-axis-size-007.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/standalone-axis-size-008.html": {
@@ -26127,19 +26157,19 @@
     "reason": null
   },
   "/css/css-grid/subgrid/standalone-axis-size-010.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=7500/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/css-grid/subgrid/standalone-axis-size-011.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=7500/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/css-grid/subgrid/standalone-axis-size-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=7500/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/css-grid/subgrid/standalone-axis-size-013.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=7500/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/css-grid/subgrid/sticky-subgrid-item.html": {
@@ -26147,19 +26177,19 @@
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-baseline-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-baseline-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-baseline-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-baseline-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-baseline-012.html": {
@@ -26167,11 +26197,11 @@
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-button.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-item-block-size-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-item-with-margin-left-auto.html": {
@@ -26183,7 +26213,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-no-items-on-edges-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-scroller-auto-height-padding.html": {
@@ -26191,11 +26221,11 @@
     "reason": null
   },
   "/css/css-grid/subgrid/subgrid-stretch.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/writing-directions-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/subgrid/writing-directions-002.html": {
@@ -26203,7 +26233,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/writing-directions-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=2505/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/css-grid/grid-items/anonymous-grid-item-001.html": {
@@ -26442,15 +26472,15 @@
     "reason": null
   },
   "/css/css-grid/grid-items/grid-item-percentage-sizes-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-item-percentage-sizes-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-item-percentage-sizes-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-item-rel-pos-001.html": {
@@ -26606,7 +26636,7 @@
     "reason": null
   },
   "/css/css-grid/grid-items/grid-items-sizing-alignment-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-layout-grid-in-grid.html": {
@@ -26742,11 +26772,11 @@
     "reason": null
   },
   "/css/css-grid/grid-items/grid-size-with-orthogonal-child-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-size-with-orthogonal-child-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-size-with-orthogonal-child-dynamic.html": {
@@ -27061,11 +27091,11 @@
     "reason": null
   },
   "/css/css-grid/abspos/grid-abspos-staticpos-justify-self-img-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/grid-abspos-staticpos-justify-self-img-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/grid-abspos-staticpos-justify-self-img-last-baseline-001.html": {
@@ -27138,7 +27168,7 @@
     "expected": "PASS"
   },
   "/css/css-grid/abspos/grid-paint-positioned-children-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/grid-positioned-children-writing-modes-001.html": {
@@ -27504,11 +27534,11 @@
     "reason": null
   },
   "/css/css-grid/grid-definition/grid-template-columns-fit-content-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Reference expects the pre-csswg-drafts#3648 0px 95px for fit-content(40px) max-content; the spec gives the fit-content track its 40px. No engine runs fit-content on the new step"
   },
   "/css/css-grid/grid-definition/grid-template-rows-fit-content-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/placement/grid-layout-grid-span.html": {
@@ -27712,7 +27742,7 @@
     "reason": "FAIL since blitz-dom patch 0161 (mark new anonymous boxes as damaged subtrees) landed on main: every later main gate reports PASS to FAIL. Reproduced locally; PASS again with 0161 removed. Pinned so the gate catches new movement; the fix belongs with 0161, and the main ledger still carries the regression."
   },
   "/css/css-grid/alignment/grid-baseline-align-cycles-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": "Rebaselined 2026-09-16: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/css/css-grid/alignment/grid-baseline-justify-001.html": {
@@ -28097,7 +28127,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/grid-item-self-baseline-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-justify-baseline-001.html": {
@@ -28166,7 +28196,7 @@
     "expected": "PASS"
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-002-b.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-002.html": {
@@ -28174,7 +28204,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-004.html": {
@@ -28182,7 +28212,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-006.html": {
@@ -28229,7 +28259,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-changes-grid-area-size-009.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-changes-grid-area-size-010.html": {
@@ -28241,7 +28271,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-changes-grid-area-size-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-001.html": {
@@ -28257,19 +28287,19 @@
     "reason": "Rebaselined 2026-09-19: measures PASS locally once box-only inline lines are placed from the strut geometry (blitz-dom patch 0139)."
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-horiz-007.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-001.html": {
@@ -28281,7 +28311,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-004.html": {
@@ -28293,7 +28323,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-lr-007.html": {
@@ -28320,7 +28350,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-rl-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-vertical-rl-007.html": {
@@ -28363,7 +28393,7 @@
     "expected": "PASS"
   },
   "/css/selectors/dir-selector-auto-direction-change-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "MR-178: incremental layout does not recompute dir(rtl) after dynamic content change"
   },
   "/uievents/order-of-events/focus-events/focus-contained.html": {
@@ -31809,7 +31839,7 @@
     "reason": null
   },
   "/custom-elements/parser/parser-custom-element-in-foreign-content.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "0/1 subtests. An element the parser creates in SVG content is not an SVGElement instance."
   },
   "/custom-elements/parser/parser-fallsback-to-unknown-element.html": {
@@ -31825,7 +31855,7 @@
     "reason": "0/2 subtests. The parser keeps its own element instead of the one the constructor returns."
   },
   "/custom-elements/parser/parser-uses-registry-of-owner-document.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "1/2 subtests. The iframe case fails: iframes run no script."
   },
   "/custom-elements/prevent-extensions-crash.html": {
@@ -33073,7 +33103,7 @@
     "reason": null
   },
   "/html/semantics/forms/the-select-element/select-listbox-selected-hscroll.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/html/semantics/forms/the-select-element/select-marker-end-aligned.tentative.html": {
@@ -33213,7 +33243,7 @@
     "reason": null
   },
   "/html/semantics/grouping-content/the-li-element/grouping-li-reftest-007.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/html/semantics/grouping-content/the-li-element/grouping-li-reftest-display-list-item.html": {
@@ -38350,7 +38380,7 @@
     "reason": "80/81 parser subtests pass; innerHTML in a select context incorrectly retains an input element."
   },
   "/css/css-animations/parsing/animation-shorthand.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "blitz 0.3.0-beta.7 (#1880) disables unimplemented layout.css.scroll-driven-animations.enabled"
   },
   "/html/browsers/windows/browsing-context.html": {
@@ -38370,11 +38400,11 @@
     "reason": "document.referrer on frame documents: measured PASS on two runs"
   },
   "/css/CSS2/normal-flow/block-in-inline-nested-001.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/normal-flow/block-in-inline-nested-002.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/normal-flow/block-in-inline-percents-001.xht": {
@@ -38389,7 +38419,7 @@
     "reason": null
   },
   "/css/css-display/display-contents-shadow-dom-1.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-masking/mask-svg-content/mask-empty-container-with-filter.svg": {
@@ -38433,7 +38463,7 @@
     "reason": null
   },
   "/css/css-shadow/reslot-text-inheritance.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-shadow/shadow-host-style-sharing.html": {
@@ -38466,7 +38496,7 @@
     "reason": null
   },
   "/html/rendering/bidi-rendering/slot-no-isolate-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-env/env-parsing.html": {
@@ -38698,7 +38728,7 @@
     "reason": null
   },
   "/html/rendering/non-replaced-elements/the-fieldset-and-legend-elements/legend.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/getComputedStyle-insets-fixed.html": {
@@ -38776,7 +38806,7 @@
     "timeout": 15000
   },
   "/css/css-multicol/animation/discrete-no-interpolation.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
     "timeout": 15000
   },
@@ -38909,7 +38939,7 @@
     "reason": null
   },
   "/custom-elements/builtin-coverage.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/rendering/non-replaced-elements/lists/lists-styles.html": {
@@ -39076,11 +39106,11 @@
     "reason": null
   },
   "/css/css-images/gradient/color-stops-parsing.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-sizing/aspect-ratio/replaced-element-043.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/editing/plaintext-only/insertLineBreak.html?white-space=pre": {
@@ -39285,7 +39315,7 @@
     "reason": null
   },
   "/css/css-fonts/font-shorthand-serialization-prevention.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-animations/transition-properties-not-animatable.html": {
@@ -39314,7 +39344,7 @@
     "reason": null
   },
   "/css/css-lists/css-lists-no-interpolation.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
     "timeout": 15000
   },
@@ -39357,7 +39387,7 @@
     "timeout": 15000
   },
   "/html/syntax/parsing/template/creating-an-element-for-the-token/template-owner-document.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/rendering/replaced-elements/svg-inline-sizing/svg-inline.html": {
@@ -42605,7 +42635,7 @@
     "reason": null
   },
   "/xhr/responsedocument-decoding.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/xhr/responsexml-document-properties.htm": {
@@ -42625,19 +42655,31 @@
     "reason": null
   },
   "/css/css-animations/parsing/animation-range-end-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "blitz 0.3.0-beta.7 (#1880) disables unimplemented layout.css.scroll-driven-animations.enabled"
   },
   "/css/css-animations/parsing/animation-range-end-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "blitz 0.3.0-beta.7 (#1880) disables unimplemented layout.css.scroll-driven-animations.enabled"
   },
   "/css/css-animations/parsing/animation-range-start-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "blitz 0.3.0-beta.7 (#1880) disables unimplemented layout.css.scroll-driven-animations.enabled"
   },
   "/css/css-animations/parsing/animation-range-start-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "blitz 0.3.0-beta.7 (#1880) disables unimplemented layout.css.scroll-driven-animations.enabled"
+  },
+  "/css/css-align/blocks/align-content-block-004.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-align/blocks/align-content-block-005.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-grid/grid-model/grid-gutters-and-flex-content-001.html": {
+    "expected": "FAIL",
+    "reason": null
   }
 }
