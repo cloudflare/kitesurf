@@ -567,13 +567,6 @@ where
         .into_js_value()
 }
 
-pub(super) fn make_fallible_closure2<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
-{
-    Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::own_aborting(f).into_js_value()
-}
-
 fn make_fallible_closure3<F>(f: F) -> JsValue
 where
     F: Fn(JsValue, JsValue, JsValue) -> Result<JsValue, JsValue> + 'static,
