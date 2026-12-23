@@ -20,28 +20,26 @@ test("a script in Wind can catch the stack overflow of a function in V8", async 
       window.trapped = new Proxy({}, { has: function () { return window.endless(0); } });
     </script></body>`,
   );
-  const result = await page.evaluate(() => {
-    const attempt = (run: () => unknown): string => {
+  const result = await page.evaluate(`(() => {
+    const attempt = (run) => {
       try {
         return String(run());
       } catch (error) {
-        return `${error instanceof RangeError} ${String(error)}`;
+        return (error instanceof RangeError) + " " + String(error);
       }
     };
-    const page = globalThis as unknown as Record<string, (n: number) => unknown>;
-    const host = page.host as unknown as { endless: unknown };
     return [
-      attempt(() => page.endless?.(0)),
-      attempt(() => new (page.endless as unknown as new (n: number) => object)(0)),
+      attempt(() => endless(0)),
+      attempt(() => new endless(0)),
       attempt(() => host.endless),
       attempt(() => {
         host.endless = 1;
       }),
-      attempt(() => "x" in (page.trapped as unknown as object)),
-      attempt(() => `${host as unknown as string}`),
-      attempt(() => [3, 1, 2].sort(() => page.endless?.(0) as number)),
+      attempt(() => "x" in trapped),
+      attempt(() => "" + host),
+      attempt(() => [3, 1, 2].sort(() => endless(0))),
     ];
-  });
+  })()`);
   expect(result).toEqual(Array(7).fill("true RangeError: Maximum call stack size exceeded"));
   expect(await page.evaluate(() => [1, 2].map((n) => n * 2).join())).toBe("2,4");
 }, 60_000);

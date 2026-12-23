@@ -1319,7 +1319,7 @@ export function installGlobals(
           const iterable = typeof Reflect.get(transfer, Symbol.iterator) === "function";
           return { transfer: iterable ? Array.from(transfer as Iterable<unknown>) : transfer };
         };
-        // Native structuredClone cannot traverse proxies of Wind objects; materialize bridged containers first.
+        // Native structuredClone cannot traverse proxies of Wind objects, so copy those first.
         const wrapped: StructuredCloneFunction = function structuredClone(
           value: unknown,
           options?: unknown,

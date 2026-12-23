@@ -136,9 +136,7 @@ test("Request internals do not invoke a subclass headers getter", async ({ page 
           cloned.headers.get("x-test"),
         ];
       }),
-      ownGetter: construct(
-        () => new OwnHeadersRequest("https://example.test/").headers,
-      ),
+      ownGetter: construct(() => new OwnHeadersRequest("https://example.test/").headers),
       plain: construct(() => new Request("https://example.test/").headers.get("x-test")),
     };
   });

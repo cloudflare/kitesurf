@@ -1387,7 +1387,7 @@ function buildWindow(document: DocumentImpl) {
       const cached = boundFromGlobal.get(v);
       if (cached) return cached;
       if (!isRuntimeNative(v)) return v;
-      // Keep the realm global as receiver for runtime-native functions exposed through this fallback.
+      // Keep the realm global as receiver for runtime-native functions exposed by this fallback.
       const bound = bindKeepingIdlShape(v, ksGlobal);
       getInternalState().markNative?.(bound, typeof prop === "string" ? prop : "");
       boundFromGlobal.set(v, bound);
