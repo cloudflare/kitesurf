@@ -119,6 +119,7 @@ pub(crate) fn ensure_dict(vm: &mut Vm, id: ObjectId) -> R<u32> {
         vm.heap.free_overflow(buffer);
     }
     let raw = vm.heap.alloc_dict(dict);
+    vm.heap.clear_inline_slots(id);
     let mut next = header;
     next.shape = ShapeId::DICT;
     next.aux = raw.raw();

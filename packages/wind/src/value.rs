@@ -371,6 +371,9 @@ fn is_negative_zero(value: f64) -> bool {
 
 #[inline]
 fn same_number(a: Value, b: Value, distinguish_zero: bool) -> bool {
+    if Value::both_i32(a, b) {
+        return a.0 == b.0;
+    }
     if a.0 == b.0 {
         return true;
     }
@@ -379,7 +382,7 @@ fn same_number(a: Value, b: Value, distinguish_zero: bool) -> bool {
     if left.is_nan() && right.is_nan() {
         return true;
     }
-    if distinguish_zero && left == 0.0 && right == 0.0 {
+    if distinguish_zero && is_negative_zero(left) != is_negative_zero(right) {
         return false;
     }
     left == right
@@ -785,7 +788,7 @@ mod tests {
         assert!(Value::same_value_zero(nan, nan));
         assert!(!Value::same_value(pos_zero, neg_zero));
         assert!(Value::same_value_zero(pos_zero, neg_zero));
-        assert!(!Value::same_value(pos_zero, int_zero));
+        assert!(Value::same_value(pos_zero, int_zero));
         assert!(Value::same_value_zero(pos_zero, int_zero));
         assert!(!Value::same_value(Value::from_i32(1), Value::from_i32(2)));
         assert!(Value::same_value(Value::from_i32(1), Value::from_i32(1)));
@@ -795,5 +798,19 @@ mod tests {
         assert!(!Value::same_value(first, second));
         assert!(!Value::same_value(Value::NULL, Value::UNDEFINED));
         assert!(Value::same_value(Value::EMPTY, Value::EMPTY));
+    }
+
+    #[test]
+    fn same_value_treats_mixed_representations_of_zero_correctly() {
+        let pos_zero = Value::from_f64(0.0);
+        let neg_zero = Value::from_f64(-0.0);
+        let int_zero = Value::from_i32(0);
+        assert!(Value::same_value(pos_zero, int_zero));
+        assert!(Value::same_value(int_zero, pos_zero));
+        assert!(!Value::same_value(neg_zero, int_zero));
+        assert!(!Value::same_value(int_zero, neg_zero));
+        assert!(Value::same_value_zero(pos_zero, int_zero));
+        assert!(Value::same_value_zero(neg_zero, int_zero));
+        assert!(Value::same_value_zero(int_zero, neg_zero));
     }
 }

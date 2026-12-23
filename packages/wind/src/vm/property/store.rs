@@ -50,7 +50,11 @@ pub(crate) fn add_property(
     value: Value,
 ) -> Result<(), JsError> {
     let shape = vm.heap.shape_of(id);
-    let next = vm.heap.shapes.transition(shape, atom, flags);
+    let next = if vm.installing_builtins {
+        vm.heap.shapes.transition(shape, atom, flags)
+    } else {
+        vm.heap.shapes.transition_bounded(shape, atom, flags)
+    };
     if next == ShapeId::DICT {
         let replaced = dict_to_extend(vm, id)?.insert(atom, flags, value, Value::UNDEFINED);
         if replaced.is_some() {

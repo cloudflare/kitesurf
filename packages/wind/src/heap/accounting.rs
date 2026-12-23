@@ -53,13 +53,14 @@ impl super::Heap {
         self.bigints.expect_growth();
     }
 
-    /// Returns live object cell bytes, arena slots, owned buffers and the host memory that
-    /// wrappers keep alive.
+    /// Returns live object cell bytes, arena slots, owned buffers, shapes and the host memory
+    /// that wrappers keep alive.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes
             + self.strings.dynamic.held_bytes()
             + self.elements.held_bytes()
+            + self.shapes.held_bytes()
             + self.buffers.bytes
             + self.dicts.held_bytes()
             + self.closures.held_bytes()

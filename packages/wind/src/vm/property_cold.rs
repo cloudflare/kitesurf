@@ -161,6 +161,7 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
         }
     }
     let dict_id = vm.heap.alloc_dict(dict);
+    vm.heap.clear_inline_slots(id);
     let mut next = header;
     next.shape = ShapeId::DICT;
     next.aux = dict_id.raw();

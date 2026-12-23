@@ -331,6 +331,20 @@ impl ShapeTable {
         self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
     }
 
+    /// Returns the memory held by the shape table, leaving out fixed reserved capacity until a
+    /// dynamic shape exists.
+    pub fn held_bytes(&self) -> usize {
+        let reserved = ShapeId::FIRST_DYNAMIC as usize;
+        if self.shapes.len() <= reserved {
+            return 0;
+        }
+        let shapes = (self.shapes.capacity() - reserved) * core::mem::size_of::<Shape>();
+        let name_map = core::mem::size_of::<HashMap<Atom, PropSlot, FxBuildHasher>>();
+        shapes
+            + self.names.capacity() * name_map
+            + self.symbols.capacity() * (core::mem::size_of::<SymbolId>() + 1)
+    }
+
     /// Whether `id` names a property in any shape, which makes it a root for the collector.
     pub(crate) fn names_symbol(&self, id: SymbolId) -> bool {
         self.symbols.contains(&id)
@@ -462,7 +476,7 @@ impl ShapeTable {
         }
     }
 
-    /// Lets `transition` add a name from the source to a shape that is past the usual limit.
+    /// Adds a name from the source ahead of the write, up to `MAX_NAMED_SHAPE_PROPS`.
     pub(crate) fn prepare_named(&mut self, parent: ShapeId, atom: Atom) {
         self.prepare_with(parent, atom, PropertyFlags::DEFAULT);
     }
@@ -470,8 +484,11 @@ impl ShapeTable {
     /// The same for a name that gets other attributes.
     /// Those of private members are not the usual ones.
     pub(crate) fn prepare_with(&mut self, parent: ShapeId, atom: Atom, flags: PropertyFlags) {
-        let count = self.shape(parent).map_or(0, |shape| shape.prop_count);
-        if (MAX_SHAPE_PROPS..MAX_NAMED_SHAPE_PROPS).contains(&count)
+        if parent.is_reserved() && parent != ShapeId::EMPTY && parent != ShapeId::DENSE_ARRAY {
+            return;
+        }
+        let count = self.shape(parent).map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
+        if count < MAX_NAMED_SHAPE_PROPS
             && self.lookup(parent, atom).is_none()
             && self.find_transition(parent, atom, flags).is_none()
         {
@@ -497,20 +514,35 @@ impl ShapeTable {
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        if parent != ShapeId::EMPTY && !parent.is_dynamic() {
+        let fits = self.shape(parent).is_some_and(|shape| shape.prop_count < computed_limit(atom));
+        if (parent != ShapeId::EMPTY && !parent.is_dynamic()) || !fits {
             return ShapeId::DICT;
         }
-        match self.shapes.get_mut(parent.0 as usize) {
-            Some(shape)
-                if shape.prop_count < computed_limit(atom)
-                    && shape.computed_branches < MAX_COMPUTED_BRANCHES =>
-            {
-                shape.computed_branches += 1;
-                let offset = shape.prop_count;
-                self.add_transition(parent, offset, atom, flags)
-            }
-            _ => ShapeId::DICT,
+        self.transition_bounded(parent, atom, flags)
+    }
+
+    /// Like `transition` for a key the program invents: returns `DICT` past the branch limit.
+    pub(crate) fn transition_bounded(
+        &mut self,
+        parent: ShapeId,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        if let Some(next) = self.find_transition(parent, atom, flags) {
+            return next;
         }
+        let Some(shape) = self.shapes.get_mut(parent.0 as usize) else {
+            return ShapeId::DICT;
+        };
+        let offset = shape.prop_count;
+        if matches!(parent, ShapeId::DICT | ShapeId::HOST_OBJ | ShapeId::HOST_FN | ShapeId::PROXY)
+            || offset >= MAX_SHAPE_PROPS
+            || shape.computed_branches >= MAX_COMPUTED_BRANCHES
+        {
+            return ShapeId::DICT;
+        }
+        shape.computed_branches += 1;
+        self.add_transition(parent, offset, atom, flags)
     }
 
     /// Returns the shape with all names of `shape` except `atom`, where the later ones have moved

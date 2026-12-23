@@ -239,3 +239,25 @@ fn a_function_on_the_prototype_chain_protects_its_name() {
         "f,false,TypeError"
     );
 }
+
+#[test]
+fn convert_to_dict_releases_overwritten_inline_properties() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var kept = { a: {}, b: {}, c: 1 }; \
+             var refs = [new WeakRef(kept.a), new WeakRef(kept.b)]; \
+             delete kept.b; kept.a = null; 0",
+        )
+        .expect("setup");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let source = "[kept.a === null, kept.b === undefined, refs[0].deref() === undefined, \
+        refs[1].deref() === undefined].join()";
+    assert_eq!(
+        engine.eval_script(source).expect(source),
+        "true,true,true,true"
+    );
+}

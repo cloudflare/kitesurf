@@ -727,6 +727,16 @@ impl Heap {
         true
     }
 
+    /// Sets every inline slot of `id` to `undefined`. A dictionary now owns the values of the
+    /// properties that the shape described, and the collector traces inline slots regardless.
+    pub fn clear_inline_slots(&mut self, id: ObjectId) {
+        self.note_write(id);
+        let undefined = Value::UNDEFINED.0;
+        for slot in 0..self.inline_cap(id) {
+            self.set_word(id.raw(), 4 + u32::from(slot), undefined);
+        }
+    }
+
     pub(crate) fn class_of_granule(&self, granule: u32) -> Option<SlabClass> {
         if granule < PAGE_GRANULES || (granule as usize) >= self.cells.len() {
             return None;
@@ -874,6 +884,42 @@ impl Heap {
     /// Allocates mapping cells for a mapped `arguments` object.
     pub fn alloc_arguments(&mut self, data: ArgumentsData) -> u32 {
         self.arguments.alloc_raw(data)
+    }
+
+    /// Moves the properties that the shape of `id` describes into a dictionary, clears its inline
+    /// slots, and returns the dictionary id. `id` must not be a dictionary already.
+    pub(crate) fn convert_shaped_to_dict(&mut self, id: ObjectId) -> u32 {
+        let header = self.header(id);
+        let mut props = Vec::new();
+        let mut cursor = header.shape;
+        while cursor.is_dynamic() {
+            let Some(shape) = self.shapes.shape(cursor) else {
+                break;
+            };
+            props.push((shape.last_atom(), shape.last_slot()));
+            cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
+        }
+        let mut dict = DictObject::with_capacity((props.len() + 1).max(4));
+        for (atom, slot) in props.into_iter().rev() {
+            let value = if slot.offset < u16::from(header.inline_cap) {
+                self.get_inline(id, slot.offset as u8)
+                    .unwrap_or(Value::UNDEFINED)
+            } else {
+                let index = u32::from(slot.offset) - u32::from(header.inline_cap);
+                self.outside_value(id, index).unwrap_or(Value::UNDEFINED)
+            };
+            dict.append(atom, slot.flags, value);
+        }
+        if let Some(buffer) = self.overflow_of(&header) {
+            self.free_overflow(buffer);
+        }
+        let raw = self.alloc_dict(dict).raw();
+        self.clear_inline_slots(id);
+        let mut next = header;
+        next.shape = ShapeId::DICT;
+        next.aux = raw;
+        self.set_header(id, &next);
+        raw
     }
 
     pub(crate) fn dict_of(&self, header: &ObjHeader) -> Option<DictId> {

@@ -396,7 +396,7 @@ impl super::arena::BufferBytes for StackTraceData {
         match self {
             Self::Frames(frames, _) => {
                 if frames.spilled() {
-                    frames.capacity() * core::mem::size_of::<ChunkId>()
+                    frames.capacity() * core::mem::size_of::<StackFrame>()
                 } else {
                     0
                 }

@@ -431,7 +431,7 @@ impl<'a> Parser<'a> {
             }
         }
         let members = entries.len();
-        let use_dict = members > usize::from(MAX_SHAPE_PROPS);
+        let mut use_dict = members > usize::from(MAX_SHAPE_PROPS);
         let (class, shape0) = if use_dict {
             (SlabClass::Class0, ShapeId::DICT)
         } else {
@@ -452,8 +452,9 @@ impl<'a> Parser<'a> {
                 if let Some(mut dict) = self.heap.dicts.get_raw_mut(dict_raw) {
                     dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
                 }
-            } else {
-                self.store_property(id, &mut header, &mut shape, atom, value, members);
+            } else if !self.store_property(id, &mut header, &mut shape, atom, value, members) {
+                use_dict = true;
+                dict_raw = header.aux;
             }
             if let Some(source) = source {
                 let key = self.atoms.resolve(atom).unwrap_or("").to_owned();
@@ -473,12 +474,21 @@ impl<'a> Parser<'a> {
         atom: Atom,
         value: Value,
         members: usize,
-    ) {
+    ) -> bool {
         let heap = &mut *self.heap;
         let offset = match heap.shapes.lookup(*shape, atom) {
             Some(slot) => slot.offset,
             None => {
-                let next = heap.shapes.transition(*shape, atom, PropertyFlags::DEFAULT);
+                let next = heap.shapes.transition_bounded(*shape, atom, PropertyFlags::DEFAULT);
+                if next == ShapeId::DICT {
+                    heap.convert_shaped_to_dict(id);
+                    *header = heap.header(id);
+                    *shape = ShapeId::DICT;
+                    if let Some(mut dict) = heap.dicts.get_raw_mut(header.aux) {
+                        dict.insert(atom, PropertyFlags::DEFAULT, value, Value::UNDEFINED);
+                    }
+                    return false;
+                }
                 *shape = next;
                 header.shape = next;
                 heap.shapes.lookup(next, atom).map_or(0, |slot| slot.offset)
@@ -496,6 +506,7 @@ impl<'a> Parser<'a> {
             }
         }
         heap.set_header(id, header);
+        true
     }
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsError> {
         if depth > MAX_JSON_DEPTH {
