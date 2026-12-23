@@ -346,11 +346,12 @@ impl<'a, 'r> Sweep<'a, 'r> {
             flags |= FRAME_AUTO_HEIGHT;
         }
         let quirks = self.doc.is_quirks_mode() && !self.doc.is_terminal_mode();
-        let is_body = self
-            .doc
-            .element(node)
-            .is_some_and(|el| &*el.local_name == "body");
-        let container = quirks && (is_body || entry.style.display == DisplayMode::TableCell);
+        let container = quirks
+            && (entry.style.display == DisplayMode::TableCell
+                || self
+                    .doc
+                    .element(node)
+                    .is_some_and(|el| &*el.local_name == "body"));
         let top_strut = parent.map(|parent| {
             let mut pending = parent.pending;
             if quirks {
