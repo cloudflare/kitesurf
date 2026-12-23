@@ -90,7 +90,13 @@ export function parserScriptAllowed(meta: InsertedScriptMetadata): Promise<Scrip
   return scriptAllowed(meta, false);
 }
 
-export function inlineInsertDecisionSync(meta: InsertedScriptMetadata): ScriptGateDecision | null {
+/** The synchronous verdict for inline code. `runtimeInserted` is false for a parser-inserted
+ *  body, which document.write() also produces: such a script keeps parser metadata. Null when a
+ *  hash policy needs WebCrypto, so the caller must take the deferred gate instead. */
+export function inlineInsertDecisionSync(
+  meta: InsertedScriptMetadata,
+  runtimeInserted: boolean,
+): ScriptGateDecision | null {
   if (state.scriptExecutionDisabled) {
     return { allowed: false, reason: "disabled" };
   }
@@ -110,14 +116,14 @@ export function inlineInsertDecisionSync(meta: InsertedScriptMetadata): ScriptGa
     url: null,
     documentUrl: ctx.documentUrl,
     nonce: meta.nonce ?? null,
-    runtimeInserted: true,
+    runtimeInserted,
   });
   if (verdict.allowed) {
     const ro = cspAllowsScript(ctx.reportOnlyPolicies, {
       url: null,
       documentUrl: ctx.documentUrl,
       nonce: meta.nonce ?? null,
-      runtimeInserted: true,
+      runtimeInserted,
     });
     return ro.allowed
       ? { allowed: true }

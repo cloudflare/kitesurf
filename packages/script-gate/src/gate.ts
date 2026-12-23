@@ -85,9 +85,8 @@ export function scriptGateIsNoop(ctx: ScriptGateContext): boolean {
 }
 
 /** Shared facts for both checks; null URLs mean inline code.
- * `runtimeInserted` selects the CSP strict-dynamic behavior. `expectedModuleType` is the type a
- * dynamic import requested, which the response MIME must match.
- */
+ * `runtimeInserted` selects CSP strict-dynamic behavior (false for parser/document.write).
+ * `expectedModuleType` is the type a dynamic import requested for MIME matching. */
 export interface ScriptGateRequest {
   url: string | null;
   integrity?: string | null;

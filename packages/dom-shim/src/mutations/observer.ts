@@ -534,7 +534,8 @@ export function clearScriptForceAsync(id: number): void {
 
 // A document.write'd script is parser-inserted: it must run in write order
 // and before DOMContentLoaded. An appended script has no such ordering, so
-// written scripts carry their own mark.
+// written scripts carry their own mark. The hook's `written` flag also keeps
+// the script gate on parser rules, where 'strict-dynamic' does not admit it.
 const writtenScriptIds = new Set<number>();
 
 export function markWrittenScript(id: number): void {

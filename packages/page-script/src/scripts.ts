@@ -350,10 +350,12 @@ let inlineModuleCounter = 0;
 // sharing a URL share one fetch made with the first one's options, held until every holder
 // releases them so a later element cannot replace them mid-fetch. `parser` marks a parser module:
 // 'strict-dynamic' must not admit it, or a redirect hop of its fetch, as it would an insert.
-type EntryModuleAttributes = {
+export type EntryModuleAttributes = {
   nonce: string | null;
   integrity: string | null;
   parser: boolean;
+  // The caller gated and reported this entry, so the fetch repeats it without reporting again.
+  preGated?: boolean;
 };
 const entryModuleAttributes = new Map<
   string,
@@ -420,6 +422,7 @@ export async function runModulePhase(plan: ScriptPlan): Promise<void> {
         nonce: script.nonce,
         integrity: script.integrity,
         parser: true,
+        preGated: true,
       });
     } else {
       try {
@@ -434,6 +437,7 @@ export async function runModulePhase(plan: ScriptPlan): Promise<void> {
         nonce: script.nonce,
         integrity: null,
         parser: true,
+        preGated: true,
       });
     }
     try {

@@ -149,6 +149,7 @@ import {
   inlineHandlersRun,
   inlineInsertDecisionSync,
   insertedScriptAllowed,
+  parserScriptAllowed,
   reportBlocked,
   reportOnly,
   setNavigationScriptPolicy,
@@ -4750,6 +4751,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const source = typeof rec.source === "string" ? rec.source : "";
       const integrity = typeof rec.integrity === "string" ? rec.integrity : "";
       const nonce = typeof rec.nonce === "string" ? rec.nonce : "";
+      // document.write() inserts where the parser would have, so the element is parser-inserted:
+      // it keeps parser metadata for CSP, which 'strict-dynamic' does not admit.
+      const written = rec.written === true;
       if (src) {
         runInsertedExternalScript({
           id: typeof rec.id === "number" ? rec.id : -1,
@@ -4758,7 +4762,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           integrity,
           nonce,
           crossOrigin: typeof rec.crossOrigin === "string" ? rec.crossOrigin : null,
-          written: rec.written === true,
+          written,
         });
         return;
       }
@@ -4804,7 +4808,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
       const inlineMeta = { url: null, nonce, body: source };
       const runGated = (): Promise<void> | undefined => {
-        const sync = inlineInsertDecisionSync(inlineMeta);
+        const sync = inlineInsertDecisionSync(inlineMeta, !written);
         if (sync) {
           reportOnly(sync);
           if (sync.allowed) runInline();
@@ -4812,7 +4816,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           return undefined;
         }
         return (async () => {
-          const verdict = await insertedScriptAllowed(inlineMeta);
+          const gate = written ? parserScriptAllowed : insertedScriptAllowed;
+          const verdict = await gate(inlineMeta);
           reportOnly(verdict);
           if (!verdict.allowed) {
             reportBlocked(verdict);
@@ -4821,7 +4826,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           runInline();
         })();
       };
-      if (rec.written === true) queueWrittenScript(runGated, true);
+      if (written) queueWrittenScript(runGated, true);
       else void runGated();
     };
     if (typeof built.applyDeclarativeShadowRoots === "function") {

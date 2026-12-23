@@ -23,6 +23,7 @@ import {
   entryModuleGateAttributes,
   setEntryModuleGateAttributes,
   takeInlineModuleSource,
+  type EntryModuleAttributes,
 } from "./scripts.ts";
 import {
   importHitFailedFetch,
@@ -214,10 +215,7 @@ export function setModulePreloadPins(pins: readonly ModulePreloadPin[]): void {
   modulePreloadIntegrity = new Map(pins.map(({ url, integrity }) => [url, integrity]));
 }
 
-function moduleGateAttributes(
-  url: string,
-  referrer: string | undefined,
-): { nonce: string | null; integrity: string | null; parser: boolean } {
+function moduleGateAttributes(url: string, referrer: string | undefined): EntryModuleAttributes {
   const entry = entryModuleGateAttributes(url);
   const nonce = entry
     ? entry.nonce
@@ -228,6 +226,7 @@ function moduleGateAttributes(
     nonce,
     integrity: entry?.integrity || modulePreloadIntegrity.get(url) || null,
     parser: entry?.parser === true,
+    preGated: entry?.preGated === true,
   };
 }
 
@@ -388,14 +387,15 @@ const moduleBodyInflight = new Map<string, Promise<GatedModuleBody>>();
 
 async function fetchGatedModuleBodyOnce(
   url: string,
-  attributes: { nonce: string | null; integrity: string | null; parser: boolean },
+  attributes: EntryModuleAttributes,
   expectedModuleType: ModuleType | undefined,
 ): Promise<GatedModuleBody> {
   const meta = moduleGateMeta(url, attributes, expectedModuleType);
   const pre = await (attributes.parser ? parserScriptAllowed(meta) : insertedScriptAllowed(meta));
-  // A parser entry was already gated by runModulePhase; this fetch repeats the decision so the
-  // source cannot slip past the gate, but reporting it again would duplicate the violation.
-  if (!attributes.parser) reportOnly(pre);
+  // A parser entry from runModulePhase was already gated and reported there; this fetch repeats
+  // the decision so the source cannot slip past the gate, but reporting it again would duplicate
+  // the violation. An insert, written or not, is gated here for the first time.
+  if (!attributes.preGated) reportOnly(pre);
   if (!pre.allowed) {
     reportBlocked(pre);
     throw new Error(pre.message ?? "module blocked by policy");
@@ -468,7 +468,10 @@ function runInsertedModuleScript(info: InsertedScriptInfo): void {
       setEntryModuleGateAttributes(url, {
         nonce: info.nonce || null,
         integrity: info.integrity || null,
-        parser: false,
+        // A written module is parser-inserted, so its entry keeps parser metadata. Its imports
+        // still inherit the nonce, as HTML's descendant script fetch options do.
+        parser: info.written === true,
+        preGated: false,
       });
       holdsAttributes = true;
       await ks_import(url, state.pageUrl || "about:blank");
@@ -516,6 +519,13 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
     integrity: info.integrity || null,
     nonce: info.nonce || null,
   };
+  // document.write() inserts at the parser's insertion point, so the element keeps parser
+  // metadata: 'strict-dynamic' must not admit it, nor a redirect hop or a response of its fetch,
+  // and only a nonce or a hash can. A script the page creates and appends keeps insert rules.
+  const parserInserted = info.written === true;
+  const preAllowed = parserInserted ? parserScriptAllowed : insertedScriptAllowed;
+  const redirectGate = parserInserted ? parserRedirectGate : insertedRedirectGate;
+  const responseAllowed = parserInserted ? parserResponseAllowed : insertedResponseAllowed;
 
   const inflightKey =
     (state.loadEventFired ? "postload-script:" : "inserted-script:") + info.id + ":" + url;
@@ -524,13 +534,13 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const body = async () => {
     let outcome: "load" | "error" | "silent" = "error";
     try {
-      const pre = await insertedScriptAllowed(meta);
+      const pre = await preAllowed(meta);
       reportOnly(pre);
       if (!pre.allowed) {
         reportBlocked(pre);
         throw new Error(pre.reason ?? "blocked by policy");
       }
-      const redirects = insertedRedirectGate(meta);
+      const redirects = redirectGate(meta);
       const response = await fetchInsertedScript(
         pre.upgradeTo ?? url,
         info.crossOrigin ?? null,
@@ -548,7 +558,7 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
         throw new Error("fetch failed (no response)");
       }
       if (response.status >= 400) throw new Error("HTTP " + response.status);
-      const post = await insertedResponseAllowed(
+      const post = await responseAllowed(
         meta,
         {
           contentType: response.contentType,

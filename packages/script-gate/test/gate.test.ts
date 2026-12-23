@@ -364,6 +364,15 @@ test("'strict-dynamic' drops host sources for parser-found scripts", async () =>
   );
 });
 
+test("'strict-dynamic' drops host sources for a parser-found script's redirect", () => {
+  const gate = gateWith("script-src 'strict-dynamic' 'nonce-abc' https://cdn.example.com");
+  const request = { url: "https://cdn.example.com/a.js" };
+  const hop = "https://cdn.example.com/b.js";
+  assert.equal(checkScriptRedirect(gate, request, hop).allowed, false);
+  assert.equal(checkScriptRedirect(gate, { ...request, runtimeInserted: true }, hop).allowed, true);
+  assert.equal(checkScriptRedirect(gate, { ...request, nonce: "abc" }, hop).allowed, true);
+});
+
 test("policies are conjunctive across header and meta", async () => {
   const gate = buildScriptGateContext(DOC, {
     cspHeaders: ["script-src https://cdn.example.com"],
