@@ -529,7 +529,7 @@ impl<'a> Walker<'a> {
         let Some(computed) = self.doc.computed_style(node) else {
             return Marker::Refuse(Refusal::NoStyle);
         };
-        let style = element_box_style(el, &computed);
+        let style = element_box_style(self.doc, node, el, &computed);
         if style.display == DisplayMode::None || style.display == DisplayMode::Contents {
             return Marker::Nothing;
         }

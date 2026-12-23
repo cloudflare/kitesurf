@@ -44,6 +44,7 @@ mod ratio_items;
 #[cfg(test)]
 mod subgrid_gaps;
 pub(crate) mod shared_baselines;
+use super::keyword_limits::has_block_limits;
 use lent_names::{lend_names, placed_tracks, unsized_tracks, Lines, ParentLines, ParentTracks};
 use ratio_items::{rowless_inline_size, stretches_explicitly, RatioItem, RowlessInline};
 use shared_baselines::{
@@ -124,6 +125,8 @@ pub(crate) struct Contribution {
     pub(crate) floor_b: Option<f32>,
     /// Column size the item's inline baseline group needs. It widens the column, not the item.
     pub(crate) baseline_i: f32,
+    /// Width of a table with the percentages of its columns. It widens the item, not the column.
+    pub(crate) widest_i: Option<f32>,
 }
 #[derive(Clone)]
 pub(crate) struct Item {
@@ -546,6 +549,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let (style, space) = content_sized
         .as_deref()
         .map_or((style, space), |own| (&own.0, &own.1));
+    let limited = ctx.own_limits(id, style, space);
+    let style = limited.as_deref().unwrap_or(style);
     let (mode, dir) = (style.writing_mode, style.direction);
     let basis = space.pct_inline.or(Some(space.available.inline));
     let (padding, border, mut margin) = edges(style, basis);
@@ -778,6 +783,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     item_space.orthogonal = false;
     item_space.ignore_preferred_inline = false;
     item_space.annotation_space = 0.0;
+    item_space.trim_start = false;
+    item_space.trim_end = false;
     let (mut items, mut oof) = collect(
         ctx,
         id,
@@ -1978,6 +1985,8 @@ fn probe_orthogonal_item(
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
     cs.annotation_space = 0.0;
+    cs.trim_start = false;
+    cs.trim_end = false;
     cs.available = LogicalSize {
         inline,
         block: block_available,
@@ -2012,6 +2021,8 @@ fn probe_orthogonal_block(
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
     cs.annotation_space = 0.0;
+    cs.trim_start = false;
+    cs.trim_end = false;
     cs.available = LogicalSize {
         inline,
         block: space.available.block.max(0.0),
@@ -2153,7 +2164,10 @@ fn contribution(
         measure_space.orthogonal = false;
         measure_space.ignore_preferred_inline = false;
         measure_space.annotation_space = 0.0;
-        let size = crate::fc::replaced_oof::natural_size_in(s, ctx.boxes.meta(id), &measure_space);
+        measure_space.trim_start = false;
+        measure_space.trim_end = false;
+        let meta = crate::fc::replaced_oof::metadata_in(ctx, id, &measure_space);
+        let size = crate::fc::replaced_oof::natural_size_in(s, &meta, &measure_space);
         let logical_size = PhysicalSize {
             width: size.width,
             height: size.height,
@@ -2200,9 +2214,18 @@ fn contribution(
             floor_i: None,
             floor_b: None,
             baseline_i: 0.0,
+            widest_i: None,
             zero_min_b: None,
         };
     }
+    let has_limits = ctx.has_keyword_limits(id, s);
+    let limited = has_limits.then(|| {
+        let mut room = space.clone();
+        room.available.inline = f32::INFINITY;
+        (room.pct_inline, room.fixed_inline) = (None, None);
+        ctx.with_inline_limits(id, s, &room)
+    });
+    let s = limited.as_deref().unwrap_or(s);
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(s.margin, None, mode, dir);
@@ -2213,6 +2236,8 @@ fn contribution(
         measure_space.pct_block = block_basis;
     }
     measure_space.annotation_space = 0.0;
+    measure_space.trim_start = false;
+    measure_space.trim_end = false;
     let stretched = block_basis.filter(|_| {
         s.writing_mode.is_vertical() == mode.is_vertical()
             && axis_value(s, mode, Axis::Rows).is_auto()
@@ -2320,9 +2345,11 @@ fn contribution(
     let inset_b = pb.block_start + pb.block_end;
     let border_box = ratio_border_box(s);
     let block_value = axis_value(s, mode, Axis::Rows);
+    // The trial of its row finds the height of an item that its content limits.
+    let from_trial = has_limits && !orthogonal && has_block_limits(s);
     let preferred_b = block_value
         .resolve(block_basis)
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && !from_trial)
         .map(|v| content_size(s, v.max(0.0), inset_b));
     if let (Some(r), true, Some(b)) = (ratio, width_auto, preferred_b.or(stretched_b)) {
         let transferred =
@@ -2365,7 +2392,13 @@ fn contribution(
         OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
     );
     let has_floor = |axis: Axis| scrolls || !axis_min(s, mode, axis).is_auto();
+    let widens = is_table(ctx, id) && inline_value.is_auto() && !orthogonal;
+    let widest_i = widens.then(|| {
+        let widest = crate::fc::table::widest_item(ctx, id, &measure_space);
+        widest.max(maxc) + edges_i
+    });
     Contribution {
+        widest_i,
         floor_i: (width_auto && has_floor(Axis::Columns)).then_some(min_i + edges_i),
         floor_b: (height_auto && has_floor(Axis::Rows)).then_some(min_b + edges_b),
         min_i: minc + edges_i,
@@ -4248,6 +4281,8 @@ fn trial_space(
     cs.writing_mode = style.writing_mode;
     cs.direction = style.direction;
     cs.annotation_space = 0.0;
+    cs.trim_start = false;
+    cs.trim_end = false;
     cs.available = LogicalSize {
         inline: wi,
         block: 0.0,
@@ -4468,7 +4503,7 @@ fn measure_auto_row_heights(
             .is_some();
         // A percentage edge resolves against the column width, so the row still needs it.
         let pct_edges = has_percentage_edges(s);
-        if explicit_block && !aligned && !pct_edges {
+        if explicit_block && !aligned && !pct_edges && !has_block_limits(s) {
             continue;
         }
         let ratio = crate::fc::replaced_oof::effective_ratio(s, boxes.meta_of(node))
@@ -4476,6 +4511,10 @@ fn measure_auto_row_heights(
         let ratio = ratio.filter(|_| !replaced);
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
         let ai = item.own_col.as_ref().map_or(ai, |column| column.width(ai));
+        let limited = ctx
+            .has_keyword_limits(item.id, s)
+            .then(|| ctx.with_inline_limits(item.id, s, &area_space(space, mode, dir, (ai, 0.0))));
+        let s = limited.as_deref().unwrap_or(s);
         let m = logical_margins(s.margin, Some(ai), mode, dir);
         let auto_inline = axis_value(s, mode, Axis::Columns).is_auto();
         let stretched_fixed = rows_are_fixed(item, rows)
@@ -4502,6 +4541,8 @@ fn measure_auto_row_heights(
             && ratio.is_none()
             && !aligned
             && space.annotation_space == 0.0
+            && !space.trim_start
+            && !space.trim_end
             && !replaced
             && !known_reject;
         // The limit leaves items without a height. A trial that may stay has to come out as in
@@ -4532,8 +4573,8 @@ fn measure_auto_row_heights(
                 ignore_preferred_inline: false,
                 ..space.clone()
             };
-            let size =
-                crate::fc::replaced_oof::resolve_replaced_size(s, boxes.meta_of(node), &area);
+            let meta = crate::fc::replaced_oof::metadata_in(ctx, item.id, &area);
+            let size = crate::fc::replaced_oof::resolve_replaced_size(s, &meta, &area);
             (size.to_logical(mode).block, None, None, None)
         } else {
             if sub_col {
@@ -4673,6 +4714,17 @@ fn measure_auto_row_heights(
     }
 }
 
+/// Constraints that measure an item in its grid area, for limits that name the size of its content.
+fn area_space(
+    space: &ConstraintSpace,
+    mode: WritingMode,
+    dir: Direction,
+    (inline, block): (f32, f32),
+) -> ConstraintSpace {
+    let size = LogicalSize { inline, block }.to_physical(mode);
+    ConstraintSpace::for_viewport(size.width, size.height, mode, dir, space.quirks_mode)
+}
+
 fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<Laid> {
     let ItemLayoutInput {
         item: i,
@@ -4703,6 +4755,17 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         area.size.block - margin_extra_b[0] - margin_extra_b[1],
     );
     let (si, sb) = (area.origin.inline, area.origin.block);
+    // The tracks that a subgrid takes over also decide the size of its content.
+    let is_subgrid = is_subgrid_in(s, Axis::Columns) || is_subgrid_in(s, Axis::Rows);
+    let limited = (!is_subgrid && ctx.has_keyword_limits(i.id, s)).then(|| {
+        let space = area_space(parent, mode, dir, (ai, ab));
+        let mut own = ctx.with_inline_limits(i.id, s, &space);
+        if s.writing_mode.is_vertical() == mode.is_vertical() {
+            ctx.set_block_limits(i.id, &mut own, &space);
+        }
+        own
+    });
+    let s = limited.as_deref().unwrap_or(s);
     let natural_b = i.contribution.natural_b.unwrap_or(i.contribution.max_b);
     let basis = Some(ai);
     let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
@@ -5014,7 +5077,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let has_other_edges = i.extra_b != 0.0 || margin_extra_b != [0.0, 0.0];
     let is_subgrid = sub_c.is_some() || sub_r.is_some();
     let keeps_height = auto_b
-        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0)
+        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0 || parent.trim_start || parent.trim_end)
         && i.tried.is_some_and(|tried| {
             (tried.area_inline, tried.inline) == (ai, wi)
                 && (!stretched_block
@@ -5025,6 +5088,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let mut cs = parent.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
+    cs.trim_start = false;
+    cs.trim_end = false;
     if orthogonal {
         cs.available = LogicalSize {
             inline: hb,
@@ -5289,7 +5354,8 @@ fn collapse_auto_fit_names(names: &mut Vec<Vec<String>>, keep: &[bool]) {
 
 pub(crate) fn fit_content_inline(i: &Item, inset: f32, margins: [f32; 2], available: f32) -> f32 {
     let min_i = (i.contribution.min_i - inset - margins[0] - margins[1]).max(0.0);
-    let max_i = (i.contribution.max_i - inset - margins[0] - margins[1]).max(0.0);
+    let outer = i.contribution.widest_i.unwrap_or(i.contribution.max_i);
+    let max_i = (outer - inset - margins[0] - margins[1]).max(0.0);
     max_i.min(available.max(min_i))
 }
 pub(crate) fn auto_count(a: Option<f32>, b: Option<f32>) -> usize {
@@ -6056,8 +6122,8 @@ fn oof_child_size(
             style.direction,
             false,
         );
-        let size =
-            crate::fc::replaced_oof::resolve_replaced_size(style, ctx.boxes.meta(id), &space);
+        let meta = crate::fc::replaced_oof::metadata_in(ctx, id, &space);
+        let size = crate::fc::replaced_oof::resolve_replaced_size(style, &meta, &space);
         let logical = size.to_logical(mode);
         return (Some(logical.inline), Some(logical.block));
     }

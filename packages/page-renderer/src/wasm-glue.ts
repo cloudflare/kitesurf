@@ -34,6 +34,7 @@ export declare class SceneRasterizer {
     marginRight: number,
     marginBottom: number,
     marginLeft: number,
+    laterPages?: Uint32Array,
   ): StreamingPdf;
   appendPdfPage(pdf: StreamingPdf, scene: Uint8Array): boolean;
   finishPdf(pdf: StreamingPdf): Uint8Array;

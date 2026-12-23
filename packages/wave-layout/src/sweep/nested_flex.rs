@@ -185,6 +185,7 @@ pub(in crate::sweep) fn config<'a>(
             style.row_gap.resolve(container.block.unwrap_or(0.0))
         },
         is_grown: false,
+        max_block: f32::INFINITY,
     }
 }
 

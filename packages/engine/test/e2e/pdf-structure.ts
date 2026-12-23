@@ -41,6 +41,36 @@ function decodeHexes(font: Map<number, string>, hexes: string[], width: number):
   return run;
 }
 
+const ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" };
+
+/** The strings of a `TJ` array as hex: `<…>` as it is, `(…)` with its escapes decoded. */
+function shownHexes(array: string): string[] {
+  const hexes: string[] = [];
+  for (let i = 0; i < array.length; i++) {
+    if (array[i] === "<") {
+      const end = array.indexOf(">", i);
+      hexes.push(array.slice(i + 1, end));
+      i = end;
+    }
+    if (array[i] !== "(") continue;
+    let bytes = "";
+    for (let depth = 1; ++i < array.length;) {
+      let char = array[i] ?? "";
+      if (char === "(") depth++;
+      else if (char === ")" && --depth === 0) break;
+      else if (char === "\\") {
+        const octal = array.slice(i + 1).match(/^[0-7]{1,3}/)?.[0];
+        const escaped = array[i + 1] ?? "";
+        char = octal ? String.fromCharCode(parseInt(octal, 8)) : (ESCAPES[escaped] ?? escaped);
+        i += octal?.length ?? 1;
+      }
+      bytes += char;
+    }
+    hexes.push(Buffer.from(bytes, "latin1").toString("hex"));
+  }
+  return hexes;
+}
+
 export function pdfPages(bytes: Uint8Array): PdfPage[] {
   const raw = Buffer.from(bytes).toString("latin1");
   const objs = new Map<number, string>();
@@ -162,10 +192,7 @@ export function pdfPages(bytes: Uint8Array): PdfPage[] {
         let run = g[21] ?? "";
         if (font && (g[19] !== undefined || g[20] !== undefined)) {
           const width = Math.max(...[...font.keys()].map((k) => (k > 255 ? 4 : 2)), 2);
-          const hexes =
-            g[19] !== undefined
-              ? [g[19]]
-              : [...(g[20] ?? "").matchAll(/<([0-9a-fA-F]*)>/g)].map((x) => x[1] ?? "");
+          const hexes = g[19] !== undefined ? [g[19]] : shownHexes(g[20] ?? "");
           run = decodeHexes(font, hexes, width);
         }
         if (run.trim() && !firstText) {

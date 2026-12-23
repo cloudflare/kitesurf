@@ -73,11 +73,11 @@ fn date_and_time_controls_size_from_the_font_size() {
     }
     let dom = laid_out_with_kssans(&html);
     for (kind, small, large) in [
-        ("date", 124.33, 179.0),
-        ("time", 77.0, 104.0),
-        ("week", 146.33, 213.0),
-        ("month", 154.33, 225.0),
-        ("datetime-local", 184.33, 267.0),
+        ("date", 125.33, 181.0),
+        ("time", 72.0, 96.0),
+        ("week", 132.33, 192.0),
+        ("month", 145.33, 211.0),
+        ("datetime-local", 171.33, 247.0),
     ] {
         let text_small = rect(&dom, "#text-small");
         let control_small = rect(&dom, &format!("#{kind}-small"));

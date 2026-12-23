@@ -817,6 +817,7 @@ pub fn line_break_opportunities_configured(
                 .is_some_and(is_mandatory_line_break);
             out.push(BreakOpportunity::new(saturating_u32(offset), mandatory));
         }
+        merge_breaks(out, breaks_after_hebrew_hyphens(text, segmenter));
     }
     let breaks_anywhere = cfg.word_break == WordBreak::BreakAll
         || cfg.line_break == LineBreakStrictnessMode::Anywhere;
@@ -830,6 +831,64 @@ pub fn line_break_opportunities_configured(
             item.soft_hyphen = is_soft_hyphen_boundary(text, item.byte_offset as usize);
         }
     }
+}
+
+/// The segmenter never breaks after a hyphen or a similar character that follows a Hebrew letter.
+/// Browsers do: behind a real hyphen in front of another Hebrew letter, and behind the others as
+/// after any letter. This asks the segmenter again with a letter that has no such rule.
+fn breaks_after_hebrew_hyphens(
+    text: &str,
+    segmenter: LineSegmenterBorrowed<'static>,
+) -> Vec<BreakOpportunity> {
+    let mut found = Vec::new();
+    let mut follows_hebrew = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if is_hebrew_letter(ch) {
+            follows_hebrew = true;
+            continue;
+        }
+        if is_hebrew_mark(ch) {
+            continue;
+        }
+        let is_candidate = follows_hebrew && ch != ' ' && !ch.is_alphanumeric();
+        follows_hebrew = false;
+        let Some(&(offset, next)) = chars.peek() else {
+            break;
+        };
+        if !is_candidate
+            || next.is_whitespace()
+            || is_mandatory_line_break(ch)
+            || (is_plain_hyphen(ch) && !is_hebrew_letter(next))
+        {
+            continue;
+        }
+        let around: String = ['\u{0436}', ch, next].into_iter().collect();
+        let after = '\u{0436}'.len_utf8() + ch.len_utf8();
+        if segmenter.segment_str(&around).any(|at| at == after) {
+            found.push(BreakOpportunity::new(saturating_u32(offset), false));
+        }
+    }
+    found
+}
+
+fn is_hebrew_letter(ch: char) -> bool {
+    matches!(ch, '\u{05D0}'..='\u{05F2}' | '\u{FB1D}' | '\u{FB1F}'..='\u{FB28}' | '\u{FB2A}'..='\u{FB4F}')
+}
+
+/// Vowel points and accents, which belong to the letter in front of them.
+fn is_hebrew_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}'..='\u{05C2}' | '\u{05C4}'..='\u{05C5}' | '\u{05C7}'
+    )
+}
+
+fn is_plain_hyphen(ch: char) -> bool {
+    matches!(
+        ch,
+        '-' | '\u{058A}' | '\u{05BE}' | '\u{2010}' | '\u{2012}' | '\u{2013}'
+    )
 }
 
 fn is_soft_hyphen_boundary(text: &str, offset: usize) -> bool {
@@ -2191,6 +2250,35 @@ mod tests {
             vec![br(5, false), br(8, false)]
         );
         assert_eq!(line_break_opportunities("a|b/c!d}e+f"), Vec::new());
+    }
+
+    #[test]
+    fn hyphens_after_hebrew_letters_break_like_in_browsers() {
+        let breaks_after_sign = |sign: char, next: &str| {
+            let text = format!("\u{05D0}\u{05D1}{sign}{next}");
+            let at = super::saturating_u32(4 + sign.len_utf8());
+            line_break_opportunities(&text)
+                .iter()
+                .any(|item| item.byte_offset == at)
+        };
+        for sign in ['-', '\u{05BE}', '\u{2010}', '\u{2013}'] {
+            assert!(breaks_after_sign(sign, "\u{05D3}\u{05D4}"), "{sign:?}");
+            assert!(!breaks_after_sign(sign, "12"), "{sign:?}");
+            assert!(!breaks_after_sign(sign, "\u{0436}\u{0436}"), "{sign:?}");
+        }
+        for sign in ['\u{00AD}', '\u{2003}'] {
+            for next in ["\u{05D3}\u{05D4}", "ab", "12", "\u{0436}\u{0436}"] {
+                assert!(breaks_after_sign(sign, next), "{sign:?} {next}");
+            }
+        }
+        assert!(!breaks_after_sign('/', "\u{05D3}\u{05D4}"));
+        assert!(!breaks_after_sign('.', "\u{05D3}\u{05D4}"));
+        let marked = line_break_opportunities("\u{05D0}\u{05BC}-\u{05D3}");
+        assert_eq!(marked, vec![br(5, false)]);
+        let soft = line_break_opportunities("\u{05D0}\u{00AD}\u{05D3}");
+        assert!(soft
+            .iter()
+            .any(|item| item.byte_offset == 4 && item.soft_hyphen));
     }
 
     #[test]

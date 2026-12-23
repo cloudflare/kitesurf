@@ -22,7 +22,9 @@ use wave_dom::{Document, NodeId};
 
 mod align;
 mod order;
+mod text_size;
 
+pub(super) use align::{align_static, static_share};
 pub(crate) use order::{attach_in_tree_order, PlacedOof};
 
 const DEFAULT_REPLACED_WIDTH: f32 = 300.0;
@@ -183,14 +185,48 @@ pub(crate) fn marker_image_metadata(
     }
 }
 
+/// The metadata of a box with the natural size that a control gets from its text.
+pub(crate) fn metadata_in(
+    ctx: &mut LayoutCtx<'_>,
+    id: BoxId,
+    space: &ConstraintSpace,
+) -> BoxMetadata {
+    let boxes = ctx.boxes;
+    match boxes.get(id) {
+        Some(node) => control_metadata(ctx, node, space),
+        None => *boxes.meta(id),
+    }
+}
+
 pub(crate) fn control_metadata(
     ctx: &mut LayoutCtx<'_>,
     node: &crate::box_tree::BoxNode,
+    space: &ConstraintSpace,
 ) -> BoxMetadata {
     let base = *ctx.boxes.meta_of(node);
     let style = ctx.boxes.style_by_id(node.style_id);
     let marker = node.is_marker_image();
-    control_metadata_of(ctx.doc, node.node_id, style, base, marker, ctx.text)
+    let meta = control_metadata_of(ctx.doc, node.node_id, style, base, marker, ctx.text);
+    let (Some(doc), Some(id)) = (ctx.doc, node.node_id) else {
+        return meta;
+    };
+    if marker || !base.is_form_control || !sizes_itself_by_text(doc, id) {
+        return meta;
+    }
+    let Some(size) = text_size::field_size(ctx, doc, id, style, space) else {
+        return meta;
+    };
+    BoxMetadata {
+        natural_width: Some(size.width),
+        natural_height: Some(size.height),
+        ..base
+    }
+}
+
+/// Whether a field is as big as its text. A date or time input has a fixed text instead.
+pub(crate) fn sizes_itself_by_text(doc: &Document, id: NodeId) -> bool {
+    let kind = doc.attr(id, &markup5ever::local_name!("type"));
+    !kind.is_some_and(text_size::is_date_or_time) && text_size::is_sized_by_text(doc, id)
 }
 
 /// The metadata of a replaced box after what its control type changes, from the DOM and its
@@ -237,17 +273,25 @@ pub(crate) fn control_metadata_of(
                 height = ascent + descent + 2.0;
             }
         }
-        meta.natural_width = Some(width.ceil());
+        // The sum of the advances can be a little more than a whole number, which is no more room.
+        const SLACK: f32 = 1.0 / 256.0;
+        meta.natural_width = Some((width - SLACK).ceil());
         meta.natural_height = Some(height);
         meta.aspect_ratio = None;
         return meta;
     }
-    if !doc.element(id).is_some_and(|el| &*el.local_name == "input") {
-        return meta;
-    }
+    let is_input = doc.element(id).is_some_and(|el| &*el.local_name == "input");
     let kind = doc
         .attr(id, &markup5ever::local_name!("type"))
+        .filter(|_| is_input)
         .unwrap_or("");
+    if let Some(width) = text_size::date_time_width(text, style, kind) {
+        meta.natural_width = Some(width);
+        return meta;
+    }
+    if !is_input {
+        return meta;
+    }
     let label = if kind.eq_ignore_ascii_case("image") {
         match doc.attr(id, &markup5ever::local_name!("alt")) {
             Some(alt) if alt.is_empty() => {
@@ -327,7 +371,7 @@ pub fn measure_replaced(
         return IntrinsicSizes::default();
     };
     let style = ctx.boxes.style_by_id(node.style_id);
-    let meta = control_metadata(ctx, node);
+    let meta = control_metadata(ctx, node, space);
     measure_replaced_of(style, &meta, space)
 }
 
@@ -466,7 +510,7 @@ pub fn layout_replaced(
     let (style, space) = content_sized
         .as_deref()
         .map_or((style, space), |own| (&own.0, &own.1));
-    let meta = &control_metadata(ctx, node);
+    let meta = &control_metadata(ctx, node, space);
     let size = if space.used_inline.is_some() || space.used_block.is_some() {
         used_replaced_size(style, meta, space)
     } else {
@@ -655,6 +699,10 @@ pub(crate) fn place_oof_candidates(
             style,
         );
         let mode = style.writing_mode;
+        let limited = ctx
+            .has_keyword_limits(candidate.box_id, style)
+            .then(|| positioned_limits(ctx, candidate.box_id, style, (cb_w, cb_h)));
+        let style = limited.as_deref().unwrap_or(style);
         let basis = Some(if mode.is_vertical() { cb_h } else { cb_w });
         let padding = resolved_padding(style, basis);
         let border = resolved_border(style);
@@ -719,10 +767,15 @@ pub(crate) fn place_oof_candidates(
         let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
             .unwrap_or(f32::INFINITY)
             .max(min_w);
-        let min_h = resolve_size(style.min_height, Some(cb_h), extra_h, style.box_sizing)
-            .unwrap_or(0.0)
-            .max(0.0);
-        let max_h = resolve_size(style.max_height, Some(cb_h), extra_h, style.box_sizing)
+        let limit_h = |value: LengthPctAuto| {
+            if value == LengthPctAuto::Stretch {
+                let insets = v_insets.map(|inset| inset.or(Some(0.0)));
+                return stretch_content(cb_h, insets, margin[0], margin[2], extra_h);
+            }
+            resolve_size(value, Some(cb_h), extra_h, style.box_sizing)
+        };
+        let min_h = limit_h(style.min_height).unwrap_or(0.0).max(0.0);
+        let max_h = limit_h(style.max_height)
             .unwrap_or(f32::INFINITY)
             .max(min_h);
         let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing)
@@ -764,10 +817,9 @@ pub(crate) fn place_oof_candidates(
             content_h = Some((size.height - extra_h).max(0.0));
         }
         let can_stretch = |align: Option<align::Alignment>, own: AlignValue, horizontal: bool| {
-            !is_table
-                && align.is_none()
+            align.is_none()
                 && anchors.stretches(horizontal)
-                && (!is_replaced || own == AlignValue::Stretch)
+                && (!(is_table || is_replaced) || own == AlignValue::Stretch)
         };
         let (own_h, own_v) = if cb_mode.is_vertical() {
             (style.align_self, style.justify_self)
@@ -906,6 +958,14 @@ pub(crate) fn place_oof_candidates(
                     });
                 }
             }
+        }
+        // The box does not know its insets, so its height within such a limit is settled here.
+        let has_stretch_limit =
+            [style.min_height, style.max_height].contains(&LengthPctAuto::Stretch);
+        if has_stretch_limit && content_h.is_none() && !mode.is_vertical() && !is_table {
+            let space = child_constraint_space(cb, style, content_w, None, false);
+            let natural = ctx.content_height(candidate.box_id, style, &space) - extra_h;
+            content_h = Some(natural.max(0.0).clamp(eff_min_h, eff_max_h));
         }
         let border_w = content_w.map(|w| (w + extra_w).max(0.0));
         let border_h = content_h.map(|h| (h + extra_h).max(0.0));
@@ -1878,6 +1938,34 @@ fn apply_replaced_constraints(
         (false, false, _, true) => from_height(min_h),
         _ => clamped,
     }
+}
+
+/// The style of a positioned box with lengths for the limits that name the size of its content,
+/// which is laid out in the room between its insets.
+#[inline(never)]
+fn positioned_limits(
+    ctx: &mut LayoutCtx<'_>,
+    box_id: BoxId,
+    style: &BoxStyle,
+    (cb_w, cb_h): (f32, f32),
+) -> Box<BoxStyle> {
+    let mode = style.writing_mode;
+    let mut space = ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
+    let [top, right, bottom, left] = style.inset;
+    let (start, end) = if mode.is_vertical() {
+        (top, bottom)
+    } else {
+        (left, right)
+    };
+    let cb_inline = space.available.inline;
+    let insets = [start, end].map(|inset| resolve_length(inset, Some(cb_inline)));
+    let room = room_between(cb_inline, insets);
+    space.available.inline = room;
+    space.fixed_inline = Some(room);
+    let mut own = ctx.with_inline_limits(box_id, style, &space);
+    space.pct_inline = Some(room);
+    ctx.set_block_limits(box_id, &mut own, &space);
+    own
 }
 
 pub(super) fn shrink_inline_size(

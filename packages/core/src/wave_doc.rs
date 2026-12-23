@@ -83,7 +83,7 @@ pub enum CoreImageData {
 }
 
 impl CoreImageData {
-    fn natural_size(&self) -> NaturalSize {
+    pub(crate) fn natural_size(&self) -> NaturalSize {
         match self {
             Self::Raster { width, height, .. } => NaturalSize {
                 width: Some(*width as f32),
@@ -1060,7 +1060,9 @@ impl WaveDoc {
                 })
                 .max()
                 .unwrap_or(PseudoChange::None);
-            if pseudo == PseudoChange::Layout {
+            // The button in a file input and the icon of a select have no stored style that could
+            // tell what changed, and the size of the control follows from them.
+            if pseudo == PseudoChange::Layout || self.dom.has_unstored_part(id) {
                 changed_nodes.push(id);
                 self.dom.mark_layout_dirty(id);
                 layout_style_changed = true;
@@ -3284,6 +3286,33 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
     ) {
+        self.paint_with(scene, clip, omit_bg, false);
+    }
+
+    /// Paint what the viewport shows in `clip` to the same place of `scene`, and nothing around it.
+    pub(crate) fn paint_page_part(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+        use anyrender::PaintScene as _;
+
+        let (left, top) = (f64::from(clip.x), f64::from(clip.y));
+        let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
+        let shape = kurbo::Rect::new(left, top, right, bottom);
+        scene.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &shape);
+        self.paint_page(scene, clip);
+        scene.pop_layer();
+    }
+
+    /// Paint a page that shows only the rows in `clip`, without the lines just outside them.
+    pub(crate) fn paint_page(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+        self.paint_with(scene, clip, true, true);
+    }
+
+    fn paint_with(
+        &mut self,
+        scene: &mut RecordingScene,
+        clip: PhysicalRect,
+        omit_bg: bool,
+        is_page_part: bool,
+    ) {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
         let viewport = self.dom.viewport();
         let view = self.layout.view();
@@ -3300,7 +3329,11 @@ impl WaveDoc {
         builder.set_omit_background(omit_bg);
         {
             let provider = WaveResourceProvider { doc: self };
-            let mut sink = WaveRecordingSink::for_frame(scene, self, clip);
+            let mut sink = if is_page_part {
+                WaveRecordingSink::for_page_part(scene, self, clip)
+            } else {
+                WaveRecordingSink::for_frame(scene, self, clip)
+            };
             builder.paint_document_with_resources(
                 &self.dom,
                 self.layout.fragments(),

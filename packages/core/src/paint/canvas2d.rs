@@ -36,6 +36,7 @@ use vello_cpu::{
     filter_effects::{EdgeMode, Filter, FilterPrimitive},
 };
 
+use crate::paint::canvas_svg::{SvgKey, SvgSource, SvgView};
 use crate::paint::screenshot::encode_png;
 use crate::resources::fonts::with_wave_font_registry;
 use wave_text::bidi_segment::{
@@ -71,19 +72,29 @@ const MAX_SHADOW_LAYER_PIXELS: f64 = (MAX_CANVAS_DIM as f64) * (MAX_CANVAS_DIM a
 /// buffer, so a frame stacking many shadows must not multiply the memory.
 const MAX_SHADOW_LAYERS_PER_FLUSH: u32 = 64;
 
+/// Pixels of SVG images that a frame may hold before they are drawn: one full canvas.
+const MAX_SVG_BYTES_PER_FLUSH: usize = (MAX_CANVAS_DIM as usize) * (MAX_CANVAS_DIM as usize) * 4;
+
 /// Dashes a stroke hit test may expand before it falls back to a solid pen.
 const MAX_STROKE_DASHES: f64 = 50_000.0;
 
 /// An `<img>`'s bytes, shared with the document. They are straight RGBA when they fill `width`
 /// by `height`, and the encoded file otherwise.
 #[derive(Clone)]
-pub struct ResolvedImage {
+pub struct RasterImage {
     pub width: u32,
     pub height: u32,
     pub bytes: Arc<Vec<u8>>,
 }
 
-impl ResolvedImage {
+/// What an `<img>` gives to a canvas.
+#[derive(Clone)]
+pub enum ResolvedImage {
+    Raster(RasterImage),
+    Svg(SvgSource),
+}
+
+impl RasterImage {
     fn decode(&self) -> Option<Pixmap> {
         let rgba_len = (self.width as usize)
             .checked_mul(self.height as usize)
@@ -272,6 +283,8 @@ struct CanvasSurface {
     /// Shadow layers queued since the last flush, bounded by
     /// `MAX_SHADOW_LAYERS_PER_FLUSH`.
     shadow_layers: u32,
+    /// Bytes of the SVG pixmaps that the scene holds, bounded by `MAX_SVG_BYTES_PER_FLUSH`.
+    svg_bytes: usize,
 }
 
 impl CanvasSurface {
@@ -296,6 +309,7 @@ impl CanvasSurface {
             verbatim_plane: None,
             materialize_count: 0,
             shadow_layers: 0,
+            svg_bytes: 0,
         }
     }
 
@@ -551,6 +565,7 @@ impl CanvasSurface {
         self.op_count = 0;
         self.reset_pending = true;
         self.shadow_layers = 0;
+        self.svg_bytes = 0;
         self.rctx.set_transform(Affine::IDENTITY);
         for clip in &self.clips {
             self.rctx.set_fill_rule(clip.rule);
@@ -586,7 +601,7 @@ impl CanvasSurface {
     }
 
     fn maybe_flatten(&mut self) {
-        if self.op_count < FLATTEN_OP_BUDGET {
+        if self.op_count < FLATTEN_OP_BUDGET && self.svg_bytes <= MAX_SVG_BYTES_PER_FLUSH {
             return;
         }
         let pixmap = Arc::new(self.render_pixmap());
@@ -595,6 +610,7 @@ impl CanvasSurface {
         }
         self.rctx.reset();
         self.op_count = 1;
+        self.svg_bytes = 0;
         self.rctx.set_transform(Affine::IDENTITY);
         self.rctx.set_fill_rule(Fill::NonZero);
         self.rctx
@@ -780,59 +796,82 @@ impl CanvasSurface {
             iw / src.width().max(1) as f64,
             ih / src.height().max(1) as f64,
         );
-        // The 3-, 5- and 9-argument forms serialize as 2, 4 and 8 numbers, so
-        // an explicit negative source or destination rectangle keeps its sign
-        // instead of colliding with an omitted-rectangle sentinel.
-        let (sx, sy, sw, sh, dx, dy, dw, dh) = match a {
-            [dx, dy] => (0.0, 0.0, iw, ih, *dx, *dy, iw, ih),
-            [dx, dy, dw, dh] => (0.0, 0.0, iw, ih, *dx, *dy, *dw, *dh),
-            [sx, sy, sw, sh, dx, dy, dw, dh, ..] => (*sx, *sy, *sw, *sh, *dx, *dy, *dw, *dh),
-            _ => return,
+        let Some((rect, placement)) = place_image(source_size, a) else {
+            return;
         };
-        if !(sx.is_finite()
-            && sy.is_finite()
-            && sw.is_finite()
-            && sh.is_finite()
-            && dx.is_finite()
-            && dy.is_finite()
-            && dw.is_finite()
-            && dh.is_finite())
-        {
-            return;
-        }
-        if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
-            return;
-        }
-        // The source rectangle is clipped to the image and the destination
-        // rectangle is cropped proportionally (HTML Canvas 2D drawImage).
-        let sx0 = sx.min(sx + sw);
-        let sy0 = sy.min(sy + sh);
-        let sx1 = sx.max(sx + sw);
-        let sy1 = sy.max(sy + sh);
-        let cx0 = sx0.max(0.0);
-        let cy0 = sy0.max(0.0);
-        let cx1 = sx1.min(iw);
-        let cy1 = sy1.min(ih);
-        if cx1 <= cx0 || cy1 <= cy0 {
-            return;
-        }
-        let scale_x = dw / sw;
-        let scale_y = dh / sh;
-        if !scale_x.is_finite() || !scale_y.is_finite() {
-            return;
-        }
-        // Destination-space corners of the clipped source region. The scale
-        // keeps its sign so negative source/destination extents mirror the image.
-        let d0x = dx + (cx0 - sx) * scale_x;
-        let d0y = dy + (cy0 - sy) * scale_y;
-        let d1x = dx + (cx1 - sx) * scale_x;
-        let d1y = dy + (cy1 - sy) * scale_y;
-        let rect = Rect::new(d0x.min(d1x), d0y.min(d1y), d0x.max(d1x), d0y.max(d1y));
         let quality = if self.state.smoothing {
             ImageQuality::Medium
         } else {
             ImageQuality::Low
         };
+        self.paint_image(src, rect, placement * pixmap_to_source, quality);
+    }
+
+    /// Draw an SVG with one pixel of its own for each pixel of the canvas that it covers.
+    fn draw_svg(&mut self, cache: &mut ImageCache, source: &SvgSource, a: &[f64]) {
+        let canvas = (f64::from(self.width), f64::from(self.height));
+        let size = source.size(canvas);
+        let Some((rect, placement)) = place_image(size, a) else {
+            return;
+        };
+        let ctm = self.ctm();
+        let determinant = ctm.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return;
+        }
+        let reach = self.shadow_reach();
+        let visible = Rect::new(0.0, 0.0, canvas.0, canvas.1).inflate(reach, reach);
+        let mut area = ctm.transform_rect_bbox(rect).intersect(visible).expand();
+        if !(area.width() > 0.0 && area.height() > 0.0) {
+            // An image that is off the canvas still erases with some blend modes.
+            area = Rect::new(0.0, 0.0, 1.0, 1.0);
+        }
+        let limit = f64::from(MAX_CANVAS_DIM);
+        let scale = (limit / area.width()).min(limit / area.height()).min(1.0);
+        let pixels = |length: f64| (length * scale).ceil().clamp(1.0, limit) as u32;
+        let view = SvgView {
+            size,
+            transform: Affine::scale(scale)
+                * Affine::translate((-area.x0, -area.y0))
+                * ctm
+                * placement,
+            width: pixels(area.width()),
+            height: pixels(area.height()),
+        };
+        let Some((pixmap, is_new)) = cache.svg_pixmap(source, &view) else {
+            return;
+        };
+        if is_new {
+            self.svg_bytes += pixmap.data_as_u8_slice().len();
+        }
+        let quality = if scale < 1.0 {
+            ImageQuality::Medium
+        } else {
+            ImageQuality::Low
+        };
+        let to_user =
+            ctm.inverse() * Affine::translate((area.x0, area.y0)) * Affine::scale(scale.recip());
+        self.paint_image(pixmap, rect, to_user, quality);
+    }
+
+    /// How far a shadow can take pixels from where the shape is.
+    fn shadow_reach(&self) -> f64 {
+        let state = &self.state;
+        if state.shadow_color.components[3] <= 0.0 {
+            return 0.0;
+        }
+        let offset = state.shadow_offset_x.abs().max(state.shadow_offset_y.abs());
+        (offset + state.shadow_blur * 1.5).min(MAX_SHADOW_OFFSET + MAX_SHADOW_SIGMA * 3.0)
+    }
+
+    /// Fill `rect` with `src`, whose pixels `paint_tf` maps to user space.
+    fn paint_image(
+        &mut self,
+        src: Arc<Pixmap>,
+        rect: Rect,
+        paint_tf: Affine,
+        quality: ImageQuality,
+    ) {
         self.rctx.set_transform(self.ctm());
         self.rctx.set_fill_rule(Fill::NonZero);
         let layered = self.begin_unbounded_blend();
@@ -846,10 +885,6 @@ impl CanvasSurface {
                 alpha: self.state.global_alpha.clamp(0.0, 1.0),
             },
         }));
-        let paint_tf = Affine::translate((dx, dy))
-            * Affine::scale_non_uniform(scale_x, scale_y)
-            * Affine::translate((-sx, -sy))
-            * pixmap_to_source;
         self.rctx.set_paint_transform(paint_tf);
         self.rctx.fill_rect(&rect);
         if shadowed {
@@ -1408,11 +1443,12 @@ const MAX_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 struct ImageCache {
     pixmaps: HashMap<usize, (Weak<Vec<u8>>, Weak<Pixmap>)>,
+    svgs: HashMap<SvgKey, (Weak<usvg::Tree>, Weak<Pixmap>)>,
     recent: VecDeque<Arc<Pixmap>>,
 }
 
 impl ImageCache {
-    fn pixmap(&mut self, image: &ResolvedImage) -> Option<Arc<Pixmap>> {
+    fn pixmap(&mut self, image: &RasterImage) -> Option<Arc<Pixmap>> {
         let source = Arc::as_ptr(&image.bytes) as usize;
         let known = self
             .pixmaps
@@ -1429,14 +1465,38 @@ impl ImageCache {
                 pixmap
             }
         };
-        if pixmap.data_as_u8_slice().len() <= MAX_IMAGE_CACHE_BYTES {
-            self.recent.retain(|held| !Arc::ptr_eq(held, &pixmap));
-            self.recent.push_back(pixmap.clone());
-            while self.recent_bytes() > MAX_IMAGE_CACHE_BYTES {
-                self.recent.pop_front();
-            }
-        }
+        self.keep(&pixmap);
         Some(pixmap)
+    }
+
+    /// The pixels of an SVG, and whether they were made for this call.
+    fn svg_pixmap(&mut self, source: &SvgSource, view: &SvgView) -> Option<(Arc<Pixmap>, bool)> {
+        let key = source.key(view);
+        let known = self.svgs.get(&key).and_then(|(_, pixmap)| pixmap.upgrade());
+        let is_new = known.is_none();
+        let pixmap = match known {
+            Some(pixmap) => pixmap,
+            None => {
+                let pixmap = Arc::new(source.rasterize(view)?);
+                self.svgs.retain(|_, (_, pixmap)| pixmap.strong_count() > 0);
+                let entry = (Arc::downgrade(source.tree()), Arc::downgrade(&pixmap));
+                self.svgs.insert(key, entry);
+                pixmap
+            }
+        };
+        self.keep(&pixmap);
+        Some((pixmap, is_new))
+    }
+
+    fn keep(&mut self, pixmap: &Arc<Pixmap>) {
+        if pixmap.data_as_u8_slice().len() > MAX_IMAGE_CACHE_BYTES {
+            return;
+        }
+        self.recent.retain(|held| !Arc::ptr_eq(held, pixmap));
+        self.recent.push_back(pixmap.clone());
+        while self.recent_bytes() > MAX_IMAGE_CACHE_BYTES {
+            self.recent.pop_front();
+        }
     }
 
     fn recent_bytes(&self) -> usize {
@@ -1776,13 +1836,19 @@ impl CanvasRegistry {
                             (self.transparent_pixmap(), (w as f64, h as f64))
                         }
                     },
-                    _ => match self.resolve_image_pixmap(src_id, resolve_image) {
-                        Some(src) => {
-                            let size = pixmap_size(&src);
-                            (src, size)
-                        }
-                        None => return false,
-                    },
+                    _ => {
+                        let src = match resolve_image(src_id) {
+                            Some(ResolvedImage::Svg(svg)) => {
+                                surf.draw_svg(&mut self.image_cache, &svg, a);
+                                return true;
+                            }
+                            Some(ResolvedImage::Raster(image)) => self.image_cache.pixmap(&image),
+                            None => None,
+                        };
+                        let Some(src) = src else { return false };
+                        let size = pixmap_size(&src);
+                        (src, size)
+                    }
                 };
                 surf.draw_image(src, source_size, a);
             }
@@ -1913,7 +1979,10 @@ impl CanvasRegistry {
                         self.snapshot_canvas(src_id)
                             .unwrap_or_else(transparent_pixmap),
                     ),
-                    _ => self.resolve_image_pixmap(src_id, resolve_image),
+                    _ => {
+                        let canvas = (f64::from(surf.width), f64::from(surf.height));
+                        self.image_tile(resolve_image(src_id)?, canvas)
+                    }
                 }?;
                 let repetition = spec
                     .rep
@@ -2125,12 +2194,26 @@ impl CanvasRegistry {
             .unwrap_or(true)
     }
 
-    fn resolve_image_pixmap(
-        &mut self,
-        src_id: u32,
-        resolve_image: &mut dyn FnMut(u32) -> Option<ResolvedImage>,
-    ) -> Option<Arc<Pixmap>> {
-        self.image_cache.pixmap(&resolve_image(src_id)?)
+    /// One tile of a pattern, which an SVG fills at its own size.
+    fn image_tile(&mut self, image: ResolvedImage, canvas: (f64, f64)) -> Option<Arc<Pixmap>> {
+        let svg = match image {
+            ResolvedImage::Raster(image) => return self.image_cache.pixmap(&image),
+            ResolvedImage::Svg(svg) => svg,
+        };
+        let size = svg.size(canvas);
+        let limit = f64::from(MAX_CANVAS_DIM);
+        if !(size.0 > 0.0 && size.1 > 0.0 && size.0 <= limit && size.1 <= limit) {
+            return None;
+        }
+        let view = SvgView {
+            size,
+            transform: Affine::IDENTITY,
+            width: size.0.ceil() as u32,
+            height: size.1.ceil() as u32,
+        };
+        self.image_cache
+            .svg_pixmap(&svg, &view)
+            .map(|(pixmap, _)| pixmap)
     }
 }
 
@@ -2340,6 +2423,55 @@ fn transparent_pixmap() -> Arc<Pixmap> {
         1,
         PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true),
     ))
+}
+
+/// Where `drawImage` with the arguments `a` puts an image of `size`: the rectangle to fill, and
+/// the transform from the image to it.
+fn place_image(size: (f64, f64), a: &[f64]) -> Option<(Rect, Affine)> {
+    let (iw, ih) = size;
+    // The 3-, 5- and 9-argument forms serialize as 2, 4 and 8 numbers, so
+    // an explicit negative source or destination rectangle keeps its sign
+    // instead of colliding with an omitted-rectangle sentinel.
+    let (sx, sy, sw, sh, dx, dy, dw, dh) = match a {
+        [dx, dy] => (0.0, 0.0, iw, ih, *dx, *dy, iw, ih),
+        [dx, dy, dw, dh] => (0.0, 0.0, iw, ih, *dx, *dy, *dw, *dh),
+        [sx, sy, sw, sh, dx, dy, dw, dh, ..] => (*sx, *sy, *sw, *sh, *dx, *dy, *dw, *dh),
+        _ => return None,
+    };
+    if ![sx, sy, sw, sh, dx, dy, dw, dh]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+        return None;
+    }
+    // The source rectangle is clipped to the image and the destination
+    // rectangle is cropped proportionally (HTML Canvas 2D drawImage).
+    let cx0 = sx.min(sx + sw).max(0.0);
+    let cy0 = sy.min(sy + sh).max(0.0);
+    let cx1 = sx.max(sx + sw).min(iw);
+    let cy1 = sy.max(sy + sh).min(ih);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    let scale_x = dw / sw;
+    let scale_y = dh / sh;
+    if !scale_x.is_finite() || !scale_y.is_finite() {
+        return None;
+    }
+    // Destination-space corners of the clipped source region. The scale
+    // keeps its sign so negative source/destination extents mirror the image.
+    let d0x = dx + (cx0 - sx) * scale_x;
+    let d0y = dy + (cy0 - sy) * scale_y;
+    let d1x = dx + (cx1 - sx) * scale_x;
+    let d1y = dy + (cy1 - sy) * scale_y;
+    let rect = Rect::new(d0x.min(d1x), d0y.min(d1y), d0x.max(d1x), d0y.max(d1y));
+    let placement = Affine::translate((dx, dy))
+        * Affine::scale_non_uniform(scale_x, scale_y)
+        * Affine::translate((-sx, -sy));
+    Some((rect, placement))
 }
 
 fn pixmap_size(pixmap: &Pixmap) -> (f64, f64) {
@@ -3591,15 +3723,15 @@ mod image_cache_tests {
 
     const RED: [u8; 4] = [255, 0, 0, 255];
 
-    fn raw(width: u32, height: u32, color: [u8; 4]) -> ResolvedImage {
-        ResolvedImage {
+    fn raw(width: u32, height: u32, color: [u8; 4]) -> RasterImage {
+        RasterImage {
             width,
             height,
             bytes: Arc::new(color.repeat((width * height) as usize)),
         }
     }
 
-    fn encoded(color: [u8; 4]) -> ResolvedImage {
+    fn encoded(color: [u8; 4]) -> RasterImage {
         let mut image = raw(8, 8, color);
         image.bytes = Arc::new(encode_png(&image.bytes, 8, 8).expect("png"));
         image
@@ -3607,10 +3739,11 @@ mod image_cache_tests {
 
     /// The first pixel after a new frame draws `image`. The resize drops what the previous frame
     /// held, so only the cache can carry a pixmap from one call to the next.
-    fn draw(reg: &mut CanvasRegistry, image: &ResolvedImage) -> Vec<u8> {
+    fn draw(reg: &mut CanvasRegistry, image: &RasterImage) -> Vec<u8> {
         let ops = r#"[{"o":"resize","a":[8,8]},
             {"o":"drawImage","s":"img","id":9,"oc":true,"a":[0,0]}]"#;
-        assert_eq!(reg.apply_ops(1, ops, &mut |_| Some(image.clone())), 2);
+        let mut resolve = |_: u32| Some(ResolvedImage::Raster(image.clone()));
+        assert_eq!(reg.apply_ops(1, ops, &mut resolve), 2);
         reg.get_image_data(1, 0, 0, 1, 1)
     }
 

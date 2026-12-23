@@ -13,6 +13,7 @@ use wave_dom::{Document, NodeId};
 use super::flat;
 use super::generated::{GeneratedText, PieceText};
 use crate::box_tree::StyleId;
+use crate::fc::keyword_limits::is_content_size;
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, ClearSide, DisplayMode, FloatSide, LengthPctAuto,
     ListStyleType, OverflowMode, PositionKind,
@@ -362,7 +363,7 @@ fn block_condition(style: &BoxStyle) -> Option<&'static str> {
     ) {
         return Some(display_key(style.display));
     }
-    if let Some(key) = size_key(style) {
+    if let Some(key) = size_key(style).or_else(|| late_key(style)) {
         return Some(key);
     }
     if !matches!(style.justify_self, AlignValue::Auto | AlignValue::Normal) {
@@ -375,6 +376,16 @@ fn block_condition(style: &BoxStyle) -> Option<&'static str> {
         return Some("align-content");
     }
     style_key(style)
+}
+
+/// What the old engine settles after the content is laid out: limits that name the size of the
+/// content, and lines trimmed to their text.
+pub(super) fn late_key(style: &BoxStyle) -> Option<&'static str> {
+    let limits = [style.min_width, style.max_width, style.min_height, style.max_height];
+    if limits.into_iter().any(|limit| is_content_size(limit) || limit == LengthPctAuto::Stretch) {
+        return Some("keyword-limit");
+    }
+    (style.text_box.trim_start() || style.text_box.trim_end()).then_some("text-box-trim")
 }
 
 /// Whether width and height follow from the containing block and the content in the usual way.
@@ -398,6 +409,9 @@ pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
             | DisplayMode::TableCell
     ) {
         return Some(display_key(style.display));
+    }
+    if let Some(key) = late_key(style) {
+        return Some(key);
     }
     if style.is_multicol() {
         return Some("multicol");

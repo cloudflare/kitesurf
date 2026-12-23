@@ -260,6 +260,19 @@ impl ExclusionSpace {
         block_size: f32,
         within: (f32, f32),
     ) -> (f32, f32) {
+        let to = within.1.max(within.0);
+        let (inline_start, inline_end) = self.band_edges(block_start, block_size, within);
+        let start = inline_start.min(to);
+        let end = inline_end.clamp(start, to);
+        (start, end)
+    }
+    /// The edges of that band. The end is before the start where floats of both sides overlap.
+    pub(crate) fn band_edges(
+        &self,
+        block_start: f32,
+        block_size: f32,
+        within: (f32, f32),
+    ) -> (f32, f32) {
         let (from, to) = (within.0, within.1.max(within.0));
         let band_end = block_start + block_size;
         let (mut inline_start, mut inline_end) = (from, to);
@@ -276,9 +289,7 @@ impl ExclusionSpace {
                 (FloatBandSide::Right, Some(axis)) => inline_start = inline_start.max(axis - start),
             }
         }
-        let start = inline_start.min(to);
-        let end = inline_end.clamp(start, to);
-        (start, end)
+        (inline_start, inline_end)
     }
     /// Find the first band of `within` at or below `min_block_start` that fits the box. One that is
     /// too wide for all of `within` goes below every float.
@@ -443,6 +454,9 @@ pub struct ConstraintSpace {
     /// What percentage heights of images and other replaced children of a table cell refer to: the
     /// height that is set on the cell, even when the row makes it taller.
     pub replaced_block: Option<f32>,
+    /// The content of a table cell is measured that has a height to come. Its children that scroll
+    /// and have a percentage height take none until then.
+    pub(crate) empties_scrollers: bool,
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
@@ -450,6 +464,10 @@ pub struct ConstraintSpace {
     pub(crate) content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
+    /// Whether the first line is trimmed for `text-box-trim`.
+    pub trim_start: bool,
+    /// Whether the last line is trimmed for `text-box-trim`.
+    pub trim_end: bool,
     /// Inline offset of the start of the line that contains this box, for tab stops.
     pub tab_origin: f32,
     /// Whether the content before a ruby base lets the base keep its leading space.
@@ -460,6 +478,8 @@ pub struct ConstraintSpace {
     pub ruby_ends_line: bool,
     /// Space that the base of a ruby column takes on a justified line.
     pub ruby_extra: f32,
+    /// Whether a part of that space goes before the first and after the last character.
+    pub ruby_grows: (bool, bool),
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
     pub(crate) subgrid_gaps: Option<std::rc::Rc<SubgridGaps>>,
@@ -504,15 +524,19 @@ impl ConstraintSpace {
             grown_box: None,
             pct_block_from_cell: false,
             replaced_block: None,
+            empties_scrollers: false,
             orthogonal: false,
             ignore_preferred_inline: false,
             content_sized: None,
             annotation_space: 0.0,
+            trim_start: false,
+            trim_end: false,
             tab_origin: 0.0,
             ruby_keeps_space: false,
             ruby_under: None,
             ruby_ends_line: false,
             ruby_extra: 0.0,
+            ruby_grows: (false, false),
             subgrid_cols: None,
             subgrid_rows: None,
             subgrid_gaps: None,
@@ -535,6 +559,7 @@ impl ConstraintSpace {
         } else {
             style.height = LengthPctAuto::Auto;
         }
+        crate::fc::keyword_limits::clear_block_limits(&mut style);
         space.content_sized = None;
         Some(Box::new((style, space)))
     }
@@ -591,16 +616,21 @@ impl ConstraintSpace {
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.pct_block_from_cell);
         hasher.write_option_f32(self.replaced_block);
+        hasher.write_bool(self.empties_scrollers);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_bool(self.content_sized.is_some());
         hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
+        hasher.write_bool(self.trim_start);
+        hasher.write_bool(self.trim_end);
         hasher.write_f32(self.tab_origin);
         hasher.write_bool(self.ruby_keeps_space);
         hasher.write_byte(self.ruby_under.map_or(2, u8::from));
         hasher.write_bool(self.ruby_ends_line);
         hasher.write_f32(self.ruby_extra);
+        hasher.write_bool(self.ruby_grows.0);
+        hasher.write_bool(self.ruby_grows.1);
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
     }

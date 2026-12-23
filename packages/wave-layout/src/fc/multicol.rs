@@ -17,7 +17,7 @@ mod slice;
 mod spanner;
 use slice::{
     continues_after, ColumnCut, choose_cut, collect_breaks, columns_needed_strict, count_splits,
-    fill_strict, sort_breaks, split_fragment, BlockAxis, Breaks,
+    end_with_column, fill_strict, sort_breaks, split_fragment, BlockAxis, Breaks,
 };
 use spanner::{Lifter, Piece, Spanner};
 
@@ -125,6 +125,16 @@ fn balance_height(breaks: &Breaks, count: usize, upper: f32) -> f32 {
     })
 }
 
+/// A balanced multi-column box laid out again because it has other columns in it.
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnTrial {
+    pub(crate) box_id: BoxId,
+    /// The column height that its content is laid out for.
+    pub(crate) height: f32,
+    /// The highest column height that did not hold the content laid out for it.
+    pub(crate) too_low: f32,
+}
+
 /// How columns are arranged in rows (`column-height`, `column-wrap`).
 #[derive(Clone, Copy)]
 struct RowSpec {
@@ -136,8 +146,9 @@ struct RowSpec {
     wraps: bool,
     /// The rows are the columns of an outer multi-column box, which cuts this box between them.
     outer: bool,
-    /// Block size of the outer column this box is in, when it wraps its own rows of columns.
-    outer_block: Option<f32>,
+    /// Block size of the outer columns this box is in and its start in the first one, when it wraps
+    /// its own rows of columns.
+    outer_column: Option<(f32, f32)>,
     /// Whether content that does not fit in the rest of the first outer column may skip it.
     may_restart: bool,
     /// Block size that earlier segments already used in the first row.
@@ -167,7 +178,7 @@ impl RowSpec {
             gap,
             wraps,
             outer: false,
-            outer_block: None,
+            outer_column: None,
             may_restart: false,
             used: 0.0,
             taken: 0.0,
@@ -182,10 +193,30 @@ impl RowSpec {
             gap: 0.0,
             wraps: true,
             outer: true,
-            outer_block: None,
+            outer_column: None,
             may_restart: true,
             used: 0.0,
             taken: 0.0,
+        }
+    }
+
+    /// Where the outer column ends that holds the place `at` of this box.
+    fn outer_end(&self, at: f32) -> f32 {
+        self.outer_column
+            .map_or(f32::INFINITY, |(block, offset)| {
+                (((at + offset + EPS) / block).floor() + 1.0) * block - offset
+            })
+    }
+
+    /// Where the next row starts after one of `height` at `start` of this box. A row that does not
+    /// fit in the rest of the outer column starts at the top of the next one.
+    fn after_row(&self, start: f32, height: f32) -> f32 {
+        let next = start + height + self.gap;
+        let end = self.outer_end(start);
+        if next + self.height.unwrap_or(0.0) > end + EPS {
+            end
+        } else {
+            next
         }
     }
 }
@@ -273,6 +304,8 @@ fn smallest_height(
 /// Columns of one segment, with the row and the column of the row that each one takes.
 struct PlacedColumn {
     start: f32,
+    /// Block size of the edges that come back above the content from `start`.
+    lead: f32,
     row: usize,
     index: usize,
     children: Vec<FragmentId>,
@@ -290,7 +323,7 @@ fn place_segment_columns(
     axis: BlockAxis,
     seg_origin_flow: f32,
     seg_output: f32,
-    end_margin: f32,
+    margin_end: f32,
     inline_size: f32,
     inline_reversed: bool,
     fill: ColumnFill,
@@ -298,6 +331,7 @@ fn place_segment_columns(
     min_height: f32,
     max_height: f32,
     mut rows: RowSpec,
+    trial: Option<ColumnTrial>,
     slice_budget: &mut usize,
 ) -> (RowPlace, u32, Vec<FragmentId>) {
     if remaining.is_empty() {
@@ -306,7 +340,8 @@ fn place_segment_columns(
     let mut breaks = Breaks::default();
     collect_breaks(boxes, tree, &remaining, axis, seg_origin_flow, &mut breaks);
     sort_breaks(&mut breaks);
-    breaks.end_margin = end_margin.max(0.0);
+    // An empty box at the end already sits below the margin before it.
+    breaks.end_margin = (margin_end - seg_origin_flow - breaks.end).max(0.0);
     let set_height = rows.height.or(definite);
     let mut height = choose_column_height(
         &breaks,
@@ -320,6 +355,13 @@ fn place_segment_columns(
         max_height,
         None,
     );
+    // The columns inside may take less room in the height tried now than in a lower one, which
+    // was too low all the same.
+    if let Some(trial) = trial.filter(|_| breaks.holds_columns && !rows.wraps) {
+        if height <= trial.too_low + EPS {
+            height = trial.height;
+        }
+    }
     let mut source_of: FxHashMap<FragmentId, usize> = FxHashMap::default();
     let mut ordered: Vec<(usize, usize, FragmentId)> = Vec::with_capacity(remaining.len());
     let mut next_seq = remaining.len();
@@ -342,7 +384,8 @@ fn place_segment_columns(
     if restarted {
         rows.used = 0.0;
     }
-    let phase = rows.used;
+    // Only the first row can start in the middle of an outer column that is too low for it.
+    let outer_left = |offset: f32| rows.outer_end(rows.taken + offset) - rows.taken - offset;
     let mut places = vec![RowPlace {
         height,
         restarted,
@@ -369,7 +412,15 @@ fn place_segment_columns(
         let row_end = places.last().map_or(0.0, |place| {
             place.offset + if rows.outer { row_height } else { 0.0 }
         });
-        let row_is_full = row_columns == spec.count && left_below(row_end) > EPS;
+        // Content that cannot be cut skips the rest of a first row that is too low for it.
+        let skips_row = rows.outer
+            && rows.may_restart
+            && fill == ColumnFill::Auto
+            && rows.used > 0.0
+            && places.len() == 1
+            && row_columns > 0
+            && fill_strict(&breaks, cursor, height, 1).is_none();
+        let row_is_full = (row_columns == spec.count || skips_row) && left_below(row_end) > EPS;
         if rows.wraps && (column == 0 || row_is_full) {
             let used = if places.len() == 1 { rows.used } else { 0.0 };
             if row_is_full {
@@ -377,18 +428,13 @@ fn place_segment_columns(
                     place.height = if rows.outer {
                         row_height
                     } else if set_height.is_some() {
-                        full_height - used - rows.excess
+                        (full_height - used).min(outer_left(place.offset)) - rows.excess
                     } else {
                         row_used
                     };
                     *place
                 });
-                let offset = last.offset + last.height + rows.gap;
-                let boundary = rows.outer_block.map(|block| {
-                    ((last.offset + phase) / block).floor() * block + block - phase
-                });
-                let row_end = offset + rows.height.unwrap_or(0.0);
-                let offset = boundary.filter(|end| row_end > end + EPS).unwrap_or(offset);
+                let offset = rows.after_row(rows.taken + last.offset, last.height) - rows.taken;
                 places.push(RowPlace {
                     offset,
                     ..RowPlace::default()
@@ -398,7 +444,9 @@ fn place_segment_columns(
             }
             let used = if places.len() == 1 { rows.used } else { 0.0 };
             let offset = places.last().map_or(0.0, |place| place.offset);
-            row_height = (full_height - used).min(left_below(offset));
+            row_height = (full_height - used)
+                .min(left_below(offset))
+                .min(outer_left(offset));
             let upper = row_height.min(breaks.end - cursor).max(0.0);
             let is_set = rows.height.is_some();
             height = row_column_height(&breaks, cursor, spec.count, upper, fill, is_set);
@@ -411,6 +459,19 @@ fn place_segment_columns(
         let column_end = cut.max(cursor + EPS).min(breaks.end);
         let cut = breaks.after_margin(column_end);
         let forced = breaks.is_forced(column_end);
+        let column_top = cursor - breaks.lead(cursor);
+        let column_bottom = column_end + breaks.trail(column_end);
+        let boxes_end = if breaks.ends_content(column_end) {
+            column_bottom
+        } else {
+            column_bottom.max(column_top + height)
+        };
+        let column_cut = ColumnCut {
+            flow: cut,
+            end: boxes_end,
+            forced,
+            lead: breaks.lead(cut),
+        };
         let mut next_remaining = Vec::new();
         let mut placed = Vec::new();
         let mut hit_budget = false;
@@ -441,7 +502,13 @@ fn place_segment_columns(
             }
             let deepest = breaks.overflow.bottom_of(child_id, child_bottom);
             let at_break = forced && continues_after(tree, child_id, child_top, cut, axis);
+            let is_table = boxes
+                .get(child.box_id)
+                .is_some_and(|node| node.kind == BoxKind::Table);
             if (deepest <= cut + EPS && !at_break) || hit_budget {
+                if !hit_budget {
+                    end_with_column(boxes, tree, child_id, child_top, column_cut, axis);
+                }
                 placed.push((child_id, cursor));
                 continue;
             }
@@ -458,11 +525,7 @@ fn place_segment_columns(
                 (&mut breaks.overflow, &mut breaks.made_cuts),
                 child_id,
                 child_top,
-                ColumnCut {
-                    flow: cut,
-                    end: column_end.max(cursor + height),
-                    forced,
-                },
+                column_cut,
                 axis,
             ) {
                 let source = source_of.get(&child_id).copied().unwrap_or(0);
@@ -486,6 +549,7 @@ fn place_segment_columns(
         if !placed.is_empty() {
             columns.push(PlacedColumn {
                 start: column_start,
+                lead: breaks.lead(column_start),
                 row: places.len() - 1,
                 index: if rows.wraps {
                     row_columns
@@ -497,7 +561,7 @@ fn place_segment_columns(
             column_start = cut;
         }
         row_columns += 1;
-        row_used = row_used.max(column_end - cursor);
+        row_used = row_used.max(column_bottom - column_top);
         cursor = cut;
         column += 1;
         if cut >= breaks.end - EPS {
@@ -514,6 +578,7 @@ fn place_segment_columns(
         if breaks_at_end {
             columns.push(PlacedColumn {
                 start: cursor,
+                lead: breaks.lead(cursor),
                 row: places.len().saturating_sub(1),
                 index: if rows.wraps {
                     row_columns
@@ -527,6 +592,7 @@ fn place_segment_columns(
         } else {
             columns.push(PlacedColumn {
                 start: 0.0,
+                lead: 0.0,
                 row: 0,
                 index: 0,
                 children: remaining,
@@ -536,9 +602,9 @@ fn place_segment_columns(
     let mut used_height = 0.0f32;
     let mut column_shifts: Vec<(f32, f32, f32)> = Vec::with_capacity(columns.len());
     for (index, column) in columns.iter().enumerate() {
-        let col_start = column.start;
+        let col_start = column.start - column.lead;
         let next_start = columns.get(index + 1).map_or(breaks.end, |next| next.start);
-        if let Some(bottom) = breaks.last_bottom(col_start, next_start) {
+        if let Some(bottom) = breaks.last_bottom(column.start, next_start) {
             used_height = used_height.max(bottom - col_start);
         }
         let row_offset = places.get(column.row).map_or(0.0, |place| place.offset);
@@ -591,8 +657,11 @@ fn place_segment_columns(
             continue;
         };
         let (_, inline_shift, block_shift) = column_shifts[index];
-        candidate.static_pos.x += inline_shift;
-        candidate.static_pos.y += block_shift;
+        let at = &mut candidate.static_pos;
+        at.x += inline_shift;
+        at.y += block_shift;
+        at.x_center = at.x_center.map(|center| center + inline_shift);
+        at.y_center = at.y_center.map(|center| center + block_shift);
     }
     ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let ordered_ids = ordered.into_iter().map(|(_, _, id)| id).collect();
@@ -705,12 +774,14 @@ pub(crate) fn layout_columns(
     fill: ColumnFill,
     spec: ColumnSpec,
     definite_height: Option<f32>,
-    end_margin: f32,
+    // Where the margin after the last box ends, from the start of the content.
+    margin_end: f32,
     min_height: f32,
     max_height: f32,
     content_origin_x: f32,
     content_origin_y: f32,
     fragmentainer: Option<(f32, f32)>,
+    trial: Option<ColumnTrial>,
 ) -> (f32, u32) {
     let mode = style.writing_mode;
     let dir = style.direction;
@@ -754,8 +825,8 @@ pub(crate) fn layout_columns(
         rows.may_restart = style.break_before != BreakValue::Avoid;
         row_start = -offset;
     }
-    if let Some((block, _)) = fragmentainer.filter(|_| rows.wraps && !rows.outer) {
-        rows.outer_block = Some(block.max(1.0));
+    if let Some((block, offset)) = fragmentainer.filter(|_| rows.wraps && !rows.outer) {
+        rows.outer_column = Some((block.max(1.0), offset));
     }
     let mut output_block = 0.0f32;
     let mut tall_cursor = 0.0f32;
@@ -783,14 +854,17 @@ pub(crate) fn layout_columns(
                     .filter_map(|&id| tree.get(id))
                     .map(|f| axis.flow(f.border_rect) + axis.extent(f.border_rect))
                     .fold(tall_cursor, f32::max);
-                let end_margin = match segments.peek() {
-                    Some(Segment::Spanner(spanner)) => spanner.top - tall_end,
-                    _ => end_margin,
+                let margin_end = match segments.peek() {
+                    Some(Segment::Spanner(spanner)) => spanner.top,
+                    _ => margin_end,
                 };
                 let row_height = rows.height.filter(|_| rows.wraps);
-                if let Some(height) = row_height.filter(|&h| output_block - row_start >= h - EPS) {
-                    output_block = output_block.max(row_start + height + rows.gap);
-                    row_start = output_block;
+                if let Some(height) = row_height {
+                    let height = height.min(rows.outer_end(row_start) - row_start);
+                    if output_block - row_start >= height - EPS {
+                        output_block = output_block.max(rows.after_row(row_start, height));
+                        row_start = output_block;
+                    }
                 }
                 rows.used = if row_height.is_some() {
                     output_block - row_start
@@ -810,7 +884,7 @@ pub(crate) fn layout_columns(
                     axis,
                     tall_cursor,
                     seg_output,
-                    end_margin,
+                    margin_end,
                     inline_size,
                     inline_reversed,
                     fill,
@@ -818,6 +892,7 @@ pub(crate) fn layout_columns(
                     (min_height - taken).max(0.0),
                     (max_height - taken).max(0.0),
                     rows,
+                    trial.filter(|_| is_single),
                     &mut slice_budget,
                 );
                 if last_row.restarted && final_children.is_empty() {
@@ -838,6 +913,16 @@ pub(crate) fn layout_columns(
                 tall_cursor = tall_end;
             }
             Segment::Spanner(spanner) => {
+                // A spanning box that does not fit below the columns of a row starts a new one.
+                let set_row = rows.height.filter(|_| rows.wraps && !rows.outer);
+                if let Some(height) = set_row.filter(|_| output_block > row_start + EPS) {
+                    let height = height.min(rows.outer_end(row_start) - row_start);
+                    let end = output_block + spanner.bottom - spanner.top;
+                    if end > row_start + height + EPS {
+                        output_block = output_block.max(rows.after_row(row_start, height));
+                        row_start = output_block;
+                    }
+                }
                 if let Some(fragment) = tree.get_mut(spanner.id) {
                     let rect = &mut fragment.border_rect;
                     axis.place(rect, output_block + spanner.margin_start);
@@ -860,6 +945,7 @@ pub(crate) fn layout_columns(
         }
     }
     if let Some(height) = rows.height.filter(|_| !rows.outer) {
+        let height = height.min(rows.outer_end(row_start) - row_start);
         output_block = output_block.max(row_start + height - rows.excess);
     }
     tree.set_children(container, &final_children);

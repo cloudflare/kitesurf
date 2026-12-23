@@ -310,6 +310,66 @@ fn a_box_cut_by_a_forced_break_fills_its_column() {
     assert_cut(&page("height:150px"), 100.0, &set, &inner);
 }
 
+fn table_in_columns(content: &str, selectors: &[&str]) -> Vec<(f32, f32, f32, f32)> {
+    let html = format!(
+        "<!DOCTYPE html><style>body{{margin:0;font-size:10px;line-height:20px}}td{{padding:0}}\
+         table{{width:100%}}#m{{columns:2;column-gap:20px;width:320px}}</style>\
+         <div id=m>{content}</div>"
+    );
+    rects(&html, selectors)
+}
+
+#[test]
+fn the_space_around_table_rows_is_not_a_piece_of_its_own() {
+    let first = table_in_columns(
+        "<table id=t><tr id=r><td>a</table>text",
+        &["#m", "#t", "#r"],
+    );
+    assert_rect(first[0], (0.0, 0.0, 320.0, 22.0), "columns");
+    assert_rect(
+        first[1],
+        (0.0, 0.0, 150.0, 22.0),
+        "table in the first column",
+    );
+    assert_rect(first[2], (2.0, 2.0, 146.0, 20.0), "row in the first column");
+
+    let second = table_in_columns(
+        "text<table id=t><tr id=r><td>a</table>",
+        &["#m", "#t", "#r"],
+    );
+    assert_rect(second[0], (0.0, 0.0, 320.0, 22.0), "columns");
+    assert_rect(
+        second[1],
+        (170.0, 0.0, 150.0, 22.0),
+        "table in the second column",
+    );
+    assert_rect(
+        second[2],
+        (172.0, 2.0, 146.0, 20.0),
+        "row in the second column",
+    );
+}
+
+// Negative control: a table still breaks between its rows, without the space at the break.
+#[test]
+fn a_table_breaks_between_its_rows() {
+    let rows = "<table><tr id=a><td>a<tr id=b><td>b<tr id=c><td>c</table>";
+    let found = table_in_columns(rows, &["#m", "#a", "#b", "#c"]);
+    assert_rect(found[0], (0.0, 0.0, 320.0, 42.0), "columns");
+    assert_rect(found[1], (2.0, 2.0, 146.0, 20.0), "first row");
+    assert_rect(found[2], (172.0, 0.0, 146.0, 20.0), "second row");
+    assert_rect(found[3], (172.0, 22.0, 146.0, 20.0), "third row");
+}
+
+// Negative control: a row is no solid box. It breaks between its lines.
+#[test]
+fn a_tall_table_row_breaks_between_its_lines() {
+    let row = "<table><tr id=r><td>a<br>b<br>c<br>d</table>";
+    let found = table_in_columns(row, &["#m", "#r"]);
+    assert_rect(found[0], (0.0, 0.0, 320.0, 42.0), "columns");
+    assert_rect(found[1], (2.0, 0.0, 316.0, 42.0), "both pieces of the row");
+}
+
 #[test]
 fn a_forced_break_at_the_end_of_a_box_splits_it() {
     assert_cut(
@@ -320,6 +380,59 @@ fn a_forced_break_at_the_end_of_a_box_splits_it() {
         &[[0.0, 0.0, 50.0, 100.0], [50.0, 0.0, 50.0, 0.0]],
         &[[50.0, 0.0, 50.0, 0.0]],
     );
+}
+
+#[test]
+fn columns_in_balanced_columns_get_the_height_that_holds_them() {
+    // Lines in the inner columns, content after them, the height of the outer box, and how many
+    // outer columns the inner box is in.
+    for (lines, after, height, pieces) in [
+        (2, "", 20.0, 1),
+        (3, "", 20.0, 2),
+        (4, "", 20.0, 2),
+        (6, "", 40.0, 2),
+        (4, "x", 40.0, 1),
+        (5, "x", 40.0, 2),
+        (6, "x", 60.0, 1),
+        (7, "x", 60.0, 2),
+        (5, "y<br>y", 60.0, 1),
+    ] {
+        let text = vec!["a"; lines].join("<br>");
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0;font-size:10px;line-height:20px}}\
+             #m{{columns:2;column-gap:20px;width:320px}}#n{{columns:2;column-gap:10px}}</style>\
+             <div id=m><div id=n>{text}</div>{after}</div>"
+        );
+        let what = format!("{lines} lines and {after:?}");
+        let dom = DomHandle::new(&html, "https://example.com/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let outer = dom.query_selector("#m").expect("query parses");
+        let inner = dom.query_selector("#n").expect("query parses");
+        let rect = dom.test_get_inline_aware_rect(outer as u32);
+        assert_rect(rect, (0.0, 0.0, 320.0, height), &what);
+        assert_eq!(dom.test_client_rects(inner as u32).len(), pieces, "{what}");
+    }
+}
+
+#[test]
+fn the_margin_before_an_empty_box_at_the_end_counts_once() {
+    for (end, height) in [
+        ("", 72.0),
+        ("\n", 72.0),
+        ("<div></div>", 72.0),
+        ("<div style=\"float:left\"></div>", 72.0),
+        ("<div style=\"margin-top:20px\"></div>", 79.0),
+        ("<div style=\"margin-bottom:30px\"></div>", 84.0),
+    ] {
+        let boxes = "<p></p>".repeat(6);
+        let html = format!(
+            "<!DOCTYPE html><style>body{{margin:0}}p{{height:18px;margin:0 0 6px}}</style>\
+             <div id=m style=\"columns:2;width:400px\">{boxes}{end}</div>"
+        );
+        let found = rects(&html, &["#m"]);
+        assert_rect(found[0], (0.0, 0.0, 400.0, height), end);
+    }
 }
 
 #[test]

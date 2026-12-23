@@ -560,7 +560,11 @@ impl Sweep<'_, '_> {
         let (kind, old_meta) = (old_box.kind, *layout.boxes.meta_of(old_box));
         let is_replaced = replaced::is_replaced(self.doc, node, &style);
         let meta = if is_replaced {
-            replaced::meta(self.doc, node, &style, self.finder.text).unwrap_or(old_meta)
+            let Ok(meta) = replaced::meta(self.doc, node, &style, self.finder.text) else {
+                self.refuse(cb_record, node, "replaced", Some(&style));
+                return;
+            };
+            meta
         } else {
             old_meta
         };

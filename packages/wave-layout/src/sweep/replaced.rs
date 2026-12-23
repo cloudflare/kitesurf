@@ -19,6 +19,8 @@ use crate::style_extract::BoxStyle;
 pub(super) enum Refusal {
     /// No element to read the size from.
     NoNode,
+    /// The text of the field and the room for it decide the size.
+    SizedByText,
 }
 
 /// Whether the element makes a replaced box, as the box builder decides it.
@@ -39,6 +41,9 @@ pub(super) fn meta(
     text: &mut TextContext,
 ) -> Result<BoxMetadata, Refusal> {
     let el = doc.element(node).ok_or(Refusal::NoNode)?;
+    if replaced_oof::sizes_itself_by_text(doc, node) {
+        return Err(Refusal::SizedByText);
+    }
     let mut meta = BoxMetadata {
         col_span: 1,
         row_span: 1,

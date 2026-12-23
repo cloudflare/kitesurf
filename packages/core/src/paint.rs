@@ -12,6 +12,7 @@ pub(crate) mod font_container;
 pub(crate) mod png_fast;
 pub(crate) mod screenshot;
 pub(crate) mod canvas2d;
+pub(crate) mod canvas_svg;
 pub(crate) mod pdf;
 #[cfg(all(
     feature = "pdf",

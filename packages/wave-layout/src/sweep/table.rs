@@ -569,9 +569,9 @@ pub(super) fn layout(
     let grid_top = grid_border_top + border[0] + padding[0];
     let grid_x = border[3] + padding[3] + sx;
     row_y.clear();
-    row_y.extend(axis_positions(rows, &[], grid_top + sy, sy));
+    row_y.extend(axis_positions(rows, &[], grid_top + sy, sy, |_| false).0);
     col_x.clear();
-    col_x.extend(axis_positions(widths, &[], grid_x, sx));
+    col_x.extend(axis_positions(widths, &[], grid_x, sx, |_| false).0);
 
     let table_inline = specified_px(style.width);
     offsets.clear();
@@ -872,7 +872,7 @@ fn measure_columns(
     let mut caption_max = 0.0f32;
     for cap in input.captions {
         let cs = sizes.style(cap.item);
-        let extra = caption_extra(cs, input.basis);
+        let extra = caption_extra(cs, input.basis, false);
         let m = sizes.intrinsic(cap.item);
         out.questions[0] += 1;
         caption_min = caption_min.max(m.0.max(0.0) + extra);
@@ -997,7 +997,7 @@ impl TableParts {
         let mut col_auto = Vec::with_capacity(structure.cols);
         let mut col_fixed = Vec::with_capacity(structure.cols);
         for i in 0..structure.cols {
-            col_auto.push(column_width(boxes, &structure, i));
+            col_auto.push(column_width(boxes, &structure, i, false));
             let fixed = structure
                 .col_specs
                 .iter()

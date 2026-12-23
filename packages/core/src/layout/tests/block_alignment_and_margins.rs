@@ -240,6 +240,29 @@ fn nested_boxes_beside_floats_stay_cheap() {
 }
 
 #[test]
+fn margins_do_not_collapse_through_a_box_with_content_and_an_absolute_child() {
+    let next_top = |inside: &str| {
+        let dom = laid_out(&format!(
+            "<!DOCTYPE html><style>body{{margin:0}}p{{margin:13px 0}}</style>\
+             <div style='position:relative'><div style='height:100px'></div>\
+             <div style='margin-top:-200px;height:100px'>{inside}</div></div><p id=p>x</p>"
+        ));
+        rect(&dom, "#p").1
+    };
+    let plain = next_top("");
+    let with_absolute = next_top("<div style='position:absolute;height:10px'></div>");
+    assert!(close(plain, 13.0), "{plain}");
+    assert!(close(with_absolute, 13.0), "{with_absolute}");
+    let empty = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}p{margin:13px 0}</style><p>x</p>\
+         <div id=e style='position:relative'><div style='position:absolute'></div></div>\
+         <p id=p>x</p>",
+    );
+    let gap = rect(&empty, "#p").1 - rect(&empty, "p").1 - rect(&empty, "p").3;
+    assert!(close(gap, 13.0), "an empty box still collapses: {gap}");
+}
+
+#[test]
 fn negative_margins_survive_self_collapsing_children() {
     let css = "pre{margin:13px 0}";
     let body_top = |content: &str| {

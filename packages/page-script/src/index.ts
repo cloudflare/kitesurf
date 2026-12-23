@@ -5424,6 +5424,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   async unload(): Promise<UnloadReply> {
     dispatchWindowUnload();
     // What the page stores while it goes away has to arrive before the next document reads it.
+    // Storage sends its changes in a microtask: let it run, or there is no send to wait for yet.
+    await NativePromise.resolve();
     const deadline = new Promise((resolve) => setTimeout(resolve, UNLOAD_SENDS_MAX_MS));
     await Promise.race([Promise.all(upstreamSends), deadline]);
     const history = ksInternals.historyEntries?.();
@@ -7645,6 +7647,9 @@ async function queryDomRecordPdfScenes(
       readPdfMargin(queryArgs.marginRight),
       readPdfMargin(queryArgs.marginBottom),
       readPdfMargin(queryArgs.marginLeft),
+      Array.isArray(queryArgs.laterPages)
+        ? Uint32Array.from(queryArgs.laterPages, readPdfMargin)
+        : undefined,
     );
     source = sceneSource;
     if (!sceneSource || sceneSource.pageCount === 0) {

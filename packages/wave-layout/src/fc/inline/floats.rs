@@ -70,6 +70,13 @@ impl LineFloat {
         })
     }
 
+    /// Draw the float `amount` higher without moving its exclusion.
+    pub(super) fn raise(&mut self, amount: f32) {
+        if let Some(placed) = self.placed.as_mut() {
+            placed.origin.block -= amount;
+        }
+    }
+
     pub(super) fn outer_inline(&self) -> f32 {
         (self.size.inline + self.margin.inline_start + self.margin.inline_end).max(0.0)
     }

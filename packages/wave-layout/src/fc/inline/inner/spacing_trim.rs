@@ -10,6 +10,27 @@ use super::{InlineScratch, Item, Part, Plan, ShapedGlyph, ShapedRun};
 enum Punct {
     Cl,
     Op,
+    /// Blank on both sides: a middle dot, a colon or an ideographic space.
+    Middle,
+    /// Quotes keep their width, but the marks around them close up.
+    OpenQuote,
+    CloseQuote,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Trimmed {
+    Left,
+    Right,
+}
+
+/// Which of two adjacent marks loses its blank half.
+fn trimmed_mark(left: Punct, right: Punct) -> Option<Trimmed> {
+    use Punct::{Cl, CloseQuote, Middle, Op, OpenQuote};
+    match (left, right) {
+        (Cl, Cl | Middle | CloseQuote) => Some(Trimmed::Left),
+        (Cl | Op | Middle | OpenQuote, Op) => Some(Trimmed::Right),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -123,10 +144,10 @@ fn scan_item(
 }
 
 fn trim_pair(parts: &mut [Part], glyphs: &mut [ShapedGlyph], left: CharRef, right: CharRef) {
-    match (left.class, right.class) {
-        (Punct::Cl, Punct::Cl) => trim_char(parts, glyphs, left, false),
-        (Punct::Cl, Punct::Op) | (Punct::Op, Punct::Op) => trim_char(parts, glyphs, right, true),
-        _ => {}
+    match trimmed_mark(left.class, right.class) {
+        Some(Trimmed::Left) => trim_char(parts, glyphs, left, false),
+        Some(Trimmed::Right) => trim_char(parts, glyphs, right, true),
+        None => {}
     }
 }
 
@@ -183,12 +204,9 @@ fn trim_char(parts: &mut [Part], glyphs: &mut [ShapedGlyph], target: CharRef, le
         }
     }
     if leading {
+        // A vertical run is drawn turned, so its x offset goes along the line as well.
         for glyph in slice.iter_mut() {
-            if target.vertical {
-                glyph.y_offset -= amount;
-            } else {
-                glyph.x_offset -= amount;
-            }
+            glyph.x_offset -= amount;
         }
     }
 }
@@ -233,10 +251,14 @@ fn punct_class(ch: char) -> Option<Punct> {
     match ch {
         '\u{FF0C}' | '\u{3001}' | '\u{3002}' | '\u{FF0E}' | '\u{FF09}' | '\u{3009}'
         | '\u{300B}' | '\u{300D}' | '\u{300F}' | '\u{3011}' | '\u{3015}' | '\u{3017}'
-        | '\u{3019}' | '\u{301B}' | '\u{FF3D}' | '\u{FF5D}' | '\u{FF60}' => Some(Punct::Cl),
+        | '\u{3019}' | '\u{301B}' | '\u{301E}' | '\u{301F}' | '\u{FF3D}' | '\u{FF5D}'
+        | '\u{FF60}' => Some(Punct::Cl),
         '\u{FF08}' | '\u{3008}' | '\u{300A}' | '\u{300C}' | '\u{300E}' | '\u{3010}'
-        | '\u{3014}' | '\u{3016}' | '\u{3018}' | '\u{301A}' | '\u{FF3B}' | '\u{FF5B}'
-        | '\u{FF5F}' => Some(Punct::Op),
+        | '\u{3014}' | '\u{3016}' | '\u{3018}' | '\u{301A}' | '\u{301D}' | '\u{FF3B}'
+        | '\u{FF5B}' | '\u{FF5F}' => Some(Punct::Op),
+        '\u{B7}' | '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{3000}' => Some(Punct::Middle),
+        '\u{2018}' | '\u{201C}' => Some(Punct::OpenQuote),
+        '\u{2019}' | '\u{201D}' => Some(Punct::CloseQuote),
         _ => None,
     }
 }
@@ -278,8 +300,8 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
         let (Some(left), Some(right)) = (left, right) else {
             continue;
         };
-        match (left.class, right.class) {
-            (Punct::Cl, Punct::Cl) => undo_trim(
+        match trimmed_mark(left.class, right.class) {
+            Some(Trimmed::Left) => undo_trim(
                 left,
                 plan_index,
                 plans.as_mut_slice(),
@@ -287,7 +309,7 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
                 shaped.glyphs.as_mut_slice(),
                 false,
             ),
-            (Punct::Cl, Punct::Op) | (Punct::Op, Punct::Op) => undo_trim(
+            Some(Trimmed::Right) => undo_trim(
                 right,
                 plan_index + 1,
                 plans.as_mut_slice(),
@@ -295,7 +317,7 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
                 shaped.glyphs.as_mut_slice(),
                 true,
             ),
-            _ => {}
+            None => {}
         }
     }
 }
@@ -451,15 +473,7 @@ fn undo_trim(
                 }
             }
             if leading {
-                let (dx, dy) = if run.is_vertical {
-                    (0.0, amount)
-                } else {
-                    (amount, 0.0)
-                };
-                slice.iter_mut().for_each(|glyph| {
-                    glyph.x_offset += dx;
-                    glyph.y_offset += dy;
-                });
+                slice.iter_mut().for_each(|glyph| glyph.x_offset += amount);
             }
         }
     }

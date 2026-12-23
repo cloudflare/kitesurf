@@ -144,7 +144,7 @@ fn gather(
         let mut col_auto = Vec::with_capacity(structure.cols);
         let mut col_fixed = Vec::with_capacity(structure.cols);
         for i in 0..structure.cols {
-            col_auto.push(column_width(boxes, &structure, i));
+            col_auto.push(column_width(boxes, &structure, i, false));
             let fixed = structure
                 .col_specs
                 .iter()

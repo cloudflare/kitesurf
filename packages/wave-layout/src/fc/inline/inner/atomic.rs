@@ -164,6 +164,7 @@ pub(super) fn make_atomics(
             base,
             ruby: None,
             over_end: 0.0,
+            grows: false,
         });
         atomic_nodes.push((index, node));
     }
@@ -201,16 +202,13 @@ pub(super) fn place_atomics(
             );
             s.alignment.place(ascent, descent);
         }
+        let share = justify::share_of_gaps(s, style, plan);
         build_visuals(
             &s.items,
             &s.parts_pool,
             plan,
-            (
-                line_align(style, plan),
-                style.text_align_last == Some(TextAlign::Justify),
-            ),
+            (&s.gaps, share),
             trims,
-            &mut s.extras,
             &mut s.visuals,
         );
         s.levels.clear();

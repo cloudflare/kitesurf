@@ -293,6 +293,7 @@ fn contribution(
         zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
         zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto()).then_some(edges_b),
         baseline_i: 0.0,
+        widest_i: None,
     }
 }
 

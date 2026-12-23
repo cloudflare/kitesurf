@@ -269,6 +269,15 @@ impl FieldText {
         self.placeholder.is_some()
     }
 
+    /// How far the text that shows reaches to the right, and how high all of its lines are.
+    pub(crate) fn shown_size(&self) -> PhysicalSize {
+        let shown = self.placeholder.as_ref().unwrap_or(&self.value);
+        PhysicalSize {
+            width: shown.sides().1,
+            height: shown.height(),
+        }
+    }
+
     /// The lines to paint in some rows of the text. While a field shows its placeholder, the caret
     /// still goes where the empty value is.
     pub fn shown_lines(&self, rows: Range<f32>) -> impl Iterator<Item = FieldLine<'_>> {

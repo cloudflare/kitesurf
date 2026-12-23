@@ -15,7 +15,7 @@ use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::fc::block::{
-    beside_floats, explicit_block_size, finalize_intrinsic, inline_basis, intrinsic_block_basis,
+    beside_floats_of, explicit_block_size, finalize_intrinsic, inline_basis, intrinsic_block_basis,
     is_oof, logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
     reproject_space, resolve_edges, IntrinsicAccum,
 };
@@ -604,7 +604,8 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                         self.flush(&block, has_block, &mut accum)?;
                         let intrinsic = self.nested(child, &child_space)?;
                         let style = &self.styles.get(child_id).style;
-                        let child_edges = resolve_edges(style, basis, mode, dir);
+                        // Percentages count from the width being measured, so they add nothing.
+                        let child_edges = resolve_edges(style, 0.0, mode, dir);
                         let outer_pb = logical_inline_extent(&child_edges);
                         let margin = child_edges.logical.margin;
                         let margins = [
@@ -619,7 +620,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                             margins,
                             min,
                             max,
-                            beside_floats(BoxKind::Block, style),
+                            beside_floats_of(BoxKind::Block, style),
                             dir,
                         );
                     }
