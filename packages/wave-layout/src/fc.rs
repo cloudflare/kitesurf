@@ -1321,14 +1321,14 @@ fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ScrollEnd {
+pub(crate) struct ScrollEnd {
     padding_x: f32,
     padding_y: f32,
-    include_margins: bool,
+    pub(crate) include_margins: bool,
 }
 
 impl ScrollEnd {
-    fn new(style: &BoxStyle, padding_x: f32, padding_y: f32) -> Self {
+    pub(crate) fn new(style: &BoxStyle, padding_x: f32, padding_y: f32) -> Self {
         Self {
             padding_x,
             padding_y,
@@ -1338,21 +1338,18 @@ impl ScrollEnd {
         }
     }
 
-    fn child_size(
+    pub(crate) fn extent(
         self,
-        child: &crate::fragment::Fragment,
-        tree: &FragmentTree,
-        margin_x: f32,
-        margin_y: f32,
+        clips: bool,
+        scroll: PhysicalSize,
+        border: PhysicalSize,
+        margin: (f32, f32),
         shift: (f32, f32),
     ) -> PhysicalSize {
-        let rect = child.border_rect;
-        let mut size = PhysicalSize {
-            width: rect.width,
-            height: rect.height,
-        };
-        if !child.clips_overflow() {
-            let scroll = child.scroll_overflow(tree);
+        let (width, height) = (border.width, border.height);
+        let (margin_x, margin_y) = margin;
+        let mut size = border;
+        if !clips {
             size.width = size.width.max(scroll.width);
             size.height = size.height.max(scroll.height);
         }
@@ -1366,11 +1363,30 @@ impl ScrollEnd {
         };
         size.width = size
             .width
-            .max(rect.width + margin(margin_x) + pad_x - shift.0);
+            .max(width + margin(margin_x) + pad_x - shift.0);
         size.height = size
             .height
-            .max(rect.height + margin(margin_y) + pad_y - shift.1);
+            .max(height + margin(margin_y) + pad_y - shift.1);
         size
+    }
+
+    fn child_size(
+        self,
+        child: &crate::fragment::Fragment,
+        tree: &FragmentTree,
+        margin_x: f32,
+        margin_y: f32,
+        shift: (f32, f32),
+    ) -> PhysicalSize {
+        let rect = child.border_rect;
+        let scroll = child.scroll_overflow(tree);
+        self.extent(
+            child.clips_overflow(),
+            scroll,
+            PhysicalSize { width: rect.width, height: rect.height },
+            (margin_x, margin_y),
+            shift,
+        )
     }
 }
 

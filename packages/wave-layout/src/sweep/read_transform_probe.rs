@@ -540,7 +540,7 @@ impl ReadTransformProbe {
         .run(f32::INFINITY);
         let index = NodeIndex::build(&records);
         let read_styles = ReadStyles::new(styles, doc, &records);
-        let view = RecordView::new(doc, &read_styles, &records, &index);
+        let view = RecordView::new(doc, &read_styles, &records, &index, None);
         let transform = RecordTransform::new(doc, view, &records, &index);
         let report = compare(engine, doc, &records, &view, &transform);
         Self { report }

@@ -191,6 +191,10 @@ impl<'a> Styles<'a> {
         &self.list[id as usize]
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.list.len()
+    }
+
     /// The style of an element. `None` is for one that was never styled.
     pub(super) fn of(&mut self, el: &ElementData) -> Option<u32> {
         let data = el.stylo_data.borrow();

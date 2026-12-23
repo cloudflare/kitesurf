@@ -29,6 +29,10 @@ pub(crate) struct ShapedLines {
     pub(crate) atomic_ranges: Vec<(u32, u32)>,
     /// The bottom of the last line from the top of the first one.
     pub(crate) height: f32,
+    /// What the lines add to the scroll overflow of the block.
+    pub(crate) scroll: PhysicalSize,
+    /// What the visible lines add to the ink overflow of the block.
+    pub(crate) ink: PhysicalRect,
 }
 
 /// Lay out `nodes` as the lines of a block whose border box is `border_inline` wide and whose
@@ -137,6 +141,8 @@ pub(crate) fn shape(
         atomics: Vec::new(),
         atomic_ranges: Vec::new(),
         height: 0.0,
+        scroll,
+        ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
     };
     let mut plan_atomics: Vec<(bool, u32)> = Vec::with_capacity(s.plans.len());
     for index in 0..s.plans.len() {
@@ -165,6 +171,9 @@ pub(crate) fn shape(
         );
         plan_atomics.push((line.is_some(), count));
         let Some(mut line) = line else { continue };
+        if !plan.hidden {
+            out.ink = union_rect(out.ink, line.rect);
+        }
         out.height = out.height.max(plan.block + plan.height);
         let item_start = out.items.len() as u32;
         let mut items = ctx.fragments.line_items(&line).to_vec();
@@ -223,6 +232,7 @@ pub(crate) fn shape(
         }
         pos_index = end;
     }
+    out.scroll = scroll;
     *scratch = Some(s);
     Some(out)
 }

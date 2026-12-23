@@ -23,8 +23,8 @@ use super::island::{Islands, Reason};
 use super::kept::Kept;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
-    BlockRecord, Chunks, CounterPieces, ParagraphRecord, PositionedRecord, RecordList, NO_BASELINE,
-    NO_RECORD, RECORD_FLOATS_IN, RECORD_THROUGH,
+    BlockRecord, Chunks, CounterPieces, ParagraphOverflow, ParagraphRecord, PositionedRecord,
+    RecordList, NO_BASELINE, NO_RECORD, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
@@ -35,7 +35,7 @@ use crate::fc::inline::{AtomicSpec, LineFinder};
 use crate::context::{ConstraintSpace, FloatExclusion};
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
-use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges};
+use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect};
 use crate::style_extract::{AlignValue, DisplayMode, FloatSide, PositionKind};
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
@@ -64,6 +64,7 @@ impl State {
 pub(super) struct Records {
     pub(super) blocks: Chunks<BlockRecord>,
     pub(super) paragraphs: Chunks<ParagraphRecord>,
+    pub(super) paragraph_overflows: Vec<ParagraphOverflow>,
     pub(super) atomics: Vec<AtomicSpec>,
     pub(super) atomic_ranges: Vec<AtomicRange>,
     pub(super) exclusions: Vec<FloatExclusion>,
@@ -83,6 +84,41 @@ pub(super) struct Records {
     /// Rolling back past the earliest hole makes all remaining records live.
     pub(super) first_dead: Option<u32>,
     pub(super) live_memo: rustc_hash::FxHashMap<(crate::BoxId, u64), super::island::Island>,
+}
+
+impl Records {
+    pub(super) fn note_paragraph_overflow(
+        &mut self,
+        paragraph: u32,
+        scroll: PhysicalRect,
+        ink: PhysicalRect,
+        width: f32,
+        height: f32,
+    ) {
+        let inside = |rect: PhysicalRect| {
+            rect.x >= 0.0
+                && rect.y >= 0.0
+                && rect.x + rect.width <= width
+                && rect.y + rect.height <= height
+        };
+        if inside(scroll) && inside(ink) {
+            return;
+        }
+        self.paragraph_overflows.push(ParagraphOverflow {
+            paragraph,
+            scroll,
+            ink,
+        });
+    }
+
+    pub(super) fn paragraph_overflow(&self, paragraph: u32) -> Option<&ParagraphOverflow> {
+        let at = self
+            .paragraph_overflows
+            .partition_point(|overflow| overflow.paragraph < paragraph);
+        self.paragraph_overflows
+            .get(at)
+            .filter(|overflow| overflow.paragraph == paragraph)
+    }
 }
 
 /// The top edge of a child that is about to get its place.

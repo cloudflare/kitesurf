@@ -18,6 +18,7 @@ use wave_layout::sweep::GeneratedProbe;
 use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::LinesProbe;
 use wave_layout::sweep::ReadProbe;
+use wave_layout::sweep::ReadScrollProbe;
 use wave_layout::sweep::ReadTransformProbe;
 use wave_layout::sweep::{Since, SweepProbe};
 use wave_layout::sweep::TableProbe;
@@ -679,6 +680,15 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         ReadTransformProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
+    }
+
+    /// Compare the overflow and scroll answers of the sweep's records with LayoutView.
+    #[wasm_bindgen(js_name = "debugReadScroll")]
+    pub fn debug_read_scroll(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        ReadScrollProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
     }
 
     /// Compare the generated text walker of `wave_layout::sweep` with the layout of the page.

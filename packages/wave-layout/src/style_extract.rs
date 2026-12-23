@@ -2563,6 +2563,62 @@ pub fn paints_own_box(cv: &ComputedValues) -> bool {
     !cv.get_effects().box_shadow.0.is_empty()
 }
 
+/// How far text shadows and decoration lines reach around a text box: left, right, top, bottom.
+pub fn text_ink_edges(
+    cv: &ComputedValues,
+    font_size: f32,
+    underline_offset: f32,
+    underline_thickness: f32,
+) -> [f32; 4] {
+    let mut edges = [0.0f32; 4];
+    for shadow in cv.get_inherited_text().text_shadow.0.iter() {
+        let dx = shadow.horizontal.px();
+        let dy = shadow.vertical.px();
+        let grow = shadow.blur.0.px() * 3.0;
+        edges[0] = edges[0].max(grow - dx);
+        edges[1] = edges[1].max(grow + dx);
+        edges[2] = edges[2].max(grow - dy);
+        edges[3] = edges[3].max(grow + dy);
+    }
+    let line = cv.get_text().text_decoration_line;
+    if line.contains(style::values::computed::TextDecorationLine::UNDERLINE)
+        || line.contains(style::values::computed::TextDecorationLine::OVERLINE)
+        || line.contains(style::values::computed::TextDecorationLine::LINE_THROUGH)
+    {
+        let reach = underline_offset.abs() + underline_thickness.max(font_size * 0.1).max(1.0);
+        edges[2] = edges[2].max(reach);
+        edges[3] = edges[3].max(reach);
+    }
+    edges
+}
+
+/// How far the outline and outer box shadows of a box reach past its border box.
+pub fn paint_ink_edges(cv: &ComputedValues) -> [f32; 4] {
+    let outline = cv.get_outline();
+    let width = outline.outline_width.0.to_f32_px();
+    let mut edges = [0.0f32; 4];
+    if width > 0.0 && !outline.outline_style.none_or_hidden() {
+        let offset = match outline.outline_offset {
+            style::values::computed::BorderSideOffset::Length(length) => length.to_f32_px(),
+            style::values::computed::BorderSideOffset::Inset => 0.0,
+        };
+        edges = [(width + offset).max(0.0); 4];
+    }
+    for shadow in cv.get_effects().box_shadow.0.iter() {
+        if shadow.inset {
+            continue;
+        }
+        let grow = (shadow.spread.px() + shadow.base.blur.0.px()).max(0.0);
+        let ox = shadow.base.horizontal.px();
+        let oy = shadow.base.vertical.px();
+        edges[0] = edges[0].max(grow - oy);
+        edges[1] = edges[1].max(grow + ox);
+        edges[2] = edges[2].max(grow + oy);
+        edges[3] = edges[3].max(grow - ox);
+    }
+    edges
+}
+
 /// Whether the element generates no box, without extracting its whole style.
 pub fn is_display_none(cv: &ComputedValues) -> bool {
     display_mode(cv.get_box().display) == DisplayMode::None

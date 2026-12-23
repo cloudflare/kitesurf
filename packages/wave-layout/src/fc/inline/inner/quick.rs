@@ -2421,6 +2421,7 @@ fn needs_width(items: &[QItem], from: usize) -> bool {
 fn break_lines(
     alignment: &mut Alignment,
     items: &[QItem],
+    style: &BoxStyle,
     inline: f32,
     indent: f32,
     strut_height: f32,
@@ -2437,9 +2438,12 @@ fn break_lines(
         first: (f32::NAN, f32::NAN),
         last: (f32::NAN, f32::NAN),
         widths: [0.0, f32::INFINITY],
+        scroll: PhysicalRect::default(),
+        ink: PhysicalRect::default(),
     };
     let (mut block, mut count) = (0.0f32, 0u32);
     let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+    let (mut scroll, mut ink): (Option<PhysicalRect>, Option<PhysicalRect>) = (None, None);
     let closing_start = items
         .iter()
         .rposition(|item| item.kind != Kind::EdgeEnd)
@@ -2594,6 +2598,31 @@ fn break_lines(
                 lines.first = (block, ascent);
             }
             lines.last = (block, ascent);
+            let plan = Plan {
+                start,
+                end: index,
+                block,
+                height,
+                ascent,
+                descent,
+                band: (0.0, inline),
+                indent: first_indent,
+                used,
+                trailing: tail,
+                tail_first_end: 0.0,
+                start_pad: 0.0,
+                visible: true,
+                wrapped: false,
+                truncated: false,
+                hidden: false,
+                tail_split: false,
+                base_rtl: false,
+                bottom_gap: 0.0,
+                own_extents: (ascent, descent),
+            };
+            let one = plan_overflow(style, inline, plan);
+            scroll = Some(scroll.map_or(one.scroll, |a| union_rect(a, one.scroll)));
+            ink = Some(ink.map_or(one.ink, |a| union_rect(a, one.ink)));
             count += 1;
             if let Some(out) = atoms.as_mut() {
                 let mut cursor = out.origin.0 + band_start + first_indent;
@@ -2629,6 +2658,8 @@ fn break_lines(
             .fold(0.0f32, f32::max);
         lines.widths[0] = lines.widths[0].max(widest);
     }
+    lines.scroll = scroll.unwrap_or_default();
+    lines.ink = ink.unwrap_or_default();
     lines
 }
 
@@ -2659,6 +2690,7 @@ pub(super) fn line_from_items(
     break_lines(
         alignment,
         items,
+        style,
         inline,
         indent,
         strut_height,
@@ -2739,6 +2771,7 @@ pub(super) fn saved_lines(
     Some(break_lines(
         alignment,
         items,
+        style,
         inline,
         indent,
         strut_height,
@@ -2879,6 +2912,7 @@ pub(super) fn find(
         return Some(break_lines(
             &mut quick.alignment,
             items,
+            style,
             inline,
             indent,
             strut_height,
@@ -2950,6 +2984,7 @@ pub(super) fn find(
     let lines = break_lines(
         &mut quick.alignment,
         &quick.items,
+        style,
         inline,
         indent,
         strut_height,
