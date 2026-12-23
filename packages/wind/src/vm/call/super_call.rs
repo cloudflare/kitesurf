@@ -6,7 +6,6 @@
 //! costs more than most constructors do, and it uses up the native stack.
 
 use crate::compiler::bytecode::Entry;
-use crate::error::JsError;
 use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -33,7 +32,23 @@ struct Start {
     resume_pc: u32,
 }
 
-/// Starts the constructor that `super(...)` calls. `Ok(false)` leaves everything as it was, and
+/// Result of attempting to push a parent constructor frame directly. A one-byte enum keeps
+/// `JsError` off the shadow stack on every `super()` call.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SuperPush {
+    Pushed = 0,
+    Fallback = 1,
+    OutOfFuel = 2,
+}
+
+enum Found {
+    Ctor(ObjectId, ChunkId),
+    None,
+    OutOfFuel,
+}
+
+/// Starts the constructor that `super(...)` calls. `Fallback` leaves everything as it was, and
 /// the general path takes over. It also raises all the errors.
 #[inline(never)]
 pub(crate) fn push_super(
@@ -42,19 +57,19 @@ pub(crate) fn push_super(
     first: usize,
     argc: usize,
     resume_pc: u32,
-) -> Result<bool, JsError> {
+) -> SuperPush {
     let Some(frame) = vm.frames.last().copied() else {
-        return Ok(false);
+        return SuperPush::Fallback;
     };
     let base = frame.reg_base as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
     if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
-        return Ok(false);
+        return SuperPush::Fallback;
     }
     let new_target = vm.new_target_of(frame);
     let header = vm.heap.header(frame.closure);
     let Some(parent) = header.proto else {
-        return Ok(false);
+        return SuperPush::Fallback;
     };
     let (first, argc) = if header.aux_u32 == 1 && argc == 0 {
         (base + 1, usize::from(frame.argc))
@@ -74,13 +89,9 @@ pub(crate) fn push_super(
 }
 
 /// Starts `new` on a class without a constructor of its own.
-pub(super) fn push_inherited(
-    vm: &mut Vm,
-    callee: ObjectId,
-    site: CallSite,
-) -> Result<bool, JsError> {
+pub(super) fn push_inherited(vm: &mut Vm, callee: ObjectId, site: CallSite) -> SuperPush {
     let Some(parent) = vm.heap.header(callee).proto else {
-        return Ok(false);
+        return SuperPush::Fallback;
     };
     let start = Start {
         parent,
@@ -95,62 +106,67 @@ pub(super) fn push_inherited(
 }
 
 /// Finds the first constructor that does more than to pass its arguments on.
-fn working_constructor(
-    vm: &mut Vm,
-    mut callee: ObjectId,
-) -> Result<Option<(ObjectId, ChunkId)>, JsError> {
+fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
     loop {
         let header = vm.heap.header(callee);
         if header.kind != ObjectKind::Closure
             || header.flags & FLAG_DYNAMIC_CTOR != 0
             || !closure_is_constructor(vm, callee)
         {
-            return Ok(None);
+            return Found::None;
         }
         let Some(chunk) = closure_chunk(vm, callee) else {
-            return Ok(None);
+            return Found::None;
         };
         if !is_default_derived_ctor(vm, callee, chunk) {
             let Ok(body) = body_of(vm, chunk) else {
-                return Ok(None);
+                return Found::None;
             };
             let bound = body.flags.0 & BOUND_CHUNK_FLAG != 0;
-            return Ok((!bound).then_some((callee, chunk)));
+            return if bound {
+                Found::None
+            } else {
+                Found::Ctor(callee, chunk)
+            };
         }
-        vm.charge_work(1)?;
+        if vm.charge_work(1).is_err() {
+            return Found::OutOfFuel;
+        }
         let Some(parent) = header.proto else {
-            return Ok(None);
+            return Found::None;
         };
         callee = parent;
     }
 }
 
-fn push_constructor(vm: &mut Vm, start: Start) -> Result<bool, JsError> {
-    let Some((callee, chunk)) = working_constructor(vm, start.parent)? else {
-        return Ok(false);
+fn push_constructor(vm: &mut Vm, start: Start) -> SuperPush {
+    let (callee, chunk) = match working_constructor(vm, start.parent) {
+        Found::Ctor(callee, chunk) => (callee, chunk),
+        Found::None => return SuperPush::Fallback,
+        Found::OutOfFuel => return SuperPush::OutOfFuel,
     };
     if vm.frames.len() >= MAX_CALL_DEPTH {
-        return Ok(false);
+        return SuperPush::Fallback;
     }
     let index = vm.heap.header(callee).payload as u32;
     let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
-        return Ok(false);
+        return SuperPush::Fallback;
     };
     let (this, sampled) =
         if target.entry.has(Entry::NEEDS_NEW_TARGET) && chunk_is_derived_ctor(vm, chunk) {
             (Value::EMPTY, FRAME_IS_SAMPLED)
         } else {
             let Some(owner) = start.new_target.as_object() else {
-                return Ok(false);
+                return SuperPush::Fallback;
             };
             if !matches!(
                 vm.heap.kind_of(owner),
                 ObjectKind::Closure | ObjectKind::NativeFn
             ) {
-                return Ok(false);
+                return SuperPush::Fallback;
             }
             let Some(proto) = constructor_prototype(vm, owner).flatten() else {
-                return Ok(false);
+                return SuperPush::Fallback;
             };
             instance::create(vm, Some(proto))
         };
@@ -184,7 +200,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> Result<bool, JsError> {
             .regs
             .copy_within(start.first..start.first + start.argc, base + 1),
     }
-    Ok(true)
+    SuperPush::Pushed
 }
 
 #[cfg(test)]

@@ -101,3 +101,38 @@ fn huge_rope_equality_charges_fuel() {
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     assert_eq!(engine.realm().vm.fuel, 0);
 }
+
+#[test]
+fn strict_eq_opcodes_handle_constants_and_charge_fuel() {
+    eval_cases(&[
+        (
+            r#"const t = "hello world"; let s = 0; for (let i = 0; i < 11; i++) if (t[i] === "o") s++; s"#,
+            "2",
+        ),
+        (
+            r#"[0, -0.0, 0.0, NaN, "0", null, undefined, false].map(v => v === 0 ? 1 : 0).join()"#,
+            "1,1,1,0,0,0,0,0",
+        ),
+    ]);
+
+    let long = "x".repeat(10000);
+    let cases = [
+        String::from("var eq = (a === b); eq"),
+        String::from("if (a === b) 1; else 0"),
+        format!("if (a === '{long}') 1; else 0"),
+        format!(
+            "switch (a) {{ case 'p': 1; break; case 'q': 2; break; case 'r': 3; break; case '{long}': 4; break; default: 0; }}"
+        ),
+    ];
+    for source in &cases {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var a = 'x'.repeat(10000), b = 'x'.repeat(10000); 0")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(10);
+        let error = engine.eval_script(source).expect_err("fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(engine.realm().vm.fuel, 0);
+    }
+}

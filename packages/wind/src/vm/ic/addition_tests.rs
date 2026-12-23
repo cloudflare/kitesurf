@@ -293,3 +293,57 @@ fn adding_shadows_an_inherited_writable_property() {
     })()"#;
     assert_eq!(eval(source), "1,0,true");
 }
+
+#[test]
+fn warmed_addition_refuses_index_atoms_on_arrays_and_objects() {
+    let source = r#"(() => {
+        function set0(o, v) { o["0"] = v; }
+        for (let i = 0; i < 5; i++) set0({}, i);
+        const a = [];
+        set0(a, 42);
+        const o = {};
+        o[0] = 1;
+        set0(o, 99);
+        return [a.length, a[0], o[0], o["0"]].join();
+    })()"#;
+    assert_eq!(eval(source), "1,42,99,99");
+}
+
+#[test]
+fn warmed_addition_respects_array_length_and_exotic_objects() {
+    let source = r#"(() => {
+        const setLen = (o, v) => { o.length = v };
+        for (let i = 0; i < 5; i++) setLen({}, i);
+        const a = [1, 2, 3];
+        setLen(a, 1);
+        const setX = (o, v) => { o.x = v };
+        for (let i = 0; i < 5; i++) setX({}, i);
+        const ta = new Uint8Array(2);
+        setX(ta, 7);
+        let traps = 0;
+        const p = new Proxy({}, { set(t, k, v) { traps++; t[k] = v; return true } });
+        setX(p, 9);
+        const fn = function g() {};
+        setX(fn, 11);
+        const setName = (o, v) => { o.name = v };
+        for (let i = 0; i < 5; i++) setName({}, i);
+        function h() {}
+        setName(h, "renamed");
+        return [a.length, a[1], ta.x, traps, p.x, fn.x, h.name].join();
+    })()"#;
+    assert_eq!(eval(source), "1,,7,1,9,11,h");
+}
+
+#[test]
+fn polymorphic_addition_keeps_lazy_closure_prototype_attributes() {
+    let source = r#"(() => {
+        const setProto = (o, v) => { o.prototype = v };
+        for (let i = 0; i < 5; i++) { setProto({}, i); setProto({ a: 1 }, i); }
+        function f() {}
+        const p = {};
+        setProto(f, p);
+        const d = Object.getOwnPropertyDescriptor(f, "prototype");
+        return [d.writable, d.enumerable, d.configurable, f.prototype === p].join();
+    })()"#;
+    assert_eq!(eval(source), "true,false,false,true");
+}

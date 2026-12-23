@@ -21,8 +21,8 @@ use super::dispatch_cold::{
 };
 use super::call::fast_return;
 use super::compare_jumps::{
-    compare_slow, compare_values, equals_constant, find_clause, is_prim, load_prims, second_word,
-    word_after,
+    PureEq, compare_slow, compare_values, equals_constant, find_clause, is_prim, load_prims,
+    raise_fuel_error, second_word, strict_eq_slow, word_after,
 };
 use super::fast_ops::loose_eq_fast;
 use super::ic::{fast_get_other, fast_set_prop, is_own, view_own};
@@ -80,26 +80,26 @@ macro_rules! apply_ran {
     };
 }
 
-macro_rules! raise_error_at {
-    ($vm:expr, $pin:expr, $ipc:expr, $error:expr) => {{
-        let ipc = $pin.index($ipc);
-        let packed: Packed = super::exception::raise_error($vm, ipc, $error).into();
-        if packed.is_caught() {
-            return None;
-        }
-        return ENDED;
+macro_rules! bail_fuel {
+    ($vm:expr, $pin:expr, $ipc:expr) => {{
+        return if raise_fuel_error($vm, $pin.index($ipc)) {
+            None
+        } else {
+            ENDED
+        };
     }};
 }
 
-macro_rules! strict_eq_or_raise {
+macro_rules! strict_eq_or_bail {
     ($vm:expr, $pin:expr, $ipc:expr, $left:expr, $right:expr) => {{
         let left = $left;
         let right = $right;
         match strict_eq_fast(left, right) {
             Some(equal) => equal,
-            None => match super::ops::strict_eq_checked($vm, left, right) {
-                Ok(equal) => equal,
-                Err(error) => raise_error_at!($vm, $pin, $ipc, error),
+            None => match strict_eq_slow($vm, left, right) {
+                PureEq::False => false,
+                PureEq::True => true,
+                PureEq::OutOfFuel => bail_fuel!($vm, $pin, $ipc),
             },
         }
     }};
@@ -443,7 +443,7 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));
                     let right = pin.reg(usize::from(decode_c(word)));
-                    let equal = strict_eq_or_raise!(self, pin, ipc, left, right);
+                    let equal = strict_eq_or_bail!(self, pin, ipc, left, right);
                     pin.set_reg(usize::from(a), bool_value(equal));
                 }
                 number::Lt => {
@@ -482,7 +482,7 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(a));
                     let right = pin.reg(usize::from(decode_b(word)));
-                    let equal = strict_eq_or_raise!(self, pin, ipc, left, right);
+                    let equal = strict_eq_or_bail!(self, pin, ipc, left, right);
                     if !equal {
                         let delta = i32::from(decode_imm8(word));
                         jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
@@ -907,7 +907,7 @@ impl Vm {
                     let payload = second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
                     pc = ipc.wrapping_add(2);
-                    let equal = strict_eq_or_raise!(self, pin, ipc, left, imm);
+                    let equal = strict_eq_fast(left, imm).unwrap_or(false);
                     if !equal {
                         jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
                     }
@@ -937,8 +937,9 @@ impl Vm {
                     let equal = left.to_bits() == right.to_bits()
                         || ((left.is_string() || left.is_f64())
                             && match equals_constant(self, left, right) {
-                                Ok(equal) => equal,
-                                Err(error) => raise_error_at!(self, pin, ipc, error),
+                                PureEq::False => false,
+                                PureEq::True => true,
+                                PureEq::OutOfFuel => bail_fuel!(self, pin, ipc),
                             });
                     if equal == (payload & JUMP_WHEN_TRUE != 0) {
                         pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
@@ -950,10 +951,10 @@ impl Vm {
                     let first = second_word(ipc);
                     let mut slot = case_hash(&self.heap.strings, value) & mask;
                     if pin.const_at((first + slot) as usize).to_bits() != value.to_bits() {
-                        slot = match find_clause(self, first, mask, value) {
-                            Ok(slot) => slot,
-                            Err(error) => raise_error_at!(self, pin, ipc, error),
-                        };
+                        slot = find_clause(self, first, mask, value);
+                        if slot == u32::MAX {
+                            bail_fuel!(self, pin, ipc);
+                        }
                     }
                     let distance = decode_sjx(word_after(ipc, 2 + slot));
                     pc = ipc.wrapping_add(3 + slot as usize);

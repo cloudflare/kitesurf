@@ -135,7 +135,7 @@ pub(crate) use rounds::finish_round;
 pub(crate) use start::{
     Place, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };
-pub(crate) use super_call::push_super;
+pub(crate) use super_call::{SuperPush, push_super};
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_element, enter_has, enter_set, enter_set_element, finish_trap,
 };
@@ -285,9 +285,9 @@ fn push_js_frame(
     caller_frame.pc = resume_pc;
     if construct && is_default_derived_ctor(vm, callee, chunk) {
         match super_call::push_inherited(vm, callee, site) {
-            Ok(true) => return CallOutcome::Pushed,
-            Ok(false) => {}
-            Err(error) => return fail_call(vm, instr_pc, error),
+            SuperPush::Pushed => return CallOutcome::Pushed,
+            SuperPush::Fallback => {}
+            SuperPush::OutOfFuel => return fail_call(vm, instr_pc, exception::fuel_error()),
         }
         let args = read_call_args(vm, caller_base + usize::from(a) + 1, argc);
         let new_target = Value::from_object(callee);
