@@ -1348,7 +1348,7 @@ function buildWindow(document: DocumentImpl) {
       const keys = Reflect.ownKeys(t);
       if (windowGlobalBaseline === null || !Reflect.isExtensible(t)) return keys;
       const seen = new Set(keys);
-      for (const key of Reflect.ownKeys(globalThis)) {
+      for (const key of Reflect.ownKeys(ksGlobal)) {
         if (windowGlobalBaseline.has(key) || seen.has(key)) continue;
         keys.push(key);
       }
@@ -1539,7 +1539,7 @@ let windowGlobalBaseline: Set<PropertyKey> | null = null;
 
 /** Snapshots the host globals so page-added globalThis properties show as window own properties. */
 export function captureWindowGlobalBaseline(): void {
-  windowGlobalBaseline = new Set(Reflect.ownKeys(globalThis));
+  windowGlobalBaseline = new Set(Reflect.ownKeys(ksGlobal));
 }
 
 function pageGlobalDescriptor(
@@ -1549,7 +1549,7 @@ function pageGlobalDescriptor(
   if (!extensible || windowGlobalBaseline === null || windowGlobalBaseline.has(prop)) {
     return undefined;
   }
-  const desc = Reflect.getOwnPropertyDescriptor(globalThis, prop);
+  const desc = Reflect.getOwnPropertyDescriptor(ksGlobal, prop);
   if (desc === undefined) return undefined;
   if (desc.get !== undefined || desc.set !== undefined) {
     return {

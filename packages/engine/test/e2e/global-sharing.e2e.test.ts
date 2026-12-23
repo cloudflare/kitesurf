@@ -46,6 +46,7 @@ test("a page global is an own property of window", async ({ page }) => {
     var pageOwnGlobal = 3;
     window.__own = {
       names: Object.getOwnPropertyNames(window).includes("pageOwnGlobal"),
+      internal: Object.getOwnPropertyNames(window).filter((name) => /kitesurf|^_*ks_|boa|wind_/i.test(name)),
       keys: Object.keys(window).includes("pageOwnGlobal"),
       descriptor: Object.getOwnPropertyDescriptor(window, "pageOwnGlobal"),
       value: window.pageOwnGlobal,
@@ -54,6 +55,7 @@ test("a page global is an own property of window", async ({ page }) => {
   );
   expect(await page.evaluate("window.__own")).toEqual({
     names: true,
+    internal: [],
     keys: true,
     descriptor: { value: 3, writable: true, enumerable: true, configurable: true },
     value: 3,
