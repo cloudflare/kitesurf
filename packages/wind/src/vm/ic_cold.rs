@@ -20,6 +20,7 @@ use super::ic::{
 use super::call::{
     enter_get, enter_get_element, enter_getter, enter_set, enter_set_element, enter_setter,
 };
+use super::call_cold::is_private_atom;
 use super::private_ops::{self, PrivateSite};
 use super::dispatch::bool_value;
 use super::upvalue::creates_on_first_use;
@@ -227,7 +228,8 @@ fn describe_get(
         return Some(make_entry(header.shape, 0, aux));
     }
     if header.shape == ShapeId::DICT {
-        if answered_by_kind(vm, atom) {
+        let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
+        if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
             return None;
         }
         let kind = match find(vm, id, atom)? {

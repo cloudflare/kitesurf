@@ -166,6 +166,20 @@ fn a_collection_does_not_cost_a_site_its_cache() {
     assert_eq!(pic_tables(&engine), tables);
 }
 
+/// `length` on an ordinary dictionary is an own data property, unlike the ones arrays and
+/// typed arrays take from their elements.
+#[test]
+fn dictionary_length_stays_on_the_fast_path() {
+    assert_fast(
+        "var d = {}; for (let i = 0; i < 20; i++) d['k' + i] = i; d.length = 3;",
+        "d.length; d.k0",
+    );
+    assert_fast(
+        "var a = [1, 2], s = 'abc', t = new Uint8Array(2);",
+        "a.length; s.length; t.length",
+    );
+}
+
 #[test]
 fn a_site_that_alternates_between_kinds_keeps_its_cache() {
     let mut engine = Engine::new().expect("engine");
