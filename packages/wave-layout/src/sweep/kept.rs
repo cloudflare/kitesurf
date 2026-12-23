@@ -14,19 +14,6 @@ use super::walk::Records;
 const KEY_WIDTH: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Old paragraphs to try from the cursor.
 const AHEAD: u32 = 8;
-/// Miss reasons, in the order of `MISS_NAMES`.
-pub(super) const MISS_NAMES: [&str; 10] = [
-    "atomics",
-    "pieces",
-    "positioned",
-    "float",
-    "width",
-    "dirty",
-    "hash",
-    "notFound",
-    "dead",
-    "other",
-];
 
 /// A 32-bit hash of the block node, its style hash and whether the block is live.
 fn block_hash(node: NodeId, hash: u64, live: bool) -> u32 {
