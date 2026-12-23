@@ -7,7 +7,6 @@
 import type Protocol from "devtools-protocol";
 import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
 import {
-  SANDBOX_ALLOW_ALL,
   committedOriginOfUrl,
   embeddingPolicyVerdict,
   intersectSandbox,
@@ -227,11 +226,13 @@ import { emitScriptParsed, hasDebuggerListeners, makeCompiledScriptMeta } from "
 import {
   currentDocument,
   documentHistory,
+  frameStepOwner,
   joinDocument,
   keepFrameDocument,
   keepHistoryEntries,
   keptFrameDocument,
   liveHistory,
+  setFrameStepOwner,
   shareEntry,
   sharesDocument,
   sharesEntry,
@@ -587,6 +588,41 @@ function traverseNavigationHistory(target: TargetState, url: string, delta: unkn
   target.navigationHistoryIndex = index;
 }
 
+function stepOwnerForRange(
+  target: TargetState,
+  fromIndex: number,
+  toIndex: number,
+): string | undefined {
+  const low = Math.min(fromIndex, toIndex) + 1;
+  const high = Math.max(fromIndex, toIndex);
+  let owner: string | undefined;
+  for (let i = low; i <= high; i++) {
+    const entry = target.navigationHistory[i];
+    const stepOwner = entry ? frameStepOwner(entry) : undefined;
+    if (!stepOwner) return undefined;
+    if (owner === undefined) owner = stepOwner;
+    else if (owner !== stepOwner) return undefined;
+  }
+  return owner;
+}
+
+// Moves the tab's history index across frame steps owned by a nested frame's embedder isolate.
+function traverseFrameStepHistory(
+  target: TargetState,
+  ownerFrameId: string,
+  delta: unknown,
+): void {
+  if (typeof delta !== "number" || delta === 0) return;
+  const fromIndex = target.navigationHistoryIndex;
+  const index = fromIndex + delta;
+  const dest = target.navigationHistory[index];
+  const outgoing = target.navigationHistory[fromIndex];
+  if (!dest || !outgoing || !sharesDocument(dest, outgoing)) return;
+  if (stepOwnerForRange(target, fromIndex, index) !== ownerFrameId) return;
+  outgoing.title = target.title;
+  target.navigationHistoryIndex = index;
+}
+
 // The page answers false when it no longer has the entry where the engine expects it. A document
 // that a navigation is replacing is not asked: its report of the move would be dropped.
 async function traverseInDocument(
@@ -599,6 +635,24 @@ async function traverseInDocument(
   if (!dest || !current || !sharesDocument(dest, current)) return false;
   if (target.pageScriptLoaderId !== target.loaderId) return false;
   const delta = index - target.navigationHistoryIndex;
+  const ownerFrameId = stepOwnerForRange(target, target.navigationHistoryIndex, index);
+  if (ownerFrameId) {
+    const ownerFrame = target.frames.get(ownerFrameId);
+    const ownerStub = ownerFrame && !ownerFrame.detached ? ownerFrame.pageScript : null;
+    if (ownerFrame && ownerStub) {
+      const ownerUrl = ownerFrame.pageScriptUrl ?? ownerFrame.url;
+      try {
+        const reply = await withTimeout(
+          stubQueryDom(ownerStub, "traverseHistory", { delta, url: ownerUrl }),
+          NAVIGATE_DRAIN_TIMEOUT_MS,
+          "traverse frame history",
+        );
+        if (reply?.moved === true) return true;
+      } catch {
+        return target.navigationHistory[target.navigationHistoryIndex] === dest;
+      }
+    }
+  }
   try {
     const reply = await withTimeout(
       sessionOf(ctx, target).callIfLive.traverseHistory({ delta, url: dest.url }),
@@ -648,12 +702,15 @@ export function recordNavigationHistory(
 
 // For a frame of the page that went to another document. The page stays where it is, and so does
 // its URL in the list.
-function recordFrameStep(target: TargetState): void {
+function recordFrameStep(target: TargetState, ownerFrameId?: string): void {
   const from = target.navigationHistory[target.navigationHistoryIndex];
   if (!from) return;
   addHistoryEntry(target, from.url, "manual_subframe");
   const added = target.navigationHistory[target.navigationHistoryIndex];
-  if (added) shareEntry(added, from);
+  if (added) {
+    shareEntry(added, from);
+    if (ownerFrameId) setFrameStepOwner(added, ownerFrameId);
+  }
 }
 
 // What a frame may know of the tab's history: how many entries are around the current one. The
@@ -3850,84 +3907,104 @@ function scheduleLoadCompleteEmit(
   const work = (async () => {
     const iframeWaits: Promise<void>[] = [];
     const installWaits: Promise<void>[] = [];
-    for (const f of target.frames.values()) {
-      if (f.parentFrameId === null) continue;
+    const processed = new Set<FrameState>();
+    const markInstalledFor = new Map<FrameState, () => void>();
+    const processFrame = async (f: FrameState): Promise<void> => {
+      if (processed.has(f)) return;
+      processed.add(f);
+      const isDirectChild = f.parentFrameId === target.frameId;
+      const pending = f.pendingLoad;
+      f.pendingLoad = null;
+      if (pending) await pending.catch(() => {});
+      const ps = target.pageScript;
+      const ownerPs = frameOwnerPageScript(target, f);
+      let removed = false;
+      try {
+        if (
+          browser.wsClosing ||
+          target.navigateGeneration !== generationAtSchedule ||
+          f.detached
+        ) {
+          releaseFrameDom(f);
+          return;
+        }
+        if (
+          ownerPs &&
+          f.ownerBackendNodeId >= 0 &&
+          typeof (ownerPs as { installIframeContent?: unknown }).installIframeContent === "function"
+        ) {
+          const crossOrigin = !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
+          // A cross-origin facade has no document to install, so skip the serialization.
+          let html = "";
+          if (f.dom && !crossOrigin) {
+            try {
+              html = f.dom.snapshotHTML(0);
+            } catch {}
+          }
+          try {
+            const installed = await ownerPs.installIframeContent({
+              frameId: f.frameId,
+              ownerBackendNodeId: f.ownerBackendNodeId,
+              html,
+              url: f.url,
+              baseUrl: isSrcdocUrl(f.url) ? f.baseUrl : f.url,
+              failed: !f.dom,
+              mimeType: f.mimeType,
+              crossOrigin,
+              sandbox: f.sandbox,
+              doctype: childFrameDoctypes.get(f) ?? null,
+            });
+            // The page only knows its own iframes, not the ones of a document in a frame.
+            removed = installed?.ok === false && isDirectChild;
+          } catch (err) {
+            console.warn(
+              "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        }
+        releaseFrameDom(f);
+      } finally {
+        if (isDirectChild) markInstalledFor.get(f)?.();
+      }
+      if (removed) {
+        if (target.frames.get(f.frameId) === f) detachFrame(ctx, target, f, sessionId);
+        return;
+      }
+      if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
+        await spawnOopifPipeline(ctx, target, f);
+      } else if (ps && isDirectChild) {
+        announceParentHostedFrameContext(ctx, target, f);
+      }
+      if (
+        !browser.wsClosing &&
+        target.navigateGeneration === generationAtSchedule &&
+        !f.detached
+      ) {
+        const children = [...target.frames.values()].filter(
+          (child) =>
+            child.parentFrameId === f.frameId &&
+            !child.detached &&
+            child.pendingLoad !== null &&
+            !processed.has(child),
+        );
+        if (children.length > 0) {
+          await Promise.all(children.map((child) => processFrame(child)));
+        }
+      }
+      emitChildFrameDclLoad(ctx, target, f, sessionId);
+    };
+    for (const f of [...target.frames.values()]) {
+      if (f.parentFrameId !== target.frameId) continue;
       if (!f.pendingLoad) continue;
-      let markInstalled: () => void = () => {};
       if (frameGatesLoadEvent(f)) {
         installWaits.push(
           new Promise<void>((resolve) => {
-            markInstalled = resolve;
+            markInstalledFor.set(f, resolve);
           }),
         );
       }
-      iframeWaits.push(
-        f.pendingLoad
-          .catch(() => {})
-          .then(async () => {
-            const ps = target.pageScript;
-            let removed = false;
-            try {
-              if (
-                browser.wsClosing ||
-                target.navigateGeneration !== generationAtSchedule ||
-                f.detached
-              ) {
-                releaseFrameDom(f);
-                return;
-              }
-              if (
-                ps &&
-                typeof (ps as { installIframeContent?: unknown }).installIframeContent ===
-                  "function"
-              ) {
-                const crossOrigin =
-                  !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
-                // A cross-origin facade has no document to install, so skip the serialization.
-                let html = "";
-                if (f.dom && !crossOrigin) {
-                  try {
-                    html = f.dom.snapshotHTML(0);
-                  } catch {}
-                }
-                try {
-                  const installed = await ps.installIframeContent({
-                    frameId: f.frameId,
-                    ownerBackendNodeId: f.ownerBackendNodeId,
-                    html,
-                    url: f.url,
-                    baseUrl: isSrcdocUrl(f.url) ? f.baseUrl : f.url,
-                    failed: !f.dom,
-                    mimeType: f.mimeType,
-                    crossOrigin,
-                    sandbox: f.sandbox,
-                    doctype: childFrameDoctypes.get(f) ?? null,
-                  });
-                  // The page only knows its own iframes, not the ones of a document in a frame.
-                  removed = installed?.ok === false && f.parentFrameId === target.frameId;
-                } catch (err) {
-                  console.warn(
-                    "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
-                    err instanceof Error ? err.message : String(err),
-                  );
-                }
-              }
-              releaseFrameDom(f);
-            } finally {
-              markInstalled();
-            }
-            if (removed) {
-              if (target.frames.get(f.frameId) === f) detachFrame(ctx, target, f, sessionId);
-              return;
-            }
-            if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
-              await spawnOopifPipeline(ctx, target, f);
-            } else if (ps) {
-              announceParentHostedFrameContext(ctx, target, f);
-            }
-            emitChildFrameDclLoad(ctx, target, f, sessionId);
-          }),
-      );
+      iframeWaits.push(processFrame(f));
     }
     if (armedIframeGate) {
       void Promise.all(installWaits)
@@ -4417,6 +4494,54 @@ function childFrameIsOpaque(frame: FrameState): boolean {
 
 // A child that needs its own execution context: cross-origin, script-bearing, or opaque. A
 // script-disabled same-origin child keeps the parent-side document, as an unsandboxed one does.
+function frameOwnerPageScript(target: TargetState, f: FrameState): PageScriptStub | null {
+  if (!f.parentFrameId || f.parentFrameId === target.frameId) return target.pageScript;
+  return target.frames.get(f.parentFrameId)?.pageScript ?? null;
+}
+
+function frameDepth(target: TargetState, frame: FrameState): number {
+  let depth = 0;
+  let current: FrameState | undefined = frame;
+  const seen = new Set<string>();
+  while (current && current.parentFrameId !== null && !seen.has(current.frameId)) {
+    seen.add(current.frameId);
+    depth++;
+    current = target.frames.get(current.parentFrameId);
+  }
+  return depth;
+}
+
+function frameAncestorUrls(target: TargetState, frame: FrameState): Set<string> {
+  const urls = new Set<string>([target.url]);
+  let current: FrameState | undefined = frame;
+  const seen = new Set<string>();
+  while (current && !seen.has(current.frameId)) {
+    seen.add(current.frameId);
+    if (current.url) urls.add(current.url);
+    if (current.pageScriptUrl) urls.add(current.pageScriptUrl);
+    current = current.parentFrameId ? target.frames.get(current.parentFrameId) : undefined;
+  }
+  return urls;
+}
+
+// A nested frame can match the top origin while still differing from its immediate embedder.
+function isCrossOriginFrameUrl(
+  target: TargetState,
+  parentFrame: FrameState | undefined,
+  url: string,
+): boolean {
+  if (resolvesToEmbedderOrigin(url)) return false;
+  const urlOrigin = originOf(url);
+  if (urlOrigin !== originOf(target.url)) return true;
+  if (parentFrame && parentFrame.parentFrameId !== null) {
+    const parentUrl = parentFrame.pageScriptUrl ?? parentFrame.url;
+    if (!resolvesToEmbedderOrigin(parentUrl) && urlOrigin !== originOf(parentUrl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function frameNeedsIsolate(frame: FrameState): boolean {
   return childFrameIsOpaque(frame) || frame.isCrossOrigin || frame.hasScript;
 }
@@ -4465,8 +4590,7 @@ function discoverChildFramesFor(
     const resolvedUrl = childFrameUrl(ifr.src, ifr.srcdoc, baseUrl);
     const childFrameId = mintFrameId();
     const childLoaderId = mintLoaderId();
-    const isCrossOrigin =
-      !resolvesToEmbedderOrigin(resolvedUrl) && originOf(resolvedUrl) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, resolvedUrl);
     const childFrame = makeChildFrameState({
       frameId: childFrameId,
       parentFrameId: parentFrame.frameId,
@@ -4512,8 +4636,8 @@ function admitChildFrame(budget: ChildFrameBudget, at: string): boolean {
 const OOPIF_POLL_TIMEOUT_MS = 10_000;
 
 async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<void> {
-  const parentPs = target.pageScript;
-  if (!parentPs) return;
+  if (!target.pageScript) return;
+  const active: Array<{ frame: FrameState; child: PageScriptStub; depth: number }> = [];
   for (const f of target.frames.values()) {
     const child = f.pageScript;
     if (!child) {
@@ -4528,7 +4652,13 @@ async function pollOopifFrames(ctx: DispatchCtx, target: TargetState): Promise<v
       }
       continue;
     }
-    await pollOopifFrame(ctx, target, f, child, parentPs);
+    active.push({ frame: f, child, depth: frameDepth(target, f) });
+  }
+  active.sort((a, b) => b.depth - a.depth);
+  for (const { frame: f, child } of active) {
+    const ownerPs = frameOwnerPageScript(target, f);
+    if (!ownerPs || f.ownerBackendNodeId < 0) continue;
+    await pollOopifFrame(ctx, target, f, child, ownerPs);
   }
 }
 
@@ -4884,7 +5014,7 @@ function discardOopifPrespawn(f: FrameState, reason: string, atClose?: Generatio
 }
 
 function clearRefusedFrameBitmap(target: TargetState, f: FrameState): void {
-  const ps = target.pageScript;
+  const ps = frameOwnerPageScript(target, f);
   if (!ps || f.ownerBackendNodeId < 0) return;
   void ps.clearFrameBitmap({ ownerBackendNodeId: f.ownerBackendNodeId }).catch(() => {});
 }
@@ -4919,8 +5049,7 @@ async function spawnOopifPipeline(
   target: TargetState,
   f: FrameState,
 ): Promise<void> {
-  const ps = target.pageScript;
-  if (!ps) return;
+  if (!target.pageScript) return;
   if (f.pageScript || f.oopifSpawning || f.detached || f.framePolicyBlocked) return;
   if (!f.url || f.url === "about:blank") return;
   if (!frameNeedsIsolate(f)) return;
@@ -4944,6 +5073,9 @@ async function spawnOopifPipeline(
   const generationAtStart = target.navigateGeneration;
   const urlAtStart = f.url;
   const startedByAtStart = f.startedBy;
+  const preExistingChildren = [...target.frames.values()].filter(
+    (c) => c.parentFrameId === f.frameId && !c.detached,
+  );
   // A frame that reloads itself keeps its URL, and each time gets another startedBy.
   // The embedder always sets another URL.
   const movedOn = () => f.url !== urlAtStart || f.startedBy !== startedByAtStart;
@@ -4951,16 +5083,19 @@ async function spawnOopifPipeline(
     const { spawnAndNavigateFrame, navigatePrespawnedFrame, recordAndRasterizeFrame } =
       await import("../eval/oopif-render.ts");
     let viewport: { width: number; height: number } | undefined;
-    try {
-      const rectResp = await stubQueryDom(ps, "getRect", {
-        nodeId: f.ownerBackendNodeId,
-      });
-      const w = rectResp?.rect?.width;
-      const h = rectResp?.rect?.height;
-      if (typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1) {
-        viewport = { width: w, height: h };
-      }
-    } catch {}
+    const initialOwnerPs = frameOwnerPageScript(target, f);
+    if (initialOwnerPs && f.ownerBackendNodeId >= 0) {
+      try {
+        const rectResp = await stubQueryDom(initialOwnerPs, "getRect", {
+          nodeId: f.ownerBackendNodeId,
+        });
+        const w = rectResp?.rect?.width;
+        const h = rectResp?.rect?.height;
+        if (typeof w === "number" && typeof h === "number" && w >= 1 && h >= 1) {
+          viewport = { width: w, height: h };
+        }
+      } catch {}
+    }
     const oopifDisposeDeps = {
       budget: browser.workerBudget,
       waitUntil: (p: Promise<unknown>) => ctx.ctx.waitUntil(p),
@@ -5072,7 +5207,27 @@ async function spawnOopifPipeline(
     f.execContextId = ctx.browser.execContextSeq++;
     emitOopifExecutionContext(ctx, target, f);
     announceOopifTarget(ctx, f);
+    f.referrerPolicy = spawn.referrerPolicy;
+    await setupOopifChildFrames(
+      ctx,
+      target,
+      f,
+      spawn.stub,
+      spawn.docScan,
+      preExistingChildren,
+      generationAtStart,
+    );
+    if (
+      browser.wsClosing ||
+      target.navigateGeneration !== generationAtStart ||
+      f.detached ||
+      f.pageScript !== spawn.stub
+    ) {
+      return;
+    }
     if (ctx.browser.skipSpeculativeRaster) return;
+    const bitmapOwnerPs = frameOwnerPageScript(target, f);
+    if (!bitmapOwnerPs || f.ownerBackendNodeId < 0) return;
     const manager = getRendererManager(ctx, target);
     const res = await recordAndRasterizeFrame(manager, spawn.stub, {
       raster: { format: "rgba", omitBackground: false },
@@ -5085,7 +5240,7 @@ async function spawnOopifPipeline(
       target.navigateGeneration === generationAtStart &&
       f.pageScript === spawn.stub
     ) {
-      const rc = await ps.setFrameBitmap({
+      const rc = await bitmapOwnerPs.setFrameBitmap({
         ownerBackendNodeId: f.ownerBackendNodeId,
         width: res.width,
         height: res.height,
@@ -5205,8 +5360,7 @@ function discoverChildFramesFromScan(
     const resolvedUrl = childFrameUrl(ifr.src, srcdoc, baseUrl);
     const childFrameId = mintFrameId();
     const childLoaderId = mintLoaderId();
-    const isCrossOrigin =
-      !resolvesToEmbedderOrigin(resolvedUrl) && originOf(resolvedUrl) !== originOf(target.url);
+    const isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, resolvedUrl);
     const childFrame = makeChildFrameState({
       frameId: childFrameId,
       parentFrameId: parentFrame.frameId,
@@ -5228,24 +5382,211 @@ function discoverChildFramesFromScan(
   return registered;
 }
 
-async function backfillIframeOwnerNodeIds(target: TargetState): Promise<void> {
-  const ps = target.pageScript;
-  if (!ps) return;
-  const frames = [...target.frames.values()]
-    .filter((f) => f.parentFrameId === mainFrame(target).frameId)
-    .filter((f) => f.ownerBackendNodeId === -1);
+async function backfillChildOwnerNodeIds(
+  ps: PageScriptStub,
+  frames: readonly FrameState[],
+  claimedIds?: ReadonlySet<number>,
+): Promise<void> {
   if (frames.length === 0) return;
   try {
     const r = await stubQueryDom(ps, "querySelectorAll", {
       selector: "iframe",
     });
-    const ids = Array.isArray(r?.nodeIds) ? r.nodeIds : [];
+    const rawIds = Array.isArray(r?.nodeIds) ? r.nodeIds : [];
+    const ids = claimedIds
+      ? rawIds.filter((id): id is number => typeof id === "number" && !claimedIds.has(id))
+      : rawIds.filter((id): id is number => typeof id === "number");
     for (let i = 0; i < frames.length && i < ids.length; i++) {
       const frame = frames[i];
       const id = ids[i];
       if (frame && typeof id === "number") frame.ownerBackendNodeId = id;
     }
   } catch {}
+}
+
+async function backfillIframeOwnerNodeIds(target: TargetState): Promise<void> {
+  const ps = target.pageScript;
+  if (!ps) return;
+  const frames = [...target.frames.values()]
+    .filter((f) => f.parentFrameId === mainFrame(target).frameId)
+    .filter((f) => f.ownerBackendNodeId === -1);
+  await backfillChildOwnerNodeIds(ps, frames);
+}
+
+// Reconciles static nested frames inside a freshly spawned child isolate: backfills live owner
+// node ids for already-registered children, or discovers and loads static children from its scan.
+async function setupOopifChildFrames(
+  ctx: DispatchCtx,
+  target: TargetState,
+  parent: FrameState,
+  stub: PageScriptStub,
+  docScan: DocScan,
+  preExistingChildren: readonly FrameState[],
+  generationAtStart: number,
+): Promise<void> {
+  const preExistingSet = new Set(preExistingChildren);
+  const claimedIds = new Set<number>();
+  for (const c of target.frames.values()) {
+    if (
+      c.parentFrameId === parent.frameId &&
+      !c.detached &&
+      !preExistingSet.has(c) &&
+      c.ownerBackendNodeId >= 0
+    ) {
+      claimedIds.add(c.ownerBackendNodeId);
+    }
+  }
+  const livePreExisting = preExistingChildren.filter(
+    (c) => !c.detached && target.frames.get(c.frameId) === c,
+  );
+  if (livePreExisting.length > 0) {
+    await backfillChildOwnerNodeIds(stub, livePreExisting, claimedIds);
+    return;
+  }
+  if (docScan.iframes.length === 0 || frameDepth(target, parent) >= MAX_IFRAME_DEPTH) return;
+  const budget = parent.domBudget ?? newChildFrameBudget();
+  const discovered = discoverChildFramesFromScan(target, parent, docScan, budget);
+  if (discovered.length === 0) return;
+  await backfillChildOwnerNodeIds(stub, discovered, claimedIds);
+  if (
+    ctx.browser.wsClosing ||
+    target.navigateGeneration !== generationAtStart ||
+    parent.detached ||
+    parent.pageScript !== stub
+  ) {
+    return;
+  }
+  emitChildFrameAttachAndStart(
+    ctx,
+    target.frames,
+    discovered,
+    targetSessions(target, undefined),
+    target.crossOriginIsolated === true,
+  );
+  const ancestors = frameAncestorUrls(target, parent);
+  await Promise.all(
+    discovered.map((child) =>
+      finishOopifDiscoveredChild(ctx, target, parent, child, ancestors, generationAtStart),
+    ),
+  );
+}
+
+async function installAndSpawnNestedChild(
+  ctx: DispatchCtx,
+  target: TargetState,
+  child: FrameState,
+  generationAtStart: number,
+): Promise<void> {
+  if (
+    ctx.browser.wsClosing ||
+    target.navigateGeneration !== generationAtStart ||
+    child.detached ||
+    target.frames.get(child.frameId) !== child
+  ) {
+    releaseFrameDom(child);
+    return;
+  }
+  const ownerPs = frameOwnerPageScript(target, child);
+  if (
+    ownerPs &&
+    child.ownerBackendNodeId >= 0 &&
+    typeof (ownerPs as { installIframeContent?: unknown }).installIframeContent === "function"
+  ) {
+    const crossOrigin =
+      !!child.url && child.url !== "about:blank" && frameFacadeIsCrossOrigin(child);
+    let html = "";
+    if (child.dom && !crossOrigin) {
+      try {
+        html = child.dom.snapshotHTML(0);
+      } catch {}
+    }
+    try {
+      await ownerPs.installIframeContent({
+        frameId: child.frameId,
+        ownerBackendNodeId: child.ownerBackendNodeId,
+        html,
+        url: child.url,
+        baseUrl: isSrcdocUrl(child.url) ? child.baseUrl : child.url,
+        failed: !child.dom && !crossOrigin && child.url !== "about:blank",
+        mimeType: child.mimeType,
+        crossOrigin,
+        sandbox: child.sandbox,
+        doctype: childFrameDoctypes.get(child) ?? null,
+      });
+    } catch (err) {
+      console.warn(
+        "[kitesurf-iframe] installIframeContent failed for " + child.url + ":",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+  releaseFrameDom(child);
+  if (child.url && child.url !== "about:blank" && frameNeedsIsolate(child) && target.pageScript) {
+    await spawnOopifPipeline(ctx, target, child);
+  }
+  if (
+    !ctx.browser.wsClosing &&
+    target.navigateGeneration === generationAtStart &&
+    !child.detached
+  ) {
+    const loadedChildren = [...target.frames.values()].filter(
+      (gc) => gc.parentFrameId === child.frameId && !gc.detached && gc.pendingLoad !== null,
+    );
+    if (loadedChildren.length > 0) {
+      await Promise.all(
+        loadedChildren.map(async (gc) => {
+          const pending = gc.pendingLoad;
+          gc.pendingLoad = null;
+          if (pending) await pending.catch(() => {});
+          await installAndSpawnNestedChild(ctx, target, gc, generationAtStart);
+        }),
+      );
+    }
+  }
+  emitChildFrameDclLoad(ctx, target, child, undefined);
+}
+
+async function finishOopifDiscoveredChild(
+  ctx: DispatchCtx,
+  target: TargetState,
+  parent: FrameState,
+  child: FrameState,
+  ancestors: ReadonlySet<string>,
+  generationAtStart: number,
+): Promise<void> {
+  if (
+    ctx.browser.wsClosing ||
+    target.navigateGeneration !== generationAtStart ||
+    parent.detached ||
+    child.detached ||
+    target.frames.get(child.frameId) !== child
+  ) {
+    return;
+  }
+  const cycled = child.url !== "" && child.url !== "about:blank" && ancestors.has(child.url);
+  if (cycled) {
+    console.warn(`[kitesurf-iframe] cycle detected, skipping fetch for ${child.url}`);
+    child.readyState = "complete";
+    emitChildFrameDclLoad(ctx, target, child, undefined);
+    return;
+  }
+  if (
+    !child.isCrossOrigin &&
+    child.sandbox.sameOrigin &&
+    child.url !== "about:blank" &&
+    child.url !== ""
+  ) {
+    await loadChildFrame(
+      ctx,
+      target,
+      child,
+      undefined,
+      frameDepth(target, child),
+      ancestors,
+      child.domBudget ?? newChildFrameBudget(),
+    );
+  }
+  await installAndSpawnNestedChild(ctx, target, child, generationAtStart);
 }
 
 // One navigation may register this many child frames, and retain at most MAX_DOCUMENT_BYTES of
@@ -5755,13 +6096,20 @@ function handleFrameNavigationEvent(
   } else if (event === "kitesurf.navigatedWithinDocument" && params.kind === "navigate") {
     const navigation = navigateFrameFromScript(ctx, target, frame, params, from);
     ctx.ctx.waitUntil(navigation.catch(() => {}));
+  } else if (event === "kitesurf.navigatedWithinDocument" && params.kind === "frameStep") {
+    if (params.historyDelta === undefined) recordFrameStep(target, frame.frameId);
+    else traverseFrameStepHistory(target, frame.frameId, params.historyDelta);
+    tellFramesHistoryLength(target);
+  } else {
+    handleChildFrameUpstreamEvent(ctx, target, frame, undefined, event, params);
   }
 }
 
 function setFrameUrl(target: TargetState, frame: FrameState, url: string): void {
   frame.url = url;
   frame.securityOrigin = originOf(url);
-  frame.isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
+  const parentFrame = frame.parentFrameId ? target.frames.get(frame.parentFrameId) : undefined;
+  frame.isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, url);
 }
 
 function detachFrame(
@@ -5809,7 +6157,14 @@ async function navigateFrameFromScript(
   from: { url: string; sandbox: SandboxRestrictions },
 ): Promise<void> {
   const url = typeof params.url === "string" ? params.url : "";
-  if (frame.parentFrameId !== target.frameId || !/^(https?|data):/i.test(url)) return;
+  if (
+    frame.parentFrameId === null ||
+    frame.detached ||
+    target.frames.get(frame.frameId) !== frame ||
+    !/^(https?|data):/i.test(url)
+  ) {
+    return;
+  }
   if (from.sandbox.sameOrigin) applyReportedCookieWrites(ctx, target, params, from.url);
   if (isReloadLoop(frame, url)) return;
   const origin = (from.sandbox.sameOrigin ? initiatorOriginOf(from.url) : null) ?? "null";
@@ -5862,16 +6217,19 @@ async function reportFrameLoad(
   // Before the page reports the step: from then on the tab's list has it, and a document that
   // this one goes to later must not add it again.
   Object.assign(frame.startedBy, { loading: false, adds: false });
-  await target.pageScript?.installIframeContent({
-    frameId: frame.frameId,
-    ownerBackendNodeId: frame.ownerBackendNodeId,
-    html: "",
-    url: "",
-    failed: false,
-    crossOrigin: true,
-    sandbox: frame.sandbox,
-    ...(key ? { ownNavigation: { key, adds } } : {}),
-  });
+  const ownerPs = frameOwnerPageScript(target, frame);
+  if (ownerPs && frame.ownerBackendNodeId >= 0) {
+    await ownerPs.installIframeContent({
+      frameId: frame.frameId,
+      ownerBackendNodeId: frame.ownerBackendNodeId,
+      html: "",
+      url: "",
+      failed: false,
+      crossOrigin: true,
+      sandbox: frame.sandbox,
+      ...(key ? { ownNavigation: { key, adds } } : {}),
+    });
+  }
   tellFramesHistoryLength(target);
   emitChildFrameDclLoad(ctx, target, frame, undefined);
 }
@@ -6009,22 +6367,38 @@ function handleUpstreamFrameEvent(
     return;
   }
 
+  handleChildFrameUpstreamEvent(ctx, target, mainFrame(target), sessionId, event, params);
+}
+
+function handleChildFrameUpstreamEvent(
+  ctx: DispatchCtx,
+  target: TargetState,
+  parentFrame: FrameState,
+  sessionId: string | undefined,
+  event: UpstreamEventName,
+  params: ReceivedUpstreamParams,
+): void {
   const frameId = typeof params.frameId === "string" ? params.frameId : null;
   if (!frameId) return;
   if (event === "kitesurf.frameAttached") {
     if (target.frames.has(frameId)) return;
+    if (
+      frameDepth(target, parentFrame) >= MAX_IFRAME_DEPTH ||
+      target.frames.size > MAX_CHILD_FRAMES
+    ) {
+      return;
+    }
     const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
     const ownerBackendNodeId =
       typeof params.ownerBackendNodeId === "number" ? params.ownerBackendNodeId : -1;
-    const isCrossOrigin = !resolvesToEmbedderOrigin(url) && originOf(url) !== originOf(target.url);
-    const parentFrame = target.frames.get(target.frameId);
+    const isCrossOrigin = isCrossOriginFrameUrl(target, parentFrame, url);
     const frame = makeChildFrameState({
       frameId,
-      parentFrameId: target.frameId,
+      parentFrameId: parentFrame.frameId,
       loaderId: mintLoaderId(),
       url,
       sandbox: childSandboxRestrictions(
-        parentFrame?.sandbox ?? SANDBOX_ALLOW_ALL,
+        parentFrame.sandbox,
         typeof params.sandbox === "string" ? params.sandbox : null,
       ),
       name: typeof params.name === "string" ? params.name : "",
@@ -6040,7 +6414,7 @@ function handleUpstreamFrameEvent(
     for (const s of sessions) {
       ctx.emit({
         method: "Page.frameAttached",
-        params: { frameId, parentFrameId: target.frameId },
+        params: { frameId, parentFrameId: parentFrame.frameId },
         sessionId: s,
       });
     }
@@ -6060,7 +6434,7 @@ function handleUpstreamFrameEvent(
   // Unknown when a load of the page ends after its iframe was removed. The frame does not come
   // back then: an iframe that is inserted again is another frame.
   const frame = target.frames.get(frameId);
-  if (!frame || frame.parentFrameId === null) return;
+  if (!frame || frame.parentFrameId !== parentFrame.frameId) return;
   if (event === "kitesurf.frameRestored") {
     const document = keptFrameDocument(target, params.key);
     if (!document) return;
@@ -6078,9 +6452,8 @@ function handleUpstreamFrameEvent(
     // page-script snapshots the owner attribute when the navigation starts; a later attribute
     // change only affects the next navigation.
     if (Object.prototype.hasOwnProperty.call(params, "sandbox")) {
-      const parentFrame = target.frames.get(frame.parentFrameId);
       frame.sandbox = childSandboxRestrictions(
-        parentFrame?.sandbox ?? SANDBOX_ALLOW_ALL,
+        parentFrame.sandbox,
         typeof params.sandbox === "string" ? params.sandbox : null,
       );
     }
@@ -6095,7 +6468,7 @@ function handleUpstreamFrameEvent(
     if (!frame.pageScript && !frame.oopifSpawning) {
       if (frameNeedsIsolate(frame)) {
         ctx.ctx.waitUntil(spawnOopifPipeline(ctx, target, frame).catch(() => {}));
-      } else {
+      } else if (parentFrame.frameId === target.frameId) {
         announceParentHostedFrameContext(ctx, target, frame);
       }
     }
