@@ -20,7 +20,7 @@ use super::flow::{
 use super::island::{Islands, Reason};
 use super::lines::AtomicRange;
 use super::record::{
-    BlockRecord, Chunks, CounterPiece, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD,
+    BlockRecord, Chunks, CounterPieces, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD,
     RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
@@ -68,7 +68,7 @@ pub(super) struct Records {
     pub(super) captions: rustc_hash::FxHashMap<u32, f32>,
     /// Used borders of collapsed tables and their cells, keyed by record.
     pub(super) borders: rustc_hash::FxHashMap<u32, PhysicalEdges>,
-    pub(super) counter_pieces: Vec<CounterPiece>,
+    pub(super) counter_pieces: CounterPieces,
     pub(super) stats: nested::Stats,
 }
 
@@ -116,6 +116,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         state: &'r mut State,
     ) -> Self {
         islands.used = state.islands_used;
+        if !state.is_started {
+            records.counter_pieces.clear();
+        }
         // The state must not depend on what the last sweep looked up.
         for frame in &mut state.frames {
             let style = doc.element(frame.node).and_then(|el| styles.of(el));

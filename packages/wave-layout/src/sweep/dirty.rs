@@ -8,7 +8,7 @@ use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 
 use super::generated::GeneratedText;
-use super::record::CounterPiece;
+use super::record::CounterPieces;
 use super::styles::Styles;
 use crate::dirty_nodes::DirtyNodes;
 
@@ -141,7 +141,7 @@ impl Marks {
 
 fn mark_counters(
     doc: &Document,
-    pieces: &[CounterPiece],
+    pieces: &CounterPieces,
     index_of: &impl Fn(NodeId) -> Option<u32>,
     out: &mut Marks,
 ) {
@@ -149,17 +149,17 @@ fn mark_counters(
         return;
     }
     let mut generated = GeneratedText::new(doc);
-    for piece in pieces {
-        let next = generated.piece(piece.node, piece.before);
+    for (node, before, old_text) in pieces.iter() {
+        let next = generated.piece(node, before);
         let differs = match next {
             Some(new) => {
                 let text = &generated.buffer()[new.start as usize..new.end as usize];
-                text != piece.text
+                text != old_text
             }
             None => true,
         };
         if differs {
-            out.mark_node(doc, piece.node, DIRTY, index_of);
+            out.mark_node(doc, node, DIRTY, index_of);
         }
     }
 }
@@ -173,7 +173,7 @@ pub(super) fn build(
     options: u8,
     emptied: Option<&[NodeId]>,
     raw_damage: Damage,
-    counter_pieces: &[CounterPiece],
+    counter_pieces: &CounterPieces,
     out: &mut Marks,
 ) {
     out.reset(records);

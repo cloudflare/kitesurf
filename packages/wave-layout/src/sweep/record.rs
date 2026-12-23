@@ -6,6 +6,7 @@
 
 use std::mem::size_of;
 
+use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
 use crate::geometry::PhysicalRect;
@@ -61,12 +62,55 @@ pub(super) struct BlockRecord {
     pub(super) key: [u32; 2],
 }
 
-/// Generated text of a pseudo element that read a counter, as the sweep last made it.
-#[derive(Clone, Debug)]
+/// One generated text piece that read a counter, with its bytes in `CounterPieces::buffer`.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct CounterPiece {
     pub(super) node: NodeId,
     pub(super) before: bool,
-    pub(super) text: String,
+    pub(super) start: u32,
+    pub(super) end: u32,
+}
+
+/// The generated text pieces that read a counter, each (node, before) once, in one buffer.
+#[derive(Debug, Default)]
+pub(super) struct CounterPieces {
+    buffer: String,
+    pieces: Vec<CounterPiece>,
+    seen: FxHashMap<(NodeId, bool), ()>,
+}
+
+impl CounterPieces {
+    pub(super) fn clear(&mut self) {
+        self.buffer.clear();
+        self.pieces.clear();
+        self.seen.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, node: NodeId, before: bool, text: &str) {
+        if self.seen.contains_key(&(node, before)) {
+            return;
+        }
+        self.seen.insert((node, before), ());
+        let start = self.buffer.len() as u32;
+        self.buffer.push_str(text);
+        self.pieces.push(CounterPiece {
+            node,
+            before,
+            start,
+            end: self.buffer.len() as u32,
+        });
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (NodeId, bool, &str)> + '_ {
+        self.pieces.iter().map(|piece| {
+            let text = &self.buffer[piece.start as usize..piece.end as usize];
+            (piece.node, piece.before, text)
+        })
+    }
 }
 
 /// Lines of one block. The text starts at `first`, and ends at the next block or with the parent.

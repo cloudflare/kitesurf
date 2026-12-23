@@ -17,7 +17,7 @@ use super::flow::{
 };
 use super::island::{Island, Reason};
 use super::lines::AtomicRange;
-use super::record::{BlockRecord, CounterPiece, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
+use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
 use super::walk::{Sweep, Top};
@@ -296,11 +296,13 @@ impl Sweep<'_, '_> {
             return false;
         }
         if piece.reads_counter {
-            let text =
-                self.styles.generated_buffer()[piece.start as usize..piece.end as usize].to_owned();
-            self.records
-                .counter_pieces
-                .push(CounterPiece { node, before, text });
+            let start = piece.start as usize;
+            let end = piece.end as usize;
+            self.records.counter_pieces.insert(
+                node,
+                before,
+                &self.styles.generated_buffer()[start..end],
+            );
         }
         self.finder.note_style(piece.address, &style);
         pieces.push(Piece {
