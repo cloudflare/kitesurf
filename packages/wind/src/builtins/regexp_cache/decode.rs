@@ -242,52 +242,6 @@ fn decode_non_unicode(units: &[u16]) -> Vec<u32> {
     out
 }
 
-fn rewrite_icase_brackets(decoded: Vec<u32>) -> Vec<u32> {
-    let slash = u32::from(b'\\');
-    let open = u32::from(b'[');
-    let close = u32::from(b']');
-    let caret = u32::from(b'^');
-    let word = u32::from(b'w');
-    let non_word = u32::from(b'W');
-    let mut out = Vec::with_capacity(decoded.len());
-    let mut index = 0usize;
-    while index < decoded.len() {
-        if decoded[index] == slash {
-            out.push(slash);
-            index += 1;
-            if let Some(&next) = decoded.get(index) {
-                out.push(next);
-                index += 1;
-            }
-            continue;
-        }
-        let tail = &decoded[index..];
-        if tail.starts_with(&[open, caret, slash, non_word, close]) {
-            out.extend_from_slice(&[slash, word]);
-            index += 5;
-            continue;
-        }
-        if tail.starts_with(&[open, caret, slash, word, close]) {
-            out.extend_from_slice(&[slash, non_word]);
-            index += 5;
-            continue;
-        }
-        if tail.starts_with(&[open, slash, non_word, close]) {
-            out.extend_from_slice(&[slash, non_word]);
-            index += 4;
-            continue;
-        }
-        if tail.starts_with(&[open, slash, word, close]) {
-            out.extend_from_slice(&[slash, word]);
-            index += 4;
-            continue;
-        }
-        out.push(decoded[index]);
-        index += 1;
-    }
-    out
-}
-
 /// Decodes ECMAScript pattern source into the code points regress parses.
 pub(super) fn decode_pattern(units: &[u16], flags: RegExpFlags) -> Result<Vec<u32>, JsError> {
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
@@ -297,9 +251,9 @@ pub(super) fn decode_pattern(units: &[u16], flags: RegExpFlags) -> Result<Vec<u3
     } else {
         decode_non_unicode(units)
     };
-    Ok(match (icase, unicode) {
-        (true, true) => rewrite_icase_brackets(decoded),
-        (true, false) => super::legacy_case::spell_out_classes(&decoded),
-        (false, _) => decoded,
+    Ok(if icase && !unicode {
+        super::legacy_case::spell_out_classes(&decoded)
+    } else {
+        decoded
     })
 }
