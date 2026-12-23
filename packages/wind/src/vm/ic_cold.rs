@@ -221,7 +221,12 @@ fn describe_get(
             Found::Data(_) => IcKind::Dictionary,
             Found::Accessor(_) => IcKind::Accessor,
         };
-        return Some(make_entry(ShapeId::DICT, 0, pack_kind(kind)));
+        let slot = if kind == IcKind::Accessor {
+            u32::MAX
+        } else {
+            0
+        };
+        return Some(make_entry(ShapeId::DICT, slot, pack_kind(kind)));
     }
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
@@ -477,13 +482,14 @@ pub(crate) fn read_prop_ic(
     obj: Value,
     pc: u32,
 ) -> OpResult {
-    super::call::store_pc(vm, pc + 1);
+    let Some(caller) = vm.frames.last_mut() else {
+        return OpResult::Unhandled;
+    };
+    caller.pc = pc + 1;
+    let (chunk, reg_end) = (caller.chunk, caller.reg_end as usize);
     // Getters can read each other without a single call, and setters can assign to each other. All
     // that this needs is still in the registers of the instruction.
     vm.safe_point(host);
-    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
-        return OpResult::Unhandled;
-    };
     let ic_index = usize::from(decode_c(word));
     let dest = decode_a(word);
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
@@ -493,11 +499,17 @@ pub(crate) fn read_prop_ic(
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
+    if cache.aux == IcKind::Accessor as u32
+        && cache.slot_or_pic < super::ic::GETTER_SLOTS
+        && super::call::enter_fast_getter(vm, cache, obj, dest, reg_end)
+    {
+        return OpResult::Caught;
+    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, pc) {
         return private_ops::read(vm, host, site, obj, Some(dest));
     }
     let e = if may_have_accessor(cache.aux) {
-        match enter_getter(vm, host, cache, obj, dest, pc) {
+        match enter_getter(vm, host, cache, obj, dest, pc, chunk, ic_index) {
             Entered::Entered => return OpResult::Caught,
             Entered::Done(result) => return result,
             other => other,

@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
-use crate::value::{ElementsId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
 use super::property::{typed_view, write_own_slot};
 use super::{OpResult, Vm};
@@ -22,8 +22,8 @@ mod tests;
 
 use proto_cache::Accessor;
 pub(crate) use proto_cache::{
-    Found, ProtoCache, answered_by_kind, describe, find, inherited, inherits_no_index,
-    inherits_no_index_at, lookup, place, watch,
+    Found, GETTER_SLOTS, ProtoCache, answered_by_kind, describe, find, getter_at, inherited,
+    inherits_no_index, inherits_no_index_at, lookup, note_getter_miss, place, record_getter, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
@@ -597,6 +597,57 @@ pub(crate) enum Entered {
     Done(OpResult),
     Absent,
     Failed(Value),
+}
+
+pub(crate) fn pic_accessor_slot(
+    vm: &Vm,
+    chunk: ChunkId,
+    pic_index: u32,
+    shape: ShapeId,
+) -> Option<u32> {
+    let body = vm.chunks.get(chunk)?.as_resident()?;
+    let table = body.pics.get(pic_index as usize)?;
+    let len = usize::from(table.len);
+    table.entries.iter().take(len).find_map(|entry| {
+        (entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32)
+            .then_some(entry.slot_or_target)
+    })
+}
+
+pub(crate) fn store_accessor_slot(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    ic_index: usize,
+    cache: InlineCache,
+    shape: ShapeId,
+    slot: u32,
+) {
+    let Some(body) = vm
+        .chunks
+        .get_mut(chunk)
+        .and_then(|entry| entry.as_resident_mut())
+    else {
+        return;
+    };
+    if cache.aux == IcKind::Accessor as u32 {
+        if let Some(ic) = body.ics.get_mut(ic_index) {
+            ic.slot_or_pic = slot;
+        }
+        return;
+    }
+    if cache.aux != IcKind::Polymorphic as u32 {
+        return;
+    }
+    let Some(table) = body.pics.get_mut(cache.slot_or_pic as usize) else {
+        return;
+    };
+    let len = usize::from(table.len);
+    if let Some(entry) = table.entries[..len]
+        .iter_mut()
+        .find(|entry| entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32)
+    {
+        entry.slot_or_target = slot;
+    }
 }
 
 /// Whether a polymorphic site holds an accessor entry for `shape`.

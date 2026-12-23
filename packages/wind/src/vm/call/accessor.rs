@@ -5,14 +5,17 @@
 //! Runs getters and setters in the current interpreter loop. Most of them only read or write
 //! one field, so starting a nested loop for each would take several times as long as its work.
 
-use crate::compiler::bytecode::InlineCache;
+use crate::compiler::bytecode::{IcKind, InlineCache};
 use crate::host::HostHooks;
-use crate::value::Value;
+use crate::value::{ChunkId, Value};
 
 use super::super::{OpResult, Vm, exception, property};
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
-use super::super::ic::{Entered, cached_getter, cached_setter};
-use super::start::{Place, find_plain, push};
+use super::super::ic::{
+    Entered, GETTER_SLOTS, cached_getter, cached_setter, getter_at, note_getter_miss,
+    pic_accessor_slot, record_getter, store_accessor_slot,
+};
+use super::start::{Place, Target, find_plain, push};
 
 struct Call {
     function: Value,
@@ -24,6 +27,7 @@ struct Call {
 
 /// Pushes a JS getter frame or calls a stateless built-in getter directly. `Absent` or `Failed`
 /// leaves the read to the general miss path.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enter_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -31,7 +35,30 @@ pub(crate) fn enter_getter(
     object: Value,
     dest: u8,
     instr_pc: u32,
+    chunk: ChunkId,
+    ic_index: usize,
 ) -> Entered {
+    if cache.aux == IcKind::Polymorphic as u32
+        && let Some(id) = object.as_object()
+        && let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id))
+    {
+        let header = vm.heap.header(id);
+        if vm.frames.len() < MAX_CALL_DEPTH
+            && let Some(target) = getter_at(vm, header, id, cache.atom, slot)
+        {
+            let base = vm.register_top();
+            let place = Place {
+                ret_dst: u16::from(dest),
+                ..Place::new(base, 0)
+            };
+            push(vm, &target, place);
+            vm.regs[base] = object;
+            return Entered::Entered;
+        }
+        if slot < GETTER_SLOTS {
+            note_getter_miss(vm);
+        }
+    }
     let Some(function) = cached_getter(vm, cache, object) else {
         return Entered::Absent;
     };
@@ -42,7 +69,14 @@ pub(crate) fn enter_getter(
         dest: u16::from(dest),
         resume_pc: instr_pc + 1,
     };
-    if enter(vm, call).is_some() {
+    if let Some(target) = enter(vm, call) {
+        if let Some(id) = object.as_object()
+            && (cache.aux == IcKind::Accessor as u32 || cache.aux == IcKind::Polymorphic as u32)
+            && let Some(slot) = record_getter(vm, id, cache.atom, target)
+        {
+            let shape = vm.heap.shape_of(id);
+            store_accessor_slot(vm, chunk, ic_index, cache, shape, slot);
+        }
         return Entered::Entered;
     }
     if let Some(result) = super::native::call_getter(vm, host, function, object, instr_pc) {
@@ -129,9 +163,39 @@ pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc
     enter(vm, call).is_some()
 }
 
+/// Enters a pre-resolved JS getter from `ProtoCache::getters` in one step with a single
+/// receiver header read. Caller already stored `caller.pc = pc + 1`.
+#[inline(always)]
+pub(crate) fn enter_fast_getter(
+    vm: &mut Vm,
+    cache: InlineCache,
+    object: Value,
+    dest: u8,
+    base: usize,
+) -> bool {
+    let Some(id) = object.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.shape != cache.shape || vm.frames.len() >= MAX_CALL_DEPTH {
+        return false;
+    }
+    let Some(target) = getter_at(vm, header, id, cache.atom, cache.slot_or_pic) else {
+        note_getter_miss(vm);
+        return false;
+    };
+    let place = Place {
+        ret_dst: u16::from(dest),
+        ..Place::new(base, 0)
+    };
+    push(vm, &target, place);
+    vm.regs[base] = object;
+    true
+}
+
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound
 /// functions, generators and async functions do more than to run a frame, or throw.
-fn enter(vm: &mut Vm, call: Call) -> Option<()> {
+fn enter(vm: &mut Vm, call: Call) -> Option<Target> {
     let callee = call.function.as_object()?;
     if vm.frames.len() >= MAX_CALL_DEPTH {
         return None;
@@ -152,7 +216,7 @@ fn enter(vm: &mut Vm, call: Call) -> Option<()> {
     if let Some(argument) = call.argument {
         vm.regs[base + 1] = argument;
     }
-    Some(())
+    Some(target)
 }
 
 #[cfg(test)]
@@ -432,6 +496,120 @@ mod tests {
         ] {
             check(source);
         }
+    }
+
+    #[test]
+    fn getter_cache_hits_on_own_and_inherited_getters_and_counts_misses() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const own = { get a() { return 11 } };
+                 class Base { constructor(v) { this.v = v } get x() { return this.v } }
+                 class Sub extends Base {}
+                 const sub = new Sub(22);
+                 const readOwn = (o) => o.a;
+                 const readSub = (o) => o.x;
+                 readOwn(own); readOwn(own);
+                 readSub(sub); readSub(sub);",
+            )
+            .expect("setup");
+        let misses_before = engine.realm().vm.proto_cache.getter_misses();
+        let nested_before = total(Event::NestedRun);
+        let result = engine
+            .eval_script(
+                "(() => { let s = 0; for (let i = 0; i < 20; i++) s += readOwn(own) + readSub(sub); return s })()",
+            )
+            .expect("loop");
+        assert_eq!(result, "660");
+        assert_eq!(engine.realm().vm.proto_cache.getter_misses(), misses_before);
+        assert_eq!(total(Event::NestedRun) - nested_before, 1);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "Object.defineProperty(own, 'a', { get() { return 100 } }); readOwn(own)"
+                )
+                .expect("redefine own"),
+            "100"
+        );
+        assert_eq!(
+            engine
+                .eval_script(
+                    "Object.defineProperty(Base.prototype, 'x', { get() { return this.v + 5 } }); readSub(sub)"
+                )
+                .expect("redefine base"),
+            "27"
+        );
+        assert_eq!(
+            engine
+                .eval_script(
+                    "Object.defineProperty(Sub.prototype, 'x', { get() { return 300 } }); readSub(sub)"
+                )
+                .expect("redefine sub"),
+            "300"
+        );
+        assert_eq!(
+            engine
+                .eval_script("Object.defineProperty(sub, 'x', { value: 400 }); readSub(sub)")
+                .expect("shadow own"),
+            "400"
+        );
+        assert!(
+            engine.realm().vm.proto_cache.getter_misses() >= misses_before + 3,
+            "misses: {} before: {}",
+            engine.realm().vm.proto_cache.getter_misses(),
+            misses_before
+        );
+    }
+
+    #[test]
+    fn getter_cache_survives_gc_eviction_lazy_stubs_and_dict_inheriting_accessor() {
+        let mut engine = Engine::new().expect("engine");
+        let result = engine
+            .eval_script(
+                "const o = { get a() { return 7 } }; const read = (x) => x.a; [read(o), read(o), read(o)].join()",
+            )
+            .expect("setup");
+        assert_eq!(result, "7,7,7");
+        let misses = engine.realm().vm.proto_cache.getter_misses();
+        engine.realm_mut().vm.chunks.note_eviction();
+        assert_eq!(engine.eval_script("read(o)").expect("evict"), "7");
+        assert!(engine.realm().vm.proto_cache.getter_misses() > misses);
+        engine
+            .eval_script("Object.defineProperty(o, 'a', { get() { return 8 } }); ({ tmp: 1 });")
+            .expect("redefine");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(
+            engine.eval_script("[read(o), read(o)].join()").expect("gc"),
+            "8,8"
+        );
+
+        let mut lazy = Engine::new().expect("engine");
+        lazy.realm_mut().vm.enable_lazy_compilation_forced();
+        assert_eq!(
+            lazy.eval_script(
+                "const o = { get a() { return 42 } }; const read = (x) => x.a; [read(o), read(o), read(o)].join()"
+            )
+            .expect("lazy"),
+            "42,42,42"
+        );
+
+        let dict = "(() => {
+            const p = { get a() { return 1 } };
+            const d = Object.create(p);
+            Object.defineProperty(d, 'other', { get() { return 0 } });
+            const read = (x) => x.a;
+            const before = [read(d), read(d), read(d)].join();
+            Object.defineProperty(d, 'a', { value: 9 });
+            return before + '|' + read(d);
+        })()";
+        assert_eq!(crate::eval_fresh(dict).expect("dict"), "1,1,1|9");
+
+        let cloned = engine.realm().vm.clone();
+        assert_eq!(cloned.proto_cache.getter_misses(), 0);
+        assert_eq!(engine.eval_script("read(o)").expect("original"), "8");
     }
 
     /// In a function with more than 256 names, an assignment and a literal share one cache. A
