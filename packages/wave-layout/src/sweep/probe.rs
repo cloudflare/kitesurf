@@ -172,7 +172,8 @@ impl SweepProbe {
                 paragraph.y,
                 paragraph.height,
                 paragraph.first_baseline,
-                paragraph.last_baseline,
+                paragraph.last_top,
+                paragraph.last_ascent,
                 paragraph.widths[0],
                 paragraph.widths[1],
             ];

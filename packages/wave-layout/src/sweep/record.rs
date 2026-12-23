@@ -122,7 +122,9 @@ pub(super) struct ParagraphRecord {
     pub(super) y: f32,
     pub(super) height: f32,
     pub(super) first_baseline: f32,
-    pub(super) last_baseline: f32,
+    /// The top and the ascent of the last line, so both orders of the sum stay exact.
+    pub(super) last_top: f32,
+    pub(super) last_ascent: f32,
     /// The lines stay the same in this range of widths.
     pub(super) widths: [f32; 2],
 }
@@ -150,7 +152,7 @@ pub(super) struct PositionedRecord {
 }
 
 const _: () = assert!(size_of::<BlockRecord>() == 64);
-const _: () = assert!(size_of::<ParagraphRecord>() == 36);
+const _: () = assert!(size_of::<ParagraphRecord>() == 40);
 
 const CHUNK_BYTES: usize = 64 * 1024;
 

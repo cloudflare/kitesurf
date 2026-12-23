@@ -27,7 +27,6 @@ pub(super) struct Ask<'a> {
     pub(super) generation: u32,
     /// No atomics, positioned boxes, floats beside the lines or generated pieces.
     pub(super) clean: bool,
-    pub(super) all: bool,
     pub(super) marks: Option<&'a Marks>,
 }
 
@@ -87,9 +86,6 @@ impl Kept {
             return false;
         };
         if old.first != ask.first || old.lines == 0 || old.height <= 0.0 {
-            return false;
-        }
-        if ask.all && old.lines > 1 {
             return false;
         }
         if CHECK_WIDTHS {

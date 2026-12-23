@@ -347,11 +347,8 @@ impl Differ<'_> {
                 old.first_baseline,
                 new.first_baseline,
             ),
-            (
-                "paragraph.last_baseline",
-                old.last_baseline,
-                new.last_baseline,
-            ),
+            ("paragraph.last_top", old.last_top, new.last_top),
+            ("paragraph.last_ascent", old.last_ascent, new.last_ascent),
             ("paragraph.widths0", old.widths[0], new.widths[0]),
             ("paragraph.widths1", old.widths[1], new.widths[1]),
         ] {

@@ -31,14 +31,15 @@ const BLOCK_NAMES: [&str; 16] = [
     "key1",
 ];
 
-const PARAGRAPH_NAMES: [&str; 9] = [
+const PARAGRAPH_NAMES: [&str; 10] = [
     "block",
     "first",
     "lines",
     "y",
     "height",
     "first_baseline",
-    "last_baseline",
+    "last_top",
+    "last_ascent",
     "widths0",
     "widths1",
 ];
@@ -64,7 +65,7 @@ fn block_fields(record: &BlockRecord) -> [u32; 16] {
     ]
 }
 
-fn paragraph_fields(record: &ParagraphRecord) -> [u32; 9] {
+fn paragraph_fields(record: &ParagraphRecord) -> [u32; 10] {
     [
         record.block,
         record.first.raw(),
@@ -72,7 +73,8 @@ fn paragraph_fields(record: &ParagraphRecord) -> [u32; 9] {
         record.y.to_bits(),
         record.height.to_bits(),
         record.first_baseline.to_bits(),
-        record.last_baseline.to_bits(),
+        record.last_top.to_bits(),
+        record.last_ascent.to_bits(),
         record.widths[0].to_bits(),
         record.widths[1].to_bits(),
     ]
@@ -189,7 +191,7 @@ fn extra(blocks: &Chunks<BlockRecord>, paragraphs: &Chunks<ParagraphRecord>) -> 
         if paragraph.first_baseline.is_nan() {
             para_nan_first += 1;
         }
-        if paragraph.last_baseline.is_nan() {
+        if paragraph.last_ascent.is_nan() {
             para_nan_last += 1;
         }
         if let Some(old) = para_prev {

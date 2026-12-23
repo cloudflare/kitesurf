@@ -667,7 +667,8 @@ impl Sweep<'_, '_> {
                     y: used.edge_top,
                     height: (answer.size.block - used.edges_y).max(0.0),
                     first_baseline: root.first_baseline,
-                    last_baseline: root.last_baseline,
+                    last_top: 0.0,
+                    last_ascent: root.last_baseline,
                     widths: [used.width; 2],
                 });
             }

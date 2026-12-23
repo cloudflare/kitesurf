@@ -809,22 +809,24 @@ impl Replay<'_, '_> {
             let last = if c.is_all {
                 (new_y + c.last.0) + c.last.1
             } else {
-                new_y + c.new.last_baseline
+                new_y + (c.new.last_top + c.new.last_ascent)
             };
             let first = (!first.is_nan()).then_some(First::Exact(first));
             let last = (!last.is_nan()).then_some(Last::Exact(last));
             (first, last)
         } else if new_y.to_bits() == old_rec.y.to_bits() {
             let first = (!old_rec.first_baseline.is_nan()).then_some(First::Old);
-            let last = (!old_rec.last_baseline.is_nan()).then_some(Last::Old);
+            let last = (!old_rec.last_ascent.is_nan()).then_some(Last::Old);
             (first, last)
         } else {
             let first = (!old_rec.first_baseline.is_nan())
                 .then_some(First::Exact(new_y + old_rec.first_baseline));
-            let last = if old_rec.last_baseline.is_nan() {
+            let last = if old_rec.last_ascent.is_nan() {
                 None
             } else if self.mixed {
-                Some(Last::Exact(new_y + old_rec.last_baseline))
+                Some(Last::Exact(
+                    new_y + (old_rec.last_top + old_rec.last_ascent),
+                ))
             } else {
                 Some(Last::Unknown)
             };

@@ -430,11 +430,11 @@ fn relayout(
         "",
     );
     let first_baseline = lines.first.0 + lines.first.1;
-    let last_baseline = lines.last.0 + lines.last.1;
     let same = lines.height.to_bits() == old.height.to_bits()
         && lines.count == old.lines
         && first_baseline.to_bits() == old.first_baseline.to_bits()
-        && last_baseline.to_bits() == old.last_baseline.to_bits();
+        && lines.last.0.to_bits() == old.last_top.to_bits()
+        && lines.last.1.to_bits() == old.last_ascent.to_bits();
     let record = ParagraphRecord {
         block: old.block,
         first: old.first,
@@ -442,7 +442,8 @@ fn relayout(
         y: old.y,
         height: lines.height,
         first_baseline,
-        last_baseline,
+        last_top: lines.last.0,
+        last_ascent: lines.last.1,
         widths: lines.widths,
     };
     if same {

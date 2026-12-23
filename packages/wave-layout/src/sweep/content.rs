@@ -178,7 +178,8 @@ impl Sweep<'_, '_> {
             y,
             height,
             first_baseline: old.first_baseline,
-            last_baseline: old.last_baseline,
+            last_top: 0.0,
+            last_ascent: old.last_baseline,
             widths: [frame.used.width; 2],
         });
         self.position_run(&run, paragraph, &[]);
@@ -412,7 +413,6 @@ impl Sweep<'_, '_> {
             hash: self.styles.get(style).hash,
             generation: self.finder.text.fonts.generation(),
             clean,
-            all: is_all,
             marks: self.marks,
         };
         let kept = self
@@ -420,7 +420,7 @@ impl Sweep<'_, '_> {
             .as_deref_mut()
             .and_then(|kept| kept.paragraph(&ask));
         if let Some(old) = kept {
-            return self.kept_lines(index, run, first_node, old);
+            return self.kept_lines(index, run, first_node, old, is_all);
         }
         let mut specs = Vec::new();
         if !atomics.is_empty() {
@@ -587,7 +587,8 @@ impl Sweep<'_, '_> {
             y,
             height: lines.height,
             first_baseline: lines.first.0 + lines.first.1,
-            last_baseline: lines.last.0 + lines.last.1,
+            last_top: lines.last.0,
+            last_ascent: lines.last.1,
             widths: lines.widths,
         });
         if !atomics.is_empty() {
@@ -634,12 +635,24 @@ impl Sweep<'_, '_> {
     }
 
     /// Place the lines of a kept paragraph and write its record with the new y.
-    fn kept_lines(&mut self, index: usize, run: &Run, first: NodeId, old: ParagraphRecord) -> bool {
+    fn kept_lines(
+        &mut self,
+        index: usize,
+        run: &Run,
+        first: NodeId,
+        old: ParagraphRecord,
+        is_all: bool,
+    ) -> bool {
         let placed = self.place_lines(index);
         let frame = &mut self.state.frames[index];
         let y = frame.used.edge_top + placed;
         frame.cursor = placed + old.height;
-        frame.note_baselines(y + old.first_baseline, y + old.last_baseline);
+        let last = if is_all {
+            (y + old.last_top) + old.last_ascent
+        } else {
+            y + (old.last_top + old.last_ascent)
+        };
+        frame.note_baselines(y + old.first_baseline, last);
         frame.note_reach(y, y + old.height);
         let paragraph = self.records.paragraphs.push(ParagraphRecord {
             block: frame.record,
@@ -648,7 +661,8 @@ impl Sweep<'_, '_> {
             y,
             height: old.height,
             first_baseline: old.first_baseline,
-            last_baseline: old.last_baseline,
+            last_top: old.last_top,
+            last_ascent: old.last_ascent,
             widths: old.widths,
         });
         self.position_run(run, paragraph, &[]);

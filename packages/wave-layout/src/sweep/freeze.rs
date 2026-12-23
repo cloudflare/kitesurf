@@ -118,10 +118,11 @@ pack!(
 
 pack!(
     ParagraphRecord,
-    9,
+    10,
     &[
         ColumnKind::Delta,
         ColumnKind::Delta,
+        ColumnKind::None,
         ColumnKind::None,
         ColumnKind::None,
         ColumnKind::None,
@@ -139,7 +140,8 @@ pack!(
         record.y.to_bits(),
         record.height.to_bits(),
         record.first_baseline.to_bits(),
-        record.last_baseline.to_bits(),
+        record.last_top.to_bits(),
+        record.last_ascent.to_bits(),
         record.widths[0].to_bits(),
         record.widths[1].to_bits(),
     ],
@@ -150,8 +152,9 @@ pack!(
         y: f32::from_bits(words[3]),
         height: f32::from_bits(words[4]),
         first_baseline: f32::from_bits(words[5]),
-        last_baseline: f32::from_bits(words[6]),
-        widths: [f32::from_bits(words[7]), f32::from_bits(words[8])],
+        last_top: f32::from_bits(words[6]),
+        last_ascent: f32::from_bits(words[7]),
+        widths: [f32::from_bits(words[8]), f32::from_bits(words[9])],
     ]
 );
 
