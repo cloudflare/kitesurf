@@ -613,3 +613,153 @@ fn a_finished_loop_keeps_nothing_alive() {
     })()";
     assert_eq!(run(&mut engine, source), "true");
 }
+
+#[test]
+fn missing_parameters_reset_on_every_round_including_lazy_callbacks() {
+    use crate::compiler::lazy_store::LazyPolicy;
+    use crate::realm::RealmOptions;
+
+    let source = r#"(() => {
+        const list = [1, 2, 3, 4], bad = [];
+        const show = (value) => typeof value === 'object' && value !== null
+            ? JSON.stringify(value) : typeof value + ' ' + String(value);
+        let rounds = 0;
+        const names = ['find', 'findIndex', 'some', 'every', 'forEach', 'map', 'filter'];
+        for (const name of names) {
+            const f = (a, b, c, d, e) => {
+                if (d !== undefined || e !== undefined) bad.push(name + ' saw ' + String(d) + ',' + String(e));
+                const seen = [d, e]; d = a; e = b;
+                if (seen[0] !== undefined || seen[1] !== undefined) bad.push(name + ' seen');
+                rounds++;
+                return name === 'every';
+            };
+            rounds = 0;
+            const direct = list[name](f);
+            const directRounds = rounds;
+            rounds = 0;
+            const called = Reflect.apply(list[name], list, [f]);
+            if (show(direct) !== show(called) || directRounds !== rounds) bad.push(name + ' differs');
+            if (directRounds !== 4) bad.push(name + ' rounds ' + directRounds);
+        }
+        const reduce = (acc, v, i, arr, d, e) => {
+            if (d !== undefined || e !== undefined) bad.push('reduce saw ' + String(d) + ',' + String(e));
+            const seen = [d, e]; d = acc; e = v;
+            if (seen[0] !== undefined || seen[1] !== undefined) bad.push('reduce seen');
+            rounds++;
+            return acc + v;
+        };
+        rounds = 0;
+        const direct = list.reduce(reduce, 0);
+        const directRounds = rounds;
+        rounds = 0;
+        const called = Reflect.apply(list.reduce, list, [reduce, 0]);
+        if (show(direct) !== show(called) || directRounds !== rounds) bad.push('reduce differs');
+        if (directRounds !== 4) bad.push('reduce rounds ' + directRounds);
+        return bad.length ? bad.join(';') : 'ok';
+    })()"#;
+    let lazy = LazyPolicy {
+        min_bytes: 0,
+        force: true,
+    };
+    for lazy in [LazyPolicy::default(), lazy] {
+        let options = RealmOptions {
+            lazy,
+            ..RealmOptions::default()
+        };
+        let actual = crate::eval_fresh_with_options(source, options)
+            .unwrap_or_else(|error| error.to_string());
+        assert_eq!(actual, "ok", "{lazy:?}");
+    }
+}
+
+#[test]
+fn non_boolean_truthy_and_falsy_predicate_returns_stay_exact() {
+    let source = r#"(() => {
+        const list = [0, '', null, undefined, NaN, false, 1, 'a', {}], bad = [];
+        const names = ['find', 'findIndex', 'filter', 'some', 'every'];
+        const expected = {
+            find: 'number 1',
+            findIndex: 'number 6',
+            filter: '[number 1,string a,{}]',
+            some: 'boolean true',
+            every: 'boolean false',
+        };
+        const show = (value) => {
+            if (typeof value !== 'object' || value === null) return typeof value + ' ' + String(value);
+            return Array.isArray(value) ? '[' + value.map(show).join(',') + ']' : '{}';
+        };
+        for (const name of names) {
+            const logs = [[], []];
+            const make = (at) => (v, i) => { logs[at].push(i + ':' + show(v)); return v };
+            const one = show(list[name](make(0)));
+            const two = show(Reflect.apply(list[name], list, [make(1)]));
+            if (one !== two || logs[0].join() !== logs[1].join()) bad.push(name + ' ' + one + ' / ' + two);
+            if (one !== expected[name]) bad.push(name + ' result ' + one);
+        }
+        return bad.length ? bad.join(';') : 'ok';
+    })()"#;
+    let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
+    assert_eq!(actual, "ok");
+}
+
+#[test]
+fn cold_frame_callbacks_do_not_corrupt_the_stack() {
+    let source = r#"(() => {
+        const bad = [];
+        const show = (value) => {
+            if (typeof value !== 'object' || value === null) return typeof value + ' ' + String(value);
+            return Array.isArray(value) ? '[' + value.map(show).join(',') + ']' : '{}';
+        };
+        const attempt = (run) => {
+            try { return show(run()) } catch (e) { return 'threw ' + (e instanceof Error ? String(e) : show(e)) }
+        };
+        for (const name of ['find', 'findIndex', 'map', 'filter', 'reduce']) {
+            const logs = [[], []];
+            const run = (at, useApply) => {
+                const list = [1, 2, 3, 4], kept = 'kept';
+                const f = function (a, b, c) {
+                    logs[at].push([a, b, c, arguments.length].join(':'));
+                    try {
+                        if (name === 'reduce') return a + b;
+                        return b === 2;
+                    } finally {
+                        if (b === 1) return name === 'reduce' ? a + 100 : true;
+                    }
+                };
+                const result = useApply
+                    ? Reflect.apply(list[name], list, name === 'reduce' ? [f, 0] : [f])
+                    : (name === 'reduce' ? list.reduce(f, 0) : list[name](f));
+                return [kept, show(result), show(list)].join('|');
+            };
+            const one = attempt(() => run(0, false));
+            const two = attempt(() => run(1, true));
+            if (one !== two) bad.push(name + ' ' + one + ' / ' + two);
+            if (logs[0].join() !== logs[1].join()) bad.push(name + ' logs ' + logs[0].join() + ' / ' + logs[1].join());
+        }
+        {
+            const logs = [[], []];
+            const run = (at, useApply) => {
+                const map = new Map([[1, 'a'], [2, 'b'], [3, 'c']]), kept = 'map-kept';
+                const f = function (v, k) {
+                    logs[at].push([v, k, arguments.length].join(':'));
+                    try {
+                        return v;
+                    } finally {
+                        if (k === 2) return 'override';
+                    }
+                };
+                const result = useApply
+                    ? Reflect.apply(map.forEach, map, [f])
+                    : map.forEach(f);
+                return [kept, show(result)].join('|');
+            };
+            const one = attempt(() => run(0, false));
+            const two = attempt(() => run(1, true));
+            if (one !== two) bad.push('Map.forEach ' + one + ' / ' + two);
+            if (logs[0].join() !== logs[1].join()) bad.push('Map.forEach logs ' + logs[0].join() + ' / ' + logs[1].join());
+        }
+        return bad.length ? bad.join(';') : 'ok';
+    })()"#;
+    let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
+    assert_eq!(actual, "ok");
+}

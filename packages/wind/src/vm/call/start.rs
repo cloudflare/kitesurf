@@ -204,21 +204,29 @@ fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
 /// registers before it reads them, so whatever the last call left there can stay.
 #[inline(always)]
 pub(super) fn rewind(vm: &mut Vm, argc: usize) {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
+        return;
+    };
+    let entry = vm.chunks.get(chunk).map_or(Entry::default(), |it| it.entry);
+    rewind_known(vm, argc, entry.parameters());
+}
+
+/// Like `rewind`, when the caller already knows the parameter count of the top frame. That avoids
+/// indexing the chunk table on every round of an array loop.
+#[inline(always)]
+pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
     let Some(frame) = vm.frames.last_mut() else {
         return;
     };
     frame.pc = 0;
-    let (chunk, base) = (frame.chunk, frame.reg_base as usize);
+    let base = frame.reg_base as usize;
     #[cfg(test)]
     let end = frame.reg_end as usize;
-    let entry = vm.chunks.get(chunk).map_or(Entry::default(), |it| it.entry);
-    let first_free = base + 1 + argc;
-    let first_local = base + 1 + entry.parameters();
-    if first_free < first_local {
-        clear(vm, first_free, first_local);
+    if argc < params {
+        clear(vm, base + 1 + argc, base + 1 + params);
     }
     #[cfg(test)]
-    leave_garbage(vm, first_free.max(first_local), end);
+    leave_garbage(vm, base + 1 + argc.max(params), end);
 }
 
 /// Fills in the receiver and the arguments of the frame at `base`. Their number has to be known

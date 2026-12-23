@@ -7,7 +7,6 @@
 
 use crate::builtins::array::{makes_plain_arrays, present_at, value_at};
 use crate::builtins::collections::keyed;
-use crate::builtins::object::element_value;
 use crate::builtins::{array_with_len, elements_from_owned};
 use crate::compiler::bytecode::WIDE_SLOT_BASE;
 use crate::error::{ErrorKind, JsError};
@@ -23,7 +22,7 @@ use super::super::{
     TIER_UP_BACK_EDGES, Vm, exception, ops, upvalue,
 };
 use super::callback::{constant_receiver, missing_code};
-use super::start::{Place, find_plain, pass, push, rewind};
+use super::start::{Place, find_plain, pass, push, rewind_known};
 use super::{CallSite, fail_call, pop_frame_cleanup};
 
 #[cfg(test)]
@@ -66,6 +65,39 @@ impl Method {
     fn reads_holes(self) -> bool {
         matches!(self, Self::FIND | Self::FIND_INDEX)
     }
+
+    #[inline(always)]
+    fn needs_element(self) -> bool {
+        matches!(self, Self::FIND | Self::FILTER)
+    }
+
+    #[inline(always)]
+    fn element_work(self) -> u64 {
+        if self.reads_holes() {
+            ELEMENT_ACCESS_WORK
+        } else {
+            2 * ELEMENT_ACCESS_WORK
+        }
+    }
+}
+
+/// Rounds between two checks for a due collection, matching back edges in the interpreter loop.
+/// `TIER_UP_BACK_EDGES` is a multiple of this, so tier-up yields fire on the exact same rounds.
+const ROUNDS_PER_CHECK: u32 = 8;
+
+const _: () = assert!(ROUNDS_PER_CHECK.is_power_of_two());
+const _: () = assert!(TIER_UP_BACK_EDGES.is_multiple_of(ROUNDS_PER_CHECK));
+
+#[inline(always)]
+fn pack_method(method: Method, params: usize) -> Value {
+    let params = params.min(usize::from(u16::MAX)) as u32;
+    Value::from_i32((method.0 | (params << 8)) as i32)
+}
+
+#[inline(always)]
+fn unpack_method(word: Value) -> (Method, usize) {
+    let raw = word.as_i32_unchecked() as u32;
+    (Method(raw & 0xFF), (raw >> 8) as usize)
 }
 
 /// The registers of a built-in while it runs. They start with those of its call, which nobody
@@ -140,7 +172,7 @@ pub(super) fn start(
         caller.pc = site.resume_pc;
     }
     *state(vm, window) = [
-        Value::from_i32(method.0 as i32),
+        pack_method(method, entry.parameters()),
         source,
         callback,
         this,
@@ -202,24 +234,168 @@ pub(crate) fn finish_round(
     Some(go_on(vm, host, frame, value))
 }
 
+#[inline(always)]
 fn go_on(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     frame: CallFrame,
-    mut value: Value,
+    value: Value,
 ) -> ReturnOutcome {
     if vm.open_upvals_top > frame.reg_base {
         upvalue::close_upvalues(vm, frame.reg_base);
     }
-    let mut running = !frame.has_cold();
-    if !running {
-        value = end_unusual(vm, frame, value);
+    if frame.has_cold() {
+        return go_on_cold(vm, host, frame, value);
     }
     let window = frame.reg_base as usize - STATE;
-    let outcome = match judge(vm, window, value) {
-        Some(result) => Ok(Some(result)),
-        None => next(vm, host, window, &mut running),
+    let regs = state(vm, window);
+    let (method, params) = unpack_method(regs[METHOD]);
+    if method.visits_entries() {
+        return go_on_slow(vm, host, window, true);
+    }
+    let pos = regs[POSITION].as_i32_unchecked();
+    let end = regs[END].as_i32_unchecked();
+    let source = regs[SOURCE];
+    let this = regs[THIS];
+    if let Some(done) = judge_fast(vm, window, method, pos, value) {
+        return finish_early(vm, window, done);
+    }
+    let position = pos + 1;
+    if position >= end {
+        return finish_end(vm, window, method);
+    }
+    let Some(elem) = source
+        .as_object()
+        .and_then(|id| dense_element(vm, id, position as u32))
+    else {
+        return go_on_slow(vm, host, window, true);
     };
+    if let Err(error) = charge_work(vm, NATIVE_WORK_PER_STEP + method.element_work()) {
+        return fail_running(vm, error);
+    }
+    let key = Value::from_i32(position);
+    let regs = state(vm, window);
+    regs[POSITION] = key;
+    if method.needs_element() {
+        regs[ELEMENT] = elem;
+    }
+    let base = window + STATE;
+    if method == Method::REDUCE {
+        rewind_known(vm, 4, params);
+        pass(vm, base, this, [value, elem, key, source]);
+    } else {
+        rewind_known(vm, 3, params);
+        pass(vm, base, this, [elem, key, source]);
+    }
+    count_round(vm, host)
+}
+
+#[inline(always)]
+fn judge_fast(vm: &mut Vm, window: usize, method: Method, pos: i32, value: Value) -> Option<Value> {
+    match method {
+        Method::FIND => is_truthy(vm, value).then(|| state(vm, window)[ELEMENT]),
+        Method::FIND_INDEX => is_truthy(vm, value).then(|| Value::from_i32(pos)),
+        Method::SOME => is_truthy(vm, value).then_some(Value::TRUE),
+        Method::EVERY => (!is_truthy(vm, value)).then_some(Value::FALSE),
+        Method::FOR_EACH => None,
+        Method::REDUCE => {
+            state(vm, window)[RESULT] = value;
+            None
+        }
+        Method::MAP => {
+            let list = state(vm, window)[RESULT];
+            store(vm, list, pos as u32, value);
+            None
+        }
+        Method::FILTER => {
+            if is_truthy(vm, value) {
+                let regs = state(vm, window);
+                let (list, element) = (regs[RESULT], regs[ELEMENT]);
+                append(vm, list, element);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Reads an existing element directly without a cross-module call. Holes and out-of-bounds
+/// indices return `None` so the caller falls back to the full lookup path.
+#[inline(always)]
+fn dense_element(vm: &Vm, array: ObjectId, index: u32) -> Option<Value> {
+    let elements = vm.heap.elements_of(array)?;
+    match vm.heap.elements.get(elements)? {
+        ElementsKind::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
+        ElementsKind::PackedValues(data) => {
+            data.get(index as usize).copied().filter(|v| !v.is_empty())
+        }
+        ElementsKind::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
+        ElementsKind::Sparse(map) => map.get(&index).copied().filter(|v| !v.is_empty()),
+        ElementsKind::Empty => None,
+    }
+}
+
+/// Tests truthiness inline for booleans, which predicates return almost every time. Non-boolean
+/// results go to `ops::to_boolean` out of line to keep the hot frame small.
+#[inline(always)]
+fn is_truthy(vm: &Vm, value: Value) -> bool {
+    if value.is_bool() {
+        value.to_bits() == Value::TRUE.to_bits()
+    } else {
+        is_truthy_slow(vm, value)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn is_truthy_slow(vm: &Vm, value: Value) -> bool {
+    ops::to_boolean(vm, value)
+}
+
+#[inline(always)]
+fn charge_work(vm: &mut Vm, units: u64) -> Result<(), JsError> {
+    if vm.fuel == u64::MAX {
+        return Ok(());
+    }
+    charge_work_slow(vm, units)
+}
+
+#[cold]
+#[inline(never)]
+fn charge_work_slow(vm: &mut Vm, units: u64) -> Result<(), JsError> {
+    vm.charge_work(units)
+}
+
+#[cold]
+#[inline(never)]
+fn go_on_cold(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    value: Value,
+) -> ReturnOutcome {
+    let value = end_unusual(vm, frame, value);
+    let window = frame.reg_base as usize - STATE;
+    let regs = state(vm, window);
+    let (method, _) = unpack_method(regs[METHOD]);
+    let pos = regs[POSITION].as_i32_unchecked();
+    if !method.visits_entries()
+        && let Some(done) = judge_fast(vm, window, method, pos, value)
+    {
+        complete(vm, window, done);
+        return ReturnOutcome::Resumed;
+    }
+    go_on_slow(vm, host, window, false)
+}
+
+#[inline(never)]
+fn go_on_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: usize,
+    mut running: bool,
+) -> ReturnOutcome {
+    let outcome = next(vm, host, window, &mut running);
     if let Ok(None) = outcome {
         return count_round(vm, host);
     }
@@ -235,6 +411,34 @@ fn go_on(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn finish_early(vm: &mut Vm, window: usize, result: Value) -> ReturnOutcome {
+    vm.frames.pop();
+    complete(vm, window, result);
+    ReturnOutcome::Resumed
+}
+
+#[cold]
+#[inline(never)]
+fn finish_end(vm: &mut Vm, window: usize, method: Method) -> ReturnOutcome {
+    vm.frames.pop();
+    match finish(vm, window, method) {
+        Ok(result) => {
+            complete(vm, window, result);
+            ReturnOutcome::Resumed
+        }
+        Err(error) => throw(vm, error),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fail_running(vm: &mut Vm, error: JsError) -> ReturnOutcome {
+    vm.frames.pop();
+    throw(vm, error)
+}
+
 /// Removes a frame with a cold part. That can hold the value of a `return` which a `finally`
 /// came after, and nothing of it may be left for the next call.
 fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
@@ -246,26 +450,8 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
     }
 }
 
-/// Uses what the function has returned for the current element. A result ends the built-in, no
-/// matter how many elements are left.
-fn judge(vm: &mut Vm, window: usize, value: Value) -> Option<Value> {
-    let [method, .., position, _, result, element] = *state(vm, window);
-    match Method(method.as_i32_unchecked() as u32) {
-        Method::REDUCE => state(vm, window)[RESULT] = value,
-        Method::MAP => store(vm, result, position, value),
-        Method::FILTER if ops::to_boolean(vm, value) => append(vm, result, element),
-        Method::FIND if ops::to_boolean(vm, value) => return Some(element),
-        Method::FIND_INDEX if ops::to_boolean(vm, value) => return Some(position),
-        Method::SOME if ops::to_boolean(vm, value) => return Some(Value::TRUE),
-        Method::EVERY if !ops::to_boolean(vm, value) => return Some(Value::FALSE),
-        _ => {}
-    }
-    None
-}
-
-fn store(vm: &mut Vm, list: Value, position: Value, value: Value) {
+fn store(vm: &mut Vm, list: Value, index: u32, value: Value) {
     let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
-    let index = position.as_i32_unchecked() as u32;
     if let Some(elements) = elements
         && let Some(mut kind) = vm.heap.elements.get_mut_storing_at(elements, index, value)
         && let ElementsKind::PackedValues(values) = &mut *kind
@@ -275,6 +461,7 @@ fn store(vm: &mut Vm, list: Value, position: Value, value: Value) {
     }
 }
 
+#[inline(never)]
 fn append(vm: &mut Vm, list: Value, value: Value) {
     let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
     let end = elements.map_or(0, |elements| vm.heap.elements.len(elements));
@@ -307,33 +494,37 @@ fn next(
     window: usize,
     running: &mut bool,
 ) -> Result<Option<Value>, JsError> {
-    let [method, source, _, this, ..] = *state(vm, window);
-    let method = Method(method.as_i32_unchecked() as u32);
-    let (value, key) = loop {
+    let regs = state(vm, window);
+    let (method, params) = unpack_method(regs[METHOD]);
+    let (source, this) = (regs[SOURCE], regs[THIS]);
+    let (value, key, work) = loop {
         let item = if method.visits_entries() {
-            next_entry(vm, window, method, source)
+            next_entry(vm, window, method, source).map(|(value, key)| (value, key, 0))
         } else {
             next_element(vm, host, window, method, source, running)?
         };
         let Some(item) = item else {
             return finish(vm, window, method).map(Some);
         };
-        let so_far = &mut state(vm, window)[RESULT];
-        if method != Method::REDUCE || !so_far.is_empty() {
-            break item;
+        if method == Method::REDUCE && state(vm, window)[RESULT].is_empty() {
+            if item.2 != 0 {
+                charge_work(vm, item.2)?;
+            }
+            state(vm, window)[RESULT] = item.0;
+            continue;
         }
-        *so_far = item.0;
+        break item;
     };
     // A round takes as much of the budget as one of a loop. The error belongs to the built-in, as
     // a function that catches it could otherwise keep adding to the set it is called for.
-    vm.charge_work(NATIVE_WORK_PER_STEP)?;
+    charge_work(vm, NATIVE_WORK_PER_STEP + work)?;
     let base = window + STATE;
     if method == Method::REDUCE {
         let so_far = state(vm, window)[RESULT];
-        call(vm, window, *running, 4)?;
+        call(vm, window, *running, 4, params)?;
         pass(vm, base, this, [so_far, value, key, source]);
     } else {
-        call(vm, window, *running, 3)?;
+        call(vm, window, *running, 3, params)?;
         pass(vm, base, this, [value, key, source]);
     }
     Ok(None)
@@ -342,9 +533,15 @@ fn next(
 /// Makes the function start with `argc` arguments, which the caller fills in. The frame of the
 /// last call will do for the next one, as both run the same code in the same registers.
 #[inline(always)]
-fn call(vm: &mut Vm, window: usize, running: bool, argc: usize) -> Result<(), JsError> {
+fn call(
+    vm: &mut Vm,
+    window: usize,
+    running: bool,
+    argc: usize,
+    params: usize,
+) -> Result<(), JsError> {
     if running {
-        rewind(vm, argc);
+        rewind_known(vm, argc, params);
         return Ok(());
     }
     // Code of the page can have run since the last look at the function. The embedder may have
@@ -372,7 +569,7 @@ fn next_element(
     method: Method,
     source: Value,
     running: &mut bool,
-) -> Result<Option<(Value, Value)>, JsError> {
+) -> Result<Option<(Value, Value, u64)>, JsError> {
     let Some(array) = source.as_object() else {
         return Ok(None);
     };
@@ -384,24 +581,22 @@ fn next_element(
         }
         let key = Value::from_i32(position);
         registers[POSITION] = key;
-        let found = match element_value(vm, array, position as u32) {
-            Some(value) => {
-                let accesses = if method.reads_holes() { 1 } else { 2 };
-                vm.charge_work(accesses * ELEMENT_ACCESS_WORK)?;
-                Some(value)
-            }
+        let (found, work) = match dense_element(vm, array, position as u32) {
+            Some(value) => (Some(value), method.element_work()),
             None => {
                 // This can run a getter, which may look at the stack. The function has returned
                 // by then, so its frame has to be gone.
                 if core::mem::take(running) {
                     vm.frames.pop();
                 }
-                look_up(vm, host, method, source, position as u64)?
+                (look_up(vm, host, method, source, position as u64)?, 0)
             }
         };
         if let Some(value) = found {
-            state(vm, window)[ELEMENT] = value;
-            return Ok(Some((value, key)));
+            if method.needs_element() {
+                state(vm, window)[ELEMENT] = value;
+            }
+            return Ok(Some((value, key, work)));
         }
     }
 }
@@ -473,12 +668,23 @@ fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
     }
 }
 
-/// Does what a loop does when it jumps back, once the next call has all it needs in registers. V8
-/// never replaces a running Wasm function, so a long loop has to leave it now and then.
+/// Checks for a due collection every `ROUNDS_PER_CHECK` rounds and yields every
+/// `TIER_UP_BACK_EDGES` rounds so V8 can replace the interpreter loop with optimized code.
+#[inline(always)]
 fn count_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ReturnOutcome {
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    vm.tier_up.rounds = rounds;
+    if rounds & (ROUNDS_PER_CHECK - 1) != 0 {
+        return ReturnOutcome::Resumed;
+    }
+    count_round_slow(vm, host, rounds)
+}
+
+#[cold]
+#[inline(never)]
+fn count_round_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, rounds: u32) -> ReturnOutcome {
     vm.safe_point(host);
-    vm.tier_up.rounds = vm.tier_up.rounds.wrapping_add(1);
-    if !vm.tier_up.rounds.is_multiple_of(TIER_UP_BACK_EDGES) {
+    if !rounds.is_multiple_of(TIER_UP_BACK_EDGES) {
         return ReturnOutcome::Resumed;
     }
     vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
