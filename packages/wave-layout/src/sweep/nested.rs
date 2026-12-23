@@ -517,6 +517,7 @@ pub(in crate::sweep) struct Work<'a> {
     fragments: FragmentTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
+    reads: FxHashMap<BoxId, Reads>,
     /// Old-engine answers for live boxes, keyed by the box and the bits of its constraints.
     live_memo: FxHashMap<(BoxId, u64), Island>,
     pub(in crate::sweep) cell_lines: FxHashMap<BoxId, CellLine>,
@@ -762,6 +763,15 @@ pub(in crate::sweep) struct CellLine {
     pub(in crate::sweep) len: u32,
 }
 
+/// Which heights the content of an item looks at.
+#[derive(Clone, Copy)]
+struct Reads {
+    /// The item changes when it is given the height that it has anyway.
+    own: bool,
+    /// The item or its content takes percentages of the height around it.
+    outer: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Answer {
     inline: f32,
@@ -839,7 +849,16 @@ impl Items<'_, '_, '_> {
         place: bool,
     ) -> Answer {
         let child = self.children[i];
-        let given = Given::new(child.id, space, inline, block);
+        let reads = self.sweep.reads(child.id, space);
+        let mut given = Given::new(child.id, space, inline, block);
+        let flows = matches!(
+            child.node.kind,
+            BoxKind::Block | BoxKind::Flex | BoxKind::Grid
+        );
+        if flows && !reads.outer {
+            given.pct_block = None;
+            given.fixed_block = None;
+        }
         let final_place = place && !self.sweep.work.trial;
         if let Some((answer, complete, live)) = self.cached(i, given, final_place) {
             self.sweep.records.stats.hits += usize::from(!place || !live);
@@ -856,7 +875,7 @@ impl Items<'_, '_, '_> {
                 return answer;
             }
         }
-        if let Some((answer, complete)) = self.natural_grid(i, given, block, basis, final_place) {
+        if let Some((answer, complete)) = self.natural(i, given, reads, basis, final_place) {
             self.sweep.work.incomplete |= place && !complete;
             self.sweep.records.stats.reused += 1;
             return answer;
@@ -899,28 +918,34 @@ impl Items<'_, '_, '_> {
         answer
     }
 
-    /// The last layout of grid `i`, when the block size it is given is the one it had by itself.
-    /// Such a size leaves its rows nothing to stretch into.
-    fn natural_grid(
+    /// The last layout of container `i`, when the block size it is given is the one it had by
+    /// itself. Such a size leaves its rows and lines nothing to stretch into.
+    fn natural(
         &mut self,
         i: usize,
         given: Given,
-        block: Option<f32>,
+        reads: Reads,
         basis: f32,
         final_place: bool,
     ) -> Option<(Answer, bool)> {
         let child = self.children[i];
+        let Height::Assigned(block) = given.block else {
+            return None;
+        };
         let live = self.live[i].as_mut()?;
-        if child.node.kind != BoxKind::Grid
-            || !(live.complete || !final_place)
+        if !(live.complete || !final_place)
             || live.given.block != Height::Auto
             || live.given.any_height() != given.any_height()
-            || !keeps_natural_rows(child.style)
         {
             return None;
         }
         let used = resolve(child.style, basis, None);
-        if used.min_height > 0.0 || block? + used.edges_y != live.answer.size.block {
+        let keeps = match child.node.kind {
+            BoxKind::Grid => keeps_natural_rows(child.style) && used.min_height <= 0.0,
+            BoxKind::Flex => !reads.own,
+            _ => false,
+        };
+        if !keeps || f32::from_bits(block) + used.edges_y != live.answer.size.block {
             return None;
         }
         live.given = given;
@@ -989,6 +1014,19 @@ impl<'a> Sweep<'a, '_> {
         )
     }
 
+    fn reads(&mut self, id: BoxId, space: &ConstraintSpace) -> Reads {
+        if let Some(&reads) = self.work.reads.get(&id) {
+            return reads;
+        }
+        let ctx = self.context();
+        let reads = Reads {
+            own: ctx.reads_own_height(id, space),
+            outer: ctx.reads_free_height(space) || ctx.reads_outer_height(id),
+        };
+        self.work.reads.insert(id, reads);
+        reads
+    }
+
     fn item(
         &mut self,
         child: Child<'a>,
@@ -1046,7 +1084,7 @@ impl<'a> Sweep<'a, '_> {
                         reads_height: matches!(
                             child.node.kind,
                             BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid
-                        ) || self.context().reads_own_height(child.id, space),
+                        ) || self.reads(child.id, space).own,
                     };
                 }
                 Err(reason) => reason,
@@ -1344,6 +1382,7 @@ impl<'a> Sweep<'a, '_> {
         if self.work.depth == 0 {
             self.records.stats.finish();
             self.work.memo.clear();
+            self.work.reads.clear();
             self.work.intrinsic.clear();
             self.work.widths.clear();
         }

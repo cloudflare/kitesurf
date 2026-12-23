@@ -224,7 +224,13 @@ impl ItemSizes for Flex<'_, '_, '_, '_> {
     }
 
     fn notices_height(&mut self, item: usize, given: bool) -> bool {
-        self.ask(|a| a.notices_height(item, given))
+        let space = self.items.space;
+        let id = self.items.children[item].id;
+        if given {
+            self.items.sweep.reads(id, space).own
+        } else {
+            self.ask(|a| a.notices_height(item, given))
+        }
     }
 
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
