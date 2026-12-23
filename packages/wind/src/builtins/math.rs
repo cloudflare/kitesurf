@@ -9,9 +9,7 @@ use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT
 use super::meta::{self, MethodSpec};
 use super::number::{BuiltinHost, to_number_arg};
 use super::object::define_data;
-#[cfg(feature = "local-math-cold")]
 use super::object::is_callable;
-#[cfg(feature = "local-math-cold")]
 use super::to_bool;
 use super::{arg, err, math_ops, number_ops, sval, to_i32, with_roots, R};
 use crate::atom::Atom;
@@ -22,7 +20,6 @@ use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
 use crate::vm::Vm;
-#[cfg(feature = "local-math-cold")]
 use crate::vm::get_property;
 
 const CONSTANTS: [(&str, f64); 8] = [
@@ -329,7 +326,7 @@ fn math_random(
     Ok(Value::from_f64(output))
 }
 
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
     let return_atom = crate::atom::Atom::RETURN;
     let method = match get_property(vm, host, iterator, return_atom) {
@@ -347,7 +344,7 @@ fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value
     }
 }
 
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Vec<f64>> {
     const NOT_ITERABLE: &str = "Math.sumPrecise argument must be iterable";
     if source.is_nullish() {
@@ -408,22 +405,15 @@ fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -
     })
 }
 
+#[optimize(size)]
 fn math_sum_precise(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    #[cfg(feature = "local-math-cold")]
-    {
-        let values = sum_precise_items(vm, host, arg(args, 0))?;
-        Ok(Value::from_number(math_ops::sum_precise(&values)))
-    }
-    #[cfg(not(feature = "local-math-cold"))]
-    {
-        host.host_call_builtin(vm, "Math", "sumPrecise", Value::UNDEFINED, args)
-            .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Math.sumPrecise requires a host")))
-    }
+    let values = sum_precise_items(vm, host, arg(args, 0))?;
+    Ok(Value::from_number(math_ops::sum_precise(&values)))
 }
 
 fn install_constants(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {

@@ -8,12 +8,9 @@
 compile_error!("Cold Math kernels need local-math-cold or host-delegation");
 
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
-#[cfg(feature = "local-math-cold")]
 use crate::bigint::{BigInt, Sign};
 
-#[cfg(feature = "local-math-cold")]
 use super::bigint_ops::round_shifted;
-#[cfg(feature = "local-math-cold")]
 use super::number_ops::decode_positive;
 
 const MAX_SAFE_INTEGER_PLUS_ONE: f64 = 9_007_199_254_740_992.0;
@@ -513,7 +510,6 @@ pub fn trunc(x: f64) -> f64 {
     keep_special(x, f64::trunc)
 }
 
-#[cfg(feature = "local-math-cold")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SumState {
     MinusZero,
@@ -524,7 +520,7 @@ enum SumState {
 }
 
 /// Implements `Math.sumPrecise` over an already-validated Number list.
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 pub fn sum_precise(values: &[f64]) -> f64 {
     let mut state = SumState::MinusZero;
     let mut total = BigInt::ZERO;
@@ -543,7 +539,7 @@ pub fn sum_precise(values: &[f64]) -> f64 {
     }
 }
 
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn accumulate_state(state: SumState, value: f64) -> SumState {
     if state == SumState::NotANumber {
         return state;
@@ -574,7 +570,7 @@ fn accumulate_state(state: SumState, value: f64) -> SumState {
     SumState::Finite
 }
 
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn add_exact(total: &mut BigInt, value: f64) {
     let (mantissa, e2) = decode_positive(value.abs());
     let term = BigInt::from(mantissa) << (e2 + 1074) as u32;
@@ -585,7 +581,7 @@ fn add_exact(total: &mut BigInt, value: f64) {
     }
 }
 
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn dyadic_to_f64(total: &BigInt) -> f64 {
     if total.sign() == Sign::Zero {
         return 0.0;
@@ -855,7 +851,6 @@ mod tests {
         assert_eq!(pow(2.0, 0.0), 1.0);
     }
 
-    #[cfg(feature = "local-math-cold")]
     #[test]
     fn sum_precise_states_and_exact_rounding() {
         assert!(same_bits(sum_precise(&[]), -0.0));
