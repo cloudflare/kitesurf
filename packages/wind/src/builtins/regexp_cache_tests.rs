@@ -79,6 +79,29 @@ fn regex_validation_work_is_flat_in_alternatives() {
     }
 }
 
+#[test]
+fn valid_literals_caches_large_patterns_and_separates_flags() {
+    let mut pattern = String::from("vlit_cache_0");
+    for index in 1..150 {
+        pattern.push_str(&format!("|vlit_cache_{index}"));
+    }
+    assert!(pattern.len() > 512 && pattern.len() <= 4096);
+    reset_counters();
+    let mut atoms = AtomTable::new();
+    for (source, calls) in [
+        (format!("let a = /{pattern}/i;"), 1),
+        (format!("let b = /{pattern}/i;"), 1),
+        (format!("let c = /{pattern}/g;"), 2),
+        (format!("let d = /{pattern}/g;"), 2),
+        (format!("let e = /{pattern}/i;"), 2),
+        (format!("let x = /vlit_huge_{}/;", "z".repeat(4200)), 3),
+        (format!("let y = /vlit_huge_{}/;", "z".repeat(4200)), 4),
+    ] {
+        parse_script(&source, &mut atoms, false).expect("parse");
+        assert_eq!(validate_calls(), calls);
+    }
+}
+
 fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
