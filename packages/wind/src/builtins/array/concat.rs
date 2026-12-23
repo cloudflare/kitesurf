@@ -166,37 +166,15 @@ pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<
         let end = plain_slice_bound(end_arg, len, len)?;
         let lo = start as usize;
         let hi = (end as usize).max(lo);
-        match kind {
-            ElementsKind::Empty => (ElementsKind::Empty, 0),
-            ElementsKind::PackedI32(data) => {
-                let sliced = if lo == hi {
-                    ElementsKind::Empty
-                } else {
-                    ElementsKind::PackedI32(data[lo..hi].to_vec())
-                };
-                (sliced, (hi - lo) as u64)
+        let sliced = if lo == hi {
+            ElementsKind::Empty
+        } else {
+            match header.elements {
+                Some(elements) => vm.heap.elements.slice_dense(elements, lo, hi)?,
+                None => ElementsKind::Empty,
             }
-            ElementsKind::PackedF64(data) => {
-                let sliced = if lo == hi {
-                    ElementsKind::Empty
-                } else {
-                    ElementsKind::PackedF64(data[lo..hi].to_vec())
-                };
-                (sliced, (hi - lo) as u64)
-            }
-            ElementsKind::PackedValues(data) => {
-                if data[lo..hi].iter().any(|value| value.is_empty()) {
-                    return None;
-                }
-                let sliced = if lo == hi {
-                    ElementsKind::Empty
-                } else {
-                    ElementsKind::PackedValues(data[lo..hi].to_vec())
-                };
-                (sliced, (hi - lo) as u64)
-            }
-            ElementsKind::Sparse(_) => unreachable!(),
-        }
+        };
+        (sliced, (hi - lo) as u64)
     };
     if let Err(err) = vm.charge_work(work) {
         return Some(Err(err));
@@ -221,69 +199,10 @@ fn plain_array_header(vm: &Vm, value: Value) -> Option<ObjHeader> {
         .then_some(header)
 }
 
-fn join_i32(left: &[i32], right: &[i32], len: usize) -> ElementsKind {
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    ElementsKind::PackedI32(out)
-}
-
-fn join_f64(left: &[f64], right: &[f64], len: usize) -> ElementsKind {
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    ElementsKind::PackedF64(out)
-}
-
-fn join_values(left: &[Value], right: &[Value], len: usize) -> Option<ElementsKind> {
-    if left
-        .iter()
-        .chain(right.iter())
-        .any(|value| value.is_empty())
-    {
-        return None;
-    }
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    Some(ElementsKind::PackedValues(out))
-}
-
-fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<ElementsKind> {
-    Some(match (lk, rk) {
-        (ElementsKind::Empty, ElementsKind::Empty) => ElementsKind::Empty,
-        (ElementsKind::PackedI32(a), ElementsKind::PackedI32(b)) => join_i32(a, b, len),
-        (ElementsKind::PackedI32(a), ElementsKind::Empty) => join_i32(a, &[], len),
-        (ElementsKind::Empty, ElementsKind::PackedI32(b)) => join_i32(&[], b, len),
-        (ElementsKind::PackedF64(a), ElementsKind::PackedF64(b)) => join_f64(a, b, len),
-        (ElementsKind::PackedF64(a), ElementsKind::Empty) => join_f64(a, &[], len),
-        (ElementsKind::Empty, ElementsKind::PackedF64(b)) => join_f64(&[], b, len),
-        (ElementsKind::PackedValues(a), ElementsKind::PackedValues(b)) => join_values(a, b, len)?,
-        (ElementsKind::PackedValues(a), ElementsKind::Empty) => join_values(a, &[], len)?,
-        (ElementsKind::Empty, ElementsKind::PackedValues(b)) => join_values(&[], b, len)?,
-        _ => return None,
-    })
-}
-
 fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>> {
     let lh = plain_array_header(vm, this)?;
     let rh = plain_array_header(vm, other)?;
-    let (kind, len) = {
-        let lk = match lh.elements {
-            Some(elements) => vm.heap.elements.get(elements)?,
-            None => &EMPTY_ELEMENTS,
-        };
-        let rk = match rh.elements {
-            Some(elements) => vm.heap.elements.get(elements)?,
-            None => &EMPTY_ELEMENTS,
-        };
-        let len = u64::from(lk.len()) + u64::from(rk.len());
-        if len > u64::from(MAX_DENSE_ARRAY_LEN) {
-            return None;
-        }
-        let len = len as usize;
-        (join_two_kinds(lk, rk, len)?, len)
-    };
+    let (kind, len) = vm.heap.elements.concat_two(lh.elements, rh.elements)?;
     if let Err(err) = vm.charge_work(len as u64) {
         return Some(Err(err));
     }

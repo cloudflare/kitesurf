@@ -168,7 +168,7 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         return make_array_owned(vm, out).map(Some);
     }
     if mode == 0 {
-        let mut out = Vec::with_capacity(keys.len());
+        let mut out = vm.heap.elements.take_values(keys.len());
         for key in keys.iter() {
             let name = atom_key_value(vm, key.atom);
             if name.as_string().is_some_and(StringId::is_gc_managed) {
@@ -187,14 +187,17 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         }
         return Ok(Some(result));
     }
-    let mut out = Vec::with_capacity(keys.len());
+    let mut out = vm.heap.elements.take_values(keys.len());
     for key in keys.iter() {
         let name = atom_key_value(vm, key.atom);
         if name.as_string().is_some_and(StringId::is_gc_managed) {
             vm.root_temp(name);
         }
         let value = read_own_slot(vm, id, header, key.offset);
-        let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
+        let mut pair_buf = vm.heap.elements.take_values(2);
+        pair_buf.push(name);
+        pair_buf.push(value);
+        let pair = new_array(vm, ElementsKind::PackedValues(pair_buf));
         vm.root_temp(pair);
         out.push(pair);
     }

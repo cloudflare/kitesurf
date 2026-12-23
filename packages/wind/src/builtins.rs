@@ -280,7 +280,7 @@ pub(crate) fn set_array_values(vm: &mut Vm, id: ObjectId, values: &[Value]) {
     let new_id = vm.heap.alloc_elements(elements_from_values(values));
     let mut header = vm.heap.header(id);
     if let Some(old) = header.elements {
-        vm.heap.elements.free(old);
+        vm.heap.elements.free_and_keep(old);
     }
     header.elements = Some(new_id);
     vm.heap.set_header(id, &header);

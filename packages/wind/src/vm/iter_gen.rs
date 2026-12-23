@@ -9,7 +9,6 @@ use core::ops::Range;
 use smallvec::SmallVec;
 
 use super::*;
-use crate::builtins::array_ops::kind_from_values;
 use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx};
 use crate::error::Span;
@@ -221,35 +220,49 @@ pub(crate) fn object_with<const N: usize>(
     id
 }
 pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
+    #[cfg(feature = "gc_zeal")]
     let base_roots = vm.enter_roots();
+    #[cfg(feature = "gc_zeal")]
     for &value in values {
         vm.root_temp(value);
     }
-    let array = new_array(vm, kind_from_values(values));
+    let object = vm
+        .heap
+        .alloc_dense_array_from_values(vm.intrinsics.array_proto, values);
+    #[cfg(feature = "gc_zeal")]
     vm.exit_roots(base_roots);
-    array
+    Value::from_object(object)
 }
 
 /// Reads the values where the literal computed them. They stay in their registers until the
 /// array holds them, so they need neither a copy nor roots of their own.
+#[inline]
 pub(crate) fn array_from_window(vm: &mut Vm, base: usize, start: u8, count: u8) -> Value {
     let start = base + usize::from(start);
     array_from_registers(vm, start..start + usize::from(count))
 }
 
+#[inline]
 pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
-    let kind = kind_from_values(vm.regs.get(range).unwrap_or(&[]));
-    new_array(vm, kind)
+    #[cfg(feature = "gc_zeal")]
+    let base_roots = vm.enter_roots();
+    let values = vm.regs.get(range).unwrap_or(&[]);
+    let object = vm
+        .heap
+        .alloc_dense_array_from_values(vm.intrinsics.array_proto, values);
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(base_roots);
+    Value::from_object(object)
 }
 
 /// Creates an array of `kind`. Something else must keep the values alive until this returns,
 /// because the array is allocated after its elements.
 pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
-    let mut header = ObjHeader::new(ObjectKind::Array);
-    header.shape = ShapeId::DENSE_ARRAY;
-    header.proto = vm.intrinsics.array_proto;
-    header.elements = Some(vm.heap.alloc_elements(kind));
-    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
+    #[cfg(feature = "gc_zeal")]
+    let base_roots = vm.enter_roots();
+    let object = vm.heap.alloc_dense_array(vm.intrinsics.array_proto, kind);
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(base_roots);
     Value::from_object(object)
 }
 

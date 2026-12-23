@@ -433,7 +433,7 @@ impl Heap {
     /// which lets a dead one leave its list of captured variables to the next.
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
         if let Some(elements) = header.elements {
-            self.elements.free(elements);
+            self.elements.free_and_keep(elements);
         }
         if let Some(dict) = self.dict_of(header) {
             self.dicts.free_raw(dict.raw());

@@ -4,6 +4,8 @@
 
 //! Indexed elements storage with unboxed numeric fast paths and promotion.
 
+mod spare;
+
 use core::ops::{Deref, DerefMut};
 
 use hashbrown::HashMap;
@@ -381,6 +383,7 @@ impl ElementsKind {
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
+    pub(crate) spare: spare::SparePool,
 }
 
 impl ElementsArena {
@@ -510,25 +513,26 @@ impl ElementsArena {
 
     #[inline(never)]
     fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Option<u32> {
-        let len = self.len(id);
+        let Self { slots, spare } = self;
+        let len = slots.get_raw(id.raw())?.len();
         if len >= MAX_DENSE_ARRAY_LEN {
             return None;
         }
-        let mut kind = self.get_mut_at(id, len)?;
+        let mut kind = slots.get_raw_mut_at(id.raw(), len as usize)?;
         match &mut *kind {
             ElementsKind::Sparse(_) => return None,
             ElementsKind::Empty if value.is_i32() => {
-                let mut data = Vec::with_capacity(4);
+                let mut data = spare.take_i32(4);
                 data.push(value.as_i32_unchecked());
                 *kind = ElementsKind::PackedI32(data);
             }
             ElementsKind::Empty if value.is_f64() => {
-                let mut data = Vec::with_capacity(4);
+                let mut data = spare.take_f64(4);
                 data.push(value.as_f64_unchecked());
                 *kind = ElementsKind::PackedF64(data);
             }
             ElementsKind::Empty => {
-                let mut data = Vec::with_capacity(4);
+                let mut data = spare.take_values(4);
                 data.push(value);
                 *kind = ElementsKind::PackedValues(data);
             }
@@ -605,6 +609,27 @@ impl ElementsArena {
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
         self.slots.free_raw(id.raw())
+    }
+
+    #[inline(always)]
+    pub(crate) fn free_and_keep(&mut self, id: ElementsId) {
+        if let Some(kind) = self.slots.free_raw(id.raw()) {
+            self.spare.keep(kind);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_values(&mut self, len: usize) -> Vec<Value> {
+        self.spare.take_values(len)
+    }
+
+    pub(crate) fn trim_spare(&mut self) {
+        self.spare.trim();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare_capacity_bytes(&self) -> usize {
+        self.spare.capacity_bytes()
     }
 
     #[inline(always)]

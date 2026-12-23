@@ -821,7 +821,7 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
         };
         let ascii = heap.strings.is_ascii(id);
         let total = count_byte(hay, needle, limit - 1) + 1;
-        let mut parts = Vec::with_capacity(total);
+        let mut parts = heap.elements.take_values(total);
         let mut start = 0usize;
         while parts.len() + 1 < total {
             let end = start + find_byte_fast(&hay[start..], needle);

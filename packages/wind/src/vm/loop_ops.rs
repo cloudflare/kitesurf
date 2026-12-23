@@ -48,6 +48,13 @@ pub(super) fn runs_in_loop(op: u8) -> bool {
 pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
     let op = decode_a(word);
     let base = vm.top_reg_base();
+    if op == ExtOp::NewArray as u8 {
+        let result = iter::array_from_window(vm, base, payload as u8, (payload >> 8) as u8);
+        if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
+            *slot = result;
+        }
+        return Some(STEP_TWO);
+    }
     if op == ExtOp::IterOpen as u8 {
         return iter::builtin::open_array_fast(vm, base, word, payload);
     }
@@ -71,9 +78,7 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
         return rest_in_loop(vm, word, payload).then_some(STEP_TWO);
     }
     let (first, count) = (payload as u8, (payload >> 8) as u8);
-    let result = if op == ExtOp::NewArray as u8 {
-        iter::array_from_window(vm, base, first, count)
-    } else if op == ExtOp::TemplateConcat as u8 {
+    let result = if op == ExtOp::TemplateConcat as u8 {
         iter::short_template(vm, base, first, count)?
     } else {
         let source = vm.regs.get(base + usize::from(first)).copied();
