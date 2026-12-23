@@ -59,6 +59,19 @@ fn a_candidate_is_as_big_as_its_density_says() {
 }
 
 #[test]
+fn a_whole_natural_size_stays_whole() {
+    let html = format!("<img sizes=5px srcset='{RED_8X8} 8w'>");
+    assert_size(&page(&html), 5.0, 5, "8 / 1.6");
+}
+
+#[test]
+fn a_picture_source_does_not_take_the_sizes_of_the_image() {
+    let source = format!("<source srcset='{RED_8X8} 8w'>");
+    let html = format!("<picture>{source}<img sizes=4px src=/a.png></picture>");
+    assert_size(&page(&html), 800.0, 800, "the width of the page");
+}
+
+#[test]
 fn a_new_density_for_the_same_image_resizes_it() {
     let dom = page(&format!("<img srcset='{RED_8X8} 2x'>"));
     assert_size(&dom, 4.0, 4, "2x");

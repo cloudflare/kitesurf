@@ -222,7 +222,7 @@ pub struct WaveDoc {
     pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
     pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
     /// How many image pixels make one CSS pixel; only nodes where it is not 1 are listed.
-    image_densities: FxHashMap<NodeId, f32>,
+    image_densities: FxHashMap<NodeId, f64>,
     pub pending_background_images: FxHashSet<String>,
     pub pending_svg_images: FxHashSet<String>,
     pub(crate) svg_images: FxHashMap<String, SvgImage>,
@@ -797,8 +797,8 @@ impl WaveDoc {
         let density = self.image_density(node);
         match self.images.get(&node)? {
             CoreImageData::Raster { width, height, .. } => Some((
-                (*width as f32 / density) as u32,
-                (*height as f32 / density) as u32,
+                (f64::from(*width) / density) as u32,
+                (f64::from(*height) / density) as u32,
             )),
             CoreImageData::Svg {
                 natural_width,
@@ -811,7 +811,10 @@ impl WaveDoc {
                     *natural_height,
                     *aspect_ratio,
                 );
-                Some((to_u32(w / density), to_u32(h / density)))
+                Some((
+                    to_u32(per_css_px(w, density)),
+                    to_u32(per_css_px(h, density)),
+                ))
             }
         }
     }
@@ -1616,7 +1619,7 @@ impl WaveDoc {
         }
     }
 
-    fn image_density(&self, node: NodeId) -> f32 {
+    fn image_density(&self, node: NodeId) -> f64 {
         self.image_densities.get(&node).copied().unwrap_or(1.0)
     }
 
@@ -1693,7 +1696,7 @@ impl WaveDoc {
             .unwrap_or(&candidates[picked]);
         Some(ImageSource {
             url: (*url).to_string(),
-            density: *density as f32,
+            density: *density,
         })
     }
 
@@ -1714,7 +1717,6 @@ impl WaveDoc {
         if !is_picture {
             return None;
         }
-        let img_sizes = self.dom.attr(target, &local_name!("sizes"));
         let mut child = self.dom.links(parent).and_then(|links| links.first_child);
         while let Some(id) = child {
             if id == target {
@@ -1741,7 +1743,7 @@ impl WaveDoc {
             let Some(srcset) = self.dom.attr(id, &local_name!("srcset")) else {
                 continue;
             };
-            let source_size = || match self.dom.attr(id, &local_name!("sizes")).or(img_sizes) {
+            let source_size = || match self.dom.attr(id, &local_name!("sizes")) {
                 Some(sizes) => parse_sizes_attribute(sizes, width, height, print_media, dark),
                 None => width,
             };
@@ -3086,8 +3088,8 @@ impl WaveDoc {
                 aspect_ratio,
                 ..
             } => Some(SvgSnapshot {
-                natural_width: natural_width.map(|width| width / density),
-                natural_height: natural_height.map(|height| height / density),
+                natural_width: natural_width.map(|width| per_css_px(width, density)),
+                natural_height: natural_height.map(|height| per_css_px(height, density)),
                 aspect_ratio: *aspect_ratio,
             }),
             CoreImageData::Raster { .. } => None,
@@ -3100,8 +3102,8 @@ impl WaveDoc {
         } else {
             let state = ImageResourceState {
                 src: url.clone(),
-                natural_width: natural_w / density,
-                natural_height: natural_h / density,
+                natural_width: per_css_px(natural_w, density),
+                natural_height: per_css_px(natural_h, density),
                 loaded: true,
                 dims_only: self.dims_only_images,
                 request_id: resource_key as u32,
@@ -3628,7 +3630,12 @@ fn parse_srcset_entries(srcset: &str) -> Vec<(&str, Option<SrcsetDescriptor<'_>>
 /// An image chosen for an `<img>`, with the number of its pixels in one CSS pixel.
 struct ImageSource {
     url: String,
-    density: f32,
+    density: f64,
+}
+
+/// A size in image pixels as CSS pixels. A quotient such as 30 / 1.2 has to stay whole.
+fn per_css_px(size: f32, density: f64) -> f32 {
+    (f64::from(size) / density) as f32
 }
 
 /// The candidates of a `srcset` sorted by density, the first of each density only.
