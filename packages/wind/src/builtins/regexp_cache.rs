@@ -164,24 +164,33 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
+    pub(crate) fn exec_view_raw(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+    ) -> Option<regress::Match> {
+        let mut start = start as usize;
+        if self.unicode_input() {
+            start = text.character_start(start);
+        }
+        let regex = &self.regex;
+        steps.run(|budget| match text {
+            TextView::Ascii(text) => regex.find_from_ascii_with_budget(text, start, budget),
+            TextView::Wide(units) if self.unicode_input() => {
+                regex.find_from_utf16_with_budget(units, start, budget)
+            }
+            TextView::Wide(units) => regex.find_from_ucs2_with_budget(units, start, budget),
+        })
+    }
+
     pub(crate) fn exec_view(
         &self,
         text: TextView<'_>,
         start: u32,
         steps: &mut Steps,
     ) -> Option<RegExpMatch> {
-        let mut start = start as usize;
-        if self.unicode_input() {
-            start = text.character_start(start);
-        }
-        let regex = &self.regex;
-        let raw = steps.run(|budget| match text {
-            TextView::Ascii(text) => regex.find_from_ascii_with_budget(text, start, budget),
-            TextView::Wide(units) if self.unicode_input() => {
-                regex.find_from_utf16_with_budget(units, start, budget)
-            }
-            TextView::Wide(units) => regex.find_from_ucs2_with_budget(units, start, budget),
-        })?;
+        let raw = self.exec_view_raw(text, start, steps)?;
         Some(self.build_from_raw(raw))
     }
 
@@ -393,7 +402,7 @@ pub(crate) fn alloc_regexp(vm: &mut Vm, data: RegExpData, proto: Option<ObjectId
     header.proto = proto;
     header.payload = u64::from(vm.heap.regexps.alloc_raw(data));
     let id = vm.rooted_alloc_object(SlabClass::Class1, header);
-    vm.heap.set_inline_value(id, 0, Value::from_i32(0));
+    vm.heap.set_inline_primitive(id, 0, Value::from_i32(0));
     id
 }
 
@@ -635,7 +644,7 @@ thread_local! {
     static VALID_LITERALS: RefCell<FxHashSet<(Box<str>, u16)>> = RefCell::default();
 }
 
-const MAX_VALID_LITERALS: usize = 256;
+const MAX_VALID_LITERALS: usize = 1024;
 const MAX_REMEMBERED_BYTES: usize = 512;
 
 pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {

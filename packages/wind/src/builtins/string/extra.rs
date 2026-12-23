@@ -11,7 +11,7 @@ mod collator;
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
-use crate::builtins::regexp::replace_text;
+use crate::builtins::regexp::{match_text, replace_text, search_text, split_text};
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
@@ -146,6 +146,11 @@ fn call_symbol_method(
 fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
+    if regexp.is_object()
+        && let Some(result) = match_text(vm, &mut *host, regexp, receiver)
+    {
+        return result;
+    }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(regexp);
@@ -170,6 +175,11 @@ fn s_match(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
 fn s_search(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
+    if regexp.is_object()
+        && let Some(result) = search_text(vm, regexp, receiver)
+    {
+        return result;
+    }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(regexp);
@@ -444,6 +454,11 @@ fn s_split(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
     let receiver = require_coercible(this)?;
     let separator = arg(args, 0);
     let limit = arg(args, 1);
+    if separator.is_object()
+        && let Some(result) = split_text(vm, separator, receiver, limit)
+    {
+        return result;
+    }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
         vm.root_temp(separator);
