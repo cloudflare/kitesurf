@@ -3433,6 +3433,39 @@ export function emitFrameLoadComplete(
   frame.lifecycle = "load";
 }
 
+async function installDirectChildContent(ps: PageScriptStub, f: FrameState): Promise<void> {
+  if (typeof (ps as { installIframeContent?: unknown }).installIframeContent !== "function") {
+    return;
+  }
+  const crossOrigin = !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
+  // A cross-origin facade has no document to install, so skip the serialization.
+  let html = "";
+  if (f.dom && !crossOrigin) {
+    try {
+      html = f.dom.snapshotHTML(0);
+    } catch {}
+  }
+  try {
+    await ps.installIframeContent({
+      frameId: f.frameId,
+      ownerBackendNodeId: f.ownerBackendNodeId,
+      html,
+      url: f.url,
+      baseUrl: isSrcdocUrl(f.url) ? f.baseUrl : f.url,
+      failed: !f.dom,
+      mimeType: f.mimeType,
+      crossOrigin,
+      sandbox: f.sandbox,
+      doctype: childFrameDoctypes.get(f) ?? null,
+    });
+  } catch (err) {
+    console.warn(
+      "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
 function scheduleLoadCompleteEmit(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3448,14 +3481,17 @@ function scheduleLoadCompleteEmit(
   const generationAtSchedule = target.navigateGeneration;
   const urlAtSchedule = target.pageScriptUrl;
   const browser = ctx.browser;
+  const mainFrameId = mainFrame(target).frameId;
   const work = (async () => {
     const iframeWaits: Promise<void>[] = [];
     const installWaits: Promise<void>[] = [];
-    for (const f of target.frames.values()) {
-      if (f.parentFrameId === null) continue;
-      if (!f.pendingLoad) continue;
+    const scheduled = new Set<FrameState>();
+
+    const scheduleFrame = (f: FrameState): void => {
+      if (scheduled.has(f) || f.parentFrameId === null || !f.pendingLoad) return;
+      scheduled.add(f);
       let markInstalled: () => void = () => {};
-      if (frameGatesLoadEvent(f)) {
+      if (f.parentFrameId === mainFrameId && frameGatesLoadEvent(f)) {
         installWaits.push(
           new Promise<void>((resolve) => {
             markInstalled = resolve;
@@ -3476,39 +3512,8 @@ function scheduleLoadCompleteEmit(
                 releaseFrameDom(f);
                 return;
               }
-              if (
-                ps &&
-                typeof (ps as { installIframeContent?: unknown }).installIframeContent ===
-                  "function"
-              ) {
-                const crossOrigin =
-                  !!f.url && f.url !== "about:blank" && frameFacadeIsCrossOrigin(f);
-                // A cross-origin facade has no document to install, so skip the serialization.
-                let html = "";
-                if (f.dom && !crossOrigin) {
-                  try {
-                    html = f.dom.snapshotHTML(0);
-                  } catch {}
-                }
-                try {
-                  await ps.installIframeContent({
-                    frameId: f.frameId,
-                    ownerBackendNodeId: f.ownerBackendNodeId,
-                    html,
-                    url: f.url,
-                    baseUrl: isSrcdocUrl(f.url) ? f.baseUrl : f.url,
-                    failed: !f.dom,
-                    mimeType: f.mimeType,
-                    crossOrigin,
-                    sandbox: f.sandbox,
-                    doctype: childFrameDoctypes.get(f) ?? null,
-                  });
-                } catch (err) {
-                  console.warn(
-                    "[kitesurf-iframe] installIframeContent failed for " + f.url + ":",
-                    err instanceof Error ? err.message : String(err),
-                  );
-                }
+              if (ps && f.parentFrameId === mainFrameId) {
+                await installDirectChildContent(ps, f);
               }
               releaseFrameDom(f);
             } finally {
@@ -3520,8 +3525,18 @@ function scheduleLoadCompleteEmit(
               announceParentHostedFrameContext(ctx, target, f);
             }
             emitChildFrameDclLoad(ctx, target, f, sessionId);
+            if (browser.wsClosing || target.navigateGeneration !== generationAtSchedule) return;
+            // Nested frames discovered while loadChildFrame ran are added to target.frames
+            // asynchronously, so schedule any newly attached descendants now.
+            for (const nested of target.frames.values()) {
+              scheduleFrame(nested);
+            }
           }),
       );
+    };
+
+    for (const f of target.frames.values()) {
+      scheduleFrame(f);
     }
     if (armedIframeGate) {
       void Promise.all(installWaits)
@@ -3557,7 +3572,13 @@ function scheduleLoadCompleteEmit(
         );
       });
     drivePageTasks(ctx, target, summaryWait);
-    await Promise.all([summaryWait, ...iframeWaits]);
+    await summaryWait;
+    let drained = 0;
+    while (drained < iframeWaits.length) {
+      const batch = iframeWaits.slice(drained);
+      drained = iframeWaits.length;
+      await Promise.all(batch);
+    }
     if (browser.wsClosing) return;
     if (target.navigateGeneration !== generationAtSchedule || target.pageScript !== pageScript) {
       return;
