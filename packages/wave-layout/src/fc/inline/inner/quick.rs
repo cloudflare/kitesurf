@@ -1691,18 +1691,15 @@ fn break_lines(
             if matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index >= gap.2 {
                 gap = edge_gap(items, index);
             }
-            let hangs = tail > 0.0
-                && matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd)
-                && index < gap.0;
+            let hangs =
+                tail > 0.0 && matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index < gap.0;
             let trailing_break = if hangs || is_break {
                 tail
             } else {
                 item.trailing
             };
             let threshold = used + width - trailing_break + first_indent - FIT_SLACK;
-            let over = wrap
-                && !(hangs && gap.0 < items.len())
-                && threshold > inline;
+            let over = wrap && !(hangs && gap.0 < items.len()) && threshold > inline;
             if wrap && shown && index > start && over {
                 let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
                 if prev_break_after && !closes_content {

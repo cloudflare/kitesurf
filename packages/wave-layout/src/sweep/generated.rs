@@ -271,6 +271,7 @@ impl<'a> Walker<'a> {
             }
         };
         let Some(display) = display else {
+            self.counters.enter_element(node, &[], false, false);
             return flags;
         };
         if matches!(display, StyloDisplay::None) {
