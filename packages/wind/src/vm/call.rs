@@ -137,7 +137,8 @@ pub(crate) use start::{
 };
 pub(crate) use super_call::{SuperPush, push_super};
 pub(crate) use trap::{
-    drop_note, enter_get, enter_get_element, enter_has, enter_set, enter_set_element, finish_trap,
+    drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
+    enter_set_element, finish_trap,
 };
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,

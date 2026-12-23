@@ -274,3 +274,22 @@ fn properties_outside_the_cell_move_up_when_one_is_deleted() {
         bad.join(' ')";
     assert_eq!(eval(source), "");
 }
+
+/// Own-slot keyed reads must fall back cleanly for inherited keys, accessors, dense elements,
+/// and string indexing.
+#[test]
+fn keyed_read_fast_path_handles_own_inherited_accessors_and_elements() {
+    let source = "(() => {
+        const base = { inh: 2 }, o = Object.create(base);
+        o.a = 1;
+        const k1 = 'a', k2 = 'inh';
+        const a1 = o[k1], a2 = o[k1], i1 = o[k2];
+        const acc = { get g() { return 3 } };
+        const g1 = acc['g'], g2 = acc['g'];
+        const el = { a: 1 }; el[0] = 9;
+        const e1 = el['a'], e2 = el['0'];
+        const s1 = 'hello'[1], s2 = String('hello'[9]);
+        return [a1, a2, i1, g1, g2, e1, e2, s1, s2].join();
+    })()";
+    assert_eq!(eval(source), "1,1,2,3,3,1,9,e,undefined");
+}

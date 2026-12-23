@@ -9,12 +9,12 @@ use crate::atom::Atom;
 use crate::builtins::proxy::checks;
 use crate::compiler::bytecode::{ElemIndex, ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::error::JsError;
-use crate::heap::{ObjectKind, ProxyData};
+use crate::heap::{FLAG_FROZEN, FLAG_SEALED, ObjectKind, ProxyData};
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::call_cold::is_private_atom;
 use super::super::dispatch::bool_value;
-use super::super::frame::{CallFrame, FRAME_IS_STRICT, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT};
+use super::super::frame::{CallFrame, FRAME_IS_STRICT, FRAME_IS_TRAP, NO_RESULT};
 use super::super::property::atom_key_value;
 use super::super::property_errors::refused_by_proxy;
 use super::super::{OpResult, Vm, ops, plain_object};
@@ -101,11 +101,13 @@ fn trap_of_payload(
 
 /// Whether the own properties of `target` are in the heap. The embedder has those of its objects
 /// and of some typed arrays, and another proxy has traps of its own.
+#[inline(always)]
 fn answers_itself(vm: &Vm, target: Value) -> bool {
     target.as_object().is_some_and(|id| {
-        vm.heap.shape_of(id) != ShapeId::PROXY
+        let header = vm.heap.header(id);
+        header.shape != ShapeId::PROXY
             && !matches!(
-                vm.heap.kind_of(id),
+                header.kind,
                 ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray
             )
     })
@@ -113,6 +115,7 @@ fn answers_itself(vm: &Vm, target: Value) -> bool {
 
 /// Pushes the frame of a trap, above the registers of the note. `None` leaves everything as it was,
 /// for functions that do more than to run a frame.
+#[inline(always)]
 fn push<const N: usize>(
     vm: &mut Vm,
     data: ProxyData,
@@ -122,17 +125,20 @@ fn push<const N: usize>(
     answer: Answer,
 ) -> Option<OpResult> {
     let callee = trap.as_object()?;
-    if vm.frames.len() >= MAX_CALL_DEPTH {
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    if !vm
+        .frames
+        .last()
+        .is_some_and(|caller| depth < caller.call_depth(limit))
+    {
         return None;
     }
     let target = find_plain(vm, callee)?;
     let below = vm.register_top();
     let base = below + NOTE;
-    vm.claim_registers(base);
-    if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
-        *saved = note;
-    }
     if let Some(caller) = vm.frames.last_mut() {
+        caller.reg_end = base as u32;
         caller.pc = answer.resume_pc;
     }
     let place = Place {
@@ -141,12 +147,48 @@ fn push<const N: usize>(
         ..Place::new(base, N)
     };
     start::push(vm, &target, place);
+    if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
+        *saved = note;
+    }
     start::pass(vm, base, data.handler, args);
     Some(OpResult::Caught)
 }
 
 fn atom_note(atom: Atom) -> Value {
     Value::from_i32(atom.0 as i32)
+}
+
+/// Enters a `get` trap from a property IC site whose proxy payload is already known.
+/// Avoids re-reading the proxy header and skips `get_prop_ic_with`.
+#[inline(never)]
+pub(crate) fn enter_get_direct(
+    vm: &mut Vm,
+    proxy: Value,
+    payload: u32,
+    atom: Atom,
+    dest: u8,
+    resume_pc: u32,
+) -> Option<OpResult> {
+    if is_private_atom(atom) {
+        return None;
+    }
+    let data = *vm.heap.proxies.get_raw(payload)?;
+    if data.revoked || !answers_itself(vm, data.target) {
+        return None;
+    }
+    let trap = plain_object::read_get_trap(vm, payload, data)?;
+    let Some(trap) = trap else {
+        let found = plain_object::read_cached(vm, data.target.as_object()?, atom)?;
+        return Some(OpResult::Value(found));
+    };
+    let key_value = atom_key_value(vm, atom);
+    let answer = Answer {
+        dest: u16::from(dest),
+        resume_pc,
+    };
+    let args = [data.target, key_value, proxy];
+    let note = [data.target, atom_note(atom), Value::UNDEFINED];
+    push(vm, data, trap, args, note, answer)
 }
 
 /// Reads `proxy[atom]` for a property IC site. `Caught` continues in the trap, while `None`
@@ -203,7 +245,14 @@ fn start_get(
     key: Option<Value>,
     answer: TrapAnswer,
 ) -> Option<OpResult> {
-    let (data, trap) = trap_of_payload(vm, payload, Atom::GET, atom)?;
+    if is_private_atom(atom) {
+        return None;
+    }
+    let data = *vm.heap.proxies.get_raw(payload)?;
+    if data.revoked || !answers_itself(vm, data.target) {
+        return None;
+    }
+    let trap = plain_object::read_get_trap(vm, payload, data)?;
     let Some(trap) = trap else {
         let found = plain_object::read_cached(vm, data.target.as_object()?, atom)?;
         return Some(OpResult::Value(found));
@@ -343,18 +392,30 @@ pub(super) fn finish_trap_fast(
 ) -> Option<Value> {
     let base = reg_base as usize;
     let target = *vm.regs.get(base.checked_sub(NOTE)?)?;
-    let name = *vm.regs.get(base - 2)?;
-    let atom = Atom(name.as_i32().unwrap_or_default() as u32);
     let answer = match argc {
         GET_ARGS => {
-            if !plain_object::allows_any_answer(vm, target, atom) {
-                return None;
+            let id = target.as_object()?;
+            let header = vm.heap.header(id);
+            let fast_ok = header.kind == ObjectKind::Ordinary
+                && header.elements.is_none()
+                && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
+                && (header.shape == ShapeId::EMPTY
+                    || (header.shape.is_dynamic()
+                        && vm.heap.shapes.all_configurable(header.shape)));
+            if !fast_ok {
+                let name = *vm.regs.get(base - 2)?;
+                let atom = Atom(name.as_i32().unwrap_or_default() as u32);
+                if !plain_object::allows_any_answer(vm, target, atom) {
+                    return None;
+                }
             }
             value
         }
         HAS_ARGS => {
             let present = ops::to_boolean(vm, value);
             if !present {
+                let name = *vm.regs.get(base - 2)?;
+                let atom = Atom(name.as_i32().unwrap_or_default() as u32);
                 let grows = target
                     .as_object()
                     .is_some_and(|id| vm.heap.header(id).is_extensible());
@@ -366,6 +427,8 @@ pub(super) fn finish_trap_fast(
         }
         _ => {
             if ops::to_boolean(vm, value) {
+                let name = *vm.regs.get(base - 2)?;
+                let atom = Atom(name.as_i32().unwrap_or_default() as u32);
                 if !plain_object::allows_any_answer(vm, target, atom) {
                     return None;
                 }

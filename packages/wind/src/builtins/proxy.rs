@@ -294,7 +294,17 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
         let data = active_proxy(vm, current)?;
         vm.root_temp(data.target);
         vm.root_temp(data.handler);
-        if let Some(trap) = get_trap(vm, host, data.handler, trap)? {
+        let trap = if trap == Atom::GET {
+            let payload = vm.heap.header(current).payload as u32;
+            match plain_object::read_get_trap(vm, payload, data) {
+                Some(Some(trap)) if is_callable_value(vm, trap) => Some(trap),
+                Some(None) => None,
+                _ => get_trap(vm, host, data.handler, trap)?,
+            }
+        } else {
+            get_trap(vm, host, data.handler, trap)?
+        };
+        if let Some(trap) = trap {
             vm.root_temp(trap);
             return Ok(Hop::Trap { data, trap });
         }
@@ -350,11 +360,7 @@ fn create_proxy(
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(handler);
-        let data = ProxyData {
-            target,
-            handler,
-            revoked: false,
-        };
+        let data = ProxyData::new(target, handler);
         let raw = vm.heap.proxies.alloc_raw(data);
         let mut header = ObjHeader::new(ObjectKind::Proxy);
         if target_has_call(vm, target) {
@@ -380,6 +386,7 @@ fn revoke_proxy_native(
         data.revoked = true;
         data.target = Value::NULL;
         data.handler = Value::NULL;
+        data.get_kind = 0;
     }
     Ok(Value::UNDEFINED)
 }

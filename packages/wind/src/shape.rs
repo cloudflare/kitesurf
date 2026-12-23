@@ -201,6 +201,7 @@ pub struct Shape {
     parent: Option<ShapeId>,
     atom: Atom,
     slot: PropSlot,
+    all_configurable: bool,
     prop_count: u16,
     computed_branches: u16,
     transitions: Transitions,
@@ -216,6 +217,7 @@ impl Clone for Shape {
             parent,
             atom,
             slot,
+            all_configurable,
             prop_count,
             computed_branches,
             transitions,
@@ -225,6 +227,7 @@ impl Clone for Shape {
             parent: *parent,
             atom: *atom,
             slot: *slot,
+            all_configurable: *all_configurable,
             prop_count: *prop_count,
             computed_branches: *computed_branches,
             transitions: transitions.clone(),
@@ -242,6 +245,7 @@ impl Shape {
                 offset: 0,
                 flags: PropertyFlags::NONE,
             },
+            all_configurable: true,
             prop_count: 0,
             computed_branches: 0,
             transitions: Transitions::None,
@@ -322,6 +326,13 @@ impl ShapeTable {
     #[inline]
     pub fn shape(&self, id: ShapeId) -> Option<&Shape> {
         self.shapes.get(id.0 as usize)
+    }
+
+    /// Returns `true` when every property described by `shape` is configurable.
+    /// Reserved shapes other than `EMPTY` are excluded by callers checking `is_dynamic`.
+    #[inline(always)]
+    pub fn all_configurable(&self, shape: ShapeId) -> bool {
+        self.shape(shape).is_some_and(|s| s.all_configurable)
     }
 
     /// Returns the number of shapes including reserved sentinels.
@@ -637,11 +648,14 @@ impl ShapeTable {
         } else {
             (None, 0)
         };
+        let all_configurable = self.shape(parent).is_some_and(|s| s.all_configurable)
+            && flags.contains(PropertyFlags::CONFIGURABLE);
         let id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             parent: Some(parent),
             atom,
             slot,
+            all_configurable,
             prop_count,
             computed_branches: 0,
             transitions: Transitions::None,

@@ -8,7 +8,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::heap::{FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind};
+use crate::heap::{FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 
@@ -132,6 +132,51 @@ pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value
     (!found.is_empty()).then_some(found)
 }
 
+const GET_OWN_INLINE: u8 = 1;
+
+/// Reads `handler.get` from the cached inline slot when `handler`'s shape still matches.
+/// Populates the cache on first hit; returns `None` when the general path must run.
+#[inline(always)]
+pub(crate) fn read_get_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Option<Option<Value>> {
+    let handler_id = data.handler.as_object()?;
+    let hh = vm.heap.header(handler_id);
+    if data.get_kind == GET_OWN_INLINE
+        && hh.shape == data.handler_shape
+        && hh.kind == ObjectKind::Ordinary
+    {
+        let trap = vm.heap.inline_value(handler_id, data.get_slot as u8);
+        return Some((!trap.is_nullish()).then_some(trap));
+    }
+    read_get_trap_slow(vm, payload, handler_id, hh)
+}
+
+#[cold]
+#[inline(never)]
+fn read_get_trap_slow(
+    vm: &mut Vm,
+    payload: u32,
+    handler_id: ObjectId,
+    hh: ObjHeader,
+) -> Option<Option<Value>> {
+    if hh.kind == ObjectKind::Ordinary
+        && hh.shape.is_dynamic()
+        && hh.elements.is_none()
+        && let Some(slot) = vm.heap.shapes.lookup(hh.shape, Atom::GET)
+        && !slot.flags.is_accessor()
+        && slot.offset < u16::from(hh.inline_cap)
+    {
+        if let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) {
+            entry.get_kind = GET_OWN_INLINE;
+            entry.get_slot = slot.offset;
+            entry.handler_shape = hh.shape;
+        }
+        let trap = vm.heap.inline_value(handler_id, slot.offset as u8);
+        return Some((!trap.is_nullish()).then_some(trap));
+    }
+    let trap = read_cached(vm, handler_id, Atom::GET)?;
+    Some((!trap.is_nullish()).then_some(trap))
+}
+
 fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     if atom == Atom::LENGTH {
         return true;
@@ -219,6 +264,12 @@ pub(crate) fn allows_any_answer(vm: &Vm, target: Value, atom: Atom) -> bool {
         return false;
     }
     if header.shape == ShapeId::EMPTY {
+        return true;
+    }
+    if header.shape.is_dynamic()
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
+        && vm.heap.shapes.all_configurable(header.shape)
+    {
         return true;
     }
     let flags = if header.shape == ShapeId::DICT {
