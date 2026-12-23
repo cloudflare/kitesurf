@@ -87,6 +87,10 @@ impl Sweep<'_, '_> {
         {
             return None;
         }
+        if saved.end.positioned != inputs.start.positioned && !self.records.same_ancestors(old, id)
+        {
+            return None;
+        }
         let root = self.records.blocks.get_mut(id)?;
         if root.key != block.key || root.width.to_bits() != block.width.to_bits() {
             return None;
@@ -115,10 +119,7 @@ impl Sweep<'_, '_> {
             return;
         };
         let end = self.records.mark();
-        if blocked
-            || end.positioned != inputs.start.positioned
-            || self.records.counter_pieces.len() != counters
-        {
+        if blocked || self.records.counter_pieces.len() != counters {
             return;
         }
         let viewport =
@@ -136,6 +137,57 @@ impl Sweep<'_, '_> {
 }
 
 impl Records {
+    /// Compare completed candidates outside the timed walk. Count the outermost
+    /// equal-input ranges, including ones we refused because indices shifted.
+    pub(in crate::sweep) fn equal_inputs(&self, old: &Self) -> u32 {
+        if self.skipped == self.blocks.len() {
+            return self.skipped;
+        }
+        let mut previous = rustc_hash::FxHashMap::default();
+        for (id, saved) in old.reuse.saved.range(0, old.blocks.len()) {
+            if let Some(block) = old.blocks.get(id) {
+                previous.insert(block.node, saved);
+            }
+        }
+        let mut equal = 0;
+        let mut next = 0;
+        for (id, saved) in self.reuse.saved.range(0, self.blocks.len()) {
+            if id < next {
+                continue;
+            }
+            let Some(block) = self.blocks.get(id) else {
+                continue;
+            };
+            let Some(last) = previous.get(&block.node) else {
+                continue;
+            };
+            let inputs = Inputs {
+                start: last.inputs.start,
+                ..saved.inputs
+            };
+            if inputs == last.inputs && saved.viewport == last.viewport {
+                equal += saved.end.block - id;
+                next = saved.end.block;
+            }
+        }
+        equal
+    }
+
+    // Out-of-range containing blocks are ancestors. Their indices can move when a
+    // preceding sibling creates a different number of records at the new width.
+    fn same_ancestors(&self, old: &Self, mut id: u32) -> bool {
+        while id != crate::sweep::record::NO_RECORD {
+            let (Some(a), Some(b)) = (self.blocks.get(id), old.blocks.get(id)) else {
+                return false;
+            };
+            if a.node != b.node || a.parent != b.parent {
+                return false;
+            }
+            id = a.parent;
+        }
+        true
+    }
+
     fn copy_range(&mut self, old: &Self, saved: &Saved) {
         let start = saved.inputs.start;
         let end = saved.end;
@@ -149,6 +201,17 @@ impl Records {
             .extend_from_slice(&old.exclusions[start.exclusions..end.exclusions]);
         self.exclusion_ranges
             .extend_from_slice(&old.exclusion_ranges[start.exclusion_ranges..end.exclusion_ranges]);
+        // The root was already pushed before the start mark. Its own positioned
+        // children were copied too; only an outer containing block must place again.
+        for mut position in old.positioned[start.positioned..end.positioned]
+            .iter()
+            .copied()
+        {
+            if position.block < start.block - 1 {
+                position.done = false;
+            }
+            self.push_positioned(position);
+        }
         self.margins
             .copy_range(&old.margins, start.block, end.block);
         self.captions

@@ -235,7 +235,7 @@ impl SweepProbe {
         let miss = format!("{:?}", self.kept.miss);
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"skipped\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),
@@ -243,6 +243,7 @@ impl SweepProbe {
             self.records.blocks.bytes(),
             self.records.paragraphs.bytes(),
             self.records.skipped,
+            self.records.equal_inputs(&self.kept.records),
             self.kept.hits,
             self.kept.asked,
             self.stops,
