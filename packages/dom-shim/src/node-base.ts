@@ -956,8 +956,13 @@ const CLONE_HAS_CHILDREN = 1;
 const CLONE_HAS_COMMENT = 2;
 const CLONE_HAS_SCRIPT = 4;
 const CLONE_HAS_CONTROL = 8;
+const CLONE_HAS_TEMPLATE = 16;
 const CLONE_ALL_FLAGS =
-  CLONE_HAS_CHILDREN | CLONE_HAS_COMMENT | CLONE_HAS_SCRIPT | CLONE_HAS_CONTROL;
+  CLONE_HAS_CHILDREN |
+  CLONE_HAS_COMMENT |
+  CLONE_HAS_SCRIPT |
+  CLONE_HAS_CONTROL |
+  CLONE_HAS_TEMPLATE;
 
 function copyNodeRegistries(
   sourceId: number,
@@ -1484,18 +1489,24 @@ function isTemplateElement(id: unknown): boolean {
 
 const TEMPLATE_CONTENT_FRAGMENT_TAG = "#document-fragment";
 
-function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
-  let frag = templateContentFragment.get(templateId);
-  if (frag) return frag;
+function attachEmptyTemplateContent(templateId: number): DocumentFragmentImpl {
+  const existing = templateContentFragment.get(templateId);
+  if (existing) return existing;
   // The backing tag lets Rust keep template contents inert, unlike other detached elements.
   const fragId = dom.createElement(TEMPLATE_CONTENT_FRAGMENT_TAG);
   fragmentIds.add(fragId);
-  // The content leaves the element's child list, so the core is told where it went;
-  // otherwise outerHTML of the template, or of any ancestor, would lose it.
   dom.setTemplateContents(templateId, fragId);
-  frag = nodeFor(fragId) as DocumentFragmentImpl;
+  const frag = nodeFor(fragId) as DocumentFragmentImpl;
   templateContentFragment.set(templateId, frag);
   templateOfContent.set(fragId, templateId);
+  return frag;
+}
+
+function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
+  const existing = templateContentFragment.get(templateId);
+  if (existing) return existing;
+  const frag = attachEmptyTemplateContent(templateId);
+  const fragId = frag._id;
   let kids: number[];
   try {
     kids = Array.from(dom.childIds(templateId));
@@ -1515,6 +1526,32 @@ function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
   }
   return frag;
 }
+
+// HTML §4.12.3: deep-cloning a template clones its current template contents, even after
+// .content moved them out of wave-dom into templateContentFragment.
+function copyTemplateContentsToClone(
+  sourceId: number,
+  cloneId: number,
+  hasChildren: boolean,
+): void {
+  const srcFrag = templateContentFragment.get(sourceId);
+  if (srcFrag) {
+    const dstFrag = attachEmptyTemplateContent(cloneId);
+    const kids = Array.from(srcFrag.childNodes);
+    for (let i = 0; i < kids.length; i++) {
+      const child = kids[i];
+      if (child) dstFrag.appendChild(cloneWrapper(child, true));
+    }
+  }
+  if (!hasChildren) return;
+  const srcChildren = dom.childIds(sourceId);
+  const cloneChildren = dom.childIds(cloneId);
+  const n = Math.min(srcChildren.length, cloneChildren.length);
+  for (let i = 0; i < n; i++) {
+    copyTemplateContentsToClone(srcChildren[i], cloneChildren[i], true);
+  }
+}
+
 // The parser leaves a template's content under the element until the first .content read moves
 // it out; do that first, so a node inserted into the element stays the element's own child.
 function settleTemplateContent(parent: NodeBase): void {
@@ -1642,8 +1679,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       let flags: number;
       if (typeof dom.cloneSubtree === "function") {
         const packed = dom.cloneSubtree(this._id);
-        id = Math.floor(packed / 16);
-        flags = packed & 15;
+        id = Math.floor(packed / 256);
+        flags = packed & 255;
       } else {
         id = dom.deepCloneNode(this._id);
         flags = CLONE_ALL_FLAGS;
@@ -1663,6 +1700,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         nt === ELEMENT_NODE && !fragmentIds.has(this._id)
           ? mintedNode(id, ELEMENT_NODE, this._info)
           : nodeFor(id);
+      if ((flags & CLONE_HAS_TEMPLATE) !== 0 && templateContentFragment.size > 0) {
+        copyTemplateContentsToClone(this._id, id, hasChildren);
+      }
       const needCloneSteps =
         (flags & CLONE_HAS_SCRIPT) !== 0 ||
         ((flags & CLONE_HAS_CONTROL) !== 0 && inputState.size > 0);

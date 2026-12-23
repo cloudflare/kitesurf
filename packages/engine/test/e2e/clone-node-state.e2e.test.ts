@@ -68,6 +68,65 @@ test("cloning nested templates keeps their contents independent", async ({ page 
   });
 });
 
+test("cloning and importing templates keeps materialized contents independent", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><body>
+      <div id="wrap"><span>before</span><template id="t"><b>x</b><template id="inner"><em>y</em></template></template><span>after</span></div>
+    </body>`,
+  );
+  const result = await page.evaluate(() => {
+    const wrap = document.getElementById("wrap")!;
+    const t = document.getElementById("t") as HTMLTemplateElement;
+    const content = t.content;
+    content.append(document.createElement("i"));
+    const inner = content.querySelector("#inner") as HTMLTemplateElement;
+    inner.content.append(document.createElement("u"));
+    const expected = '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>';
+    const serializeFragment = (frag: DocumentFragment): string => {
+      const holder = document.createElement("div");
+      for (const child of Array.from(frag.childNodes)) holder.append(child.cloneNode(true));
+      return holder.innerHTML;
+    };
+
+    const wrapClone = wrap.cloneNode(true) as HTMLElement;
+    const tClone = wrapClone.querySelector("#t") as HTMLTemplateElement;
+    const clonedInnerHtml = tClone.innerHTML;
+    const clonedContentHtml = serializeFragment(tClone.content);
+    const originalInnerHtml = t.innerHTML;
+    tClone.content.append(document.createElement("s"));
+    const originalAfterCloneMutation = t.innerHTML;
+
+    const shallow = t.cloneNode(false) as HTMLTemplateElement;
+    const imported = document.importNode(t, true) as HTMLTemplateElement;
+    const importedShallow = document.importNode(t, false) as HTMLTemplateElement;
+    return {
+      expected,
+      clonedInnerHtml,
+      clonedContentHtml,
+      originalInnerHtml,
+      originalAfterCloneMutation,
+      shallowChildren: shallow.content.childNodes.length,
+      importedInnerHtml: imported.innerHTML,
+      importedContentHtml: serializeFragment(imported.content),
+      importedShallowChildren: importedShallow.content.childNodes.length,
+    };
+  });
+  expect(result).toEqual({
+    expected: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    clonedInnerHtml: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    clonedContentHtml: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    originalInnerHtml: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    originalAfterCloneMutation: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    shallowChildren: 0,
+    importedInnerHtml: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    importedContentHtml: '<b>x</b><template id="inner"><em>y</em><u></u></template><i></i>',
+    importedShallowChildren: 0,
+  });
+});
+
 test("cloning inside a shadow root keeps state and rejects cloning the root", async ({ page }) => {
   await setContent(
     page,

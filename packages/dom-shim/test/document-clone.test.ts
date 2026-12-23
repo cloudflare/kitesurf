@@ -303,13 +303,14 @@ class FakeDom {
       if (node.nodeType === COMMENT_NODE) flags |= 2;
       else if (node.nodeType === ELEMENT_NODE) {
         const local = node.localName.toLowerCase();
-        if (local === "script") flags |= 4;
+        if (local === "template") flags |= 16;
+        else if (local === "script") flags |= 4;
         else if (local === "input" || local === "textarea") flags |= 8;
       }
       for (const child of node.childIds) scan(child);
     };
     scan(copyId);
-    return copyId * 16 + flags;
+    return copyId * 256 + flags;
   }
   querySelectorInSubtree(): number {
     return -1;

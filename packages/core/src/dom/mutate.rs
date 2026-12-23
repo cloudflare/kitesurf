@@ -367,6 +367,7 @@ const CLONE_HAS_CHILDREN: u32 = 1 << 0;
 const CLONE_HAS_COMMENT: u32 = 1 << 1;
 const CLONE_HAS_SCRIPT: u32 = 1 << 2;
 const CLONE_HAS_CONTROL: u32 = 1 << 3;
+const CLONE_HAS_TEMPLATE: u32 = 1 << 4;
 
 fn clone_node_flags(doc: &Document, id: NodeId) -> u32 {
     let Some(links) = doc.links(id) else {
@@ -378,6 +379,9 @@ fn clone_node_flags(doc: &Document, id: NodeId) -> u32 {
             let Some(el) = doc.element(id) else {
                 return 0;
             };
+            if el.ns.is_html() && &*el.local_name == "template" {
+                return CLONE_HAS_TEMPLATE;
+            }
             let local = &*el.local_name;
             if local.eq_ignore_ascii_case("script") {
                 CLONE_HAS_SCRIPT
@@ -401,7 +405,11 @@ fn clone_subtree_flags(doc: &Document, root: NodeId) -> u32 {
         return flags;
     };
     flags |= CLONE_HAS_CHILDREN;
-    let all = CLONE_HAS_CHILDREN | CLONE_HAS_COMMENT | CLONE_HAS_SCRIPT | CLONE_HAS_CONTROL;
+    let all = CLONE_HAS_CHILDREN
+        | CLONE_HAS_COMMENT
+        | CLONE_HAS_SCRIPT
+        | CLONE_HAS_CONTROL
+        | CLONE_HAS_TEMPLATE;
     let mut stack = Vec::new();
     let mut current = Some(first);
     while let Some(id) = current {
@@ -766,7 +774,7 @@ impl DomHandle {
         self.external_node_id(id)
     }
 
-    /// Deep-clones `node_id` and packs `(clone_id << 4) | flags` into an exact f64, or 0 on error.
+    /// Deep-clones `node_id` and packs `(clone_id << 8) | flags` into an exact f64, or 0 on error.
     #[wasm_bindgen(js_name = "cloneSubtree")]
     pub fn clone_subtree(&self, node_id: u32) -> f64 {
         let Some(source_id) = self.resolve_node_id(node_id) else {
@@ -787,7 +795,7 @@ impl DomHandle {
         let flags = clone_subtree_flags(&doc, id);
         drop(doc);
         let ext = self.external_node_id(id);
-        ((u64::from(ext) << 4) | u64::from(flags)) as f64
+        ((u64::from(ext) << 8) | u64::from(flags)) as f64
     }
 
     #[wasm_bindgen(js_name = "appendChildNode")]

@@ -117,6 +117,9 @@ export class FakeDom {
   templateContents(): undefined {
     return undefined;
   }
+  setTemplateContents(_templateId: number, _contentsId: number): boolean {
+    return true;
+  }
   startupScan(): { namedIds: string; shadowTemplates: number[] } {
     return { namedIds: "", shadowTemplates: [] };
   }
@@ -407,13 +410,14 @@ export class FakeDom {
       if (node.nodeType === COMMENT_NODE) flags |= 2;
       else if (node.nodeType === ELEMENT_NODE) {
         const local = node.localName.toLowerCase();
-        if (local === "script") flags |= 4;
+        if (local === "template") flags |= 16;
+        else if (local === "script") flags |= 4;
         else if (local === "input" || local === "textarea") flags |= 8;
       }
       for (const child of node.children) scan(child);
     };
     scan(copy);
-    return copy * 16 + flags;
+    return copy * 256 + flags;
   }
   setCommentData(id: number, text: string): boolean {
     const node = this.nodes[id];

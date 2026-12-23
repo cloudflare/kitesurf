@@ -233,3 +233,65 @@ it("cloning a mixed tree preserves comments and foreign namespaces", () => {
   expect(mathClone.namespaceURI).toBe(MATHML_NS);
   expect(mathClone.localName).toBe("math");
 });
+
+it("cloning a mixed tree copies materialized template contents and light children", () => {
+  const doc = liveDocument();
+  const root = doc.createElement("div");
+  const lead = doc.createElement("span");
+  lead.textContent = "lead";
+  const tail = doc.createElement("span");
+  tail.textContent = "tail";
+  const tpl = doc.createElement("template");
+  const content = tpl.content;
+  if (!content) throw new Error("template has no content");
+  const b = doc.createElement("b");
+  b.textContent = "x";
+  const inner = doc.createElement("template");
+  const innerContent = inner.content;
+  if (!innerContent) throw new Error("inner template has no content");
+  const em = doc.createElement("em");
+  em.textContent = "y";
+  innerContent.append(em);
+  const i = doc.createElement("i");
+  content.append(b, inner, i);
+  const light = doc.createElement("p");
+  light.textContent = "light";
+  tpl.append(light);
+  root.append(lead, tpl, tail);
+
+  const clone = root.cloneNode(true) as Element;
+  expect(Array.from(clone.children, (child) => child.localName)).toEqual([
+    "span",
+    "template",
+    "span",
+  ]);
+  expect(clone.children[0].textContent).toBe("lead");
+  expect(clone.children[2].textContent).toBe("tail");
+  const tplCopy = clone.children[1];
+  const copyContent = tplCopy.content;
+  if (!copyContent) throw new Error("template clone has no content");
+  expect(Array.from(copyContent.children, (child) => child.localName)).toEqual([
+    "b",
+    "template",
+    "i",
+  ]);
+  expect(copyContent.querySelector("b")?.textContent).toBe("x");
+  const innerCopy = copyContent.querySelector("template");
+  if (!innerCopy) throw new Error("missing nested template clone");
+  const innerCopyContent = innerCopy.content;
+  if (!innerCopyContent) throw new Error("inner template clone has no content");
+  expect(Array.from(innerCopyContent.children, (child) => child.localName)).toEqual(["em"]);
+  expect(innerCopyContent.querySelector("em")?.textContent).toBe("y");
+  expect(Array.from(tplCopy.children, (child) => child.localName)).toEqual(["p"]);
+  expect(tplCopy.children[0].textContent).toBe("light");
+
+  copyContent.appendChild(doc.createElement("u"));
+  expect(content.querySelector("u")).toBeNull();
+  content.appendChild(doc.createElement("s"));
+  expect(copyContent.querySelector("s")).toBeNull();
+
+  const shallow = tpl.cloneNode(false) as Element;
+  const shallowContent = shallow.content;
+  if (!shallowContent) throw new Error("shallow template clone has no content");
+  expect(shallowContent.childNodes.length).toBe(0);
+});

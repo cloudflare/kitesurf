@@ -313,8 +313,8 @@ fn a_template_has_one_content_node_whoever_made_it() {
 fn clone_subtree_parts(dom: &DomHandle, node: u32) -> (u32, u32) {
     let packed = dom.clone_subtree(node) as u64;
     (
-        u32::try_from(packed >> 4).expect("clone id"),
-        u32::try_from(packed & 15).expect("clone flags"),
+        u32::try_from(packed >> 8).expect("clone id"),
+        u32::try_from(packed & 255).expect("clone flags"),
     )
 }
 
@@ -359,13 +359,32 @@ fn clone_subtree_packs_id_and_subtree_flags() {
     let div_input = DomHandle::new("<div id=d><input></div>", "https://example.test/");
     assert_eq!(clone_subtree_parts(&div_input, id(&div_input, "#d")).1, 9);
 
+    let template = DomHandle::new("<template id=t></template>", "https://example.test/");
+    assert_eq!(clone_subtree_parts(&template, id(&template, "#t")).1, 16);
+    let div_template = DomHandle::new(
+        "<div id=d><template></template></div>",
+        "https://example.test/",
+    );
+    assert_eq!(
+        clone_subtree_parts(&div_template, id(&div_template, "#d")).1,
+        17
+    );
+    let svg_template = DomHandle::new(
+        "<svg><template id=t></template></svg>",
+        "https://example.test/",
+    );
+    assert_eq!(
+        clone_subtree_parts(&svg_template, id(&svg_template, "#t")).1,
+        0
+    );
+
     let template = DomHandle::new(
         "<template id=t><script>1</script><template><!-- c --><input></template></template>",
         "https://example.test/",
     );
     let template_id = id(&template, "#t");
     let (clone_id, flags) = clone_subtree_parts(&template, template_id);
-    assert_eq!(flags, 15);
+    assert_eq!(flags, 31);
     assert_eq!(
         template.outer_html(clone_id),
         template.outer_html(template_id)

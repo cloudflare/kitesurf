@@ -370,12 +370,20 @@ it("cloning a plain row template makes one wasm call even with comments and dirt
   const dirty = doc.createElement("input");
   dirty.value = "edited";
   body.append(dirty);
+  const materialized = doc.createElement("template");
+  const materializedContent = materialized.content;
+  if (!materializedContent) throw new Error("template has no content");
+  const materializedChild = doc.createElement("b");
+  materializedChild.textContent = "x";
+  materializedContent.append(materializedChild);
+  body.append(materialized);
 
   cost = { calls: 0, ids: 0 };
   names.length = 0;
   const tr = template.cloneNode(true) as Element;
   expect(cost.calls).toBe(1);
   expect(cost.ids).toBe(0);
+  expect(names).toEqual(["cloneSubtree"]);
 
   cost = { calls: 0, ids: 0 };
   names.length = 0;
