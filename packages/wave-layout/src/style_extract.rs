@@ -3931,8 +3931,13 @@ fn calc_parts(calc: &CalcLengthPercentage) -> (f32, f32) {
     let unit = sample(1.0);
     if start != 0.0 && unit != 0.0 {
         let near = unit - start;
-        // A large length hides digits of the percentage at 1px, but not at a wide basis.
-        let wide = (sample(4096.0) - start) / 4096.0;
+        // A large length hides digits of the percentage at 1px, but not at a wide basis. A sum
+        // that must not be negative and gets smaller is a line only until it reaches zero.
+        let mut basis = 4096.0;
+        while basis > 1.0 && sample(basis) == 0.0 {
+            basis *= 0.5;
+        }
+        let wide = (sample(basis) - start) / basis;
         let is_line = (wide - near).abs() <= 1.0e-5 * start.abs().max(1.0);
         return (start, if is_line { wide } else { near });
     }

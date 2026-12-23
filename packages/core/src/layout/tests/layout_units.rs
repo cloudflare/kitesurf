@@ -95,6 +95,31 @@ fn a_percentage_in_a_sum_stays_whole() {
 }
 
 #[test]
+fn a_percentage_taken_away_from_a_padding_stays_whole() {
+    for (padding, expected) in [
+        ("calc(30px - 1%)", 1600.0),
+        ("calc(10px + 1%)", 960.0),
+        ("calc(3px - 1%)", 0.0),
+    ] {
+        let body = format!(
+            "<div style='width:500px'><div style='float:left;padding:0 0 0 {padding}'>\
+             <div id=x style='width:100%;min-width:1px'></div></div></div>"
+        );
+        let dom = DomHandle::new(
+            &format!("<!DOCTYPE html><body style='margin:0'>{body}"),
+            "https://test.example/",
+        );
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let id = dom.query_selector_all("#x").expect("valid selector")[0];
+        let node = dom.resolve_node_id(id as u32).expect("live element");
+        let rect =
+            crate::layout::geometry::bounding_rect_for_node(&dom.doc_for_test().borrow(), node);
+        assert_eq!(rect.x * 64.0, expected, "{padding} of 500px");
+    }
+}
+
+#[test]
 fn flex_items_end_exactly_at_their_container() {
     let items = "<i style='flex:1'></i>".repeat(7);
     let dom = DomHandle::new(
