@@ -281,6 +281,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             inline: inline_basis(space),
             block: None,
             resolved_limits: None,
+            pct_block: space.pct_block,
             origin: (0.0, 0.0),
             edges: 0.0,
             physical: crate::geometry::PhysicalSize::default(),
