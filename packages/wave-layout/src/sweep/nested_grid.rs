@@ -9,11 +9,129 @@ use super::{children, Adapter, Child, ItemSize, Items, Sweep};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, OofStaticPosition};
 use crate::fc::block::style_uses_room;
-use crate::geometry::{Direction, LogicalSize, WritingMode};
+use crate::geometry::{Direction, IntrinsicSizes, LogicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, PositionKind};
 use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
+use crate::sweep::table::TableScratch;
 use crate::sweep::{intrinsic, replaced};
 use crate::BoxId;
+
+#[derive(Default)]
+pub(in crate::sweep) struct Containers {
+    grids: Vec<Grid>,
+    table: TableScratch,
+}
+
+impl intrinsic::Containers for Containers {
+    fn table<'a, 's, 'f, 'c, 'd>(
+        &mut self,
+        walk: &mut intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+        node: wave_dom::NodeId,
+        space: &ConstraintSpace,
+    ) -> Option<IntrinsicSizes> {
+        super::table::intrinsic_in(walk, node, space, &mut self.table)
+    }
+
+    fn grid<'a, 's, 'f, 'c, 'd>(
+        &mut self,
+        walk: &mut intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+        node: wave_dom::NodeId,
+        space: &ConstraintSpace,
+    ) -> Option<IntrinsicSizes> {
+        grid_intrinsic_in(walk, node, space, &mut self.grids)
+    }
+}
+
+struct WalkGridWidths<'w, 'a, 's, 'f, 'c, 'd> {
+    walk: &'w mut intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+    children: &'w [Child<'a>],
+    parent: ConstraintSpace,
+    failed: bool,
+}
+
+impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_> {
+    fn style(&self, n: usize) -> &BoxStyle {
+        self.children[n].style
+    }
+
+    fn is_replaced(&self, n: usize) -> bool {
+        self.children[n].node.kind == BoxKind::Replaced
+    }
+
+    fn is_table(&self, n: usize) -> bool {
+        matches!(
+            self.children[n].node.kind,
+            BoxKind::Table | BoxKind::AnonymousTableWrapper
+        )
+    }
+
+    fn is_grid(&self, n: usize) -> bool {
+        self.children[n].node.kind == BoxKind::Grid
+    }
+
+    fn reads_height(&self, _n: usize) -> bool {
+        false
+    }
+
+    fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
+        let space = intrinsic_space(&self.parent, block);
+        let Some(node) = self.children[n].node.node_id else {
+            self.failed = true;
+            return (0.0, 0.0);
+        };
+        match self.walk.at_node(node, &space) {
+            Ok(sizes) => (sizes.min_content, sizes.max_content),
+            Err(_) => {
+                self.failed = true;
+                (0.0, 0.0)
+            }
+        }
+    }
+
+    fn at(
+        &mut self,
+        _n: usize,
+        _inline: f32,
+        _area: (f32, f32),
+        _block: Option<f32>,
+        _block_definite: bool,
+    ) -> Option<GridSize> {
+        None
+    }
+}
+
+fn grid_intrinsic_in<'a, 's, 'f, 'c, 'd>(
+    walk: &mut intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+    node: wave_dom::NodeId,
+    space: &ConstraintSpace,
+    grids: &mut Vec<Grid>,
+) -> Option<IntrinsicSizes> {
+    let layout = walk.layout()?;
+    let boxes = layout.boxes;
+    let id = layout.box_id(node)?;
+    let style = boxes.style(id)?;
+    let mut kids = Vec::new();
+    let count = children(boxes, id, &mut kids)?;
+    let mut grid = grids.pop().unwrap_or_default();
+    let (result, failed) = {
+        let mut q = WalkGridWidths {
+            walk,
+            children: &kids,
+            parent: space.clone(),
+            failed: false,
+        };
+        let result = grid.intrinsic(style, count, &mut q);
+        (result, q.failed)
+    };
+    grids.push(grid);
+    if failed {
+        return None;
+    }
+    result.ok().map(|(min, max)| IntrinsicSizes {
+        min_content: min,
+        max_content: max,
+    })
+}
 
 pub(in crate::sweep) fn intrinsic_space(
     parent: &ConstraintSpace,
@@ -135,11 +253,17 @@ fn widths_for<'a, 'r>(
         }
     }
     if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
-        if let Ok(size) = intrinsic::widths(
+        let layout = sweep.islands.layout;
+        let mut containers = Containers::default();
+        if let Ok(size) = intrinsic::widths_with(
             sweep.doc,
             sweep.styles,
             sweep.finder,
             &mut sweep.work.widths,
+            Some(intrinsic::Host {
+                layout,
+                containers: &mut containers,
+            }),
             node,
             space,
         ) {
@@ -377,7 +501,9 @@ impl Adapter for Scratch {
             parent,
             grids,
         };
-        let block = kernel.run(style, used.width, used.height, count, &mut q).ok()?;
+        let block = kernel
+            .run(style, used.width, used.height, count, &mut q)
+            .ok()?;
         for (i, &rect) in self.kernel.rects.iter().enumerate() {
             let (question, _) = q.last[i]?;
             let space = question.space(&q.parent, q.style(i));

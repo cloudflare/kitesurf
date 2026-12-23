@@ -540,11 +540,17 @@ impl<'a, 'r> Sweep<'a, 'r> {
         node: NodeId,
         space: &ConstraintSpace,
     ) -> IntrinsicSizes {
-        if let Ok(sizes) = super::intrinsic::widths(
+        let layout = self.islands.layout;
+        let mut containers = nested::grid::Containers::default();
+        if let Ok(sizes) = super::intrinsic::widths_with(
             self.doc,
             self.styles,
             self.finder,
             &mut self.intrinsic,
+            Some(super::intrinsic::Host {
+                layout,
+                containers: &mut containers,
+            }),
             node,
             space,
         ) {

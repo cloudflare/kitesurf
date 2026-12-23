@@ -10,6 +10,7 @@ use style::values::computed::UnicodeBidi;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
+use super::island::OldLayout;
 use super::replaced;
 use super::styles::{is_special, nested_key, Styles};
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
@@ -88,11 +89,33 @@ pub(super) fn space_key(space: &ConstraintSpace) -> SpaceKey {
 /// Results by block and constraint space. The caller keeps it, so no block is asked twice.
 pub(super) type Cache = FxHashMap<(NodeId, SpaceKey), Result<IntrinsicSizes, Reason>>;
 
-struct Walk<'a, 's, 'f, 'c> {
+pub(super) trait Containers {
+    fn table<'a, 's, 'f, 'c, 'd>(
+        &mut self,
+        walk: &mut Walk<'a, 's, 'f, 'c, 'd>,
+        node: NodeId,
+        space: &ConstraintSpace,
+    ) -> Option<IntrinsicSizes>;
+    fn grid<'a, 's, 'f, 'c, 'd>(
+        &mut self,
+        walk: &mut Walk<'a, 's, 'f, 'c, 'd>,
+        node: NodeId,
+        space: &ConstraintSpace,
+    ) -> Option<IntrinsicSizes>;
+}
+
+pub(super) struct Host<'a, 'd> {
+    pub layout: OldLayout<'a>,
+    pub containers: &'d mut dyn Containers,
+}
+
+pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
     doc: &'a Document,
     styles: &'s mut Styles<'a>,
     finder: &'f mut LineFinder<'c>,
     cache: &'f mut Cache,
+    layout: Option<OldLayout<'a>>,
+    containers: Option<&'d mut dyn Containers>,
     run: Vec<NodeId>,
     inline_stack: Vec<NodeId>,
     depth: u32,
@@ -108,8 +131,8 @@ struct BlockInfo<'a> {
     child_space: &'a ConstraintSpace,
 }
 
-struct FlexItems<'w, 'a, 's, 'f, 'c> {
-    walk: &'w mut Walk<'a, 's, 'f, 'c>,
+struct FlexItems<'w, 'a, 's, 'f, 'c, 'd> {
+    walk: &'w mut Walk<'a, 's, 'f, 'c, 'd>,
     nodes: Vec<NodeId>,
     ids: Vec<u32>,
     kinds: Vec<BoxKind>,
@@ -124,7 +147,19 @@ pub(super) fn widths<'a>(
     node: NodeId,
     space: &ConstraintSpace,
 ) -> Result<IntrinsicSizes, Reason> {
-    widths_line(doc, styles, finder, cache, node, space).0
+    widths_with(doc, styles, finder, cache, None, node, space)
+}
+
+pub(super) fn widths_with<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'_>,
+    cache: &mut Cache,
+    host: Option<Host<'a, '_>>,
+    node: NodeId,
+    space: &ConstraintSpace,
+) -> Result<IntrinsicSizes, Reason> {
+    widths_line(doc, styles, finder, cache, host, node, space).0
 }
 
 fn widths_line<'a>(
@@ -132,14 +167,21 @@ fn widths_line<'a>(
     styles: &mut Styles<'a>,
     finder: &mut LineFinder<'_>,
     cache: &mut Cache,
+    host: Option<Host<'a, '_>>,
     node: NodeId,
     space: &ConstraintSpace,
 ) -> (Result<IntrinsicSizes, Reason>, Option<Lines>) {
+    let (layout, containers) = match host {
+        Some(host) => (Some(host.layout), Some(host.containers)),
+        None => (None, None),
+    };
     let mut walk = Walk {
         doc,
         styles,
         finder,
         cache,
+        layout,
+        containers,
         run: Vec::new(),
         inline_stack: Vec::new(),
         depth: 0,
@@ -276,7 +318,7 @@ pub(super) fn cell_widths<'a>(
     }
     let mut own = space.clone();
     own.ignore_preferred_inline |= ignore;
-    let (result, line) = widths_line(doc, styles, finder, cache, node, &own);
+    let (result, line) = widths_line(doc, styles, finder, cache, None, node, &own);
     let sizes = result?;
     let line = line.filter(|_| {
         only_text.is_some()
@@ -302,7 +344,39 @@ pub(super) fn cell_widths<'a>(
     Ok((sizes, line))
 }
 
-impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
+impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
+    pub(super) fn layout(&self) -> Option<OldLayout<'a>> {
+        self.layout
+    }
+
+    pub(super) fn doc(&self) -> &'a Document {
+        self.doc
+    }
+
+    pub(super) fn at_node(
+        &mut self,
+        node: NodeId,
+        space: &ConstraintSpace,
+    ) -> Result<IntrinsicSizes, Reason> {
+        self.nested(node, space)
+    }
+
+    pub(super) fn cell_widths_at(
+        &mut self,
+        node: NodeId,
+        space: &ConstraintSpace,
+    ) -> Result<(f32, f32), Reason> {
+        let (sizes, _) = cell_widths(
+            self.doc,
+            &mut *self.styles,
+            &mut *self.finder,
+            &mut *self.cache,
+            node,
+            space,
+        )?;
+        Ok((sizes.min_content, sizes.max_content))
+    }
+
     fn at(&mut self, node: NodeId, space: &ConstraintSpace) -> Result<IntrinsicSizes, Reason> {
         if self.depth >= MAX_DEPTH {
             return Err(Reason::Depth);
@@ -666,11 +740,36 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
             }
             return self.replaced(node, style_id, space);
         }
-        if matches!(
-            self.styles.get(style_id).style.display,
-            DisplayMode::Flex | DisplayMode::InlineFlex
-        ) {
+        let display = self.styles.get(style_id).style.display;
+        if matches!(display, DisplayMode::Flex | DisplayMode::InlineFlex) {
             return self.flex_widths(node, style_id, space);
+        }
+        if matches!(
+            display,
+            DisplayMode::Table
+                | DisplayMode::InlineTable
+                | DisplayMode::Grid
+                | DisplayMode::InlineGrid
+        ) {
+            let mut containers = self.containers.take();
+            let result = match containers.as_deref_mut() {
+                Some(c) => {
+                    if matches!(display, DisplayMode::Grid | DisplayMode::InlineGrid) {
+                        c.grid(self, node, space)
+                    } else {
+                        c.table(self, node, space)
+                    }
+                }
+                None => None,
+            };
+            self.containers = containers;
+            return result.ok_or(
+                if matches!(display, DisplayMode::Grid | DisplayMode::InlineGrid) {
+                    Reason::Grid
+                } else {
+                    Reason::Table
+                },
+            );
         }
         let (mode, dir, address) = {
             let style = &self.styles.get(style_id).style;
@@ -775,7 +874,9 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                     DisplayMode::Block
                     | DisplayMode::FlowRoot
                     | DisplayMode::ListItem
-                    | DisplayMode::Flex => {
+                    | DisplayMode::Flex
+                    | DisplayMode::Grid
+                    | DisplayMode::Table => {
                         has_block = true;
                         let block = BlockInfo {
                             style_id,
@@ -808,9 +909,8 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
                             dir,
                         );
                     }
-                    DisplayMode::Grid | DisplayMode::InlineGrid => return Err(Reason::Grid),
-                    DisplayMode::Table
-                    | DisplayMode::InlineTable
+                    DisplayMode::InlineGrid => return Err(Reason::Grid),
+                    DisplayMode::InlineTable
                     | DisplayMode::TableRowGroup
                     | DisplayMode::TableHeaderGroup
                     | DisplayMode::TableFooterGroup
@@ -867,7 +967,7 @@ impl<'a, 's, 'f, 'c> Walk<'a, 's, 'f, 'c> {
     }
 }
 
-impl super::flex_intrinsic::Items for FlexItems<'_, '_, '_, '_, '_> {
+impl super::flex_intrinsic::Items for FlexItems<'_, '_, '_, '_, '_, '_> {
     fn len(&self) -> usize {
         self.nodes.len()
     }

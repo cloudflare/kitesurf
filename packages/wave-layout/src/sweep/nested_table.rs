@@ -10,8 +10,10 @@ use super::{Adapter, CellLine, Child, Given, ItemSize, Items, Nested};
 use crate::box_tree::BoxTree;
 use crate::context::{ConstraintSpace, ExclusionSpace};
 use crate::fc::table::{cell_border, edges, padding_edges, spanned_size, table_edges, CellPlan, Run};
-use crate::geometry::{PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{BoxStyle, LengthPctAuto, VerticalAlign};
+use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, WritingMode};
+use crate::style_extract::{
+    BorderCollapse, BoxSizing, BoxStyle, LengthPctAuto, TableLayoutMode, VerticalAlign,
+};
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::table::{
     ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, TableOut, TableParts,
@@ -19,6 +21,153 @@ use crate::sweep::table::{
 };
 use crate::BoxId;
 use wave_dom::Document;
+
+struct WalkTableItems<'w, 'a, 's, 'f, 'c, 'd> {
+    walk: &'w mut crate::sweep::intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+    boxes: &'a BoxTree,
+    parts: &'w TableParts,
+    parent: ConstraintSpace,
+    failed: bool,
+}
+
+impl ItemSizes for WalkTableItems<'_, '_, '_, '_, '_, '_> {
+    fn style(&self, item: usize) -> &BoxStyle {
+        self.boxes
+            .style(self.parts.items[item])
+            .expect("table item style")
+    }
+
+    fn intrinsic(&mut self, item: usize) -> (f32, f32) {
+        if item >= self.parts.cells.len() {
+            self.failed = true;
+            return (0.0, 0.0);
+        }
+        let Some(node) = self
+            .boxes
+            .get(self.parts.items[item])
+            .and_then(|node| node.node_id)
+        else {
+            self.failed = true;
+            return (0.0, 0.0);
+        };
+        match self.walk.cell_widths_at(node, &self.parent) {
+            Ok(sizes) => sizes,
+            Err(_) => {
+                self.failed = true;
+                (0.0, 0.0)
+            }
+        }
+    }
+
+    fn at(&mut self, _item: usize, _inline: f32, _block: Option<f32>) -> KernelSize {
+        KernelSize::default()
+    }
+}
+
+pub(in crate::sweep) fn intrinsic_in<'a, 's, 'f, 'c, 'd>(
+    walk: &mut crate::sweep::intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+    node: wave_dom::NodeId,
+    space: &ConstraintSpace,
+    scratch: &mut TableScratch,
+) -> Option<IntrinsicSizes> {
+    let layout = walk.layout()?;
+    let boxes = layout.boxes;
+    let id = layout.box_id(node)?;
+    let parts = TableParts::new(boxes, Some(walk.doc()), id)?;
+    let style = boxes.style(parts.table)?;
+    if !parts.captions.is_empty()
+        || space.quirks_mode
+        || style.direction != Direction::Ltr
+        || style.writing_mode.is_vertical()
+        || (style.table_layout == TableLayoutMode::Fixed
+            && crate::fc::table::width_is_definite(style.width))
+    {
+        return None;
+    }
+    let room = |id: BoxId| {
+        boxes
+            .style(id)
+            .is_some_and(crate::fc::block::style_uses_room)
+    };
+    if room(parts.table) || parts.items.iter().any(|&id| room(id)) {
+        return None;
+    }
+    let ask = ask(space, style, false);
+    let input = parts.input(style, ask);
+    let (result, failed) = {
+        let mut sizes = WalkTableItems {
+            walk,
+            boxes,
+            parts: &parts,
+            parent: space.clone(),
+            failed: false,
+        };
+        let result = crate::sweep::table::intrinsic(&input, &mut sizes, scratch);
+        (result, sizes.failed)
+    };
+    if failed {
+        return None;
+    }
+    let (min_b, max_b) = result;
+    let (border, padding, _, _) = table_edges(style, parts.collapsed.as_ref(), ask.basis);
+    let bp = border[1] + border[3] + padding[1] + padding[3];
+    let own_border = edges(style.border);
+    let own_padding = padding_edges(style, ask.basis);
+    let subtract = if style.border_collapse == BorderCollapse::Collapse {
+        own_border[1] + own_border[3] + own_padding[1] + own_padding[3]
+    } else {
+        bp
+    };
+    let to_content = |value: f32| match style.box_sizing {
+        BoxSizing::BorderBox => (value.max(0.0) - bp).max(0.0),
+        BoxSizing::ContentBox => value.max(0.0),
+    };
+    let mut min = (min_b - subtract).max(0.0);
+    let mut max = (max_b - subtract).max(0.0);
+    let floor = min;
+    let explicit = if style.width.has_percentage() {
+        None
+    } else {
+        style
+            .width
+            .resolve(Some(ask.basis))
+            .filter(|v| v.is_finite())
+    };
+    if let Some(raw) = explicit {
+        let content = to_content(raw);
+        min = min.max(content);
+        max = max.max(min);
+    }
+    let min_w = if style.min_width.has_percentage() {
+        0.0
+    } else {
+        style
+            .min_width
+            .resolve(Some(ask.basis))
+            .filter(|v| v.is_finite())
+            .map(to_content)
+            .unwrap_or(0.0)
+            .max(0.0)
+    };
+    let max_w = if style.max_width.has_percentage() {
+        f32::INFINITY
+    } else {
+        style
+            .max_width
+            .resolve(Some(ask.basis))
+            .filter(|v| v.is_finite())
+            .map(to_content)
+            .unwrap_or(f32::INFINITY)
+            .max(min_w)
+    };
+    let max_w = max_w.max(floor);
+    min = min.max(min_w).min(max_w).max(min_w);
+    max = max.max(min).min(max_w).max(min);
+    Some(IntrinsicSizes {
+        min_content: min.max(0.0),
+        max_content: max.max(min).max(0.0),
+    })
+}
 
 #[derive(Default)]
 pub(super) struct Scratch {
