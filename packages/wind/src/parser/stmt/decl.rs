@@ -46,14 +46,17 @@ pub(crate) struct MethodOptions {
 }
 
 impl Parser<'_> {
-    fn peek_after_current(&mut self) -> Result<(Token, Token), JsError> {
-        let state = self.lexer.state();
-        let outcome = match self.lexer.next_token() {
-            Ok(first) => self.lexer.next_token().map(|second| (first, second)),
-            Err(error) => Err(error),
+    /// Lexes the token after the one `peek` caches, leaving the cached token in place.
+    fn peek_second(&mut self) -> Result<Token, JsError> {
+        self.peek()?;
+        let Some((_, after)) = self.peeked else {
+            return Err(self.unexpected());
         };
-        self.lexer.restore(state);
-        outcome
+        let saved = self.lexer.state();
+        self.lexer.restore(after);
+        let second = self.lexer.next_token();
+        self.lexer.restore(saved);
+        second
     }
 
     fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
@@ -62,40 +65,32 @@ impl Parser<'_> {
     }
 
     fn using_starts_declaration(&mut self) -> Result<bool, JsError> {
-        let (first, _) = self.peek_after_current()?;
+        let first = self.peek()?;
         Ok(!first.line_terminator_before && matches!(first.kind, TokenKind::Ident { .. }))
     }
 
     fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
-        let (first, second) = self.peek_after_current()?;
-        if first.line_terminator_before
-            || !self.token_is_contextual(&first, "using")
-            || second.line_terminator_before
-        {
+        let first = self.peek()?;
+        if first.line_terminator_before || !self.token_is_contextual(&first, "using") {
+            return Ok(false);
+        }
+        let second = self.peek_second()?;
+        if second.line_terminator_before {
             return Ok(false);
         }
         Ok(matches!(second.kind, TokenKind::Ident { .. }))
     }
 
     fn using_starts_for_head(&mut self) -> Result<bool, JsError> {
-        let (first, second) = self.peek_after_current()?;
+        let first = self.peek()?;
         if first.line_terminator_before || !matches!(first.kind, TokenKind::Ident { .. }) {
             return Ok(false);
         }
-        let using_of =
-            self.token_is_contextual(&first, "of") && self.token_is_contextual(&second, "of");
-        Ok(!using_of)
-    }
-
-    fn await_using_starts_for_head(&mut self) -> Result<bool, JsError> {
-        let (first, second) = self.peek_after_current()?;
-        if first.line_terminator_before
-            || !self.token_is_contextual(&first, "using")
-            || second.line_terminator_before
-        {
-            return Ok(false);
+        if !self.token_is_contextual(&first, "of") {
+            return Ok(true);
         }
-        Ok(matches!(second.kind, TokenKind::Ident { .. }))
+        let second = self.peek_second()?;
+        Ok(!self.token_is_contextual(&second, "of"))
     }
 
     pub(crate) fn try_parse_using_statement(
@@ -327,7 +322,7 @@ impl Parser<'_> {
                 let declaration = if self.at_contextual("using") {
                     self.using_starts_for_head()?
                 } else if self.at_contextual("await") {
-                    self.await_using_starts_for_head()?
+                    self.await_using_starts_declaration()?
                 } else {
                     self.at_contextual("let") && self.let_starts_declaration()?
                 };

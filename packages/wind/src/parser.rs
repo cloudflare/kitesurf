@@ -205,6 +205,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) lexer: Lexer<'a>,
     pub(crate) cur: Token,
     pub(crate) prev_end: u32,
+    pub(crate) peeked: Option<(Token, LexerState)>,
     pub(crate) arena: AstArena,
     pub(crate) strict: bool,
     pub(crate) is_module: bool,
@@ -367,9 +368,8 @@ fn parse_function_body_inner(
         allow_super_call: false,
         allow_return: true,
     });
-    let (stmts, had_use_strict) = parser.parse_statement_list(false)?;
+    let (stmts, _) = parser.parse_statement_list(false)?;
     let body = parser.arena.append_stmts(&stmts);
-    let _ = had_use_strict;
     let program = Program {
         arena: parser.arena,
         body,
@@ -405,10 +405,8 @@ impl<'a> Parser<'a> {
         is_module: bool,
     ) -> PResult<Self> {
         if source.len() > u32::MAX as usize {
-            return Err(PError::syntax(
-                "Source exceeds maximum parser input size",
-                Span::new(0, 0),
-            ));
+            let message = "Source exceeds maximum parser input size";
+            return Err(PError::syntax(message, Span::new(0, 0)));
         }
         atoms.reserve(source.len() / 256);
         let mut lexer = if is_module {
@@ -437,6 +435,7 @@ impl<'a> Parser<'a> {
             lexer,
             cur,
             prev_end: 0,
+            peeked: None,
             arena: AstArena::with_source_hint(source.len()),
             strict: strict || is_module,
             is_module,
@@ -511,8 +510,7 @@ impl<'a> Parser<'a> {
             return Err(invalid(self.cur.span));
         }
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
-        let expected_close = (self.source.len() - 1) as u32;
-        if body_span.end != expected_close {
+        if body_span.end != (self.source.len() - 1) as u32 {
             return Err(invalid(body_span));
         }
         let final_strict = self.strict;
@@ -604,7 +602,6 @@ impl<'a> Parser<'a> {
         self.has_dynamic = false;
         self.has_with = false;
         self.has_private = false;
-        let outer_allow_await = self.ctx.allow_await;
         let outer_await_reserved = self.ctx.await_reserved;
         let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
         let outer_super = self.ctx.allow_super;
@@ -612,7 +609,6 @@ impl<'a> Parser<'a> {
         self.strict = enter.strict;
         self.allow_in = true;
         self.module_top_level = false;
-        let _ = outer_allow_await;
         self.ctx = FuncContext {
             in_function: !enter.is_arrow || self.ctx.in_function,
             class_init: enter.is_arrow && self.ctx.class_init,
@@ -720,6 +716,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn restore_checkpoint(&mut self, cp: Checkpoint) {
         self.lexer.restore(cp.lexer);
         self.cur = cp.cur;
+        self.peeked = None;
         self.prev_end = cp.prev_end;
         self.arena.rewind(cp.arena);
         self.depth = cp.depth;
@@ -745,7 +742,12 @@ impl<'a> Parser<'a> {
     pub(crate) fn bump(&mut self) -> PResult<Span> {
         let prev = self.cur;
         self.prev_end = prev.span.end;
-        self.lexer.next_token_into(&mut self.cur)?;
+        if let Some((tok, after)) = self.peeked.take() {
+            self.cur = tok;
+            self.lexer.restore(after);
+        } else {
+            self.lexer.next_token_into(&mut self.cur)?;
+        }
         Ok(prev.span)
     }
 
@@ -770,16 +772,12 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn at_contextual(&self, name: &str) -> bool {
-        if !matches!(self.cur.kind, TokenKind::Ident { has_escape: false }) {
-            return false;
-        }
-        self.slice(self.cur.span) == name
+        matches!(self.cur.kind, TokenKind::Ident { has_escape: false })
+            && self.slice(self.cur.span) == name
     }
 
     pub(crate) fn slice(&self, span: Span) -> &'a str {
-        let start = span.start as usize;
-        let end = span.end as usize;
-        &self.source[start..end]
+        &self.source[span.start as usize..span.end as usize]
     }
 
     #[inline]
@@ -825,10 +823,14 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn peek(&mut self) -> PResult<Token> {
-        let state = self.lexer.state();
-        let token = self.lexer.next_token();
-        self.lexer.restore(state);
-        token
+        if let Some((tok, _)) = self.peeked {
+            return Ok(tok);
+        }
+        let saved = self.lexer.state();
+        let tok = self.lexer.next_token()?;
+        self.peeked = Some((tok, self.lexer.state()));
+        self.lexer.restore(saved);
+        Ok(tok)
     }
 
     pub(crate) fn expect_semicolon(&mut self) -> PResult<()> {

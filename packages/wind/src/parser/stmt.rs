@@ -689,6 +689,7 @@ impl Parser<'_> {
         let mut token = self.cur;
         let result = self.lookahead_iteration_tokens(&mut token);
         self.lexer.restore(state);
+        self.peeked = None;
         result
     }
 

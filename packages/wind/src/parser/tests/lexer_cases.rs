@@ -5,8 +5,10 @@
 //! Lexer-focused tests: numerics, strings, templates, regexps, identifiers, SWAR bounds.
 
 use super::super::ast::{ExprId, ExprKind, StmtKind, TemplatePart};
+use super::super::lexer::{Punct, TokenKind};
+use super::super::{Parser, parse_script};
 use super::super::*;
-use super::{parse_err, parse_ok, parse_program};
+use super::{parse_err, parse_module_ok, parse_ok, parse_program};
 use crate::atom::AtomTable;
 
 fn single_expr(source: &str, strict: bool) -> (Program, ExprId, AtomTable) {
@@ -327,4 +329,102 @@ fn asi_line_terminators() {
         program.arena.stmt(stmt).kind,
         StmtKind::Expr { expr } if matches!(program.arena.expr(expr).kind, ExprKind::Call { .. })
     ));
+}
+
+#[test]
+fn parser_peek_cache_and_invalidation() {
+    let mut atoms = AtomTable::new();
+    let mut parser = Parser::new("a b c", &mut atoms, false, false)
+        .ok()
+        .expect("parser");
+    let next = parser.peek().ok().expect("peek");
+    assert_eq!(parser.slice(next.span), "b");
+    assert_eq!(parser.slice(parser.cur.span), "a");
+    let cached = parser.peek().ok().expect("cached peek");
+    assert_eq!(cached.span, next.span);
+    assert_eq!(parser.lexer.pos, parser.cur.span.end);
+    let span_a = parser.bump().ok().expect("bump a");
+    assert_eq!(parser.slice(span_a), "a");
+    assert_eq!(parser.slice(parser.cur.span), "b");
+    let peek_c = parser.peek().ok().expect("peek c");
+    assert_eq!(parser.slice(peek_c.span), "c");
+    parser.bump().ok().expect("bump b");
+    assert_eq!(parser.slice(parser.cur.span), "c");
+
+    let mut atoms = AtomTable::new();
+    let mut parser = Parser::new("/ab/gi", &mut atoms, false, false)
+        .ok()
+        .expect("parser");
+    assert!(matches!(parser.cur.kind, TokenKind::Punct(Punct::Slash)));
+    assert!(matches!(
+        parser.peek().ok().expect("peek after slash").kind,
+        TokenKind::Ident { .. }
+    ));
+    let expr = parser.parse_primary_expression().ok().expect("regexp");
+    assert!(matches!(parser.arena.expr(expr).kind, ExprKind::RegExp { .. }));
+    assert!(parser.at_eof());
+
+    let mut atoms = AtomTable::new();
+    let mut parser = Parser::new("a b c", &mut atoms, false, false)
+        .ok()
+        .expect("parser");
+    let cp = parser.checkpoint();
+    let peek_b = parser.peek().ok().expect("peek");
+    assert_eq!(parser.slice(peek_b.span), "b");
+    parser.bump().ok().expect("bump a");
+    let peek_c = parser.peek().ok().expect("peek c");
+    assert_eq!(parser.slice(peek_c.span), "c");
+    parser.restore_checkpoint(cp);
+    assert!(parser.peeked.is_none());
+    assert_eq!(parser.slice(parser.cur.span), "a");
+    let peek_after = parser.peek().ok().expect("peek after restore");
+    assert_eq!(parser.slice(peek_after.span), "b");
+}
+
+#[test]
+fn declarations_and_checkpoint_fallbacks_after_peek() {
+    parse_ok("let x = 1; let [a, b] = [1, 2]; let {c} = {c: 3};");
+    parse_ok("for (let i = 0; i < 3; i++) { }");
+    parse_ok("function f() { using r = null; }");
+    parse_ok("async function f() { await using r = null; }");
+    parse_ok("async function f() { for (await using r of xs); }");
+    parse_ok("function f() { for (using r of xs); }");
+    parse_ok("for (using of of);");
+    parse_module_ok("using r = null;");
+    parse_module_ok("await using r = null;");
+    parse_ok("const r = /ab+/gi; const t = `${async}${/re/.source}x`;");
+    parse_ok("const f = (a) => /re/.test(a); const g = async (a) => a;");
+    parse_ok("(a) / b;");
+    parse_ok("(a = /re/) => a;");
+    let (program, _) = parse_program("`a${b}c`; let x = 1;", false).expect("parse");
+    assert_eq!(program.statements().len(), 2);
+}
+
+#[test]
+#[ignore]
+fn bench_double_parse_peek() {
+    let snippet = concat!(
+        "{ let alpha = beta + gamma; foo = bar; ",
+        "label: while (flag) { break label; } ",
+        "class Sample { static make() { return 1; } ",
+        "async method() { return /re/g.test(\"x\"); } ",
+        "get item() { return this.value; } set item(v) { this.value = v; } ",
+        "const text = `a${alpha}b`; } }\n",
+    );
+    let mut source = String::new();
+    while source.len() < 50_000 {
+        source.push_str(snippet);
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        let mut atoms = AtomTable::new();
+        let program = parse_script(&source, &mut atoms, false).expect("parse");
+        std::hint::black_box(program);
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "bench_double_parse_peek: {:.2} ms for {} bytes x 50",
+        elapsed.as_secs_f64() * 1000.0,
+        source.len()
+    );
 }

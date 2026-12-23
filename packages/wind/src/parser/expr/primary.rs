@@ -184,6 +184,7 @@ impl Parser<'_> {
         self.lexer.restore(LexerState { pos: start });
         let token = self.lexer.lex_regexp()?;
         self.cur = token;
+        self.peeked = None;
         let consumed = self.cur;
         self.bump()?;
         let TokenKind::RegExp { flags, pattern_end } = consumed.kind else {
@@ -297,6 +298,7 @@ impl Parser<'_> {
                 .lex_template_continuation(brace.span.end as usize)?;
             self.prev_end = brace.span.end;
             self.cur = cont;
+            self.peeked = None;
             let quasi = decode_template_quasi(
                 &mut self.arena,
                 self.source,
