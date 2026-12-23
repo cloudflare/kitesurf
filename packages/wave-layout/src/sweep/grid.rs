@@ -11,8 +11,9 @@ use crate::fc::grid::{
     content_align_offset, content_size, covered, effective_safe, expanded_tracks,
     fit_content_inline, is_flexible, item_row_tracks, logical, logical_margins, offsets, place,
     positions_aligned, relative_offset, resolve_axis, resolve_non_pct, row_span_basis,
-    rows_are_fixed, run_starts, size_tracks, span_size, track_count, track_pct, tracks_of_runs,
-    Axis, Contribution, Item, ItemSet, OptMargins, Placement, Sizing, Track, MAX_TRACKS,
+    rows_are_fixed, run_starts, size_tracks, span_size, track_count, track_pct, tracks_from_defs,
+    tracks_of_runs, Axis, Contribution, Item, ItemSet, OptMargins, Placement, Sizing, Track,
+    MAX_TRACKS,
 };
 use crate::geometry::{Direction, LogicalEdges, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{
@@ -478,10 +479,16 @@ struct State<'s> {
     final_gap_r: f32,
 }
 
+/// Below this many tracks, finding the runs costs more than sizing each track.
+const MIN_RUN_TRACKS: usize = 16;
+
 impl State<'_> {
     /// Find the runs of equal tracks, once the items have their final places.
     fn find_runs(&mut self, s: &BoxStyle, items: &[Item]) {
         let runs = |defs, count, offset, axis| {
+            if count < MIN_RUN_TRACKS {
+                return Vec::new();
+            }
             run_starts(defs, auto_tracks(s, axis), count, offset, items, axis)
         };
         self.col_runs = runs(&self.col_defs, self.cols_n, self.co, Axis::Columns);
@@ -493,7 +500,11 @@ impl State<'_> {
             Axis::Columns => (&self.col_defs, self.cols_n, self.co, &self.col_runs),
             Axis::Rows => (&self.row_defs, self.rows_n, self.ro, &self.row_runs),
         };
-        tracks_of_runs(defs, auto_tracks(s, axis), count, offset, basis, runs)
+        let auto = auto_tracks(s, axis);
+        if runs.is_empty() {
+            return tracks_from_defs(defs, auto, count, offset, basis);
+        }
+        tracks_of_runs(defs, auto, count, offset, basis, runs)
     }
 }
 
