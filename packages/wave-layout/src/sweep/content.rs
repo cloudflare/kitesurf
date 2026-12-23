@@ -23,7 +23,9 @@ use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEAR
 use super::walk::{Sweep, Top};
 use crate::context::ConstraintSpace;
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
-use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, Piece, Pieces};
+use crate::fc::inline::{
+    computed_unicode_bidi, AtomicLayout, AtomicPos, AtomicSpec, LineOof, Piece, Pieces,
+};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
@@ -176,7 +178,7 @@ impl Sweep<'_, '_> {
             last_baseline: old.last_baseline,
             widths: [frame.used.width; 2],
         });
-        self.position_run(&run, paragraph);
+        self.position_run(&run, paragraph, &[]);
     }
 
     /// Whether an inline-level box can be laid out as an atomic item of the lines.
@@ -245,7 +247,7 @@ impl Sweep<'_, '_> {
     }
 
     /// Record the out-of-flow boxes of a run until their containing block has its size.
-    fn position_run(&mut self, run: &Run, paragraph: u32) {
+    fn position_run(&mut self, run: &Run, paragraph: u32, oofs: &[LineOof]) {
         for &node in &run.positioned {
             let Some(el) = self.doc.element(node) else {
                 continue;
@@ -253,12 +255,22 @@ impl Sweep<'_, '_> {
             let Some(style) = self.styles.of(el) else {
                 continue;
             };
-            self.position_box(node, style, paragraph);
+            let line = oofs
+                .iter()
+                .find(|entry| entry.node == node)
+                .map(|entry| (entry.line, entry.offset, entry.position));
+            self.position_box(node, style, paragraph, line);
         }
     }
 
-    pub(super) fn position_box(&mut self, node: NodeId, style: u32, paragraph: u32) {
-        self.note_positioned(node, style, paragraph);
+    pub(super) fn position_box(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        paragraph: u32,
+        line: Option<(u32, f32, crate::context::OofStaticPosition)>,
+    ) {
+        self.note_positioned(node, style, paragraph, line);
     }
 
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
@@ -345,6 +357,14 @@ impl Sweep<'_, '_> {
             specs.extend(atomics.iter().map(|&(_, spec)| spec));
         }
         let mut positions: Vec<AtomicPos> = Vec::new();
+        let mut oofs: Vec<LineOof> = Vec::new();
+        let direction = self.styles.get(style).style.direction;
+        let inline_start = if direction == Direction::Ltr {
+            edge_left
+        } else {
+            edges_x - edge_left
+        };
+        let box_edges = (inline_start, edge_top, width + edges_x);
         let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let floats_end = self
             .floats_of(index)
@@ -367,7 +387,7 @@ impl Sweep<'_, '_> {
                     is_oof = self.styles.get(style).role == Role::OutOfFlow;
                 }
             }
-            if !is_oof {
+            if !is_oof || run.positioned.contains(&node) {
                 self.nodes.push(node);
             }
             next = self.after(container, node, flat);
@@ -379,7 +399,7 @@ impl Sweep<'_, '_> {
                 .get_or_insert_with(|| self.finder.text_style(&entry.style));
             (text, entry.role)
         };
-        let lines = if run.pieces.is_empty() {
+        let lines = if run.pieces.is_empty() || !run.positioned.is_empty() {
             let placed = placed_early.unwrap_or(0.0);
             let frame = &self.state.frames[index];
             let block_origin = frame.bfc_top + placed;
@@ -387,6 +407,13 @@ impl Sweep<'_, '_> {
             let context = frame.context as usize;
             let needs = floats_end.is_some_and(|end| block_origin < end);
             let entry = self.styles.get(style);
+            let pieces: &[Piece] = &run.pieces;
+            let container_node = (!pieces.is_empty()).then_some(container);
+            let buffer = if pieces.is_empty() {
+                ""
+            } else {
+                self.styles.generated_buffer()
+            };
             if needs {
                 let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut())
                 else {
@@ -407,6 +434,12 @@ impl Sweep<'_, '_> {
                         positions: &mut positions,
                         block_basis,
                     }),
+                    &run.positioned,
+                    box_edges,
+                    &mut oofs,
+                    container_node,
+                    pieces,
+                    buffer,
                 )
             } else {
                 self.finder.find(
@@ -424,6 +457,12 @@ impl Sweep<'_, '_> {
                         positions: &mut positions,
                         block_basis,
                     }),
+                    &run.positioned,
+                    box_edges,
+                    &mut oofs,
+                    container_node,
+                    pieces,
+                    buffer,
                 )
             }
         } else {
@@ -491,7 +530,7 @@ impl Sweep<'_, '_> {
                 block_basis,
             });
         }
-        self.position_run(run, paragraph);
+        self.position_run(run, paragraph, &oofs);
         true
     }
 
@@ -679,7 +718,6 @@ impl Sweep<'_, '_> {
                     Role::Float => run.has_float = true,
                     Role::Block | Role::Island => run.has_block = true,
                     Role::OutOfFlow => {
-                        run.obstacle = run.obstacle.or(Some(Reason::Positioned));
                         run.positioned.push(node);
                     }
                     Role::None => {}

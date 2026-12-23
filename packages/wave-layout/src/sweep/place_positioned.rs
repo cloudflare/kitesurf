@@ -243,7 +243,13 @@ impl Sweep<'_, '_> {
     }
 
     /// Record an out-of-flow box that waits for its containing block.
-    pub(in crate::sweep) fn note_positioned(&mut self, node: NodeId, style: u32, paragraph: u32) {
+    pub(in crate::sweep) fn note_positioned(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        paragraph: u32,
+        line: Option<(u32, f32, OofStaticPosition)>,
+    ) {
         let Some(frame) = self.state.frames.last().copied() else {
             return;
         };
@@ -252,23 +258,29 @@ impl Sweep<'_, '_> {
         let is_fixed = own.position == PositionKind::Fixed;
         let block = self.resolve_cb_for(node, is_fixed, origin);
         let mut position = None;
+        let (mut index, mut offset, mut logical) = (0, 0.0, true);
         if paragraph == NO_RECORD {
-            let logical = self.flow_static_position(&frame, &own);
+            let point = self.flow_static_position(&frame, &own);
             position = Some(OofStaticPosition {
-                x: logical.0,
-                y: logical.1,
+                x: point.0,
+                y: point.1,
                 ..OofStaticPosition::default()
             });
+        } else if let Some((at, along, pos)) = line {
+            index = at;
+            offset = along;
+            position = Some(pos);
+            logical = false;
         }
         self.records.positioned.push(PositionedRecord {
             node,
             block,
             paragraph,
-            line: 0,
-            offset: 0.0,
+            line: index,
+            offset,
             position,
             origin,
-            logical: true,
+            logical,
             done: false,
         });
     }
@@ -525,11 +537,11 @@ impl Sweep<'_, '_> {
             return;
         };
         let style = self.styles.get(style_id).style.clone();
-        if position.paragraph != NO_RECORD {
+        if position.paragraph != NO_RECORD && position.position.is_none() {
             self.refuse(cb_record, node, "line", Some(&style));
             return;
         }
-        if !position.logical {
+        if !position.logical && position.paragraph == NO_RECORD {
             self.refuse(cb_record, node, "adapter", Some(&style));
             return;
         }

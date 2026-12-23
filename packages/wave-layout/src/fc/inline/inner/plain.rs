@@ -67,6 +67,15 @@ pub(crate) struct Lines {
     pub(crate) widths: [f32; 2],
 }
 
+/// Where the line breaker put an out-of-flow box of a paragraph, in the border box of its block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineOof {
+    pub(crate) node: NodeId,
+    pub(crate) line: u32,
+    pub(crate) offset: f32,
+    pub(crate) position: crate::context::OofStaticPosition,
+}
+
 /// Finds lines, and keeps what they share: styles, which stay valid as long as the document does
 /// not change, and buffers.
 pub(crate) struct LineFinder<'t> {
@@ -234,6 +243,7 @@ impl<'t> LineFinder<'t> {
 
     /// Lay out `nodes`, siblings in a horizontal left-to-right block with the style `style`.
     /// Nothing but text and `display: inline` may be in them, and no float beside them.
+    /// `edges` is the inline start and block start of the border box and its inline size.
     pub(crate) fn find(
         &mut self,
         doc: &Document,
@@ -244,13 +254,20 @@ impl<'t> LineFinder<'t> {
         inline: f32,
         exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
         atomics: Option<AtomicLayout<'_>>,
+        positioned: &[NodeId],
+        edges: (f32, f32, f32),
+        oofs: &mut Vec<LineOof>,
+        container: Option<NodeId>,
+        pieces: &[Piece],
+        buffer: &str,
     ) -> Lines {
         let (hits, misses) = (
             self.text.shaper.cache_hits(),
             self.text.shaper.cache_misses(),
         );
         let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-        let quick = if exclusions.is_none() && atomics.is_none() && !quirks {
+        let quick = if exclusions.is_none() && atomics.is_none() && !quirks && positioned.is_empty()
+        {
             quick::find(
                 &mut self.quick,
                 self.text,
@@ -285,12 +302,27 @@ impl<'t> LineFinder<'t> {
             &mut self.fragments,
             &mut self.cache,
         );
+        let piece_visit = |after: bool| {
+            pieces
+                .iter()
+                .position(|p| Some(p.node) == container && p.after == after)
+                .and_then(|index| {
+                    let sid = self.boxes.style_id_for_computed(pieces[index].style)?;
+                    Some(DomVisit::Piece(index as u32, sid))
+                })
+        };
+        if let Some(visit) = piece_visit(true) {
+            s.dom_stack.push(visit);
+        }
         s.dom_stack.extend(
             nodes
                 .iter()
                 .rev()
                 .map(|&node| DomVisit::Enter(node, text_style, 0.0, 0.0, BaselineShift::default())),
         );
+        if let Some(visit) = piece_visit(false) {
+            s.dom_stack.push(visit);
+        }
         let mode = WritingMode::HorizontalTb;
         let specs: &[AtomicSpec] = atomics.as_ref().map_or(&[], |layout| layout.specs);
         let mut is_atomic = |node: NodeId, _: &BoxStyle| specs.iter().any(|a| a.node == node);
@@ -303,6 +335,8 @@ impl<'t> LineFinder<'t> {
             mode,
             quirks,
             &mut is_atomic,
+            pieces,
+            buffer,
             &mut s,
         );
         shape_items(
@@ -361,6 +395,64 @@ impl<'t> LineFinder<'t> {
             &mut s.plans,
         );
         let clamped = clamp(&mut s.plans, style.line_clamp);
+        if !s.dom_oof_nodes.is_empty() {
+            let (inline_start, block_start, border_inline) = edges;
+            let container = PhysicalSize {
+                width: border_inline,
+                height: 0.0,
+            };
+            let box_edges = Edges {
+                padding: PhysicalEdges::default(),
+                border: PhysicalEdges::default(),
+                margin: PhysicalEdges::default(),
+                logical: LogicalEdges {
+                    inline_start,
+                    block_start,
+                    ..LogicalEdges::default()
+                },
+                border_logical: LogicalEdges::default(),
+                margin_logical: LogicalEdges::default(),
+            };
+            let trims = style.white_space.collapses_spaces();
+            let plans = s.plans.clone();
+            let (mut seen, mut visible_line) = (0usize, 0u32);
+            for plan in plans {
+                let show = plan.visible && !plan.hidden;
+                let origin = inline_start + plan.band.0 + plan.indent + align(style, plan);
+                let block = block_start + plan.block;
+                let line_height = (plan.ascent + plan.descent).max(plan.height);
+                let before = s.oofs.len();
+                collect_line_oofs(
+                    &mut s,
+                    plan,
+                    origin,
+                    block,
+                    line_height,
+                    box_edges,
+                    container,
+                    WritingMode::HorizontalTb,
+                    style.direction,
+                    trims,
+                );
+                for entry in &s.oofs[before..] {
+                    let Some(&node) = s.dom_oof_nodes.get(seen) else {
+                        break;
+                    };
+                    seen += 1;
+                    if show {
+                        oofs.push(LineOof {
+                            node,
+                            line: visible_line,
+                            offset: entry.1.x,
+                            position: entry.1,
+                        });
+                    }
+                }
+                if show {
+                    visible_line += 1;
+                }
+            }
+        }
         let mut lines = Lines {
             height: if clamped { 0.0 } else { end.max(0.0) },
             count: 0,

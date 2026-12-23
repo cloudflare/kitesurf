@@ -73,6 +73,8 @@ pub(crate) fn shape(
         mode,
         false,
         &mut is_atomic,
+        &[],
+        "",
         &mut s,
     );
     shape_items(

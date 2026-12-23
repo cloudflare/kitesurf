@@ -228,7 +228,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
                 self.island(top, node, style);
             }
-            (Role::OutOfFlow, Some(style)) => self.position_box(node, style, NO_RECORD),
+            (Role::OutOfFlow, Some(style)) => self.position_box(node, style, NO_RECORD, None),
             (Role::Float, _) => {
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
                 self.float(top, node);

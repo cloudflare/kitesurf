@@ -22,7 +22,7 @@ pub(super) mod widths;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use atomic::{live_atomic, AtomicLayout};
-pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, Piece, Pieces};
+pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, LineOof, Piece, Pieces};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -139,6 +139,8 @@ pub struct InlineScratch {
     lines: Vec<LineBox>,
     children: Vec<FragmentId>,
     oofs: Vec<(BoxId, OofStaticPosition, bool, Option<NodeId>)>,
+    /// The DOM nodes of the out-of-flow items that the DOM path added, in item order.
+    pub(super) dom_oof_nodes: Vec<NodeId>,
     oof_levels: Vec<u8>,
     oof_widths: Vec<f32>,
     oof_phys: Vec<Option<f32>>,
@@ -199,6 +201,7 @@ impl InlineScratch {
         self.lines.clear();
         self.children.clear();
         self.oofs.clear();
+        self.dom_oof_nodes.clear();
         self.oof_levels.clear();
         self.oof_widths.clear();
         self.oof_phys.clear();
@@ -321,7 +324,7 @@ pub(super) enum Raw { Text(RawText), Bidi { start: u32, len: u32, style_id: Styl
 #[derive(Clone, Copy)]
 enum Visit { Enter(BoxId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
 #[derive(Clone, Copy)]
-enum DomVisit { Enter(NodeId, StyleId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId) }
+enum DomVisit { Enter(NodeId, StyleId, f32, f32, BaselineShift), Exit(Edge, &'static str, StyleId), Piece(u32, StyleId) }
 #[derive(Clone, Copy)]
 struct Tab {
     space: f32,
@@ -1707,7 +1710,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                 let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
                 let block_basis = space.pct_block.or(space.fixed_block);
                 push_dom_children_rev(doc, root_node, root_box.style_id, 0.0, 0.0, BaselineShift::default(), s);
-                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, &mut |_, _| false, s);
+                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, &mut |_, _| false, &[], "", s);
                 return;
             }
         }
@@ -2143,6 +2146,8 @@ fn collect_direct_dom(
     mode: WritingMode,
     quirks: bool,
     atomic: &mut dyn FnMut(NodeId, &BoxStyle) -> bool,
+    pieces: &[Piece],
+    buffer: &str,
     s: &mut InlineScratch,
 ) {
     let boxes = ctx.boxes;
@@ -2152,6 +2157,14 @@ fn collect_direct_dom(
             DomVisit::Exit(edge, close, style_id) => {
                 push_bidi_close(s, close, style_id);
                 s.raw.push(Raw::Edge(edge, false));
+                continue;
+            }
+            DomVisit::Piece(index, style_id) => {
+                if let Some(piece) = pieces.get(index as usize) {
+                    let raw = buffer.get(piece.start as usize..piece.end as usize).unwrap_or("");
+                    let white_space = style_by_id(boxes, &s.dom_styles, style_id).white_space;
+                    push_collapsed_text(s, raw, None, None, style_id, white_space, &mut seen, &mut prior_space, 0.0, 0.0, None, BaselineShift::default(), None, false);
+                }
                 continue;
             }
             DomVisit::Enter(nid, parent, x, y, base) => (nid, parent, x, y, base),
@@ -2186,7 +2199,19 @@ fn collect_direct_dom(
                     prior_space = false;
                     continue;
                 }
-                let display = style_by_id(boxes, &s.dom_styles, sid).display;
+                let st = style_by_id(boxes, &s.dom_styles, sid);
+                if matches!(st.position, PositionKind::Absolute | PositionKind::Fixed) {
+                    let Some(dummy) = crate::BoxId::from_index(0) else { continue; };
+                    let fixed = st.position == PositionKind::Fixed;
+                    s.dom_oof_nodes.push(nid);
+                    if st.original_inline_level() {
+                        s.raw.push(Raw::Oof(dummy, fixed, None, (off_x, off_y)));
+                    } else {
+                        s.raw.push(Raw::OofBlock(dummy, fixed, None, (off_x, off_y)));
+                    }
+                    continue;
+                }
+                let display = st.display;
                 if display != DisplayMode::None && doc.element(nid).is_some_and(|el| &*el.local_name == "wbr") {
                     push_break_chance(s);
                     continue;
@@ -2249,13 +2274,28 @@ fn collect_direct_dom(
                 };
                 if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) { continue; }
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
+                let piece = |after: bool| {
+                    pieces
+                        .iter()
+                        .position(|p| p.node == nid && p.after == after)
+                        .and_then(|index| {
+                            let sid = boxes.style_id_for_computed(pieces[index].style)?;
+                            Some((index as u32, sid))
+                        })
+                };
                 if !skip_edges {
                     let (open, close) = inline_bidi_wrap(Some(doc), Some(nid), direction);
                     s.raw.push(Raw::Edge(start, true));
                     s.dom_stack.push(DomVisit::Exit(end, close, sid));
                     push_bidi_open(s, open, sid);
                 }
+                if let Some((index, sid)) = piece(true) {
+                    s.dom_stack.push(DomVisit::Piece(index, sid));
+                }
                 push_dom_children_rev(doc, nid, sid, cur_x, cur_y, base, s);
+                if let Some((index, sid)) = piece(false) {
+                    s.dom_stack.push(DomVisit::Piece(index, sid));
+                }
             }
             NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
             NodeKind::Document | NodeKind::ShadowRoot => {}
@@ -7149,7 +7189,8 @@ mod tests {
 }
 }
 pub(crate) use inner::{
-    live_atomic, AtomicLayout, AtomicPos, AtomicSpec, LineFinder, Piece, Pieces, PreparedInlines,
+    live_atomic, AtomicLayout, AtomicPos, AtomicSpec, LineFinder, LineOof, Piece, Pieces,
+    PreparedInlines,
 };
 pub(crate) use inner::widths::Request as WidthsRequest;
 pub(crate) use inner::{
