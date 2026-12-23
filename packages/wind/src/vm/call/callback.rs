@@ -16,8 +16,8 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::frame::{
-    FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_GUARDED,
-    FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
+    FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
+    FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{NATIVE_WORK_PER_STEP, Vm, VmRunGuard};
 use super::start::{Place, find_plain, pass, push, rewind};
@@ -289,7 +289,11 @@ pub(crate) fn with_callback<T>(
 /// a frame starts after the registers of its caller, so nothing there has to be restored.
 #[inline]
 pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
-    const OTHER: u16 = FRAME_IS_ENTRY | FRAME_IS_GENERATOR | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD;
+    const OTHER: u16 = FRAME_IS_ENTRY
+        | FRAME_IS_GENERATOR
+        | FRAME_IS_CONSTRUCT
+        | FRAME_HAS_COLD
+        | FRAME_HAS_PARKED;
     let Some(frame) = vm.frames.last().copied() else {
         return false;
     };

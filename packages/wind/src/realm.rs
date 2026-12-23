@@ -275,6 +275,7 @@ fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy
 
 fn shrink_snapshot(vm: &mut Vm) {
     vm.regs = Vec::new();
+    vm.regs_limit = 0;
     vm.heap.cells.shrink_to_fit();
     vm.heap.page_class.shrink_to_fit();
     vm.globals.shrink_to_fit();

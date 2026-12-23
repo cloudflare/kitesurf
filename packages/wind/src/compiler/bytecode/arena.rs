@@ -52,12 +52,23 @@ pub struct ChunkArena {
     unwanted: Vec<(u64, u32)>,
     body_bytes: usize,
     text_bytes: usize,
+    eviction_epoch: u32,
 }
 
 impl ChunkArena {
     /// Creates an empty chunk arena.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline(always)]
+    pub(crate) fn eviction_epoch(&self) -> u32 {
+        self.eviction_epoch
+    }
+
+    #[inline]
+    pub(crate) fn bump_eviction_epoch(&mut self) {
+        self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
     }
 
     /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
