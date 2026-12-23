@@ -309,20 +309,15 @@ fn create_ctor(
     Ok(native)
 }
 
-const ITERATOR_CTOR_SOURCE: &str = r#"(function(oldIterator) {
-  "use strict";
-  var proto = oldIterator.prototype;
-  function Iterator() {
-    if (new.target === undefined || new.target === Iterator) {
-      throw new TypeError("Iterator is not callable or constructible");
-    }
-  }
-  var define = Object.defineProperty;
-  define(Iterator, "prototype", { value: proto, writable: false, enumerable: false, configurable: false });
-  define(Iterator, "name", { value: "Iterator", writable: false, enumerable: false, configurable: true });
-  define(Iterator, "length", { value: 0, writable: false, enumerable: false, configurable: true });
-  return Iterator;
-})"#;
+const ITERATOR_CTOR_SOURCE: &str = concat!(
+    r#"(function(oldIterator){"use strict";var proto=oldIterator.prototype;function Iterator(){"#,
+    r#"if(new.target===undefined||new.target===Iterator){throw new TypeError("Iterator is not c"#,
+    r#"allable or constructible");}}var define=Object.defineProperty;define(Iterator,"prototype"#,
+    r#"",{value:proto,writable:false,enumerable:false,configurable:false});define(Iterator,"nam"#,
+    r#"e",{value:"Iterator",writable:false,enumerable:false,configurable:true});define(Iterator"#,
+    r#","length",{value:0,writable:false,enumerable:false,configurable:true});return Iterator;}"#,
+    r#")"#
+);
 
 fn create_iterator_ctor(
     vm: &mut Vm,

@@ -65,84 +65,30 @@ const INTRINSICS: [&[&str]; 4] = [
     &["TypeError"],
 ];
 
-const DISPOSABLE_PRELUDE: &str = r#"(function(
-  syncKey, disposeSymbol, PromiseCtor, SuppressedErrorCtor, TypeErrorCtor
-) {
-  "use strict";
-  function dispose() {
-    if (this == null) throw new TypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");
-    var state = this[syncKey];
-    if (!state) {
-      throw new TypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");
-    }
-    if (state[0]) return undefined;
-    state[0] = true;
-    var resources = state[1];
-    var completion;
-    var hasError = false;
-    for (var i = resources.length - 1; i >= 0; i--) {
-      var resource = resources[i];
-      var method = resource[1];
-      if (method === undefined) continue;
-      try {
-        if (resource[2]) method(resource[3]);
-        else method.call(resource[0]);
-      } catch (error) {
-        if (hasError) completion = new SuppressedErrorCtor(error, completion);
-        else { hasError = true; completion = error; }
-      }
-    }
-    if (hasError) throw completion;
-    return undefined;
-  }
-  function disposeAsync(resources) {
-    return new PromiseCtor(function (resolve, reject) {
-      var completion;
-      var hasError = false;
-      function record(error) {
-        if (hasError) completion = new SuppressedErrorCtor(error, completion);
-        else { hasError = true; completion = error; }
-      }
-      function finish() {
-        if (hasError) reject(completion);
-        else resolve(undefined);
-      }
-      function step(index) {
-        while (index >= 0) {
-          var resource = resources[index];
-          var method = resource[1];
-          index = index - 1;
-          var syncMethod = !resource[2] && resource[4] === disposeSymbol;
-          var result;
-          if (method === undefined) {
-            result = undefined;
-          } else {
-            try {
-              if (resource[2]) result = method(resource[3]);
-              else result = method.call(resource[0]);
-            } catch (error) {
-              record(error);
-              if (!syncMethod) continue;
-              PromiseCtor.resolve(undefined).then(function () { step(index); });
-              return;
-            }
-            if (syncMethod) result = undefined;
-          }
-          PromiseCtor.resolve(result).then(function () { step(index); }, function (error) {
-            record(error);
-            step(index);
-          });
-          return;
-        }
-        finish();
-      }
-      step(resources.length - 1);
-    });
-  }
-  function resolveUndefined() { return PromiseCtor.resolve(undefined); }
-  function rejectType(message) { return PromiseCtor.reject(new TypeErrorCtor(message)); }
-  return [dispose, disposeAsync, resolveUndefined, rejectType];
-})"#;
+const DISPOSABLE_PRELUDE: &str = concat!(
+    r#"(function(syncKey,disposeSymbol,PromiseCtor,SuppressedErrorCtor,TypeErrorCtor){"use stri"#,
+    r#"ct";function dispose(){if(this==null)throw new TypeErrorCtor("DisposableStack.prototype."#,
+    r#"dispose called on incompatible receiver");var state=this[syncKey];if(!state){throw new T"#,
+    r#"ypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");}if(st"#,
+    r#"ate[0])return undefined;state[0]=true;var resources=state[1];var completion;var hasError"#,
+    r#"=false;for(var i=resources.length-1;i>=0;i--){var resource=resources[i];var method=resou"#,
+    r#"rce[1];if(method===undefined)continue;try{if(resource[2])method(resource[3]);else method"#,
+    r#".call(resource[0]);}catch(error){if(hasError)completion=new SuppressedErrorCtor(error,co"#,
+    r#"mpletion);else{hasError=true;completion=error;}}}if(hasError)throw completion;return und"#,
+    r#"efined;}function disposeAsync(resources){return new PromiseCtor(function(resolve,reject)"#,
+    r#"{var completion;var hasError=false;function record(error){if(hasError)completion=new Sup"#,
+    r#"pressedErrorCtor(error,completion);else{hasError=true;completion=error;}}function finish"#,
+    r#"(){if(hasError)reject(completion);else resolve(undefined);}function step(index){while(in"#,
+    r#"dex>=0){var resource=resources[index];var method=resource[1];index=index-1;var syncMetho"#,
+    r#"d=!resource[2]&&resource[4]===disposeSymbol;var result;if(method===undefined){result=und"#,
+    r#"efined;}else{try{if(resource[2])result=method(resource[3]);else result=method.call(resou"#,
+    r#"rce[0]);}catch(error){record(error);if(!syncMethod)continue;PromiseCtor.resolve(undefine"#,
+    r#"d).then(function(){step(index);});return;}if(syncMethod)result=undefined;}PromiseCtor.re"#,
+    r#"solve(result).then(function(){step(index);},function(error){record(error);step(index);})"#,
+    r#";return;}finish();}step(resources.length-1);});}function resolveUndefined(){return Promi"#,
+    r#"seCtor.resolve(undefined);}function rejectType(message){return PromiseCtor.reject(new Ty"#,
+    r#"peErrorCtor(message));}return[dispose,disposeAsync,resolveUndefined,rejectType];})"#
+);
 
 fn atom(vm: &mut Vm, name: &str) -> Atom { vm.atoms.intern(name) }
 

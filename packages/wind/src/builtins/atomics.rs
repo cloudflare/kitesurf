@@ -29,39 +29,17 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
 /// Where the install-time `queueMicrotask` waits for the first `waitAsync` call.
 const WAIT_HELPER_CAPTURED: &str = "\0ks_atomics_wait_microtask";
-const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
-  var waiters = [];
-  function settle(waiter, outcome) {
-    if (waiter.done) { return false; }
-    waiter.done = true;
-    waiter.resolve(outcome);
-    return true;
-  }
-  return {
-    create: function(buffer, index, timeout) {
-      var cap = Promise.withResolvers();
-      var waiter = { buffer: buffer, index: index, done: false, resolve: cap.resolve };
-      waiters.push(waiter);
-      if (timeout !== Infinity) {
-        __windQueueMicrotask(function() { settle(waiter, "timed-out"); });
-      }
-      return cap.promise;
-    },
-    notify: function(buffer, index, count) {
-      var woken = 0;
-      for (var i = 0; i < waiters.length && woken < count; i++) {
-        var waiter = waiters[i];
-        if (!waiter.done && waiter.buffer === buffer && waiter.index === index) {
-          if (settle(waiter, "ok")) { woken++; }
-        }
-      }
-      if (woken > 0) {
-        waiters = waiters.filter(function(waiter) { return !waiter.done; });
-      }
-      return woken;
-    }
-  };
-})"#;
+const WAIT_HELPER_PRELUDE: &str = concat!(
+    r#"(function(__windQueueMicrotask){var waiters=[];function settle(waiter,outcome){if(waiter"#,
+    r#".done){return false;}waiter.done=true;waiter.resolve(outcome);return true;}return{create"#,
+    r#":function(buffer,index,timeout){var cap=Promise.withResolvers();var waiter={buffer:buffe"#,
+    r#"r,index:index,done:false,resolve:cap.resolve};waiters.push(waiter);if(timeout!==Infinity"#,
+    r#"){__windQueueMicrotask(function(){settle(waiter,"timed-out");});}return cap.promise;},no"#,
+    r#"tify:function(buffer,index,count){var woken=0;for(var i=0;i<waiters.length&&woken<count;"#,
+    r#"i++){var waiter=waiters[i];if(!waiter.done&&waiter.buffer===buffer&&waiter.index===index"#,
+    r#"){if(settle(waiter,"ok")){woken++;}}}if(woken>0){waiters=waiters.filter(function(waiter)"#,
+    r#"{return!waiter.done;});}return woken;}};})"#
+);
 
 #[derive(Clone, Copy)]
 struct Target {
