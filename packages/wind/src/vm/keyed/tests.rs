@@ -111,9 +111,13 @@ fn unusual_objects_and_keys_agree_with_reflection() {
             hidden: () => new Hidden(), slim: () => slim, call: () => (function () { return arguments })(1, 2),
             text: () => new String('abc'), bytes: () => new Uint8Array([4, 5]), method: () => function b(a, c) {},
             proxy: () => new Proxy({ b: 1, 1: 2 }, {}), above: () => Object.create(new Proxy({ b: 1 }, {})),
-            bound: () => (() => 1).bind(), regexp: () => /b/g, elements: () => ({ 1: 'one', b: 2, 70000: 3 }) };
+            bound: () => (() => 1).bind(), regexp: () => /b/g, elements: () => ({ 1: 'one', b: 2, 70000: 3 }),
+            date: () => Object.assign(new Date(0), { b: 2 }), map: () => Object.assign(new Map(), { b: 2 }),
+            set: () => Object.assign(new Set(), { b: 2 }), buf: () => Object.assign(new ArrayBuffer(8), { b: 2 }),
+            dateProxyProto: () => Object.setPrototypeOf(new Date(0), new Proxy({ b: 7 }, {})) };
         const keys = ['b', 'c', 'length', 'name', 'prototype', 'lastIndex', '__proto__', 'toString', '0', '1', '01', '-1',
-            '1.5', '70000', '4294967295', '4294967294', 0, 1, 2, -1, 1.5, 70000, 4294967294, 4294967295, symbol, '', null,
+            '1.5', '70000', '4294967295', '4294967294', 'getTime', 'byteLength', 'size',
+            0, 1, 2, -1, 1.5, 70000, 4294967294, 4294967295, symbol, '', null,
             undefined, true, 'xbx'.slice(1, 2), { toString: () => 'b' }];
         const attempt = (f) => { try { const v = f(); return typeof v + String(v) } catch (e) { return e.name } };
         const all = (o) => Reflect.ownKeys(o).map((k) => { const d = Reflect.getOwnPropertyDescriptor(o, k);

@@ -103,10 +103,26 @@ fn is_plain(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Ordinary && header.shape != ShapeId::PROXY
 }
 
-/// As long as nothing is written, an array is only special in its `length`, which `find_own`
-/// takes care of.
+/// Ordinary reads cover every kind without exotic property lookup rules.
+/// Arrays stay included because `find_own` leaves `length` to the general path.
 fn is_readable(header: &ObjHeader) -> bool {
-    is_plain(header) || header.kind == ObjectKind::Array && header.shape != ShapeId::PROXY
+    header.shape != ShapeId::PROXY
+        && matches!(
+            header.kind,
+            ObjectKind::Ordinary
+                | ObjectKind::Array
+                | ObjectKind::Date
+                | ObjectKind::RegExp
+                | ObjectKind::Map
+                | ObjectKind::Set
+                | ObjectKind::WeakMap
+                | ObjectKind::WeakSet
+                | ObjectKind::WeakRef
+                | ObjectKind::FinalizationRegistry
+                | ObjectKind::Promise
+                | ObjectKind::Generator
+                | ObjectKind::ArrayBuffer
+        )
 }
 
 /// Finds a property of an object or its prototypes. `None` means that one of them, or the key,
