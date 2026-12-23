@@ -13,7 +13,7 @@ use wave_text::TextContext;
 
 use super::island::OldLayout;
 use super::table::{
-    layout, CaptionPart, CellPart, ItemSize, ItemSizes, RowPart, TableInput, TableOut,
+    intrinsic, layout, CaptionPart, CellPart, ItemSize, ItemSizes, RowPart, TableInput, TableOut,
     TableScratch, REFUSALS,
 };
 use crate::box_tree::{BoxKind, BoxTree};
@@ -25,10 +25,10 @@ use crate::fc::table::{
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::PhysicalRect;
-use crate::style_extract::{BorderCollapse, LengthPctAuto};
+use crate::style_extract::{BorderCollapse, DisplayMode, FloatSide, LengthPctAuto, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
-const MAX_LISTED: usize = 5;
+const MAX_LISTED: usize = 14;
 
 /// The comparison of the table kernel with the old layout of one page.
 pub struct TableProbe {
@@ -62,6 +62,11 @@ struct Gathered {
     table: BoxId,
     structure: Structure,
     content_inline: f32,
+    available: f32,
+    old_width: f32,
+    imposed: Option<f32>,
+    unknown_available: bool,
+    chain: String,
     cells: Vec<CellPart>,
     rows: Vec<RowPart>,
     captions: Vec<CaptionPart>,
@@ -69,7 +74,6 @@ struct Gathered {
     col_auto: Vec<LengthPctAuto>,
     col_fixed: Vec<LengthPctAuto>,
     case: Option<String>,
-    imposed_width: bool,
     items: Vec<BoxId>,
     kinds: Vec<&'static str>,
     old: Vec<PhysicalRect>,
@@ -158,9 +162,12 @@ fn gather(
             col_fixed.push(fixed);
         }
         let case = node.node_id.and_then(|n| {
-            doc.text_content(n)
-                .split_whitespace()
-                .find_map(|word| word.strip_prefix("case:").map(str::to_string))
+            let text = doc.text_content(n);
+            let start = text.find("case:")? + 5;
+            let end = text[start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .map_or(text.len(), |offset| start + offset);
+            Some(text[start..end].to_string())
         });
         let Some(&table_frag) = by_box.get(&table) else {
             continue;
@@ -171,6 +178,36 @@ fn gather(
         let (border, padding, ..) = table_edges(style, collapsed.as_ref(), 0.0);
         let bp = border[1] + border[3] + padding[1] + padding[3];
         let content_inline = (table_rect.width - bp).max(0.0);
+        let parent_content = fragments
+            .get(table_frag)
+            .and_then(|f| f.parent)
+            .and_then(|parent| {
+                let rect = old.exact_rect(parent)?;
+                let (border, padding) = old.backup.unrounded_edges(parent)?;
+                Some(
+                    (rect.width - border.left - border.right - padding.left - padding.right)
+                        .max(0.0),
+                )
+            })
+            .unwrap_or(content_inline + bp);
+        // A percentage width needs the containing block's inline size, which the finished layout
+        // only gives back when every ancestor is a plain block; otherwise take the width given.
+        let unknown_available = !plain_ancestors(boxes, table)
+            || matches!(
+                style.width,
+                LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
+            );
+        let imposed = if unknown_available {
+            Some(table_rect.width)
+        } else {
+            None
+        };
+        let available = parent_content;
+        let chain = if unknown_available {
+            ancestor_chain(boxes, table)
+        } else {
+            String::new()
+        };
         let mut items: Vec<BoxId> = Vec::new();
         let mut old_rects: Vec<PhysicalRect> = Vec::new();
         let mut kinds: Vec<&'static str> = Vec::new();
@@ -282,6 +319,11 @@ fn gather(
             table,
             structure,
             content_inline,
+            available,
+            old_width: table_rect.width,
+            imposed,
+            unknown_available,
+            chain,
             cells,
             rows,
             captions,
@@ -289,7 +331,6 @@ fn gather(
             col_auto,
             col_fixed,
             case,
-            imposed_width: table_is_flex_or_grid_item(boxes, table),
             items,
             kinds,
             old: old_rects,
@@ -365,6 +406,9 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
     let quirks = doc.is_quirks_mode();
     let mut counts = [0u32; REFUSALS.len()];
     let (mut handled, mut equal, mut items, mut questions) = (0u32, 0u32, 0u32, 0u32);
+    let mut unknown = 0u32;
+    let (mut intrinsic_compared, mut intrinsic_equal, mut intrinsic_diff) = (0u32, 0u32, 0u32);
+    let mut chains: Vec<String> = Vec::new();
     let mut differences: Vec<String> = Vec::new();
     let mut cases: Vec<(String, String)> = Vec::new();
     let mut scratch = TableScratch::default();
@@ -376,22 +420,24 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         let (border, padding, sx, _) = table_edges(style, table.collapsed.as_ref(), 0.0);
         let bp = border[1] + border[3] + padding[1] + padding[3];
         let content_width = table.content_inline;
+        let available = table.available;
         let mut space = ConstraintSpace::for_viewport(
-            content_width,
+            available,
             0.0,
             style.writing_mode,
             style.direction,
             quirks,
         );
-        space.available.inline = content_width;
-        space.pct_inline = Some(content_width);
-        space.fixed_inline = Some(content_width);
+        space.available.inline = available;
+        space.pct_inline = Some(available);
+        space.fixed_inline = Some(available);
         let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
         let input = TableInput {
             style,
-            content_inline: content_width,
+            available,
             content_block: None,
             basis,
+            imposed: table.imposed,
             quirks,
             cols: table.structure.cols,
             items: table.items.len(),
@@ -400,24 +446,23 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             captions: &table.captions,
             collapsed: table.collapsed.as_ref(),
             table: table.table,
-            imposed_width: table.imposed_width,
             col_auto: &table.col_auto,
             col_fixed: &table.col_fixed,
             collapsed_tracks: table.structure.collapsed_rows.iter().any(|&v| v)
                 || table.structure.collapsed_cols.iter().any(|&v| v),
         };
         let zeros = vec![0.0f32; table.structure.cols];
+        let mut run = Run {
+            ctx: &mut *ctx,
+            boxes,
+            space: &space,
+            table_mode: style.writing_mode,
+            table_dir: style.direction,
+            percent_basis: content_width,
+            exclusions: crate::context::ExclusionSpace::new(),
+        };
+        let laid = run.plan_cells(&table.structure, table.collapsed.as_ref(), &zeros, sx);
         let result = {
-            let mut run = Run {
-                ctx: &mut *ctx,
-                boxes,
-                space: &space,
-                table_mode: style.writing_mode,
-                table_dir: style.direction,
-                percent_basis: content_width,
-                exclusions: crate::context::ExclusionSpace::new(),
-            };
-            let laid = run.plan_cells(&table.structure, table.collapsed.as_ref(), &zeros, sx);
             let mut sizes = ProbeItems {
                 run: &mut run,
                 ids: &table.items,
@@ -427,6 +472,44 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
             };
             layout(&input, &mut sizes, &mut scratch, &mut out)
         };
+        if table.case.is_some() {
+            let mut intrinsic_scratch = TableScratch::default();
+            let own = {
+                let mut sizes = ProbeItems {
+                    run: &mut run,
+                    ids: &table.items,
+                    laid: &laid,
+                    cells: table.cells.len(),
+                    border_box_width: content_width + bp,
+                };
+                intrinsic(&input, &mut sizes, &mut intrinsic_scratch)
+            };
+            if style.width.is_auto()
+                && style.min_width.is_auto()
+                && style.max_width.is_auto()
+                && table.captions.is_empty()
+            {
+                intrinsic_compared += 1;
+                let old = run.ctx.measure_intrinsic(table.table, &space);
+                let same = ((own.0 - bp) + 0.0).to_bits() == (old.min_content + 0.0).to_bits()
+                    && ((own.1 - bp) + 0.0).to_bits() == (old.max_content + 0.0).to_bits();
+                if same {
+                    intrinsic_equal += 1;
+                } else {
+                    intrinsic_diff += 1;
+                    if differences.len() < MAX_LISTED {
+                        differences.push(format!(
+                            "intrinsic of table {}: ({}, {}) instead of ({}, {})",
+                            table.table.raw(),
+                            own.0 - bp,
+                            own.1 - bp,
+                            old.min_content,
+                            old.max_content,
+                        ));
+                    }
+                }
+            }
+        }
         if let Err(reason) = result {
             let index = REFUSALS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
             counts[index] += 1;
@@ -439,6 +522,13 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         items += table.cells.len() as u32;
         questions += out.questions[0] + out.questions[1];
         let mut is_same = (out.block_size + 0.0).to_bits() == (table.old_height + 0.0).to_bits();
+        is_same &= (out.inline_size + 0.0).to_bits() == (table.old_width + 0.0).to_bits();
+        if table.unknown_available {
+            unknown += 1;
+            if !table.chain.is_empty() && chains.len() < MAX_LISTED {
+                chains.push(format!("table {}: {}", table.table.raw(), table.chain));
+            }
+        }
         let same_baselines = |own: Option<f32>, old: Option<f32>| match old {
             None => true,
             Some(old) => own.is_some_and(|own| (own + 0.0).to_bits() == (old + 0.0).to_bits()),
@@ -497,6 +587,11 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         questions as f64 / items as f64
     };
     let _ = write!(report, ",\"questionsPerItem\":{per:.2}");
+    let _ = write!(report, ",\"unknownAvailable\":{unknown}");
+    let _ = write!(
+        report,
+        ",\"intrinsic\":{{\"compared\":{intrinsic_compared},\"equal\":{intrinsic_equal},\"diff\":{intrinsic_diff}}}"
+    );
     report.push_str(",\"refusals\":{");
     for (index, (_, name)) in REFUSALS.iter().enumerate() {
         if index > 0 {
@@ -511,6 +606,13 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
         }
         let _ = write!(report, "{line:?}");
     }
+    report.push_str("],\"chains\":[");
+    for (index, line) in chains.iter().enumerate() {
+        if index > 0 {
+            report.push(',');
+        }
+        let _ = write!(report, "{line:?}");
+    }
     report.push_str("],\"cases\":{");
     for (index, (name, status)) in cases.iter().enumerate() {
         if index > 0 {
@@ -520,6 +622,63 @@ fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> S
     }
     report.push_str("}}");
     report
+}
+
+/// Whether every ancestor of the table up to the root is a plain in-flow block with an auto or
+/// pixel width. Only then is the finished content width of the parent the available inline size
+/// that the old layout gave the table; a float, a positioned box, an inline-block, a flex or grid
+/// item, a table cell or a percentage width leaves it a guess.
+fn plain_ancestors(boxes: &BoxTree, table: BoxId) -> bool {
+    let mut current = boxes.get(table).and_then(|node| node.parent);
+    while let Some(id) = current {
+        let Some(node) = boxes.get(id) else {
+            return true;
+        };
+        let Some(style) = boxes.style(id) else {
+            return true;
+        };
+        if !matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
+            return false;
+        }
+        if !matches!(
+            style.display,
+            DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::ListItem
+        ) {
+            return false;
+        }
+        if style.float != FloatSide::None {
+            return false;
+        }
+        if !matches!(
+            style.position,
+            PositionKind::Static | PositionKind::Relative
+        ) {
+            return false;
+        }
+        if !matches!(style.width, LengthPctAuto::Auto | LengthPctAuto::Px(_)) {
+            return false;
+        }
+        current = node.parent;
+    }
+    true
+}
+
+/// The ancestors of a table, for the report: kind, display and width.
+fn ancestor_chain(boxes: &BoxTree, table: BoxId) -> String {
+    let mut parts = Vec::new();
+    let mut current = boxes.get(table).and_then(|node| node.parent);
+    while let Some(id) = current {
+        let Some(node) = boxes.get(id) else { break };
+        let style = boxes.style(id);
+        let width = style.map_or_else(String::new, |s| format!("{:?}", s.width));
+        let display = style.map_or_else(String::new, |s| format!("{:?}", s.display));
+        parts.push(format!("{:?}/{display}/{width}", node.kind));
+        if parts.len() >= 8 {
+            break;
+        }
+        current = node.parent;
+    }
+    parts.join(" < ")
 }
 
 fn show(rect: PhysicalRect) -> String {

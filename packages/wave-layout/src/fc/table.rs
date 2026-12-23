@@ -2640,7 +2640,7 @@ pub(crate) fn cell_block_edges(padding: E4, border: E4, mode: WritingMode, dir: 
     p.block_start + p.block_end + b.block_start + b.block_end
 }
 #[rustfmt::skip]
-fn caption_extra(style: &BoxStyle, basis: f32) -> f32 {
+pub(crate) fn caption_extra(style: &BoxStyle, basis: f32) -> f32 {
     let (p, b, m) = (padding_edges(style, basis), edges(style.border), margin_edges(style.margin, basis));
     p[1] + p[3] + b[1] + b[3] + m[1] + m[3]
 }

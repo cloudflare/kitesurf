@@ -7,11 +7,11 @@
 //! nothing and knows no DOM. The arithmetic is the one of `fc::table` and `fc::table::columns`.
 
 use crate::fc::table::{
-    apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, cell_block_edges,
-    cell_border, distribute_fixed_span, distribute_row_extra, edges, fixed_cell_target,
-    margin_edges, padding_edges, relative_offset_dir, relative_offset_table, resolve_fixed_columns,
-    spanned_size, specified_px, table_edges, width_is_definite, Cell, Collapsed, Columns,
-    FixedColumn,
+    apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, caption_extra,
+    cell_block_edges, cell_border, distribute_fixed_span, distribute_row_extra, edges,
+    fixed_cell_target, margin_edges, padding_edges, relative_offset_dir, relative_offset_table,
+    resolve_fixed_columns, spanned_size, specified_px, table_edges, width_is_definite, Cell,
+    Collapsed, Columns, FixedColumn,
 };
 use crate::geometry::{Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BorderCollapse, BoxStyle, LengthPctAuto, TableLayoutMode};
@@ -64,8 +64,8 @@ pub(super) struct CaptionPart {
 /// What the kernel is told about one table besides its items.
 pub(super) struct TableInput<'a> {
     pub(super) style: &'a BoxStyle,
-    /// The content inline size of the table.
-    pub(super) content_inline: f32,
+    /// The content inline size that the containing block gives the table.
+    pub(super) available: f32,
     /// The definite content block size, if the table has one.
     pub(super) content_block: Option<f32>,
     /// What percentage paddings of the table refer to: its containing block's inline size.
@@ -81,7 +81,8 @@ pub(super) struct TableInput<'a> {
     pub(super) collapsed: Option<&'a Collapsed>,
     /// The table's own box, which `cell_border` asks for a `Cell` to build.
     pub(super) table: BoxId,
-    pub(super) imposed_width: bool,
+    /// The border-box inline size that a parent imposes on the table, if one does.
+    pub(super) imposed: Option<f32>,
     /// The width that a `<col>` or `<colgroup>` gives each column, for automatic layout.
     pub(super) col_auto: &'a [LengthPctAuto],
     /// The same for fixed layout, which also takes a calc() width.
@@ -95,6 +96,8 @@ pub(super) struct TableOut {
     pub(super) rects: Vec<PhysicalRect>,
     /// The border-box block size of the table.
     pub(super) block_size: f32,
+    /// The border-box inline size of the table.
+    pub(super) inline_size: f32,
     pub(super) first_baseline: Option<f32>,
     pub(super) last_baseline: Option<f32>,
     /// Answers asked of `ItemSizes`: intrinsic sizes, then layouts.
@@ -106,8 +109,6 @@ pub(super) struct TableOut {
 pub(super) enum Refusal {
     Empty,
     FixedLayout,
-    FixedGrow,
-    ImposedWidth,
     CollapsedBorders,
     Captions,
     CollapsedTrack,
@@ -118,11 +119,9 @@ pub(super) enum Refusal {
     NotHorizontal,
 }
 
-pub(super) const REFUSALS: [(Refusal, &str); 12] = [
+pub(super) const REFUSALS: [(Refusal, &str); 10] = [
     (Refusal::Empty, "empty"),
     (Refusal::FixedLayout, "fixedLayout"),
-    (Refusal::FixedGrow, "fixedGrow"),
-    (Refusal::ImposedWidth, "imposedWidth"),
     (Refusal::CollapsedBorders, "collapsedBorders"),
     (Refusal::Captions, "captions"),
     (Refusal::CollapsedTrack, "collapsedTrack"),
@@ -188,9 +187,6 @@ pub(super) fn layout(
     if style.writing_mode.is_vertical() {
         return Err(Refusal::NotHorizontal);
     }
-    if input.imposed_width {
-        return Err(Refusal::ImposedWidth);
-    }
     if input.collapsed_tracks {
         return Err(Refusal::CollapsedTrack);
     }
@@ -238,6 +234,34 @@ pub(super) fn layout(
             }
         }
     }
+    let (border, padding, sx, sy) = table_edges(style, collapsed, input.basis);
+    let bp = border[1] + border[3] + padding[1] + padding[3];
+    let pb_block = border[0] + border[2] + padding[0] + padding[2];
+    let spacing = sx * (input.cols as f32 + 1.0);
+    let (min_b, max_b) = measure_columns(input, sizes, scratch, out);
+    let avail = input.available.max(0.0);
+    let width = match input.imposed {
+        Some(used) => used.max(min_b),
+        None => match style.width.resolve(Some(input.basis)) {
+            Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
+            None => max_b.min(avail.max(min_b)).max(min_b),
+        },
+    };
+    let min_w = style
+        .min_width
+        .resolve(Some(input.basis))
+        .map(|v| box_border_size(style, v.max(0.0), bp))
+        .unwrap_or(bp)
+        .max(bp);
+    let max_w = style
+        .max_width
+        .resolve(Some(input.basis))
+        .map(|v| box_border_size(style, v.max(0.0), bp))
+        .unwrap_or(f32::INFINITY)
+        .max(min_w);
+    let border_box_width = width.max(min_w).min(max_w.max(min_b)).max(bp);
+    let content_width = (border_box_width - bp).max(0.0);
+    let grid_avail = (content_width - spacing).max(0.0);
     let TableScratch {
         columns,
         slots,
@@ -256,13 +280,6 @@ pub(super) fn layout(
         singles,
         caption_rects,
     } = scratch;
-    let (border, padding, sx, sy) = table_edges(style, collapsed, input.basis);
-    let bp = border[1] + border[3] + padding[1] + padding[3];
-    let pb_block = border[0] + border[2] + padding[0] + padding[2];
-    let content_width = input.content_inline;
-    let border_box_width = content_width + bp;
-    let spacing = sx * (input.cols as f32 + 1.0);
-    let grid_avail = (content_width - spacing).max(0.0);
 
     // The captions, top ones and bottom ones, each from their own edge of the table.
     caption_rects.clear();
@@ -301,7 +318,7 @@ pub(super) fn layout(
 
     let definite_width = width_is_definite(style.width);
     let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
-    if fixed_layout {
+    let border_box_width = if fixed_layout {
         slots.clear();
         slots.resize(input.cols, None);
         for (i, slot) in slots.iter_mut().enumerate() {
@@ -352,121 +369,12 @@ pub(super) fn layout(
         widths.clear();
         widths.extend(resolve_fixed_columns(slots, grid_avail));
         let fixed_sum: f32 = widths.iter().sum();
-        let grew = fixed_sum + spacing + bp > content_width + bp;
-        let all_length = slots
-            .iter()
-            .all(|slot| matches!(slot, Some(FixedColumn::Length(_))));
-        if grew && !all_length {
-            return Err(Refusal::FixedGrow);
-        }
+        border_box_width.max(fixed_sum + spacing + bp)
     } else {
-        // The columns, in the order of `Run::columns`: the single cells first, then the wide ones.
-        columns.min.clear();
-        columns.min.resize(input.cols, 0.0);
-        columns.max.clear();
-        columns.max.resize(input.cols, 0.0);
-        columns.fixed.clear();
-        columns.fixed.resize(input.cols, false);
-        columns.percent.clear();
-        columns.percent.resize(input.cols, None);
-        for i in 0..input.cols {
-            match input
-                .col_auto
-                .get(i)
-                .copied()
-                .unwrap_or(LengthPctAuto::Auto)
-            {
-                LengthPctAuto::Px(width) => {
-                    columns.min[i] = width.max(0.0);
-                    columns.max[i] = width.max(0.0);
-                    columns.fixed[i] = true;
-                }
-                LengthPctAuto::Percent(percent) => columns.ask_percent(i, percent),
-                _ => {}
-            }
-        }
-        singles.clear();
-        spanning.clear();
-        for (idx, cell) in input.cells.iter().enumerate() {
-            if cell.col_span > 1 {
-                spanning.push(idx);
-            } else {
-                singles.push(idx);
-            }
-        }
-        spanning.sort_by_key(|&idx| input.cells[idx].col_span);
-        for &idx in singles.iter().chain(spanning.iter()) {
-            let cell = &input.cells[idx];
-            let cs = sizes.style(cell.item);
-            let p = padding_edges(cs, 0.0);
-            let b = cell_border(cs, collapsed, &cell_of(cell));
-            let (min_inline, max_inline, inline_style) = (cs.min_width, cs.max_width, cs.width);
-            let inset = p[1] + p[3] + b[1] + b[3];
-            let content = sizes.intrinsic(cell.item);
-            out.questions[0] += 1;
-            let cs = sizes.style(cell.item);
-            let min_bound = min_inline
-                .resolve(None)
-                .map(|v| box_border_size(cs, v.max(0.0), inset))
-                .unwrap_or(inset)
-                .max(inset);
-            let max_bound = max_inline
-                .resolve(None)
-                .map(|v| box_border_size(cs, v.max(0.0), inset))
-                .unwrap_or(f32::INFINITY)
-                .max(min_bound);
-            let min = (content.0.max(0.0) + inset).max(min_bound).min(max_bound);
-            let mut max = (content.1.max(content.0).max(0.0) + inset)
-                .max(min_bound)
-                .min(max_bound)
-                .max(min);
-            let percent = match inline_style {
-                LengthPctAuto::Percent(percent) => Some(percent),
-                _ => None,
-            };
-            let width = matches!(inline_style, LengthPctAuto::Px(_))
-                .then(|| inline_style.resolve(None))
-                .flatten()
-                .map(|w| {
-                    box_border_size(cs, w.max(0.0), inset)
-                        .max(min_bound)
-                        .min(max_bound)
-                });
-            if let Some(w) = width {
-                max = w;
-            }
-            max = max.max(min);
-            if cell.col_span == 1 {
-                if cell.col < columns.min.len() {
-                    columns.min[cell.col] = columns.min[cell.col].max(min);
-                    columns.max[cell.col] = columns.max[cell.col].max(max);
-                    if width.is_some() {
-                        columns.fixed[cell.col] = true;
-                    }
-                    if let Some(percent) = percent {
-                        columns.ask_percent(cell.col, percent);
-                    }
-                }
-                continue;
-            }
-            let end = (cell.col + cell.col_span).min(input.cols);
-            let span_gap = sx * end.saturating_sub(cell.col).saturating_sub(1) as f32;
-            if cell.col < end {
-                if let Some(percent) = percent {
-                    columns.ask_percent_across(cell.col..end, percent);
-                }
-                columns.ask_across(
-                    cell.col..end,
-                    (min - span_gap).max(0.0),
-                    (max - span_gap).max(0.0),
-                    width.is_some(),
-                );
-            }
-        }
-        columns.finish();
         widths.clear();
         widths.extend(columns.widths(grid_avail));
-    }
+        border_box_width
+    };
 
     cell_width.clear();
     for cell in input.cells {
@@ -715,7 +623,171 @@ pub(super) fn layout(
         break;
     }
     out.block_size = grid_border_bottom + bottom_total;
+    out.inline_size = border_box_width;
     out.first_baseline = table_baseline;
     out.last_baseline = table_baseline;
     Ok(())
+}
+
+/// The columns of the table, and the smallest and largest border-box inline size it asks for.
+fn measure_columns(
+    input: &TableInput<'_>,
+    sizes: &mut impl ItemSizes,
+    scratch: &mut TableScratch,
+    out: &mut TableOut,
+) -> (f32, f32) {
+    let style = input.style;
+    let collapsed = input.collapsed;
+    let cell_of = |cell: &CellPart| Cell {
+        box_id: input.table,
+        row: cell.row,
+        col: cell.col,
+        row_span: cell.row_span,
+        col_span: cell.col_span,
+    };
+    let (border, padding, sx, _) = table_edges(style, collapsed, input.basis);
+    let bp = border[1] + border[3] + padding[1] + padding[3];
+    let spacing = sx * (input.cols as f32 + 1.0);
+    let TableScratch {
+        columns,
+        singles,
+        spanning,
+        ..
+    } = scratch;
+    // The columns, in the order of `Run::columns`: the single cells first, then the wide ones.
+    columns.min.clear();
+    columns.min.resize(input.cols, 0.0);
+    columns.max.clear();
+    columns.max.resize(input.cols, 0.0);
+    columns.fixed.clear();
+    columns.fixed.resize(input.cols, false);
+    columns.percent.clear();
+    columns.percent.resize(input.cols, None);
+    for i in 0..input.cols {
+        match input
+            .col_auto
+            .get(i)
+            .copied()
+            .unwrap_or(LengthPctAuto::Auto)
+        {
+            LengthPctAuto::Px(width) => {
+                columns.min[i] = width.max(0.0);
+                columns.max[i] = width.max(0.0);
+                columns.fixed[i] = true;
+            }
+            LengthPctAuto::Percent(percent) => columns.ask_percent(i, percent),
+            _ => {}
+        }
+    }
+    singles.clear();
+    spanning.clear();
+    for (idx, cell) in input.cells.iter().enumerate() {
+        if cell.col_span > 1 {
+            spanning.push(idx);
+        } else {
+            singles.push(idx);
+        }
+    }
+    spanning.sort_by_key(|&idx| input.cells[idx].col_span);
+    for &idx in singles.iter().chain(spanning.iter()) {
+        let cell = &input.cells[idx];
+        let cs = sizes.style(cell.item);
+        let p = padding_edges(cs, 0.0);
+        let b = cell_border(cs, collapsed, &cell_of(cell));
+        let (min_inline, max_inline, inline_style) = (cs.min_width, cs.max_width, cs.width);
+        let inset = p[1] + p[3] + b[1] + b[3];
+        let content = sizes.intrinsic(cell.item);
+        out.questions[0] += 1;
+        let cs = sizes.style(cell.item);
+        let min_bound = min_inline
+            .resolve(None)
+            .map(|v| box_border_size(cs, v.max(0.0), inset))
+            .unwrap_or(inset)
+            .max(inset);
+        let max_bound = max_inline
+            .resolve(None)
+            .map(|v| box_border_size(cs, v.max(0.0), inset))
+            .unwrap_or(f32::INFINITY)
+            .max(min_bound);
+        let min = (content.0.max(0.0) + inset).max(min_bound).min(max_bound);
+        let mut max = (content.1.max(content.0).max(0.0) + inset)
+            .max(min_bound)
+            .min(max_bound)
+            .max(min);
+        let percent = match inline_style {
+            LengthPctAuto::Percent(percent) => Some(percent),
+            _ => None,
+        };
+        let width = matches!(inline_style, LengthPctAuto::Px(_))
+            .then(|| inline_style.resolve(None))
+            .flatten()
+            .map(|w| {
+                box_border_size(cs, w.max(0.0), inset)
+                    .max(min_bound)
+                    .min(max_bound)
+            });
+        if let Some(w) = width {
+            max = w;
+        }
+        max = max.max(min);
+        if cell.col_span == 1 {
+            if cell.col < columns.min.len() {
+                columns.min[cell.col] = columns.min[cell.col].max(min);
+                columns.max[cell.col] = columns.max[cell.col].max(max);
+                if width.is_some() {
+                    columns.fixed[cell.col] = true;
+                }
+                if let Some(percent) = percent {
+                    columns.ask_percent(cell.col, percent);
+                }
+            }
+            continue;
+        }
+        let end = (cell.col + cell.col_span).min(input.cols);
+        let span_gap = sx * end.saturating_sub(cell.col).saturating_sub(1) as f32;
+        if cell.col < end {
+            if let Some(percent) = percent {
+                columns.ask_percent_across(cell.col..end, percent);
+            }
+            columns.ask_across(
+                cell.col..end,
+                (min - span_gap).max(0.0),
+                (max - span_gap).max(0.0),
+                width.is_some(),
+            );
+        }
+    }
+    columns.finish();
+    let grid_min = columns.min_sum() + spacing;
+    let grid_max_probe = columns.max_sum() + spacing;
+    let mut caption_min = 0.0f32;
+    let mut caption_max = 0.0f32;
+    for cap in input.captions {
+        let cs = sizes.style(cap.item);
+        let extra = caption_extra(cs, input.basis);
+        let m = sizes.intrinsic(cap.item);
+        out.questions[0] += 1;
+        caption_min = caption_min.max(m.0.max(0.0) + extra);
+        caption_max = caption_max.max(m.1.max(0.0) + extra);
+    }
+    let caption_cap = if input.cells.is_empty() {
+        caption_max
+    } else {
+        caption_min
+    };
+    let fixed_layout =
+        style.table_layout == TableLayoutMode::Fixed && width_is_definite(style.width);
+    let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
+    let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
+    (min_b, max_b)
+}
+
+/// The smallest and largest border-box inline size of the table, without laying it out.
+pub(super) fn intrinsic(
+    input: &TableInput<'_>,
+    sizes: &mut impl ItemSizes,
+    scratch: &mut TableScratch,
+) -> (f32, f32) {
+    let mut out = TableOut::default();
+    measure_columns(input, sizes, scratch, &mut out)
 }
