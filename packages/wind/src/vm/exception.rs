@@ -450,7 +450,10 @@ mod tests {
             }
             f(null); f(undefined); log.join()";
         let errors = "TypeError,TypeError,ReferenceError,TypeError";
-        assert_eq!(eval_fresh(source).expect("eval"), format!("{errors},{errors}"));
+        assert_eq!(
+            eval_fresh(source).expect("eval"),
+            format!("{errors},{errors}")
+        );
     }
 
     struct HostErrorHost;

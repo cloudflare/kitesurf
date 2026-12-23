@@ -56,12 +56,7 @@ pub(super) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) 
     read_private(vm, host, recv, atom).map_err(|failure| present_failure(failure, Verb::Read))
 }
 
-pub(super) fn read_private(
-    vm: &mut Vm,
-    host: Host<'_>,
-    recv: Value,
-    atom: Atom,
-) -> Checked<Value> {
+pub(super) fn read_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> Checked<Value> {
     let (_, (flags, value, _)) = private_owner(vm, recv, atom)?;
     if flags.is_accessor() {
         if !property::is_callable(vm, value) {
