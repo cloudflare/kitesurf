@@ -297,11 +297,7 @@ fn install_script(vm: &mut Vm, source: &str, names: &[String], tag: &str) -> Res
         vm.root_temp(handler);
         let header = ObjHeader::new(crate::heap::ObjectKind::Ordinary);
         let object = vm.heap.alloc_object(SlabClass::Class0, header);
-        let raw = vm.heap.proxies.alloc_raw(ProxyData {
-            target,
-            handler,
-            revoked: false,
-        });
+        let raw = vm.heap.proxies.alloc_raw(ProxyData::new(target, handler));
         let mut patched = vm.heap.header(object);
         patched.kind = crate::heap::ObjectKind::Proxy;
         patched.shape = ShapeId::PROXY;

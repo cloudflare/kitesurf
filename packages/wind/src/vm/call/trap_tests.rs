@@ -511,3 +511,86 @@ fn cached_handler_and_array_targets_follow_mutations() {
         "250:50",
     );
 }
+
+/// Cached `handler.get` slots must observe in-place writes, deletion, prototype fallback,
+/// accessor redefinition, non-callable traps, revocation, and `Reflect.get` calls.
+#[test]
+fn cached_get_trap_follows_handler_mutations_and_revocation() {
+    check(
+        "const t = { a: 1, b: 2 };
+         const h = { get: (o, k) => o[k] * 10 };
+         const p = new Proxy(t, h);
+         const r1 = p.a + p.a;
+         h.get = (o, k) => o[k] * 100;
+         const r2 = p.a;
+         h.get = undefined;
+         const r3 = p.a;
+         h.get = (o, k) => o[k] + 5;
+         const r4 = p.a;
+         Object.setPrototypeOf(h, { get: (o, k) => o[k] + 50 });
+         const r5 = p.a;
+         delete h.get;
+         const r6 = p.a;
+         let gCalls = 0;
+         Object.defineProperty(h, 'get', {
+             configurable: true,
+             get() { gCalls++; return (o, k) => o[k] + 7; },
+         });
+         const r7 = p.a;
+         Object.defineProperty(h, 'get', { configurable: true, value: 42 });
+         const r8 = name(() => p.a);
+         const rev = Proxy.revocable({ a: 1 }, { get: (o, k) => o[k] + 1 });
+         const r9 = rev.proxy.a;
+         rev.revoke();
+         const r10 = name(() => rev.proxy.a);
+         const rh = { get: (o, k) => o[k] + 3 };
+         const rp = new Proxy({ a: 1 }, rh);
+         const r11 = Reflect.get(rp, 'a');
+         rh.get = (o, k) => o[k] + 4;
+         const r12 = Reflect.get(rp, 'a');
+         rh.get = null;
+         const r13 = Reflect.get(rp, 'a');
+         rh.get = 9;
+         const r14 = name(() => Reflect.get(rp, 'a'));
+         return r1 === 20 && r2 === 100 && r3 === 1 && r4 === 6 && r5 === 6 && r6 === 51
+             && r7 === 8 && gCalls === 1 && r8 === 'TypeError' && r9 === 2
+             && r10 === 'TypeError' && r11 === 4 && r12 === 5 && r13 === 1
+             && r14 === 'TypeError'",
+    );
+}
+
+/// Targets whose shape tracks `all_configurable` stay in one loop, while fixed properties,
+/// frozen targets, and targets mutated during the trap still enforce `get` invariants.
+#[test]
+fn all_configurable_target_invariants_enforced_before_and_during_trap() {
+    check_single_loop(
+        "const t = { a: 1, b: 2 };
+         const p = new Proxy(t, { get: (o, k) => o[k] + 1 });
+         function f(n) { let s = 0; for (let i = 0; i < n; i++) s += p.a + p.b; return s }",
+        "250",
+    );
+    check(
+        "const t1 = { a: 1 };
+         Object.defineProperty(t1, 'x', { value: 10, writable: false, configurable: false });
+         const p1 = new Proxy(t1, { get: (o, k) => k === 'a' ? 99 : 20 });
+         const t2 = { a: 1 };
+         Object.defineProperty(t2, 'y', { set() {}, configurable: false });
+         const p2 = new Proxy(t2, { get: () => 5 });
+         const t3 = { a: 1 };
+         const p3 = new Proxy(t3, {
+             get(o, k) {
+                 Object.defineProperty(o, k, { value: 1, writable: false, configurable: false });
+                 return 2;
+             },
+         });
+         const t4 = { a: 1 };
+         const p4 = new Proxy(t4, { get(o) { Object.freeze(o); return 2; } });
+         const p5 = new Proxy(Object.freeze({ a: 1 }), { get: () => 2 });
+         const p6 = new Proxy(Object.seal({ a: 1 }), { get: () => 2 });
+         const p7 = new Proxy(Object.freeze({ a: 1 }), { get: () => 1 });
+         return p1.a === 99 && name(() => p1.x) === 'TypeError'
+             && p2.a === 5 && name(() => p2.y) === 'TypeError'
+             && name(() => p3.a) === 'TypeError' && name(() => p4.a) === 'TypeError'
+             && name(() => p5.a) === 'TypeError' && p6.a === 2 && p7.a === 1",
+    );
+}

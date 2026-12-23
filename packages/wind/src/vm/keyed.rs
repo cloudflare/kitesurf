@@ -127,7 +127,7 @@ fn is_readable(header: &ObjHeader) -> bool {
 
 /// Finds a property of an object or its prototypes. `None` means that one of them, or the key,
 /// follows rules of its own.
-#[inline]
+#[inline(never)]
 fn find(vm: &mut Vm, start: ObjectId, key: Value) -> Option<Found> {
     let mut id = start;
     let mut header = vm.heap.header(id);
@@ -177,14 +177,32 @@ fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option
     })
 }
 
-/// Reads `object[key]`, or returns `None` with nothing changed. It is a part of its only caller,
-/// because the result would otherwise go through memory.
-#[inline(always)]
-pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Option<Value> {
-    match find(vm, object, key)? {
-        Found::Value(value) => Some(value),
-        Found::Missing => Some(Value::UNDEFINED),
-        Found::Computed => None,
+/// Reads `object[key]`, or returns `Value::EMPTY` with nothing changed. Out of line so
+/// `get_elem_by_name` stays small for string indexing while own-slot hits avoid `find`.
+#[inline(never)]
+pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
+    let header = vm.heap.header(object);
+    if header.kind == ObjectKind::Ordinary
+        && header.elements.is_none()
+        && header.shape.is_dynamic()
+        && let Some(text) = key.as_string()
+        && let Some(atom) = vm.heap.strings.key_atom(text)
+        && let Some(slot) = place(vm, header.shape, atom)
+    {
+        if slot.flags.is_accessor() {
+            return Value::EMPTY;
+        }
+        let value = read_own_slot(vm, object, header, slot.offset);
+        return if value.is_empty() {
+            Value::EMPTY
+        } else {
+            value
+        };
+    }
+    match find(vm, object, key) {
+        Some(Found::Value(value)) => value,
+        Some(Found::Missing) => Value::UNDEFINED,
+        Some(Found::Computed) | None => Value::EMPTY,
     }
 }
 

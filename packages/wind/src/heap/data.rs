@@ -184,7 +184,7 @@ pub struct FinalizationRegistryData {
 }
 
 /// `Proxy` target and handler.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProxyData {
     /// Proxy target value.
     pub target: Value,
@@ -192,6 +192,24 @@ pub struct ProxyData {
     pub handler: Value,
     /// `true` after revocation.
     pub revoked: bool,
+    pub(crate) get_kind: u8,
+    pub(crate) get_slot: u16,
+    pub(crate) handler_shape: ShapeId,
+}
+
+const _: () = assert!(core::mem::size_of::<ProxyData>() == 24);
+
+impl ProxyData {
+    pub const fn new(target: Value, handler: Value) -> Self {
+        Self {
+            target,
+            handler,
+            revoked: false,
+            get_kind: 0,
+            get_slot: 0,
+            handler_shape: ShapeId::EMPTY,
+        }
+    }
 }
 
 /// Names a slot of the compiled-pattern cache. Stamps are unique in the process, because a cloned

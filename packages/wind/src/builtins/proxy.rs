@@ -414,11 +414,7 @@ fn create_proxy(
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(handler);
-        let data = ProxyData {
-            target,
-            handler,
-            revoked: false,
-        };
+        let data = ProxyData::new(target, handler);
         let raw = vm.heap.proxies.alloc_raw(data);
         let mut header = ObjHeader::new(ObjectKind::Proxy);
         if target_has_call(vm, target) {
@@ -444,6 +440,7 @@ fn revoke_proxy_native(
         data.revoked = true;
         data.target = Value::NULL;
         data.handler = Value::NULL;
+        data.get_kind = 0;
     }
     Ok(Value::UNDEFINED)
 }
@@ -601,8 +598,14 @@ pub fn proxy_get(
         vm.root_temp(Value::from_object(id));
         vm.root_temp(receiver);
         let data = active_proxy(vm, id)?;
-        let Some(trap) = get_trap(vm, host, data.handler, Atom::GET)? else {
-            return object_get(vm, host, data.target, atom, receiver);
+        let payload = vm.heap.header(id).payload as u32;
+        let trap = match plain_object::read_get_trap(vm, payload, data) {
+            Some(Some(trap)) if is_callable_value(vm, trap) => trap,
+            Some(None) => return object_get(vm, host, data.target, atom, receiver),
+            _ => match get_trap(vm, host, data.handler, Atom::GET)? {
+                Some(trap) => trap,
+                None => return object_get(vm, host, data.target, atom, receiver),
+            },
         };
         vm.root_temp(trap);
         let key = atom_key(vm, atom);

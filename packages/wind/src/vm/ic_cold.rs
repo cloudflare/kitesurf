@@ -18,8 +18,8 @@ use super::ic::{
     Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
 };
 use super::call::{
-    call_getter, enter_get, enter_get_element, enter_getter, enter_set, enter_set_element,
-    enter_setter,
+    call_getter, enter_get, enter_get_direct, enter_get_element, enter_getter, enter_set,
+    enter_set_element, enter_setter,
 };
 use super::call_cold::is_private_atom;
 use super::private_ops::{self, PrivateSite};
@@ -496,6 +496,12 @@ pub(crate) fn read_prop_ic(
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, pc) {
         return private_ops::read(vm, host, site, obj, Some(dest));
     }
+    if let Some(id) = obj.as_object()
+        && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
+        && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, pc + 1)
+    {
+        return result;
+    }
     let e = if may_have_accessor(cache.aux) {
         match enter_getter(vm, host, cache, obj, dest, pc) {
             Entered::Entered => return OpResult::Caught,
@@ -631,11 +637,10 @@ fn get_prop_ic_with(
 /// read to `get_elem_slow`. An `Option` or a result would go through memory.
 #[inline(never)]
 pub(super) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
-    let found = match object.as_object() {
+    match object.as_object() {
         Some(id) => super::keyed::read(vm, id, key),
-        None => super::fast_ops::string_char(vm, object, key),
-    };
-    found.unwrap_or(Value::EMPTY)
+        None => super::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY),
+    }
 }
 
 /// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns
