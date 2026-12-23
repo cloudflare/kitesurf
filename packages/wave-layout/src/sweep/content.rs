@@ -896,6 +896,7 @@ impl Sweep<'_, '_> {
         let (edge_left, edge_top) = (frame.used.edge_left, frame.used.edge_top);
         let (used, pb_inline, ms, me, mb_start, mb_end) =
             self.float_size(node, style_id, parent_width, parent_height, parent_dir);
+        let anon = self.float_anonymous(index, node);
         let laid = self.float_box(parent, node, style_id, used);
         let (record, border_width, border_height) = match laid {
             Ok(record) => {
@@ -948,10 +949,22 @@ impl Sweep<'_, '_> {
         };
         let block_origin = y - bfc_top - top_shift;
         let phys = super::flow::physical_x(parent_dir, parent_width, x, border_width);
+        let (dx, dy) = if let Some(anon_id) = anon {
+            let end = self.records.blocks.len();
+            if let Some(root) = self.records.blocks.get_mut(record) {
+                root.parent = anon_id;
+            }
+            if let Some(anon) = self.records.blocks.get_mut(anon_id) {
+                anon.end = end;
+            }
+            (0.0, 0.0)
+        } else {
+            (edge_left, edge_top)
+        };
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.flags |= super::record::RECORD_FLOATED;
-            root.x = edge_left + phys + used.shift.0;
-            root.y = edge_top + block_origin + used.shift.1;
+            root.x = dx + phys + used.shift.0;
+            root.y = dy + block_origin + used.shift.1;
         }
     }
 

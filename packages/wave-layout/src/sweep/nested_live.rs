@@ -18,7 +18,8 @@ use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OP
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason};
 use crate::sweep::record::{
-    ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE, RECORD_ISLAND,
+    BlockRecord, ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
+    RECORD_ISLAND,
 };
 use crate::sweep::walk::Top;
 use crate::BoxId;
@@ -235,6 +236,44 @@ impl Sweep<'_, '_> {
         let hides_baselines = style.hides_baselines();
         self.place_island(index, record, old, top, used.shift.1, hides_baselines);
         Some(())
+    }
+
+    /// An anonymous block child of the frame that holds a float, as the box tree has it.
+    pub(in crate::sweep) fn float_anonymous(&mut self, index: usize, node: NodeId) -> Option<u32> {
+        let layout = self.islands.layout;
+        let boxes = layout.boxes;
+        let box_id = layout.box_id(node)?;
+        let parent = boxes.get(box_id)?.parent?;
+        let anon = boxes.get(parent)?;
+        let frame = &self.state.frames[index];
+        let frame_box = layout.box_id(frame.node)?;
+        if anon.kind != BoxKind::AnonymousBlock || anon.parent != Some(frame_box) {
+            return None;
+        }
+        let (record, x, y, width) = (
+            frame.record,
+            frame.used.edge_left,
+            frame.used.edge_top,
+            frame.used.width,
+        );
+        let end = self.records.blocks.len() + 1;
+        Some(self.records.blocks.push(BlockRecord {
+            node: frame.node,
+            parent: record,
+            end,
+            flags: RECORD_ANONYMOUS,
+            x,
+            y,
+            width,
+            height: 0.0,
+            first_baseline: NO_BASELINE,
+            last_baseline: NO_BASELINE,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            reach_top: 0.0,
+            reach_bottom: 0.0,
+            key: [0; 2],
+        }))
     }
 
     pub(in crate::sweep) fn live_float(
