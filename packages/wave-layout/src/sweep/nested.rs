@@ -202,6 +202,19 @@ impl Sweep<'_, '_> {
         if let Some(key) = nested_key(&self.styles.get(style).style) {
             return Err(format!("style:{key}"));
         }
+        self.nested_children(node, style, parent, used, None)
+    }
+
+    /// Lay out the children of `node` in a frame of its own. An anonymous box has some of them:
+    /// `range` is its first child and the sibling after its last one.
+    fn nested_children(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+        range: Option<(NodeId, Option<NodeId>)>,
+    ) -> Result<u32, String> {
         let mark = self.records.mark();
         let open = self.work.open.len();
         let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
@@ -212,12 +225,22 @@ impl Sweep<'_, '_> {
         self.depth += 1;
         let index = self.build_frame(node, style, used, parent, true);
         self.state.frames[index].flags |= FRAME_PLACED;
-        self.start_generated(index);
+        let stop = range.and_then(|(_, stop)| stop);
+        match range {
+            Some((first, _)) => {
+                self.state.frames[index].next = Some(first);
+                if let Some(root) = self.records.blocks.get_mut(mark.block) {
+                    root.flags |= RECORD_ANONYMOUS;
+                }
+            }
+            None => self.start_generated(index),
+        }
         while self.refusal.is_none() {
             let Some(frame) = self.state.frames.last() else {
                 break;
             };
-            match frame.next {
+            let is_root = self.state.frames.len() == 1;
+            match frame.next.filter(|next| !is_root || stop != Some(*next)) {
                 Some(next) => self.visit(next),
                 None => self.close(),
             }
@@ -972,15 +995,11 @@ impl<'a> Sweep<'a, '_> {
             return self.text_item(child, parent, used, space);
         }
         let result = (|| {
+            let used = self.cell_edges(child, used, space)?;
             let Some(node) = child.node.node_id else {
                 return match child.node.kind {
-                    BoxKind::Block | BoxKind::AnonymousBlock => self.anonymous_item(
-                        child.id,
-                        child.node.style_id,
-                        child.style,
-                        parent,
-                        used,
-                    ),
+                    BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::TableCell => self
+                        .anonymous_item(child.id, child.node.style_id, child.style, parent, used),
                     _ => Err("anonymous".to_string()),
                 };
             };
@@ -988,29 +1007,6 @@ impl<'a> Sweep<'a, '_> {
             let style = self.styles.of(el).ok_or("unstyled")?;
             match child.node.kind {
                 BoxKind::Block | BoxKind::TableCell => {
-                    let mut used = used;
-                    // A cell takes the edges of its collapsed borders from the constraint space.
-                    if child.node.kind == BoxKind::TableCell {
-                        // In quirks mode the old engine drops the default margins of the first and
-                        // last child of a cell; the sweep's strut has no quirky part yet.
-                        if quirky_cell(self.doc, self.islands.layout.boxes, child.id) {
-                            return Err("quirky".to_string());
-                        }
-                        if let Some(b) = space.border_override {
-                            let basis = space.pct_inline.unwrap_or(0.0);
-                            let p = child
-                                .style
-                                .padding
-                                .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
-                            used.edge_left = b[3] + p[3];
-                            used.edge_top = b[0] + p[0];
-                            used.top_parts = (b[0], p[0]);
-                            used.edges_x = p[1] + p[3] + b[1] + b[3];
-                            used.edges_y = p[0] + p[2] + b[0] + b[2];
-                            used.has_top_edge = b[0] != 0.0 || p[0] != 0.0;
-                            used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
-                        }
-                    }
                     if child.node.kind == BoxKind::TableCell {
                         if let Some(line) = self.work.cell_lines.get(&child.id).copied() {
                             if let Some(record) = self.plain_cell(node, style, parent, used, line) {
@@ -1052,6 +1048,80 @@ impl<'a> Sweep<'a, '_> {
             };
         *self.records.stats.leaves.entry(reason).or_default() += 1;
         self.leaf(child, parent, space)
+    }
+
+    /// A cell takes the edges of its collapsed borders from the constraint space.
+    fn cell_edges(
+        &self,
+        child: Child<'_>,
+        mut used: Used,
+        space: &ConstraintSpace,
+    ) -> Result<Used, String> {
+        if child.node.kind != BoxKind::TableCell {
+            return Ok(used);
+        }
+        // In quirks mode the old engine drops the default margins of the first and last child of a
+        // cell; the sweep's strut has no quirky part yet.
+        if quirky_cell(self.doc, self.islands.layout.boxes, child.id) {
+            return Err("quirky".to_string());
+        }
+        if let Some(b) = space.border_override {
+            let basis = space.pct_inline.unwrap_or(0.0);
+            let p = child
+                .style
+                .padding
+                .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
+            used.edge_left = b[3] + p[3];
+            used.edge_top = b[0] + p[0];
+            used.top_parts = (b[0], p[0]);
+            used.edges_x = p[1] + p[3] + b[1] + b[3];
+            used.edges_y = p[0] + p[2] + b[0] + b[2];
+            used.has_top_edge = b[0] != 0.0 || p[0] != 0.0;
+            used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
+        }
+        Ok(used)
+    }
+
+    /// An anonymous item that holds block boxes: consecutive children of one element.
+    fn anonymous_blocks(
+        &mut self,
+        id: BoxId,
+        first: BoxId,
+        style: &BoxStyle,
+        parent: u32,
+        used: Used,
+    ) -> Result<u32, String> {
+        let boxes = self.islands.layout.boxes;
+        let refused = || "anonymous".to_string();
+        let first = boxes
+            .get(first)
+            .and_then(|b| b.node_id)
+            .ok_or_else(refused)?;
+        let parent_of = |node| self.doc.links(node).and_then(|links| links.parent);
+        let container = parent_of(first).ok_or_else(refused)?;
+        let mut last = first;
+        for child in boxes.children(id) {
+            let node = boxes
+                .get(child)
+                .and_then(|b| b.node_id)
+                .ok_or_else(refused)?;
+            if self.doc.element(node).is_none() || parent_of(node) != Some(container) {
+                return Err(refused());
+            }
+            last = node;
+        }
+        let base = self
+            .doc
+            .element(container)
+            .and_then(|el| self.styles.of(el))
+            .ok_or_else(refused)?;
+        if self.styles.get(base).flat || super::flat::is_closed(self.doc, container) {
+            return Err(refused());
+        }
+        let key = boxes.get(id).ok_or_else(refused)?.style_id;
+        let style = self.styles.anonymous(base, key, style);
+        let stop = self.after(container, last, false);
+        self.nested_children(container, style, parent, used, Some((first, stop)))
     }
 
     fn plain_cell(
@@ -1128,6 +1198,13 @@ impl<'a> Sweep<'a, '_> {
         used: Used,
     ) -> Result<u32, String> {
         let boxes = self.islands.layout.boxes;
+        let block = boxes
+            .children(id)
+            .next()
+            .filter(|&child| boxes.get(child).is_some_and(|b| b.kind != BoxKind::Text));
+        if let Some(block) = block {
+            return self.anonymous_blocks(id, block, style, parent, used);
+        }
         let (mut first, mut last) = (None, None);
         for child in boxes.children(id) {
             let node = boxes.get(child).ok_or("anonymous")?;
