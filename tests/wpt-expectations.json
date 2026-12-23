@@ -8,7 +8,7 @@
     "reason": null
   },
   "/FileAPI/blob/Blob-constructor.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/blob/Blob-newobject.any.html": {
@@ -20,7 +20,7 @@
     "reason": null
   },
   "/FileAPI/blob/Blob-slice.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/blob/Blob-stream.any.html": {
@@ -28,11 +28,11 @@
     "reason": null
   },
   "/FileAPI/blob/Blob-text.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/file/File-constructor.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/file/send-file-formdata-controls.any.html": {
@@ -60,7 +60,7 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/Determining-Encoding.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/FileReader-event-handler-attributes.any.html": {
@@ -68,7 +68,7 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/FileReader-multiple-reads.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_abort.any.html": {
@@ -80,7 +80,7 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_events.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readAsArrayBuffer.any.html": {
@@ -108,7 +108,7 @@
     "reason": "12/12: per-instance EventTarget listeners fixed the loadstart subtests; load firing a task after progress fixed the progress ones (result still null when a progress reaction runs)."
   },
   "/FileAPI/unicode.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/url/url-format.any.html": {
@@ -120,8 +120,8 @@
     "reason": null
   },
   "/FileAPI/url/url-with-xhr.any.html": {
-    "expected": "FAIL",
-    "reason": "doom-on-kitesurf fetch-backed XHR: send() performs a real fetch so the harness completes (was TIMEOUT). Remaining failures are deeper semantics (responseType document parsing / blob-XHR detail)."
+    "expected": "PASS",
+    "reason": null
   },
   "/WebCryptoAPI/algorithm-discards-context.https.window.html": {
     "expected": "TIMEOUT",
@@ -39645,7 +39645,7 @@
     "reason": null
   },
   "/FileAPI/blob/Blob-constructor.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/blob/Blob-newobject.any.worker.html": {
@@ -39657,7 +39657,7 @@
     "reason": null
   },
   "/FileAPI/blob/Blob-slice.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/blob/Blob-stream.any.worker.html": {
@@ -39665,11 +39665,11 @@
     "reason": null
   },
   "/FileAPI/blob/Blob-text.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/file/File-constructor.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/file/send-file-formdata-controls.any.worker.html": {
@@ -39688,7 +39688,7 @@
     "reason": null
   },
   "/FileAPI/fileReader.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/idlharness.any.worker.html": {
@@ -39696,59 +39696,59 @@
     "reason": null
   },
   "/FileAPI/reading-data-section/Determining-Encoding.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/FileReader-event-handler-attributes.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/FileReader-multiple-reads.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_abort.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_error.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_events.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readAsArrayBuffer.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readAsBinaryString.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readAsDataURL.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readAsText.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_readystate.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/reading-data-section/filereader_result.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/unicode.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/url/url-format.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/IndexedDB/idlharness.any.worker.html": {
@@ -41140,7 +41140,7 @@
     "reason": null
   },
   "/fetch/range/blob.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/range/data.any.worker.html": {
@@ -41174,7 +41174,7 @@
     "reason": null
   },
   "/html/dom/self-origin.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/infrastructure/safe-passing-of-structured-data/messagechannel.any.worker.html": {
@@ -42225,7 +42225,7 @@
     "reason": null
   },
   "/webmessaging/Channel_postMessage_Blob.any.worker.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webmessaging/Channel_postMessage_DataCloneErr.any.worker.html": {
