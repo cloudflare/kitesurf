@@ -288,7 +288,7 @@ fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
     if inline < count
         && vm
             .heap
-            .reserve_outside(dest, usize::from(count - inline))
+            .reserve_outside_exact(dest, usize::from(count - inline))
             .is_none()
     {
         return false;

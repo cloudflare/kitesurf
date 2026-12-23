@@ -199,12 +199,14 @@ pub(crate) fn write_own_slot(
     };
     let room = vm.heap.outside_room(id);
     if usize::from(index) >= room {
-        let expected = match room {
-            0 => super::call::instance::outgrown(vm, id, offset + 1),
-            _ => offset + 1,
-        };
+        let (expected, exact) = super::call::instance::outgrown(vm, id, offset + 1);
         let count = usize::from(expected - inline_cap);
-        if vm.heap.reserve_outside(id, count).is_none() {
+        let reserved = if exact {
+            vm.heap.reserve_outside_exact(id, count)
+        } else {
+            vm.heap.reserve_outside(id, count)
+        };
+        if reserved.is_none() {
             return Err(type_error("invalid property overflow buffer"));
         }
     }
