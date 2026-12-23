@@ -4250,7 +4250,7 @@ pub fn used_font_size(computed: f32) -> f32 {
     (computed * 100.0 + SLACK).floor() / 100.0
 }
 
-map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some(font_size * number.0), LineHeight::Length(length) => Some(length.px()));
+map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some((font_size * 64.0).round() / 64.0 * number.0), LineHeight::Length(length) => Some(length.px()));
 map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start => TextAlign::Start, StyloTextAlign::End => TextAlign::End, StyloTextAlign::Left | StyloTextAlign::MozLeft => TextAlign::Left, StyloTextAlign::Right | StyloTextAlign::MozRight => TextAlign::Right, StyloTextAlign::Center | StyloTextAlign::MozCenter => TextAlign::Center, StyloTextAlign::Justify => TextAlign::Justify);
 map_fn!(text_wrap_style(value: StyloTextWrapStyle) -> TextWrapStyle; StyloTextWrapStyle::Balance => TextWrapStyle::Balance, StyloTextWrapStyle::Pretty => TextWrapStyle::Pretty, _ => TextWrapStyle::Auto);
 map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);

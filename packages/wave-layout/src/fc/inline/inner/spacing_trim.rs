@@ -256,7 +256,7 @@ fn punct_class(ch: char) -> Option<Punct> {
         '\u{FF08}' | '\u{3008}' | '\u{300A}' | '\u{300C}' | '\u{300E}' | '\u{3010}'
         | '\u{3014}' | '\u{3016}' | '\u{3018}' | '\u{301A}' | '\u{301D}' | '\u{FF3B}'
         | '\u{FF5B}' | '\u{FF5F}' => Some(Punct::Op),
-        '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{3000}' => Some(Punct::Middle),
+        '\u{B7}' | '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}' | '\u{3000}' => Some(Punct::Middle),
         '\u{2018}' | '\u{201C}' => Some(Punct::OpenQuote),
         '\u{2019}' | '\u{201D}' => Some(Punct::CloseQuote),
         _ => None,

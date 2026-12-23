@@ -43,12 +43,14 @@ enum Edge {
     Middle(f32),
 }
 
-/// A box that is aligned by an edge, with everything in it that is aligned to its baseline. All of
-/// that moves as one, so the edge is that of the box in it which reaches farthest.
+/// A box that is aligned by an edge or by its middle, with everything in it that is aligned to its
+/// baseline. All of that moves as one, so the edge is that of the box in it which reaches farthest.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AlignGroup {
     edge: Edge,
     parent: BaselineShift,
+    /// What an inline box takes on each line it is on in standards mode, whatever is in it.
+    strut: Option<(f32, f32)>,
     /// The closest group around it that is at an edge of the line, or 0. To the groups in it that
     /// are at such an edge as well, that group is the line.
     line: u32,
@@ -72,6 +74,8 @@ pub(super) struct Alignment {
     placed: Vec<Placed>,
     used: Vec<u32>,
     line: Option<(f32, f32)>,
+    /// Whether inline boxes have a strut on the current line, as the line itself does.
+    has_struts: bool,
 }
 
 impl Alignment {
@@ -105,20 +109,25 @@ impl Alignment {
             VerticalAlign::Middle => Edge::Middle(parent().x_height),
             _ => return base.child(valign, extents, parent),
         };
-        self.open(edge, base)
+        self.open(edge, base, Some((extents.over, extents.under)))
     }
 
     /// The shift of a box without any content that is aligned on its own. Its size is not known
     /// yet, so one that needs no other box for its place gets that place from `BaselineShift`.
     pub fn atomic(&mut self, base: BaselineShift, valign: VerticalAlign) -> BaselineShift {
         match valign {
-            VerticalAlign::Top => self.open(Edge::Top, base),
-            VerticalAlign::Bottom => self.open(Edge::Bottom, base),
+            VerticalAlign::Top => self.open(Edge::Top, base, None),
+            VerticalAlign::Bottom => self.open(Edge::Bottom, base, None),
             _ => base,
         }
     }
 
-    fn open(&mut self, edge: Edge, parent: BaselineShift) -> BaselineShift {
+    fn open(
+        &mut self,
+        edge: Edge,
+        parent: BaselineShift,
+        strut: Option<(f32, f32)>,
+    ) -> BaselineShift {
         let line = parent.index().map_or(0, |index| {
             let around = self.groups[index];
             if around.edge.is_of_line() {
@@ -127,7 +136,12 @@ impl Alignment {
                 around.line
             }
         });
-        self.groups.push(AlignGroup { edge, parent, line });
+        self.groups.push(AlignGroup {
+            edge,
+            parent,
+            strut,
+            line,
+        });
         BaselineShift {
             shift: 0.0,
             group: u32::try_from(self.groups.len()).unwrap_or(0),
@@ -137,6 +151,7 @@ impl Alignment {
     /// Start a line whose own box has the extents `strut`.
     pub fn start_line(&mut self, strut: Option<(f32, f32)>) {
         self.line = strut;
+        self.has_struts = strut.is_some();
         self.placed.resize(self.groups.len(), Placed::default());
         for id in self.used.drain(..) {
             self.placed[id as usize] = Placed::default();
@@ -159,6 +174,9 @@ impl Alignment {
         while let Some(index) = next.filter(|&index| !self.placed[index].is_used) {
             self.placed[index].is_used = true;
             self.used.push(index as u32);
+            if let Some(strut) = self.groups[index].strut.filter(|_| self.has_struts) {
+                grow(&mut self.placed[index].extents, strut);
+            }
             next = self.groups[index].around().index();
         }
     }
@@ -220,8 +238,20 @@ impl Alignment {
 
     /// The offset from the baseline of the line that was placed last.
     pub fn resolve(&self, base: BaselineShift) -> f32 {
-        let group = base.index().and_then(|index| self.placed.get(index));
-        group.map_or(0.0, |group| group.offset) + base.shift
+        let Some(index) = base.index() else {
+            return base.shift;
+        };
+        let placed = self.placed.get(index).copied().unwrap_or_default();
+        let offset = match self.groups.get(index) {
+            // In quirks mode a box without anything in it has no height.
+            Some(AlignGroup {
+                edge: Edge::Middle(x_height),
+                parent,
+                ..
+            }) if !placed.is_used => self.resolve(*parent) - x_height * 0.5,
+            _ => placed.offset,
+        };
+        offset + base.shift
     }
 }
 

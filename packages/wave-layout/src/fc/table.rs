@@ -411,11 +411,22 @@ impl Collapsed {
 struct CellPlan {
     cell: Cell,
     natural: f32,
+    /// The natural height without the height that the cell has itself.
+    content: f32,
+    line: Option<f32>,
     padding: E4,
     border: E4,
     width: f32,
     force_content: bool,
     frag: Option<FragmentId>,
+}
+impl CellPlan {
+    /// The first baseline, or the end of the content without one. An empty cell has none.
+    fn baseline(&self) -> Option<f32> {
+        let end = self.padding[2] + self.border[2];
+        let edges = self.padding[0] + self.border[0] + end;
+        self.line.or_else(|| (self.content > edges + 1e-4).then_some(self.content - end))
+    }
 }
 #[derive(Clone, Copy)]
 struct CapPlan {
@@ -675,13 +686,15 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             child
         }
     }
-    fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool, has_table_height: bool) -> f32 {
+    /// The height of a cell, the height of its content with its edges, and its first baseline.
+    fn probe_leaf(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool, has_table_height: bool) -> (f32, f32, Option<f32>) {
         let mut child = self.leaf_space(id, width, p, b, force_content);
         child.abs_block_y = abs_y;
         child.empties_scrollers = has_table_height;
         let style = style_of(self.boxes, id).filter(|s| !s.writing_mode.is_vertical());
         let Some((style, own)) = style.and_then(|s| Some((s, specified_px(s.height)?.max(0.0)))) else {
-            return self.ctx.probe(id, &child).size.height;
+            let probed = self.ctx.probe(id, &child);
+            return (probed.size.height, probed.size.height, probed.first_baseline);
         };
         // Percentages in the cell wait for its used height. Only images refer to its own one.
         let inset = p[0] + p[2] + b[0] + b[2];
@@ -689,10 +702,33 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             BoxSizing::BorderBox => own.max(inset),
             BoxSizing::ContentBox => own + inset,
         };
-        child.grown_box = Some(id);
+        child.content_sized = Some(id);
         child.replaced_block = Some(own - inset);
         child.empties_scrollers = true;
-        self.ctx.probe(id, &child).size.height.max(own)
+        let probed = self.ctx.probe(id, &child);
+        (probed.size.height.max(own), probed.size.height, probed.first_baseline)
+    }
+    /// Make each row high enough for its cells once their baselines are at the same height. A cell
+    /// over several rows moves the others down, but what it has below its baseline is not all here.
+    fn fit_baselines(&mut self, st: &Structure, laid: &mut [CellPlan], row_cells: &[Vec<usize>], rows: &mut [f32]) {
+        let boxes = self.boxes;
+        if self.table_mode.is_vertical() { return; }
+        for (cells, height) in row_cells.iter().zip(rows) {
+            if cells.len() < 2 { continue; }
+            let is_aligned = |plan: &CellPlan| cell_visible(st, &plan.cell)
+                && style_of(boxes, plan.cell.box_id).is_some_and(|s| baseline_aligned(s.vertical_align) && !s.writing_mode.is_vertical());
+            let mut top = 0.0f32;
+            for &idx in cells {
+                if !is_aligned(&laid[idx]) { continue; }
+                top = top.max(laid[idx].baseline().unwrap_or(0.0));
+            }
+            for &idx in cells {
+                if laid[idx].cell.row_span != 1 || !is_aligned(&laid[idx]) { continue; }
+                let Some(baseline) = laid[idx].baseline() else { continue };
+                if top + laid[idx].content - baseline <= *height + 1e-3 { continue; }
+                *height = height.max(top + laid[idx].content - baseline);
+            }
+        }
     }
     /// Whether an anonymous cell is laid out from a copy with the table's writing mode.
     fn needs_normalize(&self, cell_id: BoxId) -> bool {
@@ -840,7 +876,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             let p = padding_edges(style, self.percent_basis);
             let inline_style = if vertical { style.height } else { style.width };
             let force_content = !matches!(inline_style, LengthPctAuto::Px(_));
-            laid.push(CellPlan { cell: *cell, natural: 0.0, padding: p, border: b, width, force_content, frag: None });
+            laid.push(CellPlan { cell: *cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, force_content, frag: None });
         }
         laid
     }
@@ -919,7 +955,12 @@ pub(super) fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &Con
         !percent(style.width) && !percent(style.min_width) && !percent(style.max_width)
     };
     if inline_only && non_percent_inline_bounds {
-        return crate::fc::inline::measure_inline(ctx, box_id, space);
+        let style = boxes.style_by_id(node.style_id);
+        let width = if style.writing_mode.is_vertical() { style.height } else { style.width };
+        // A column is never narrower than its content, so a set width does not replace that size.
+        let mut content_space = space.clone();
+        content_space.ignore_preferred_inline |= matches!(width, LengthPctAuto::Px(_));
+        return crate::fc::inline::measure_inline(ctx, box_id, &content_space);
     }
     let (mut min, mut max, mut run_max, mut float_run) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for child in boxes.children(box_id) {
@@ -1449,19 +1490,22 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 continue;
             }
             let abs_y = space.abs_block_y + probe_y + oy;
-            let raw = if vertical {
+            let (raw, content, line) = if vertical {
                 let p = laid[idx].padding;
                 let b = laid[idx].border;
                 let content_h = (laid[idx].width - p[0] - p[2] - b[0] - b[2]).max(0.0);
                 let mut child = run.cell_space(cell.box_id, 0.0, content_h, true, false);
                 child.border_override = Some(laid[idx].border);
                 child.abs_block_y = abs_y;
-                run.probe_cell_width(cell.box_id, &child)
+                let width = run.probe_cell_width(cell.box_id, &child);
+                (width, width, None)
             } else {
-                run.probe_leaf_height(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content, !style.height.is_auto() && explicit_border_h.is_some())
+                run.probe_leaf(cell.box_id, laid[idx].width, laid[idx].padding, laid[idx].border, abs_y, laid[idx].force_content, !style.height.is_auto() && explicit_border_h.is_some())
             };
             let natural = raw.max(0.0);
             laid[idx].natural = natural;
+            laid[idx].content = content.max(0.0);
+            laid[idx].line = line;
             if cell.row_span == 1 { probe_heights[row_idx] = probe_heights[row_idx].max(natural); }
         }
         probe_y += probe_heights[row_idx] + sy;
@@ -1501,6 +1545,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         rows[cell.cell.row] = rows[cell.cell.row].max(border_box);
         row_definite[cell.cell.row] = true;
     }
+    run.fit_baselines(&st, &mut laid, &row_cells, &mut rows);
     for cell in laid.iter().filter(|c| c.cell.row_span > 1) {
         let (row, end) = (cell.cell.row, (cell.cell.row + cell.cell.row_span).min(rows.len()));
         if row >= end { continue; }
@@ -1713,15 +1758,16 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     claim_cell_oof(&mut run, cell.box_id, cell_oof_mark, frag, area, space);
                 }
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
-                if visible && baseline_aligned(va) {
-                    let content = cell_content_height(run.ctx, boxes, frag, laid[idx].natural - cell_pb, cell_mode);
+                let has_line = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).is_some();
+                // An empty cell has no baseline.
+                let is_empty = !has_line && laid[idx].content <= cell_pb + 1e-4;
+                if visible && baseline_aligned(va) && !is_empty {
                     let baseline = cell_baseline(
-                        run.ctx.fragments, frag, content + cell_pb, laid[idx].padding, laid[idx].border,
+                        run.ctx.fragments, frag, laid[idx].content, laid[idx].padding, laid[idx].border,
                         cell_mode, cell_dir,
                     );
                     row_baseline = row_baseline.max(baseline);
-                    let has_line = run.ctx.fragments.get(frag).and_then(|f| f.first_baseline()).is_some();
-                    has_baseline |= has_line || content > 1e-4;
+                    has_baseline = true;
                 }
                 run.ctx.fragments.append_child(row_frag.unwrap_or(grid_frag), frag);
                 if visible {
@@ -1748,7 +1794,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let va = style_of(boxes, cell.box_id).map_or(VerticalAlign::Baseline, |s| s.vertical_align);
                 let content = cell_content_height(run.ctx, boxes, frag, laid[idx].natural - cell_pb, cell_mode);
                 let baseline = cell_baseline(
-                    run.ctx.fragments, frag, content + cell_pb, laid[idx].padding, laid[idx].border,
+                    run.ctx.fragments, frag, laid[idx].content, laid[idx].padding, laid[idx].border,
                     cell_mode, cell_dir,
                 );
                 apply_cell_vertical_align(run.ctx, boxes, frag, va, cell_content_h, content, row_baseline, baseline, cell_mode);

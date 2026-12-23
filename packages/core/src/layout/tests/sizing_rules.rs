@@ -449,6 +449,61 @@ fn a_break_space_before_a_wbr_ends_the_line() {
 }
 
 #[test]
+fn a_space_and_a_wbr_at_the_end_of_a_box_do_not_start_a_line() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}div{width:100px}</style>\
+         <div id=a>aaaaaaaaaa<span style='padding:0 3px'> <wbr></span></div>\
+         <div id=b>aaaaaaaaaaaaaaaa<span> <wbr></span></div>\
+         <div id=c>aaaaaaaaaa<span> <wbr></span>b</div>",
+        "a: 0 0 100 20
+         b: 0 20 100 20
+         c: 0 40 100 40",
+    );
+}
+
+// Measured line counts. Ten characters fit in 96px.
+#[test]
+fn a_soft_hyphen_breaks_only_where_its_hyphen_fits() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}div{width:96px}</style>\
+         <div id=a>x aaaaaaaa&shy;bbb</div>\
+         <div id=b>aa&shy;aaaaaaaa&shy;bbb</div>\
+         <div id=c>x <u style='padding-left:4px'>aaaaaaa&shy;bbb</u></div>\
+         <div id=d>aaaaaaaaaa&shy;bbb</div>\
+         <div id=e>x aaaaaaa&shy;bbb</div>",
+        "a: 0 0 96 60
+         b: 0 60 96 60
+         c: 0 120 96 60
+         d: 0 180 96 40
+         e: 0 220 96 40",
+    );
+}
+
+#[test]
+fn the_min_content_size_has_room_for_a_hyphen() {
+    assert_boxes(
+        "<style>body{font:16px/20px monospace}div{width:min-content}</style>\
+         <div id=a>aaaa&shy;bb</div><div id=b>aaaa&shy;bbbbbb</div>",
+        "a: 0 0 48 40
+         b: 0 40 57.6 40",
+    );
+}
+
+// These are measured widths.
+#[test]
+fn a_cell_with_a_width_is_as_wide_as_the_box_in_it() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td{padding:0;width:9px}i{display:inline-block;height:20px}</style>\
+         <table><tr><td id=a><i style='width:20px'></i></table>\
+         <table><tr><td id=b><i style='width:20px;margin:0 5px'></i></table>\
+         <table><tr><td id=c><i style='width:5px'></i></table>",
+        "a: 0 0 20 20
+         b: 0 20 30 20
+         c: 0 40 9 20",
+    );
+}
+
+#[test]
 fn boxes_behind_an_ellipsis_keep_their_places() {
     let html = format!(
         "{WIDE}<style>div{{overflow:hidden;text-overflow:ellipsis}}</style>\
@@ -767,6 +822,85 @@ fn a_positioned_cell_places_its_out_of_flow_box_at_its_final_size() {
          a2: 1 111 10 10
          c3: 0 227 6 20
          a3: 1 236 10 10",
+    );
+}
+
+#[test]
+fn an_inline_box_is_aligned_with_all_that_is_in_it_and_its_strut() {
+    assert_boxes(
+        "<style>div{font-size:0;width:30px}u{display:inline-block;width:20px;height:40px}\
+         u.s{width:5px;height:10px}</style>\
+         <div id=a><span style='vertical-align:middle'><u id=a1></u></span><u id=a2 class=s></u>\
+         </div>\
+         <div id=b><span style='vertical-align:middle'><u id=b1></u><u id=b2></u></span>\
+         <u id=b3 class=s></u></div>\
+         <div id=c><span style='vertical-align:top'><u id=c1></u><u id=c2></u></span>\
+         <u id=c3 class=s></u></div>\
+         <div id=d><span style='vertical-align:text-top'><u id=d1></u><u id=d2></u></span>\
+         <u id=d3 class=s></u></div>",
+        "a: 0 0 30 50
+         a1: 0 0 20 40
+         a2: 20 15 5 10
+         b: 0 50 30 100
+         b1: 0 50 20 40
+         b2: 0 100 20 40
+         b3: 20 115 5 10
+         c: 0 150 30 100
+         c1: 0 150 20 40
+         c2: 0 200 20 40
+         c3: 20 200 5 10
+         d: 0 250 30 120
+         d1: 0 260 20 40
+         d2: 0 320 20 40
+         d3: 20 310 5 10",
+    );
+}
+
+#[test]
+fn an_inline_box_has_a_strut_in_quirks_mode_with_inline_padding_or_border() {
+    assert_page(
+        "<style>body{margin:0;font:0/20px sans-serif}span{line-height:40px}\
+         u{display:inline-block;width:5px;height:10px}</style>\
+         <div id=a><span></span><u id=a1></u></div>\
+         <div id=b><span style='padding-left:3px'></span><u id=b1></u></div>\
+         <div id=c><span style='border-right:3px solid'></span><u id=c1></u></div>\
+         <div id=d><span style='margin:0 3px'></span><u id=d1></u></div>\
+         <div id=e><span style='padding:3px 0'></span><u id=e1></u></div>",
+        "a: 0 0 800 10
+         a1: 0 0 5 10
+         b: 0 10 800 40
+         b1: 3 20 5 10
+         c: 0 50 800 40
+         c1: 3 60 5 10
+         d: 0 90 800 10
+         d1: 6 90 5 10
+         e: 0 100 800 10
+         e1: 0 100 5 10",
+    );
+}
+
+#[test]
+fn checkboxes_have_no_padding_border_or_natural_size_of_their_own() {
+    assert_boxes(
+        "<style>div{display:flex;align-items:start;margin-bottom:2px}input{margin:0}\
+         .n{appearance:none}</style>\
+         <div><input id=a type=checkbox style='border:3px solid'>\
+         <input id=b type=radio style='padding:4px;border:3px solid;box-sizing:content-box'>\
+         <input id=c type=checkbox style='width:20px;height:20px;border:3px solid;padding:4px;\
+         box-sizing:content-box'></div>\
+         <div><input id=d class=n type=checkbox>\
+         <input id=e class=n type=radio style='padding:4px;border:3px solid'>\
+         <input id=f class=n type=checkbox style='width:20px;border:1px solid'>\
+         <input id=g class=n type=checkbox style='width:20px;height:20px;border:3px solid'></div>\
+         <div><input id=h type=range style='border:3px solid;padding:4px'></div>",
+        "a: 0 0 13 13
+         b: 13 0 13 13
+         c: 26 0 20 20
+         d: 0 22 0 0
+         e: 0 22 14 14
+         f: 14 22 20 2
+         g: 34 22 20 20
+         h: 0 44 143 30",
     );
 }
 

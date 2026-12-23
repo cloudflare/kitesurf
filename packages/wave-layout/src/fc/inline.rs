@@ -299,6 +299,12 @@ pub(super) struct Edge {
 impl Edge {
     #[inline]
     fn is_line_left(self) -> bool { self.start != self.rtl }
+    /// Whether the line is as high as the strut of this box. In standards mode an inline box has a
+    /// strut even when only its children have text, in quirks mode it needs a border or padding.
+    #[inline]
+    fn has_strut(self, quirks: bool) -> bool {
+        if quirks { (self.width - self.margin).abs() > FIT_SLACK } else { self.start }
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) struct RawText { pub(super) node_id: Option<NodeId>, pub(super) start: u32, pub(super) len: u32, pub(super) style_id: StyleId, pub(super) is_ascii: bool, pub(super) offset_x: f32, pub(super) offset_y: f32, pub(super) span_owner: Option<NodeId>, pub(super) base: BaselineShift, pub(super) first_line: Option<BoxId>, pub(super) symbol_marker: bool }
@@ -3810,7 +3816,8 @@ fn measure_items(items: &[Item], pool: &[Part], floats: &[IntrinsicSizes], break
             }
         }
         if (item.break_after(wrap) && !meets_ruby_edge(items, pool, index)) || item.mandatory() {
-            min = min.max((segment + (if first { indent } else { 0.0 }) - trailing - kept + clone_end.get(index + 1).copied().unwrap_or(0.0)).max(0.0));
+            let hyphen = item.hyphen_width(line, pool);
+            min = min.max((segment + hyphen + (if first { indent } else { 0.0 }) - trailing - kept + clone_end.get(index + 1).copied().unwrap_or(0.0)).max(0.0));
             (segment, kept) = (clone_start.get(index + 1).copied().unwrap_or(0.0), 0.0);
             if item.mandatory() {
                 max = max.max((line - trailing).max(0.0) + float_run);
@@ -4016,6 +4023,16 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
     let PlanInput { items, parts_pool, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends } = input;
     plans.clear();
     let (clone_start, clone_end) = clone_edge_widths(items);
+    // From here on there are only the ends of boxes, floats and chances to break.
+    let closing_start = items
+        .iter()
+        .rposition(|item| {
+            !matches!(item, Item::Edge(edge) if !edge.start)
+                && !matches!(item, Item::Float(_))
+                && !item.is_bidi_marker(parts_pool)
+                && !item.is_break_chance()
+        })
+        .map_or(0, |at| at + 1);
     let is_break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
     // The gap under the last line and the end of that line without the annotations under it.
     let (mut previous_gap, mut previous_end) = (0.0f32, 0.0f32);
@@ -4178,14 +4195,17 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                     last_space_nonhang = Some(stays).filter(|_| last_space_starts).unwrap_or(0.0);
                 }
                 // After the last space only end edges may follow, and none of them starts a line.
-                let last = after_end_edges(items, parts_pool, index + 1).0;
-                let closes = tail > 0.0 && last > index + 1 && last == items.len();
+                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
                 if !is_empty && !(item.trailing() > 0.0 && item.trailing() >= width) {
                     (content_break, has_opened) = (last_break, false);
                 }
                 // An out-of-flow box leaves the break before it where it is.
                 if !matches!(item, Item::Oof(..) | Item::OofBlock(..)) {
-                    prev_break_after = item.break_after(wrap) && !closes;
+                    // A soft hyphen without room for its hyphen is only used when nothing else is.
+                    let lacks_room = last_break.is_some()
+                        && item.is_conditional_hyphen()
+                        && used + item.hyphen_width(first_indent + used, parts_pool) > band_width - first_indent + FIT_SLACK;
+                    prev_break_after = item.break_after(wrap) && !closes && !lacks_room;
                     prev_is_cut = item.is_cut();
                     let blank = item.trailing() > 0.0 && item.trailing() >= width;
                     after_box = matches!(item, Item::Atomic(_)) || (after_box && blank);
@@ -5788,8 +5808,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
                 let (over, under) = atom.ruby.map_or_else(|| atom.over_under(style.writing_mode), |ruby| ruby.line);
                 alignment.add(atom.shift(style.writing_mode), over, under);
             }
-            // In standards mode an inline box has a strut, even when only its children have text.
-            Item::Edge(edge) if edge.start && !quirks => alignment.add(edge.base, edge.extents.over, edge.extents.under),
+            Item::Edge(edge) if edge.has_strut(quirks) => alignment.add(edge.base, edge.extents.over, edge.extents.under),
             _ => {}
         }
     }
