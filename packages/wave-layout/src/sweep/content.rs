@@ -352,6 +352,11 @@ impl Sweep<'_, '_> {
         let placed_early = (run.pieces.is_empty()
             && floats_end.is_some_and(|end| provisional < end))
         .then(|| self.place_lines(index));
+        let layout_origin = if is_all {
+            (edge_left, edge_top + placed_early.unwrap_or(0.0))
+        } else {
+            (0.0, 0.0)
+        };
         self.nodes.clear();
         let mut next = run.first.or(first);
         while let Some(node) = next.filter(|_| next != run.next) {
@@ -396,7 +401,7 @@ impl Sweep<'_, '_> {
                     Some((floats.space_mut(), inline_origin, block_origin)),
                     (!atomics.is_empty()).then(|| AtomicLayout {
                         specs: &specs,
-                        origin: (0.0, 0.0),
+                        origin: layout_origin,
                         border_inline,
                         positions: &mut positions,
                         block_basis,
@@ -413,7 +418,7 @@ impl Sweep<'_, '_> {
                     None,
                     (!atomics.is_empty()).then(|| AtomicLayout {
                         specs: &specs,
-                        origin: (0.0, 0.0),
+                        origin: layout_origin,
                         border_inline,
                         positions: &mut positions,
                         block_basis,
@@ -444,19 +449,17 @@ impl Sweep<'_, '_> {
         }
         if lines.height <= 0.0 {
             if !positions.is_empty() {
-                self.place_atomics(
-                    atomics,
-                    &positions,
-                    edge_left,
-                    edge_top + placed_early.unwrap_or(0.0),
-                );
+                let top = edge_top + placed_early.unwrap_or(0.0);
+                let (left, top) = if is_all { (0.0, 0.0) } else { (edge_left, top) };
+                self.place_atomics(atomics, &positions, left, top);
             }
             return true;
         }
         let placed = placed_early.unwrap_or_else(|| self.place_lines(index));
         let y = edge_top + placed;
         if !positions.is_empty() {
-            self.place_atomics(atomics, &positions, edge_left, y);
+            let (left, top) = if is_all { (0.0, 0.0) } else { (edge_left, y) };
+            self.place_atomics(atomics, &positions, left, top);
         }
         let frame = &mut self.state.frames[index];
         // The old engine puts the lines between two blocks into a block of their own.
