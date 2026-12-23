@@ -336,7 +336,9 @@ fn key_if_present(
     let atom = ops::string_to_atom(vm, text);
     let present = match id.and_then(|id| plain_object::read(vm, id, atom)) {
         Some(found) => found.is_some(),
-        None => property_cold::has_property_full(vm, host, target, atom)?,
+        None => vm.with_root(Value::from_string(text), |vm| {
+            property_cold::has_property_full(vm, &mut *host, target, atom)
+        })?,
     };
     Ok(key.filter(|_| present))
 }

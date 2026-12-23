@@ -261,11 +261,11 @@ fn s_locale_compare(
             "String method called on null or undefined",
         ));
     }
-    let left = to_str(vm, host, this)?;
-    let right = to_str(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
+        let left = to_str(vm, host, this)?;
         let left_value = Value::from_string(left);
         vm.root_temp(left_value);
+        let right = to_str(vm, host, arg(args, 0))?;
         let right_value = Value::from_string(right);
         vm.root_temp(right_value);
         let locales = arg(args, 1);

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::this_string_id;
+use super::{this_string_id, with_string};
 use crate::builtins::annex_b_string as ab;
 use crate::builtins::{R, arg, global_fn, method, to_str};
 use crate::builtins::uri;
@@ -29,12 +29,13 @@ fn attr(
     args: &[Value],
     wrap: fn(&[u16], &[u16]) -> Vec<u16>,
 ) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    let attribute_id = to_str(vm, host, arg(args, 0))?;
-    let content = vm.heap.strings.code_units(id);
-    let attribute = vm.heap.strings.code_units(attribute_id);
-    let units = wrap(&content, &attribute);
-    Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
+    with_string(vm, host, this, true, |vm, host, id| {
+        let attribute_id = to_str(vm, host, arg(args, 0))?;
+        let content = vm.heap.strings.code_units(id);
+        let attribute = vm.heap.strings.code_units(attribute_id);
+        let units = wrap(&content, &attribute);
+        Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
+    })
 }
 
 fn g_escape(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _t: Value, args: &[Value]) -> R<Value> {

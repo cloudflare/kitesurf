@@ -29,6 +29,8 @@ mod part_tests;
 mod sweep;
 mod weak;
 #[cfg(test)]
+mod unrooted_string_tests;
+#[cfg(test)]
 mod unrooted_tests;
 #[cfg(test)]
 mod unrooted_key_tests;
