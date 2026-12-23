@@ -28,7 +28,7 @@ import type { ListenerCallback, TargetListenerStore } from "../state.js";
 import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, hasParsedHandle, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";
-import { ksSpan, safeEventType } from "../otel.js";
+import { isKsOtelArmed, ksSpan, safeEventType } from "../otel.js";
 import {
   KsErrorEvent,
   type KsEvent,
@@ -806,15 +806,11 @@ export function dispatchOnKey(
   targetKey: EventTargetKey | (() => EventTargetKey),
   event: unknown,
 ): boolean {
-  return dispatchLocked(
-    event,
-    false,
-    typeof targetKey === "function" ? targetKey : () => targetKey,
-  );
+  return dispatchLocked(event, false, targetKey);
 }
 
 export function dispatchTrustedOnKey(targetKey: EventTargetKey, event: unknown): boolean {
-  return dispatchLocked(event, true, () => targetKey);
+  return dispatchLocked(event, true, targetKey);
 }
 
 /**
@@ -859,7 +855,7 @@ function snapshotDispatchMetadata(state: EventState): DispatchMetadata {
 function dispatchLocked(
   event: unknown,
   trusted: boolean,
-  resolveTargetKey: () => EventTargetKey,
+  resolveTargetKey: EventTargetKey | (() => EventTargetKey),
 ): boolean {
   assertEvent(event);
   const state = eventState(event);
@@ -888,7 +884,7 @@ function dispatchLocked(
     if (!state.initialized) {
       throw new DOMException("Event is uninitialized", "InvalidStateError");
     }
-    targetKey = resolveTargetKey();
+    targetKey = typeof resolveTargetKey === "function" ? resolveTargetKey() : resolveTargetKey;
     const metadata = snapshotDispatchMetadata(state);
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
@@ -910,6 +906,9 @@ function dispatchLocked(
     clearTargets = isShadowNodeKey(finalTargetKey) || isShadowNodeKey(finalRelatedKey);
     finalTarget = targetForKey(finalTargetKey);
     finalRelated = finalRelatedKey !== null ? targetForKey(finalRelatedKey) : null;
+    if (!isKsOtelArmed()) {
+      return dispatchOnKeyInnerUnsafe(key, event, state, metadata, origRelatedId, path);
+    }
     return ksSpan("dom.dispatchEvent", { event_type: safeEventType(metadata.type) }, () =>
       dispatchOnKeyInnerUnsafe(key, event, state, metadata, origRelatedId, path),
     );

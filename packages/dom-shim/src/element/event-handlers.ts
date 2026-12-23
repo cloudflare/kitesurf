@@ -4,7 +4,8 @@
 
 // Installs IDL event-handler properties and connects content attributes to listeners.
 
-import { documentImpl as document, ksGlobal, ksGlobalByKey } from "../state.js";
+import { documentImpl as document, ksGlobal, ksGlobalByKey, windowProxy } from "../state.js";
+import { ELEMENT_NODE } from "../constants.js";
 import {
   ALL_EVENT_HANDLERS,
   WINDOW_EVENT_HANDLERS,
@@ -91,8 +92,9 @@ function isObjectLike(value: unknown): value is object {
 function isContentAttrTarget(value: unknown): value is ContentAttrTarget {
   return (
     isObjectLike(value) &&
-    typeof Reflect.get(value, "getAttribute") === "function" &&
-    typeof Reflect.get(value, "_id") === "number"
+    Reflect.get(value, "nodeType") === ELEMENT_NODE &&
+    typeof Reflect.get(value, "_id") === "number" &&
+    typeof Reflect.get(value, "getAttribute") === "function"
   );
 }
 
@@ -111,9 +113,13 @@ setContentAttrHydrator((rawTarget: unknown, type: string) => {
   const propName = "on" + type;
   if (!idlEventHandlerNameSet.has(propName)) return;
   let target = rawTarget;
-  if (
+  if (rawTarget === windowProxy) {
+    if (!windowForwardedEventNames.has(propName)) return;
+    if (!document || !document.body) return;
+    target = document.body;
+  } else if (
     isObjectLike(target) &&
-    typeof Reflect.get(target, "getAttribute") !== "function" &&
+    Reflect.get(target, "nodeType") !== ELEMENT_NODE &&
     windowForwardedEventNames.has(propName)
   ) {
     try {
