@@ -151,9 +151,12 @@ it("prototype members win over same-named attributes and detached methods fail s
   expect(map.getNamedItem("toString")?.value).toBe("z");
   const proto = Object.getPrototypeOf(map);
   const attr = liveDocument().createAttribute("x");
-  expect(() => proto.setNamedItem(attr)).toThrow(/InvalidStateError/);
-  expect(Reflect.apply(Reflect.get(proto, "item"), proto, [0])).toBeNull();
-  expect(Reflect.get(proto, "length")).toBe(0);
+  expect(() => proto.setNamedItem(attr)).toThrow(TypeError);
+  expect(() => proto.getNamedItem("x")).toThrow(TypeError);
+  expect(() => Reflect.apply(Reflect.get(proto, "item"), proto, [0])).toThrow(TypeError);
+  expect(() => Reflect.get(proto, "length")).toThrow(TypeError);
+  expect(() => Reflect.apply(Reflect.get(proto, "setNamedItem"), {}, [attr])).toThrow(TypeError);
+  expect(() => Reflect.get(Object.create(map), "length")).toThrow(TypeError);
 });
 
 it("getNamedItem and removeNamedItem fold HTML attribute names", () => {
