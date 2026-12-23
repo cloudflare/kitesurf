@@ -13,6 +13,11 @@ use crate::value::{StringId, Value};
 use crate::vm::Vm;
 use crate::vm::ops::string_compare_work;
 
+mod search;
+pub(crate) use search::{
+    DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
+};
+
 /// Comparison mode for [`index_of_dense`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IndexEqMode {
@@ -150,45 +155,7 @@ pub fn index_of_dense(
     from: u32,
     mode: IndexEqMode,
 ) -> Option<u32> {
-    let start = from as usize;
-    match elements {
-        ElementsKind::Empty => None,
-        ElementsKind::PackedI32(data) => {
-            let number = target.as_f64()?;
-            if number.is_nan() {
-                return None;
-            }
-            data.iter()
-                .enumerate()
-                .skip(start)
-                .find(|(_, item)| f64::from(**item) == number)
-                .map(|(index, _)| index as u32)
-        }
-        ElementsKind::PackedF64(data) => {
-            let number = target.as_f64()?;
-            if mode == IndexEqMode::StrictEq && number.is_nan() {
-                return None;
-            }
-            data.iter()
-                .enumerate()
-                .skip(start)
-                .find(|(_, item)| {
-                    if number.is_nan() {
-                        item.is_nan()
-                    } else {
-                        **item == number
-                    }
-                })
-                .map(|(index, _)| index as u32)
-        }
-        ElementsKind::PackedValues(data) => data
-            .iter()
-            .enumerate()
-            .skip(start)
-            .find(|(_, item)| !item.is_empty() && values_equal(**item, target, mode))
-            .map(|(index, _)| index as u32),
-        ElementsKind::Sparse(_) => None,
-    }
+    search::index_of_dense_pure(elements, target, from, mode)
 }
 
 /// Appends dense values, preserving or widening storage; returns the new length.
@@ -573,19 +540,7 @@ fn i32_of_lex_key(key: u64) -> i32 {
     value as i32
 }
 
-fn values_equal(left: Value, right: Value, mode: IndexEqMode) -> bool {
-    if mode == IndexEqMode::SameValueZero {
-        return Value::same_value_zero(left, right);
-    }
-    if Value::both_number(left, right) {
-        let a = left.as_f64().unwrap_or(f64::NAN);
-        let b = right.as_f64().unwrap_or(f64::NAN);
-        return !a.is_nan() && !b.is_nan() && a == b;
-    }
-    left == right
-}
-
-pub(crate) fn hole_to_undefined(value: Value) -> Value {
+fn hole_to_undefined(value: Value) -> Value {
     if value.is_empty() {
         Value::UNDEFINED
     } else {
