@@ -139,7 +139,7 @@ impl Sizes for Answers<'_, '_, '_> {
 
     fn at(&mut self, inline: f32, block: Option<f32>) -> PhysicalSize {
         let used = used_for(self.style, self.cb, inline, block);
-        let start = mark(&self.sweep.records);
+        let start = mark(self.sweep.records);
         let (trial, incomplete) = (self.sweep.work.trial, self.sweep.work.incomplete);
         self.sweep.work.trial = true;
         self.sweep.work.incomplete = false;
@@ -163,12 +163,12 @@ impl Sizes for Answers<'_, '_, '_> {
                 })
                 .unwrap_or_default();
             let has_lines = self.sweep.records.paragraphs.len() > start.paragraph;
-            rollback(&mut self.sweep.records, start);
+            rollback(self.sweep.records, start);
             if !has_lines {
                 return size;
             }
         } else {
-            rollback(&mut self.sweep.records, start);
+            rollback(self.sweep.records, start);
         }
         let space = positioned_space(self.cb, self.style, inline, block);
         let Some(id) = self.sweep.islands.layout.box_id(self.node) else {
@@ -591,18 +591,12 @@ impl Sweep<'_, '_> {
             Ok(output) => {
                 let x = cb.x + output.rect.x;
                 let y = cb.y + output.rect.y;
-                let size = PhysicalSize {
-                    width: output.rect.width,
-                    height: output.rect.height,
-                };
                 if is_replaced {
-                    self.push_replaced_positioned(
-                        cb_record, node, style_id, &style, cb, output, x, y,
-                    );
+                    self.push_replaced_positioned(cb_record, node, style_id, &style, cb, output);
                     return;
                 }
                 let used = used_for(&style, cb, output.inline, output.block);
-                let start = mark(&self.records);
+                let start = mark(self.records);
                 let result = if self.depth >= 63 {
                     Err("depth".to_string())
                 } else {
@@ -619,21 +613,17 @@ impl Sweep<'_, '_> {
                         }
                     }
                     Ok(_) => {
-                        rollback(&mut self.records, start);
+                        rollback(self.records, start);
                         self.records
                             .stats
                             .leaf("positioned:innards:text".to_string());
-                        self.push_leaf_positioned(
-                            cb_record, node, style_id, &style, cb, output, x, y, size,
-                        );
+                        self.push_leaf_positioned(cb_record, node, &style, cb, output);
                     }
                     Err(reason) => {
                         self.records
                             .stats
                             .leaf(format!("positioned:innards:{reason}"));
-                        self.push_leaf_positioned(
-                            cb_record, node, style_id, &style, cb, output, x, y, size,
-                        );
+                        self.push_leaf_positioned(cb_record, node, &style, cb, output);
                     }
                 }
             }
@@ -648,9 +638,8 @@ impl Sweep<'_, '_> {
         style: &BoxStyle,
         cb: PhysicalRect,
         output: super::positioned::Output,
-        x: f32,
-        y: f32,
     ) {
+        let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
         let size = PhysicalSize {
             width: output.rect.width,
             height: output.rect.height,
@@ -689,14 +678,15 @@ impl Sweep<'_, '_> {
         &mut self,
         cb_record: u32,
         node: NodeId,
-        _style_id: u32,
         style: &BoxStyle,
         cb: PhysicalRect,
         output: super::positioned::Output,
-        x: f32,
-        y: f32,
-        size: PhysicalSize,
     ) {
+        let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
+        let size = PhysicalSize {
+            width: output.rect.width,
+            height: output.rect.height,
+        };
         let space = positioned_space(cb, style, output.inline, output.block);
         let probed = self
             .islands
