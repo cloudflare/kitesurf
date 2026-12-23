@@ -334,6 +334,7 @@ pub(crate) fn indirect_eval(
         (None, None)
     };
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
+    drop(program);
     if let Some(text) = &text {
         vm.chunks.set_source_text(first, text);
     } else if !decode_surrogates {
@@ -493,6 +494,7 @@ fn prepare_direct_eval(
     }
     let first = vm.chunks.mark();
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
+    drop(program);
     if !decode_surrogates {
         vm.attach_source(first, source);
     }
