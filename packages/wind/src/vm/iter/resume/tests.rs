@@ -593,3 +593,190 @@ fn async_code_uses_generators_as_before() {
     let result = engine.eval_script("out.join()").expect("result");
     assert_eq!(result, "1,2,1,2,1,2,4,5,8,10,12,x,end");
 }
+
+#[test]
+fn compact_generator_data_edge_cases() {
+    check(&[
+        (
+            r#"(() => { const log = []; function* inner() { try { yield 1; yield 2; } catch (e) { log.push('ic:' + e); yield 'caught'; } finally { log.push('if'); } } function* outer() { try { yield* inner(); } finally { log.push('of'); } } const a = outer(); log.push('a1:' + a.next().value); const r1 = a.return('R'); log.push('a2:' + r1.value + ':' + r1.done); log.push('a3:' + a.next().done); const b = outer(); log.push('b1:' + b.next().value); log.push('b2:' + b.throw('E').value); log.push('b3:' + b.next().done); return log.join('|'); })()"#,
+            "a1:1|if|of|a2:R:true|a3:true|b1:1|ic:E|b2:caught|if|of|b3:true",
+        ),
+        (
+            r#"(() => { let it; const errs = []; function* g() { for (const op of [() => it.next(), () => it.return(1), () => it.throw(1), () => { for (const v of it) errs.push(v); }]) { try { op(); errs.push('ok'); } catch (e) { errs.push(e.name); } } yield 'done'; } it = g(); errs.push(it.next().value, String(it.next().done)); return errs.join(','); })()"#,
+            "TypeError,TypeError,TypeError,TypeError,done,true",
+        ),
+        (
+            r#"(() => { const log = []; function* a() { log.push('bodyA'); yield 1; } function* b(x = (log.push('defB'), 7)) { log.push('bodyB:' + x); yield x; } const ga = a(); const ra = ga.return('earlyA'); const gb = b(); const rb = gb.return('earlyB'); return [ra.value, ra.done, ga.next().done, rb.value, rb.done, gb.next().done, log.join(',')].join('|'); })()"#,
+            "earlyA|true|true|earlyB|true|true|defB",
+        ),
+    ]);
+}
+
+#[test]
+fn compact_generator_gc_and_async_drain() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"var g1 = (function* (a, b = { v: a.v + 1 }) { yield a.v; yield b.v; })({ v: 10 }); var g2 = (function* () { let o = { v: 20 }; const get = () => o.v; yield get; yield* [{ v: 30 }]; yield get() + 1; })(); var out = [g1.next().value]; var getter = g2.next().value; 0"#;
+    engine.eval_script(setup).expect("setup");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.heap.miscounted(), []);
+    assert_eq!(
+        engine
+            .eval_script("[g1.next().value, g1.next().done, g2.next().value.v].join()")
+            .expect("g1"),
+        "11,true,30"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.heap.miscounted(), []);
+    assert_eq!(
+        engine
+            .eval_script("[g2.next().value, g2.next().done, getter()].join()")
+            .expect("g2"),
+        "21,true,20"
+    );
+    let setup = r#"var alog = []; async function* inner() { yield 1; yield 2; } async function* ag() { yield* inner(); yield 3; } var a = ag(); (async () => { for await (const v of a) alog.push('v' + v); const r1 = await a.next(); alog.push('n:' + r1.value + ':' + r1.done); const r2 = await a.return('R'); alog.push('r:' + r2.value + ':' + r2.done); try { await a.throw('E'); } catch (e) { alog.push('t:' + e); } const syncNext = (function* () {})().next; try { syncNext.call(a); } catch (e) { alog.push('s:' + e.name); } })(); 0"#;
+    engine.eval_script(setup).expect("async setup");
+    assert_eq!(
+        engine.eval_script("alog.join('|')").expect("alog"),
+        "v1|v2|v3|n:undefined:true|r:R:true|t:E|s:TypeError"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.heap.miscounted(), []);
+}
+
+const YOUNG_HELPERS: &str = r#"
+    var seq = 0; var junk = []; var result = '';
+    const churn = () => {
+        const kept = [];
+        for (let i = 0; i < 24; i++) kept.push({ i }, [i], 'junk' + i, () => i, new Number(i), new Map([[i, i]]));
+        junk = kept;
+    };
+"#;
+
+fn eval_case(engine: &mut Engine, source: &str, label: &str) -> String {
+    engine
+        .eval_script(source)
+        .unwrap_or_else(|error| panic!("{label}: {error}: {source}"))
+}
+
+fn collect_full_now(engine: &mut Engine, label: &str) {
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.heap.miscounted(), [], "{label}");
+}
+
+fn collect_young_now(engine: &mut Engine, label: &str) {
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_young(&mut DefaultHost);
+    assert_eq!(vm.heap.miscounted(), [], "{label}");
+}
+
+fn drive_sync_young(engine: &mut Engine, label: &str, expected: &str) {
+    assert_eq!(eval_case(engine, "it.next().value", label), "0");
+    assert_eq!(eval_case(engine, "it.next().value", label), "0");
+    assert_eq!(eval_case(engine, "it.next().value", label), "1");
+    collect_full_now(engine, label);
+    assert_eq!(eval_case(engine, "it.next().value", label), "1");
+    collect_young_now(engine, label);
+    assert_eq!(eval_case(engine, "churn(); 0", label), "0");
+    collect_young_now(engine, label);
+    assert_eq!(
+        eval_case(
+            engine,
+            "[read(it.next().value), it.next().done].join()",
+            label
+        ),
+        format!("{expected},true")
+    );
+    collect_full_now(engine, label);
+}
+
+fn drive_async_young(engine: &mut Engine, label: &str, expected: &str) {
+    assert_eq!(eval_case(engine, "it.next(); 0", label), "0");
+    collect_full_now(engine, label);
+    assert_eq!(eval_case(engine, "p2 = it.next(); 0", label), "0");
+    collect_young_now(engine, label);
+    assert_eq!(eval_case(engine, "churn(); 0", label), "0");
+    collect_young_now(engine, label);
+    assert_eq!(eval_case(engine, "gateResolve(1); 0", label), "0");
+    assert_eq!(
+        eval_case(
+            engine,
+            "p2.then((r) => { result = read(r.value) + ':' + r.done }); 0",
+            label
+        ),
+        "0"
+    );
+    assert_eq!(
+        eval_case(engine, "result", label),
+        format!("{expected}:false")
+    );
+    assert_eq!(
+        eval_case(
+            engine,
+            "p3 = it.next(); p3.then((r) => { result = result + '|' + r.done }); 0",
+            label
+        ),
+        "0"
+    );
+    assert_eq!(
+        eval_case(engine, "result", label),
+        format!("{expected}:false|true")
+    );
+    collect_full_now(engine, label);
+}
+
+fn run_young_yield_case(name: &str, make: &str, read: &str, mode: &str, expected: &str) {
+    let mut engine = Engine::new().expect("engine");
+    eval_case(&mut engine, YOUNG_HELPERS, name);
+    let setup = if mode == "async" {
+        format!(
+            "const make = {make}; const read = {read};
+             var gateResolve; const gate = new Promise((r) => {{ gateResolve = r; }});
+             async function* g() {{ let keep = 1; yield 0; keep = make(); await gate; yield keep; }}
+             var it = g(); var p2, p3; 0"
+        )
+    } else if mode == "captured" {
+        format!(
+            "const make = {make}; const read = {read};
+             function* g(n) {{ let keep = 1; const get = () => keep; for (let i = 0; i < n; i++) {{ yield i; if (i === 1) keep = make(); yield i; }} yield get(); }}
+             var it = g(2); 0"
+        )
+    } else {
+        format!(
+            "const make = {make}; const read = {read};
+             function* g(n) {{ let keep = 1; for (let i = 0; i < n; i++) {{ yield i; if (i === 1) keep = make(); yield i; }} yield keep; }}
+             var it = g(2); 0"
+        )
+    };
+    eval_case(&mut engine, &setup, &format!("{name} {mode}"));
+    let label = format!("{name} {mode}");
+    if mode == "async" {
+        drive_async_young(&mut engine, &label, expected);
+    } else {
+        drive_sync_young(&mut engine, &label, expected);
+    }
+}
+
+#[test]
+fn young_collections_after_generator_yield() {
+    let kinds = [
+        ("object", "() => ({ n: 7 })", "(v) => v.n", "7"),
+        ("array", "() => [7]", "(v) => v[0]", "7"),
+        ("string", "() => 'v' + (++seq)", "(v) => v", "v1"),
+        ("closure", "() => (() => 7)", "(f) => f()", "7"),
+        (
+            "boxed number",
+            "() => new Number(7)",
+            "(n) => n.valueOf()",
+            "7",
+        ),
+    ];
+    for (name, make, read, expected) in kinds {
+        for mode in ["plain", "captured", "async"] {
+            run_young_yield_case(name, make, read, mode, expected);
+        }
+    }
+}

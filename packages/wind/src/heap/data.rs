@@ -292,18 +292,109 @@ pub enum GeneratorState {
     Completed,
 }
 
-/// Generator saved state.
-#[derive(Clone, Debug, Default)]
-pub struct GeneratorData {
-    /// Current generator state.
-    pub state: GeneratorState,
-    /// Saved register values.
-    pub saved: Vec<Value>,
-    /// Upvalues captured by the frame, paired with their register offsets.
+pub const GEN_FLAG_YIELDSTAR: u8 = 1 << 0;
+pub const GEN_FLAG_INITIAL: u8 = 1 << 1;
+pub const GEN_FLAG_AWAITING: u8 = 1 << 2;
+pub const GEN_PHASE_SHIFT: u8 = 3;
+pub const GEN_PHASE_MASK: u8 = 0x7;
+pub const GEN_FLAG_ASYNC: u8 = 1 << 6;
+
+/// Cold generator fields allocated only for `yield*`, captures, cold yields, or async queues.
+/// Boxing them keeps `GeneratorData` at 32 bytes on wasm32 so async tasks do not grow.
+#[derive(Clone, Debug)]
+pub struct GenExtra {
+    pub yielded: Value,
+    pub delegate: Value,
+    pub next: Value,
     pub saved_upvalues: Vec<(u16, UpvalId)>,
-    /// Set for async generators only. Boxed because every generator and suspended async
-    /// function has one of these records, and few of them ever queue a call.
-    pub(crate) queue: Option<Box<super::promise::AsyncQueue>>,
+    pub(crate) queue: Option<super::promise::AsyncQueue>,
+}
+
+impl Default for GenExtra {
+    fn default() -> Self {
+        Self {
+            yielded: Value::UNDEFINED,
+            delegate: Value::UNDEFINED,
+            next: Value::UNDEFINED,
+            saved_upvalues: Vec::new(),
+            queue: None,
+        }
+    }
+}
+
+/// Generator saved state with hot scalars inline and rare fields boxed in `extra`.
+/// Drops the 80-byte metadata prefix in `saved` while keeping the 32-byte wasm32 slot size.
+#[derive(Clone, Debug)]
+pub struct GeneratorData {
+    pub state: GeneratorState,
+    pub flags: u8,
+    pub argc: u16,
+    pub pc: u32,
+    pub reg: u16,
+    pub closure: Option<ObjectId>,
+    pub saved: Vec<Value>,
+    pub extra: Option<Box<GenExtra>>,
+}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<GeneratorData>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<GeneratorData>>() == 32);
+
+#[allow(clippy::derivable_impls)]
+impl Default for GeneratorData {
+    fn default() -> Self {
+        Self {
+            state: GeneratorState::default(),
+            flags: 0,
+            argc: 0,
+            pc: 0,
+            reg: 0,
+            closure: None,
+            saved: Vec::new(),
+            extra: None,
+        }
+    }
+}
+
+impl GeneratorData {
+    #[inline]
+    pub fn extra_mut(&mut self) -> &mut GenExtra {
+        self.extra.get_or_insert_with(Box::default)
+    }
+
+    #[inline]
+    pub fn has_upvalues(&self) -> bool {
+        self.extra
+            .as_deref()
+            .is_some_and(|extra| !extra.saved_upvalues.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn is_async_queue(&self) -> bool {
+        self.flags & GEN_FLAG_ASYNC != 0
+    }
+
+    #[inline]
+    pub fn yielded(&self) -> Value {
+        self.extra
+            .as_deref()
+            .map_or(Value::UNDEFINED, |extra| extra.yielded)
+    }
+
+    #[inline]
+    pub fn delegate(&self) -> Value {
+        self.extra
+            .as_deref()
+            .map_or(Value::UNDEFINED, |extra| extra.delegate)
+    }
+
+    #[inline]
+    pub fn next_fn(&self) -> Value {
+        self.extra
+            .as_deref()
+            .map_or(Value::UNDEFINED, |extra| extra.next)
+    }
 }
 
 /// Mapping cells of a mapped `arguments` object, indexed by element index.
@@ -396,10 +487,15 @@ impl super::arena::BufferBytes for RegExpData {}
 
 impl super::arena::BufferBytes for GeneratorData {
     fn buffer_bytes(&self) -> usize {
-        let queue = self.queue.as_deref();
-        self.saved.capacity() * core::mem::size_of::<Value>()
-            + self.saved_upvalues.capacity() * core::mem::size_of::<(u16, UpvalId)>()
-            + queue.map_or(0, super::promise::AsyncQueue::bytes)
+        let extra = self.extra.as_deref().map_or(0, |extra| {
+            let queue_rest = extra.queue.as_ref().map_or(0, |q| {
+                q.bytes() - core::mem::size_of::<super::promise::AsyncQueue>()
+            });
+            core::mem::size_of::<GenExtra>()
+                + extra.saved_upvalues.capacity() * core::mem::size_of::<(u16, UpvalId)>()
+                + queue_rest
+        });
+        self.saved.capacity() * core::mem::size_of::<Value>() + extra
     }
 }
 
