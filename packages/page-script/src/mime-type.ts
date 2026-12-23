@@ -125,12 +125,12 @@ export function serializeMimeType(input: string): string {
   return mimeType === null ? "" : serializeParsedMimeType(mimeType);
 }
 
-interface ParsedMimeType {
+export interface ParsedMimeType {
   essence: string;
   parameters: Map<string, string>;
 }
 
-function parseMimeType(input: string): ParsedMimeType | null {
+export function parseMimeType(input: string): ParsedMimeType | null {
   const value = trimHttpWhitespace(input);
   const slash = value.indexOf("/");
   if (slash <= 0) return null;
@@ -193,7 +193,7 @@ function parseMimeType(input: string): ParsedMimeType | null {
   return { essence: `${type.toLowerCase()}/${subtype.toLowerCase()}`, parameters };
 }
 
-function serializeParsedMimeType(mimeType: ParsedMimeType): string {
+export function serializeParsedMimeType(mimeType: ParsedMimeType): string {
   let serialized = mimeType.essence;
   for (const [name, parameterValue] of mimeType.parameters) {
     serialized += `;${name}=${serializeParameterValue(parameterValue)}`;

@@ -4,6 +4,7 @@
 
 // Shared async XMLHttpRequest implementation for both Window and DedicatedWorker realms.
 
+import { parseMimeType, serializeParsedMimeType } from "./mime-type.ts";
 import { newHeaders } from "./native-http.ts";
 import { ksGlobal, ksGlobalByKey, shimEventCtor, state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
@@ -169,6 +170,26 @@ function resolveRequestBaseUrl(): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function isUtf8EncodedBody(body: unknown): boolean {
+  if (typeof body === "string") return true;
+  if (body instanceof URLSearchParams) return true;
+  const RealmUSP: unknown = ksGlobalByKey["URLSearchParams"];
+  return typeof RealmUSP === "function" && body instanceof RealmUSP;
+}
+
+// XHR send() rewrites a non-UTF-8 charset parameter on an author-set Content-Type to UTF-8 when
+// the body is encoded as UTF-8, while leaving an already-UTF-8 header byte-for-byte intact.
+function reconcileUtf8ContentType(headers: Headers): void {
+  const current = headers.get("content-type");
+  if (current === null) return;
+  const parsed = parseMimeType(current);
+  if (!parsed) return;
+  const charset = parsed.parameters.get("charset");
+  if (charset === undefined || charset.toLowerCase() === "utf-8") return;
+  parsed.parameters.set("charset", "UTF-8");
+  headers.set("content-type", serializeParsedMimeType(parsed));
 }
 
 export function installXMLHttpRequest(options?: InstallXhrOptions): void {
@@ -565,6 +586,7 @@ export function installXMLHttpRequest(options?: InstallXhrOptions): void {
       headers.set("x-kitesurf-credentials", this.withCredentials ? "include" : "same-origin");
       const init: RequestInit = { method, headers };
       if (method !== "GET" && method !== "HEAD" && body != null) {
+        if (isUtf8EncodedBody(body)) reconcileUtf8ContentType(headers);
         init.body = body as BodyInit;
       }
       if (ctrl) init.signal = ctrl.signal;
