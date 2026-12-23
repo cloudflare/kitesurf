@@ -140,3 +140,150 @@ fn traps_are_found_and_checked_for_every_kind_of_handler_and_target() {
         assert_eq!(error.kind, crate::error::ErrorKind::TypeError, "{source}");
     }
 }
+
+#[test]
+fn proxy_invariant_messages_match_v8() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false }); \
+             Reflect.get(new Proxy(t, { get: function () { return 2; } }), 'x')",
+            "'get' on proxy: property 'x' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '1' but got '2')",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { get: undefined, set: undefined, configurable: false }); \
+             Reflect.get(new Proxy(t, { get: function () { return 2; } }), 'x')",
+            "'get' on proxy: property 'x' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '2')",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'prototype', { value: 1, writable: false, configurable: false }); \
+             Reflect.set(new Proxy(t, { set: function () { return true; } }), 'prototype', 2)",
+            "'set' on proxy: trap returned truish for property 'prototype' which exists in the proxy target as a non-configurable and non-writable data property with a different value",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { get: function () { return 1; }, configurable: false }); \
+             Reflect.set(new Proxy(t, { set: function () { return true; } }), 'x', 2)",
+            "'set' on proxy: trap returned truish for property 'x' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, configurable: false }); \
+             Reflect.has(new Proxy(t, { has: function () { return false; } }), 'x')",
+            "'has' on proxy: trap returned falsish for property 'x' which exists in the proxy target as non-configurable",
+        ),
+        (
+            "var t = Object.preventExtensions({ x: 1 }); \
+             Reflect.has(new Proxy(t, { has: function () { return false; } }), 'x')",
+            "'has' on proxy: trap returned falsish for property 'x' but the proxy target is not extensible",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, configurable: false }); \
+             Reflect.deleteProperty(new Proxy(t, { deleteProperty: function () { return true; } }), 'x')",
+            "'deleteProperty' on proxy: trap returned truish for property 'x' which is non-configurable in the proxy target",
+        ),
+        (
+            "var t = Object.preventExtensions({ x: 1 }); \
+             Reflect.deleteProperty(new Proxy(t, { deleteProperty: function () { return true; } }), 'x')",
+            "'deleteProperty' on proxy: trap returned truish for property 'x' but the proxy target is non-extensible",
+        ),
+        (
+            "Reflect.getPrototypeOf(new Proxy(Object.preventExtensions({}), { getPrototypeOf: function () { return null; } }))",
+            "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype",
+        ),
+        (
+            "Reflect.setPrototypeOf(new Proxy(Object.preventExtensions({}), { setPrototypeOf: function () { return true; } }), {})",
+            "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target",
+        ),
+        (
+            "Reflect.isExtensible(new Proxy({}, { isExtensible: function () { return false; } }))",
+            "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'true')",
+        ),
+        (
+            "Reflect.isExtensible(new Proxy(Object.preventExtensions({}), { isExtensible: function () { return true; } }))",
+            "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is 'false')",
+        ),
+        (
+            "Reflect.preventExtensions(new Proxy({}, { preventExtensions: function () { return true; } }))",
+            "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible",
+        ),
+        (
+            "Reflect.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor: function () { return 1; } }), 'x')",
+            "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property 'x'",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, configurable: false }); \
+             Reflect.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor: function () { return undefined; } }), 'x')",
+            "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property 'x' which is non-configurable in the proxy target",
+        ),
+        (
+            "var t = Object.preventExtensions({ x: 1 }); \
+             Reflect.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor: function () { return undefined; } }), 'x')",
+            "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property 'x' which exists in the non-extensible proxy target",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false }); \
+             Reflect.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor: function () { return { value: 2, writable: false, configurable: false }; } }), 'x')",
+            "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property 'x' that is incompatible with the existing property in the proxy target",
+        ),
+        (
+            "Reflect.getOwnPropertyDescriptor(new Proxy({}, { getOwnPropertyDescriptor: function () { return { value: 1, writable: true, configurable: false }; } }), 'x')",
+            "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property 'x' which is either non-existent or configurable in the proxy target",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, writable: true, configurable: false }); \
+             Reflect.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor: function () { return { value: 1, writable: false, configurable: false }; } }), 'x')",
+            "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property 'x' which is non-configurable, writable in the proxy target",
+        ),
+        (
+            "Reflect.defineProperty(new Proxy(Object.preventExtensions({}), { defineProperty: function () { return true; } }), 'x', { value: 1, configurable: true })",
+            "'defineProperty' on proxy: trap returned truish for adding property 'x'  to the non-extensible proxy target",
+        ),
+        (
+            "Reflect.defineProperty(new Proxy({}, { defineProperty: function () { return true; } }), 'x', { value: 1, configurable: false })",
+            "'defineProperty' on proxy: trap returned truish for defining non-configurable property 'x' which is either non-existent or configurable in the proxy target",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false }); \
+             Reflect.defineProperty(new Proxy(t, { defineProperty: function () { return true; } }), 'x', { value: 2, configurable: false })",
+            "'defineProperty' on proxy: trap returned truish for adding property 'x'  that is incompatible with the existing property in the proxy target",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, writable: true, configurable: false }); \
+             Reflect.defineProperty(new Proxy(t, { defineProperty: function () { return true; } }), 'x', { writable: false })",
+            "'defineProperty' on proxy: trap returned truish for defining non-configurable property 'x' which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.",
+        ),
+        (
+            "Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return 1; } }))",
+            "CreateListFromArrayLike called on non-object",
+        ),
+        (
+            "Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return ['a', 'a']; } }))",
+            "'ownKeys' on proxy: trap returned duplicate entries",
+        ),
+        (
+            "var t = {}; Object.defineProperty(t, 'x', { value: 1, configurable: false }); \
+             Reflect.ownKeys(new Proxy(t, { ownKeys: function () { return []; } }))",
+            "'ownKeys' on proxy: trap result did not include 'x'",
+        ),
+        (
+            "Reflect.ownKeys(new Proxy(Object.preventExtensions({}), { ownKeys: function () { return ['x']; } }))",
+            "'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = crate::eval_fresh(source).expect_err(source);
+        assert_eq!(error.message, *expected, "{source}");
+    }
+    assert_eq!(
+        eval(
+            "var t = Object.preventExtensions({}); var p = new Proxy(t, { has: function () { return true; } }); \
+             [Reflect.has(p, 'missing'), 'missing' in p].join()"
+        ),
+        "true,true"
+    );
+    assert_eq!(
+        eval(
+            "var t = { x: 1 }; var p = new Proxy(t, { defineProperty: function () { return true; } }); \
+             Reflect.defineProperty(p, 'x', { get: function () { return 1; }, configurable: true })"
+        ),
+        "true"
+    );
+}

@@ -695,7 +695,7 @@ fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> boo
 fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
     let header = vm.heap.header(id);
     let text = if is_proxy_header(header) {
-        "'setPrototypeOf' on proxy: trap returned falsish for property 'undefined'".to_owned()
+        "'setPrototypeOf' on proxy: trap returned falsish".to_owned()
     } else if Some(id) == vm.intrinsics.object_proto {
         "Immutable prototype object 'Object.prototype' cannot have their prototype set".to_owned()
     } else if header.flags & FLAG_EXTENSIBLE == 0 {

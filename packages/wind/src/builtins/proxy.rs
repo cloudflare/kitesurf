@@ -19,6 +19,7 @@ use super::reflect::{
     object_get_proto, object_has, object_is_extensible, object_own_keys, object_prevent_extensions,
     object_set, object_set_proto,
 };
+use super::describe::value_text;
 use super::{
     FLAG_NON_CONSTRUCTIBLE, R, arg, ctor, err, fresh_object, make_array_owned, method, set_prop,
     sval, to_bool, to_num, with_roots,
@@ -30,6 +31,16 @@ const DF: &str = "enumerable,configurable,value,writable,get,set";
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
+}
+fn key_text(vm: &Vm, atom: Atom) -> String {
+    let text = match atom.symbol_id() {
+        Some(symbol) => value_text(vm, Value::from_symbol(symbol)),
+        None => vm.atoms.resolve(atom).unwrap_or("").to_owned(),
+    };
+    format!("'{text}'")
+}
+fn quoted_value(vm: &Vm, value: Value) -> String {
+    format!("'{}'", value_text(vm, value))
 }
 pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
     if left.is_number() && right.is_number() {
@@ -290,8 +301,11 @@ pub(crate) fn create_list_from_array_like(
     }
     let is_key = |item: &Value| item.is_string() || item.is_symbol();
     if let Some(list) = copy_elements::<Vec<Value>>(vm, value) {
-        if keys_only && !list.iter().all(is_key) {
-            return Err(type_error("ownKeys keys must be strings or symbols"));
+        if keys_only && let Some(&item) = list.iter().find(|item| !is_key(item)) {
+            return Err(type_error(&format!(
+                "{} is not a valid property name",
+                value_text(vm, item)
+            )));
         }
         return Ok(list);
     }
@@ -316,7 +330,10 @@ pub(crate) fn create_list_from_array_like(
             let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;
             if keys_only && !is_key(&item) {
-                return Err(type_error("ownKeys keys must be strings or symbols"));
+                return Err(type_error(&format!(
+                    "{} is not a valid property name",
+                    value_text(vm, item)
+                )));
             }
             vm.root_temp(item);
             list.push(item);
@@ -583,7 +600,21 @@ pub fn proxy_get(
                     && !same_value(vm, result, target_desc.value.unwrap_or(Value::UNDEFINED))
             };
             if violated {
-                return Err(type_error("proxy get invariant violated"));
+                let key_name = key_text(vm, atom);
+                let message = if desc_is_accessor(&target_desc) {
+                    format!(
+                        "'get' on proxy: property {key_name} is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got {})",
+                        quoted_value(vm, result)
+                    )
+                } else {
+                    let expected = target_desc.value.unwrap_or(Value::UNDEFINED);
+                    format!(
+                        "'get' on proxy: property {key_name} is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected {} but got {})",
+                        quoted_value(vm, expected),
+                        quoted_value(vm, result)
+                    )
+                };
+                return Err(type_error(&message));
             }
         }
         Ok(result)
@@ -626,7 +657,17 @@ pub fn proxy_set(
                     && !same_value(vm, value, target_desc.value.unwrap_or(Value::UNDEFINED))
             };
             if violated {
-                return Err(type_error("proxy set invariant violated"));
+                let key_name = key_text(vm, atom);
+                let message = if desc_is_accessor(&target_desc) {
+                    format!(
+                        "'set' on proxy: trap returned truish for property {key_name} which exists in the proxy target as a non-configurable and non-writable accessor property without a setter"
+                    )
+                } else {
+                    format!(
+                        "'set' on proxy: trap returned truish for property {key_name} which exists in the proxy target as a non-configurable and non-writable data property with a different value"
+                    )
+                };
+                return Err(type_error(&message));
             }
         }
         Ok(true)
@@ -648,16 +689,20 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
         let present = to_bool(vm, result);
         let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
         if !present {
-            if let Some(target_desc) = target_desc
-                && (!target_desc.configurable.unwrap_or(false)
-                    || !object_is_extensible(vm, host, data.target)?)
-            {
-                return Err(type_error("proxy has invariant violated"));
+            if let Some(target_desc) = target_desc {
+                let key_name = key_text(vm, atom);
+                if !target_desc.configurable.unwrap_or(false) {
+                    return Err(type_error(&format!(
+                        "'has' on proxy: trap returned falsish for property {key_name} which exists in the proxy target as non-configurable"
+                    )));
+                }
+                if !object_is_extensible(vm, host, data.target)? {
+                    return Err(type_error(&format!(
+                        "'has' on proxy: trap returned falsish for property {key_name} but the proxy target is not extensible"
+                    )));
+                }
             }
             return Ok(false);
-        }
-        if target_desc.is_none() && !object_is_extensible(vm, host, data.target)? {
-            return Err(type_error("proxy has invariant violated"));
         }
         Ok(true)
     })
@@ -686,10 +731,16 @@ pub fn proxy_delete_property(
         let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)? else {
             return Ok(true);
         };
-        if !target_desc.configurable.unwrap_or(false)
-            || !object_is_extensible(vm, host, data.target)?
-        {
-            return Err(type_error("proxy deleteProperty invariant violated"));
+        let key_name = key_text(vm, atom);
+        if !target_desc.configurable.unwrap_or(false) {
+            return Err(type_error(&format!(
+                "'deleteProperty' on proxy: trap returned truish for property {key_name} which is non-configurable in the proxy target"
+            )));
+        }
+        if !object_is_extensible(vm, host, data.target)? {
+            return Err(type_error(&format!(
+                "'deleteProperty' on proxy: trap returned truish for property {key_name} but the proxy target is non-extensible"
+            )));
         }
         Ok(true)
     })
@@ -712,17 +763,17 @@ pub fn proxy_get_prototype_of(
         let trap_proto = if result.is_null() {
             None
         } else {
-            Some(
-                result
-                    .as_object()
-                    .ok_or_else(|| type_error("bad getPrototypeOf result"))?,
-            )
+            Some(result.as_object().ok_or_else(|| {
+                type_error("'getPrototypeOf' on proxy: trap returned neither object nor null")
+            })?)
         };
         if object_is_extensible(vm, host, data.target)? {
             return Ok(trap_proto);
         }
         if trap_proto != object_get_proto(vm, host, data.target)? {
-            return Err(type_error("proxy getPrototypeOf invariant violated"));
+            return Err(type_error(
+                "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype",
+            ));
         }
         Ok(trap_proto)
     })
@@ -751,7 +802,9 @@ pub fn proxy_set_prototype_of(
             return Ok(true);
         }
         if proto != object_get_proto(vm, host, data.target)? {
-            return Err(type_error("proxy setPrototypeOf invariant violated"));
+            return Err(type_error(
+                "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target",
+            ));
         }
         Ok(true)
     })
@@ -768,8 +821,11 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
         let result = call_trap(vm, host, trap, data.handler, &[data.target])?;
         vm.root_temp(result);
         let trap_result = to_bool(vm, result);
-        if trap_result != object_is_extensible(vm, host, data.target)? {
-            return Err(type_error("proxy isExtensible invariant violated"));
+        let target_extensible = object_is_extensible(vm, host, data.target)?;
+        if trap_result != target_extensible {
+            return Err(type_error(&format!(
+                "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '{target_extensible}')"
+            )));
         }
         Ok(trap_result)
     })
@@ -791,7 +847,9 @@ pub fn proxy_prevent_extensions(
         vm.root_temp(result);
         let trap_result = to_bool(vm, result);
         if trap_result && object_is_extensible(vm, host, data.target)? {
-            return Err(type_error("proxy preventExtensions invariant violated"));
+            return Err(type_error(
+                "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible",
+            ));
         }
         Ok(trap_result)
     })
@@ -814,12 +872,15 @@ pub fn proxy_get_own_property_descriptor(
         vm.root_temp(key);
         let result = call_trap(vm, host, trap, data.handler, &[data.target, key])?;
         vm.root_temp(result);
+        let key_name = key_text(vm, atom);
         let trap_desc = if result.is_undefined() {
             None
         } else if result.is_object() {
             Some(to_property_descriptor(vm, host, result)?)
         } else {
-            return Err(type_error("gOPD trap must return an object or undefined"));
+            return Err(type_error(&format!(
+                "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property {key_name}"
+            )));
         };
         let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
         let extensible = object_is_extensible(vm, host, data.target)?;
@@ -827,27 +888,40 @@ pub fn proxy_get_own_property_descriptor(
             let Some(target_desc) = target_desc else {
                 return Ok(None);
             };
-            if !target_desc.configurable.unwrap_or(false) || !extensible {
-                return Err(type_error("proxy gOPD invariant violated"));
+            if !target_desc.configurable.unwrap_or(false) {
+                return Err(type_error(&format!(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property {key_name} which is non-configurable in the proxy target"
+                )));
+            }
+            if !extensible {
+                return Err(type_error(&format!(
+                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property {key_name} which exists in the non-extensible proxy target"
+                )));
             }
             return Ok(None);
         };
         let full = complete_descriptor(trap_desc);
         if !is_compatible_descriptor(vm, extensible, &full, target_desc.as_ref()) {
-            return Err(type_error("proxy gOPD invariant violated"));
+            return Err(type_error(&format!(
+                "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property {key_name} that is incompatible with the existing property in the proxy target"
+            )));
         }
         let target_config = target_desc
             .as_ref()
             .map(|d| d.configurable.unwrap_or(false));
         if !full.configurable.unwrap_or(false) && target_config != Some(false) {
-            return Err(type_error("proxy gOPD invariant violated"));
+            return Err(type_error(&format!(
+                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property {key_name} which is either non-existent or configurable in the proxy target"
+            )));
         }
         let drops_writable = !desc_is_accessor(&full) && full.writable == Some(false);
         let target_writable = target_desc
             .as_ref()
             .is_some_and(|d| !desc_is_accessor(d) && d.writable == Some(true));
         if drops_writable && target_writable && full.configurable != Some(true) {
-            return Err(type_error("proxy gOPD invariant violated"));
+            return Err(type_error(&format!(
+                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property {key_name} which is non-configurable, writable in the proxy target"
+            )));
         }
         Ok(Some(full))
     })
@@ -883,22 +957,38 @@ pub fn proxy_define_own_property(
         let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
         let extensible = object_is_extensible(vm, host, data.target)?;
         let setting_config_false = desc.configurable == Some(false);
+        let key_name = key_text(vm, atom);
         let Some(target_desc) = target_desc else {
-            if !extensible || setting_config_false {
-                return Err(type_error("proxy defineProperty invariant violated"));
+            if !extensible {
+                return Err(type_error(&format!(
+                    "'defineProperty' on proxy: trap returned truish for adding property {key_name}  to the non-extensible proxy target"
+                )));
+            }
+            if setting_config_false {
+                return Err(type_error(&format!(
+                    "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which is either non-existent or configurable in the proxy target"
+                )));
             }
             return Ok(true);
         };
         if !is_compatible_descriptor(vm, extensible, desc, Some(&target_desc)) {
-            return Err(type_error("proxy defineProperty invariant violated"));
+            return Err(type_error(&format!(
+                "'defineProperty' on proxy: trap returned truish for adding property {key_name}  that is incompatible with the existing property in the proxy target"
+            )));
         }
         let drops_writable = !desc_is_accessor(&target_desc)
             && target_desc.writable == Some(true)
             && desc.writable == Some(false);
         let target_configurable = target_desc.configurable.unwrap_or(false);
-        if (setting_config_false && target_configurable) || (!target_configurable && drops_writable)
-        {
-            return Err(type_error("proxy defineProperty invariant violated"));
+        if setting_config_false && target_configurable {
+            return Err(type_error(&format!(
+                "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which is either non-existent or configurable in the proxy target"
+            )));
+        }
+        if !target_configurable && drops_writable {
+            return Err(type_error(&format!(
+                "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object."
+            )));
         }
         Ok(true)
     })
@@ -918,7 +1008,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         let result = call_trap(vm, host, trap, data.handler, &[data.target])?;
         vm.root_temp(result);
         if !result.is_object() {
-            return Err(type_error("proxy ownKeys trap must return an object"));
+            return Err(type_error("CreateListFromArrayLike called on non-object"));
         }
         let trap_result = create_list_from_array_like(vm, host, result, true)?;
         for &key in &trap_result {
@@ -931,7 +1021,9 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
                 .any(|&other| same_value(vm, key, other))
         });
         if duplicate {
-            return Err(type_error("proxy ownKeys trap returned duplicate keys"));
+            return Err(type_error(
+                "'ownKeys' on proxy: trap returned duplicate entries",
+            ));
         }
         let extensible = object_is_extensible(vm, host, data.target)?;
         let target_keys = object_own_keys(vm, host, data.target)?;
@@ -959,7 +1051,10 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         let mut unchecked = trap_result.clone();
         for &key in &non_configurable {
             let Some(position) = key_position(vm, &unchecked, key) else {
-                return Err(type_error("proxy ownKeys invariant violated"));
+                return Err(type_error(&format!(
+                    "'ownKeys' on proxy: trap result did not include {}",
+                    quoted_value(vm, key)
+                )));
             };
             unchecked.remove(position);
         }
@@ -968,12 +1063,17 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         }
         for &key in &configurable {
             let Some(position) = key_position(vm, &unchecked, key) else {
-                return Err(type_error("proxy ownKeys invariant violated"));
+                return Err(type_error(&format!(
+                    "'ownKeys' on proxy: trap result did not include {}",
+                    quoted_value(vm, key)
+                )));
             };
             unchecked.remove(position);
         }
         if !unchecked.is_empty() {
-            return Err(type_error("proxy ownKeys invariant violated"));
+            return Err(type_error(
+                "'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible",
+            ));
         }
         Ok(trap_result)
     })
