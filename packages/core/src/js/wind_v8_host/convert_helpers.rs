@@ -8,7 +8,7 @@ use wind::host::HostHandle;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use super::super::handles::{SharedRef, VmSwap};
+use super::super::handles::{SharedRef, V8_ERROR_NAMES, VmSwap};
 
 pub(super) fn js_has_surrogates(value: &JsValue) -> bool {
     let regexp = js_sys::RegExp::new(r"[\uD800-\uDFFF]", "");
@@ -69,4 +69,48 @@ pub(crate) fn host_object_for_slot(
         shared.borrow_mut().wind_objs.insert(slot, id);
     }
     wrapper
+}
+
+/// The constructor of V8 for one of Wind's, while the page has not replaced the global of that
+/// name. `Function` stays Wind's own, because it compiles code.
+pub(super) fn shared_constructor(vm: &Vm, shared: &SharedRef, value: Value) -> Option<JsValue> {
+    let header = vm.heap.header(value.as_object()?);
+    let name = vm.natives.get(header.aux_u32 as usize)?.name;
+    let binding = vm.global_binding(name)?;
+    if binding.value.to_bits() != value.to_bits() {
+        return None;
+    }
+    let state = shared.borrow();
+    match vm.atoms.resolve(name)? {
+        "Array" => Some(state.v8_array_ctor.clone()),
+        "Object" => Some(state.v8_object_ctor.clone()),
+        "Error" => Some(state.v8_error_ctor.clone()),
+        name => {
+            let index = V8_ERROR_NAMES.iter().position(|known| *known == name)?;
+            state.v8_error_ctors.get(index).cloned()
+        }
+    }
+}
+
+/// Copies an array of plain values, or of `depth` levels of such arrays, for a constructor that
+/// only reads it. V8 reads the same list through a Proxy with hundreds of calls into Wind.
+pub(crate) fn copy_plain_list(
+    vm: &mut Vm,
+    shared: &SharedRef,
+    value: Value,
+    depth: u32,
+) -> Option<JsValue> {
+    let items = wind::vm::plain_array_items(vm, value)?;
+    let copy = Array::new_with_length(items.len() as u32);
+    for (index, item) in (0u32..).zip(items) {
+        let item = if item.is_object() {
+            copy_plain_list(vm, shared, item, depth.checked_sub(1)?)?
+        } else if item.is_symbol() {
+            return None;
+        } else {
+            super::wind_to_v8(vm, shared, item)
+        };
+        copy.set(index, item);
+    }
+    Some(copy.into())
 }

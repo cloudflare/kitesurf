@@ -102,6 +102,14 @@ fn complete_elements(vm: &Vm, id: ObjectId) -> Option<&ElementsKind> {
     }
 }
 
+/// The items of an array that iterates as it did before any page script ran, or `None` when
+/// reading the items could run page code.
+pub fn plain_array_items(vm: &Vm, value: Value) -> Option<Vec<Value>> {
+    let mut items = Vec::new();
+    complete_elements(vm, value.as_object()?)?.append_to(&mut items);
+    Some(items)
+}
+
 fn flatten_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

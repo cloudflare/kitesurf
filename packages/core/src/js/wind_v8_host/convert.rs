@@ -24,8 +24,8 @@ use crate::js::wind_bridge::WindBridgeHost;
 #[path = "convert_helpers.rs"]
 mod helpers;
 
-pub(super) use helpers::host_object_for_slot;
-use helpers::{attach_host_proto, js_has_surrogates};
+use helpers::{attach_host_proto, js_has_surrogates, shared_constructor};
+pub(super) use helpers::{copy_plain_list, host_object_for_slot};
 
 const MAX_DEPTH: u32 = 32;
 const UTF16_CHUNK_UNITS: usize = 8192;
@@ -99,6 +99,9 @@ fn wind_intrinsic_to_v8(
         }
     }
     if vm.heap.kind_of(id) == wind::heap::ObjectKind::NativeFn {
+        if let Some(ctor) = shared_constructor(vm, shared, Value::from_object(id)) {
+            return Some(ctor);
+        }
         if let Some(method) = proxy_traps::function_prototype_method(vm, host, shared, id) {
             return Some(method);
         }
@@ -508,7 +511,14 @@ fn proxy_for_value(
         shared.borrow_mut().proxy_by_value.remove(&bits);
     }
     let handler = ensure_proxy_handler(shared);
-    let target = proxy_target_value(kind);
+    let callable = wind::vm::is_callable(vm, value);
+    let target = if callable {
+        proxy_traps::function_proxy_target()
+    } else if kind == wind::heap::ObjectKind::Array {
+        JsValue::from(Array::new())
+    } else {
+        JsValue::from(Object::new())
+    };
     if matches!(
         kind,
         wind::heap::ObjectKind::Closure
@@ -524,16 +534,6 @@ fn proxy_for_value(
     let mut state = shared.borrow_mut();
     state.add_proxy(value, &target, &proxy_value);
     proxy_value
-}
-
-fn proxy_target_value(kind: wind::heap::ObjectKind) -> JsValue {
-    match kind {
-        wind::heap::ObjectKind::Array => JsValue::from(Array::new()),
-        wind::heap::ObjectKind::Closure
-        | wind::heap::ObjectKind::NativeFn
-        | wind::heap::ObjectKind::BoundFn => proxy_traps::function_proxy_target(),
-        _ => JsValue::from(Object::new()),
-    }
 }
 
 pub(super) fn make_closure<F>(f: F) -> JsValue
