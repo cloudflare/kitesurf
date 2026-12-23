@@ -860,10 +860,7 @@ function mintShadowRoot(nodeId: number, info: WrapperInfo): ShadowRootImpl {
 
 // HTMLCollection exposes IDs for all elements and names for HTML elements.
 // Its live state stays in a WeakMap so proxy reflection never exposes it.
-function htmlCollectionState(
-  target: object,
-  name: string,
-): HtmlCollectionState | LiveHtmlCollection {
+function htmlCollectionState(target: object, name: string): LiveHtmlCollection {
   const state = htmlCollectionStates.get(target);
   if (!state) {
     throw new TypeError(
@@ -873,38 +870,24 @@ function htmlCollectionState(
   return state;
 }
 function htmlCollectionList(target: object, name: string): Element[] {
-  const state = htmlCollectionState(target, name);
-  return state instanceof LiveHtmlCollection ? state.list() : memoGetList(state);
+  return htmlCollectionState(target, name).list();
 }
 // The proxy in makeHtmlCollection serves the indexed and named reads.
 class HtmlCollectionCls implements Idl.HTMLCollection {
   readonly [index: number]: Element;
   item(index: number): Element | null {
     // WebIDL unsigned long: NaN and other non-numbers become 0.
-    const state = htmlCollectionState(this, "item");
-    const idx = Number(index) >>> 0;
-    return state instanceof LiveHtmlCollection
-      ? (state.itemAt(idx) ?? null)
-      : (collectionItem(state, idx) ?? null);
+    return htmlCollectionState(this, "item").itemAt(Number(index) >>> 0) ?? null;
   }
   // The first element whose id is name, else the first exposing that name.
   // The empty string is never a supported name.
   namedItem(name: string): Element | null {
     const key = String(name);
     if (key === "") return null;
-    const list = htmlCollectionList(this, "namedItem");
-    for (const el of list) {
-      if (el.getAttribute && el.getAttribute("id") === key) return el;
-    }
-    for (const el of list) {
-      if (!htmlCollectionExposesName(el)) continue;
-      if (el.getAttribute && el.getAttribute("name") === key) return el;
-    }
-    return null;
+    return namedElement(htmlCollectionState(this, "namedItem").list(), key);
   }
   get length() {
-    const state = htmlCollectionState(this, "length");
-    return state instanceof LiveHtmlCollection ? state.length() : memoGetList(state).length;
+    return htmlCollectionState(this, "length").length();
   }
   [Symbol.iterator](): ArrayIterator<Element> {
     return htmlCollectionList(this, "@@iterator")[Symbol.iterator]();
@@ -947,18 +930,9 @@ class HTMLFormControlsCollectionCls
   namedItem(name: string): Element | null;
   namedItem(name: string): Idl.RadioNodeList | Element | null;
   namedItem(name: string): Idl.RadioNodeList | Element | null {
-    const key = String(name);
-    if (key === "") return null;
-    const list = () => htmlCollectionList(this, "namedItem");
-    const matches = namedMatches(list(), key);
-    if (matches.length === 0) return null;
-    if (matches.length === 1) return matches[0];
-    // A RadioNodeList even when the matches aren't all radios.
-    return makeRadioNodeList(() => namedMatches(list(), key), "form");
+    return formControlsNamedValue(htmlCollectionState(this, "namedItem"), String(name));
   }
 }
-// The named property read uses this even if the page replaces the method.
-const formControlsNamedItem = HTMLFormControlsCollectionCls.prototype.namedItem;
 
 // select.options stores its owner under a hidden symbol; length and indexed
 // writes resize, replace, or remove options through the capped setter.
@@ -973,11 +947,12 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   // The IDL redeclares length with a setter. The proxy's traps answer
   // reads and writes on a collection; these serve the prototype.
   get length() {
-    return htmlCollectionList(this, "length").length;
+    return htmlCollectionState(this, "length").length();
   }
   set length(v: number) {
     const select = this[OPTIONS_OWNER_SYM];
-    if (select) optionsCollectionSet(select, "length", v, htmlCollectionList(this, "length"));
+    if (select)
+      optionsCollectionSet(select, "length", v, htmlCollectionState(this, "length").list());
   }
   get selectedIndex(): number {
     const select = this[OPTIONS_OWNER_SYM];
@@ -1155,70 +1130,6 @@ function exposedNames(list: Element[]): string[] {
   return names;
 }
 
-// form.elements shares named RadioNodeLists; other collections prefer an id match.
-function namedValue(
-  target: object,
-  name: string,
-  list: Element[],
-  protoCls: HtmlCollectionProto | undefined,
-) {
-  if (protoCls?.prototype === HTMLFormControlsCollectionCls.prototype)
-    return formControlsNamedItem.call(target, name);
-  for (const el of list) {
-    if (el.getAttribute && el.getAttribute("id") === name) return el;
-  }
-  for (const el of list) {
-    if (!htmlCollectionExposesName(el)) continue;
-    if (el.getAttribute && el.getAttribute("name") === name) return el;
-  }
-  return null;
-}
-
-function makeHtmlCollectionFromState(
-  getList: (() => Element[]) | null,
-  childrenParentId: number,
-  seqKind: CollectionSeqKind,
-  protoCls?: HtmlCollectionProto,
-  extras?: Record<string | symbol, unknown>,
-  owner: object | null = null,
-): HtmlCollectionProxyTarget {
-  // The selected prototype preserves subclass `instanceof`. Keep the live
-  // state in the WeakMap; a target property would leak into `ownKeys`.
-  const target = Object.create(
-    (protoCls || HtmlCollectionCls).prototype,
-  ) as HtmlCollectionProxyTarget;
-  if (extras) {
-    for (const key of Reflect.ownKeys(extras)) {
-      Object.defineProperty(target, key, {
-        value: extras[key],
-        writable: false,
-        enumerable: false,
-        configurable: true,
-      });
-    }
-  }
-  const state: HtmlCollectionState = {
-    getList,
-    childrenParentId,
-    seqKind,
-    owner,
-    treeReadsSeq: -1,
-    treeReads: 0,
-    protoCls,
-    shadow: null,
-    proxy: null,
-    cachedList: null,
-    cachedSeq: -1,
-    cachedNames: null,
-    cachedNamesSeq: -1,
-  };
-  htmlCollectionStates.set(target, state);
-  const proxy = new Proxy(target, htmlCollectionHandler);
-  state.proxy = proxy;
-  htmlCollectionStates.set(proxy, state);
-  return proxy;
-}
-
 /**
  * Creates a live HTMLCollection; contents refresh when the DOM mutation sequence changes.
  */
@@ -1240,7 +1151,7 @@ function makeHtmlCollection(
   extras?: Record<string | symbol, unknown>,
   seqKind: CollectionSeqKind = "mutation",
 ): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(getList, -1, seqKind, protoCls, extras);
+  return makeQueryHtmlCollection(getList, seqKind, protoCls, extras);
 }
 
 // For a list that only the tree decides. Pages write attributes of its items in a loop by index,
@@ -1249,27 +1160,10 @@ function makeTreeCollection(
   getList: () => Element[],
   owner: object | null = null,
 ): HtmlCollectionProxyTarget {
-  return makeHtmlCollectionFromState(getList, -1, "tree", undefined, undefined, owner);
+  return makeQueryHtmlCollection(getList, "tree", undefined, undefined, owner);
 }
 
-// One record per collection, read by a handler every collection shares: a handler and its
-// trap closures per collection cost about 400 bytes, and pages keep thousands of `children`.
-interface HtmlCollectionState extends TreeReads {
-  getList: (() => Element[]) | null;
-  childrenParentId: number;
-  seqKind: CollectionSeqKind;
-  owner: object | null;
-  protoCls: HtmlCollectionProto | undefined;
-  // Expandos live apart so a property can shadow a live name added later; allocated on first write.
-  shadow: Record<PropertyKey, unknown> | null;
-  proxy: HtmlCollectionProxyTarget | null;
-  // Reused per mutation sequence so reads do not rerun childIds and the nodeFor wrapper walk.
-  cachedList: Element[] | null;
-  cachedSeq: number;
-  cachedNames: string[] | null;
-  cachedNamesSeq: number;
-}
-const htmlCollectionStates = new WeakMap<object, HtmlCollectionState | LiveHtmlCollection>();
+const htmlCollectionStates = new WeakMap<object, LiveHtmlCollection>();
 
 // A named id lookup returns the first id match, else the first HTML name match.
 function namedElement(list: Element[], key: string): Element | null {
@@ -1452,6 +1346,103 @@ abstract class LiveHtmlCollection implements ProxyHandler<HtmlCollectionProxyTar
   }
 }
 
+function formControlsNamedValue(
+  collection: LiveHtmlCollection,
+  name: string,
+): Idl.RadioNodeList | Element | null {
+  if (name === "") return null;
+  const matches = namedMatches(collection.list(), name);
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  // A RadioNodeList even when the matches aren't all radios.
+  return makeRadioNodeList(() => namedMatches(collection.list(), name), "form");
+}
+
+class QueryHtmlCollection extends LiveHtmlCollection {
+  readonly getList: () => Element[];
+  readonly seqKind: CollectionSeqKind;
+  readonly isFormControls: boolean;
+  constructor(
+    getList: () => Element[],
+    seqKind: CollectionSeqKind,
+    isFormControls: boolean,
+    owner: object | null = null,
+  ) {
+    super(owner);
+    this.getList = getList;
+    this.seqKind = seqKind;
+    this.isFormControls = isFormControls;
+  }
+  override list(): Element[] {
+    const curSeq = collectionSeq(this.seqKind);
+    if (this.cachedList !== null && this.cachedSeq === curSeq) return this.cachedList;
+    this.cachedList = this.getList();
+    this.cachedSeq = curSeq;
+    return this.cachedList;
+  }
+  override namesSeq(): number {
+    return exposedNamesSeq(this.seqKind);
+  }
+  override namedValue(name: string): Idl.RadioNodeList | Element | null {
+    if (this.isFormControls) return formControlsNamedValue(this, name);
+    return super.namedValue(name);
+  }
+  override set(
+    t: HtmlCollectionProxyTarget,
+    prop: string | symbol,
+    value: unknown,
+    receiver: unknown,
+  ): boolean {
+    if (receiver === this.proxy) {
+      const optionsOwner = t[OPTIONS_OWNER_SYM];
+      if (optionsOwner && isIndexKey(prop) && (value === null || value === undefined)) {
+        const o = selectOptionAt(optionsOwner, Number(prop) >>> 0);
+        if (o && o.parentNode) o.parentNode.removeChild(o);
+        return true;
+      }
+      if (optionsOwner && (prop === "length" || isIndexKey(prop))) {
+        // Only makeHtmlCollection's extras put a <select> under this symbol.
+        return optionsCollectionSet(optionsOwner, prop, value, this.list());
+      }
+      // selectedIndex is the prototype's setter, not an expando.
+      if (optionsOwner && prop === "selectedIndex") {
+        return Reflect.set(t, prop, value, receiver);
+      }
+    }
+    return super.set(t, prop, value, receiver);
+  }
+}
+
+function makeQueryHtmlCollection(
+  getList: () => Element[],
+  seqKind: CollectionSeqKind,
+  protoCls?: HtmlCollectionProto,
+  extras?: Record<string | symbol, unknown>,
+  owner: object | null = null,
+): HtmlCollectionProxyTarget {
+  // The selected prototype preserves subclass `instanceof`. Keep the live
+  // state in the WeakMap; a target property would leak into `ownKeys`.
+  const target = Object.create(
+    (protoCls || HtmlCollectionCls).prototype,
+  ) as HtmlCollectionProxyTarget;
+  if (extras) {
+    for (const key of Reflect.ownKeys(extras)) {
+      Object.defineProperty(target, key, {
+        value: extras[key],
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+  const isFormControls = protoCls?.prototype === HTMLFormControlsCollectionCls.prototype;
+  const handler = new QueryHtmlCollection(getList, seqKind, isFormControls, owner);
+  const proxy = new Proxy(target, handler);
+  handler.proxy = proxy;
+  htmlCollectionStates.set(proxy, handler);
+  return proxy;
+}
+
 class ChildrenCollection extends LiveHtmlCollection implements TreeReads {
   readonly parentId: number;
   treeReadsSeq = -1;
@@ -1506,16 +1497,6 @@ function makeChildrenCollection(
   return proxy;
 }
 
-function collectionState(target: object): HtmlCollectionState {
-  const state = htmlCollectionStates.get(target);
-  if (!state || state instanceof LiveHtmlCollection) throw new TypeError("Illegal invocation");
-  return state;
-}
-
-function hasShadowProp(s: HtmlCollectionState, prop: PropertyKey): boolean {
-  return s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop);
-}
-
 function elementChildrenList(parentId: number): Element[] {
   const ids = dom.elementChildIds(parentId);
   const out: Element[] = [];
@@ -1525,199 +1506,6 @@ function elementChildrenList(parentId: number): Element[] {
   }
   return out;
 }
-
-function asksTree(s: HtmlCollectionState): boolean {
-  if (s.childrenParentId < 0) return false;
-  const curSeq = ksState().childSeq | 0;
-  return s.cachedSeq !== curSeq && takeTreeRead(s, curSeq);
-}
-
-function collectionLength(s: HtmlCollectionState): number {
-  return asksTree(s) ? dom.childElementCount(s.childrenParentId) : memoGetList(s).length;
-}
-
-function collectionItem(s: HtmlCollectionState, index: number): Element | undefined {
-  if (!asksTree(s)) return memoGetList(s)[index];
-  const child = childFor(dom.elementChildIdAt(s.childrenParentId, index));
-  return isElementNode(child) ? child : undefined;
-}
-
-function memoGetList(s: HtmlCollectionState): Element[] {
-  const curSeq = collectionSeq(s.seqKind);
-  if (s.cachedList !== null && s.cachedSeq === curSeq) return s.cachedList;
-  s.cachedList = s.getList !== null ? s.getList() : elementChildrenList(s.childrenParentId);
-  s.cachedSeq = curSeq;
-  return s.cachedList;
-}
-
-function memoExposedNames(s: HtmlCollectionState, list: Element[]): string[] {
-  const curSeq = exposedNamesSeq(s.seqKind);
-  if (s.cachedNames !== null && s.cachedNamesSeq === curSeq) return s.cachedNames;
-  s.cachedNames = exposedNames(list);
-  s.cachedNamesSeq = curSeq;
-  return s.cachedNames;
-}
-
-// Supported names exclude indexes and own/prototype properties, as WebIDL
-// specifies for named-property visibility:
-// https://webidl.spec.whatwg.org/#legacy-platform-object-named-property-visibility
-function isVisibleName(s: HtmlCollectionState, t: object, prop: PropertyKey): prop is string {
-  if (typeof prop !== "string") return false;
-  if (isIndexKey(prop) && Number(prop) < 4294967295) return false;
-  if (hasShadowProp(s, prop) || prop in t) return false;
-  return memoExposedNames(s, memoGetList(s)).includes(prop);
-}
-
-const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
-  get(t, prop, receiver) {
-    const s = collectionState(t);
-    const isOwn = receiver === s.proxy;
-    if (isOwn && s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
-      return s.shadow[prop];
-    }
-    if (isOwn) {
-      if (prop === "length") return collectionLength(s);
-      if (isIndexKey(prop)) {
-        const index = Number(prop);
-        if (index < MAX_ARRAY_LENGTH) return collectionItem(s, index);
-      }
-    }
-    if (isOwn && typeof prop !== "symbol" && Object.prototype.hasOwnProperty.call(t, prop)) {
-      return Reflect.get(t, prop, receiver);
-    }
-    // Named lookup: visible names act as own properties, and they also
-    // answer reads through a derived object (`Object.create(coll).named`,
-    // WPT HTMLCollection-as-prototype). Anything else falls through to the
-    // prototype.
-    if (isVisibleName(s, t, prop)) {
-      const found = namedValue(t, prop, memoGetList(s), s.protoCls);
-      if (found) return found;
-    }
-    return Reflect.get(t, prop, receiver);
-  },
-  set(t, prop, value, receiver) {
-    const s = collectionState(t);
-    if (receiver !== s.proxy) {
-      return Reflect.set(t, prop, value, receiver);
-    }
-    const optionsOwner = t[OPTIONS_OWNER_SYM];
-    if (optionsOwner && isIndexKey(prop) && (value === null || value === undefined)) {
-      const o = selectOptionAt(optionsOwner, Number(prop) >>> 0);
-      if (o && o.parentNode) o.parentNode.removeChild(o);
-      return true;
-    }
-    if (optionsOwner && (prop === "length" || isIndexKey(prop))) {
-      // Only makeHtmlCollection's extras put a <select> under this symbol.
-      return optionsCollectionSet(optionsOwner, prop, value, memoGetList(s));
-    }
-    // selectedIndex is the prototype's setter, not an expando.
-    if (optionsOwner && prop === "selectedIndex") {
-      return Reflect.set(t, prop, value, receiver);
-    }
-    // Numeric indexes are read-only. Returning false causes strict-mode
-    // assignment to throw and sloppy-mode assignment to fail silently.
-    // Other names may shadow unless they resolve to a named property,
-    // whose WebIDL descriptor is non-configurable.
-    if (isIndexKey(prop)) return false;
-    if (typeof prop === "string" && memoExposedNames(s, memoGetList(s)).includes(prop)) {
-      return false;
-    }
-    if (!hasShadowProp(s, prop) && !Reflect.isExtensible(t)) return false;
-    if (s.shadow === null) s.shadow = Object.create(null) as Record<PropertyKey, unknown>;
-    s.shadow[prop] = value;
-    if (s.owner !== null && s.proxy !== null) pinnedChildren.set(s.owner, s.proxy);
-    return true;
-  },
-  has(t, prop) {
-    const s = collectionState(t);
-    if (hasShadowProp(s, prop)) return true;
-    if (prop === "length") return true;
-    if (isIndexKey(prop)) return Number(prop) < memoGetList(s).length;
-    if (typeof prop === "string" && memoExposedNames(s, memoGetList(s)).includes(prop)) return true;
-    return prop in t;
-  },
-  deleteProperty(t, prop) {
-    const s = collectionState(t);
-    if (s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
-      delete s.shadow[prop];
-      return true;
-    }
-    if (isIndexKey(prop) && Number(prop) < memoGetList(s).length) return false;
-    if (isVisibleName(s, t, prop)) return false;
-    return Reflect.deleteProperty(t, prop);
-  },
-  defineProperty(t, prop, desc) {
-    const s = collectionState(t);
-    if (typeof prop === "string") {
-      if (isIndexKey(prop) && Number(prop) < 4294967295) {
-        return false;
-      }
-      if (memoExposedNames(s, memoGetList(s)).includes(prop)) return false;
-    }
-    const ok = Reflect.defineProperty(t, prop, desc);
-    if (ok && s.owner !== null && s.proxy !== null) pinnedChildren.set(s.owner, s.proxy);
-    return ok;
-  },
-  setPrototypeOf(t, proto) {
-    const s = collectionState(t);
-    const ok = Reflect.setPrototypeOf(t, proto);
-    if (ok && s.owner !== null && s.proxy !== null) pinnedChildren.set(s.owner, s.proxy);
-    return ok;
-  },
-  preventExtensions(t) {
-    const s = collectionState(t);
-    const ok = Reflect.preventExtensions(t);
-    if (ok && s.owner !== null && s.proxy !== null) pinnedChildren.set(s.owner, s.proxy);
-    return ok;
-  },
-  ownKeys(t) {
-    const s = collectionState(t);
-    // Expose indexes, visible names, and string expandos, but omit `length`,
-    // prototype methods, and hidden symbols. Live-key descriptors stay
-    // configurable so the proxy can report the current collection.
-    const list = memoGetList(s);
-    const keys: (string | symbol)[] = [];
-    for (let i = 0; i < list.length; i++) keys.push(String(i));
-    for (const n of memoExposedNames(s, list)) {
-      if (isVisibleName(s, t, n)) keys.push(n);
-    }
-    const seen = new Set(keys);
-    const extras = s.shadow
-      ? [...Object.keys(s.shadow), ...Object.getOwnPropertyNames(t)]
-      : Object.getOwnPropertyNames(t);
-    for (const k of extras) {
-      if (!seen.has(k)) {
-        seen.add(k);
-        keys.push(k);
-      }
-    }
-    return keys;
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    const s = collectionState(t);
-    if (s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
-      return {
-        value: s.shadow[prop],
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      };
-    }
-    if (prop === "length") return hiddenDescriptor(memoGetList(s).length);
-    if (typeof prop === "string") {
-      if (isIndexKey(prop)) {
-        const index = Number(prop);
-        const list = memoGetList(s);
-        if (index < list.length) return indexDescriptor(list[index]);
-      }
-      if (isVisibleName(s, t, prop)) {
-        const named = namedValue(t, prop, memoGetList(s), s.protoCls);
-        if (named) return hiddenDescriptor(named);
-      }
-    }
-    return Reflect.getOwnPropertyDescriptor(t, prop);
-  },
-};
 
 // ----- DOMTokenList: live tokenized view for classList and reflected attributes.
 // Empty removals preserve absent attributes; expandos pin the list to its element.
