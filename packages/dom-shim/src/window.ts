@@ -1359,6 +1359,8 @@ function buildWindow(document: DocumentImpl) {
         const v = windowObj[prop];
         if (typeof v !== "function") return v;
         if (Reflect.get(v, KS_NO_BIND) || pageAssigned.has(v)) return v;
+        // Pages call a bare `hasOwnProperty.call(other, key)`, so these keep the caller's receiver.
+        if (v === Reflect.get(Object.prototype, prop)) return v;
         if (typeof prop === "string" && windowHandlerNames.has(prop)) return v;
         try {
           if (v.prototype && v.prototype.constructor === v) return v;

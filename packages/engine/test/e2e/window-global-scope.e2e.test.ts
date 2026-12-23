@@ -244,6 +244,29 @@ test("an inserted script reads the page's global screen and navigator", async ({
   });
 });
 
+test("inherited object methods and touch detection work through the window", async ({ page }) => {
+  const source = `(function () {
+    var nodes = document.querySelectorAll("p");
+    window.ownPageValue = 1;
+    return [
+      hasOwnProperty.call(nodes, "0"), hasOwnProperty.call({ a: 1 }, "a"),
+      hasOwnProperty.call({}, "document"), window.hasOwnProperty("ownPageValue"),
+      window.hasOwnProperty("missingPageValue"), propertyIsEnumerable.call({ a: 1 }, "a"),
+      "ontouchstart" in window, "ontouchstart" in globalThis, "ontouchstart" in document,
+      "ontouchstart" in document.body, "onclick" in window, "onclick" in document.body
+    ].join();
+  })()`;
+  await setContent(page, "<p>one</p>");
+  const result = await page.evaluate((text) => {
+    const script = document.createElement("script");
+    script.textContent = `window.__inserted = ${text};`;
+    document.body.appendChild(script);
+    return [(0, eval)(text), Reflect.get(window, "__inserted")];
+  }, source);
+  const expected = "true,true,false,true,false,true,false,false,false,false,true,true";
+  expect(result).toEqual([expected, expected]);
+});
+
 test("a write to a shim-owned window getter still lands", async ({ page }) => {
   await setContent(
     page,
