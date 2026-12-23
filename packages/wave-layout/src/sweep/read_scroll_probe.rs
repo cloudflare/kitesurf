@@ -171,10 +171,7 @@ fn clips_fragment(doc: &Document, fragment: &crate::fragment::Fragment) -> bool 
         .unwrap_or(false)
 }
 
-fn has_glyphs(
-    tree: &crate::fragment::FragmentTree,
-    fragment: &crate::fragment::Fragment,
-) -> bool {
+fn has_glyphs(tree: &crate::fragment::FragmentTree, fragment: &crate::fragment::Fragment) -> bool {
     tree.lines_for(fragment).iter().any(|line| {
         tree.line_items(line).iter().any(|item| {
             matches!(
@@ -192,8 +189,16 @@ fn paints_fragment(doc: &Document, fragment: &crate::fragment::Fragment) -> bool
     if let Some(el) = doc.element(node) {
         if matches!(
             &*el.local_name,
-            "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select"
-                | "object" | "embed"
+            "img"
+                | "svg"
+                | "canvas"
+                | "video"
+                | "iframe"
+                | "input"
+                | "textarea"
+                | "select"
+                | "object"
+                | "embed"
         ) {
             return true;
         }
@@ -308,11 +313,7 @@ fn ink_smaller(
             clip
         };
         let old_abs = clipped(raw, own_clip);
-        if painted
-            && old_abs.width > 0.0
-            && old_abs.height > 0.0
-            && sticks_out(old_abs, our_abs)
-        {
+        if painted && old_abs.width > 0.0 && old_abs.height > 0.0 && sticks_out(old_abs, our_abs) {
             let tag = fragment
                 .node_id
                 .and_then(|node| doc.element(node))
@@ -406,8 +407,10 @@ fn compare(
     let old_view = engine.view();
     let own = own_blocks(records, index);
     let mut tallies = Tallies::new();
-    let mut ink_stats = InkStats::default();
-    ink_stats.bytes = scroll_view.ink_bytes();
+    let mut ink_stats = InkStats {
+        bytes: scroll_view.ink_bytes(),
+        ..InkStats::default()
+    };
     for &(id, node) in &own {
         let name = doc
             .element(node)
@@ -515,8 +518,7 @@ fn compare(
         let ours = scroll_view.ink_overflow(piece);
         let expected = old_view.ink_overflow(old_piece);
         ink_stats.asked += 1;
-        let smaller = ours
-            .and_then(|ours| ink_smaller(engine, doc, &old_view, old_piece, ours));
+        let smaller = ours.and_then(|ours| ink_smaller(engine, doc, &old_view, old_piece, ours));
         let mut bigger = 0.0f32;
         if let Some(ours) = ours {
             ink_stats.answered += 1;
@@ -551,7 +553,9 @@ fn compare(
             }
         }
         let ok = match (ours, expected) {
-            (Some(ours), Some(expected)) => smaller.is_none() && bits_rect(ours) == bits_rect(expected),
+            (Some(ours), Some(expected)) => {
+                smaller.is_none() && bits_rect(ours) == bits_rect(expected)
+            }
             _ => false,
         };
         tallies.ask("ink_overflow", ours.is_some(), ok, || {

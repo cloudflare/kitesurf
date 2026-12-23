@@ -543,7 +543,10 @@ impl<'a, 't> ScrollView<'a, 't> {
         let size = scroll_end.extent(
             clips,
             child_scroll,
-            PhysicalSize { width: child_block.width, height: child_block.height },
+            PhysicalSize {
+                width: child_block.width,
+                height: child_block.height,
+            },
             (margin_x, margin_y),
             shift,
         );
