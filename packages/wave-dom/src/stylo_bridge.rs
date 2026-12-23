@@ -6,16 +6,19 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Namespace};
 use rustc_hash::FxHashMap;
 use selectors::attr::{
     AttrSelectorOperation, AttrSelectorOperator, CaseSensitivity, NamespaceConstraint,
+    ParsedCaseSensitivity,
 };
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::context::SelectorCaches;
@@ -24,6 +27,7 @@ use selectors::parser::Component;
 use selectors::sink::Push;
 use selectors::OpaqueElement;
 use servo_arc::{Arc as ServoArc, ArcBorrow};
+use smallvec::SmallVec;
 use style::animation::{AnimationSetKey, AnimationState};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::bloom::{id_hash32, AtomExt};
@@ -125,9 +129,35 @@ thread_local! {
     /// What the slots took that were asked for since the guard was made. There is none outside of
     /// `handle_snapshots`, as the slots can take other nodes by then.
     static SLOTTED_NODES: RefCell<Option<SlottedNodes>> = const { RefCell::new(None) };
+    // Backing slices for `elements_with_id` during a selector query without heap allocation
+    // in the common case; active only while `QueryIdScratchGuard` is live on the stack.
+    static QUERY_ID_SCRATCH: QueryIdScratch = const { QueryIdScratch::new() };
 }
 
 type SlottedNodes = FxHashMap<NodeId, Box<[WaveNode<'static>]>>;
+
+const INLINE_ID_SCRATCH: usize = 16;
+const MAX_SORTED_ID_MATCHES: usize = 32;
+
+struct QueryIdScratch {
+    inline: [UnsafeCell<MaybeUninit<WaveNode<'static>>>; INLINE_ID_SCRATCH],
+    used: Cell<usize>,
+    overflow_len: Cell<usize>,
+    overflow: RefCell<Vec<Box<[WaveNode<'static>]>>>,
+    active: Cell<bool>,
+}
+
+impl QueryIdScratch {
+    const fn new() -> Self {
+        Self {
+            inline: [const { UnsafeCell::new(MaybeUninit::uninit()) }; INLINE_ID_SCRATCH],
+            used: Cell::new(0),
+            overflow_len: Cell::new(0),
+            overflow: RefCell::new(Vec::new()),
+            active: Cell::new(false),
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1163,6 +1193,185 @@ impl<'a> NodeInfo for WaveNode<'a> {
     fn is_text_node(&self) -> bool { self.kind() == Some(NodeKind::Text) }
 }
 
+// Light document-tree membership only: shadow roots, shadow descendants, template contents
+// and detached nodes are excluded so selector ID fast paths stay within one tree scope.
+fn is_in_document_tree(doc: &Document, node: NodeId) -> bool {
+    let root = doc.root();
+    let template_owners = doc
+        .rare_doc
+        .as_deref()
+        .map(|rare| &rare.template_owners)
+        .filter(|owners| !owners.is_empty());
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if id == root {
+            return true;
+        }
+        let Some(links) = doc.links(id) else {
+            return false;
+        };
+        if matches!(links.kind, NodeKind::ShadowRoot | NodeKind::Document) {
+            return false;
+        }
+        if template_owners.is_some_and(|owners| owners.contains_key(&id)) {
+            return false;
+        }
+        current = links.parent;
+    }
+    false
+}
+
+fn containing_shadow_root(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_roots() {
+        return None;
+    }
+    let mut current = doc.links(node).and_then(|links| links.parent);
+    while let Some(id) = current {
+        let links = doc.links(id)?;
+        if links.kind == NodeKind::ShadowRoot {
+            return Some(id);
+        }
+        if links.kind == NodeKind::Document {
+            return None;
+        }
+        current = links.parent;
+    }
+    None
+}
+
+fn ancestor_path(doc: &Document, node: NodeId) -> SmallVec<[NodeId; 16]> {
+    let mut path = SmallVec::new();
+    let mut current = Some(node);
+    while let Some(id) = current {
+        path.push(id);
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    path.reverse();
+    path
+}
+
+fn cmp_in_same_tree(doc: &Document, a: NodeId, b: NodeId) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let path_a = ancestor_path(doc, a);
+    let path_b = ancestor_path(doc, b);
+    let common = path_a
+        .iter()
+        .zip(path_b.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if common == path_a.len() || common == path_b.len() {
+        return path_a.len().cmp(&path_b.len());
+    }
+    let parent = path_a[common - 1];
+    let child_a = path_a[common];
+    let child_b = path_b[common];
+    let mut child = doc.links(parent).and_then(|links| links.first_child());
+    while let Some(id) = child {
+        if id == child_a {
+            return Ordering::Less;
+        }
+        if id == child_b {
+            return Ordering::Greater;
+        }
+        child = doc.links(id).and_then(|links| links.next_sibling);
+    }
+    Ordering::Equal
+}
+
+fn document_elements_with_id<'a, 'b>(
+    doc: &Document,
+    doc_node: NodeId,
+    id: &AtomIdent,
+) -> Result<&'b [WaveNode<'a>], ()> {
+    if doc_node != doc.root() {
+        return Err(());
+    }
+    if doc.scripting()
+        && doc
+            .rare_doc
+            .as_deref()
+            .is_some_and(|rare| !rare.template_owners.is_empty())
+    {
+        return Err(());
+    }
+    elements_with_id_in_scope(doc, id, |node| is_in_document_tree(doc, node))
+}
+
+fn shadow_elements_with_id<'a, 'b>(
+    doc: &Document,
+    shadow: NodeId,
+    id: &AtomIdent,
+) -> Result<&'b [WaveNode<'a>], ()> {
+    if doc
+        .rare_doc
+        .as_deref()
+        .is_some_and(|rare| !rare.template_owners.is_empty())
+    {
+        return Err(());
+    }
+    elements_with_id_in_scope(doc, id, |node| {
+        containing_shadow_root(doc, node) == Some(shadow)
+    })
+}
+
+fn elements_with_id_in_scope<'a, 'b>(
+    doc: &Document,
+    id: &AtomIdent,
+    in_scope: impl Fn(NodeId) -> bool,
+) -> Result<&'b [WaveNode<'a>], ()> {
+    if !QUERY_ID_SCRATCH.with(|scratch| scratch.active.get()) {
+        return Err(());
+    }
+    let id_str: &str = &id.0;
+    if id_str.is_empty() || doc.is_quirks_mode() {
+        return Err(());
+    }
+    let Some(rare) = doc.rare_doc.as_deref() else {
+        return Ok(&[]);
+    };
+    let mut first: Option<NodeId> = None;
+    let mut rest: SmallVec<[NodeId; 8]> = SmallVec::new();
+    let mut overflowed = false;
+    let name_of = |node: NodeId| {
+        doc.element(node)
+            .and_then(|el| el.id_str(&doc.attr_pool, &doc.strings))
+    };
+    rare.id_index.for_each(id_str, &name_of, |node| {
+        if overflowed || !in_scope(node) {
+            return;
+        }
+        if first.is_none() {
+            first = Some(node);
+            return;
+        }
+        if rest.len() + 1 >= MAX_SORTED_ID_MATCHES {
+            overflowed = true;
+            return;
+        }
+        rest.push(node);
+    });
+    if overflowed {
+        return Err(());
+    }
+    let Some(first) = first else {
+        return Ok(&[]);
+    };
+    if rest.is_empty() {
+        // SAFETY: `QUERY_ID_SCRATCH` is active for this query and outlives `'b`.
+        return Ok(unsafe { store_query_id_slice(&[handle(first)]) });
+    }
+    let mut all: SmallVec<[NodeId; 16]> = SmallVec::with_capacity(rest.len() + 1);
+    all.push(first);
+    all.extend(rest);
+    all.sort_by(|&a, &b| cmp_in_same_tree(doc, a, b));
+    all.dedup();
+    let nodes: SmallVec<[WaveNode<'static>; 16]> = all.into_iter().map(handle).collect();
+    // SAFETY: `QUERY_ID_SCRATCH` is active for this query and outlives `'b`.
+    Ok(unsafe { store_query_id_slice(&nodes) })
+}
+
 #[rustfmt::skip]
 impl<'a> TDocument for WaveNode<'a> {
     type ConcreteNode = WaveNode<'a>;
@@ -1170,6 +1379,12 @@ impl<'a> TDocument for WaveNode<'a> {
     fn is_html_document(&self) -> bool { !self.doc().is_xml() }
     fn quirks_mode(&self) -> style::context::QuirksMode { self.doc().quirks_mode() }
     fn shared_lock(&self) -> &style::shared_lock::SharedRwLock { self.doc().shared_lock() }
+    fn elements_with_id<'b>(&self, id: &AtomIdent) -> Result<&'b [WaveNode<'a>], ()>
+    where
+        Self: 'b,
+    {
+        document_elements_with_id(self.doc(), self.id, id)
+    }
 }
 
 #[rustfmt::skip]
@@ -1182,6 +1397,12 @@ impl<'a> TShadowRoot for WaveNode<'a> {
     }
     fn style_data<'b>(&self) -> Option<&'b style::stylist::CascadeData> where Self: 'b {
         Some(self.doc().shadow_root_data(self.node_id())?.cascade_data.as_ref())
+    }
+    fn elements_with_id<'b>(&self, id: &AtomIdent) -> Result<&'b [WaveNode<'a>], ()>
+    where
+        Self: 'b,
+    {
+        shadow_elements_with_id(self.doc(), self.id, id)
     }
 }
 
@@ -1252,7 +1473,7 @@ impl<'a> TNode for WaveNode<'a> {
     #[inline] fn prev_sibling(&self) -> Option<Self> { self.doc().prev_sibling(self.node_id()).map(|id| self.node(id)) }
     #[inline] fn next_sibling(&self) -> Option<Self> { self.link(|l| l.next_sibling) }
     fn owner_doc(&self) -> Self::ConcreteDocument { self.node(self.doc().root()) }
-    fn is_in_document(&self) -> bool { self.doc().is_in_document(self.node_id()) }
+    fn is_in_document(&self) -> bool { is_in_document_tree(self.doc(), self.node_id()) }
     #[inline] fn traversal_parent(&self) -> Option<Self::ConcreteElement> {
         flat_parent_element(self.doc(), self.node_id()).map(|id| self.node(id))
     }
@@ -2925,6 +3146,105 @@ impl Drop for QueryTemplateContentsGuard {
     }
 }
 
+struct QueryIdScratchGuard {
+    prev_active: bool,
+    prev_used: usize,
+    prev_overflow: usize,
+}
+
+impl QueryIdScratchGuard {
+    fn enter() -> Self {
+        QUERY_ID_SCRATCH.with(|scratch| {
+            let prev_active = scratch.active.replace(true);
+            let prev_used = scratch.used.get();
+            let prev_overflow = scratch.overflow_len.get();
+            Self {
+                prev_active,
+                prev_used,
+                prev_overflow,
+            }
+        })
+    }
+}
+
+impl Drop for QueryIdScratchGuard {
+    fn drop(&mut self) {
+        QUERY_ID_SCRATCH.with(|scratch| {
+            scratch.active.set(self.prev_active);
+            scratch.used.set(self.prev_used);
+            if scratch.overflow_len.get() > self.prev_overflow {
+                scratch.overflow.borrow_mut().truncate(self.prev_overflow);
+                scratch.overflow_len.set(self.prev_overflow);
+            }
+        });
+    }
+}
+
+// SAFETY: Caller must be inside an active `QueryIdScratchGuard` that outlives `'a`.
+unsafe fn store_query_id_slice<'a>(nodes: &[WaveNode<'static>]) -> &'a [WaveNode<'static>] {
+    if nodes.is_empty() {
+        return &[];
+    }
+    let ptr: *const [WaveNode<'static>] = QUERY_ID_SCRATCH.with(|scratch| {
+        debug_assert!(scratch.active.get());
+        let start = scratch.used.get();
+        let end = start + nodes.len();
+        if end <= INLINE_ID_SCRATCH {
+            for (offset, &node) in nodes.iter().enumerate() {
+                // SAFETY: Disjoint indices in `start..end` are written once per guard scope.
+                unsafe {
+                    (*scratch.inline[start + offset].get()).write(node);
+                }
+            }
+            scratch.used.set(end);
+            let base = scratch.inline[start].get().cast::<WaveNode<'static>>();
+            std::ptr::slice_from_raw_parts(base, nodes.len())
+        } else {
+            let boxed: Box<[WaveNode<'static>]> = nodes.into();
+            let raw = std::ptr::from_ref::<[WaveNode<'static>]>(&*boxed);
+            scratch.overflow.borrow_mut().push(boxed);
+            scratch.overflow_len.set(scratch.overflow_len.get() + 1);
+            raw
+        }
+    });
+    // SAFETY: `QueryIdScratchGuard` keeps inline slots and overflow boxes alive for `'a`.
+    unsafe { &*ptr }
+}
+
+// Stylo's `get_id` treats `[id=...]` as an ID lookup without checking `i` flags, empty
+// values, or foreign-element attribute name folding; fall back to walking for those.
+fn selector_allows_id_index(doc: &Document, selector_list: &SelectorList) -> bool {
+    let [selector] = selector_list.slice() else {
+        return false;
+    };
+    if doc.is_quirks_mode() {
+        return false;
+    }
+    if doc.scripting()
+        && doc
+            .rare_doc
+            .as_deref()
+            .is_some_and(|rare| !rare.template_owners.is_empty())
+    {
+        return false;
+    }
+    !selector.iter_raw_match_order().any(|component| {
+        matches!(
+            component,
+            Component::AttributeInNoNamespace {
+                local_name,
+                operator: AttrSelectorOperator::Equal,
+                case_sensitivity,
+                value,
+                ..
+            } if local_name.0 == local_name!("id")
+                && (value.0.is_empty()
+                    || matches!(case_sensitivity, ParsedCaseSensitivity::AsciiCaseInsensitive)
+                    || !doc.is_xml())
+        )
+    })
+}
+
 fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     doc: &'a Document,
     scope: NodeId,
@@ -2934,6 +3254,7 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     let _doc_guard = DocGuard::set(doc);
     let _query_guard = QueryTemplateContentsGuard::enter();
     let _light_guard = QueryLightTreeGuard::enter();
+    let _id_guard = selector_allows_id_index(doc, selector_list).then(QueryIdScratchGuard::enter);
     let root = handle(scope);
     stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
 }
@@ -3523,11 +3844,13 @@ mod tests {
     use markup5ever::{local_name, LocalName};
     use servo_arc::Arc as ServoArc;
     use style::color::AbsoluteColor;
+    use style::dom::{TDocument, TNode, TShadowRoot};
     use style::properties::PropertyDeclarationBlock;
     use style::selector_parser::PseudoElement;
     use style::shared_lock::Locked;
     use style::values::computed::length_percentage::Unpacked;
     use style::values::computed::{BoxSizing, DirectionProperty, Display, Size, TextAlign};
+    use style::values::AtomIdent;
     use stylo_dom::ElementState;
 
     fn hint_css_for(doc: &Document, node: NodeId) -> Option<String> {
@@ -3675,6 +3998,335 @@ mod tests {
         for parsed in ["#-a", "#\\31 a", " #a", "#a b", "#a.b", "#\u{e9}"] {
             assert_eq!(super::plain_id_selector(parsed), None, "{parsed}");
         }
+    }
+
+    fn walk_all_without_id_index(doc: &Document, scope: NodeId, css: &str) -> Vec<NodeId> {
+        let list = super::try_parse_selector_list(doc, css).unwrap();
+        let _doc_guard = super::DocGuard::set(doc);
+        let _query_guard = super::QueryTemplateContentsGuard::enter();
+        let _light_guard = super::QueryLightTreeGuard::enter();
+        let mut results: super::QuerySelectorAllResult<super::WaveNode<'_>> = Default::default();
+        super::stylo_query_selector::<super::WaveNode<'_>, super::QueryAll>(
+            super::handle(scope),
+            &list,
+            &mut results,
+            super::MayUseInvalidation::No,
+        );
+        results.into_iter().map(|node| node.node_id()).collect()
+    }
+
+    fn walk_first_without_id_index(doc: &Document, scope: NodeId, css: &str) -> Option<NodeId> {
+        let list = super::try_parse_selector_list(doc, css).unwrap();
+        let _doc_guard = super::DocGuard::set(doc);
+        let _query_guard = super::QueryTemplateContentsGuard::enter();
+        let _light_guard = super::QueryLightTreeGuard::enter();
+        let mut result: Option<super::WaveNode<'_>> = None;
+        super::stylo_query_selector::<super::WaveNode<'_>, super::QueryFirst>(
+            super::handle(scope),
+            &list,
+            &mut result,
+            super::MayUseInvalidation::No,
+        );
+        result.map(|node| node.node_id())
+    }
+
+    fn assert_id_query_matches_walk(doc: &Document, scope: NodeId, css: &str) -> Vec<NodeId> {
+        let walked_all = walk_all_without_id_index(doc, scope, css);
+        let walked_first = walk_first_without_id_index(doc, scope, css);
+        assert_eq!(
+            query_selector_all(doc, scope, css),
+            Ok(walked_all.clone()),
+            "{css}"
+        );
+        assert_eq!(query_selector(doc, scope, css), Ok(walked_first), "{css}");
+        walked_all
+    }
+
+    #[test]
+    fn elements_with_id_accelerates_document_combinator_and_scoped_queries() {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><div id=a><p class=x><span id=leaf></span></p></div>\
+             <div id=tail><h1 class=hit></h1></div></body>",
+        );
+        let a = doc.get_element_by_id("a").expect("a");
+        let p = query_selector(&doc, a, "p").unwrap().expect("p");
+        let tail = doc.get_element_by_id("tail").expect("tail");
+        let detached = create(&mut doc, "div", &[("id", "tail")]);
+        let detached_h1 = create(&mut doc, "h1", &[("class", "hit")]);
+        doc.append_child(detached, detached_h1);
+        let root = doc.root();
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let _id_guard = super::QueryIdScratchGuard::enter();
+            let root_handle: super::WaveNode<'_> = super::handle(root);
+            let tail_handle: super::WaveNode<'_> = super::handle(tail);
+            let found: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("tail"));
+            assert_eq!(found, Ok(&[tail_handle][..]));
+            let missing: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("missing"));
+            let empty: &[super::WaveNode<'_>] = &[];
+            assert_eq!(missing, Ok(empty));
+        }
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let root_handle: super::WaveNode<'_> = super::handle(root);
+            let inactive: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("tail"));
+            assert_eq!(inactive, Err(()));
+        }
+        for css in [
+            "#tail > h1",
+            "#tail .hit",
+            "div#tail",
+            "#a span#leaf",
+            "#missing > h1",
+            "#a + #tail",
+            ":scope #tail > h1",
+        ] {
+            assert_id_query_matches_walk(&doc, root, css);
+        }
+        for css in ["#leaf", "#a > p", "#tail > h1"] {
+            assert_id_query_matches_walk(&doc, a, css);
+        }
+        assert_id_query_matches_walk(&doc, p, "#a span");
+    }
+
+    #[test]
+    fn elements_with_id_sorts_duplicates_and_falls_back_above_cap() {
+        let mut doc = Document::new();
+        let d1 = create(&mut doc, "div", &[("id", "dup")]);
+        let b1 = create(&mut doc, "b", &[("id", "b1")]);
+        doc.append_child(d1, b1);
+        let d2 = create(&mut doc, "div", &[("id", "dup")]);
+        let b2 = create(&mut doc, "b", &[("id", "b2")]);
+        doc.append_child(d2, b2);
+        doc.append_child(doc.root(), d1);
+        doc.append_child(doc.root(), d2);
+        let nest = create(&mut doc, "section", &[("id", "nest")]);
+        let inner_nest = create(&mut doc, "div", &[("id", "nest")]);
+        let i1 = create(&mut doc, "i", &[("id", "i1")]);
+        doc.append_child(inner_nest, i1);
+        doc.append_child(nest, inner_nest);
+        doc.append_child(doc.root(), nest);
+        assert!(doc.insert_before(d1, d2));
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let _id_guard = super::QueryIdScratchGuard::enter();
+            let root_handle: super::WaveNode<'_> = super::handle(doc.root());
+            let d2_handle: super::WaveNode<'_> = super::handle(d2);
+            let d1_handle: super::WaveNode<'_> = super::handle(d1);
+            let dup: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("dup"));
+            assert_eq!(dup, Ok(&[d2_handle, d1_handle][..]));
+        }
+        assert_id_query_matches_walk(&doc, doc.root(), "#dup");
+        assert_id_query_matches_walk(&doc, doc.root(), "#dup > b");
+        assert_id_query_matches_walk(&doc, doc.root(), "#nest > i");
+        let nested = assert_id_query_matches_walk(&doc, doc.root(), "#nest i");
+        assert_eq!(nested, vec![i1]);
+        assert_eq!(query_selector(&doc, doc.root(), "#dup > b"), Ok(Some(b2)));
+        let mut many_divs = Vec::new();
+        let mut many_spans = Vec::new();
+        for _ in 0..33 {
+            let div = create(&mut doc, "div", &[("id", "many")]);
+            let span = create(&mut doc, "span", &[]);
+            doc.append_child(div, span);
+            doc.append_child(doc.root(), div);
+            many_divs.push(div);
+            many_spans.push(span);
+        }
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let _id_guard = super::QueryIdScratchGuard::enter();
+            let root_handle: super::WaveNode<'_> = super::handle(doc.root());
+            let many: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("many"));
+            assert_eq!(many, Err(()));
+        }
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#many"),
+            many_divs
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#many > span"),
+            many_spans
+        );
+    }
+
+    #[test]
+    fn elements_with_id_handles_shadow_roots_detached_subtrees_and_quirks() {
+        let mut doc = Document::new();
+        let host = create(&mut doc, "div", &[("id", "host")]);
+        let slotted = create(&mut doc, "b", &[("id", "slotted")]);
+        doc.append_child(host, slotted);
+        doc.append_child(doc.root(), host);
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow");
+        let s = create(&mut doc, "div", &[("id", "s")]);
+        let span = create(&mut doc, "span", &[("class", "in")]);
+        doc.append_child(s, span);
+        doc.append_child(shadow, s);
+        let inner_host = create(&mut doc, "div", &[("id", "inner_host")]);
+        doc.append_child(shadow, inner_host);
+        let inner_shadow = doc
+            .attach_shadow(inner_host, ShadowRootMode::Open)
+            .expect("inner shadow");
+        let deep = create(&mut doc, "em", &[("id", "deep")]);
+        doc.append_child(inner_shadow, deep);
+        let det_host = create(&mut doc, "div", &[("id", "det_host")]);
+        let det_shadow = doc
+            .attach_shadow(det_host, ShadowRootMode::Open)
+            .expect("detached shadow");
+        let ds = create(&mut doc, "p", &[("id", "ds")]);
+        let u = create(&mut doc, "u", &[]);
+        doc.append_child(ds, u);
+        doc.append_child(det_shadow, ds);
+        let det = create(&mut doc, "div", &[("id", "det")]);
+        let di = create(&mut doc, "i", &[("id", "di")]);
+        doc.append_child(det, di);
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let in_doc = |node: NodeId| {
+                let handle: super::WaveNode<'_> = super::handle(node);
+                TNode::is_in_document(&handle)
+            };
+            assert!(in_doc(doc.root()));
+            assert!(in_doc(host));
+            assert!(!in_doc(shadow));
+            assert!(!in_doc(s));
+            assert!(!in_doc(det));
+            assert!(!in_doc(det_shadow));
+        }
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let _id_guard = super::QueryIdScratchGuard::enter();
+            let shadow_handle: super::WaveNode<'_> = super::handle(shadow);
+            let det_shadow_handle: super::WaveNode<'_> = super::handle(det_shadow);
+            let s_handle: super::WaveNode<'_> = super::handle(s);
+            let ds_handle: super::WaveNode<'_> = super::handle(ds);
+            let found_s: Result<&[super::WaveNode<'_>], ()> =
+                TShadowRoot::elements_with_id(&shadow_handle, &AtomIdent::from("s"));
+            assert_eq!(found_s, Ok(&[s_handle][..]));
+            let slotted_in_shadow: Result<&[super::WaveNode<'_>], ()> =
+                TShadowRoot::elements_with_id(&shadow_handle, &AtomIdent::from("slotted"));
+            let empty: &[super::WaveNode<'_>] = &[];
+            assert_eq!(slotted_in_shadow, Ok(empty));
+            let deep_in_outer: Result<&[super::WaveNode<'_>], ()> =
+                TShadowRoot::elements_with_id(&shadow_handle, &AtomIdent::from("deep"));
+            assert_eq!(deep_in_outer, Ok(empty));
+            let found_ds: Result<&[super::WaveNode<'_>], ()> =
+                TShadowRoot::elements_with_id(&det_shadow_handle, &AtomIdent::from("ds"));
+            assert_eq!(found_ds, Ok(&[ds_handle][..]));
+        }
+        for scope in [doc.root(), shadow, s, inner_shadow, det_shadow, det] {
+            for css in ["#s > .in", "#slotted", "#deep", "#ds > u", "#di"] {
+                assert_id_query_matches_walk(&doc, scope, css);
+            }
+        }
+        let mut quirks = Document::new();
+        quirks.set_quirks_mode(style::context::QuirksMode::Quirks);
+        let div = create(&mut quirks, "div", &[("id", "FOO")]);
+        let span = create(&mut quirks, "span", &[]);
+        quirks.append_child(div, span);
+        quirks.append_child(quirks.root(), div);
+        {
+            let _doc_guard = super::DocGuard::set(&quirks);
+            let _id_guard = super::QueryIdScratchGuard::enter();
+            let root_handle: super::WaveNode<'_> = super::handle(quirks.root());
+            let result: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("foo"));
+            assert_eq!(result, Err(()));
+        }
+        assert_eq!(
+            assert_id_query_matches_walk(&quirks, quirks.root(), "#foo > span"),
+            vec![span]
+        );
+    }
+
+    #[test]
+    fn elements_with_id_falls_back_for_templates_and_id_attribute_selectors() {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><template><div id=t><span id=ts></span></div></template>\
+             <div id=t><b id=tb></b></div></body>",
+        );
+        let template = query_selector(&doc, doc.root(), "template")
+            .unwrap()
+            .expect("template");
+        let contents = doc
+            .element(template)
+            .expect("template element")
+            .template_contents()
+            .expect("contents");
+        let template_t = query_selector(&doc, contents, "div")
+            .unwrap()
+            .expect("template t");
+        let ts = query_selector(&doc, template_t, "span")
+            .unwrap()
+            .expect("ts");
+        let light_t = doc.get_element_by_id("t").expect("light t");
+        let tb = doc.get_element_by_id("tb").expect("tb");
+        {
+            let _doc_guard = super::DocGuard::set(&doc);
+            let _id_guard = super::QueryIdScratchGuard::enter();
+            let root_handle: super::WaveNode<'_> = super::handle(doc.root());
+            let result: Result<&[super::WaveNode<'_>], ()> =
+                TDocument::elements_with_id(&root_handle, &AtomIdent::from("t"));
+            assert_eq!(result, Err(()));
+        }
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#t"),
+            vec![template_t, light_t]
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#t > span"),
+            vec![ts]
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#t > b"),
+            vec![tb]
+        );
+        doc.set_scripting(false);
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#t"),
+            vec![light_t]
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#t > span"),
+            Vec::<NodeId>::new()
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "#t > b"),
+            vec![tb]
+        );
+        let mut doc = Document::from_html(
+            "<!doctype html><body><div id=\"FOO\"><span id=s1></span></div>\
+             <div id=\"\"><span id=s2></span></div></body>",
+        );
+        let body = query_selector(&doc, doc.root(), "body")
+            .unwrap()
+            .expect("body");
+        let svg = doc.create_element(LocalName::from("svg"), NamespaceId::Svg, None);
+        doc.set_attr(svg, LocalName::from("ID"), NamespaceId::None, None, "cap");
+        let c1 = doc.create_element(LocalName::from("circle"), NamespaceId::Svg, None);
+        doc.set_attr(c1, LocalName::from("id"), NamespaceId::None, None, "c1");
+        doc.append_child(svg, c1);
+        doc.append_child(body, svg);
+        let s1 = doc.get_element_by_id("s1").expect("s1");
+        let s2 = doc.get_element_by_id("s2").expect("s2");
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "[id=\"foo\" i] > span"),
+            vec![s1]
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "div[id=\"\"] > span"),
+            vec![s2]
+        );
+        assert_eq!(
+            assert_id_query_matches_walk(&doc, doc.root(), "[id=\"cap\"] > circle"),
+            vec![c1]
+        );
     }
 
     #[test]
