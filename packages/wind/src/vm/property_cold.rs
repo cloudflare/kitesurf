@@ -320,8 +320,10 @@ fn update_existing_slot(
     if !slot.flags.is_writable() {
         return Ok(false);
     }
-    write_own_slot(vm, id, slot.offset, value)?;
-    bump_proto_if_needed(vm, id);
+    if read_own_slot(vm, id, header, slot.offset).to_bits() != value.to_bits() {
+        write_own_slot(vm, id, slot.offset, value)?;
+        bump_proto_if_needed(vm, id);
+    }
     Ok(true)
 }
 fn get_dict_property(
@@ -517,17 +519,15 @@ pub(super) fn try_set_own(
             }
             return Ok(false);
         }
-        let mut updated = false;
-        {
-            let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
-                return Ok(false);
-            };
-            if let Some(entry) = dict.get_mut(atom) {
-                entry.value = value;
-                updated = true;
-            }
+        if entry.value.to_bits() == value.to_bits() {
+            return Ok(true);
         }
-        if updated {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut_same_bytes(header.aux) else {
+            return Ok(false);
+        };
+        if let Some(entry) = dict.get_mut(atom) {
+            entry.value = value;
+            drop(dict);
             bump_proto_if_needed(vm, id);
         }
         return Ok(true);
@@ -545,8 +545,10 @@ pub(super) fn try_set_own(
             Ok(false)
         };
     }
-    write_own_slot(vm, id, slot.offset, value)?;
-    bump_proto_if_needed(vm, id);
+    if read_own_slot(vm, id, header, slot.offset).to_bits() != value.to_bits() {
+        write_own_slot(vm, id, slot.offset, value)?;
+        bump_proto_if_needed(vm, id);
+    }
     Ok(true)
 }
 fn current_frame_strict(vm: &Vm) -> bool {

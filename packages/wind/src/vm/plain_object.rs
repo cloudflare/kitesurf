@@ -311,20 +311,32 @@ pub(super) fn overwrite(
     atom: Atom,
     value: Value,
 ) -> Option<bool> {
-    let written = if header.shape == ShapeId::DICT {
+    if header.shape == ShapeId::DICT {
         let dicts = &mut vm.heap.dicts;
         let place = dicts.get_raw(header.aux)?.position(atom)?;
-        let mut dict = dicts.get_raw_mut_storing_at(header.aux, place, value)?;
-        let entry = dict.entry_mut(place)?;
-        let writable = accepts_writes(entry.flags);
-        if writable {
-            entry.value = value;
+        let current = *dicts.get_raw(header.aux)?.slots().get(place)?;
+        if !accepts_writes(current.flags) {
+            return Some(false);
         }
-        writable
-    } else {
-        let slot = place(vm, header.shape, atom)?;
-        accepts_writes(slot.flags) && write_own_slot(vm, id, slot.offset, value).is_ok()
-    };
+        if current.value.to_bits() == value.to_bits() {
+            return Some(true);
+        }
+        let mut dict = dicts.get_raw_mut_storing_at(header.aux, place, value)?;
+        dict.entry_mut(place)?.value = value;
+        drop(dict);
+        if header.flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
+        return Some(true);
+    }
+    let slot = place(vm, header.shape, atom)?;
+    if !accepts_writes(slot.flags) {
+        return Some(false);
+    }
+    if read_own_slot(vm, id, header, slot.offset).to_bits() == value.to_bits() {
+        return Some(true);
+    }
+    let written = write_own_slot(vm, id, slot.offset, value).is_ok();
     if written && header.flags & FLAG_IS_PROTO != 0 {
         vm.heap.shapes.bump_proto_for_object(id);
     }

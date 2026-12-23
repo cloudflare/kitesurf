@@ -516,7 +516,7 @@ fn new_target_context(
     let mut context_header = ObjHeader::new(ObjectKind::NativeFn);
     context_header.proto = header.proto;
     context_header.payload = header.payload;
-    context_header.flags = header.flags;
+    context_header.flags = header.flags & !crate::heap::FLAG_IS_PROTO;
     context_header.aux_u32 = header.aux_u32;
     let id = vm.rooted_alloc_object(SlabClass::Class2, context_header);
     let context = Value::from_object(id);
