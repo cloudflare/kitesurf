@@ -164,7 +164,7 @@ impl Sweep<'_, '_> {
             height: lines.height,
             first_baseline: lines.first.0 + lines.first.1,
             last_baseline: lines.last.0 + lines.last.1,
-            widths: [width; 2],
+            widths: lines.widths,
         });
     }
 

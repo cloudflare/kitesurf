@@ -1,0 +1,1250 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Lines of plain ASCII text from word widths alone: no items, no parts, no plans.
+//! Anything the quick path does not know returns `None`, and the caller runs the full path.
+
+use wave_dom::Document;
+use wave_text::bidi_segment::{BreakOpportunity, WhiteSpaceMode};
+use wave_text::fonts::{FontId, FontRegistry};
+use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams};
+use wave_text::TextContext;
+
+use super::plain::Lines;
+use super::*;
+use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
+
+const SLOT_BYTES: usize = 16;
+const INITIAL_SLOTS: usize = 4096;
+/// 65,536 slots of 16 bytes is 1 MB, the most that the table may take.
+const MAX_SLOTS: usize = 1 << 16;
+const LOAD_NUM: usize = 3;
+const LOAD_DEN: usize = 4;
+
+/// Why a paragraph left the quick path. The order is the order of `REASON_NAMES`.
+pub(super) const R_BLOCK_STYLE: u8 = 0;
+pub(super) const R_INLINE_STYLE: u8 = 1;
+pub(super) const R_ELEMENT: u8 = 2;
+pub(super) const R_WORD_NONASCII: u8 = 3;
+pub(super) const R_SPAN: u8 = 4;
+pub(super) const R_BREAK: u8 = 5;
+pub(super) const REASON_COUNT: usize = 6;
+pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
+    "blockStyle",
+    "inlineStyle",
+    "element",
+    "wordNonAscii",
+    "span",
+    "break",
+];
+
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Zero marks an empty slot, so a stored key is never zero.
+    key: u64,
+    width: f32,
+    trailing: f32,
+}
+
+const EMPTY_SLOT: Slot = Slot {
+    key: 0,
+    width: 0.0,
+    trailing: 0.0,
+};
+
+const _: () = assert!(std::mem::size_of::<Slot>() <= SLOT_BYTES);
+
+/// Open-addressed table of segment widths. It starts at 4,096 slots and doubles up to 1 MB.
+/// When it is at its largest and three quarters full it keeps what it holds and new words
+/// are shaped without being stored, so a page with many distinct words stays correct.
+struct Table {
+    slots: Vec<Slot>,
+    len: usize,
+}
+
+impl Table {
+    fn new() -> Self {
+        Self {
+            slots: vec![EMPTY_SLOT; INITIAL_SLOTS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn home(key: u64, mask: usize) -> usize {
+        ((key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask
+    }
+
+    #[inline]
+    fn lookup(&self, key: u64) -> Option<(f32, f32)> {
+        let mask = self.slots.len() - 1;
+        let mut index = Self::home(key, mask);
+        loop {
+            let slot = self.slots[index];
+            if slot.key == 0 {
+                return None;
+            }
+            if slot.key == key {
+                return Some((slot.width, slot.trailing));
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: u64, width: f32, trailing: f32) {
+        if (self.len + 1) * LOAD_DEN >= self.slots.len() * LOAD_NUM {
+            if self.slots.len() >= MAX_SLOTS {
+                return;
+            }
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut index = Self::home(key, mask);
+        loop {
+            let slot = &mut self.slots[index];
+            if slot.key == 0 {
+                *slot = Slot {
+                    key,
+                    width,
+                    trailing,
+                };
+                self.len += 1;
+                return;
+            }
+            if slot.key == key {
+                *slot = Slot {
+                    key,
+                    width,
+                    trailing,
+                };
+                return;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let next = (self.slots.len() * 2).min(MAX_SLOTS);
+        let old = std::mem::replace(&mut self.slots, vec![EMPTY_SLOT; next]);
+        self.len = 0;
+        let mask = self.slots.len() - 1;
+        for slot in old {
+            if slot.key == 0 {
+                continue;
+            }
+            let mut index = Self::home(slot.key, mask);
+            while self.slots[index].key != 0 {
+                index = (index + 1) & mask;
+            }
+            self.slots[index] = slot;
+            self.len += 1;
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.slots.len() * SLOT_BYTES
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FontPick {
+    /// -2 is not resolved yet, -1 is no font, otherwise the font index.
+    font: i32,
+    weight: f32,
+}
+
+const UNRESOLVED: FontPick = FontPick {
+    font: -2,
+    weight: 0.0,
+};
+
+/// What the quick path needs of one style, worked out once per style.
+struct QuickStyle {
+    ok: bool,
+    font_key: u64,
+    /// Rounded font metrics of the font that the style resolves with no text.
+    ascent: f32,
+    descent: f32,
+    x_height: f32,
+    font_size: f32,
+    /// Leading-inclusive extents of that font: the strut, and the box of an inline edge.
+    extents: BoxExtents,
+    font_weight: f32,
+    kerning: bool,
+    ligatures: bool,
+    features: ShapeFeatures,
+    /// Font choices by the first byte of a piece.
+    picks: Vec<FontPick>,
+    /// Part metrics by font key (0 for none, index + 1 otherwise).
+    metrics: Vec<(u32, f32, f32, f32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    EdgeStart,
+    EdgeEnd,
+}
+
+#[derive(Clone, Copy)]
+struct QItem {
+    kind: Kind,
+    width: f32,
+    trailing: f32,
+    visible: bool,
+    break_after: bool,
+    base: BaselineShift,
+    over: f32,
+    under: f32,
+    line_height: f32,
+}
+
+#[derive(Clone, Copy)]
+enum Frame {
+    Enter(NodeId, StyleId, u32, BaselineShift),
+    Exit(StyleId, u32, bool),
+}
+
+/// What the paragraph holds, in document order, before shaping.
+#[derive(Clone, Copy)]
+enum Event {
+    Text {
+        start: u32,
+        len: u32,
+        style_id: StyleId,
+        qs: u32,
+        base: BaselineShift,
+    },
+    EdgeStart {
+        width: f32,
+        base: BaselineShift,
+        over: f32,
+        under: f32,
+    },
+    EdgeEnd {
+        width: f32,
+    },
+}
+
+/// State that the quick path keeps across paragraphs of one sweep.
+pub(super) struct Quick {
+    table: Table,
+    /// Style id to index in `style_list`.
+    styles: Vec<Option<u32>>,
+    style_list: Vec<QuickStyle>,
+    flow: String,
+    events: Vec<Event>,
+    breaks: Vec<BreakOpportunity>,
+    probe_breaks: Vec<BreakOpportunity>,
+    items: Vec<QItem>,
+    shaped: ShapedBuffer,
+    stack: Vec<Frame>,
+    children: Vec<NodeId>,
+    pub(super) quick_paragraphs: u32,
+    pub(super) fallback_paragraphs: u32,
+    pub(super) quick_bytes: u64,
+    pub(super) fallback_bytes: u64,
+    pub(super) reasons: [u32; REASON_COUNT],
+    pub(super) table_hits: u64,
+    pub(super) table_misses: u64,
+}
+
+impl Quick {
+    pub(super) fn new() -> Self {
+        Self {
+            table: Table::new(),
+            styles: Vec::new(),
+            style_list: Vec::new(),
+            flow: String::new(),
+            events: Vec::new(),
+            breaks: Vec::new(),
+            probe_breaks: Vec::new(),
+            items: Vec::new(),
+            shaped: ShapedBuffer::default(),
+            stack: Vec::new(),
+            children: Vec::new(),
+            quick_paragraphs: 0,
+            fallback_paragraphs: 0,
+            quick_bytes: 0,
+            fallback_bytes: 0,
+            reasons: [0; REASON_COUNT],
+            table_hits: 0,
+            table_misses: 0,
+        }
+    }
+
+    pub(super) fn table_bytes(&self) -> usize {
+        self.table.bytes()
+    }
+
+    pub(super) fn table_slots(&self) -> usize {
+        self.table.slots.len()
+    }
+
+    fn fail(&mut self, doc: &Document, nodes: &[NodeId], reason: u8) {
+        self.fallback_paragraphs += 1;
+        self.reasons[reason as usize] += 1;
+        self.fallback_bytes += count_bytes(doc, nodes);
+    }
+}
+
+fn count_bytes(doc: &Document, nodes: &[NodeId]) -> u64 {
+    let mut total = 0u64;
+    let mut stack: Vec<NodeId> = nodes.to_vec();
+    while let Some(node) = stack.pop() {
+        if let Some(text) = doc.text(node) {
+            total += text.len() as u64;
+        } else if doc.element(node).is_some() {
+            for_each_flat_child(doc, node, |child| stack.push(child));
+        }
+    }
+    total
+}
+
+fn style_reason(style: &BoxStyle) -> Option<u8> {
+    let simple = style.direction == Direction::Ltr
+        && style.writing_mode == WritingMode::HorizontalTb
+        && style.letter_spacing == 0.0
+        && style.word_spacing == 0.0
+        && !style.text_transform_uppercase()
+        && !style.text_transform_lowercase()
+        && !style.text_transform_capitalize()
+        && !style.text_transform_full_width()
+        && style.overflow_wrap == OverflowWrap::Normal
+        && style.word_break == WordBreak::Normal
+        && style.white_space == WhiteSpaceMode::Normal
+        && style.line_break != LineBreakStrictnessMode::Anywhere
+        && style.font_variant_caps() == FontVariantCapsMode::Normal
+        && !style.uses_central_baseline();
+    if !simple {
+        return Some(R_BLOCK_STYLE);
+    }
+    match style.text_indent {
+        LengthPct::Px(px) if px >= 0.0 => None,
+        _ => Some(R_BLOCK_STYLE),
+    }
+}
+
+fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
+    if !ok {
+        return QuickStyle {
+            ok: false,
+            font_key: 0,
+            ascent: 0.0,
+            descent: 0.0,
+            x_height: 0.0,
+            font_size: 0.0,
+            extents: BoxExtents::default(),
+            font_weight: 0.0,
+            kerning: false,
+            ligatures: false,
+            features: ShapeFeatures {
+                small_caps: false,
+                caps: wave_text::shape::CapsMode::Normal,
+                synthetic_caps: false,
+                extra_features: Box::new([]),
+                language: None,
+            },
+            picks: Vec::new(),
+            metrics: Vec::new(),
+        };
+    }
+    let primary = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
+    let metrics = rounded_metrics(fonts, primary, style.font_size);
+    let extents = leading_extents(&metrics, style);
+    let primary_key = primary.map_or(0, |id| id.index() + 1);
+    QuickStyle {
+        ok: true,
+        font_key: style.font_choice_key(),
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        x_height: metrics.x_height,
+        font_size: style.font_size,
+        extents,
+        font_weight: style.font_weight,
+        kerning: style.font_kerning,
+        ligatures: style.font_ligatures,
+        features: shape_features_for(style),
+        picks: vec![UNRESOLVED; 128],
+        metrics: vec![(
+            primary_key,
+            extents.over,
+            extents.under,
+            extents.line_height,
+        )],
+    }
+}
+
+fn ensure_style(
+    quick: &mut Quick,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    fonts: &FontRegistry,
+    bad: u8,
+) -> Result<u32, u8> {
+    let index = style_id.0 as usize;
+    if index >= quick.styles.len() {
+        quick.styles.resize(index + 1, None);
+    }
+    if let Some(existing) = quick.styles[index] {
+        return if quick.style_list[existing as usize].ok {
+            Ok(existing)
+        } else {
+            Err(bad)
+        };
+    }
+    let style = boxes.style_by_id(style_id);
+    let reason = style_reason(style);
+    let built = build_style(style, fonts, reason.is_none());
+    let position = quick.style_list.len() as u32;
+    quick.style_list.push(built);
+    quick.styles[index] = Some(position);
+    match reason {
+        Some(_) => Err(bad),
+        None => Ok(position),
+    }
+}
+
+fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
+    let hash = style.hash64();
+    if let Some(id) = boxes.find_style_with_hash(style, hash) {
+        return id;
+    }
+    boxes.push_style_hashed(style.clone(), hash)
+}
+
+/// Resolve the style of an inline element, once per computed style.
+fn element_style(boxes: &mut BoxTree, doc: &Document, node: NodeId) -> Option<StyleId> {
+    doc.with_computed_style(node, |computed| {
+        let address = computed as *const _ as usize;
+        if let Some(id) = boxes.style_id_for_computed(address) {
+            return Some(id);
+        }
+        let style = extract_box_style(computed);
+        let id = boxes.push_style(style);
+        boxes.cache_computed_style(address, id);
+        Some(id)
+    })
+    .flatten()
+}
+
+/// A segment width from the table, or from the same shaping call that the full path uses.
+/// Returns `(width, trailing, ascent, descent, line_height)`.
+fn measure_segment(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    qs_index: u32,
+    segment: &str,
+) -> (f32, f32, f32, f32, f32) {
+    let style = boxes.style_by_id(style_id);
+    let trim = segment.len() - usize::from(segment.ends_with(' '));
+    let qs = &mut quick.style_list[qs_index as usize];
+    let byte = segment.as_bytes().first().copied().unwrap_or(b' ') as usize;
+    let byte = byte.min(127);
+    let pick = qs.picks[byte];
+    let (font, weight) = if pick.font == -2 {
+        let base = segment.get(..1).unwrap_or(" ");
+        let resolved = choose_font(
+            &mut text.font_choices,
+            &text.fonts,
+            qs.font_key,
+            style,
+            base,
+            None,
+        );
+        let (font, weight) = match resolved {
+            Some((id, weight)) => (id.index() as i32, weight),
+            None => (-1, qs.font_weight),
+        };
+        qs.picks[byte] = FontPick { font, weight };
+        (font, weight)
+    } else {
+        (pick.font, pick.weight)
+    };
+    let font_key = if font < 0 { 0 } else { font as u32 + 1 };
+    let (over, under, line_height) = match qs.metrics.iter().find(|entry| entry.0 == font_key) {
+        Some(&(_, over, under, line_height)) => (over, under, line_height),
+        None => {
+            let font_id = if font_key == 0 {
+                None
+            } else {
+                FontId::from_index(font_key - 1)
+            };
+            let metrics = rounded_metrics(&text.fonts, font_id, style.font_size);
+            let extents = leading_extents(&metrics, style);
+            qs.metrics
+                .push((font_key, extents.over, extents.under, extents.line_height));
+            (extents.over, extents.under, extents.line_height)
+        }
+    };
+    let generation = text.fonts.generation();
+    let mut key = wave_text::font_choice::fnv1a(
+        0xcbf2_9ce4_8422_2325,
+        generation
+            .to_le_bytes()
+            .into_iter()
+            .chain(style_id.0.to_le_bytes()),
+    );
+    key = wave_text::font_choice::fnv1a(key, segment.bytes());
+    if key == 0 {
+        key = 1;
+    }
+    if let Some((width, trailing)) = quick.table.lookup(key) {
+        quick.table_hits += 1;
+        return (width, trailing, over, under, line_height);
+    }
+    quick.table_misses += 1;
+    let font_id = if font_key == 0 {
+        None
+    } else {
+        FontId::from_index(font_key - 1)
+    };
+    let (bytes, face) = font_id
+        .and_then(|id| text.fonts.font_data(id))
+        .unwrap_or((&[], 0));
+    let font_blob = font_id
+        .and_then(|id| text.fonts.font_blob(id))
+        .map(|(blob, _)| blob);
+    let params = ShapeRunParams {
+        font_id: font_id.map_or(0, FontId::index),
+        font_generation: generation,
+        font_bytes: bytes,
+        font_blob,
+        face_index: face,
+        font_size_px: style.font_size,
+        text: segment,
+        source_offset: 0,
+        is_rtl: false,
+        is_vertical: false,
+        letter_spacing: 0.0,
+        word_spacing: 0.0,
+        options: ShapeRunOptions {
+            weight,
+            optical_size: true,
+            kerning: qs.kerning,
+            ligatures: qs.ligatures,
+        },
+    };
+    let features = &qs.features;
+    let (width, trailing) = text.shaper.measure_run_advance_in_context_with_features(
+        params,
+        ShapeContext::default(),
+        trim,
+        true,
+        features,
+        &mut quick.shaped,
+    );
+    quick.table.insert(key, width, trailing);
+    (width, trailing, over, under, line_height)
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\'' | b'"')
+}
+
+/// Find the next space byte with SIMD on wasm, and with a word-at-a-time scan elsewhere.
+#[inline]
+fn find_space(bytes: &[u8], from: usize) -> usize {
+    let len = bytes.len();
+    let rest = &bytes[from..];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat};
+        let space = u8x16_splat(b' ');
+        let mut offset = 0usize;
+        while offset + 16 <= rest.len() {
+            let chunk = &rest[offset..offset + 16];
+            let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+            let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+            let bits = u32::from(u8x16_bitmask(u8x16_eq(u64x2(low, high), space)));
+            if bits != 0 {
+                return from + offset + bits.trailing_zeros() as usize;
+            }
+            offset += 16;
+        }
+        while offset < rest.len() {
+            if rest[offset] == b' ' {
+                return from + offset;
+            }
+            offset += 1;
+        }
+        len
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        const LOW: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let mut offset = 0usize;
+        while offset + 8 <= rest.len() {
+            let word = u64::from_le_bytes(rest[offset..offset + 8].try_into().unwrap());
+            let x = word ^ (u64::from(b' ') * LOW);
+            let mask = x.wrapping_sub(LOW) & !x & HIGH;
+            if mask != 0 {
+                return from + offset + (mask.trailing_zeros() / 8) as usize;
+            }
+            offset += 8;
+        }
+        while offset < rest.len() {
+            if rest[offset] == b' ' {
+                return from + offset;
+            }
+            offset += 1;
+        }
+        len
+    }
+}
+
+fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a str> {
+    for event in &events[from..] {
+        if let Event::Text { start, len, .. } = *event {
+            let start = start as usize;
+            return flow.get(start..start + len as usize);
+        }
+    }
+    None
+}
+
+fn prev_text_event<'a>(flow: &'a str, events: &[Event], before: usize) -> Option<&'a str> {
+    for event in events[..before].iter().rev() {
+        if let Event::Text { start, len, .. } = *event {
+            let start = start as usize;
+            return flow.get(start..start + len as usize);
+        }
+    }
+    None
+}
+
+/// Whether a break is allowed at the end of `source`, as `boundary_break_after` finds it.
+fn boundary_break(
+    quick: &mut Quick,
+    flow: &str,
+    events: &[Event],
+    index: usize,
+    source: &str,
+    cfg: LineBreakConfig,
+) -> bool {
+    if source.is_empty() {
+        return false;
+    }
+    let next = text_event(flow, events, index + 1);
+    let Some(next) = next else {
+        return source.ends_with(' ');
+    };
+    if next.is_empty() {
+        return source.ends_with(' ');
+    }
+    let prev = prev_text_event(flow, events, index);
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut tail = source.chars().rev();
+    let last = tail.next();
+    let previous = tail
+        .next()
+        .or_else(|| prev.and_then(|p| p.chars().next_back()));
+    if let Some(ch) = previous {
+        buf[len] = ch as u8;
+        len += 1;
+    }
+    if let Some(ch) = last {
+        buf[len] = ch as u8;
+        len += 1;
+    }
+    let boundary = len;
+    for ch in next.chars().take(2) {
+        if len < buf.len() {
+            buf[len] = ch as u8;
+            len += 1;
+        }
+    }
+    let probe = std::str::from_utf8(&buf[..len]).unwrap_or("");
+    quick.probe_breaks.clear();
+    line_break_opportunities_configured(probe, true, cfg, &mut quick.probe_breaks);
+    quick
+        .probe_breaks
+        .iter()
+        .any(|item| item.byte_offset as usize == boundary && !item.mandatory && !item.soft_hyphen)
+}
+
+fn push_item(quick: &mut Quick, item: QItem) {
+    quick.items.push(item);
+}
+
+/// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
+fn collect_events(
+    quick: &mut Quick,
+    text: &TextContext,
+    boxes: &mut BoxTree,
+    doc: &Document,
+    nodes: &[NodeId],
+    text_style: StyleId,
+    text_qs: u32,
+    inline: f32,
+    flow: &mut String,
+    events: &mut Vec<Event>,
+) -> Result<u64, u8> {
+    let mut bytes = 0u64;
+    let (mut seen, mut prior_space) = (false, false);
+    let mut last_text: Option<(u32, u32)> = None;
+    flow.clear();
+    events.clear();
+    let mut stack = std::mem::take(&mut quick.stack);
+    stack.clear();
+    for &node in nodes.iter().rev() {
+        stack.push(Frame::Enter(
+            node,
+            text_style,
+            text_qs,
+            BaselineShift::default(),
+        ));
+    }
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Exit(style_id, qs_index, emit) => {
+                if !emit {
+                    continue;
+                }
+                let style = boxes.style_by_id(style_id);
+                let (ascent, descent) = {
+                    let qs = &quick.style_list[qs_index as usize];
+                    (qs.ascent, qs.descent)
+                };
+                let edge =
+                    inline_edge(None, style, inline, false, 0.0, 0.0, ascent, descent, false);
+                events.push(Event::EdgeEnd { width: edge.width });
+            }
+            Frame::Enter(node, parent_style, parent_qs, base) => {
+                let Some(links) = doc.links(node) else {
+                    continue;
+                };
+                match links.kind {
+                    NodeKind::Text => {
+                        let raw = doc.text(node).unwrap_or("");
+                        bytes += raw.len() as u64;
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        if !raw.is_ascii() {
+                            quick.stack = stack;
+                            return Err(R_WORD_NONASCII);
+                        }
+                        let trims = !seen || prior_space;
+                        let start = flow.len();
+                        collapse_whitespace_into_ascii_flag(
+                            raw,
+                            WhiteSpaceMode::Normal,
+                            trims,
+                            flow,
+                        );
+                        let len = flow.len() - start;
+                        if len == 0 {
+                            continue;
+                        }
+                        let source = &flow[start..];
+                        prior_space = source.ends_with(' ');
+                        seen = true;
+                        if let Some((prev_start, prev_len)) = last_text {
+                            let prev_start = prev_start as usize;
+                            let prev = &flow[prev_start..prev_start + prev_len as usize];
+                            if !prev.ends_with(' ') && !source.starts_with(' ') {
+                                quick.stack = stack;
+                                return Err(R_SPAN);
+                            }
+                        }
+                        let start = u32::try_from(start).unwrap_or(u32::MAX);
+                        let len = u32::try_from(len).unwrap_or(u32::MAX);
+                        last_text = Some((start, len));
+                        events.push(Event::Text {
+                            start,
+                            len,
+                            style_id: parent_style,
+                            qs: parent_qs,
+                            base,
+                        });
+                    }
+                    NodeKind::Element => {
+                        let Some(el) = doc.element(node) else {
+                            continue;
+                        };
+                        if &*el.local_name == "br" {
+                            quick.stack = stack;
+                            return Err(R_BREAK);
+                        }
+                        if !el.ns.is_html() || el.shadow_root().is_some() {
+                            quick.stack = stack;
+                            return Err(R_ELEMENT);
+                        }
+                        let Some(style_id) = element_style(boxes, doc, node) else {
+                            quick.stack = stack;
+                            return Err(R_ELEMENT);
+                        };
+                        let display = boxes.style_by_id(style_id).display;
+                        if display == DisplayMode::None {
+                            continue;
+                        }
+                        if display != DisplayMode::Inline {
+                            quick.stack = stack;
+                            return Err(R_ELEMENT);
+                        }
+                        let qs_index =
+                            ensure_style(quick, boxes, style_id, &text.fonts, R_INLINE_STYLE)?;
+                        let (extents, valign, ascent, descent) = {
+                            let qs = &quick.style_list[qs_index as usize];
+                            let style = boxes.style_by_id(style_id);
+                            (qs.extents, style.vertical_align, qs.ascent, qs.descent)
+                        };
+                        let (pa, pd, px, ps) = {
+                            let parent = &quick.style_list[parent_qs as usize];
+                            (
+                                parent.ascent,
+                                parent.descent,
+                                parent.x_height,
+                                parent.font_size,
+                            )
+                        };
+                        let child_base = base.child(valign, extents, || ParentMetrics {
+                            ascent: pa,
+                            descent: pd,
+                            x_height: px,
+                            font_size: ps,
+                        });
+                        let style = boxes.style_by_id(style_id);
+                        let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
+                        if !skip_edges {
+                            let edge = inline_edge(
+                                Some(node),
+                                style,
+                                inline,
+                                true,
+                                0.0,
+                                0.0,
+                                ascent,
+                                descent,
+                                false,
+                            );
+                            events.push(Event::EdgeStart {
+                                width: edge.width,
+                                base: child_base,
+                                over: extents.over,
+                                under: extents.under,
+                            });
+                        }
+                        stack.push(Frame::Exit(style_id, qs_index, !skip_edges));
+                        quick.children.clear();
+                        for_each_flat_child(doc, node, |child| quick.children.push(child));
+                        for &child in quick.children.iter().rev() {
+                            stack.push(Frame::Enter(child, style_id, qs_index, child_base));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    quick.stack = stack;
+    Ok(bytes)
+}
+
+/// Turn the events into items: words split at spaces with SIMD, other ASCII text by the breaker.
+fn segment_events(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    flow: &str,
+    events: &[Event],
+    breaks: &mut Vec<BreakOpportunity>,
+) {
+    quick.items.clear();
+    for (index, event) in events.iter().enumerate() {
+        match *event {
+            Event::EdgeStart {
+                width,
+                base,
+                over,
+                under,
+            } => push_item(
+                quick,
+                QItem {
+                    kind: Kind::EdgeStart,
+                    width,
+                    trailing: 0.0,
+                    visible: width != 0.0,
+                    break_after: false,
+                    base,
+                    over,
+                    under,
+                    line_height: 0.0,
+                },
+            ),
+            Event::EdgeEnd { width } => push_item(
+                quick,
+                QItem {
+                    kind: Kind::EdgeEnd,
+                    width,
+                    trailing: 0.0,
+                    visible: width != 0.0,
+                    break_after: false,
+                    base: BaselineShift::default(),
+                    over: 0.0,
+                    under: 0.0,
+                    line_height: 0.0,
+                },
+            ),
+            Event::Text {
+                start,
+                len,
+                style_id,
+                qs,
+                base,
+            } => {
+                let start = start as usize;
+                let Some(source) = flow.get(start..start + len as usize) else {
+                    continue;
+                };
+                if source.is_empty() {
+                    continue;
+                }
+                let style = boxes.style_by_id(style_id);
+                let cfg = LineBreakConfig {
+                    word_break: WordBreak::Normal,
+                    overflow_wrap: OverflowWrap::Normal,
+                    line_break: style.line_break,
+                    white_space: WhiteSpaceMode::Normal,
+                    ja_zh_locale: false,
+                };
+                let boundary = boundary_break(quick, flow, events, index, source, cfg);
+                let items_start = quick.items.len();
+                let bytes = source.as_bytes();
+                let mut pos = 0usize;
+                let mut quick_ok = true;
+                let mut last_item: Option<usize> = None;
+                while pos < bytes.len() {
+                    if bytes[pos] == b' ' {
+                        let segment = " ";
+                        let (width, trailing, over, under, line_height) =
+                            measure_segment(quick, text, boxes, style_id, qs, segment);
+                        quick.items.push(QItem {
+                            kind: Kind::Text,
+                            width,
+                            trailing,
+                            visible: false,
+                            break_after: true,
+                            base,
+                            over,
+                            under,
+                            line_height,
+                        });
+                        last_item = Some(quick.items.len() - 1);
+                        pos += 1;
+                        continue;
+                    }
+                    let word_start = pos;
+                    let word_end = find_space(bytes, pos);
+                    if !bytes[word_start..word_end].iter().all(|&b| is_word_byte(b)) {
+                        quick_ok = false;
+                        break;
+                    }
+                    pos = word_end;
+                    let has_space = pos < bytes.len();
+                    let segment_end = if has_space { pos + 1 } else { pos };
+                    let segment = &source[word_start..segment_end];
+                    let (width, trailing, over, under, line_height) =
+                        measure_segment(quick, text, boxes, style_id, qs, segment);
+                    quick.items.push(QItem {
+                        kind: Kind::Text,
+                        width,
+                        trailing,
+                        visible: true,
+                        break_after: true,
+                        base,
+                        over,
+                        under,
+                        line_height,
+                    });
+                    last_item = Some(quick.items.len() - 1);
+                    if has_space {
+                        pos += 1;
+                    }
+                }
+                if quick_ok {
+                    if let Some(item) = last_item {
+                        quick.items[item].break_after = boundary;
+                    }
+                    continue;
+                }
+                quick.items.truncate(items_start);
+                breaks.clear();
+                line_break_opportunities_configured(source, true, cfg, breaks);
+                breaks.push(BreakOpportunity::new(
+                    u32::try_from(source.len()).unwrap_or(u32::MAX),
+                    false,
+                ));
+                let last_break = breaks.len() - 1;
+                let mut start = 0usize;
+                for (br_index, br) in breaks.iter().copied().enumerate() {
+                    let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
+                    if end < start || end > source.len() {
+                        continue;
+                    }
+                    let segment = &source[start..end];
+                    if !segment.is_empty() {
+                        let break_after = if br_index == last_break {
+                            boundary
+                        } else {
+                            true
+                        };
+                        let (width, trailing, over, under, line_height) =
+                            measure_segment(quick, text, boxes, style_id, qs, segment);
+                        let visible = segment
+                            .bytes()
+                            .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+                        quick.items.push(QItem {
+                            kind: Kind::Text,
+                            width,
+                            trailing,
+                            visible,
+                            break_after,
+                            base,
+                            over,
+                            under,
+                            line_height,
+                        });
+                    }
+                    start = end;
+                }
+            }
+        }
+    }
+}
+
+fn after_end_edges(items: &[QItem], from: usize) -> (usize, f32) {
+    let (mut index, mut width) = (from, 0.0);
+    for (at, item) in items.iter().enumerate().skip(from) {
+        if item.kind == Kind::EdgeEnd {
+            width += item.width;
+            index = at + 1;
+        } else {
+            break;
+        }
+    }
+    (index, width)
+}
+
+fn wrap_at_previous_break(
+    last_break: Option<(usize, f32, f32, f32, bool)>,
+    start: usize,
+    index: usize,
+) -> Option<(usize, f32, f32, f32, bool)> {
+    let (brk_index, used, tail, height, shown) = last_break?;
+    (brk_index > start && brk_index <= index).then_some((brk_index, used, tail, height, shown))
+}
+
+fn line_extents(
+    items: &[QItem],
+    start: usize,
+    end: usize,
+    base: (f32, f32, f32),
+    plan_height: f32,
+) -> (f32, f32) {
+    let (base_ascent, base_descent, base_line_height) = base;
+    let mut extents = LineExtents::new(Some((base_ascent, base_descent)));
+    for item in items.get(start..end).unwrap_or(&[]) {
+        match item.kind {
+            Kind::Text => {
+                if item.base == BaselineShift::default()
+                    && item.line_height <= base_line_height + FIT_SLACK
+                {
+                    continue;
+                }
+                extents.add(item.base, item.over, item.under);
+            }
+            Kind::EdgeStart => extents.add(item.base, item.over, item.under),
+            Kind::EdgeEnd => {}
+        }
+    }
+    let (ascent, descent) = extents.finish();
+    let extra = (plan_height - (ascent + descent)).max(0.0) * 0.5;
+    (ascent + extra, descent + extra)
+}
+
+/// Break the items into lines with the same additions, comparisons and tolerance as `make_plans`.
+fn break_lines(
+    items: &[QItem],
+    inline: f32,
+    indent: f32,
+    strut_height: f32,
+    base: (f32, f32, f32),
+) -> Lines {
+    let mut lines = Lines {
+        height: 0.0,
+        count: 0,
+        first: (f32::NAN, f32::NAN),
+        last: (f32::NAN, f32::NAN),
+        widths: [0.0, f32::INFINITY],
+    };
+    let (mut block, mut count) = (0.0f32, 0u32);
+    let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+    let mut index = 0usize;
+    while index < items.len() {
+        let start = index;
+        let (mut used, mut tail) = (0.0f32, 0.0f32);
+        let mut shown = false;
+        let mut prev_break_after = false;
+        let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
+        let mut open_edge: Option<(usize, f32, f32)> = None;
+        let mut plan_height = strut_height.max(0.0);
+        let first_indent = if count == 0 { indent } else { 0.0 };
+        while index < items.len() {
+            let item = &items[index];
+            let width = item.width;
+            let hangs = tail > 0.0 && item.kind == Kind::EdgeEnd;
+            let trailing_break = if hangs { tail } else { item.trailing };
+            let threshold = used + width - trailing_break + first_indent - FIT_SLACK;
+            let over =
+                !(hangs && after_end_edges(items, index).0 < items.len()) && threshold > inline;
+            if shown && index > start && over {
+                if prev_break_after {
+                    if let Some((open_index, _, open_height)) = open_edge {
+                        index = open_index;
+                        plan_height = open_height;
+                    }
+                    if threshold < hi {
+                        hi = threshold;
+                    }
+                    break;
+                }
+                if let Some((brk_index, _, _, brk_height, brk_shown)) =
+                    wrap_at_previous_break(last_break, start, index)
+                {
+                    let (next_index, _) = after_end_edges(items, brk_index);
+                    index = next_index;
+                    plan_height = brk_height;
+                    shown = brk_shown;
+                    if threshold < hi {
+                        hi = threshold;
+                    }
+                    break;
+                }
+            }
+            if !over && threshold > lo {
+                lo = threshold;
+            }
+            match item.kind {
+                Kind::EdgeStart if prev_break_after => {
+                    open_edge.get_or_insert((index, used, plan_height));
+                }
+                Kind::EdgeStart | Kind::EdgeEnd => {}
+                Kind::Text => open_edge = None,
+            }
+            used += width;
+            if item.kind == Kind::Text {
+                plan_height = plan_height.max(item.line_height);
+            }
+            shown |= item.visible;
+            if item.kind == Kind::Text {
+                tail = item.trailing;
+                let last = after_end_edges(items, index + 1).0;
+                let closes = tail > 0.0 && last > index + 1 && last == items.len();
+                prev_break_after = item.break_after && !closes;
+                if prev_break_after {
+                    last_break = Some((index + 1, used, tail, plan_height, shown));
+                }
+            }
+            index += 1;
+        }
+        if shown {
+            let (ascent, descent) = line_extents(items, start, index, base, plan_height);
+            let height = (ascent + descent).max(plan_height);
+            if count == 0 {
+                lines.first = (block, ascent);
+            }
+            lines.last = (block, ascent);
+            count += 1;
+            block += height.max(FIT_SLACK);
+        }
+    }
+    lines.height = block.max(0.0);
+    lines.count = count;
+    lines.widths = [lo, hi];
+    lines
+}
+
+/// Try the quick path. `None` means that the full path must run.
+pub(super) fn find(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &mut BoxTree,
+    doc: &Document,
+    style: &BoxStyle,
+    text_style: StyleId,
+    nodes: &[NodeId],
+    inline: f32,
+) -> Option<Lines> {
+    let block_id = block_style_id(boxes, style);
+    let block_qs = match ensure_style(quick, boxes, block_id, &text.fonts, R_BLOCK_STYLE) {
+        Ok(index) => index,
+        Err(reason) => {
+            quick.fail(doc, nodes, reason);
+            return None;
+        }
+    };
+    let text_qs = match ensure_style(quick, boxes, text_style, &text.fonts, R_INLINE_STYLE) {
+        Ok(index) => index,
+        Err(reason) => {
+            quick.fail(doc, nodes, reason);
+            return None;
+        }
+    };
+    let mut flow = std::mem::take(&mut quick.flow);
+    let mut events = std::mem::take(&mut quick.events);
+    let mut breaks = std::mem::take(&mut quick.breaks);
+    let collected = collect_events(
+        quick,
+        text,
+        boxes,
+        doc,
+        nodes,
+        text_style,
+        text_qs,
+        inline,
+        &mut flow,
+        &mut events,
+    );
+    let bytes = match collected {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            quick.flow = flow;
+            quick.events = events;
+            quick.breaks = breaks;
+            quick.fail(doc, nodes, reason);
+            return None;
+        }
+    };
+    segment_events(quick, text, boxes, &flow, &events, &mut breaks);
+    quick.flow = flow;
+    quick.events = events;
+    quick.breaks = breaks;
+    quick.quick_paragraphs += 1;
+    quick.quick_bytes += bytes;
+    let (extents, indent) = {
+        let qs = &quick.style_list[block_qs as usize];
+        (
+            qs.extents,
+            match style.text_indent {
+                LengthPct::Px(px) => px,
+                _ => 0.0,
+            },
+        )
+    };
+    let strut_height = extents.line_height.max(0.0);
+    let lines = break_lines(
+        &quick.items,
+        inline,
+        indent,
+        strut_height,
+        (extents.over, extents.under, extents.line_height),
+    );
+    Some(lines)
+}

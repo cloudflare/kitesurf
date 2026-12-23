@@ -10,6 +10,7 @@ use wave_text::TextContext;
 
 use super::*;
 use crate::fragment::{FragmentTree, LayoutCache};
+use std::fmt::Write as _;
 
 /// The lines of one paragraph, from the top of its first line.
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +20,8 @@ pub(crate) struct Lines {
     /// Tops and ascents of the first and the last line, apart so that sums keep their order.
     pub(crate) first: (f32, f32),
     pub(crate) last: (f32, f32),
+    /// The lines stay the same in this range of widths.
+    pub(crate) widths: [f32; 2],
 }
 
 /// Finds lines, and keeps what they share: styles, which stay valid as long as the document does
@@ -30,6 +33,9 @@ pub(crate) struct LineFinder<'t> {
     fragments: FragmentTree,
     cache: LayoutCache,
     scratch: Option<Box<InlineScratch>>,
+    quick: quick::Quick,
+    shaper_hits: u64,
+    shaper_misses: u64,
 }
 
 impl<'t> LineFinder<'t> {
@@ -40,7 +46,46 @@ impl<'t> LineFinder<'t> {
             fragments: FragmentTree::new(),
             cache: LayoutCache::default(),
             scratch: None,
+            quick: quick::Quick::new(),
+            shaper_hits: 0,
+            shaper_misses: 0,
         }
+    }
+
+    /// Quick path shares, word table size and fallback reasons as JSON fields.
+    pub(crate) fn stats_json(&self) -> String {
+        let quick = &self.quick;
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            ",\"quickParagraphs\":{},\"fallbackParagraphs\":{},\"quickBytes\":{},\"fallbackBytes\":{},\"tableHits\":{},\"tableMisses\":{},\"tableSlots\":{},\"tableBytes\":{},\"shaperHits\":{},\"shaperMisses\":{}",
+            quick.quick_paragraphs,
+            quick.fallback_paragraphs,
+            quick.quick_bytes,
+            quick.fallback_bytes,
+            quick.table_hits,
+            quick.table_misses,
+            quick.table_slots(),
+            quick.table_bytes(),
+            self.shaper_hits,
+            self.shaper_misses,
+        );
+        let mut order: Vec<usize> = (0..quick::REASON_COUNT).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(quick.reasons[index]));
+        out.push_str(",\"reasons\":[");
+        for (position, index) in order.into_iter().take(3).enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "[\"{}\",{}]",
+                quick::REASON_NAMES[index],
+                quick.reasons[index]
+            );
+        }
+        out.push(']');
+        out
     }
 
     /// Make the style of an inline element known by the address of its computed style.
@@ -72,6 +117,25 @@ impl<'t> LineFinder<'t> {
         nodes: &[NodeId],
         inline: f32,
     ) -> Lines {
+        let (hits, misses) = (
+            self.text.shaper.cache_hits(),
+            self.text.shaper.cache_misses(),
+        );
+        let quick = quick::find(
+            &mut self.quick,
+            self.text,
+            &mut self.boxes,
+            doc,
+            style,
+            text_style,
+            nodes,
+            inline,
+        );
+        self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
+        self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
+        if let Some(lines) = quick {
+            return lines;
+        }
         let mut s = self.scratch.take().unwrap_or_else(new_inline_scratch);
         s.clear_for_pass();
         s.central_baseline = style.uses_central_baseline();
@@ -118,6 +182,7 @@ impl<'t> LineFinder<'t> {
             count: 0,
             first: (f32::NAN, f32::NAN),
             last: (f32::NAN, f32::NAN),
+            widths: [inline, inline],
         };
         for plan in s.plans.iter().filter(|plan| plan.visible) {
             lines.height = lines.height.max(plan.block + plan.height);

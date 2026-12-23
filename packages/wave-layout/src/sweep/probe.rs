@@ -64,6 +64,7 @@ impl SweepProbe {
             let _ = write!(report, ",\"{name}\":{}", islands.counts[reason as usize]);
         }
         compare(doc, old, &records, &mut report);
+        report.push_str(&finder.stats_json());
         report.push('}');
         Self {
             islands: islands.into_list(),

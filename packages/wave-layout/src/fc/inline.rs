@@ -12,6 +12,7 @@ mod inner {
 mod ellipsis;
 mod plain;
 mod prepared;
+mod quick;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use plain::LineFinder;
 pub(crate) use prepared::PreparedInlines;
