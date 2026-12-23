@@ -359,6 +359,7 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// The part of the scene that shows. Large SVGs are often only partly in it.
     /// It is `None` if that is not known.
     frame: Option<Rect>,
+    is_page_part: bool,
     /// How deep in the scene each open layer with a filter is. These can move what is drawn into
     /// the frame.
     filter_depths: Vec<u32>,
@@ -386,6 +387,7 @@ impl<'a> WaveRecordingSink<'a> {
             pattern_stack: Vec::new(),
             images_by_hash: FxHashMap::default(),
             frame: None,
+            is_page_part: false,
             filter_depths: Vec::new(),
             font_bounds: FxHashMap::default(),
         }
@@ -409,7 +411,7 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     /// Create a sink for the part of the viewport in `clip`, which keeps its place in the scene. It
-    /// has no margin, so that no text around the part gets into the page.
+    /// is smaller by half a layout unit, so that lines which only touch the part stay out of it.
     pub(crate) fn for_page_part(
         scene: &'a mut RecordingScene,
         doc: &'a WaveDoc,
@@ -418,7 +420,8 @@ impl<'a> WaveRecordingSink<'a> {
         let mut sink = Self::new(scene, doc);
         let (left, top) = (f64::from(clip.x), f64::from(clip.y));
         let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
-        sink.frame = Some(Rect::new(left, top, right, bottom));
+        sink.frame = Some(Rect::new(left, top, right, bottom).inset(-1.0 / 128.0));
+        sink.is_page_part = true;
         sink
     }
 
@@ -1747,6 +1750,10 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn wants_text_run_hint(&self) -> bool {
         self.scene.wants_glyph_text()
+    }
+
+    fn omits_lines_outside(&self) -> bool {
+        self.is_page_part
     }
 
     fn begin_text_run_hint(&mut self, text: &str) {

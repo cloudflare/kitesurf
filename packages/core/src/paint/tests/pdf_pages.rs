@@ -6,7 +6,10 @@
 
 #![cfg(test)]
 
-use crate::paint::pdf::{plan_pages, PageSize, PageSizes, PlannedPage};
+use crate::paint::pdf::{
+    plan_pages, record_doc_pdf_page, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
+};
+use crate::paint::scene_record::RecordingScene;
 use crate::DomHandle;
 
 const PAGE: PageSize = PageSize {
@@ -20,6 +23,7 @@ fn print(html: &str, sizes: PageSizes) -> (DomHandle, Vec<PlannedPage>) {
     let dom = DomHandle::new(&format!("{style}{html}"), "https://test.example/");
     dom.set_viewport(sizes.first.width, sizes.first.height);
     dom.set_media_type("print");
+    dom.doc.borrow_mut().layout.set_inline_eviction_enabled(false);
     dom.resolve_layout();
     let pages = plan_pages(&mut dom.doc.borrow_mut(), &sizes);
     (dom, pages)
@@ -125,6 +129,48 @@ fn each_page_is_laid_out_at_its_own_width() {
         dom.test_get_inline_aware_rect(node).2
     };
     assert_eq!((width("#half"), width("#vw")), (408.0, 208.0));
+}
+
+/// Number of glyphs that each page draws.
+fn glyphs_of(html: &str, sizes: PageSizes) -> Vec<u64> {
+    let (dom, pages) = print(html, sizes);
+    let (mut fonts, mut images) = Default::default();
+    let mut scene = RecordingScene::for_pdf();
+    let count = |page: &PlannedPage| {
+        let mut doc = dom.doc.borrow_mut();
+        let buffer = PdfPageBuffer {
+            scene: &mut scene,
+            out: &mut Vec::new(),
+        };
+        record_doc_pdf_page(&mut doc, page, &mut fonts, &mut images, &mut Vec::new(), buffer);
+        scene.glyph_count()
+    };
+    pages.iter().map(count).collect()
+}
+
+#[test]
+fn every_line_is_on_one_page_only() {
+    let one_size = PageSizes {
+        first: PAGE,
+        later: None,
+    };
+    let later = PageSize {
+        width: 716,
+        height: 956,
+    };
+    let two_widths = PageSizes {
+        first: PageSize {
+            width: 816,
+            height: 1056,
+        },
+        later: Some([later, later]),
+    };
+    let blocks = "<p style='height:100px;margin:0'>block</p>".repeat(40);
+    assert_eq!(glyphs_of(&blocks, two_widths), [55, 45, 50, 45, 5]);
+
+    let lines = "block<br>".repeat(60);
+    let paragraph = format!("<p style='margin:0;font-size:16px;line-height:40px'>{lines}</p>");
+    assert_eq!(glyphs_of(&paragraph, one_size), [125, 125, 50]);
 }
 
 /// Top margins of the first page, the even pages and the odd pages.

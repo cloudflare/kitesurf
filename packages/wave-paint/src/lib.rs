@@ -464,6 +464,11 @@ pub trait PaintSink {
     fn wants_text_run_hint(&self) -> bool {
         false
     }
+    /// Whether a line outside the bounds is left out even if its glyphs may reach into them, as on
+    /// a printed page, where each line is on one page only.
+    fn omits_lines_outside(&self) -> bool {
+        false
+    }
     /// The text that the source offsets of the next run count in.
     /// It is the text of a node with its white space collapsed.
     fn begin_text_run_hint(&mut self, _text: &str) {}

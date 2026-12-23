@@ -3290,8 +3290,13 @@ impl WaveDoc {
         let (right, bottom) = (left + f64::from(clip.width), top + f64::from(clip.height));
         let shape = kurbo::Rect::new(left, top, right, bottom);
         scene.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &shape);
-        self.paint_with(scene, clip, true, true);
+        self.paint_page(scene, clip);
         scene.pop_layer();
+    }
+
+    /// Paint a page that shows only the rows in `clip`, without the lines just outside them.
+    pub(crate) fn paint_page(&mut self, scene: &mut RecordingScene, clip: PhysicalRect) {
+        self.paint_with(scene, clip, true, true);
     }
 
     fn paint_with(

@@ -137,7 +137,7 @@ pub(crate) fn record_doc_pdf_page(
             width: page.width as f32,
             height: stripe_h as f32,
         };
-        doc.paint_into_recording_scene(scene, clip, true);
+        doc.paint_page(scene, clip);
     }
     scene.set_viewport(page.width, stripe_h, 0, y_top as u32);
     seen_images.extend(scene.image_hashes());
