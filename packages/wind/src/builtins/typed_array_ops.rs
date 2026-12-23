@@ -112,7 +112,7 @@ pub(super) fn range_error(message: &'static str) -> JsError {
 }
 
 pub(super) fn checked_view(buffer: &Buf, view: &View) -> Res<(TypedArrayKind, usize, usize)> {
-    if buffer.detached {
+    if buffer.is_detached() {
         return Err(type_error(DETACHED));
     }
     let kind = TypedArrayKind::from_code(view.kind).ok_or_else(|| type_error(INVALID_KIND))?;
@@ -123,7 +123,7 @@ pub(super) fn checked_view(buffer: &Buf, view: &View) -> Res<(TypedArrayKind, us
     let end = start
         .checked_add(byte_length)
         .ok_or_else(|| type_error(OOB))?;
-    if end > buffer.bytes.len() {
+    if end > buffer.len() {
         return Err(type_error(OOB));
     }
     Ok((kind, start, byte_length))
@@ -216,7 +216,8 @@ pub fn get_elem(buffer: &Buf, view: &View, index: u32) -> Res<Option<TypedElemen
     }
     let size = kind.elem_size() as usize;
     let start = offset + index as usize * size;
-    let raw = read_le(&buffer.bytes[start..start + size]);
+    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
+    let raw = read_le(&bytes[start..start + size]);
     Ok(Some(element_from_bits(kind, raw)))
 }
 
@@ -229,7 +230,8 @@ pub fn set_elem(buffer: &mut Buf, view: &View, index: u32, value: TypedElement) 
     let size = kind.elem_size() as usize;
     let start = offset + index as usize * size;
     let raw = element_to_bits(kind, value)?;
-    write_le(&mut buffer.bytes[start..start + size], raw);
+    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
+    write_le(&mut bytes[start..start + size], raw);
     Ok(true)
 }
 
@@ -247,11 +249,12 @@ pub fn fill(buffer: &mut Buf, view: &View, start: u32, end: u32, value: TypedEle
     write_le(&mut encoded[..size], raw);
     let begin = offset + start * size;
     let finish = offset + end * size;
+    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
     if size == 1 {
-        buffer.bytes[begin..finish].fill(encoded[0]);
+        bytes[begin..finish].fill(encoded[0]);
         return Ok(());
     }
-    for chunk in buffer.bytes[begin..finish].chunks_exact_mut(size) {
+    for chunk in bytes[begin..finish].chunks_exact_mut(size) {
         chunk.copy_from_slice(&encoded[..size]);
     }
     Ok(())
@@ -273,7 +276,8 @@ pub fn copy_within(buffer: &mut Buf, view: &View, from: u32, to: u32, count: u32
     let source = offset + from as usize * size;
     let target = offset + to as usize * size;
     let bytes = count as usize * size;
-    buffer.bytes.copy_within(source..source + bytes, target);
+    let owned = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
+    owned.copy_within(source..source + bytes, target);
     Ok(())
 }
 
@@ -290,7 +294,8 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
         return Err(range_error("source elements exceed the TypedArray bounds"));
     }
     let target = start + target_elem * size;
-    buffer.bytes[target..target + source.len()].copy_from_slice(source);
+    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
+    bytes[target..target + source.len()].copy_from_slice(source);
     Ok(())
 }
 
@@ -299,10 +304,11 @@ pub fn reverse(buffer: &mut Buf, view: &View) -> Res<()> {
     let (kind, offset, _) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
     let length = view.length as usize;
+    let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
     for index in 0..length / 2 {
         let left = offset + index * size;
         let right = offset + (length - 1 - index) * size;
-        swap_chunks(&mut buffer.bytes, left, right, size);
+        swap_chunks(bytes, left, right, size);
     }
     Ok(())
 }
@@ -345,18 +351,19 @@ fn search(
     if from >= view.length {
         return Ok(None);
     }
+    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
     if kind.elem_size() == 1 {
         let Some(byte) = search_byte(kind, value) else {
             return Ok(None);
         };
         let start = offset + from as usize;
         let end = offset + view.length as usize;
-        return Ok(memchr(byte, &buffer.bytes[start..end]).map(|rel| from + rel as u32));
+        return Ok(memchr(byte, &bytes[start..end]).map(|rel| from + rel as u32));
     }
     let size = kind.elem_size() as usize;
     for index in from as usize..view.length as usize {
         let start = offset + index * size;
-        let element = element_from_bits(kind, read_le(&buffer.bytes[start..start + size]));
+        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
         if element_equal(element, value, same_value_zero) {
             return Ok(Some(index as u32));
         }
@@ -376,17 +383,18 @@ fn reverse_search(
         return Ok(None);
     }
     let last = from.min(view.length - 1);
+    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
     if kind.elem_size() == 1 {
         let Some(byte) = search_byte(kind, value) else {
             return Ok(None);
         };
         let end = offset + last as usize + 1;
-        return Ok(memrchr(byte, &buffer.bytes[offset..end]).map(|rel| rel as u32));
+        return Ok(memrchr(byte, &bytes[offset..end]).map(|rel| rel as u32));
     }
     let size = kind.elem_size() as usize;
     for index in (0..=last as usize).rev() {
         let start = offset + index * size;
-        let element = element_from_bits(kind, read_le(&buffer.bytes[start..start + size]));
+        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
         if element_equal(element, value, same_value_zero) {
             return Ok(Some(index as u32));
         }
@@ -429,28 +437,137 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
     let (kind, offset, _) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
     let length = view.length as usize;
-    let mut values = Vec::with_capacity(length);
-    for index in 0..length {
-        let start = offset + index * size;
-        let raw = read_le(&buffer.bytes[start..start + size]);
-        values.push(element_from_bits(kind, raw));
+    if length < 2 {
+        return Ok(());
     }
-    values.sort_by(|left, right| compare_elements(*left, *right));
-    for (index, value) in values.into_iter().enumerate() {
-        let start = offset + index * size;
-        let raw = element_to_bits(kind, value)?;
-        write_le(&mut buffer.bytes[start..start + size], raw);
+    let owned = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
+    let span = owned
+        .get_mut(offset..offset + length * size)
+        .ok_or_else(|| type_error(OOB))?;
+    match kind {
+        TypedArrayKind::Int8 => sort_bytes(span, true),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => sort_bytes(span, false),
+        TypedArrayKind::Int16 => sort_temp(
+            span,
+            length,
+            |b| i16::from_le_bytes([b[0], b[1]]),
+            |b, v: i16| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [i16]| v.sort_unstable(),
+        )?,
+        TypedArrayKind::Uint16 => sort_temp(
+            span,
+            length,
+            |b| u16::from_le_bytes([b[0], b[1]]),
+            |b, v: u16| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [u16]| v.sort_unstable(),
+        )?,
+        TypedArrayKind::Float16 => sort_temp(
+            span,
+            length,
+            |b| u16::from_le_bytes([b[0], b[1]]),
+            |b, v: u16| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [u16]| {
+                v.sort_unstable_by(|a, b| compare_numbers(f16_to_f64(*a), f16_to_f64(*b)));
+            },
+        )?,
+        TypedArrayKind::Int32 => sort_temp(
+            span,
+            length,
+            |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            |b, v: i32| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [i32]| v.sort_unstable(),
+        )?,
+        TypedArrayKind::Uint32 => sort_temp(
+            span,
+            length,
+            |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            |b, v: u32| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [u32]| v.sort_unstable(),
+        )?,
+        TypedArrayKind::Float32 => sort_temp(
+            span,
+            length,
+            |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            |b, v: u32| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [u32]| {
+                v.sort_unstable_by(|a, b| {
+                    compare_numbers(f64::from(f32::from_bits(*a)), f64::from(f32::from_bits(*b)))
+                });
+            },
+        )?,
+        TypedArrayKind::Float64 => sort_temp(
+            span,
+            length,
+            |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            |b, v: u64| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [u64]| {
+                v.sort_unstable_by(|a, b| compare_numbers(f64::from_bits(*a), f64::from_bits(*b)));
+            },
+        )?,
+        TypedArrayKind::BigInt64 => sort_temp(
+            span,
+            length,
+            |b| i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            |b, v: i64| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [i64]| v.sort_unstable(),
+        )?,
+        TypedArrayKind::BigUint64 => sort_temp(
+            span,
+            length,
+            |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            |b, v: u64| b.copy_from_slice(&v.to_le_bytes()),
+            |v: &mut [u64]| v.sort_unstable(),
+        )?,
     }
     Ok(())
 }
 
-fn compare_elements(left: TypedElement, right: TypedElement) -> Ordering {
-    match (left, right) {
-        (TypedElement::Number(a), TypedElement::Number(b)) => compare_numbers(a, b),
-        (TypedElement::BigInt(a), TypedElement::BigInt(b)) => a.cmp(&b),
-        (TypedElement::BigUint(a), TypedElement::BigUint(b)) => a.cmp(&b),
-        _ => Ordering::Equal,
+fn sort_bytes(span: &mut [u8], signed: bool) {
+    let mut counts = [0usize; 256];
+    for &byte in span.iter() {
+        counts[byte as usize] += 1;
     }
+    let mut pos = 0;
+    if signed {
+        for value in i8::MIN..=i8::MAX {
+            let byte = value as u8;
+            let count = counts[byte as usize];
+            if count > 0 {
+                span[pos..pos + count].fill(byte);
+                pos += count;
+            }
+        }
+    } else {
+        for byte in u8::MIN..=u8::MAX {
+            let count = counts[byte as usize];
+            if count > 0 {
+                span[pos..pos + count].fill(byte);
+                pos += count;
+            }
+        }
+    }
+}
+
+fn sort_temp<T: Copy>(
+    span: &mut [u8],
+    length: usize,
+    load: impl Fn(&[u8]) -> T,
+    store: impl Fn(&mut [u8], T),
+    sort: impl FnOnce(&mut [T]),
+) -> Res<()> {
+    let size = core::mem::size_of::<T>();
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(length)
+        .map_err(|_| range_error("ArrayBuffer allocation failed"))?;
+    for chunk in span.chunks_exact(size) {
+        values.push(load(chunk));
+    }
+    sort(&mut values);
+    for (chunk, value) in span.chunks_exact_mut(size).zip(values.iter()) {
+        store(chunk, *value);
+    }
+    Ok(())
 }
 
 fn compare_numbers(left: f64, right: f64) -> Ordering {
@@ -473,10 +590,11 @@ mod tests {
     use crate::error::ErrorKind::{self, RangeError, TypeError};
 
     fn mk_buf(bytes: Vec<u8>) -> Buf {
-        Buf {
-            bytes,
-            detached: false,
-        }
+        Buf::new(bytes)
+    }
+
+    fn owned_bytes(buffer: &Buf) -> &[u8] {
+        buffer.owned().expect("owned buffer")
     }
 
     fn mk(kind: K, offset: u32, length: u32) -> View {
@@ -547,7 +665,7 @@ mod tests {
         assert!(set(&mut buf, &view, 0, n(1.0)).unwrap());
         assert_eq!(err(set(&mut buf, &view, 0, E::BigInt(1))), TypeError);
         let mut detached = mk_buf(vec![0; 8]);
-        detached.detached = true;
+        detached.detach();
         assert_eq!(err(get(&detached, &view, 0)), TypeError);
         let oob = mk(K::Uint16, 7, 1);
         assert_eq!(err(get(&buf, &oob, 0)), TypeError);
@@ -556,7 +674,7 @@ mod tests {
     #[test]
     fn fill_copy_within_slice_and_reverse_preserve_guards() {
         let mut buf = mk_buf(vec![0xCC; 32]);
-        buf.bytes[4..20].fill(0);
+        buf.owned_mut().expect("owned").as_mut_slice()[4..20].fill(0);
         let view = mk(K::Uint32, 4, 4);
         put_fill(&mut buf, &view, 1, 3, n(7.0)).unwrap();
         assert_eq!(get(&buf, &view, 1).unwrap(), Some(n(7.0)));
@@ -565,9 +683,9 @@ mod tests {
         copy(&mut buf, &view, 0, 1, 2).unwrap();
         rev(&mut buf, &view).unwrap();
         let expected = [0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-        assert_eq!(&buf.bytes[4..20], &expected);
-        assert_eq!(&buf.bytes[..4], &[0xCC; 4][..]);
-        assert_eq!(&buf.bytes[20..], &[0xCC; 12][..]);
+        assert_eq!(&owned_bytes(&buf)[4..20], &expected);
+        assert_eq!(&owned_bytes(&buf)[..4], &[0xCC; 4][..]);
+        assert_eq!(&owned_bytes(&buf)[20..], &[0xCC; 12][..]);
         assert_eq!(err(copy(&mut buf, &view, 3, 0, 2)), RangeError);
         assert_eq!(err(put(&mut buf, &view, 0, &[1, 2, 3])), RangeError);
         assert_eq!(err(put(&mut buf, &view, 3, &[0; 8])), RangeError);
@@ -610,12 +728,221 @@ mod tests {
         }
         sort(&mut buf, &view).unwrap();
         assert_eq!(get(&buf, &view, 0).unwrap(), Some(n(-2.0)));
-        assert_eq!(&buf.bytes[8..16], &(-0.0f64).to_bits().to_le_bytes());
-        assert_eq!(&buf.bytes[16..24], &0.0f64.to_bits().to_le_bytes());
+        assert_eq!(
+            &owned_bytes(&buf)[8..16],
+            &(-0.0f64).to_bits().to_le_bytes()
+        );
+        assert_eq!(&owned_bytes(&buf)[16..24], &0.0f64.to_bits().to_le_bytes());
         assert!(matches!(get(&buf, &view, 5).unwrap(), Some(E::Number(x)) if x.is_nan()));
         let mut bigs = mk_buf([3i64, -5].iter().flat_map(|v| v.to_le_bytes()).collect());
         let big_view = mk(K::BigInt64, 0, 2);
         sort(&mut bigs, &big_view).unwrap();
         assert_eq!(get(&bigs, &big_view, 0).unwrap(), Some(E::BigInt(-5)));
+    }
+
+    fn test_order(a: E, b: E) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
+        match (a, b) {
+            (E::Number(x), E::Number(y)) => {
+                if x.is_nan() && y.is_nan() {
+                    Ordering::Equal
+                } else if x.is_nan() {
+                    Ordering::Greater
+                } else if y.is_nan() {
+                    Ordering::Less
+                } else {
+                    x.total_cmp(&y)
+                }
+            }
+            (E::BigInt(x), E::BigInt(y)) => x.cmp(&y),
+            (E::BigUint(x), E::BigUint(y)) => x.cmp(&y),
+            _ => Ordering::Equal,
+        }
+    }
+
+    fn same_element(a: E, b: E) -> bool {
+        match (a, b) {
+            (E::Number(x), E::Number(y)) => {
+                (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+            }
+            (E::BigInt(x), E::BigInt(y)) => x == y,
+            (E::BigUint(x), E::BigUint(y)) => x == y,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn sort_numeric_handles_all_kinds_offsets_guards_and_tiny_or_empty_views() {
+        let cases: [(K, Vec<E>); 12] = [
+            (
+                K::Int8,
+                vec![n(127.0), n(-128.0), n(0.0), n(-1.0), n(127.0), n(-128.0)],
+            ),
+            (
+                K::Uint8,
+                vec![n(255.0), n(0.0), n(1.0), n(0.0), n(255.0), n(1.0)],
+            ),
+            (
+                K::Uint8Clamped,
+                vec![n(255.0), n(0.0), n(1.0), n(0.0), n(255.0), n(1.0)],
+            ),
+            (
+                K::Int16,
+                vec![
+                    n(f64::from(i16::MIN)),
+                    n(f64::from(i16::MAX)),
+                    n(0.0),
+                    n(-1.0),
+                    n(f64::from(i16::MAX)),
+                ],
+            ),
+            (
+                K::Uint16,
+                vec![
+                    n(f64::from(u16::MAX)),
+                    n(0.0),
+                    n(1.0),
+                    n(0.0),
+                    n(f64::from(u16::MAX)),
+                ],
+            ),
+            (
+                K::Int32,
+                vec![
+                    n(f64::from(i32::MIN)),
+                    n(f64::from(i32::MAX)),
+                    n(0.0),
+                    n(-1.0),
+                    n(f64::from(i32::MAX)),
+                ],
+            ),
+            (
+                K::Uint32,
+                vec![
+                    n(f64::from(u32::MAX)),
+                    n(0.0),
+                    n(1.0),
+                    n(0.0),
+                    n(f64::from(u32::MAX)),
+                ],
+            ),
+            (
+                K::Float32,
+                vec![
+                    n(f64::NAN),
+                    n(1.5),
+                    n(-0.0),
+                    n(0.0),
+                    n(-2.0),
+                    n(f64::NAN),
+                    n(3.0),
+                ],
+            ),
+            (
+                K::Float64,
+                vec![
+                    n(f64::NAN),
+                    n(1.5),
+                    n(-0.0),
+                    n(0.0),
+                    n(-2.0),
+                    n(f64::NAN),
+                    n(3.0),
+                ],
+            ),
+            (
+                K::Float16,
+                vec![
+                    n(f64::NAN),
+                    n(1.5),
+                    n(-0.0),
+                    n(0.0),
+                    n(-2.0),
+                    n(f64::NAN),
+                    n(3.0),
+                ],
+            ),
+            (
+                K::BigInt64,
+                vec![
+                    E::BigInt(i64::MAX),
+                    E::BigInt(i64::MIN),
+                    E::BigInt(0),
+                    E::BigInt(-1),
+                    E::BigInt(i64::MAX),
+                ],
+            ),
+            (
+                K::BigUint64,
+                vec![
+                    E::BigUint(u64::MAX),
+                    E::BigUint(0),
+                    E::BigUint(1),
+                    E::BigUint(0),
+                    E::BigUint(u64::MAX),
+                ],
+            ),
+        ];
+        let guard = 8usize;
+        for (kind, input) in cases {
+            let size = kind.elem_size() as usize;
+            let total = guard + input.len() * size + guard;
+            let mut buf = mk_buf(vec![0xCC; total]);
+            let view = mk(kind, guard as u32, input.len() as u32);
+            for (index, &value) in input.iter().enumerate() {
+                set(&mut buf, &view, index as u32, value).unwrap();
+            }
+            let mut expected = Vec::new();
+            for index in 0..input.len() {
+                expected.push(get(&buf, &view, index as u32).unwrap().unwrap());
+            }
+            expected.sort_unstable_by(|a, b| test_order(*a, *b));
+            sort(&mut buf, &view).unwrap();
+            let mut actual = Vec::new();
+            for index in 0..input.len() {
+                actual.push(get(&buf, &view, index as u32).unwrap().unwrap());
+            }
+            assert_eq!(actual.len(), expected.len(), "{kind:?}");
+            for (index, pair) in actual.iter().zip(expected.iter()).enumerate() {
+                assert!(same_element(*pair.0, *pair.1), "{kind:?} at {index}");
+                if index > 0 {
+                    assert_ne!(
+                        test_order(actual[index - 1], actual[index]),
+                        core::cmp::Ordering::Greater,
+                        "{kind:?} at {index}"
+                    );
+                }
+            }
+            assert_eq!(
+                &owned_bytes(&buf)[..guard],
+                &vec![0xCC; guard][..],
+                "{kind:?}"
+            );
+            let tail = guard + input.len() * size;
+            assert_eq!(
+                &owned_bytes(&buf)[tail..],
+                &vec![0xCC; guard][..],
+                "{kind:?}"
+            );
+
+            let mut tiny = mk_buf(vec![0xCC; guard * 2 + size]);
+            let one = mk(kind, guard as u32, 1);
+            set(&mut tiny, &one, 0, input[0]).unwrap();
+            let kept = get(&tiny, &one, 0).unwrap().unwrap();
+            sort(&mut tiny, &one).unwrap();
+            assert!(same_element(get(&tiny, &one, 0).unwrap().unwrap(), kept));
+            let empty = mk(kind, guard as u32, 0);
+            sort(&mut tiny, &empty).unwrap();
+            assert_eq!(
+                &owned_bytes(&tiny)[..guard],
+                &vec![0xCC; guard][..],
+                "{kind:?}"
+            );
+            assert_eq!(
+                &owned_bytes(&tiny)[guard + size..],
+                &vec![0xCC; guard][..],
+                "{kind:?}"
+            );
+        }
     }
 }

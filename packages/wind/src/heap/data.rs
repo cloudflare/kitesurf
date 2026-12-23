@@ -110,13 +110,88 @@ impl UpvalueCell {
     }
 }
 
-/// ArrayBuffer backing storage.
+/// Backing storage of an ArrayBuffer or SharedArrayBuffer.
+#[derive(Clone, Debug)]
+enum BufferStore {
+    Owned(Vec<u8>),
+    Host { len: u32 },
+    Detached,
+}
+
+impl Default for BufferStore {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+/// ArrayBuffer backing storage. Bytes are either owned here, kept by the host, or detached.
 #[derive(Clone, Debug, Default)]
 pub struct ArrayBufferData {
-    /// Byte storage.
-    pub bytes: Vec<u8>,
-    /// `true` after detach or transfer.
-    pub detached: bool,
+    store: BufferStore,
+}
+
+impl ArrayBufferData {
+    /// Creates backing storage that owns `bytes`.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            store: BufferStore::Owned(bytes),
+        }
+    }
+    /// Creates backing storage whose bytes live on the host with length `len`.
+    pub fn host(len: u32) -> Self {
+        Self {
+            store: BufferStore::Host { len },
+        }
+    }
+    /// Returns the live byte length for owned, host and detached storage.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match &self.store {
+            BufferStore::Owned(bytes) => bytes.len(),
+            BufferStore::Host { len } => *len as usize,
+            BufferStore::Detached => 0,
+        }
+    }
+    /// Returns whether the backing storage is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Returns whether the buffer was detached.
+    #[inline(always)]
+    pub fn is_detached(&self) -> bool {
+        matches!(self.store, BufferStore::Detached)
+    }
+    /// Returns the owned bytes, or `None` for host-backed and detached buffers.
+    #[inline(always)]
+    pub fn owned(&self) -> Option<&[u8]> {
+        match &self.store {
+            BufferStore::Owned(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+    /// Returns the owned bytes for mutation, or `None` for host-backed and detached buffers.
+    #[inline(always)]
+    pub fn owned_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match &mut self.store {
+            BufferStore::Owned(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+    /// Updates the cached host length; returns whether it changed.
+    pub fn set_host_len(&mut self, len: u32) -> bool {
+        if let BufferStore::Host { len: current } = &mut self.store {
+            if *current == len {
+                return false;
+            }
+            *current = len;
+            return true;
+        }
+        false
+    }
+    /// Detaches the buffer and releases its bytes.
+    pub fn detach(&mut self) {
+        self.store = BufferStore::Detached;
+    }
 }
 
 /// TypedArray view metadata.
@@ -440,7 +515,10 @@ impl super::arena::BufferBytes for ArrayBufferData {
     const HOLDS_VALUES: bool = false;
 
     fn buffer_bytes(&self) -> usize {
-        self.bytes.capacity()
+        match &self.store {
+            BufferStore::Owned(bytes) => bytes.capacity(),
+            BufferStore::Host { .. } | BufferStore::Detached => 0,
+        }
     }
 }
 

@@ -8,13 +8,15 @@ use core::cmp::Ordering;
 
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
-use super::bytes::{copy_view_as, load_element, store_bytes, store_element};
+use super::bytes::{
+    alloc_ta_from_bytes, copy_bytes, copy_view_as, load_element, store_bytes, store_element,
+};
 use super::view::{
-    ResolvedView, TAG_TA, alloc_ta_filled, alloc_view, alloc_view_tracked, buffer_byte_len,
-    buffer_is_immutable, buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value,
-    external_buffer_handle, from_end, from_start, norm_rel, re, read_values, resolve_ta,
-    sync_external_buffer, sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_index,
-    to_length, to_typed_array_length, typed_array_proto_for_kind, value_to_element,
+    ResolvedView, TAG_TA, alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable,
+    buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value, external_buffer_handle,
+    from_end, from_start, norm_rel, re, read_values, reserved_vec, resolve_ta,
+    sync_external_buffer, sync_view_buffer, ta_checked, ta_checked_write, te, to_index, to_length,
+    to_typed_array_length, typed_array_proto_for_kind, value_to_element,
 };
 use super::{DETACHED, callback_this, kind_name};
 use crate::atom::Atom;
@@ -61,7 +63,7 @@ pub(super) fn ta_from_buffer(
         None
     };
     sync_external_buffer(vm, host, buf);
-    if buffer_ref(vm, buf)?.detached {
+    if buffer_ref(vm, buf)?.is_detached() {
         return Err(te(DETACHED));
     }
     let (resizable, _, growable, _) = buffer_meta(vm, buf);
@@ -128,7 +130,7 @@ pub(super) fn collect_source(
     kind: Kind,
     len: u32,
 ) -> R<Vec<TypedElement>> {
-    let mut out = Vec::new();
+    let mut out = reserved_vec(len as usize)?;
     for index in 0..len {
         vm.charge_work(ELEMENT_ACCESS_WORK)?;
         let key = Value::from_number(f64::from(index));
@@ -232,7 +234,7 @@ pub(super) fn species_create(
         return Err(te("immutable ArrayBuffer"));
     }
     if let Some(min_len) = min_len {
-        let attached = !buffer_ref(vm, parts.buf)?.detached && !parts.oob;
+        let attached = !buffer_ref(vm, parts.buf)?.is_detached() && !parts.oob;
         if !attached || parts.view.length < min_len {
             return Err(te("species result length is too small"));
         }
@@ -248,7 +250,7 @@ pub(super) fn get_iter_value(
 ) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
-    if data.detached || parts.oob || index >= parts.view.length {
+    if data.is_detached() || parts.oob || index >= parts.view.length {
         return Ok(Value::UNDEFINED);
     }
     let element = if external_buffer_handle(vm, parts.buf).is_some() {
@@ -278,7 +280,7 @@ pub(super) fn set_result_element(
     };
     {
         let data = buffer_ref(vm, current.buf)?;
-        if data.detached || current.oob || index >= current.view.length {
+        if data.is_detached() || current.oob || index >= current.view.length {
             return Ok(());
         }
     }
@@ -346,7 +348,7 @@ fn construct_from_ctor(
         if buffer_is_immutable(vm, parts.buf) {
             return Err(te("immutable ArrayBuffer"));
         }
-        let attached = !buffer_ref(vm, parts.buf)?.detached && !parts.oob;
+        let attached = !buffer_ref(vm, parts.buf)?.is_detached() && !parts.oob;
         if !attached || parts.view.length < len {
             return Err(te("TypedArray result length is too small"));
         }
@@ -465,19 +467,27 @@ fn set_source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -
     })
 }
 
-fn store_current(vm: &mut Vm, this: Value, index: u32, element: TypedElement) -> R<()> {
+fn store_current(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    index: u32,
+    element: TypedElement,
+) -> R<()> {
+    let Ok(parts) = resolve_ta(vm, this) else {
+        return Ok(());
+    };
+    sync_external_buffer(vm, host, parts.buf);
     let Ok(parts) = resolve_ta(vm, this) else {
         return Ok(());
     };
     {
         let data = buffer_ref(vm, parts.buf)?;
-        if data.detached || parts.oob || index >= parts.view.length {
+        if data.is_detached() || parts.oob || index >= parts.view.length {
             return Ok(());
         }
     }
-    let mut data = buffer_mut(vm, parts.buf)?;
-    let _ = typed_array_ops::set_elem(&mut data, &parts.view, index, element)?;
-    Ok(())
+    store_element(vm, host, &parts, index, element)
 }
 
 pub(super) fn ta_set(
@@ -508,7 +518,7 @@ pub(super) fn ta_set(
     if source.is_object()
         && let Ok(src_parts) = resolve_ta(vm, source)
     {
-        if buffer_ref(vm, src_parts.buf)?.detached || src_parts.oob {
+        if buffer_ref(vm, src_parts.buf)?.is_detached() || src_parts.oob {
             return Err(te("source TypedArray is out of bounds"));
         }
         if src_parts.kind.is_bigint() != target.kind.is_bigint() {
@@ -538,7 +548,7 @@ pub(super) fn ta_set(
         let value = get_element(vm, host, source, key)?;
         let element = value_to_element(vm, host, target.kind, value)?;
         let target_index = offset + index;
-        store_current(vm, this, target_index, element)?;
+        store_current(vm, host, this, target_index, element)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -551,7 +561,7 @@ pub(super) fn ta_subarray(
 ) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
-    let src_len = if data.detached || parts.oob {
+    let src_len = if data.is_detached() || parts.oob {
         0
     } else {
         parts.view.length
@@ -643,8 +653,30 @@ pub(super) fn convert_values(
     kind: Kind,
     values: &[Value],
 ) -> R<Vec<TypedElement>> {
-    let convert = |&value: &Value| value_to_element(vm, host, kind, value);
-    values.iter().map(convert).collect()
+    let mut out = reserved_vec(values.len())?;
+    for &value in values {
+        out.push(value_to_element(vm, host, kind, value)?);
+    }
+    Ok(out)
+}
+
+fn element_bytes_len(kind: Kind, len: u32) -> R<usize> {
+    (len as usize)
+        .checked_mul(kind.elem_size() as usize)
+        .ok_or_else(|| re("TypedArray length too large"))
+}
+
+fn store_element_bytes(kind: Kind, bytes: &mut [u8], index: usize, element: TypedElement) -> R<()> {
+    let size = kind.elem_size() as usize;
+    let start = index
+        .checked_mul(size)
+        .ok_or_else(|| re("TypedArray length too large"))?;
+    let target = bytes
+        .get_mut(start..start + size)
+        .ok_or_else(|| re("TypedArray length too large"))?;
+    let raw = typed_array_ops::element_to_bits(kind, element)?;
+    typed_array_ops::write_le(target, raw);
+    Ok(())
 }
 
 pub(super) fn ta_sort(
@@ -668,11 +700,11 @@ pub(super) fn ta_sort(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
-        let mut values = read_values(vm, &parts)?;
+        let mut values = read_values(vm, host, &parts)?;
         sort_values(vm, host, &mut values, comparator)?;
-        let out = convert_values(vm, host, parts.kind, &values)?;
-        for (index, &element) in out.iter().enumerate() {
-            store_current(vm, this, index as u32, element)?;
+        for (index, &value) in values.iter().enumerate() {
+            let element = value_to_element(vm, host, parts.kind, value)?;
+            store_current(vm, host, this, index as u32, element)?;
         }
         Ok(this)
     })
@@ -687,9 +719,16 @@ pub(super) fn ta_to_sorted(
     let parts = ta_checked(vm, this)?;
     let comparator = arg(args, 0);
     if comparator.is_undefined() {
-        let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
+        let byte_len = element_bytes_len(parts.kind, parts.view.length)?;
+        let bytes = copy_bytes(
+            vm,
+            host,
+            parts.buf,
+            parts.view.byte_offset as usize,
+            byte_len,
+        )?;
         let proto = typed_array_proto_for_kind(vm, host, parts.kind);
-        let result = alloc_ta_filled(vm, parts.kind, proto, &elems)?;
+        let result = alloc_ta_from_bytes(vm, parts.kind, proto, bytes)?;
         let next = resolve_ta(vm, result)?;
         typed_array_ops::sort_numeric(&mut *buffer_mut(vm, next.buf)?, &next.view)?;
         return Ok(result);
@@ -700,11 +739,17 @@ pub(super) fn ta_to_sorted(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
-        let mut values = read_values(vm, &parts)?;
+        let mut values = read_values(vm, host, &parts)?;
         sort_values(vm, host, &mut values, comparator)?;
-        let out = convert_values(vm, host, parts.kind, &values)?;
+        let byte_len = element_bytes_len(parts.kind, parts.view.length)?;
+        let mut bytes = reserved_vec::<u8>(byte_len)?;
+        bytes.resize(byte_len, 0);
+        for (index, &value) in values.iter().enumerate() {
+            let element = value_to_element(vm, host, parts.kind, value)?;
+            store_element_bytes(parts.kind, &mut bytes, index, element)?;
+        }
         let proto = typed_array_proto_for_kind(vm, host, parts.kind);
-        alloc_ta_filled(vm, parts.kind, proto, &out)
+        alloc_ta_from_bytes(vm, parts.kind, proto, bytes)
     })
 }
 
@@ -734,16 +779,19 @@ pub(super) fn ta_with(
     let proto = typed_array_proto_for_kind(vm, host, parts.kind);
     with_roots(vm, |vm| {
         vm.root_temp(this);
-        let mut elems = Vec::with_capacity(len as usize);
+        let byte_len = element_bytes_len(parts.kind, len)?;
+        let mut bytes = reserved_vec::<u8>(byte_len)?;
+        bytes.resize(byte_len, 0);
         for k in 0..len {
-            if k == index {
-                elems.push(element);
+            let element = if k == index {
+                element
             } else {
                 let value = get_iter_value(vm, host, this, k)?;
-                elems.push(value_to_element(vm, host, parts.kind, value)?);
-            }
+                value_to_element(vm, host, parts.kind, value)?
+            };
+            store_element_bytes(parts.kind, &mut bytes, k as usize, element)?;
         }
-        alloc_ta_filled(vm, parts.kind, proto, &elems)
+        alloc_ta_from_bytes(vm, parts.kind, proto, bytes)
     })
 }
 
@@ -789,14 +837,14 @@ pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
         return Ok(false);
     };
     let data = buffer_ref(vm, parts.buf)?;
-    Ok(!data.detached && !parts.oob && index < parts.view.length)
+    Ok(!data.is_detached() && !parts.oob && index < parts.view.length)
 }
 
 fn refresh_view(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<(ResolvedView, u32)> {
     let parts = resolve_ta(vm, this)?;
     sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
-    let valid = if buffer_ref(vm, parts.buf)?.detached || parts.oob {
+    let valid = if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
         0
     } else {
         parts.view.length

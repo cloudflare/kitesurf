@@ -4,6 +4,7 @@
 
 //! DataView, ArrayBuffer, and SharedArrayBuffer prototype builtins.
 
+use super::bytes::{copy_between, copy_bytes};
 use super::view::{
     TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, alloc_buffer_parts, alloc_immutable_buffer_parts,
     alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable, buffer_is_shared,
@@ -52,7 +53,7 @@ pub(super) fn dv_ctor(
         };
         let (total, detached) = {
             let data = buffer_ref(vm, buf)?;
-            (buffer_byte_len(vm, buf), data.detached)
+            (buffer_byte_len(vm, buf), data.is_detached())
         };
         if detached {
             return Err(te("detached ArrayBuffer"));
@@ -74,7 +75,7 @@ pub(super) fn dv_ctor(
         let proto = ctor_or_super_proto(vm, host, this, TAG_DV, default)?;
         let current = {
             let data = buffer_ref(vm, buf)?;
-            if data.detached {
+            if data.is_detached() {
                 return Err(te("detached ArrayBuffer"));
             }
             buffer_byte_len(vm, buf) as u32
@@ -349,7 +350,7 @@ fn buffer_info(
     let id = buffer_receiver(vm, this, shared)?;
     sync_external_buffer(vm, host, id);
     let data = buffer_ref(vm, id)?;
-    let detached = data.detached;
+    let detached = data.is_detached();
     let (resizable, _, growable, max) = buffer_meta(vm, id);
     Ok((buffer_byte_len(vm, id), detached, resizable, growable, max))
 }
@@ -418,7 +419,7 @@ pub(super) fn ab_slice(
     sync_external_buffer(vm, host, id);
     let (detached, total) = {
         let data = buffer_ref(vm, id)?;
-        (data.detached, buffer_byte_len(vm, id) as u32)
+        (data.is_detached(), buffer_byte_len(vm, id) as u32)
     };
     if detached {
         return Err(te("detached ArrayBuffer"));
@@ -426,7 +427,7 @@ pub(super) fn ab_slice(
     let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), total, total)?;
     let new_len = end.saturating_sub(start);
-    if buffer_ref(vm, id)?.detached {
+    if buffer_ref(vm, id)?.is_detached() {
         return Err(te("detached ArrayBuffer"));
     }
     let default = default_buffer_ctor(vm, "ArrayBuffer")?;
@@ -447,36 +448,32 @@ pub(super) fn ab_slice(
         if new_id == id {
             return Err(te("species returned the same ArrayBuffer"));
         }
+        sync_external_buffer(vm, host, new_id);
         let new_total = {
             let data = buffer_ref(vm, new_id)?;
-            if data.detached {
+            if data.is_detached() {
                 return Err(te("detached ArrayBuffer"));
             }
             if buffer_is_immutable(vm, new_id) {
                 return Err(te("immutable ArrayBuffer"));
             }
-            data.bytes.len() as u32
+            buffer_byte_len(vm, new_id) as u32
         };
         if new_total < new_len {
             return Err(te("species returned an ArrayBuffer that is too small"));
         }
-        let copied = {
+        sync_external_buffer(vm, host, id);
+        let (detached, avail) = {
             let data = buffer_ref(vm, id)?;
-            if data.detached {
-                return Err(te("detached ArrayBuffer"));
-            }
-            let avail = data.bytes.len();
-            let from = (start as usize).min(avail);
-            let to = (start as usize).saturating_add(new_len as usize).min(avail);
-            if to > from {
-                data.bytes[from..to].to_vec()
-            } else {
-                Vec::new()
-            }
+            (data.is_detached(), buffer_byte_len(vm, id))
         };
-        if !copied.is_empty() {
-            let mut data = buffer_mut(vm, new_id)?;
-            data.bytes[..copied.len()].copy_from_slice(&copied);
+        if detached {
+            return Err(te("detached ArrayBuffer"));
+        }
+        let from = (start as usize).min(avail);
+        let to = (start as usize).saturating_add(new_len as usize).min(avail);
+        if to > from {
+            copy_between(vm, host, id, from, new_id, 0, to - from)?;
         }
         Ok(result)
     })
@@ -524,9 +521,13 @@ pub(super) fn ab_slice_to_immutable(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "sliceToImmutable", args) {
+        return result;
+    }
+    sync_external_buffer(vm, host, id);
     let (detached, total) = {
         let data = buffer_ref(vm, id)?;
-        (data.detached, data.bytes.len() as u32)
+        (data.is_detached(), buffer_byte_len(vm, id) as u32)
     };
     if detached {
         return Err(te("detached ArrayBuffer"));
@@ -534,9 +535,10 @@ pub(super) fn ab_slice_to_immutable(
     let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), total, total)?;
     let new_len = end.saturating_sub(start);
+    sync_external_buffer(vm, host, id);
     let (detached, current) = {
         let data = buffer_ref(vm, id)?;
-        (data.detached, data.bytes.len() as u32)
+        (data.is_detached(), buffer_byte_len(vm, id) as u32)
     };
     if detached {
         return Err(te("detached ArrayBuffer"));
@@ -547,9 +549,7 @@ pub(super) fn ab_slice_to_immutable(
     let bytes = if new_len == 0 {
         Vec::new()
     } else {
-        let from = start as usize;
-        let to = from + new_len as usize;
-        buffer_ref(vm, id)?.bytes[from..to].to_vec()
+        copy_bytes(vm, host, id, start as usize, new_len as usize)?
     };
     let proto = vm.intrinsics.array_buffer_proto;
     let id = alloc_immutable_buffer_parts(vm, bytes, new_len, proto);
@@ -563,8 +563,11 @@ pub(super) fn ab_resize(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
-    if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
-        return result;
+    if external_buffer_handle(vm, id).is_some() {
+        if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
+            return result;
+        }
+        return Err(te("host cannot resize ArrayBuffer"));
     }
     let (resizable, _, _, max) = buffer_meta(vm, id);
     if !resizable {
@@ -583,13 +586,15 @@ fn transfer_state(
     args: &[Value],
 ) -> R<(ObjectId, u32)> {
     let id = buffer_receiver(vm, this, false)?;
-    let current = buffer_ref(vm, id)?.bytes.len() as u32;
+    sync_external_buffer(vm, host, id);
+    let current = buffer_byte_len(vm, id) as u32;
     let new_len = if arg(args, 0).is_undefined() {
         current
     } else {
         to_index(vm, host, arg(args, 0))?
     };
-    if buffer_ref(vm, id)?.detached {
+    sync_external_buffer(vm, host, id);
+    if buffer_ref(vm, id)?.is_detached() {
         return Err(te("detached ArrayBuffer"));
     }
     if buffer_is_immutable(vm, id) {
@@ -605,9 +610,8 @@ fn transfer_builtin(
     args: &[Value],
     keep_resizable: bool,
 ) -> R<Value> {
-    if let Ok(id) = buffer_receiver(vm, this, false)
-        && external_buffer_handle(vm, id).is_some()
-    {
+    let id = buffer_receiver(vm, this, false)?;
+    if external_buffer_handle(vm, id).is_some() {
         let method = if keep_resizable {
             "transfer"
         } else {
@@ -616,6 +620,7 @@ fn transfer_builtin(
         if let Some(result) = external_buffer_call(vm, host, this, method, args) {
             return result;
         }
+        return Err(te("host cannot transfer ArrayBuffer"));
     }
     let (id, new_len) = transfer_state(vm, host, this, args)?;
     let (resizable, _, _, max) = buffer_meta(vm, id);
@@ -624,7 +629,7 @@ fn transfer_builtin(
     sync_buffer_views(vm, id);
     let proto = vm.intrinsics.array_buffer_proto;
     let (out_max, out_resizable) = if keep { (max, true) } else { (new_len, false) };
-    let next = alloc_buffer_parts(vm, moved.bytes, out_max, out_resizable, false, false, proto);
+    let next = alloc_buffer_parts(vm, moved, out_max, out_resizable, false, false, proto);
     Ok(Value::from_object(next))
 }
 
@@ -634,11 +639,18 @@ pub(super) fn ab_transfer_immutable(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
+    let receiver = buffer_receiver(vm, this, false)?;
+    if external_buffer_handle(vm, receiver).is_some() {
+        if let Some(result) = external_buffer_call(vm, host, this, "transferToImmutable", args) {
+            return result;
+        }
+        return Err(te("host cannot transfer immutable ArrayBuffer"));
+    }
     let (id, new_len) = transfer_state(vm, host, this, args)?;
     let moved = data_view::transfer(&mut *buffer_mut(vm, id)?, new_len, None)?;
     sync_buffer_views(vm, id);
     let proto = vm.intrinsics.array_buffer_proto;
-    let next = alloc_immutable_buffer_parts(vm, moved.bytes, new_len, proto);
+    let next = alloc_immutable_buffer_parts(vm, moved, new_len, proto);
     Ok(Value::from_object(next))
 }
 
@@ -705,17 +717,19 @@ pub(super) fn sab_slice(
         if !buffer_is_shared(vm, new_id) {
             return Err(te("species returned a non-SharedArrayBuffer"));
         }
-        let new_total = buffer_ref(vm, new_id)?.bytes.len() as u32;
+        sync_external_buffer(vm, host, new_id);
+        let new_total = {
+            let data = buffer_ref(vm, new_id)?;
+            if data.is_detached() {
+                return Err(te("detached ArrayBuffer"));
+            }
+            buffer_byte_len(vm, new_id) as u32
+        };
         if new_total < new_len {
             return Err(te("species returned a SharedArrayBuffer that is too small"));
         }
-        let copied = {
-            let data = buffer_ref(vm, id)?;
-            data.bytes[start as usize..end as usize].to_vec()
-        };
-        if !copied.is_empty() {
-            let mut data = buffer_mut(vm, new_id)?;
-            data.bytes[..copied.len()].copy_from_slice(&copied);
+        if new_len > 0 {
+            copy_between(vm, host, id, start as usize, new_id, 0, new_len as usize)?;
         }
         Ok(result)
     })
@@ -728,8 +742,11 @@ pub(super) fn sab_grow(
     args: &[Value],
 ) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
-    if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
-        return result;
+    if external_buffer_handle(vm, id).is_some() {
+        if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
+            return result;
+        }
+        return Err(te("host cannot grow SharedArrayBuffer"));
     }
     let (_, _, growable, max) = buffer_meta(vm, id);
     if !growable {

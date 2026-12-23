@@ -37,11 +37,11 @@ pub(super) fn copy_bytes(
         }
         return Ok(out);
     }
-    let bytes = start
-        .checked_add(len)
-        .and_then(|end| buffer_ref(vm, buffer).ok()?.bytes.get(start..end))
-        .ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    out.extend_from_slice(bytes);
+    let data = buffer_ref(vm, buffer)?;
+    let bytes = data.owned().ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    let end = start.checked_add(len).ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    let slice = bytes.get(start..end).ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    out.extend_from_slice(slice);
     Ok(out)
 }
 
@@ -60,10 +60,11 @@ pub(super) fn store_bytes(
         return Ok(());
     }
     let mut data = buffer_mut(vm, buffer)?;
-    let target = start
+    let owned = data.owned_mut().ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    let end = start
         .checked_add(bytes.len())
-        .and_then(|end| data.bytes.get_mut(start..end))
         .ok_or_else(|| te(OUT_OF_BOUNDS))?;
+    let target = owned.get_mut(start..end).ok_or_else(|| te(OUT_OF_BOUNDS))?;
     target.copy_from_slice(bytes);
     Ok(())
 }
@@ -93,6 +94,39 @@ pub(super) fn copy_view_as(
         write_le(target, element_to_bits(kind, element)?);
     }
     Ok(out)
+}
+
+/// Copies `len` bytes between buffers in bounded chunks, preserving overlap.
+pub(super) fn copy_between(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    from: ObjectId,
+    from_start: usize,
+    to: ObjectId,
+    to_start: usize,
+    len: usize,
+) -> R<()> {
+    const CHUNK: usize = 8 * 1024;
+    let backward = from == to && to_start > from_start;
+    if backward {
+        let mut remaining = len;
+        while remaining > 0 {
+            let step = remaining.min(CHUNK);
+            let offset = remaining - step;
+            let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
+            store_bytes(vm, host, to, to_start + offset, &bytes)?;
+            remaining = offset;
+        }
+        return Ok(());
+    }
+    let mut offset = 0;
+    while offset < len {
+        let step = (len - offset).min(CHUNK);
+        let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
+        store_bytes(vm, host, to, to_start + offset, &bytes)?;
+        offset += step;
+    }
+    Ok(())
 }
 
 pub(super) fn load_element(
@@ -138,3 +172,7 @@ pub(super) fn alloc_ta_from_bytes(
         Ok(Value::from_object(view))
     })
 }
+
+#[cfg(test)]
+#[path = "harden_tests.rs"]
+mod tests;

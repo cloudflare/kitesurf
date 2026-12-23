@@ -8,7 +8,7 @@ use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
 use crate::builtins::R;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::external::{ExternalBuffer, ExternalView};
-use crate::heap::{ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
+use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
 use crate::host::{BufferViewSpec, HostHandle, HostHooks};
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
@@ -55,13 +55,10 @@ pub fn buffer_byte_len(vm: &Vm, id: ObjectId) -> usize {
         return 0;
     }
     let payload = vm.heap.header(id).payload as u32;
-    if let Some(ext) = vm.heap.external.buffer(payload) {
-        return ext.len as usize;
-    }
     vm.heap
         .array_buffers
         .get_raw(payload)
-        .map_or(0, |data| data.bytes.len())
+        .map_or(0, ArrayBufferData::len)
 }
 
 /// Returns the V8 handle of an external TypedArray or DataView view.
@@ -83,11 +80,18 @@ pub fn sync_external_buffer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Objec
     };
     let payload = vm.heap.header(id).payload as u32;
     let mut changed = vm.heap.external.set_len(payload, len);
-    if let Some(mut data) = vm.heap.array_buffers.get_raw_mut(payload)
-        && data.detached != detached
-    {
-        data.detached = detached;
-        changed = true;
+    if let Some(mut data) = vm.heap.array_buffers.get_raw_mut(payload) {
+        if detached {
+            if !data.is_detached() {
+                data.detach();
+                changed = true;
+            }
+        } else if data.is_detached() {
+            *data = ArrayBufferData::host(len);
+            changed = true;
+        } else if data.set_host_len(len) {
+            changed = true;
+        }
     }
     if changed {
         sync_buffer_views(vm, id);
@@ -117,7 +121,7 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
         let Ok(data) = buffer_ref(vm, buf) else {
             return;
         };
-        (buffer_byte_len(vm, buf) as u32, data.detached)
+        (buffer_byte_len(vm, buf) as u32, data.is_detached())
     };
     let targets = buffer_view_targets(vm, buf);
     for (id, payload, declared, tracking, view) in targets {
@@ -227,13 +231,7 @@ pub fn alloc_external_buffer(
     growable: bool,
     proto: Option<ObjectId>,
 ) -> ObjectId {
-    let raw = vm
-        .heap
-        .array_buffers
-        .alloc_raw(crate::heap::ArrayBufferData {
-            bytes: Vec::new(),
-            detached: false,
-        });
+    let raw = vm.heap.array_buffers.alloc_raw(ArrayBufferData::host(len));
     vm.heap.external.insert_buffer(
         raw,
         ExternalBuffer {
@@ -310,7 +308,7 @@ pub fn view_parts(vm: &Vm, id: ObjectId) -> Option<ViewParts> {
 /// Returns a copy of the owned bytes of an internal ArrayBuffer.
 pub fn buffer_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     let data = buffer_ref(vm, id).ok()?;
-    Some(data.bytes.clone())
+    Some(data.owned()?.to_vec())
 }
 
 /// Returns the kind, byte offset, and length of a Wind TypedArray or DataView.
@@ -341,7 +339,7 @@ pub fn buffer_info(vm: &Vm, id: ObjectId) -> Option<BufferInfo> {
         resizable,
         shared,
         growable,
-        detached: data.detached,
+        detached: data.is_detached(),
         external: external_buffer_handle(vm, id),
     })
 }
@@ -353,8 +351,7 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
     }
     let payload = vm.heap.header(id).payload as u32;
     if let Some(mut data) = vm.heap.array_buffers.get_raw_mut(payload) {
-        data.bytes = Vec::new();
-        data.detached = false;
+        *data = ArrayBufferData::host(len);
     }
     let views = match vm.heap.external.buffer(payload) {
         Some(ext) => ext.views.clone(),

@@ -41,7 +41,7 @@ pub(crate) const VIEW_OOB: u16 = 1 << 12;
 const AB_IMMUTABLE: u16 = 1 << 13;
 
 pub use super::external::*;
-use super::bytes::{copy_bytes, store_bytes};
+use super::bytes::{alloc_ta_from_bytes, copy_bytes, load_element, store_bytes};
 pub(super) use super::external::{external_buffer_call, external_typed_call};
 pub(crate) use super::external::{external_atomic_read, external_atomic_write, sync_view_buffer};
 
@@ -140,10 +140,10 @@ pub(super) fn alloc_buffer_parts(
     growable: bool,
     proto: Option<ObjectId>,
 ) -> ObjectId {
-    let raw = vm.heap.array_buffers.alloc_raw(ArrayBufferData {
-        bytes,
-        detached: false,
-    });
+    let raw = vm
+        .heap
+        .array_buffers
+        .alloc_raw(ArrayBufferData::new(bytes));
     vm.heap.notice_buffers();
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
     header.proto = proto;
@@ -440,7 +440,7 @@ pub(super) fn dv_bounds(
     tracking: bool,
 ) -> R<TypedArrayData> {
     let data = buffer_ref(vm, buf)?;
-    if data.detached {
+    if data.is_detached() {
         return Err(te("detached ArrayBuffer"));
     }
     let total = buffer_byte_len(vm, buf);
@@ -622,6 +622,13 @@ pub(super) fn element_to_value(vm: &mut Vm, kind: Kind, element: TypedElement) -
         _ => Err(te("typed array element type mismatch")),
     }
 }
+/// Reserves room for `len` entries, reporting the ArrayBuffer RangeError on failure.
+pub(super) fn reserved_vec<T>(len: usize) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| re("ArrayBuffer allocation failed"))?;
+    Ok(out)
+}
 /// Copies a range of elements out of a typed array.
 pub(super) fn ta_elems(
     vm: &Vm,
@@ -630,7 +637,7 @@ pub(super) fn ta_elems(
     count: u32,
 ) -> R<Vec<TypedElement>> {
     let data = buffer_ref(vm, parts.buf)?;
-    let mut out = Vec::with_capacity(count as usize);
+    let mut out = reserved_vec(count as usize)?;
     for index in start..start + count {
         let element = ops::get_elem(data, &parts.view, index)?
             .ok_or_else(|| te("TypedArray view is out of bounds"))?;
@@ -671,9 +678,22 @@ pub(super) fn alloc_ta_filled(
     })
 }
 /// Reads all elements of a typed array as rooted JS values.
-pub(super) fn read_values(vm: &mut Vm, parts: &ResolvedView) -> R<Vec<Value>> {
+pub(super) fn read_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parts: &ResolvedView,
+) -> R<Vec<Value>> {
+    let mut values = reserved_vec(parts.view.length as usize)?;
+    if external_buffer_handle(vm, parts.buf).is_some() {
+        for index in 0..parts.view.length {
+            let element = load_element(vm, host, parts, index)?;
+            let value = element_to_value(vm, parts.kind, element)?;
+            vm.root_temp(value);
+            values.push(value);
+        }
+        return Ok(values);
+    }
     let elems = ta_elems(vm, parts, 0, parts.view.length)?;
-    let mut values = Vec::with_capacity(elems.len());
     for element in elems {
         let value = element_to_value(vm, parts.kind, element)?;
         vm.root_temp(value);
@@ -717,7 +737,7 @@ pub(super) fn install_data_view(
 pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
-    if data.detached {
+    if data.is_detached() {
         return Err(te("detached ArrayBuffer"));
     }
     if parts.oob {
@@ -760,7 +780,7 @@ value_getter!(ta_buffer, |vm, _host, this| {
 });
 fn ta_in_bounds(vm: &Vm, parts: &ResolvedView) -> R<bool> {
     let data = buffer_ref(vm, parts.buf)?;
-    Ok(!data.detached && !parts.oob)
+    Ok(!data.is_detached() && !parts.oob)
 }
 value_getter!(ta_byte_length, |vm, host, this| {
     let parts = resolve_ta(vm, this)?;
@@ -846,8 +866,8 @@ pub(super) fn ta_slice(
     if current.kind == result_parts.kind
         && current.view.length >= end
         && result_parts.view.length >= count
-        && !buffer_ref(vm, current.buf)?.detached
-        && !buffer_ref(vm, result_parts.buf)?.detached
+        && !buffer_ref(vm, current.buf)?.is_detached()
+        && !buffer_ref(vm, result_parts.buf)?.is_detached()
     {
         let byte_len = count as usize * size;
         let src_start = current.view.byte_offset as usize + start as usize * size;
@@ -857,9 +877,12 @@ pub(super) fn ta_slice(
             current.buf == result_parts.buf && src_start < dst_start && dst_start < src_end;
         if copies_forward {
             let mut data = buffer_mut(vm, result_parts.buf)?;
-            if src_end <= data.bytes.len() && dst_start + byte_len <= data.bytes.len() {
+            if let Some(bytes) = data.owned_mut()
+                && src_end <= bytes.len()
+                && dst_start + byte_len <= bytes.len()
+            {
                 for index in 0..byte_len {
-                    data.bytes[dst_start + index] = data.bytes[src_start + index];
+                    bytes[dst_start + index] = bytes[src_start + index];
                 }
                 return Ok(result);
             }
@@ -925,6 +948,16 @@ pub(super) fn ta_reverse(
     Ok(this)
 }
 
+fn reverse_chunks(bytes: &mut [u8], size: usize) {
+    let count = bytes.len() / size;
+    for index in 0..count / 2 {
+        let left = index * size;
+        let right = (count - 1 - index) * size;
+        let (low, high) = bytes.split_at_mut(right);
+        low[left..left + size].swap_with_slice(&mut high[..size]);
+    }
+}
+
 pub(super) fn ta_reversed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -932,8 +965,18 @@ pub(super) fn ta_reversed(
     _: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
-    let mut elems = ta_elems(vm, &parts, 0, parts.view.length)?;
-    elems.reverse();
+    let size = parts.kind.elem_size() as usize;
+    let byte_len = (parts.view.length as usize)
+        .checked_mul(size)
+        .ok_or_else(|| re("TypedArray length too large"))?;
+    let mut bytes = copy_bytes(
+        vm,
+        host,
+        parts.buf,
+        parts.view.byte_offset as usize,
+        byte_len,
+    )?;
+    reverse_chunks(&mut bytes, size);
     let proto = typed_array_proto_for_kind(vm, host, parts.kind);
-    alloc_ta_filled(vm, parts.kind, proto, &elems)
+    alloc_ta_from_bytes(vm, parts.kind, proto, bytes)
 }

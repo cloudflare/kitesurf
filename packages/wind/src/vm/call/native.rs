@@ -740,7 +740,7 @@ fn dv_get_f64(vm: &Vm, operands: Operands) -> Option<Value> {
     let little = operands.count > 1 && ops::to_boolean(vm, operands.second);
     let payload = vm.heap.header(buffer).payload as u32;
     let data = vm.heap.array_buffers.get_raw(payload)?;
-    let bytes: [u8; 8] = data.bytes.get(at..end)?.try_into().ok()?;
+    let bytes: [u8; 8] = data.owned()?.get(at..end)?.try_into().ok()?;
     let raw = if little {
         u64::from_le_bytes(bytes)
     } else {
@@ -778,7 +778,7 @@ fn dv_set_f64(vm: &mut Vm, site: CallSite, operands: Operands) -> Option<Value> 
     };
     let payload = vm.heap.header(buffer).payload as u32;
     let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(payload)?;
-    data.bytes.get_mut(at..end)?.copy_from_slice(&bytes);
+    data.owned_mut()?.get_mut(at..end)?.copy_from_slice(&bytes);
     Some(Value::UNDEFINED)
 }
 

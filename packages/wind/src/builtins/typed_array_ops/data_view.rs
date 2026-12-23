@@ -96,7 +96,7 @@ pub(super) fn to_uint8_clamp(value: f64) -> u8 {
 }
 
 fn checked_data_view(buffer: &Buf, view: &View) -> Res<(usize, usize)> {
-    if buffer.detached {
+    if buffer.is_detached() {
         return Err(type_error(DETACHED));
     }
     let start = view.byte_offset as usize;
@@ -104,7 +104,7 @@ fn checked_data_view(buffer: &Buf, view: &View) -> Res<(usize, usize)> {
     let end = start
         .checked_add(length)
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    if end > buffer.bytes.len() {
+    if end > buffer.len() {
         return Err(type_error(DATA_VIEW_OOB));
     }
     Ok((start, length))
@@ -187,7 +187,10 @@ pub fn get_value(
     let (start, length) = checked_data_view(buffer, view)?;
     let size = kind.elem_size() as usize;
     let offset = check_offset(offset, size, length)?;
-    let bytes = &buffer.bytes[start + offset..start + offset + size];
+    let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let bytes = owned
+        .get(start + offset..start + offset + size)
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
     Ok(element_from_bits(kind, read_ordered(bytes, little_endian)))
 }
 
@@ -205,13 +208,18 @@ pub fn set_value(
     let size = kind.elem_size() as usize;
     let offset = check_offset(offset, size, length)?;
     let raw = element_to_bits(kind, value)?;
-    let bytes = &mut buffer.bytes[start + offset..start + offset + size];
+    let owned = buffer
+        .owned_mut()
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let bytes = owned
+        .get_mut(start + offset..start + offset + size)
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
     write_ordered(bytes, raw, little_endian);
     Ok(())
 }
 
 fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()> {
-    if buffer.detached {
+    if buffer.is_detached() {
         return Err(type_error(DETACHED));
     }
     if max.is_some_and(|max| new_byte_length > max) {
@@ -222,40 +230,44 @@ fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()>
 
 /// Marks an ArrayBuffer detached and releases its storage.
 pub fn detach(buffer: &mut Buf) {
-    buffer.bytes = Vec::new();
-    buffer.detached = true;
+    buffer.detach();
 }
 
 /// Resizes an ArrayBuffer, zero-filling growth and enforcing any maximum.
 pub fn resize(buffer: &mut Buf, new_byte_length: u32, max_byte_length: Option<u32>) -> Res<()> {
     check_buffer(buffer, new_byte_length, max_byte_length)?;
     let new_len = new_byte_length as usize;
-    if new_len > buffer.bytes.len() {
-        buffer
-            .bytes
-            .try_reserve_exact(new_len - buffer.bytes.len())
+    let owned = buffer
+        .owned_mut()
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let current = owned.len();
+    if new_len > current {
+        owned
+            .try_reserve_exact(new_len - current)
             .map_err(|_| range_error(ALLOC_FAILED))?;
     }
-    buffer.bytes.resize(new_len, 0);
+    owned.resize(new_len, 0);
     Ok(())
 }
 
 /// Transfers bytes to a new ArrayBuffer and detaches the source.
-pub fn transfer(buffer: &mut Buf, new_byte_length: u32, max_byte_length: Option<u32>) -> Res<Buf> {
+pub fn transfer(
+    buffer: &mut Buf,
+    new_byte_length: u32,
+    max_byte_length: Option<u32>,
+) -> Res<Vec<u8>> {
     check_buffer(buffer, new_byte_length, max_byte_length)?;
     let new_len = new_byte_length as usize;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(new_len)
         .map_err(|_| range_error(ALLOC_FAILED))?;
-    let copied = buffer.bytes.len().min(new_len);
-    bytes.extend_from_slice(&buffer.bytes[..copied]);
+    let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let copied = owned.len().min(new_len);
+    bytes.extend_from_slice(&owned[..copied]);
     bytes.resize(new_len, 0);
     detach(buffer);
-    Ok(Buf {
-        bytes,
-        detached: false,
-    })
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -267,10 +279,11 @@ mod tests {
     use crate::error::ErrorKind::{self, RangeError, TypeError};
 
     fn buf(bytes: Vec<u8>) -> Buf {
-        Buf {
-            bytes,
-            detached: false,
-        }
+        Buf::new(bytes)
+    }
+
+    fn bytes(buffer: &Buf) -> &[u8] {
+        buffer.owned().expect("owned buffer")
     }
 
     fn view(offset: u32, length: u32) -> View {
@@ -308,28 +321,28 @@ mod tests {
         let mut b = buf(vec![0xAA; 40]);
         let v = view(2, 36);
         set(&mut b, &v, 0, K::Uint16, true, E::Number(4660.0)).unwrap();
-        assert_eq!(&b.bytes[2..4], &[0x34, 0x12]);
+        assert_eq!(&bytes(&b)[2..4], &[0x34, 0x12]);
         set(&mut b, &v, 2, K::Uint16, false, E::Number(4660.0)).unwrap();
-        assert_eq!(&b.bytes[4..6], &[0x12, 0x34]);
+        assert_eq!(&bytes(&b)[4..6], &[0x12, 0x34]);
         assert_eq!(get(&b, &v, 0, K::Uint16, true).unwrap(), E::Number(4660.0));
         assert_eq!(get(&b, &v, 2, K::Uint16, false).unwrap(), E::Number(4660.0));
         set(&mut b, &v, 4, K::Int32, true, E::Number(-2.0)).unwrap();
         assert_eq!(get(&b, &v, 4, K::Int32, true).unwrap(), E::Number(-2.0));
         set(&mut b, &v, 8, K::Float16, true, E::Number(1.5)).unwrap();
-        assert_eq!(&b.bytes[10..12], &[0x00, 0x3E]);
+        assert_eq!(&bytes(&b)[10..12], &[0x00, 0x3E]);
         assert_eq!(get(&b, &v, 8, K::Float16, true).unwrap(), E::Number(1.5));
         set(&mut b, &v, 10, K::Float32, false, E::Number(-2.5)).unwrap();
-        assert_eq!(&b.bytes[12..16], &(-2.5f32).to_bits().to_be_bytes());
+        assert_eq!(&bytes(&b)[12..16], &(-2.5f32).to_bits().to_be_bytes());
         assert_eq!(get(&b, &v, 10, K::Float32, false).unwrap(), E::Number(-2.5));
         set(&mut b, &v, 12, K::Float64, true, E::Number(-0.0)).unwrap();
-        assert_eq!(&b.bytes[14..22], &(-0.0f64).to_bits().to_le_bytes());
+        assert_eq!(&bytes(&b)[14..22], &(-0.0f64).to_bits().to_le_bytes());
         set(&mut b, &v, 20, K::BigInt64, true, E::BigInt(-2)).unwrap();
         assert_eq!(get(&b, &v, 20, K::BigInt64, true).unwrap(), E::BigInt(-2));
         let max = E::BigUint(u64::MAX);
         set(&mut b, &v, 28, K::BigUint64, false, max).unwrap();
         assert_eq!(get(&b, &v, 28, K::BigUint64, false).unwrap(), max);
-        assert_eq!(&b.bytes[..2], &[0xAA, 0xAA]);
-        assert_eq!(&b.bytes[38..], &[0xAA, 0xAA]);
+        assert_eq!(&bytes(&b)[..2], &[0xAA, 0xAA]);
+        assert_eq!(&bytes(&b)[38..], &[0xAA, 0xAA]);
     }
 
     #[test]
@@ -340,7 +353,7 @@ mod tests {
         err(get(&b, &v, u32::MAX, K::Uint8, true), RangeError);
         err(get(&b, &v, 0, K::Uint8Clamped, true), TypeError);
         err(get(&b, &view(6, 4), 0, K::Uint8, true), TypeError);
-        b.detached = true;
+        b.detach();
         err(get(&b, &v, 0, K::Uint8, true), TypeError);
         let write = set(&mut b, &v, 0, K::Uint8, true, E::Number(1.0));
         err(write, TypeError);
@@ -350,19 +363,21 @@ mod tests {
     fn array_buffer_resize_transfer_and_detach() {
         let mut b = buf(vec![1, 2, 3]);
         resize(&mut b, 5, Some(8)).unwrap();
-        assert_eq!(b.bytes, vec![1, 2, 3, 0, 0]);
+        assert_eq!(bytes(&b), &[1, 2, 3, 0, 0][..]);
         resize(&mut b, 2, Some(8)).unwrap();
-        assert_eq!(b.bytes, vec![1, 2]);
+        assert_eq!(bytes(&b), &[1, 2][..]);
         err(resize(&mut b, 9, Some(8)), RangeError);
-        let mut next = transfer(&mut b, 4, Some(8)).unwrap();
-        assert!(b.detached && b.bytes.is_empty());
-        assert!(!next.detached);
-        assert_eq!(next.bytes, vec![1, 2, 0, 0]);
+        let next = transfer(&mut b, 4, Some(8)).unwrap();
+        assert!(b.is_detached());
+        assert!(b.owned().is_none());
+        assert_eq!(next, vec![1, 2, 0, 0]);
         err(resize(&mut b, 1, None), TypeError);
         err(transfer(&mut b, 1, None), TypeError);
-        detach(&mut next);
-        assert!(next.detached && next.bytes.is_empty());
+        let mut detached = buf(vec![3, 4]);
+        detach(&mut detached);
+        assert!(detached.is_detached());
+        assert!(detached.owned().is_none());
         let truncated = transfer(&mut buf(vec![9, 8, 7]), 2, None).unwrap();
-        assert_eq!(truncated.bytes, vec![9, 8]);
+        assert_eq!(truncated, vec![9, 8]);
     }
 }

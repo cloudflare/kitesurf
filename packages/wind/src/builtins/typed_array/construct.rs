@@ -82,7 +82,7 @@ fn make_typed_array_with(
                 vm.root_temp(Value::from_object(proto));
                 sync_view_buffer(vm, host, id);
                 let parts = resolve_ta(vm, source)?;
-                if buffer_ref(vm, parts.buf)?.detached || parts.oob {
+                if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
                     return Err(te(DETACHED));
                 }
                 if parts.kind.is_bigint() != kind.is_bigint() {

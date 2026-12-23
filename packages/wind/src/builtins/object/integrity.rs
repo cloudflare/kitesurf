@@ -67,7 +67,7 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
         .heap
         .array_buffers
         .get_raw(bh.payload as u32)
-        .is_some_and(|d| d.detached);
+        .is_some_and(|d| d.is_detached());
     (blocked, view.length > 0 && live)
 }
 pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool {

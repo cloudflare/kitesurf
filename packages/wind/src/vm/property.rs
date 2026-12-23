@@ -146,7 +146,7 @@ pub(crate) fn typed_numeric_index_valid(
     let Some(data) = vm.heap.array_buffers.get_raw(header.payload as u32) else {
         return false;
     };
-    !data.detached
+    !data.is_detached()
         && crate::builtins::typed_array_ops::TypedArrayKind::from_code(view.kind).is_some_and(
             |kind| {
                 let size = u64::from(kind.elem_size());

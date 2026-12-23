@@ -136,7 +136,7 @@ fn validate_target(
         .array_buffers
         .get_raw(buffer_header.payload as u32)
         .ok_or_else(not_view)?;
-    if data.detached {
+    if data.is_detached() {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
     let size = kind.elem_size() as usize;
@@ -183,6 +183,22 @@ fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R
     Ok(trunc as usize)
 }
 
+/// Revalidates the view after argument conversions, which may have resized or detached it.
+fn revalidate_access(
+    vm: &mut Vm,
+    host: Host<'_>,
+    value: Value,
+    wait: bool,
+    write: bool,
+    index: usize,
+) -> R<Target> {
+    let target = validate_target(vm, host, value, wait, write)?;
+    if index >= target.length as usize {
+        return Err(range_error("Atomics index is out of range"));
+    }
+    Ok(target)
+}
+
 fn mask_for(kind: TypedArrayKind) -> u64 {
     let size = kind.elem_size();
     if size == 8 {
@@ -204,11 +220,13 @@ fn read_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize) -> R<u64
         .array_buffers
         .get_raw(header.payload as u32)
         .ok_or_else(|| type_error("invalid ArrayBuffer"))?;
-    if data.detached {
+    if data.is_detached() {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
-    let bytes = data
-        .bytes
+    let owned = data
+        .owned()
+        .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
+    let bytes = owned
         .get(start..start + size)
         .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
     Ok(bytes
@@ -229,11 +247,13 @@ fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u6
         .array_buffers
         .get_raw_mut(header.payload as u32)
         .ok_or_else(|| type_error("invalid ArrayBuffer"))?;
-    if data.detached {
+    if data.is_detached() {
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
-    let bytes = data
-        .bytes
+    let owned = data
+        .owned_mut()
+        .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
+    let bytes = owned
         .get_mut(start..start + size)
         .ok_or_else(|| type_error("TypedArray view is out of bounds"))?;
     let mut value = raw;
@@ -341,8 +361,10 @@ fn atomics_load(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, host, arg(args, 0), false, false)?;
+    let typed = arg(args, 0);
+    let target = validate_target(vm, host, typed, false, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
+    let target = revalidate_access(vm, host, typed, false, false, index)?;
     let raw = read_raw(vm, host, &target, index)?;
     element_value(vm, target.kind, raw)
 }
@@ -353,27 +375,32 @@ fn atomics_store(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, host, arg(args, 0), false, true)?;
+    let typed = arg(args, 0);
+    let target = validate_target(vm, host, typed, false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let value = arg(args, 2);
     if target.kind.is_bigint() {
         let converted = to_bigint_primitive(vm, host, value)?;
         let raw = bigint_bits(vm, converted)?;
+        let target = revalidate_access(vm, host, typed, false, true, index)?;
         write_raw(vm, host, &target, index, raw)?;
         return Ok(converted);
     }
     let number = to_num(vm, host, value)?;
     let integer = number_ops::to_integer_or_infinity(number);
     let raw = u64::from(number_ops::to_int32(integer) as u32);
+    let target = revalidate_access(vm, host, typed, false, true, index)?;
     write_raw(vm, host, &target, index, raw)?;
     Ok(Value::from_number(integer))
 }
 
 fn atomic_modify(vm: &mut Vm, host: Host<'_>, args: &[Value], op: ModifyOp) -> R<Value> {
-    let target = validate_target(vm, host, arg(args, 0), false, true)?;
+    let typed = arg(args, 0);
+    let target = validate_target(vm, host, typed, false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let mask = mask_for(target.kind);
     let operand = value_bits(vm, host, target.kind, arg(args, 2))?;
+    let target = revalidate_access(vm, host, typed, false, true, index)?;
     let old = read_raw(vm, host, &target, index)?;
     write_raw(vm, host, &target, index, apply_op(op, old, operand, mask))?;
     element_value(vm, target.kind, old)
@@ -409,10 +436,12 @@ fn atomics_compare_exchange(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, host, arg(args, 0), false, true)?;
+    let typed = arg(args, 0);
+    let target = validate_target(vm, host, typed, false, true)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
     let replacement = value_bits(vm, host, target.kind, arg(args, 3))?;
+    let target = revalidate_access(vm, host, typed, false, true, index)?;
     let old = read_raw(vm, host, &target, index)?;
     if old == expected {
         write_raw(vm, host, &target, index, replacement)?;
@@ -440,7 +469,8 @@ struct WaitParams {
 }
 
 fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
-    let target = validate_target(vm, host, arg(args, 0), true, false)?;
+    let typed = arg(args, 0);
+    let target = validate_target(vm, host, typed, true, false)?;
     require_shared(&target)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
@@ -450,6 +480,8 @@ fn prepare_wait(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<WaitParams> {
     } else {
         timeout_number.max(0.0)
     };
+    let target = revalidate_access(vm, host, typed, true, false, index)?;
+    require_shared(&target)?;
     let old = read_raw(vm, host, &target, index)?;
     Ok(WaitParams {
         target,
@@ -577,12 +609,14 @@ fn atomics_notify(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = validate_target(vm, host, arg(args, 0), true, false)?;
+    let typed = arg(args, 0);
+    let target = validate_target(vm, host, typed, true, false)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let count = notify_count(vm, host, arg(args, 2))?;
     if !target.shared {
         return Ok(Value::from_i32(0));
     }
+    let target = revalidate_access(vm, host, typed, true, false, index)?;
     let buffer = Value::from_object(target.buffer);
     let index = Value::from_number(index as f64);
     let count = Value::from_number(count);

@@ -351,8 +351,10 @@ fn buffer_accounting_stays_exact_through_random_mutations() {
                 }
             }
             4 => {
-                if let Some(mut b) = heap.array_buffers.get_raw_mut(buffer.get()) {
-                    b.bytes.resize(next() % 2048, 0);
+                if let Some(mut b) = heap.array_buffers.get_raw_mut(buffer.get())
+                    && let Some(bytes) = b.owned_mut()
+                {
+                    bytes.resize(next() % 2048, 0);
                 }
             }
             _ => {

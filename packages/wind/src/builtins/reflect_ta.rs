@@ -109,7 +109,7 @@ pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
     };
     let byte_length =
         u64::from(view.byte_offset) + u64::from(view.length) * u64::from(kind.elem_size());
-    let in_bounds = !data.detached
+    let in_bounds = !data.is_detached()
         && byte_length <= crate::builtins::typed_array::view::buffer_byte_len(vm, buffer) as u64;
     Some(if in_bounds { view.length } else { 0 })
 }

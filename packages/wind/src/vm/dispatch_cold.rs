@@ -242,7 +242,7 @@ fn typed_get_fast(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
     if index >= view.length {
         return Some(Value::UNDEFINED);
     }
-    let bytes = vm.heap.array_buffers.get_raw(view.data)?.bytes.as_slice();
+    let bytes = vm.heap.array_buffers.get_raw(view.data)?.owned()?;
     Some(match view.kind {
         realm::TYPED_INT8 => {
             let raw = i8::from_le_bytes(load_element(bytes, view, index)?);
@@ -290,7 +290,7 @@ fn typed_set_fast(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option
         return Some(true);
     }
     let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
-    let bytes = data.bytes.as_mut_slice();
+    let bytes = data.owned_mut()?.as_mut_slice();
     let int = value.as_i32().unwrap_or(0);
     match view.kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {

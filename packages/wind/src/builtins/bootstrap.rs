@@ -442,10 +442,10 @@ fn regexp_ctor(
 }
 
 fn alloc_buffer(vm: &mut Vm, bytes: usize) -> ObjectId {
-    let raw = vm.heap.array_buffers.alloc_raw(ArrayBufferData {
-        bytes: vec![0u8; bytes],
-        detached: false,
-    });
+    let raw = vm
+        .heap
+        .array_buffers
+        .alloc_raw(ArrayBufferData::new(vec![0u8; bytes]));
     let mut header = ObjHeader::new(ObjectKind::ArrayBuffer);
     header.proto = vm.intrinsics.array_buffer_proto;
     header.payload = u64::from(raw);
@@ -494,7 +494,7 @@ fn make_typed_array(
                 .heap
                 .array_buffers
                 .get_raw(header.payload as u32)
-                .map_or(0, |data| data.bytes.len());
+                .map_or(0, ArrayBufferData::len);
             let offset = if args.len() > 1 && !args[1].is_undefined() {
                 to_num(vm, host, args[1])? as u32
             } else {
@@ -610,7 +610,7 @@ fn dataview_ctor(
             .heap
             .array_buffers
             .get_raw(header.payload as u32)
-            .map_or(0, |data| data.bytes.len()) as u32;
+            .map_or(0, ArrayBufferData::len) as u32;
         let proto = vm.intrinsics.data_view_proto;
         let view = alloc_typed(vm, buffer_id, 0, total, TYPED_DATA_VIEW, proto);
         Ok(Value::from_object(view))
@@ -630,7 +630,7 @@ fn dataview_get_i32(
     let Some(data) = vm.heap.array_buffers.get_raw(header.payload as u32) else {
         return Err(err(ErrorKind::TypeError, "invalid ArrayBuffer"));
     };
-    let Some(bytes) = data.bytes.get(start..start + 4) else {
+    let Some(bytes) = data.owned().and_then(|bytes| bytes.get(start..start + 4)) else {
         return Err(err(ErrorKind::RangeError, "DataView offset out of range"));
     };
     let raw = [bytes[0], bytes[1], bytes[2], bytes[3]];
@@ -656,7 +656,10 @@ fn dataview_set_i32(
     let Some(mut data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
         return Err(err(ErrorKind::TypeError, "invalid ArrayBuffer"));
     };
-    let Some(target) = data.bytes.get_mut(start..start + 4) else {
+    let Some(target) = data
+        .owned_mut()
+        .and_then(|bytes| bytes.get_mut(start..start + 4))
+    else {
         return Err(err(ErrorKind::RangeError, "DataView offset out of range"));
     };
     let raw = if little {

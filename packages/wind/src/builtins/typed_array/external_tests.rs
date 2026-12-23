@@ -158,7 +158,7 @@ fn external_buffer_syncs_length_detach_and_view_bounds() {
     assert_eq!(view_parts(&vm, view).map(|parts| parts.length), Some(8));
     host.set_len(1, 0, true);
     sync_external_buffer(&mut vm, &mut host, buf);
-    assert!(buffer_ref(&vm, buf).is_ok_and(|data| data.detached));
+    assert!(buffer_ref(&vm, buf).is_ok_and(|data| data.is_detached()));
     let parts = view_parts(&vm, view).expect("view parts");
     assert_eq!(parts.length, 0);
     assert_eq!(parts.kind, Kind::Uint8.code());
@@ -176,7 +176,7 @@ fn externalize_buffer_clears_bytes_and_keeps_length_and_views() {
     assert_eq!(buffer_bytes(&vm, buf), Some(vec![0, 0, 0, 0]));
     externalize_buffer(&mut vm, buf, HostHandle::new(7), 4);
     assert_eq!(buffer_byte_len(&vm, buf), 4);
-    assert_eq!(buffer_bytes(&vm, buf), Some(Vec::new()));
+    assert_eq!(buffer_bytes(&vm, buf), None);
     assert_eq!(external_buffer_handle(&vm, buf), Some(HostHandle::new(7)));
     let payload = vm.heap.header(buf).payload as u32;
     let ext = vm.heap.external.buffer(payload).expect("external");
@@ -390,11 +390,8 @@ fn external_accounting_counts_hosted_bytes_once() {
     keep(&mut vm, buf);
     let payload = vm.heap.header(buf).payload as u32;
     assert_eq!(
-        vm.heap
-            .array_buffers
-            .get_raw(payload)
-            .map(|d| d.bytes.len()),
-        Some(0)
+        vm.heap.array_buffers.get_raw(payload).map(|d| d.owned()),
+        Some(None)
     );
     let after_buffer = vm.heap.live_bytes();
     let slot = size_of::<Option<crate::heap::ArrayBufferData>>();
