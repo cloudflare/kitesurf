@@ -16,3 +16,22 @@ py_test(
     data = ["expectations.txt", ":results"],
     tags = ["manual"],
 )
+
+# Every script and module goes through a file of stored functions, with the same expectations.
+test262_results(
+    name = "results_stored",
+    flags = ["--stored"],
+    revision = "d86b2294eb0a17eaa281ff12c73c473ec864c72f",
+    shards = 128,
+    tags = ["manual"],
+)
+
+py_test(
+    name = "gate_stored",
+    size = "small",
+    srcs = ["gate.py"],
+    args = ["$(rootpath expectations.txt)", "$(rootpaths :results_stored)"],
+    data = ["expectations.txt", ":results_stored"],
+    main = "gate.py",
+    tags = ["manual"],
+)

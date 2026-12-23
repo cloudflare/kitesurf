@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wind::builtins::install_bootstrap_realm;
 use wind::builtins::proxy::proxy_get_prototype_of;
@@ -614,6 +615,17 @@ fn default_proto(
     };
     let prototype_atom = vm.atoms.intern("prototype");
     Ok(get_property(vm, host, constructor, prototype_atom)?.as_object())
+}
+
+/// Sends every script through a file of stored functions, see `Vm::store_every_script`.
+pub(crate) static STORED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn new_realm(lazy: bool) -> Result<Realm, JsError> {
+    let mut realm = Realm::with_options(test262_options(lazy))?;
+    if STORED.load(Ordering::Relaxed) {
+        realm.vm.store_every_script();
+    }
+    Ok(realm)
 }
 pub(crate) fn test262_options(lazy: bool) -> wind::realm::RealmOptions {
     let policy = if lazy {
