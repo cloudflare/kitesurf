@@ -851,7 +851,7 @@ function installRequestShim(): typeof Request {
     snapshotRequestBlob(request, input);
     requestFields.set(request, fields);
     requestMethods.set(request, method);
-    const headerList = request.headers;
+    const headerList = requestHeaders(request);
     const guard: HeadersGuard = fields.mode === "no-cors" ? "request-no-cors" : "request";
     // A Request copied from another Request keeps that Request's guard; the shim only sanitizes
     // headers the page supplied, so a forbidden name already on the source is left to its guard.
@@ -1278,8 +1278,8 @@ function installRequestAttributes(proto: object): void {
     if (fields) requestFields.set(copy, { ...fields });
     const method = requestMethods.get(this);
     if (method !== undefined) requestMethods.set(copy, method);
-    const guard = headerGuards.get(this.headers);
-    const clonedHeaders: unknown = Reflect.get(copy, "headers");
+    const guard = headerGuards.get(requestHeaders(this));
+    const clonedHeaders: unknown = requestHeaders(copy as Request);
     if (guard && isObjectLike(clonedHeaders)) headerGuards.set(clonedHeaders, guard);
     return copy;
   });
@@ -2737,7 +2737,9 @@ export function installFetchShim(): void {
     }
     if (BLOB_URL_PATTERN.test(resolvedUrl)) {
       const initHeaders = init && isObjectLike(init) ? Reflect.get(init, "headers") : undefined;
-      const blobRequestHeaders = newHeaders(initHeaders ?? inputRequest?.headers);
+      const blobRequestHeaders = newHeaders(
+        initHeaders ?? (inputRequest ? requestHeaders(inputRequest) : {}),
+      );
       const requestBlob = inputRequest ? requestBlobs.get(inputRequest) : undefined;
       return blobUrlResponse(resolvedUrl, requestMethod, blobRequestHeaders, requestBlob);
     }
@@ -2758,7 +2760,7 @@ export function installFetchShim(): void {
       mergedInit.cache = fields.cache;
     }
     const outboundHeaders = newHeaders(
-      mergedInit.headers ?? (inputRequest ? inputRequest.headers : {}),
+      mergedInit.headers ?? (inputRequest ? requestHeaders(inputRequest) : {}),
     );
     // Page-supplied forbidden headers never leave the isolate; a no-cors request also drops
     // anything outside the CORS safelist. The session adds the outbound jar's cookies after this

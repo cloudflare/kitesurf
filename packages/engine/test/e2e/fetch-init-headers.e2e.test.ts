@@ -99,3 +99,53 @@ test("Request header sequences follow single-read Web IDL iteration", async ({ p
     ],
   });
 });
+
+test("Request internals do not invoke a subclass headers getter", async ({ page }) => {
+  await setContent(page, "<p>Request subclass headers</p>");
+
+  const actual = await page.evaluate(() => {
+    class SubRequest extends Request {
+      get headers(): never {
+        throw new Error("subclass headers getter ran");
+      }
+      nativeHeaders() {
+        return super.headers;
+      }
+    }
+    class OwnHeadersRequest extends Request {
+      get headers() {
+        return "own";
+      }
+    }
+    const construct = (run: () => unknown) => {
+      try {
+        return { value: run(), error: null };
+      } catch (error) {
+        return { value: null, error: (error as Error).message };
+      }
+    };
+    return {
+      constructed: construct(() => {
+        const request = new SubRequest("https://example.test/", {
+          headers: { "x-test": "yes" },
+        });
+        const cloned = request.clone() as SubRequest;
+        return [
+          request instanceof SubRequest,
+          request.nativeHeaders().get("x-test"),
+          cloned.nativeHeaders().get("x-test"),
+        ];
+      }),
+      ownGetter: construct(
+        () => new OwnHeadersRequest("https://example.test/").headers,
+      ),
+      plain: construct(() => new Request("https://example.test/").headers.get("x-test")),
+    };
+  });
+
+  expect(actual).toEqual({
+    constructed: { value: [true, "yes", "yes"], error: null },
+    ownGetter: { value: "own", error: null },
+    plain: { value: null, error: null },
+  });
+});
