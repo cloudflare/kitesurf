@@ -12,6 +12,7 @@ use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 use super::property::{typed_view, write_own_slot};
 use super::{OpResult, Vm};
 
+mod index_cache;
 mod proto_cache;
 #[cfg(test)]
 mod addition_tests;
@@ -20,11 +21,11 @@ mod length_tests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 use proto_cache::Accessor;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor_target_at, answered_by_kind, describe, find,
-    inherited, inherits_no_index, inherits_no_index_at, inherits_no_index_push, lookup,
-    note_getter_miss, place, record_accessor, watch,
+    inherited, lookup, note_getter_miss, place, record_accessor, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
