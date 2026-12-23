@@ -22,15 +22,66 @@ use crate::sweep::table::{
 use crate::BoxId;
 use wave_dom::Document;
 
-struct WalkTableItems<'w, 'a, 's, 'f, 'c, 'd> {
-    walk: &'w mut crate::sweep::intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
+pub(in crate::sweep) trait TableHost {
+    fn cell_widths(
+        &mut self,
+        id: BoxId,
+        node: wave_dom::NodeId,
+        space: &ConstraintSpace,
+    ) -> Result<(f32, f32), ()>;
+}
+
+impl<'a, 's, 'f, 'c, 'd> TableHost for crate::sweep::intrinsic::Walk<'a, 's, 'f, 'c, 'd> {
+    fn cell_widths(
+        &mut self,
+        _id: BoxId,
+        node: wave_dom::NodeId,
+        space: &ConstraintSpace,
+    ) -> Result<(f32, f32), ()> {
+        self.cell_widths_at(node, space).map_err(|_| ())
+    }
+}
+
+pub(in crate::sweep) struct SweepHost<'a, 'r, 'w> {
+    pub sweep: &'w mut super::super::Sweep<'a, 'r>,
+}
+
+impl TableHost for SweepHost<'_, '_, '_> {
+    fn cell_widths(
+        &mut self,
+        id: BoxId,
+        node: wave_dom::NodeId,
+        space: &ConstraintSpace,
+    ) -> Result<(f32, f32), ()> {
+        let sweep = &mut *self.sweep;
+        let (sizes, line) = crate::sweep::intrinsic::cell_widths(
+            sweep.doc,
+            sweep.styles,
+            sweep.finder,
+            &mut sweep.intrinsic,
+            node,
+            space,
+        )
+        .map_err(|_| ())?;
+        if let Some(((start, len), first)) = line {
+            sweep
+                .work
+                .cell_lines
+                .insert(id, CellLine { first, start, len });
+        }
+        Ok((sizes.min_content, sizes.max_content))
+    }
+}
+
+struct TableItems<'w, 'a, H> {
+    host: &'w mut H,
     boxes: &'a BoxTree,
     parts: &'w TableParts,
     parent: ConstraintSpace,
     failed: bool,
 }
 
-impl ItemSizes for WalkTableItems<'_, '_, '_, '_, '_, '_> {
+impl<H: TableHost> ItemSizes for TableItems<'_, '_, H> {
     fn style(&self, item: usize) -> &BoxStyle {
         self.boxes
             .style(self.parts.items[item])
@@ -50,9 +101,12 @@ impl ItemSizes for WalkTableItems<'_, '_, '_, '_, '_, '_> {
             self.failed = true;
             return (0.0, 0.0);
         };
-        match self.walk.cell_widths_at(node, &self.parent) {
+        match self
+            .host
+            .cell_widths(self.parts.items[item], node, &self.parent)
+        {
             Ok(sizes) => sizes,
-            Err(_) => {
+            Err(()) => {
                 self.failed = true;
                 (0.0, 0.0)
             }
@@ -64,16 +118,15 @@ impl ItemSizes for WalkTableItems<'_, '_, '_, '_, '_, '_> {
     }
 }
 
-pub(in crate::sweep) fn intrinsic_in<'a, 's, 'f, 'c, 'd>(
-    walk: &mut crate::sweep::intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
-    node: wave_dom::NodeId,
+pub(in crate::sweep) fn intrinsic_for(
+    host: &mut impl TableHost,
+    boxes: &BoxTree,
+    doc: &Document,
+    id: BoxId,
     space: &ConstraintSpace,
     scratch: &mut TableScratch,
 ) -> Option<IntrinsicSizes> {
-    let layout = walk.layout()?;
-    let boxes = layout.boxes;
-    let id = layout.box_id(node)?;
-    let parts = TableParts::new(boxes, Some(walk.doc()), id)?;
+    let parts = TableParts::new(boxes, Some(doc), id)?;
     let style = boxes.style(parts.table)?;
     if !parts.captions.is_empty()
         || space.quirks_mode
@@ -89,14 +142,21 @@ pub(in crate::sweep) fn intrinsic_in<'a, 's, 'f, 'c, 'd>(
             .style(id)
             .is_some_and(crate::fc::block::style_uses_room)
     };
-    if room(parts.table) || parts.items.iter().any(|&id| room(id)) {
+    let percent = |value: LengthPctAuto| {
+        value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+    };
+    if room(parts.table)
+        || parts.items.iter().any(|&id| room(id))
+        || parts.col_auto.iter().any(|&value| percent(value))
+        || parts.col_fixed.iter().any(|&value| percent(value))
+    {
         return None;
     }
     let ask = ask(space, style, false);
     let input = parts.input(style, ask);
     let (result, failed) = {
-        let mut sizes = WalkTableItems {
-            walk,
+        let mut sizes = TableItems {
+            host,
             boxes,
             parts: &parts,
             parent: space.clone(),

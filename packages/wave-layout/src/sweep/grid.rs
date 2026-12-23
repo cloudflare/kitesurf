@@ -53,6 +53,10 @@ pub(super) trait ItemSizes {
     fn reads_height(&self, item: usize) -> bool;
     /// Intrinsic content sizes with the percentage block basis the old contribution uses.
     fn intrinsic(&mut self, item: usize, block: Option<f32>) -> (f32, f32);
+    /// Widest content max-content of a table item, when the caller can measure it.
+    fn table_widest(&mut self, _item: usize, _block: Option<f32>) -> Option<f32> {
+        None
+    }
     /// Layout at a content inline size, grid area, content block size and whether it is definite.
     fn at(
         &mut self,
@@ -173,12 +177,9 @@ fn keyword(value: LengthPctAuto) -> bool {
     )
 }
 
-fn check_item(s: &BoxStyle, replaced: bool, table: bool) -> Result<(), Refusal> {
+fn check_item(s: &BoxStyle, replaced: bool) -> Result<(), Refusal> {
     if replaced {
         return Err(Refusal::Replaced);
-    }
-    if table {
-        return Err(Refusal::TableItem);
     }
     if matches!(s.position, PositionKind::Absolute | PositionKind::Fixed) {
         return Err(Refusal::ItemPosition);
@@ -208,6 +209,8 @@ fn contribution(
     block_basis: Option<f32>,
     mode: WritingMode,
     dir: Direction,
+    table: bool,
+    widest: Option<f32>,
 ) -> Contribution {
     let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
@@ -257,6 +260,11 @@ fn contribution(
             (minc, maxc)
         }
     };
+    let (minc, maxc) = if table {
+        (minc.max(min_content), maxc.max(min_content))
+    } else {
+        (minc, maxc)
+    };
     let preferred_b = axis_value(s, mode, Axis::Rows)
         .resolve(block_basis)
         .filter(|v| v.is_finite())
@@ -294,7 +302,7 @@ fn contribution(
         zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto()).then_some(edges_i),
         zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto()).then_some(edges_b),
         baseline_i: 0.0,
-        widest_i: None,
+        widest_i: widest.map(|widest| widest.max(maxc) + edges_i),
     }
 }
 
@@ -863,7 +871,7 @@ impl Grid {
         let fixed_rows = item_row_tracks(&row_defs, nr, rg, bases.block);
         for n in 0..count {
             let c = q.style(n);
-            check_item(c, q.is_replaced(n), q.is_table(n))?;
+            check_item(c, q.is_replaced(n))?;
             let col = resolve_axis(c.grid_column, c.grid_rare(), Axis::Columns, &col_names, nc);
             let row = resolve_axis(c.grid_row, c.grid_rare(), Axis::Rows, &row_names, nr);
             let row_start = row.start.map_or(0, |v| v.max(0) as usize);
@@ -990,14 +998,17 @@ impl Grid {
             let stretch_fills = ja == AlignValue::Stretch && c.width.is_auto() && ic == 0;
             let uses_fit = c.width.is_auto() && !stretch_fills;
             let needs = !preferred && (!fixed_tracks || uses_fit);
+            let table = q.is_table(n);
             let base = self.bases[n];
-            let (min_content, max_content) = if needs {
+            let (min_content, max_content) = if table || needs {
                 q.intrinsic(n, base)
             } else {
                 (0.0, 0.0)
             };
+            let widest = if table { q.table_widest(n, base) } else { None };
             let c = q.style(n);
-            self.items[n].contribution = contribution(c, min_content, max_content, base, mode, dir);
+            self.items[n].contribution =
+                contribution(c, min_content, max_content, base, mode, dir, table, widest);
         }
     }
 

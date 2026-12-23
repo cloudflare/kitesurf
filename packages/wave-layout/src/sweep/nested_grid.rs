@@ -29,7 +29,11 @@ impl intrinsic::Containers for Containers {
         node: wave_dom::NodeId,
         space: &ConstraintSpace,
     ) -> Option<IntrinsicSizes> {
-        super::table::intrinsic_in(walk, node, space, &mut self.table)
+        let layout = walk.layout()?;
+        let boxes = layout.boxes;
+        let id = layout.box_id(node)?;
+        let doc = walk.doc();
+        super::table::intrinsic_for(walk, boxes, doc, id, space, &mut self.table)
     }
 
     fn grid<'a, 's, 'f, 'c, 'd>(
@@ -85,6 +89,14 @@ impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_> {
                 self.failed = true;
                 (0.0, 0.0)
             }
+        }
+    }
+
+    fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {
+        if self.is_table(n) {
+            Some(self.intrinsic(n, block).1)
+        } else {
+            None
         }
     }
 
@@ -270,6 +282,21 @@ fn widths_for<'a, 'r>(
             return Some((size.min_content, size.max_content));
         }
     }
+    if matches!(
+        child.node.kind,
+        BoxKind::Table | BoxKind::AnonymousTableWrapper
+    ) {
+        let layout = sweep.islands.layout;
+        let boxes = layout.boxes;
+        let doc = sweep.doc;
+        let mut scratch = TableScratch::default();
+        let mut host = super::table::SweepHost { sweep };
+        if let Some(size) =
+            super::table::intrinsic_for(&mut host, boxes, doc, child.id, space, &mut scratch)
+        {
+            return Some((size.min_content, size.max_content));
+        }
+    }
     None
 }
 
@@ -373,6 +400,14 @@ impl ItemSizes for GridWidths<'_, '_, '_> {
         )
     }
 
+    fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {
+        if self.is_table(n) {
+            Some(self.intrinsic(n, block).1)
+        } else {
+            None
+        }
+    }
+
     fn at(
         &mut self,
         _n: usize,
@@ -417,6 +452,14 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             &self.parent,
             self.grids,
         )
+    }
+
+    fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {
+        if self.is_table(n) {
+            Some(self.intrinsic(n, block).1)
+        } else {
+            None
+        }
     }
 
     fn at(
