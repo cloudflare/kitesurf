@@ -14,14 +14,36 @@ import {
   weakAdoptedWrappers,
   weakWrappers,
 } from "./registries.js";
-import { DOCUMENT_ID, dom } from "./state.js";
+import { DOCUMENT_ID, dom, registerDocumentResetHook } from "./state.js";
 
-// A live member keeps every cached wrapper in its detached tree alive as a group.
-type Group = { root: number; members: Set<object> };
+// All demoted wrappers of one detached tree share one WeakRef and live or die together.
+type GroupMembers = Array<object | undefined>;
+type GroupEntry = { members: GroupMembers; ref: WeakRef<GroupMembers> };
+
+class GroupRef implements WeakRef<object> {
+  readonly [Symbol.toStringTag] = "WeakRef" as const;
+  readonly #ref: WeakRef<GroupMembers>;
+  readonly #index: number;
+  constructor(ref: WeakRef<GroupMembers>, index: number) {
+    this.#ref = ref;
+    this.#index = index;
+  }
+  deref(): object | undefined {
+    const members = this.#ref.deref();
+    return members ? members[this.#index] : undefined;
+  }
+  clear(): void {
+    const members = this.#ref.deref();
+    if (members) members[this.#index] = undefined;
+  }
+}
+
 type Scheduler = (callback: () => void, ms: number) => unknown;
 type WrapperStore = { held: Map<number, object>; weak: Map<number, WeakRef<object>> };
 
 const SWEEP_DELAY_MS = 1000;
+const SWEEP_CHUNK = 2048;
+const SWEEP_BUDGET_MS = 2;
 const DEMOTED_ROOTS_CLEAR_THRESHOLD = 50_000;
 
 // One node can have a different wrapper in each store. Both join its tree's group, so a script that
@@ -30,7 +52,8 @@ const stores: WrapperStore[] = [
   { held: cache, weak: weakWrappers },
   { held: adoptedWrappers, weak: weakAdoptedWrappers },
 ];
-const groupOf = new WeakMap<object, Group>();
+const groupOf = new WeakMap<object, GroupMembers>();
+const liveGroups = new Map<number, WeakRef<GroupMembers>>();
 const demotedRoots = new Set<number>();
 const registry =
   typeof FinalizationRegistry === "function" && typeof WeakRef === "function"
@@ -38,6 +61,11 @@ const registry =
     : null;
 let schedule: Scheduler | null = null;
 let sweepArmed = false;
+let sweepQueue: Uint32Array | null = null;
+let sweepCursor = 0;
+let sweepUsesAdopted = false;
+// Holds groups of an in-flight chunked sweep strongly until every chunk finishes.
+let sweepGroups: Map<number, GroupEntry> | null = null;
 const stats = { sweeps: 0, demoted: 0, revived: 0, groupsCollected: 0, reclaimed: 0, failures: 0 };
 
 export function detachedWrapperStats(): { strong: number; weak: number } & typeof stats {
@@ -49,6 +77,20 @@ export function setWrapperSweepScheduler(scheduler: Scheduler): void {
   schedule = scheduler;
 }
 
+function cancelScheduledSweep(): void {
+  sweepQueue = null;
+  sweepCursor = 0;
+  sweepUsesAdopted = false;
+  sweepGroups = null;
+  sweepArmed = false;
+}
+
+registerDocumentResetHook(() => {
+  demotedRoots.clear();
+  liveGroups.clear();
+  cancelScheduledSweep();
+});
+
 postMutationHooks.push((hint) => {
   // Attribute writes, character data, style changes and what only asks for a repaint cannot
   // detach a node, so none of them needs a wrapper sweep.
@@ -57,69 +99,196 @@ postMutationHooks.push((hint) => {
   sweepArmed = true;
   try {
     schedule(() => {
-      sweepArmed = false;
-      sweepDetachedWrappers();
+      sweepScheduled();
     }, SWEEP_DELAY_MS);
   } catch {
     sweepArmed = false;
   }
 });
 
-function rootsOf(ids: number[]): number[] {
-  return Array.from(dom.detachedRoots(Uint32Array.from(ids)));
+function nowMs(): number {
+  return typeof performance === "object" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
 }
 
-export function sweepDetachedWrappers(): number {
-  if (!registry) return 0;
-  const ids: number[] = [];
-  for (const { held } of stores) {
-    for (const id of held.keys()) if (id >= 0 && id !== DOCUMENT_ID) ids.push(id);
+function hasPendingImages(): boolean {
+  return typeof dom.pendingImagesCount === "function" ? dom.pendingImagesCount() > 0 : true;
+}
+
+function isImageWrapper(w: object | undefined): boolean {
+  if (!w) return true;
+  const info = (w as { _info?: { localName?: unknown } })._info;
+  if (info !== undefined) return info.localName === "img";
+  return (w as { localName?: unknown }).localName === "img";
+}
+
+function rootsOfChunk(ids: Uint32Array): ArrayLike<number> {
+  return dom.detachedRoots(ids);
+}
+
+function rootsOf(ids: number[]): ArrayLike<number> {
+  return dom.detachedRoots(Uint32Array.from(ids));
+}
+
+function collectSweepCandidates(): { ids: Uint32Array; includeAdopted: boolean } {
+  const includeAdopted = adoptedWrappers.size > 0;
+  const ids = new Uint32Array(cache.size + (includeAdopted ? adoptedWrappers.size : 0));
+  let n = 0;
+  cache.forEach((_w, id) => {
+    if (id >= 0 && id !== DOCUMENT_ID) ids[n++] = id;
+  });
+  if (includeAdopted) {
+    adoptedWrappers.forEach((_w, id) => {
+      if (id >= 0 && id !== DOCUMENT_ID) ids[n++] = id;
+    });
   }
-  if (ids.length === 0) return 0;
-  let roots: number[];
-  try {
-    roots = rootsOf(ids);
-  } catch {
-    stats.failures++;
-    return 0;
-  }
-  stats.sweeps++;
-  const groups = new Map<number, Group>();
-  // A pending image request keeps its entire detached tree out of the weak-wrapper sweep.
-  const loading = new Set<number>();
-  for (let i = 0; i < ids.length; i++) {
-    if (roots[i] >= 0 && imageLoading(ids[i], cache.get(ids[i]))) loading.add(roots[i]);
-  }
-  let moved = 0;
-  for (let i = 0; i < ids.length; i++) {
-    const root = roots[i];
-    if (root < 0 || loading.has(root)) continue;
-    // DetachedDocument owns this host even though it has no parent in the main tree.
-    if (hostIdToDoc.has(root)) continue;
-    const id = ids[i];
-    for (const { held, weak } of stores) {
-      const w = held.get(id);
-      if (!w) continue;
-      let g = groups.get(root);
-      if (!g) {
-        g = { root, members: new Set() };
-        groups.set(root, g);
-        registry.register(g, root);
-        demotedRoots.add(root);
-      }
-      g.members.add(w);
-      groupOf.set(w, g);
-      held.delete(id);
-      weak.set(id, new WeakRef(w));
-      moved++;
+  return { ids: n === ids.length ? ids : ids.subarray(0, n), includeAdopted };
+}
+
+function demoteChunk(
+  ids: Uint32Array,
+  len: number,
+  includeAdopted: boolean,
+  groups: Map<number, GroupEntry>,
+  checkImages: boolean,
+): number {
+  const slice = len === ids.length ? ids : ids.subarray(0, len);
+  const roots = rootsOfChunk(slice);
+  let loading: Set<number> | null = null;
+  if (checkImages) {
+    loading = new Set<number>();
+    for (let i = 0; i < len; i++) {
+      if (roots[i] >= 0 && imageLoading(slice[i], cache.get(slice[i]))) loading.add(roots[i]);
     }
+  }
+  const hasHosts = hostIdToDoc.size > 0;
+  let lastRoot = -1;
+  let lastEntry: GroupEntry | null = null;
+  const demoteFrom = (store: WrapperStore, id: number, root: number): number => {
+    const w = store.held.get(id);
+    if (!w) return 0;
+    let entry: GroupEntry;
+    if (root === lastRoot && lastEntry !== null) {
+      entry = lastEntry;
+    } else {
+      const existing = groups.get(root);
+      if (existing !== undefined) {
+        entry = existing;
+      } else {
+        const prevRef = liveGroups.get(root);
+        const prevMembers = prevRef?.deref();
+        if (prevRef && prevMembers) {
+          entry = { members: prevMembers, ref: prevRef };
+          groups.set(root, entry);
+        } else {
+          const members: GroupMembers = [];
+          const ref = new WeakRef(members);
+          entry = { members, ref };
+          groups.set(root, entry);
+          registry!.register(members, root);
+          liveGroups.set(root, ref);
+          demotedRoots.add(root);
+        }
+      }
+      lastRoot = root;
+      lastEntry = entry;
+    }
+    const idx = entry.members.length;
+    entry.members.push(w);
+    groupOf.set(w, entry.members);
+    store.held.delete(id);
+    store.weak.set(id, new GroupRef(entry.ref, idx));
+    return 1;
+  };
+  let moved = 0;
+  for (let i = 0; i < len; i++) {
+    const root = roots[i];
+    if (
+      root < 0 ||
+      (loading !== null && loading.has(root)) ||
+      (hasHosts && hostIdToDoc.has(root))
+    ) {
+      continue;
+    }
+    const id = slice[i];
+    moved += demoteFrom(stores[0], id, root);
+    if (includeAdopted) moved += demoteFrom(stores[1], id, root);
   }
   stats.demoted += moved;
   return moved;
 }
 
+export function sweepDetachedWrappers(): number {
+  if (!registry) return 0;
+  cancelScheduledSweep();
+  const { ids, includeAdopted } = collectSweepCandidates();
+  if (ids.length === 0) return 0;
+  stats.sweeps++;
+  try {
+    return demoteChunk(ids, ids.length, includeAdopted, new Map(), hasPendingImages());
+  } catch {
+    stats.failures++;
+    return 0;
+  }
+}
+
+function sweepScheduled(): void {
+  if (!registry) {
+    cancelScheduledSweep();
+    return;
+  }
+  if (sweepQueue === null) {
+    if (hasPendingImages()) {
+      sweepDetachedWrappers();
+      return;
+    }
+    const { ids, includeAdopted } = collectSweepCandidates();
+    if (ids.length === 0) {
+      cancelScheduledSweep();
+      return;
+    }
+    sweepQueue = ids;
+    sweepCursor = 0;
+    sweepUsesAdopted = includeAdopted;
+    sweepGroups = new Map();
+    stats.sweeps++;
+  }
+  const start = nowMs();
+  const chunk = new Uint32Array(Math.min(SWEEP_CHUNK, sweepQueue.length - sweepCursor));
+  while (sweepQueue !== null && sweepCursor < sweepQueue.length) {
+    if (hasPendingImages()) {
+      sweepDetachedWrappers();
+      return;
+    }
+    let chunkLen = 0;
+    while (sweepCursor < sweepQueue.length && chunkLen < chunk.length) {
+      const id = sweepQueue[sweepCursor++];
+      if (cache.has(id) || (sweepUsesAdopted && adoptedWrappers.has(id))) chunk[chunkLen++] = id;
+    }
+    if (chunkLen > 0) {
+      try {
+        demoteChunk(chunk, chunkLen, sweepUsesAdopted, sweepGroups!, false);
+      } catch {
+        stats.failures++;
+        cancelScheduledSweep();
+        return;
+      }
+    }
+    if (sweepCursor < sweepQueue.length && nowMs() - start >= SWEEP_BUDGET_MS) {
+      try {
+        schedule!(sweepScheduled, 0);
+      } catch {
+        cancelScheduledSweep();
+      }
+      return;
+    }
+  }
+  cancelScheduledSweep();
+}
+
 function imageLoading(id: number, w?: object): boolean {
-  if (w && (w as { localName?: unknown }).localName !== "img") return false;
+  if (w && !isImageWrapper(w)) return false;
   try {
     return dom.imageIsPending(id);
   } catch {
@@ -128,6 +297,11 @@ function imageLoading(id: number, w?: object): boolean {
 }
 
 function reclaim(root: number): void {
+  const liveRef = liveGroups.get(root);
+  if (liveRef !== undefined) {
+    if (liveRef.deref() !== undefined) return;
+    liveGroups.delete(root);
+  }
   demotedRoots.delete(root);
   stats.groupsCollected++;
   try {
@@ -142,6 +316,7 @@ function reclaim(root: number): void {
 
 function revive(nodeId: number): void {
   demotedRoots.delete(nodeId);
+  liveGroups.delete(nodeId);
   const strongIds = [nodeId];
   try {
     for (const id of dom.descendantsOf(nodeId)) strongIds.push(id);
@@ -157,11 +332,8 @@ function revive(nodeId: number): void {
       if (w === undefined) continue;
       held.set(id, w);
       stats.revived++;
-      const g = groupOf.get(w);
-      if (g) {
-        g.members.delete(w);
-        groupOf.delete(w);
-      }
+      if (ref instanceof GroupRef) ref.clear();
+      groupOf.delete(w);
     }
   }
 }
