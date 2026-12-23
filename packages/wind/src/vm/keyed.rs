@@ -186,18 +186,31 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
         && header.elements.is_none()
         && header.shape.is_dynamic()
         && let Some(text) = key.as_string()
-        && let Some(atom) = vm.heap.strings.key_atom(text)
-        && let Some(slot) = place(vm, header.shape, atom)
     {
-        if slot.flags.is_accessor() {
-            return Value::EMPTY;
+        if let Some(offset) = vm
+            .name_lists
+            .hint_slot(header.shape, text, vm.heap.gc_count() as u32)
+        {
+            let value = read_own_slot(vm, object, header, offset);
+            return if value.is_empty() {
+                Value::EMPTY
+            } else {
+                value
+            };
         }
-        let value = read_own_slot(vm, object, header, slot.offset);
-        return if value.is_empty() {
-            Value::EMPTY
-        } else {
-            value
-        };
+        if let Some(atom) = vm.heap.strings.key_atom(text)
+            && let Some(slot) = place(vm, header.shape, atom)
+        {
+            if slot.flags.is_accessor() {
+                return Value::EMPTY;
+            }
+            let value = read_own_slot(vm, object, header, slot.offset);
+            return if value.is_empty() {
+                Value::EMPTY
+            } else {
+                value
+            };
+        }
     }
     match find(vm, object, key) {
         Some(Found::Value(value)) => value,

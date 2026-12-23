@@ -30,6 +30,7 @@ const FIRST_ITEM: u32 = 1;
 /// Marks a list whose names all have to be looked up again. No object has this shape. A
 /// dictionary can lose a name without changing its shape, and so can a prototype.
 const NO_SHAPE: Value = Value::from_i32(-1);
+const NO_OFFSET: Value = Value::from_i32(-1);
 
 /// Starts a for-in enumerator over own and inherited enumerable keys.
 pub(crate) fn for_in_start(
@@ -178,8 +179,10 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::NameList);
     let (names, all_own) = collect_names(vm, id)?;
-    let mut items = Vec::with_capacity(names.len() + FIRST_ITEM as usize);
-    items.push(if all_own && shape != ShapeId::DICT {
+    let fast = all_own && shape.is_dynamic();
+    let stride = if fast { 2 } else { 1 };
+    let mut items = Vec::with_capacity(names.len() * stride + FIRST_ITEM as usize);
+    items.push(if fast {
         Value::from_i32(shape.0 as i32)
     } else {
         NO_SHAPE
@@ -188,6 +191,15 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
         let key = property::atom_key_value(vm, name);
         vm.root_temp(key);
         items.push(key);
+        if fast {
+            let offset = vm
+                .heap
+                .shapes
+                .lookup(shape, name)
+                .filter(|slot| !slot.flags.is_accessor())
+                .map_or(NO_OFFSET, |slot| Value::from_i32(i32::from(slot.offset)));
+            items.push(offset);
+        }
     }
     let list = new_array(vm, ElementsKind::PackedValues(items));
     if shape != ShapeId::DICT {
@@ -269,9 +281,15 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
     if matches!(stored, ElementsKind::Sparse(_)) {
         indices.sort_unstable();
     }
-    let mut items = Vec::with_capacity(1 + indices.len() + names.len());
+    let fast = *shape != NO_SHAPE;
+    let mut items = Vec::with_capacity(1 + indices.len() * if fast { 2 } else { 1 } + names.len());
     items.push(*shape);
-    items.extend(indices.iter().map(|&index| Value::from_i32(index as i32)));
+    for &index in &indices {
+        items.push(Value::from_i32(index as i32));
+        if fast {
+            items.push(NO_OFFSET);
+        }
+    }
     items.extend_from_slice(names);
     Some(new_array(vm, ElementsKind::PackedValues(items)))
 }
@@ -294,9 +312,11 @@ pub(super) fn for_in_next(
     let shape = target.as_object().map(|id| vm.heap.shape_of(id).0 as i32);
     let listed = vm.heap.elements.get_elem(list, SHAPE);
     let keeps_names = shape.is_some() && shape == listed.and_then(Value::as_i32);
+    let has_offsets = listed != Some(NO_SHAPE);
+    let step = if has_offsets { 2u32 } else { 1u32 };
     let mut cursor = cursor as u32;
     while let Some(item) = vm.heap.elements.get_elem(list, cursor) {
-        cursor += 1;
+        cursor += step;
         let key = if keeps_names && item.is_string() {
             Some(item)
         } else {
@@ -309,6 +329,85 @@ pub(super) fn for_in_next(
         }
     }
     Ok((Value::UNDEFINED, true))
+}
+
+/// Starts a cached plain-object `for-in` loop without `exec_ext`. Returns `false` on a
+/// cache miss, elements, globals, or exotic objects so `for_in_start` takes over.
+pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> bool {
+    let source = vm
+        .regs
+        .get(base + usize::from(src))
+        .copied()
+        .unwrap_or_default();
+    let Some(id) = source.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || !header.shape.is_dynamic()
+        || header.elements.is_some()
+        || vm.global_object == Some(id)
+    {
+        return false;
+    }
+    if header.proto.is_some() && !inherits_no_elements(vm, header.proto) {
+        return false;
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let Some(list) = vm.name_lists.find(header.shape, header.proto, epoch) else {
+        return false;
+    };
+    let roots = vm.enter_roots();
+    vm.root_temp(source);
+    let state = new_state(vm, source, Value::from_object(list));
+    vm.exit_roots(roots);
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
+        *slot = state;
+    }
+    true
+}
+
+/// Steps an unchanged dynamic-shape `for-in` loop in `loop_ops::run`, returning the word
+/// offset from `ipc` (2 to continue, `2 + delta` on exit) or `None` to fall back.
+pub(crate) fn for_in_next_fast(
+    vm: &mut Vm,
+    base: usize,
+    val_reg: u8,
+    iter_reg: u8,
+    payload: u32,
+) -> Option<core::num::NonZeroI32> {
+    let state = vm.regs.get(base + usize::from(iter_reg))?.as_object()?;
+    let target_id = vm.heap.inline_value(state, TARGET).as_object()?;
+    let cursor = vm.heap.inline_value(state, CURSOR).as_i32()? as usize;
+    let list_id = vm.heap.inline_value(state, LIST).as_object()?;
+    let elements_id = vm.heap.elements_of(list_id)?;
+    let ElementsKind::PackedValues(items) = vm.heap.elements.get(elements_id)? else {
+        return None;
+    };
+    let listed = items.first()?.as_i32()?;
+    let shape = vm.heap.shape_of(target_id);
+    if listed != shape.0 as i32 {
+        return None;
+    }
+    if cursor >= items.len() {
+        let delta = super::super::sign_extend_24(payload) as i32;
+        return core::num::NonZeroI32::new(2 + delta);
+    }
+    let key = *items.get(cursor)?;
+    let offset = *items.get(cursor + 1)?;
+    let key_id = key.as_string()?;
+    vm.heap
+        .set_inline_value(state, CURSOR, Value::from_i32((cursor + 2) as i32));
+    if let Some(off) = offset.as_i32()
+        && off >= 0
+    {
+        let gc = vm.heap.gc_count() as u32;
+        vm.name_lists.set_hint(shape, key_id, off as u16, gc);
+    }
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(val_reg)) {
+        *slot = key;
+    }
+    core::num::NonZeroI32::new(2)
 }
 
 /// The body may have deleted a key that the loop has not reached yet. The specification says that

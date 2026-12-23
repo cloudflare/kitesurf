@@ -64,7 +64,7 @@ mod create;
 pub(crate) use create::remember_generators;
 mod delegate;
 mod for_in;
-pub(crate) use for_in::for_in_start;
+pub(crate) use for_in::{for_in_next_fast, for_in_start, for_in_start_fast};
 use for_in::for_in_next;
 mod protocol;
 use delegate::DelegatePhase;

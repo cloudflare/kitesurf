@@ -480,3 +480,120 @@ fn key_strings_survive_a_collection_only_while_something_uses_them() {
     let after = live_after(&mut engine, "k = null; 0");
     assert!(after <= before + 512, "{before} then {after}");
 }
+
+/// Fast `for-in` stepping and slot hints must preserve semantics across mutations, other objects,
+/// non-enumerable and inherited keys, integer indices, exotic targets, and nested loops.
+#[test]
+fn for_in_slot_hint_handles_mutations_other_objects_and_nested_loops() {
+    let source = "(() => {
+        const o = { a: 1, b: 2, c: 3 };
+        let sum = 0;
+        for (let i = 0; i < 4; i++) for (const k in o) sum += o[k];
+
+        const a = { x: 10, y: 20 }, diff = { y: 2, x: 1 }, same = { x: 100, y: 200 };
+        const other = [];
+        for (const k in a) other.push(a[k], diff[k], same[k]);
+
+        const m = { a: 1, b: 2, c: 3 }, del = [];
+        for (const k in m) {
+            del.push(k + ':' + m[k]);
+            if (k === 'a') { delete m.b; m.d = 4; }
+        }
+
+        const g = { a: 1, b: 2 }, got = [];
+        for (const k in g) {
+            if (k === 'a') {
+                Object.defineProperty(g, 'b', {
+                    get() { return 99 }, enumerable: true, configurable: true,
+                });
+            }
+            got.push(k + ':' + g[k]);
+        }
+
+        const proto = { a: 100, inh: 5 };
+        Object.defineProperty(proto, 'hid', { value: 7, enumerable: false });
+        const child = Object.create(proto);
+        child.a = 1;
+        Object.defineProperty(child, 'ownHid', { value: 8, enumerable: false });
+        child.b = 2;
+        const inh = [];
+        for (const k in child) inh.push(k + ':' + child[k]);
+
+        const ne = { a: 1 };
+        Object.defineProperty(ne, 'skip', { value: 9, enumerable: false });
+        ne.b = 2;
+        const neOut = [];
+        for (let i = 0; i < 3; i++) for (const k in ne) neOut.push(k + ':' + ne[k]);
+
+        const mix = { b: 2, 1: 10, a: 1, 0: 20 }, mo = [];
+        for (let i = 0; i < 2; i++) for (const k in mix) mo.push(k + ':' + mix[k]);
+
+        const px = new Proxy({ a: 1, b: 2 }, { get: (t, k) => t[k] * 10 }), po = [];
+        for (const k in px) po.push(k + ':' + px[k]);
+        const arr = ['x', 'y']; arr.z = 'w';
+        const ao = [];
+        for (const k in arr) ao.push(k + ':' + arr[k]);
+        const so = [];
+        for (const k in 'hi') so.push(k + ':' + 'hi'[k]);
+
+        const o1 = { a: 1, b: 2, c: 3 }, o2 = { x: 10, y: 20 }, no = [];
+        for (const k1 in o1) {
+            for (const k2 in o2) {
+                if (k1 === 'a' && k2 === 'x') delete o1.b;
+                no.push(k1 + '=' + o1[k1] + '/' + k2 + '=' + o2[k2]);
+            }
+        }
+
+        return [
+            sum,
+            other.join(),
+            del.join(),
+            got.join(),
+            inh.join(),
+            neOut.join(),
+            mo.join(),
+            po.join(),
+            ao.join(),
+            so.join(),
+            no.join(),
+        ].join('|');
+    })()";
+    assert_eq!(
+        eval(source),
+        "24|10,1,100,20,2,200|a:1,c:3|a:1,b:99|a:1,b:2,inh:5|\
+         a:1,b:2,a:1,b:2,a:1,b:2|0:20,1:10,b:2,a:1,0:20,1:10,b:2,a:1|\
+         a:10,b:20|0:x,1:y,z:w|0:h,1:i|\
+         a=1/x=10,a=1/y=20,c=3/x=10,c=3/y=20"
+    );
+}
+
+/// Young and full collections between `ForInNext` and `o[k]` bump `gc_count`, so a stale
+/// `StringId` in `ForInHint` can never match a newly allocated string.
+#[test]
+fn for_in_hint_is_invalidated_across_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var o = { first: 11, second: 22 };
+             for (var w in o) o[w];
+             function* g() { for (const k in o) { yield k; yield o[k]; } }
+             var it = g();",
+        )
+        .expect("setup");
+    assert_eq!(engine.eval_script("it.next().value").expect("k1"), "first");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                "var out = [it.next().value, it.next().value, it.next().value, it.next().done];
+                 out.push(o['first'], o['second']);
+                 out.join()"
+            )
+            .expect("after gc"),
+        "11,second,22,true,11,22"
+    );
+}
