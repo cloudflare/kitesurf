@@ -3001,11 +3001,12 @@ impl WaveDoc {
         let mut stack = Vec::new();
         if include_root {
             stack.push(root);
-        }
-        let mut child = self.dom.links(root).and_then(|links| links.first_child());
-        while let Some(id) = child {
-            stack.push(id);
-            child = self.dom.links(id).and_then(|links| links.next_sibling);
+        } else {
+            let mut child = self.dom.links(root).and_then(|links| links.first_child());
+            while let Some(id) = child {
+                stack.push(id);
+                child = self.dom.links(id).and_then(|links| links.next_sibling);
+            }
         }
         let track_svg = !self.svg_images.is_empty();
         let mut detached = FxHashSet::default();
