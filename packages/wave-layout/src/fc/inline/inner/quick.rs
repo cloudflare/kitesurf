@@ -311,6 +311,7 @@ pub(super) struct Quick {
     probe_breaks: Vec<BreakOpportunity>,
     pub(super) items: Vec<QItem>,
     saved: Vec<QItem>,
+    saved_map: FxHashMap<(usize, u64), (u32, u32)>,
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
@@ -339,6 +340,7 @@ impl Quick {
             probe_breaks: Vec::new(),
             items: Vec::new(),
             saved: Vec::new(),
+            saved_map: FxHashMap::default(),
             shaped: ShapedBuffer::default(),
             stack: Vec::new(),
             children: Vec::new(),
@@ -2011,11 +2013,34 @@ pub(super) fn line_from_items(
     )
 }
 
+fn nodes_key(nodes: &[NodeId]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    nodes.len().hash(&mut hasher);
+    for node in nodes {
+        node.raw().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Keep the current items for a later width.
 pub(super) fn save_items(quick: &mut Quick) -> (u32, u32) {
     let start = quick.saved.len() as u32;
     quick.saved.extend_from_slice(&quick.items);
     (start, quick.items.len() as u32)
+}
+
+/// Keep the current items for the line finding of the same cell paragraph.
+pub(super) fn save_cell_items(
+    quick: &mut Quick,
+    style_addr: usize,
+    nodes: &[NodeId],
+) -> (u32, u32) {
+    let range = save_items(quick);
+    quick
+        .saved_map
+        .insert((style_addr, nodes_key(nodes)), range);
+    range
 }
 
 /// The lines of the saved items of one paragraph at `inline`.
@@ -2114,6 +2139,39 @@ pub(super) fn find(
             return None;
         }
     };
+    if let Some((start, len)) = quick
+        .saved_map
+        .get(&(style_addr, nodes_key(nodes)))
+        .copied()
+    {
+        if overflow_refused(quick, style, inline, false) {
+            quick.fail(doc, nodes, R_OVERFLOW);
+            return None;
+        }
+        let (extents, indent) = {
+            let qs = &quick.style_list[block_qs as usize];
+            (
+                qs.extents,
+                match style.text_indent {
+                    LengthPct::Px(px) => px,
+                    _ => 0.0,
+                },
+            )
+        };
+        let strut_height = extents.line_height.max(0.0);
+        let items = quick.saved.get(start as usize..(start + len) as usize)?;
+        quick.quick_paragraphs += 1;
+        return Some(break_lines(
+            &mut quick.alignment,
+            items,
+            inline,
+            indent,
+            strut_height,
+            style.white_space.allows_wrap(),
+            style.overflow_wrap != OverflowWrap::Normal,
+            (extents.over, extents.under, extents.line_height),
+        ));
+    }
     let mut flow = std::mem::take(&mut quick.flow);
     let mut events = std::mem::take(&mut quick.events);
     let mut breaks = std::mem::take(&mut quick.breaks);

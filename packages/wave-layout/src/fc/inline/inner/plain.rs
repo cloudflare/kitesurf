@@ -87,6 +87,7 @@ pub(crate) struct LineFinder<'t> {
     cache: LayoutCache,
     scratch: Option<Box<InlineScratch>>,
     quick: quick::Quick,
+    last_saved: (u32, u32),
     shaper_hits: u64,
     shaper_misses: u64,
 }
@@ -105,6 +106,7 @@ impl<'t> LineFinder<'t> {
             cache: LayoutCache::default(),
             scratch: None,
             quick: quick::Quick::new(widths),
+            last_saved: (0, 0),
             shaper_hits: 0,
             shaper_misses: 0,
         }
@@ -548,12 +550,16 @@ impl<'t> LineFinder<'t> {
         );
         self.shaper_hits += self.text.shaper.cache_hits().saturating_sub(hits);
         self.shaper_misses += self.text.shaper.cache_misses().saturating_sub(misses);
+        if style.display == DisplayMode::TableCell && result.as_ref().is_some_and(|r| r.1.is_some())
+        {
+            self.last_saved = quick::save_cell_items(&mut self.quick, style_addr, nodes);
+        }
         result
     }
 
     /// Keep the quick items of the last widths paragraph for its layout at another width.
     pub(crate) fn save_cell_items(&mut self) -> (u32, u32) {
-        quick::save_items(&mut self.quick)
+        self.last_saved
     }
 
     /// The lines of saved items of a paragraph at `inline`.
