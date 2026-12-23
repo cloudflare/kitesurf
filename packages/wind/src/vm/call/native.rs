@@ -100,6 +100,9 @@ impl Shortcut {
     const REPLACE: Self = Self(51);
     const LAST_INDEX_OF: Self = Self(52);
     const BIND: Self = Self(53);
+    const PARSE_INT: Self = Self(54);
+    const NUMBER_CALL: Self = Self(55);
+    const OBJ_TO_STRING: Self = Self(56);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -118,7 +121,14 @@ enum Owner {
 }
 
 const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
-    (Owner::Global, &[("String", Shortcut::STRING_CALL)]),
+    (
+        Owner::Global,
+        &[
+            ("String", Shortcut::STRING_CALL),
+            ("parseInt", Shortcut::PARSE_INT),
+            ("Number", Shortcut::NUMBER_CALL),
+        ],
+    ),
     (
         Owner::Prototype("Function"),
         &[
@@ -157,7 +167,10 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
     ),
     (
         Owner::Prototype("Object"),
-        &[("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY)],
+        &[
+            ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
+            ("toString", Shortcut::OBJ_TO_STRING),
+        ],
     ),
     (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN)]),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
@@ -797,6 +810,9 @@ fn answer(
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
+        Shortcut::PARSE_INT => date_string::parse_int(vm, first, second),
+        Shortcut::NUMBER_CALL => date_string::number_call(vm, first, count),
+        Shortcut::OBJ_TO_STRING => date_string::object_to_string(vm, this),
         _ => Value::EMPTY,
     }
 }

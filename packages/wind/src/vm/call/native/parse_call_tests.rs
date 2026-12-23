@@ -1,0 +1,260 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::compare;
+use crate::eval_fresh;
+
+#[test]
+fn parse_int_shortcut_matches_v8_and_builtin() {
+    let script = r#"(() => {
+        const tag = (v) => (Object.is(v, -0) ? "-0" : String(v));
+        const err = (f) => { try { return tag(f()); } catch (e) { return e.name; } };
+        const order = [];
+        return [
+            tag(parseInt("42", 10)),
+            tag(parseInt(" -12px")),
+            tag(parseInt("0x1f", 10)),
+            tag(parseInt("0x1f")),
+            tag(parseInt("0x1f", 0)),
+            tag(parseInt("0X1f", undefined)),
+            tag(parseInt("-0x1f")),
+            tag(parseInt("9007199254740993")),
+            tag(parseInt("9007199254740991")),
+            tag(parseInt("-0")),
+            tag(parseInt("-000", 10)),
+            tag(parseInt(-0)),
+            tag(parseInt(-0, 10)),
+            tag(parseInt(-0.5)),
+            tag(parseInt(0.5)),
+            tag(parseInt(-1e-6)),
+            tag(parseInt(1e-6)),
+            tag(parseInt("")),
+            tag(parseInt("   ")),
+            tag(parseInt("+")),
+            tag(parseInt("-")),
+            tag(parseInt("- 12")),
+            tag(parseInt("1e3")),
+            tag(parseInt(0.0000005)),
+            tag(parseInt(1e20)),
+            tag(parseInt(1e21)),
+            tag(parseInt("-2147483648")),
+            tag(parseInt("2147483648")),
+            tag(parseInt(-2147483648)),
+            tag(parseInt("42", 1)),
+            tag(parseInt("42", 37)),
+            tag(parseInt("42", 16)),
+            tag(parseInt("42", -0)),
+            tag(parseInt("42", NaN)),
+            tag(parseInt("42", null)),
+            tag(parseInt("\t\n\v\f\r \u00a042")),
+            tag(parseInt("42\u00a0")),
+            tag(parseInt("\u200042")),
+            tag(parseInt("0000000000" + "42", 10)),
+            tag(parseInt("xx-99yy".slice(2, 5), 10)),
+            tag(Number.parseInt(" -12px", 10)),
+            err(() => parseInt(Symbol())),
+            err(() => parseInt("42", Symbol())),
+            tag(parseInt(
+                { toString() { order.push("s"); return "42"; } },
+                { valueOf() { order.push("r"); return 10; } },
+            )),
+            order.join(","),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("parseInt"),
+        "42|-12|0|31|31|31|-31|9007199254740992|9007199254740991|-0|-0|0|0|-0|0|-0|0|\
+         NaN|NaN|NaN|NaN|NaN|1|5|100000000000000000000|1|-2147483648|2147483648|\
+         -2147483648|NaN|NaN|66|42|42|42|42|42|42|42|-99|-12|TypeError|TypeError|42|s,r"
+    );
+    compare(
+        r#"const inputs = ["42", " -12px", "0x1f", "-0", "", "9007199254740993",
+              "-2147483648", "2147483648", "\u00a042", 0, -0, -0.5, 0.0000005, 1e21,
+              NaN, Infinity, undefined, null, Symbol()];
+           const radices = [undefined, 0, 10, 16, 1, 37, -0, NaN, null];
+           for (const v of inputs) {
+               same(parseInt, undefined, undefined, [v]);
+               for (const r of radices) same(parseInt, undefined, undefined, [v, r]);
+           }"#,
+    );
+}
+
+#[test]
+fn number_call_shortcut_matches_v8_and_builtin() {
+    let script = r#"(() => {
+        const tag = (v) => (Object.is(v, -0) ? "-0" : String(v));
+        const err = (f) => { try { return tag(f()); } catch (e) { return e.name; } };
+        return [
+            tag(Number()),
+            tag(Number(undefined)),
+            tag(Number(null)),
+            tag(Number(true)),
+            tag(Number(false)),
+            tag(Number(-0)),
+            tag(Number("")),
+            tag(Number("  \u00a0 ")),
+            tag(Number("-0")),
+            tag(Number(" -000 ")),
+            tag(Number("010")),
+            tag(Number("0x10")),
+            tag(Number("42.5")),
+            tag(Number("42px")),
+            tag(Number(" 42 3 ")),
+            tag(Number("9007199254740993")),
+            tag(Number("-2147483648")),
+            tag(Number("2147483648")),
+            tag(Number(7n)),
+            tag(Number({ valueOf() { return 9; } })),
+            err(() => Number(Symbol())),
+            typeof new Number("42"),
+            tag(new Number("42").valueOf()),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("Number"),
+        "0|NaN|0|1|0|-0|0|0|-0|-0|10|16|42.5|NaN|NaN|9007199254740992|-2147483648|\
+         2147483648|7|9|TypeError|object|42"
+    );
+    compare(
+        r#"same(Number, undefined, undefined, []);
+           for (const v of [undefined, null, true, false, 0, -0, 42, NaN, "", "  ",
+               "-0", " -42 ", "010", "0x10", "42.5", "42px", "9007199254740993",
+               7n, Symbol(), { valueOf: () => 3 }])
+               same(Number, undefined, undefined, [v]);"#,
+    );
+}
+
+#[test]
+fn object_to_string_shortcut_matches_v8() {
+    let script = r#"(() => {
+        const err = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+        const ts = Object.prototype.toString;
+        class Box {}
+        class SubErr extends Error {}
+        const seen = [];
+        const rev = Proxy.revocable([], {});
+        rev.revoke();
+        const boolBefore = ts.call(true);
+        let boolCustom, boolAfter;
+        Boolean.prototype[Symbol.toStringTag] = "Custom";
+        try {
+            boolCustom = ts.call(true);
+        } finally {
+            delete Boolean.prototype[Symbol.toStringTag];
+        }
+        boolAfter = ts.call(true);
+        return [
+            ts.call(undefined),
+            ts.call(null),
+            ts.call("a"),
+            ts.call(42),
+            boolBefore,
+            boolCustom,
+            boolAfter,
+            ts.call(Symbol()),
+            ts.call(1n),
+            ts.call({}),
+            ts.call(Object.create(null)),
+            ts.call([]),
+            ts.call(() => {}),
+            ts.call(Math.max),
+            ts.call(/a/),
+            ts.call(new Date(0)),
+            ts.call(new Error("e")),
+            ts.call(new TypeError("t")),
+            ts.call(new Map()),
+            ts.call(new Set()),
+            ts.call((function () { return arguments; })()),
+            ts.call(new String("a")),
+            ts.call(new Number(1)),
+            ts.call(new Boolean(true)),
+            ts.call(new Box()),
+            ts.call(new SubErr("s")),
+            ts.call({ [Symbol.toStringTag]: "Tag" }),
+            ts.call({ [Symbol.toStringTag]: 9 }),
+            ts.call({ get [Symbol.toStringTag]() { seen.push("g"); return "Get"; } }),
+            seen.join(","),
+            ts.call({ [Symbol.toStringTag]: "a".repeat(35) }),
+            ts.call({ [Symbol.toStringTag]: "caf\u00e9" }),
+            ts.call(new Proxy([], {})),
+            err(() => ts.call(rev.proxy)),
+            String(ts.call({}) === "[object Object]"),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("Object.prototype.toString"),
+        "[object Undefined]|[object Null]|[object String]|[object Number]|[object Boolean]|\
+         [object Custom]|[object Boolean]|[object Symbol]|[object BigInt]|[object Object]|\
+         [object Object]|[object Array]|[object Function]|[object Function]|[object RegExp]|\
+         [object Date]|[object Error]|[object Error]|[object Map]|[object Set]|\
+         [object Arguments]|[object String]|[object Number]|[object Boolean]|[object Object]|\
+         [object Error]|[object Tag]|[object Object]|[object Get]|g|\
+         [object aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]|[object café]|[object Array]|TypeError|true"
+    );
+}
+
+#[test]
+fn native_call_unwrapping_handles_receivers_proxies_and_mutations() {
+    let script = r#"(() => {
+        const err = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+        const h = Object.prototype.hasOwnProperty;
+        const o = { a: 1, undefined: 2 };
+        const log = [];
+        const callHot = (fn, self, k) => fn.call(self, k);
+        const warm = callHot(h, o, "a");
+        const po = new Proxy({ a: 1 }, {
+            getOwnPropertyDescriptor(t, k) {
+                log.push("d:" + String(k));
+                return Reflect.getOwnPropertyDescriptor(t, k);
+            },
+        });
+        const ph = new Proxy(h, {
+            apply(t, self, args) {
+                log.push("apply");
+                return Reflect.apply(t, self, args);
+            },
+        });
+        let patched, restored;
+        const origCall = Function.prototype.call;
+        Function.prototype.call = function (self, ...args) {
+            log.push("patched");
+            return Reflect.apply(this, self, args);
+        };
+        try {
+            patched = callHot(h, o, "a");
+        } finally {
+            Function.prototype.call = origCall;
+        }
+        restored = callHot(h, o, "a");
+        return [
+            String(warm),
+            String(h.call(o, "b")),
+            String(h.call(o)),
+            err(() => h.call()),
+            err(() => h.call(undefined, "a")),
+            err(() => h.call(null, "a")),
+            String(h.call("abc", "0")),
+            String(h.call("abc", "3")),
+            String(h.call(42, "a")),
+            String(h.call(po, "a")),
+            String(ph.call(o, "a")),
+            String(h.call.call(h, o, "a")),
+            String(patched),
+            String(restored),
+            String(parseInt.call(null, "42", 10)),
+            Array.prototype.slice.call([10, 20, 30, 40], 1, 3).join(","),
+            String(Math.max.call(null, 1, 9, 3, 5)),
+            String(Object.prototype.hasOwnProperty.call(
+                { a: 1 },
+                { toString() { return "a"; } },
+            )),
+            log.join(","),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("native call"),
+        "true|false|true|TypeError|TypeError|TypeError|true|false|false|true|true|true|\
+         true|true|42|20,30|9|true|patched,d:a,apply"
+    );
+}
