@@ -231,6 +231,7 @@ struct QuickStyle {
     kerning: bool,
     ligatures: bool,
     white_space: WhiteSpaceMode,
+    transform: bool,
     features: ShapeFeatures,
     /// Font choices by the first byte of a piece.
     picks: Vec<FontPick>,
@@ -302,6 +303,7 @@ pub(super) struct Quick {
     styles: FxHashMap<usize, u32>,
     style_list: Vec<QuickStyle>,
     pub(super) flow: String,
+    scratch: String,
     pub(super) events: Vec<Event>,
     pub(super) breaks: Vec<BreakOpportunity>,
     probe_breaks: Vec<BreakOpportunity>,
@@ -329,6 +331,7 @@ impl Quick {
             styles: FxHashMap::default(),
             style_list: Vec::new(),
             flow: String::new(),
+            scratch: String::new(),
             events: Vec::new(),
             breaks: Vec::new(),
             probe_breaks: Vec::new(),
@@ -389,12 +392,6 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.writing_mode != WritingMode::HorizontalTb {
         return fail(fails, 1);
     }
-    if style.text_transform_uppercase()
-        || style.text_transform_lowercase()
-        || style.text_transform_capitalize()
-    {
-        return fail(fails, 4);
-    }
     if style.word_break != WordBreak::Normal {
         return fail(fails, 6);
     }
@@ -448,6 +445,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             kerning: false,
             ligatures: false,
             white_space: WhiteSpaceMode::Normal,
+            transform: false,
             features: ShapeFeatures {
                 small_caps: false,
                 caps: wave_text::shape::CapsMode::Normal,
@@ -505,6 +503,9 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         kerning: style.font_kerning,
         ligatures: style.font_ligatures,
         white_space: style.white_space,
+        transform: style.text_transform_uppercase()
+            || style.text_transform_lowercase()
+            || style.text_transform_capitalize(),
         features: shape_features_for(style),
         picks: vec![UNRESOLVED; 128],
         wide_picks: Vec::new(),
@@ -1283,6 +1284,33 @@ struct PrevText {
     weight: f32,
 }
 
+fn word_start_before(source: &str, at: usize) -> bool {
+    source[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_alphanumeric())
+}
+
+fn transform_segment<'a>(
+    style: &BoxStyle,
+    on: bool,
+    segment: &'a str,
+    word_start: bool,
+    out: &'a mut String,
+) -> Result<&'a str, u8> {
+    if !on {
+        return Ok(segment);
+    }
+    match transform_text_for_style(segment, style, word_start) {
+        Some((text, map)) if map.is_none() && text.len() == segment.len() => {
+            out.clear();
+            out.push_str(&text);
+            Ok(out.as_str())
+        }
+        _ => Err(R_WORD_NONASCII),
+    }
+}
+
 pub(super) fn segment_events(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -1290,6 +1318,21 @@ pub(super) fn segment_events(
     flow: &str,
     events: &[Event],
     breaks: &mut Vec<BreakOpportunity>,
+) -> Result<(), u8> {
+    let mut scratch = std::mem::take(&mut quick.scratch);
+    let result = segment_events_inner(quick, text, boxes, flow, events, breaks, &mut scratch);
+    quick.scratch = scratch;
+    result
+}
+
+fn segment_events_inner(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    flow: &str,
+    events: &[Event],
+    breaks: &mut Vec<BreakOpportunity>,
+    scratch: &mut String,
 ) -> Result<(), u8> {
     quick.items.clear();
     let mut opaque_between = false;
@@ -1359,6 +1402,7 @@ pub(super) fn segment_events(
                     continue;
                 }
                 let style = boxes.style_by_id(style_id);
+                let transform = quick.style_list[qs as usize].transform;
                 let before = match prev_text {
                     Some(prev) if !opaque_between => {
                         join_before(quick, text, boxes, flow, events, index, prev)
@@ -1417,6 +1461,13 @@ pub(super) fn segment_events(
                     while pos < chunk_end {
                         if bytes[pos] == b' ' {
                             let segment = " ";
+                            let shaped = transform_segment(
+                                style,
+                                transform,
+                                segment,
+                                word_start_before(source, pos),
+                                scratch,
+                            )?;
                             let context = ShapeContext {
                                 before: if first_segment {
                                     before.unwrap_or("")
@@ -1431,7 +1482,7 @@ pub(super) fn segment_events(
                                 boxes,
                                 style_id,
                                 qs,
-                                segment,
+                                shaped,
                                 trim_of(segment),
                                 context,
                             )
@@ -1464,6 +1515,13 @@ pub(super) fn segment_events(
                         let has_space = pos < chunk_end;
                         let segment_end = if has_space { pos + 1 } else { pos };
                         let segment = &source[word_start..segment_end];
+                        let shaped = transform_segment(
+                            style,
+                            transform,
+                            segment,
+                            word_start_before(source, word_start),
+                            scratch,
+                        )?;
                         let after = if segment_end == bytes.len()
                             && source.chars().next_back().is_some_and(joins_across)
                         {
@@ -1488,7 +1546,7 @@ pub(super) fn segment_events(
                             boxes,
                             style_id,
                             qs,
-                            segment,
+                            shaped,
                             trim_of(segment),
                             context,
                         )
@@ -1545,6 +1603,13 @@ pub(super) fn segment_events(
                         };
                         if visible_end > segment_start {
                             let segment = &source[segment_start..visible_end];
+                            let shaped = transform_segment(
+                                style,
+                                transform,
+                                segment,
+                                word_start_before(source, segment_start),
+                                scratch,
+                            )?;
                             let break_after = if br.mandatory {
                                 false
                             } else if br_index == last_break {
@@ -1576,7 +1641,7 @@ pub(super) fn segment_events(
                                 boxes,
                                 style_id,
                                 qs,
-                                segment,
+                                shaped,
                                 trim_of(segment),
                                 context,
                             )
