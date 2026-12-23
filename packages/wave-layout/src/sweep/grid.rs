@@ -10,7 +10,7 @@ use crate::fc::grid::{
     item_row_tracks, logical, logical_margins, offsets, place, positions_aligned, relative_offset,
     resolve_axis, resolve_non_pct, row_span_basis, rows_are_fixed, size_tracks, span_size,
     track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet, OptMargins,
-    Sizing, Track, MAX_TRACKS,
+    Placement, Sizing, Track, MAX_TRACKS,
 };
 use crate::geometry::{Direction, PhysicalRect, WritingMode};
 use crate::style_extract::{
@@ -34,6 +34,7 @@ pub(super) enum Refusal {
     AspectRatio,
     Replaced,
     TableItem,
+    Baseline,
     Missing,
     Overflow,
 }
@@ -474,7 +475,9 @@ struct ItemBox {
     ic: usize,
     bc: usize,
     ja: AlignValue,
+    ja_safe: bool,
     aa: AlignValue,
+    aa_safe: bool,
     m: OptMargins,
     auto_i: bool,
     auto_b: bool,
@@ -484,6 +487,142 @@ struct ItemBox {
     block_max: f32,
     iw: Option<f32>,
     bh: Option<f32>,
+}
+
+/// Bases for the track definitions: the content size for layout, none for intrinsic sizing.
+#[derive(Clone, Copy)]
+struct Bases {
+    inline: Option<f32>,
+    col_max: Option<f32>,
+    col_min: Option<f32>,
+    block: Option<f32>,
+    row_max: Option<f32>,
+    row_min: Option<f32>,
+}
+
+/// Track bases for intrinsic sizing and the container's own inline limits.
+struct IntrinsicBases {
+    bases: Bases,
+    col_definite: Option<f32>,
+    col_min: Option<f32>,
+    col_max: Option<f32>,
+}
+
+fn intrinsic_bases(s: &BoxStyle) -> IntrinsicBases {
+    let (mode, dir) = (s.writing_mode, s.direction);
+    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let b = s.border.map(|v| v.max(0.0));
+    let pb = logical(add(p, b), mode, dir);
+    let col_pb = pb.inline_start + pb.inline_end;
+    let inset_b = pb.block_start + pb.block_end;
+    let col_content = |v: f32| content_size(s, v.max(0.0), col_pb);
+    let row_content = |v: f32| content_size(s, v.max(0.0), inset_b);
+    let width = axis_value(s, mode, Axis::Columns);
+    let col_definite = (!width.has_percentage())
+        .then(|| width.resolve(None))
+        .flatten()
+        .map(col_content);
+    let col_max = axis_max(s, mode, Axis::Columns)
+        .resolve(None)
+        .map(col_content);
+    let col_min = axis_min(s, mode, Axis::Columns)
+        .resolve(None)
+        .map(col_content);
+    let col_max_basis = col_definite.or(col_max);
+    let col_min_basis = if col_max_basis.is_none() {
+        col_min
+    } else {
+        None
+    };
+    let limit = |value: LengthPctAuto| {
+        (!value.has_percentage())
+            .then(|| value.resolve(None))
+            .flatten()
+            .map(row_content)
+    };
+    let row_max = limit(axis_max(s, mode, Axis::Rows));
+    let row_min = limit(axis_min(s, mode, Axis::Rows));
+    let block_basis = axis_value(s, mode, Axis::Rows)
+        .resolve(None)
+        .filter(|v| v.is_finite())
+        .map(|v| content_size(s, v.max(0.0), inset_b));
+    let row_max_basis = block_basis.or(row_max);
+    let row_min_basis = if row_max_basis.is_none() {
+        row_min
+    } else {
+        None
+    };
+    IntrinsicBases {
+        bases: Bases {
+            inline: None,
+            col_max: col_max_basis,
+            col_min: col_min_basis,
+            block: None,
+            row_max: row_max_basis,
+            row_min: row_min_basis,
+        },
+        col_definite,
+        col_min,
+        col_max,
+    }
+}
+
+/// Margin-box offsets of the item inside its area from its alignment and auto margins.
+fn align_offsets(
+    b: &ItemBox,
+    area: (f32, f32, f32, f32),
+    size: (f32, f32),
+    mode: WritingMode,
+    dir: Direction,
+) -> (f32, f32, [f32; 2], [f32; 2]) {
+    let (ax, aw, ay, ah) = area;
+    let (wi, hb) = size;
+    let (mi, fi) = auto_margins(
+        b.m.inline_start,
+        b.m.inline_end,
+        aw - b.ii - b.own_i[0] - b.own_i[1] - wi,
+    );
+    let (mb, fb) = auto_margins(
+        b.m.block_start,
+        b.m.block_end,
+        ah - b.ib - b.own_b[0] - b.own_b[1] - hb,
+    );
+    let x = ax
+        + mi[0]
+        + if b.ic == 0 && !matches!(b.ja, AlignValue::Baseline | AlignValue::LastBaseline) {
+            content_align_offset(b.ja, fi, b.ja_safe, true, mode, dir).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+    let y = ay
+        + mb[0]
+        + if matches!(b.aa, AlignValue::Baseline | AlignValue::LastBaseline) || b.bc > 0 {
+            0.0
+        } else {
+            content_align_offset(b.aa, fb, b.aa_safe, false, mode, dir).unwrap_or(0.0)
+        };
+    (x, y, mi, mb)
+}
+
+fn grid_item(n: usize, col: Placement, row: Placement) -> Result<Item, Refusal> {
+    Ok(Item {
+        id: BoxId::from_index(n as u32).ok_or(Refusal::Overflow)?,
+        col,
+        row,
+        x: 0,
+        y: 0,
+        contribution: Contribution::default(),
+        skip_cols: false,
+        skip_rows: false,
+        overflow_line: None,
+        inset_i: 0.0,
+        extra_b: 0.0,
+        frame_b: 0.0,
+        frame_i: 0.0,
+        inherited_rows: false,
+        own_col: None,
+        tried: None,
+    })
 }
 
 /// Collapse empty auto-fit tracks and return the new track count of that axis.
@@ -537,7 +676,7 @@ fn item_box(
     dir: Direction,
     align: (AlignValue, bool, AlignValue, bool),
 ) -> ItemBox {
-    let (ja, _, aa, _) = align;
+    let (ja, ja_safe, aa, aa_safe) = align;
     let m = logical_margins(c.margin, Some(aw), mode, dir);
     let own_i = [m.inline_start.unwrap_or(0.0), m.inline_end.unwrap_or(0.0)];
     let own_b = [m.block_start.unwrap_or(0.0), m.block_end.unwrap_or(0.0)];
@@ -577,7 +716,9 @@ fn item_box(
         ic,
         bc,
         ja,
+        ja_safe,
         aa,
+        aa_safe,
         m,
         auto_i: axis_value(c, mode, Axis::Columns).is_auto(),
         auto_b: axis_value(c, mode, Axis::Rows).is_auto(),
@@ -617,6 +758,44 @@ impl Grid {
         q: &mut impl ItemSizes,
     ) -> Result<State, Refusal> {
         check(s)?;
+        let bases = Bases {
+            inline: Some(width),
+            col_max: Some(width),
+            col_min: None,
+            block: height,
+            row_max: height,
+            row_min: None,
+        };
+        let mut st = self.place(s, count, q, &bases)?;
+        if let Some(n) = collapse_auto_fit(
+            &mut self.items,
+            &s.grid_template_columns,
+            Axis::Columns,
+            st.co,
+            &mut st.col_defs,
+        ) {
+            st.cols_n = n;
+        }
+        if let Some(n) = collapse_auto_fit(
+            &mut self.items,
+            &s.grid_template_rows,
+            Axis::Rows,
+            st.ro,
+            &mut st.row_defs,
+        ) {
+            st.rows_n = n;
+        }
+        Ok(st)
+    }
+
+    /// Check the container, place its items and build its track definitions.
+    fn place(
+        &mut self,
+        s: &BoxStyle,
+        count: usize,
+        q: &mut impl ItemSizes,
+        bases: &Bases,
+    ) -> Result<State, Refusal> {
         self.items.clear();
         self.bases.clear();
         self.trials.clear();
@@ -625,82 +804,62 @@ impl Grid {
         self.first = None;
         self.last = None;
         let (mode, dir) = (s.writing_mode, s.direction);
-        let cg = s.column_gap.resolve(width).max(0.0);
-        let rg = s.row_gap.resolve(height.unwrap_or_default()).max(0.0);
-        let mut col_defs =
-            expanded_tracks(&s.grid_template_columns, Some(width), Some(width), None, cg);
+        let cg = s.column_gap.resolve(bases.inline.unwrap_or(0.0)).max(0.0);
+        let rg = s.row_gap.resolve(bases.block.unwrap_or(0.0)).max(0.0);
+        let col_defs = expanded_tracks(
+            &s.grid_template_columns,
+            bases.inline,
+            bases.col_max,
+            bases.col_min,
+            cg,
+        );
         let nc = track_count(
             &s.grid_template_columns,
             None,
-            Some(width),
-            Some(width),
-            None,
+            bases.inline,
+            bases.col_max,
+            bases.col_min,
             cg,
         )
         .max(area_extent(s, Axis::Columns));
-        let mut row_defs = expanded_tracks(&s.grid_template_rows, height, height, None, rg);
-        let nr = track_count(&s.grid_template_rows, None, height, height, None, rg)
-            .max(area_extent(s, Axis::Rows));
+        let row_defs = expanded_tracks(
+            &s.grid_template_rows,
+            bases.block,
+            bases.row_max,
+            bases.row_min,
+            rg,
+        );
+        let nr = track_count(
+            &s.grid_template_rows,
+            None,
+            bases.block,
+            bases.row_max,
+            bases.row_min,
+            rg,
+        )
+        .max(area_extent(s, Axis::Rows));
         let col_auto = auto_repeat_iterations(s, Axis::Columns, col_defs.len());
         let row_auto = auto_repeat_iterations(s, Axis::Rows, row_defs.len());
         let col_names = axis_line_names(s, Axis::Columns, col_defs.len(), col_auto);
         let row_names = axis_line_names(s, Axis::Rows, row_defs.len(), row_auto);
-        let fixed_rows = item_row_tracks(&row_defs, nr, rg, height);
+        let fixed_rows = item_row_tracks(&row_defs, nr, rg, bases.block);
         for n in 0..count {
-            let (col, row, block_basis) = {
-                let c = q.style(n);
-                check_item(c, q.is_replaced(n), q.is_table(n))?;
-                let col = resolve_axis(c.grid_column, c.grid_rare(), Axis::Columns, &col_names, nc);
-                let row = resolve_axis(c.grid_row, c.grid_rare(), Axis::Rows, &row_names, nr);
-                let row_start = row.start.map_or(0, |v| v.max(0) as usize);
-                let block_basis = row_span_basis(&fixed_rows, row_start, row.span, rg);
-                (col, row, block_basis)
-            };
-            self.bases.push(block_basis);
-            self.items.push(Item {
-                id: BoxId::from_index(n as u32).ok_or(Refusal::Overflow)?,
-                col,
-                row,
-                x: 0,
-                y: 0,
-                contribution: Contribution::default(),
-                skip_cols: false,
-                skip_rows: false,
-                overflow_line: None,
-                inset_i: 0.0,
-                extra_b: 0.0,
-                frame_b: 0.0,
-                frame_i: 0.0,
-                inherited_rows: false,
-                own_col: None,
-                tried: None,
-            });
+            let c = q.style(n);
+            check_item(c, q.is_replaced(n), q.is_table(n))?;
+            let col = resolve_axis(c.grid_column, c.grid_rare(), Axis::Columns, &col_names, nc);
+            let row = resolve_axis(c.grid_row, c.grid_rare(), Axis::Rows, &row_names, nr);
+            let row_start = row.start.map_or(0, |v| v.max(0) as usize);
+            self.bases
+                .push(row_span_basis(&fixed_rows, row_start, row.span, rg));
+            self.items.push(grid_item(n, col, row)?);
         }
         let (ro, co) = offsets(&self.items);
-        let mut size = place(&mut self.items, s, nr, nc, ro, co);
-        if let Some(n) = collapse_auto_fit(
-            &mut self.items,
-            &s.grid_template_columns,
-            Axis::Columns,
-            co,
-            &mut col_defs,
-        ) {
-            size.cols = n;
-        }
-        if let Some(n) = collapse_auto_fit(
-            &mut self.items,
-            &s.grid_template_rows,
-            Axis::Rows,
-            ro,
-            &mut row_defs,
-        ) {
-            size.rows = n;
-        }
+        let size = place(&mut self.items, s, nr, nc, ro, co);
         Ok(State {
             mode,
             dir,
-            width,
-            height,
+            width: bases.inline.unwrap_or(0.0),
+            height: bases.block,
             cg,
             rg,
             col_defs,
@@ -719,16 +878,78 @@ impl Grid {
         })
     }
 
-    /// Size the columns from the item contributions and inline baselines.
-    fn size_columns(&mut self, st: &mut State, s: &BoxStyle, q: &mut impl ItemSizes) {
-        let (mode, dir) = (st.mode, st.dir);
-        let ctracks = tracks_from_defs(
-            &st.col_defs,
-            auto_tracks(s, Axis::Columns),
-            st.cols_n,
-            st.co,
-            Some(st.width),
+    /// Min-content and max-content inline size of the container, without a layout.
+    pub(super) fn intrinsic(
+        &mut self,
+        s: &BoxStyle,
+        count: usize,
+        q: &mut impl ItemSizes,
+    ) -> Result<(f32, f32), Refusal> {
+        check(s)?;
+        let ib = intrinsic_bases(s);
+        let st = self.place(s, count, q, &ib.bases)?;
+        for n in 0..self.items.len() {
+            let (ja, _, _, _) = align_of(q.style(n), s);
+            if matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
+                return Err(Refusal::Baseline);
+            }
+        }
+        let auto = auto_tracks(s, Axis::Columns);
+        let ctracks = tracks_from_defs(&st.col_defs, auto, st.cols_n, st.co, None);
+        self.column_contributions(&st, s, q, &ctracks);
+        let min_tracks = tracks_from_defs(&st.col_defs, auto, st.cols_n, st.co, None);
+        let set = ItemSet {
+            items: &self.items,
+            extra: &[],
+        };
+        let min = size_tracks(
+            min_tracks,
+            set,
+            Axis::Columns,
+            st.cg,
+            None,
+            false,
+            s.justify_content,
         );
+        let max = size_tracks(
+            ctracks,
+            ItemSet {
+                items: &self.items,
+                extra: &[],
+            },
+            Axis::Columns,
+            st.cg,
+            None,
+            true,
+            s.justify_content,
+        );
+        let sum = |v: &[f32]| v.iter().sum::<f32>() + st.cg * v.len().saturating_sub(1) as f32;
+        let (min_content, max_content) = if s.has_inline_size_containment() {
+            let v = s.contain_intrinsic_inline(s.writing_mode);
+            (v, v)
+        } else {
+            (sum(&min), sum(&max))
+        };
+        let min_w = ib.col_min.unwrap_or(0.0).max(0.0);
+        let max_w = ib.col_max.unwrap_or(f32::INFINITY).max(min_w);
+        let (mut min_c, mut max_c) = match ib.col_definite {
+            Some(w) => (w, w),
+            None => (min_content.max(0.0), max_content.max(min_content).max(0.0)),
+        };
+        min_c = min_c.max(min_w).min(max_w).max(0.0);
+        max_c = max_c.max(min_c).max(min_w).min(max_w).max(min_c);
+        Ok((min_c, max_c))
+    }
+
+    /// Fill each item's column contribution; fixed-size items ask no intrinsic size.
+    fn column_contributions(
+        &mut self,
+        st: &State,
+        s: &BoxStyle,
+        q: &mut impl ItemSizes,
+        ctracks: &[Track],
+    ) {
+        let (mode, dir) = (st.mode, st.dir);
         for n in 0..self.items.len() {
             let c = q.style(n);
             let inline_value = axis_value(c, mode, Axis::Columns);
@@ -760,9 +981,21 @@ impl Grid {
             let c = q.style(n);
             self.items[n].contribution = contribution(c, min_content, max_content, base, mode, dir);
         }
+    }
+
+    /// Size the columns from the item contributions and inline baselines.
+    fn size_columns(&mut self, st: &mut State, s: &BoxStyle, q: &mut impl ItemSizes) {
+        let ctracks = tracks_from_defs(
+            &st.col_defs,
+            auto_tracks(s, Axis::Columns),
+            st.cols_n,
+            st.co,
+            Some(st.width),
+        );
+        self.column_contributions(st, s, q, &ctracks);
         self.trials.clear();
         self.trials.resize(self.items.len(), None);
-        self.inline_baselines(s, q, mode, dir);
+        self.inline_baselines(s, q, st.mode, st.dir);
         st.cols = size_tracks(
             ctracks,
             ItemSet {
@@ -1081,30 +1314,7 @@ impl Grid {
             .natural_b
             .unwrap_or(item.contribution.max_b);
         let (wi, hb) = content_size_of(&b, item, ia, ba, natural_b);
-        let (mi, fi) = auto_margins(
-            b.m.inline_start,
-            b.m.inline_end,
-            aw - b.ii - b.own_i[0] - b.own_i[1] - wi,
-        );
-        let (mb, fb) = auto_margins(
-            b.m.block_start,
-            b.m.block_end,
-            ah - b.ib - b.own_b[0] - b.own_b[1] - hb,
-        );
-        let x = ax
-            + mi[0]
-            + if b.ic == 0 && !matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
-                content_align_offset(ja, fi, ja_safe, true, st.mode, st.dir).unwrap_or(0.0)
-            } else {
-                0.0
-            };
-        let y = ay
-            + mb[0]
-            + if matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline) || b.bc > 0 {
-                0.0
-            } else {
-                content_align_offset(aa, fb, aa_safe, false, st.mode, st.dir).unwrap_or(0.0)
-            };
+        let (x, y, mi, mb) = align_offsets(&b, (ax, aw, ay, ah), (wi, hb), st.mode, st.dir);
         let stretched_block = b.bh.is_none() && aa == AlignValue::Stretch && b.bc == 0 && b.auto_b;
         let height_definite = b.bh.is_some() || stretched_block;
         let kept = if b.auto_b && !q.reads_height(n) {

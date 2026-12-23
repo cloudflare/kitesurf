@@ -153,10 +153,12 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
     };
     let mut grid = Grid::default();
     let mut refusals = std::collections::BTreeMap::new();
+    let mut intrinsic_refusals = std::collections::BTreeMap::new();
     let mut named = std::collections::BTreeMap::new();
     let mut differences = Vec::new();
     let (mut containers, mut handled, mut equal, mut items, mut intrinsic, mut at) =
         (0, 0, 0, 0usize, 0usize, 0usize);
+    let (mut intrinsic_compared, mut intrinsic_equal) = (0usize, 0usize);
     let fragment = |id| {
         old.boxes
             .get(id)?
@@ -250,14 +252,14 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
         intrinsic += q.intrinsic;
         at += q.at;
         let bits = |r: &PhysicalRect| [r.x, r.y, r.width, r.height].map(f32::to_bits);
-        let diff = grid.rects.iter().zip(&q.children).find(|(r, c)| {
+        let diff = grid.rects.iter().zip(&q.children).find_map(|(r, c)| {
             let shifted = PhysicalRect {
                 x: r.x + ox,
                 y: r.y + oy,
                 width: r.width,
                 height: r.height,
             };
-            bits(&shifted) != bits(&c.2)
+            (bits(&shifted) != bits(&c.2)).then(|| format!("{shifted:?} vs {:?}", c.2))
         });
         let actual = (
             block + inset_b,
@@ -269,24 +271,37 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
             && (block + inset_b).to_bits() == rect.height.to_bits()
             && actual.1.map(f32::to_bits) == expected.1.map(f32::to_bits)
             && actual.2.map(f32::to_bits) == expected.2.map(f32::to_bits);
+        let mut ispace = q.space.clone();
+        ispace.pct_inline = None;
+        ispace.pct_block = None;
+        ispace.used_block = None;
+        q.space = ispace;
+        match grid.intrinsic(s, q.children.len(), &mut q) {
+            Ok((min_c, max_c)) => {
+                intrinsic_compared += 1;
+                let old = q.ctx.measure_intrinsic(id, &q.space);
+                if min_c.to_bits() == old.min_content.to_bits()
+                    && max_c.to_bits() == old.max_content.to_bits()
+                {
+                    intrinsic_equal += 1;
+                } else if differences.len() < 5 {
+                    differences.push(format!(
+                        "intrinsic {id:?}: ({min_c}, {max_c}) vs ({}, {})",
+                        old.min_content, old.max_content
+                    ));
+                }
+            }
+            Err(reason) => {
+                *intrinsic_refusals.entry(format!("{reason:?}")).or_insert(0) += 1;
+            }
+        }
         if let Some(name) = name {
             named.insert(name, if same { "exact" } else { "diff" }.to_string());
         }
         if same {
             equal += 1
         } else if differences.len() < 5 {
-            differences.push(format!(
-                "{id:?}: {actual:?} vs {expected:?}, item {:?}",
-                diff.map(|(r, c)| {
-                    let shifted = PhysicalRect {
-                        x: r.x + ox,
-                        y: r.y + oy,
-                        width: r.width,
-                        height: r.height,
-                    };
-                    (shifted, c.2)
-                })
-            ))
+            differences.push(format!("{id:?}: {actual:?} vs {expected:?}, item {diff:?}"))
         }
     }
     let divisor = items.max(1) as f64;
@@ -295,5 +310,5 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
     } else {
         format!(",\"named\":{named:?}")
     };
-    format!("{{\"containers\":{containers},\"handled\":{handled},\"equal\":{equal},\"items\":{items},\"intrinsicPerItem\":{},\"atPerItem\":{},\"refusals\":{refusals:?},\"differences\":{differences:?}{named_json}}}",intrinsic as f64/divisor,at as f64/divisor)
+    format!("{{\"containers\":{containers},\"handled\":{handled},\"equal\":{equal},\"items\":{items},\"intrinsicPerItem\":{},\"atPerItem\":{},\"intrinsic\":{{\"compared\":{intrinsic_compared},\"equal\":{intrinsic_equal},\"diff\":{}}},\"intrinsicRefusals\":{intrinsic_refusals:?},\"refusals\":{refusals:?},\"differences\":{differences:?}{named_json}}}",intrinsic as f64/divisor,at as f64/divisor,intrinsic_compared-intrinsic_equal)
 }
