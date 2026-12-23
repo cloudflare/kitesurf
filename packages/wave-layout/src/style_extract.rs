@@ -3049,13 +3049,21 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
 }
 
 fn font_families(value: &FontFamily) -> (Vec<FontFamilyEntry>, GenericFamily) {
+    let mut singles = value.families.iter();
+    match (singles.next(), singles.next()) {
+        (None, _) => return (Vec::new(), GenericFamily::Serif),
+        (Some(SingleFontFamily::Generic(GenericFontFamily::Serif)), None) => {
+            return (Vec::new(), GenericFamily::Serif);
+        }
+        _ => {}
+    }
     let mut families = Vec::new();
     let mut generic = GenericFamily::Serif;
     let mut has_generic = false;
     for single in value.families.iter() {
         match single {
             SingleFontFamily::FamilyName(name) => {
-                families.push(FontFamilyEntry::Named(Arc::from(name.name.to_string())));
+                families.push(FontFamilyEntry::Named(Arc::from(&*name.name)));
             }
             SingleFontFamily::Generic(g) => {
                 let mapped = generic_family(*g);
@@ -3066,9 +3074,6 @@ fn font_families(value: &FontFamily) -> (Vec<FontFamilyEntry>, GenericFamily) {
                 families.push(FontFamilyEntry::Generic(mapped));
             }
         }
-    }
-    if families.len() == 1 && families[0] == FontFamilyEntry::Generic(GenericFamily::Serif) {
-        families.clear();
     }
     (families, generic)
 }
@@ -4114,7 +4119,11 @@ fn anchor_rare(
         .take(MAX_ANCHOR_NAMES)
         .map(|ident| ident.0.clone())
         .collect();
-    let (scope, scope_all) = anchor_scope_names(cv);
+    let (scope, scope_all) = if cv.get_anchor_scope().is_none() {
+        (Vec::<Atom>::new().into_boxed_slice(), false)
+    } else {
+        anchor_scope_names(cv)
+    };
     let default_anchor = match &cv.get_position_anchor().value {
         PositionAnchorKeyword::Ident(ident) => Some(ident.0.clone()),
         PositionAnchorKeyword::Normal
