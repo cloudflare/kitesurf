@@ -9,18 +9,17 @@ use wave_dom::Document;
 use wave_text::TextContext;
 use super::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Refusal, Scratch};
 use crate::fc::replaced_oof::fills_available;
-use crate::fc::flex::helpers::is_table;
 use super::island::OldLayout;
 use crate::box_tree::{BoxKind, BoxNode};
-use crate::context::ConstraintSpace;
+use crate::context::{ConstraintSpace, OofStaticPosition};
 use crate::fc::flex::helpers::{
-    effective_align, is_oof, item_child_space, measure_space_cfg, notices_height,
-    set_item_block_basis,
+    child_space, effective_align, is_oof, is_table, item_child_space, measure_space_cfg,
+    notices_height, oof_static_position, set_item_block_basis,
 };
 use crate::fc::flex::Cfg;
 use crate::fc::LayoutCtx;
 use crate::fragment::{FragmentTree, LayoutCache};
-use crate::geometry::{Direction, PhysicalRect, WritingMode};
+use crate::geometry::{Direction, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, FlexDirection};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
@@ -59,6 +58,10 @@ impl ItemSizes for Answers<'_, '_> {
         self.intrinsic += 1;
         let child = &self.children[item];
         let mut space = measure_space_cfg(&self.cfg);
+        if is_oof(child.style) {
+            let sizes = self.ctx.measure_intrinsic(child.id, &space);
+            return (sizes.min_content, sizes.max_content);
+        }
         if is_table(child.node.kind) && kind != Intrinsic::TableFloor {
             space.pct_inline = None;
             space.fixed_inline = None;
@@ -101,7 +104,9 @@ impl ItemSizes for Answers<'_, '_> {
             block.unwrap_or(0.0),
             block.is_some(),
         );
-        if self.cfg.is_row {
+        if is_oof(child.style) {
+            space = child_space(&self.cfg, inline, 0.0, false);
+        } else if self.cfg.is_row {
             space.definite_block = block.is_some() && child.style.height.is_auto();
         } else if block.is_none() {
             if !child.style.height.is_auto()
@@ -141,10 +146,22 @@ struct Report {
     handled: usize,
     equal: usize,
     items: usize,
+    positioned: usize,
     intrinsic: usize,
     at: usize,
     refused: BTreeMap<Refusal, usize>,
     differences: Vec<String>,
+}
+
+fn static_bits(pos: OofStaticPosition) -> ([u32; 2], [Option<u32>; 2], [bool; 2]) {
+    (
+        [pos.x.to_bits(), pos.y.to_bits()],
+        [
+            pos.x_center.map(f32::to_bits),
+            pos.y_center.map(f32::to_bits),
+        ],
+        [pos.x_end, pos.y_end],
+    )
 }
 
 fn values(rect: PhysicalRect) -> [f32; 4] {
@@ -168,7 +185,8 @@ impl Report {
             .collect::<Vec<_>>()
             .join(",");
         let per = |n: usize| n as f64 / self.items.max(1) as f64;
-        format!("{{\"containers\":{containers},\"handled\":{},\"equal\":{},\"items\":{},\"intrinsic\":{},\"at\":{},\"intrinsicPerItem\":{},\"atPerItem\":{},\"refusals\":{{{reasons}}},\"differences\":{:?}}}", self.handled, self.equal, self.items, self.intrinsic, self.at, per(self.intrinsic), per(self.at), self.differences)
+        let positioned = self.positioned;
+        format!("{{\"positioned\":{positioned},\"containers\":{containers},\"handled\":{},\"equal\":{},\"items\":{},\"intrinsic\":{},\"at\":{},\"intrinsicPerItem\":{},\"atPerItem\":{},\"refusals\":{{{reasons}}},\"differences\":{:?}}}", self.handled, self.equal, self.items, self.intrinsic, self.at, per(self.intrinsic), per(self.at), self.differences)
     }
 }
 
@@ -217,16 +235,20 @@ impl<'a> Probe<'a> {
         for child in old.boxes.children(fragment.box_id) {
             let node = old.boxes.get(child).ok_or(Refusal::Missing)?;
             let s = old.boxes.style_by_id(node.style_id);
-            if is_oof(s) {
-                return Err(Refusal::Positioned);
-            }
             self.children.push(Child {
                 id: child,
                 node,
                 style: s,
             });
         }
-        self.children.sort_by_key(|c| c.style.order);
+        self.children.sort_by_key(|c| {
+            if is_oof(c.style) {
+                (true, 0)
+            } else {
+                (false, c.style.order)
+            }
+        });
+        let in_flow = self.children.partition_point(|c| !is_oof(c.style));
         let rect = old.exact_rect(id).ok_or(Refusal::Missing)?;
         let p = fragment.padding(old.fragments);
         let b = fragment.border(old.fragments);
@@ -267,6 +289,7 @@ impl<'a> Probe<'a> {
         let report = &mut self.report;
         report.handled += 1;
         report.items += self.children.len();
+        report.positioned += self.children.len() - in_flow;
         report.intrinsic += answers.intrinsic;
         report.at += answers.at;
         let expected = [
@@ -281,6 +304,35 @@ impl<'a> Probe<'a> {
             report.difference(id, || {
                 format!("height/first/last {got:?} expected {expected:?}")
             });
+        }
+        // Final fragments store inset-adjusted rects, not static positions. Ask the old
+        // solver again with the finished container dimensions before comparing those rects.
+        let physical = PhysicalSize {
+            width: rect.width,
+            height: rect.height,
+        };
+        let origin = [container.origin.0, container.origin.1];
+        for (child, actual) in self.children[in_flow..]
+            .iter()
+            .zip(&self.scratch.positioned)
+        {
+            let expected = oof_static_position(
+                answers.ctx,
+                child.id,
+                &answers.cfg,
+                (rect.height - edges).max(0.0),
+                origin,
+                physical,
+            );
+            if static_bits(*actual) != static_bits(expected) {
+                equal = false;
+                report.difference(id, || {
+                    format!(
+                        "static {} {actual:?} expected {expected:?}",
+                        child.id.index()
+                    )
+                });
+            }
         }
         let mut placed = old.fragments.children(id).filter_map(|fid| {
             let child = old.fragments.get(fid)?;
@@ -303,7 +355,10 @@ impl<'a> Probe<'a> {
                 });
             }
         }
-        if placed.next().is_some() || self.children.len() != self.scratch.rects.len() {
+        if placed.next().is_some()
+            || in_flow != self.scratch.rects.len()
+            || self.children.len() - in_flow != self.scratch.positioned.len()
+        {
             equal = false;
             report.difference(id, || "item count differs".into());
         }

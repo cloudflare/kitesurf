@@ -1335,7 +1335,7 @@ pub(crate) mod helpers {
         for line in lines.iter_mut() { line.origin = cursor; cursor += line.cross + gap + extra; }
     }
 
-    pub(super) fn justify(rule: (AlignValue, bool), free: f32, count: usize, ctx: AxisCtx) -> (f32, f32) {
+    pub(crate) fn justify(rule: (AlignValue, bool), free: f32, count: usize, ctx: AxisCtx) -> (f32, f32) {
         let align = rule.0;
         match align {
             _ if free < 0.0 && is_safe_without_room(rule) => (side_offset(AlignSide::Start, ctx.reverse, free), 0.0),
@@ -1414,7 +1414,7 @@ pub(crate) mod helpers {
         measure_space(cfg.space, cfg.content_inline.max(0.0), cfg.content_inline.max(0.0))
     }
 
-    pub(super) fn child_space(cfg: &Cfg<'_>, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
+    pub(crate) fn child_space(cfg: &Cfg<'_>, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
         let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let (inline, block) = (inline.max(0.0), block.max(0.0));
         ConstraintSpace {
@@ -1457,7 +1457,7 @@ pub(crate) mod helpers {
         let size = ctx.probe(child, cs).size;
         if cs.writing_mode.is_vertical() { size.width } else { size.height }
     }
-    pub(super) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin: [f32; 2], container: PhysicalSize) -> OofStaticPosition {
+    pub(crate) fn oof_static_position(ctx: &mut Ctx<'_>, child: BoxId, cfg: &Cfg<'_>, content_block: f32, origin: [f32; 2], container: PhysicalSize) -> OofStaticPosition {
         let style = cfg.style;
         let measure = measure_space_cfg(cfg);
         let Some(node) = ctx.boxes.get(child) else { return OofStaticPosition::default() };
@@ -1574,7 +1574,7 @@ pub(crate) mod helpers {
     pub(super) fn clamp_border(value: f32, min: Option<f32>, max: Option<f32>, floor: f32) -> f32 {
         let min = min.unwrap_or(floor).max(floor); value.max(min).min(max.unwrap_or(f32::INFINITY).max(min))
     }
-    pub(super) fn logical_f32(values: E4, mode: WritingMode, dir: Direction) -> E4 {
+    pub(crate) fn logical_f32(values: E4, mode: WritingMode, dir: Direction) -> E4 {
         let e = PhysicalEdges { top: values[0], right: values[1], bottom: values[2], left: values[3] }.to_logical(mode, dir);
         [e.inline_start, e.inline_end, e.block_start, e.block_end]
     }

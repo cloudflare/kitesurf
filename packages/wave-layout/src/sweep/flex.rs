@@ -4,11 +4,12 @@
 
 //! Flex geometry in order-modified document order. Only the caller knows what an item contains.
 
+use crate::context::OofStaticPosition;
 use crate::fc::flex::helpers::{
-    align_lines, align_offset, aligns_by_baseline, aligns_safely, assign_column_offsets,
-    box_border_size, build_lines, clamp_size, effective_align, flex_line, is_oof, logical_margins,
-    line_extent, line_hyp_extent, margin_sum, relative_offset, resolve_box, resolve_len,
-    stretched_row_cross, AxisCtx,
+    justify, logical_f32, align_lines, align_offset, aligns_by_baseline, aligns_safely,
+    assign_column_offsets, box_border_size, build_lines, clamp_size, effective_align, flex_line,
+    is_oof, logical_margins, line_extent, line_hyp_extent, margin_sum, relative_offset,
+    resolve_box, resolve_len, stretched_row_cross, AxisCtx,
 };
 use crate::fc::flex::{Item, Line, EPS};
 use crate::geometry::{Direction, PhysicalRect};
@@ -53,7 +54,6 @@ pub(super) trait ItemSizes {
 pub(super) enum Refusal {
     Direction,
     Sticky,
-    Positioned,
     Percentage,
     Ratio,
     Keyword,
@@ -76,6 +76,7 @@ pub(super) struct Scratch {
     lines: Vec<Line>,
     measured: Vec<Option<ItemSize>>,
     pub rects: Vec<PhysicalRect>,
+    pub positioned: Vec<OofStaticPosition>,
 }
 
 fn check_style(style: &BoxStyle) -> Result<(), Refusal> {
@@ -258,7 +259,12 @@ impl Container<'_> {
     fn check(&self, s: &BoxStyle) -> Result<(), Refusal> {
         check_style(s)?;
         if is_oof(s) {
-            return Err(Refusal::Positioned);
+            // The static height uses the parent's percentage basis, not the flex height.
+            return if s.height.has_percentage() {
+                Err(Refusal::Percentage)
+            } else {
+                Ok(())
+            };
         }
         if self.block.is_none()
             && ((!self.row() && s.flex_basis.has_percentage())
@@ -296,9 +302,81 @@ impl Container<'_> {
         Some((border - self.edges).max(0.0))
     }
 
+    fn static_position(
+        &self,
+        i: usize,
+        block: f32,
+        sizes: &mut impl ItemSizes,
+    ) -> OofStaticPosition {
+        let s = sizes.style(i);
+        let (mode, dir) = (self.style.writing_mode, self.style.direction);
+        let edges = logical_f32(
+            std::array::from_fn(|k| {
+                s.padding[k].resolve(self.inline).max(0.0) + s.border[k].max(0.0)
+            }),
+            mode,
+            dir,
+        );
+        let [left, right, top, bottom] = logical_margins(
+            s.margin.map(|m| resolve_len(m, Some(self.inline))),
+            mode,
+            dir,
+        )
+        .map(|v| v.unwrap_or(0.0));
+        let pb = edges[0] + edges[1];
+        let height_edges = edges[2] + edges[3];
+        let height = resolve_box(s.height, None, height_edges, s.box_sizing);
+        let inline =
+            resolve_box(s.width, Some(self.inline), pb, s.box_sizing).unwrap_or_else(|| {
+                let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
+                max.max(min)
+                    .max(0.0)
+                    .min((self.inline - pb - left - right).max(0.0))
+            });
+        let width = inline + pb;
+        let height = height.map_or_else(|| sizes.at(i, inline, None).block, |v| v + height_edges);
+        let own = sizes.style(i);
+        let align = effective_align(own.align_self, self.style.align_items);
+        let (main, cross) = self.axes(
+            self.inline - (width + left + right),
+            block - (height + top + bottom),
+        );
+        let cross_axis = self.cross_axis();
+        let rule = self.style.justify_content;
+        let (start, _) = justify(
+            (rule, self.style.justify_content_safe()),
+            main,
+            1,
+            AxisCtx {
+                is_inline: self.row(),
+                ..cross_axis
+            },
+        );
+        let offset = align_offset(
+            (align, aligns_safely(own, self.style)),
+            cross,
+            0.0,
+            0.0,
+            0.0,
+            false,
+            cross_axis,
+        );
+        let (x, y) = self.axes(start, offset);
+        let (horizontal, vertical) = self.axes(rule, align);
+        OofStaticPosition {
+            x: self.origin.0 + x,
+            y: self.origin.1 + y,
+            x_center: (horizontal == AlignValue::Center)
+                .then_some(self.origin.0 + self.inline * 0.5),
+            y_center: (vertical == AlignValue::Center).then_some(self.origin.1 + block * 0.5),
+            ..OofStaticPosition::default()
+        }
+    }
+
+    /// In-flow items in flex order, followed by positioned children in tree order.
     pub fn layout(
         &self,
-        count: usize,
+        total: usize,
         sizes: &mut impl ItemSizes,
         scratch: &mut Scratch,
     ) -> Result<ItemSize, Refusal> {
@@ -327,15 +405,24 @@ impl Container<'_> {
         {
             return Err(Refusal::Percentage);
         }
-        for i in 0..count {
-            self.check(sizes.style(i))?;
+        let mut count = total;
+        for i in 0..total {
+            let s = sizes.style(i);
+            self.check(s)?;
+            if is_oof(s) {
+                count = count.min(i);
+            } else if i >= count {
+                return Err(Refusal::Missing);
+            }
         }
         let Scratch {
             items,
             lines,
             measured,
             rects,
+            positioned,
         } = scratch;
+        positioned.clear();
         items.clear();
         lines.clear();
         measured.clear();
@@ -471,6 +558,9 @@ impl Container<'_> {
                     result.last = Some(base);
                 }
             }
+        }
+        for i in count..total {
+            positioned.push(self.static_position(i, block, sizes));
         }
         result.first = result.first.or(fallback);
         Ok(result)
