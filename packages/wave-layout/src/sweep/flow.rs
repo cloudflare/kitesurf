@@ -115,7 +115,9 @@ pub(super) fn resolve(style: &BoxStyle, basis: f32, height_basis: Option<f32>) -
         }
         None => {
             let available = (basis - start_or_zero - end_or_zero - edges_x).max(0.0);
-            (available.max(min).min(max).max(0.0), start_or_zero)
+            let width = available.max(min).min(max).max(0.0);
+            let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
+            (width, used_start_margin(start, end, free.max(0.0)))
         }
     };
     let min_height = bound(style.min_height, height_basis, edges_y, sizing).unwrap_or(0.0);

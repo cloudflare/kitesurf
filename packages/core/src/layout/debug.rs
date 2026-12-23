@@ -440,7 +440,9 @@ impl DomHandle {
     pub fn debug_sweep_run(&self, sweep: &mut SweepHandle, step: f32, stops: u32) {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
-        sweep.0.run(&doc.dom, &mut doc.text, step, stops);
+        sweep
+            .0
+            .run(&doc.layout, &doc.dom, &mut doc.text, step, stops);
     }
 
     /// Compare the table kernel of `wave_layout::sweep` with the layout of the page.

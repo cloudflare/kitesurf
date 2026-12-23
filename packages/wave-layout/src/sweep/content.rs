@@ -80,6 +80,10 @@ impl Sweep<'_, '_> {
             self.text_lines(index, &run, is_all);
             return;
         };
+        if self.depth != 0 {
+            self.refusal = Some(why);
+            return;
+        }
         let old = if is_all {
             self.islands.block(container, why)
         } else {
@@ -146,20 +150,25 @@ impl Sweep<'_, '_> {
             let Some(style) = self.styles.of(el) else {
                 continue;
             };
-            let Some((block, container)) = self.containing_block(style) else {
-                continue;
-            };
-            let old = self.islands.positioned(node, container, Reason::Positioned);
-            self.push_island_at(block, node, &old);
-            self.records.positioned.push(PositionedRecord {
-                node,
-                block,
-                paragraph,
-                // The line breaker has to say which line and where along it.
-                line: 0,
-                offset: 0.0,
-            });
+            self.position_box(node, style, paragraph);
         }
+    }
+
+    pub(super) fn position_box(&mut self, node: NodeId, style: u32, paragraph: u32) {
+        let Some((block, container)) = self.containing_block(style) else {
+            return;
+        };
+        if self.depth == 0 {
+            let old = self.islands.positioned(node, container, Reason::Positioned);
+            self.outer(block, node, &old);
+        }
+        self.records.positioned.push(PositionedRecord {
+            node,
+            block,
+            paragraph,
+            line: 0,
+            offset: 0.0,
+        });
     }
 
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
@@ -208,6 +217,11 @@ impl Sweep<'_, '_> {
             &self.nodes,
             width,
         );
+        // A shrink-to-fit float can wrap differently at the reconstructed content width.
+        if self.depth != 0 && lines.count > 1 && entry.role == Role::Float {
+            self.refusal = Some(Reason::Lines);
+            return;
+        }
         if lines.height <= 0.0 {
             return;
         }
@@ -331,6 +345,7 @@ impl Sweep<'_, '_> {
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
         run.obstacle = run.obstacle.or(self.inline_obstacle(root, style));
         if !looks_inside(self.styles, style) {
+            self.inline_block(root, style);
             run.joins = true;
             return;
         }
@@ -348,6 +363,9 @@ impl Sweep<'_, '_> {
                     Role::Inline => {
                         goes_inside = looks_inside(self.styles, style);
                         run.obstacle = run.obstacle.or(self.inline_obstacle(node, style));
+                        if !goes_inside {
+                            self.inline_block(node, style);
+                        }
                         run.joins |= !goes_inside;
                     }
                     Role::Float => run.has_float = true,
@@ -385,6 +403,10 @@ impl Sweep<'_, '_> {
     /// Leave the rest of a block to the old engine.
     pub(super) fn cut(&mut self, index: usize) {
         let node = self.state.frames[index].node;
+        if self.depth != 0 {
+            self.refusal = Some(Reason::Cut);
+            return;
+        }
         let old = self.islands.block(node, Reason::Cut);
         let frame = &mut self.state.frames[index];
         frame.next = None;
@@ -411,12 +433,16 @@ impl Sweep<'_, '_> {
     }
 
     pub(super) fn float(&mut self, index: usize, node: NodeId) {
+        if self.depth != 0 {
+            self.refusal = Some(Reason::Float);
+            return;
+        }
         let old = self.islands.block(node, Reason::Float);
         let frame = &self.state.frames[index];
         let bottom = old.rect.y + old.rect.height + old.margin_bottom - frame.used.edge_top;
         let bottom = frame.bfc_top + bottom;
         self.note_float(index, bottom);
-        self.push_island(index, node, &old);
+        self.outer(self.state.frames[index].record, node, &old);
     }
 
     fn push_island(&mut self, index: usize, node: NodeId, old: &Island) -> u32 {
@@ -424,7 +450,7 @@ impl Sweep<'_, '_> {
         self.push_island_at(parent, node, old)
     }
 
-    fn push_island_at(&mut self, parent: u32, node: NodeId, old: &Island) -> u32 {
+    pub(super) fn push_island_at(&mut self, parent: u32, node: NodeId, old: &Island) -> u32 {
         let end = self.records.blocks.len() + 1;
         self.records.blocks.push(BlockRecord {
             node,
@@ -447,6 +473,10 @@ impl Sweep<'_, '_> {
 
     /// A block in flow that the old engine lays out. Its place still comes from the sweep.
     pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
+        if self.depth != 0 {
+            self.refusal = Some(Reason::Block);
+            return;
+        }
         let old = self.islands.block(node, Reason::Block);
         let record = self.push_island(index, node, &old);
         let entry = self.styles.get(style);

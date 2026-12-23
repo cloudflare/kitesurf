@@ -127,6 +127,15 @@ impl<T> Chunks<T> {
             .get_mut(index % Self::PER_CHUNK)
     }
 
+    pub(super) fn truncate(&mut self, len: u32) {
+        let len = len as usize;
+        self.chunks.truncate(len.div_ceil(Self::PER_CHUNK));
+        if let Some(last) = self.chunks.last_mut() {
+            last.truncate((len - 1) % Self::PER_CHUNK + 1);
+        }
+        self.len = len;
+    }
+
     pub(super) fn len(&self) -> u32 {
         self.len as u32
     }

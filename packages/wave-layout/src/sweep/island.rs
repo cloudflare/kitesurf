@@ -119,7 +119,8 @@ impl OldLayout<'_> {
 
 /// Where islands come from. The list is in the order in which the sweep asks for them.
 pub(super) struct Islands<'a> {
-    old: Option<OldLayout<'a>>,
+    pub(super) layout: OldLayout<'a>,
+    recording: bool,
     /// The first child of each block that was not yet looked at for anonymous blocks.
     next_run: FxHashMap<NodeId, Option<FragmentId>>,
     list: Vec<Island>,
@@ -132,7 +133,8 @@ pub(super) struct Islands<'a> {
 impl<'a> Islands<'a> {
     pub(super) fn record(old: OldLayout<'a>) -> Self {
         Self {
-            old: Some(old),
+            layout: old,
+            recording: true,
             next_run: FxHashMap::default(),
             list: Vec::new(),
             used: 0,
@@ -141,9 +143,10 @@ impl<'a> Islands<'a> {
         }
     }
 
-    pub(super) fn replay(list: Vec<Island>, used: usize) -> Self {
+    pub(super) fn replay(layout: OldLayout<'a>, list: Vec<Island>, used: usize) -> Self {
         Self {
-            old: None,
+            layout,
+            recording: false,
             next_run: FxHashMap::default(),
             list,
             used,
@@ -158,7 +161,7 @@ impl<'a> Islands<'a> {
 
     pub(super) fn block(&mut self, node: NodeId, why: Reason) -> Island {
         self.next(why, |islands| {
-            let old = islands.old?;
+            let old = islands.layout;
             old.island(old.fragment_of(node)?)
         })
     }
@@ -166,7 +169,7 @@ impl<'a> Islands<'a> {
     /// An out-of-flow box, with its rect relative to the border box of `container`.
     pub(super) fn positioned(&mut self, node: NodeId, container: NodeId, why: Reason) -> Island {
         self.next(why, |islands| {
-            let old = islands.old?;
+            let old = islands.layout;
             let id = old.fragment_of(node)?;
             let mut island = old.island(id)?;
             let container = old.fragment_of(container).unwrap_or(id);
@@ -180,7 +183,7 @@ impl<'a> Islands<'a> {
     /// The anonymous block in `container` whose first child is `first`, or generated without one.
     pub(super) fn run(&mut self, container: NodeId, first: Option<NodeId>, why: Reason) -> Island {
         self.next(why, |islands| {
-            let old = islands.old?;
+            let old = islands.layout;
             let next = islands.next_run.entry(container).or_insert_with(|| {
                 let parent = old.fragments.get(old.fragment_of(container)?)?;
                 parent.first_child
@@ -202,7 +205,7 @@ impl<'a> Islands<'a> {
 
     fn next(&mut self, why: Reason, find: impl FnOnce(&mut Self) -> Option<Island>) -> Island {
         self.counts[why as usize] += 1;
-        if self.old.is_some() {
+        if self.recording {
             let found = find(self);
             self.missing += u32::from(found.is_none());
             self.list.push(found.unwrap_or_default());

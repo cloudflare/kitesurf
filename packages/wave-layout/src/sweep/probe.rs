@@ -64,6 +64,7 @@ impl SweepProbe {
             let _ = write!(report, ",\"{name}\":{}", islands.counts[reason as usize]);
         }
         compare(doc, old, &records, &mut report);
+        report.push_str(&records.stats.json());
         report.push_str(&finder.stats_json());
         report.push('}');
         Self {
@@ -79,12 +80,23 @@ impl SweepProbe {
         &self.report
     }
 
-    /// Sweep again without the old layout. It stops below every `step` pixels and goes on with
-    /// nothing but the state of the stop.
-    pub fn run(&mut self, doc: &Document, text: &mut TextContext, step: f32, stops: u32) {
+    /// Replay outer islands and answer nested questions live, stopping every `step` pixels.
+    pub fn run(
+        &mut self,
+        engine: &LayoutEngine,
+        doc: &Document,
+        text: &mut TextContext,
+        step: f32,
+        stops: u32,
+    ) {
         self.records = Records::default();
         (self.stops, self.state_bytes) = (0, 0);
-        let mut islands = Islands::replay(std::mem::take(&mut self.islands), 0);
+        let old = OldLayout {
+            boxes: &engine.boxes,
+            fragments: &engine.fragments,
+            backup: &engine.round_backup,
+        };
+        let mut islands = Islands::replay(old, std::mem::take(&mut self.islands), 0);
         let (mut styles, mut state) = (Styles::new(doc), State::default());
         let mut finder = LineFinder::new(text);
         let mut bottom = step;

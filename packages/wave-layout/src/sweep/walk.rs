@@ -5,6 +5,9 @@
 //! The walk itself. A block gets its place as soon as its top margin is final, which is at its
 //! first line or edge, and its height when its last child is done.
 
+#[path = "nested.rs"]
+mod nested;
+
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
@@ -13,7 +16,6 @@ use super::flow::{
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
-use crate::fc::inline::LineFinder;
 use super::record::{
     BlockRecord, Chunks, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED,
     RECORD_THROUGH,
@@ -22,6 +24,8 @@ use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
     STYLE_SCROLLS,
 };
+
+use crate::fc::inline::LineFinder;
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
 #[derive(Debug, Default)]
@@ -43,6 +47,7 @@ pub(super) struct Records {
     pub(super) blocks: Chunks<BlockRecord>,
     pub(super) paragraphs: Chunks<ParagraphRecord>,
     pub(super) positioned: Vec<PositionedRecord>,
+    pub(super) stats: nested::Stats,
 }
 
 /// The top edge of a child that is about to get its place.
@@ -67,6 +72,9 @@ pub(super) struct Sweep<'a, 'r> {
     /// The nodes of the lines at hand.
     pub(super) nodes: Vec<NodeId>,
     pub(super) state: &'r mut State,
+    pub(super) depth: usize,
+    pub(super) refusal: Option<Reason>,
+    pool: Vec<Vec<Frame>>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -91,6 +99,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             islands,
             records,
             nodes: Vec::new(),
+            depth: 0,
+            refusal: None,
+            pool: Vec::new(),
             state,
         }
     }
@@ -181,6 +192,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
                 self.island(top, node, style);
             }
+            (Role::OutOfFlow, Some(style)) => self.position_box(node, style, NO_RECORD),
             (Role::Float, _) => {
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
                 self.float(top, node);
@@ -222,6 +234,29 @@ impl<'a, 'r> Sweep<'a, 'r> {
             });
         let used = resolve(&entry.style, basis.max(0.0), height_basis);
         let is_bfc = is_root || self.is_bfc(node, entry.flags);
+        let clears = entry.flags & STYLE_CLEARS != 0;
+        let is_beside_float = (is_bfc || clears) && self.has_floats();
+        let parent = parent.map_or(NO_RECORD, |parent| parent.record);
+        let index = self.build_frame(node, style_id, used, parent, is_bfc);
+        if is_beside_float {
+            self.take_place(index);
+        }
+        if !self.state.frames[index].has(FRAME_TOP_OPEN) {
+            self.settle(index, None);
+        }
+        self.start_generated(index);
+    }
+
+    fn build_frame(
+        &mut self,
+        node: NodeId,
+        style_id: u32,
+        used: super::flow::Used,
+        record_parent: u32,
+        is_bfc: bool,
+    ) -> usize {
+        let entry = self.styles.get(style_id);
+        let parent = self.state.frames.last();
         let mut flags = 0;
         if is_bfc {
             flags |= FRAME_BFC;
@@ -249,12 +284,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             }
         }
         let left = parent.map_or(0.0, |parent| parent.used.edge_left);
-        let hash = entry.hash ^ u64::from(basis.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let clears = entry.flags & STYLE_CLEARS != 0;
-        let is_beside_float = (is_bfc || clears) && self.has_floats();
+        let hash = entry.hash ^ u64::from(used.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let record = self.records.blocks.push(BlockRecord {
             node,
-            parent: parent.map_or(NO_RECORD, |parent| parent.record),
+            parent: record_parent,
             end: 0,
             flags: 0,
             x: left + used.margin_left + used.shift.0,
@@ -293,14 +326,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             old_height: None,
             flags,
         });
-        let index = depth as usize;
-        if is_beside_float {
-            self.take_place(index);
-        }
-        if flags & FRAME_TOP_OPEN == 0 {
-            self.settle(index, None);
-        }
-        self.start_generated(index);
+        depth as usize
     }
 
     /// Lines that start with generated text have no first node.
@@ -457,6 +483,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
             return 0.0;
         };
         let edge_top = parent.used.edge_top;
+        if self.depth != 0 {
+            self.refusal = Some(Reason::Marker);
+            return 0.0;
+        }
         let old = self.islands.block(node, Reason::Marker);
         (old.rect.y - edge_top - placed).max(0.0)
     }
