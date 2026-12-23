@@ -963,6 +963,22 @@ function buildWindow(document: DocumentImpl) {
   };
 
   class Window {}
+  // WebIDL places the WindowProperties named properties object behind Window.prototype.
+  // https://webidl.spec.whatwg.org/#named-properties-object
+  const windowProperties: object = Object.create(Object.getPrototypeOf(Window.prototype));
+  Object.defineProperty(windowProperties, Symbol.toStringTag, {
+    value: "WindowProperties",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.setPrototypeOf(Window.prototype, windowProperties);
+  Object.defineProperty(Window.prototype, Symbol.toStringTag, {
+    value: "Window",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
   Object.setPrototypeOf(windowLiteral, Window.prototype);
   // defineProperties below adds the [LegacyUnforgeable] accessors the
   // literal leaves out, and page code or the Proxy traps may write any key.
