@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 use std::mem::size_of;
 
-use wave_dom::Document;
+use wave_dom::{Document, NodeId};
 use wave_text::font_choice::fnv1a;
 use wave_text::TextContext;
 
@@ -19,7 +19,7 @@ use super::walk::{Records, State, Sweep};
 use crate::box_tree::BoxKind;
 use crate::fc::inline::LineFinder;
 use crate::geometry::PhysicalRect;
-use crate::{BoxId, LayoutEngine};
+use crate::{BoxId, FragmentId, LayoutEngine};
 
 const MAX_LISTED: usize = 12;
 
@@ -197,6 +197,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
     let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
     let mut listed = Vec::new();
+    let mut hidden = Vec::new();
     for (index, block) in records.blocks.live() {
         origins.resize(index as usize, Origin::default());
         let parent = origins.get(block.parent as usize).copied();
@@ -217,6 +218,7 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
         if block.flags & RECORD_ISLAND != 0 {
             others += 1;
             others_rounded += u32::from(is_same);
+            hidden.push(hidden_below(doc, old, id, block.node));
         } else {
             own += 1;
             own_exact += u32::from(bits(block.rect()) == bits(exact));
@@ -254,6 +256,9 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
             ));
         }
     }
+    hidden.sort_unstable_by(|a, b| b.cmp(a));
+    hidden.truncate(MAX_LISTED);
+    let _ = write!(report, ",\"hidden\":{hidden:?}");
     let total = records.blocks.len();
     let dead = total as usize - records.blocks.live().count();
     let _ = write!(report, ",\"dead\":{dead},\"records\":{total}");
@@ -270,6 +275,29 @@ fn compare(doc: &Document, old: OldLayout<'_>, records: &Records, report: &mut S
          \"oldBoxes\":{},\"differences\":{listed:?}",
         old.boxes.len(),
     );
+}
+
+/// How many blocks the old engine still lays out in a box, and what kind of box it is.
+fn hidden_below(
+    doc: &Document,
+    old: OldLayout<'_>,
+    id: FragmentId,
+    node: NodeId,
+) -> (usize, String) {
+    let Some(root) = old.fragments.get(id).map(|fragment| fragment.box_id) else {
+        return (0, String::new());
+    };
+    let (mut blocks, mut stack) = (0, vec![root]);
+    while let Some(id) = stack.pop() {
+        blocks += usize::from(old.boxes.get(id).is_some_and(|b| b.kind == BoxKind::Block));
+        stack.extend(old.boxes.children(id));
+    }
+    let name = doc.element(node).map(|el| el.local_name.to_string());
+    let style = old.boxes.style(root);
+    let style = style.map(|s| (s.display, s.position, s.float, s.direction));
+    let kind = old.boxes.get(root).map(|b| b.kind);
+    let name = name.unwrap_or_default();
+    (blocks, format!("{name} {} {kind:?} {style:?}", node.raw()))
 }
 
 fn show(rect: PhysicalRect) -> String {
