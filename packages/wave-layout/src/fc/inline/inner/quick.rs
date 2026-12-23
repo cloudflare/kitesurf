@@ -419,7 +419,12 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.line_break == LineBreakStrictnessMode::Anywhere {
         return fail(fails, 8);
     }
-    if style.font_variant_caps() != FontVariantCapsMode::Normal {
+    if !matches!(
+        style.font_variant_caps(),
+        FontVariantCapsMode::Normal
+            | FontVariantCapsMode::SmallCaps
+            | FontVariantCapsMode::AllSmallCaps
+    ) {
         return fail(fails, 9);
     }
     if style.uses_central_baseline() {
@@ -483,7 +488,12 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
     );
     shape_key = wave_text::font_choice::fnv1a(
         shape_key,
-        [style.font_kerning as u8, style.font_ligatures as u8].into_iter(),
+        [
+            style.font_kerning as u8,
+            style.font_ligatures as u8,
+            style.font_variant_caps() as u8,
+        ]
+        .into_iter(),
     );
     for (tag, value) in style.font_feature_settings() {
         shape_key = wave_text::font_choice::fnv1a(
