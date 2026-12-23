@@ -25,33 +25,33 @@ use style::values::computed::{BorderSideWidth, BorderStyle as StyloBorderStyle, 
 use wave_dom::{Document, NodeId};
 
 mod columns;
-use columns::Columns;
+pub(crate) use columns::Columns;
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const MAX_SPAN: usize = 1000;
 const MAX_COLUMNS: usize = 1024;
 const MAX_SEGMENTS: usize = 100_000;
 #[derive(Clone, Copy, Debug)]
-struct Cell {
-    box_id: BoxId,
-    row: usize,
-    col: usize,
-    row_span: usize,
-    col_span: usize,
+pub(crate) struct Cell {
+    pub(crate) box_id: BoxId,
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+    pub(crate) row_span: usize,
+    pub(crate) col_span: usize,
 }
 #[derive(Default)]
-struct Structure {
-    rows: Vec<(Option<BoxId>, Option<BoxId>)>,
-    cells: Vec<Cell>,
-    top_caps: Vec<BoxId>,
-    bottom_caps: Vec<BoxId>,
-    cols: usize,
-    col_specs: Vec<(usize, BoxId)>,
-    col_ids: Vec<Option<BoxId>>,
-    col_groups: Vec<(usize, usize, BoxId)>,
-    collapsed_rows: Vec<bool>,
-    collapsed_cols: Vec<bool>,
-    empty_groups: Vec<(usize, BoxId)>,
+pub(crate) struct Structure {
+    pub(crate) rows: Vec<(Option<BoxId>, Option<BoxId>)>,
+    pub(crate) cells: Vec<Cell>,
+    pub(crate) top_caps: Vec<BoxId>,
+    pub(crate) bottom_caps: Vec<BoxId>,
+    pub(crate) cols: usize,
+    pub(crate) col_specs: Vec<(usize, BoxId)>,
+    pub(crate) col_ids: Vec<Option<BoxId>>,
+    pub(crate) col_groups: Vec<(usize, usize, BoxId)>,
+    pub(crate) collapsed_rows: Vec<bool>,
+    pub(crate) collapsed_cols: Vec<bool>,
+    pub(crate) empty_groups: Vec<(usize, BoxId)>,
 }
 #[derive(Default)]
 struct OccGrid {
@@ -110,7 +110,7 @@ impl OccGrid {
     }
 }
 #[derive(Default)]
-struct Collapsed {
+pub(crate) struct Collapsed {
     h: Vec<f32>,
     v: Vec<f32>,
     rows: usize,
@@ -395,14 +395,14 @@ impl Collapsed {
         [h(r0) * 0.5, v(c1) * 0.5, h(r1) * 0.5, v(c0) * 0.5]
     }
 }
-struct CellPlan {
-    cell: Cell,
-    natural: f32,
-    padding: E4,
-    border: E4,
-    width: f32,
-    force_content: bool,
-    frag: Option<FragmentId>,
+pub(crate) struct CellPlan {
+    pub(crate) cell: Cell,
+    pub(crate) natural: f32,
+    pub(crate) padding: E4,
+    pub(crate) border: E4,
+    pub(crate) width: f32,
+    pub(crate) force_content: bool,
+    pub(crate) frag: Option<FragmentId>,
 }
 #[derive(Clone, Copy)]
 struct CapPlan {
@@ -416,15 +416,15 @@ struct CapPlan {
     offset: (f32, f32),
     frag: Option<FragmentId>,
 }
-struct Run<'a, 'b, 'c> {
-    ctx: &'a mut Ctx<'b>,
-    boxes: &'b BoxTree,
-    space: &'c ConstraintSpace,
-    table_mode: WritingMode,
-    table_dir: Direction,
+pub(crate) struct Run<'a, 'b, 'c> {
+    pub(crate) ctx: &'a mut Ctx<'b>,
+    pub(crate) boxes: &'b BoxTree,
+    pub(crate) space: &'c ConstraintSpace,
+    pub(crate) table_mode: WritingMode,
+    pub(crate) table_dir: Direction,
     /// What percentage paddings of the captions, and then of the cells, refer to.
-    percent_basis: f32,
-    exclusions: ExclusionSpace,
+    pub(crate) percent_basis: f32,
+    pub(crate) exclusions: ExclusionSpace,
 }
 
 fn logical_slot_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
@@ -519,7 +519,7 @@ fn table_layout_space(
 #[rustfmt::skip]
 impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     fn basis(&self) -> f32 { self.space.pct_inline.unwrap_or(self.space.available.inline).max(0.0) }
-    fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, gap: f32) -> Columns {
+    pub(crate) fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, gap: f32) -> Columns {
         let boxes = self.boxes;
         let vertical = self.table_mode.is_vertical();
         let mut out = Columns::new(st.cols);
@@ -603,7 +603,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         }
         widths
     }
-    fn leaf_space(&self, id: BoxId, width: f32, p: E4, b: E4, force_content: bool) -> ConstraintSpace {
+    pub(crate) fn leaf_space(&self, id: BoxId, width: f32, p: E4, b: E4, force_content: bool) -> ConstraintSpace {
         let inset = p[1] + p[3] + b[1] + b[3];
         let content = (width - inset).max(0.0);
         let mut child = self.space.clone();
@@ -634,7 +634,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             child
         }
     }
-    fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> f32 {
+    pub(crate) fn probe_leaf_height(&mut self, id: BoxId, width: f32, p: E4, b: E4, abs_y: f32, force_content: bool) -> f32 {
         let mut child = self.leaf_space(id, width, p, b, force_content);
         child.abs_block_y = abs_y;
         self.ctx.probe(id, &child).size.height
@@ -770,7 +770,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             cursor += cap.height + cap.margin[2];
         }
     }
-    fn plan_cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan> {
+    pub(crate) fn plan_cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan> {
         let boxes = self.boxes;
         let vertical = self.table_mode.is_vertical();
         let mut laid = Vec::with_capacity(st.cells.len());
@@ -786,7 +786,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     }
     // A percentage counts only against the height specified on the direct parent: the row for a
     // cell, the group for a row, the table for a group.
-    fn row_offsets(&self, st: &Structure, table: &BoxStyle, table_block: Option<f32>) -> Vec<(f32, f32)> {
+    pub(crate) fn row_offsets(&self, st: &Structure, table: &BoxStyle, table_block: Option<f32>) -> Vec<(f32, f32)> {
         let boxes = self.boxes;
         let (tw, dir) = (specified_px(table.width), table.direction);
         st.rows.iter().map(|&(rid, gid)| {
@@ -823,11 +823,11 @@ enum FixedColumn {
     Percent { pct: f32, extra: f32 },
 }
 #[rustfmt::skip]
-fn specified_px(value: LengthPctAuto) -> Option<f32> {
+pub(crate) fn specified_px(value: LengthPctAuto) -> Option<f32> {
     match value { LengthPctAuto::Px(px) => Some(px), _ => None }
 }
 #[rustfmt::skip]
-fn relative_offset_dir(style: &BoxStyle, cb_inline: Option<f32>, cb_block: Option<f32>, dir: Direction) -> (f32, f32) {
+pub(crate) fn relative_offset_dir(style: &BoxStyle, cb_inline: Option<f32>, cb_block: Option<f32>, dir: Direction) -> (f32, f32) {
     if style.position != PositionKind::Relative { return (0.0, 0.0); }
     let [top, right, bottom, left] = style.inset;
     let (l, r) = (left.resolve(cb_inline), right.resolve(cb_inline));
@@ -836,7 +836,7 @@ fn relative_offset_dir(style: &BoxStyle, cb_inline: Option<f32>, cb_block: Optio
     (x.unwrap_or(0.0), t.or(b.map(|v| -v)).unwrap_or(0.0))
 }
 #[rustfmt::skip]
-fn width_is_definite(value: LengthPctAuto) -> bool {
+pub(crate) fn width_is_definite(value: LengthPctAuto) -> bool {
     matches!(value, LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. })
 }
 #[rustfmt::skip]
@@ -1116,7 +1116,7 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
     IntrinsicSizes { min_content: min, max_content: max.max(min) }
 }
 #[rustfmt::skip]
-fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
+pub(crate) fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
     let mut current = box_id;
     for _ in 0..8 {
         let Some(parent) = boxes.get(current).and_then(|node| node.parent) else { return false };
@@ -1759,7 +1759,7 @@ fn merge_unused_columns(boxes: &BoxTree, st: &mut Structure) {
 }
 
 #[rustfmt::skip]
-fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId, is_fixed: bool) -> Structure {
+pub(crate) fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: BoxId, is_fixed: bool) -> Structure {
     let mut st = Structure::default();
     let mut ordered = Vec::new();
     let (mut has_head, mut has_foot) = (false, false);
@@ -1919,7 +1919,7 @@ fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize
     st.cells.push(Cell { box_id: id, row, col, row_span: rs, col_span: col_end - col });
 }
 #[rustfmt::skip]
-fn table_edges(style: &BoxStyle, col: Option<&Collapsed>, basis: f32) -> (E4, E4, f32, f32) {
+pub(crate) fn table_edges(style: &BoxStyle, col: Option<&Collapsed>, basis: f32) -> (E4, E4, f32, f32) {
     let (padding, sx, sy) = match style.border_collapse {
         BorderCollapse::Collapse => ([0.0; 4], 0.0, 0.0),
         BorderCollapse::Separate => (padding_edges(style, basis), style.border_spacing.0, style.border_spacing.1),
@@ -1929,19 +1929,19 @@ fn table_edges(style: &BoxStyle, col: Option<&Collapsed>, basis: f32) -> (E4, E4
     (border, padding, sx, sy)
 }
 #[rustfmt::skip]
-fn axis_positions(sizes: &[f32], origin: f32, gap: f32) -> Vec<f32> {
+pub(crate) fn axis_positions(sizes: &[f32], origin: f32, gap: f32) -> Vec<f32> {
     let (mut out, mut cursor) = (Vec::with_capacity(sizes.len()), origin);
     for &size in sizes { out.push(cursor); cursor += size + gap; }
     out
 }
 #[rustfmt::skip]
-fn spanned_size(sizes: &[f32], start: usize, span: usize, gap: f32) -> f32 {
+pub(crate) fn spanned_size(sizes: &[f32], start: usize, span: usize, gap: f32) -> f32 {
     let end = (start + span).min(sizes.len());
     if start >= end { return 0.0; }
     sizes[start..end].iter().sum::<f32>() + gap * (end - start - 1) as f32
 }
 #[rustfmt::skip]
-fn distribute_row_extra(rows: &mut [f32], definite: &[bool], extra: f32) {
+pub(crate) fn distribute_row_extra(rows: &mut [f32], definite: &[bool], extra: f32) {
     if rows.is_empty() || extra <= 1e-4 { return; }
     let any_auto = rows.iter().enumerate().any(|(i, _)| !definite.get(i).copied().unwrap_or(false));
     let eligible = |i: usize| !any_auto || !definite.get(i).copied().unwrap_or(false);
@@ -2427,7 +2427,7 @@ fn copy_cell_subtree(
     new_id
 }
 
-fn relative_offset_table(
+pub(crate) fn relative_offset_table(
     style: &BoxStyle,
     cb_inline: Option<f32>,
     cb_block: Option<f32>,
@@ -2448,7 +2448,7 @@ fn relative_offset_table(
 }
 
 #[rustfmt::skip]
-fn baseline_aligned(va: VerticalAlign) -> bool {
+pub(crate) fn baseline_aligned(va: VerticalAlign) -> bool {
     matches!(va, VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_))
 }
 
@@ -2634,7 +2634,7 @@ fn cell_baseline(
         .unwrap_or_else(|| (natural_height - b.block_end - p.block_end).max(b.block_start + p.block_start))
 }
 #[rustfmt::skip]
-fn cell_block_edges(padding: E4, border: E4, mode: WritingMode, dir: Direction) -> f32 {
+pub(crate) fn cell_block_edges(padding: E4, border: E4, mode: WritingMode, dir: Direction) -> f32 {
     let p = pe(padding).to_logical(mode, dir);
     let b = pe(border).to_logical(mode, dir);
     p.block_start + p.block_end + b.block_start + b.block_end
@@ -2651,17 +2651,17 @@ fn size(width: f32, height: f32) -> PhysicalSize { PhysicalSize { width, height 
 #[rustfmt::skip]
 fn pe([top, right, bottom, left]: E4) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
 #[rustfmt::skip]
-fn edges(values: E4) -> E4 { values.map(|v| v.max(0.0)) }
+pub(crate) fn edges(values: E4) -> E4 { values.map(|v| v.max(0.0)) }
 #[rustfmt::skip]
-fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding.map(|v| v.resolve(basis).max(0.0)) }
+pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding.map(|v| v.resolve(basis).max(0.0)) }
 #[rustfmt::skip]
 fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
 #[rustfmt::skip]
-fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
+pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
     match style.box_sizing { BoxSizing::BorderBox => value.max(inset), BoxSizing::ContentBox => value + inset }
 }
 #[rustfmt::skip]
-fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell: &Cell) -> E4 {
+pub(crate) fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell: &Cell) -> E4 {
     collapsed.map_or_else(|| edges(style.border), |grid| grid.cell_edges(cell))
 }
 #[cfg(test)]

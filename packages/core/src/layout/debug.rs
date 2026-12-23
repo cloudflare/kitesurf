@@ -14,6 +14,7 @@ use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
 use wave_layout::sweep::SweepProbe;
+use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
 
 use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
@@ -431,6 +432,15 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         sweep.0.run(&doc.dom, &mut doc.text, step, stops);
+    }
+
+    /// Compare the table kernel of `wave_layout::sweep` with the layout of the page.
+    #[wasm_bindgen(js_name = "debugTableKernel")]
+    pub fn debug_table_kernel(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        TableProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

@@ -1,0 +1,411 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Runs the table kernel beside the finished layout of a page and compares the two. Read only:
+//! every answer of `ItemSizes` is a trial layout of the old engine that is taken back.
+
+use std::fmt::Write as _;
+
+use rustc_hash::FxHashMap;
+use wave_dom::{Document, NodeId};
+use wave_text::TextContext;
+
+use super::island::OldLayout;
+use super::table::{
+    layout, CellPart, ItemSize, ItemSizes, RowPart, TableInput, TableOut, TableScratch, REFUSALS,
+};
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::context::ConstraintSpace;
+use crate::fc::table::{collect_structure, table_edges, CellPlan, Run, Structure};
+use crate::fc::LayoutCtx;
+use crate::fragment::{FragmentTree, LayoutCache};
+use crate::geometry::PhysicalRect;
+use crate::{BoxId, FragmentId, LayoutEngine};
+
+const MAX_LISTED: usize = 5;
+
+/// The comparison of the table kernel with the old layout of one page.
+pub struct TableProbe {
+    report: String,
+}
+
+fn bits(rect: PhysicalRect) -> [u32; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(|value| (value + 0.0).to_bits())
+}
+
+fn fragments_by_box(fragments: &FragmentTree) -> FxHashMap<BoxId, FragmentId> {
+    let mut out = FxHashMap::default();
+    let mut stack = Vec::new();
+    if let Some(root) = fragments.root() {
+        stack.push(root);
+    }
+    while let Some(id) = stack.pop() {
+        let Some(fragment) = fragments.get(id) else {
+            continue;
+        };
+        out.entry(fragment.box_id).or_insert(id);
+        for child in fragments.children(id) {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+/// What the kernel is asked about one table, with the old engine's answers beside it.
+struct Gathered {
+    table: BoxId,
+    structure: Structure,
+    content_inline: f32,
+    cells: Vec<CellPart>,
+    rows: Vec<RowPart>,
+    items: Vec<BoxId>,
+    old: Vec<PhysicalRect>,
+    old_height: f32,
+    old_baselines: (Option<f32>, Option<f32>),
+    node: Option<NodeId>,
+}
+
+impl TableProbe {
+    /// Run the kernel over every table of a page that `engine` has laid out.
+    pub fn new(engine: &mut LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
+        let tables = gather(&engine.boxes, doc, &engine.fragments, &engine.round_backup);
+        let mut cache = LayoutCache::new();
+        let mut ctx = LayoutCtx::new(
+            Some(doc),
+            &engine.boxes,
+            text,
+            &mut engine.fragments,
+            &mut cache,
+        );
+        ctx.suppress_cache = true;
+        ctx.cache_enabled = false;
+        let report = run_tables(&mut ctx, doc, &tables);
+        Self { report }
+    }
+
+    /// The comparison as JSON.
+    pub fn report(&self) -> &str {
+        &self.report
+    }
+
+    /// The comparison as an owned JSON string.
+    pub fn into_report(self) -> String {
+        self.report
+    }
+}
+
+fn gather(
+    boxes: &BoxTree,
+    doc: &Document,
+    fragments: &FragmentTree,
+    backup: &crate::round_grid::RoundBackup,
+) -> Vec<Gathered> {
+    let old = OldLayout {
+        boxes,
+        fragments,
+        backup,
+    };
+    let by_box = fragments_by_box(fragments);
+    let mut out = Vec::new();
+    for index in 0..boxes.len() as u32 {
+        let Some(table) = BoxId::from_index(index) else {
+            continue;
+        };
+        let Some(node) = boxes.get(table) else {
+            continue;
+        };
+        if node.kind != BoxKind::Table {
+            continue;
+        }
+        let Some(style) = boxes.style(table) else {
+            continue;
+        };
+        let structure = collect_structure(boxes, Some(doc), table, false);
+        let Some(&table_frag) = by_box.get(&table) else {
+            continue;
+        };
+        let Some(table_rect) = old.exact_rect(table_frag) else {
+            continue;
+        };
+        let (border, padding, ..) = table_edges(style, None, 0.0);
+        let bp = border[1] + border[3] + padding[1] + padding[3];
+        let content_inline = (table_rect.width - bp).max(0.0);
+        let mut items: Vec<BoxId> = Vec::new();
+        let mut old_rects: Vec<PhysicalRect> = Vec::new();
+        let mut missing = false;
+        let rect_of = |id: BoxId| -> Option<PhysicalRect> {
+            let frag = *by_box.get(&id)?;
+            let rect = old.exact_rect(frag)?;
+            let (x, y) = old.exact_offset_within(frag, table_frag)?;
+            Some(PhysicalRect {
+                x,
+                y,
+                width: rect.width,
+                height: rect.height,
+            })
+        };
+        let mut cells = Vec::with_capacity(structure.cells.len());
+        for cell in &structure.cells {
+            if boxes.style(cell.box_id).is_none() {
+                missing = true;
+                break;
+            }
+            let Some(rect) = rect_of(cell.box_id) else {
+                missing = true;
+                break;
+            };
+            items.push(cell.box_id);
+            old_rects.push(rect);
+            cells.push(CellPart {
+                item: items.len() - 1,
+                row: cell.row,
+                col: cell.col,
+                row_span: cell.row_span,
+                col_span: cell.col_span,
+            });
+        }
+        let mut rows = Vec::with_capacity(structure.rows.len());
+        let mut groups: FxHashMap<BoxId, usize> = FxHashMap::default();
+        if !missing {
+            for &(rid, gid) in &structure.rows {
+                let Some(rid) = rid.filter(|id| boxes.style(*id).is_some()) else {
+                    missing = true;
+                    break;
+                };
+                let Some(rect) = rect_of(rid) else {
+                    missing = true;
+                    break;
+                };
+                items.push(rid);
+                old_rects.push(rect);
+                let row_item = items.len() - 1;
+                let group = match gid {
+                    Some(gid) if boxes.style(gid).is_some() => {
+                        let next = items.len();
+                        let item = *groups.entry(gid).or_insert(next);
+                        if item == next {
+                            let Some(rect) = rect_of(gid) else {
+                                missing = true;
+                                break;
+                            };
+                            items.push(gid);
+                            old_rects.push(rect);
+                        }
+                        Some(item)
+                    }
+                    _ => None,
+                };
+                rows.push(RowPart {
+                    item: row_item,
+                    group,
+                });
+            }
+        }
+        if missing || items.len() != old_rects.len() {
+            continue;
+        }
+        let old_baselines = fragments
+            .get(table_frag)
+            .map_or((None, None), |f| (f.first_baseline(), f.last_baseline()));
+        out.push(Gathered {
+            table,
+            structure,
+            content_inline,
+            cells,
+            rows,
+            items,
+            old: old_rects,
+            old_height: table_rect.height,
+            old_baselines,
+            node: node.node_id,
+        });
+    }
+    out
+}
+
+/// `ItemSizes` over the old engine: every question is a trial layout that is taken back.
+struct ProbeItems<'a, 'b, 'c, 'd> {
+    run: &'a mut Run<'b, 'c, 'd>,
+    ids: &'a [BoxId],
+    laid: &'a [CellPlan],
+}
+
+impl ItemSizes for ProbeItems<'_, '_, '_, '_> {
+    fn style(&self, item: usize) -> &crate::style_extract::BoxStyle {
+        self.run
+            .boxes
+            .style(self.ids[item])
+            .expect("the probe checked every style")
+    }
+
+    fn intrinsic(&mut self, item: usize) -> (f32, f32) {
+        let id = self.ids[item];
+        let sizes = self.run.ctx.measure_cell(id, self.run.space);
+        (sizes.min_content, sizes.max_content)
+    }
+
+    fn at(&mut self, item: usize, inline: f32, _block: Option<f32>) -> ItemSize {
+        let (id, padding, border, force_content) = {
+            let laid = &self.laid[item];
+            (
+                laid.cell.box_id,
+                laid.padding,
+                laid.border,
+                laid.force_content,
+            )
+        };
+        let mut child = self
+            .run
+            .leaf_space(id, inline, padding, border, force_content);
+        child.abs_block_y = self.run.space.abs_block_y;
+        let probed = self.run.ctx.probe(id, &child);
+        ItemSize {
+            block: probed.size.height,
+            first_baseline: probed.first_baseline,
+            last_baseline: probed.last_baseline,
+        }
+    }
+}
+
+fn run_tables(ctx: &mut LayoutCtx<'_>, doc: &Document, tables: &[Gathered]) -> String {
+    let boxes = ctx.boxes;
+    let quirks = doc.is_quirks_mode();
+    let mut counts = [0u32; REFUSALS.len()];
+    let (mut handled, mut equal, mut items, mut questions) = (0u32, 0u32, 0u32, 0u32);
+    let mut differences: Vec<String> = Vec::new();
+    let mut scratch = TableScratch::default();
+    let mut out = TableOut::default();
+    for table in tables {
+        let Some(style) = boxes.style(table.table) else {
+            continue;
+        };
+        let (_, _, sx, _) = table_edges(style, None, 0.0);
+        let content_width = table.content_inline;
+        let mut space = ConstraintSpace::for_viewport(
+            content_width,
+            0.0,
+            style.writing_mode,
+            style.direction,
+            quirks,
+        );
+        space.available.inline = content_width;
+        space.pct_inline = Some(content_width);
+        space.fixed_inline = Some(content_width);
+        let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
+        let input = TableInput {
+            style,
+            content_inline: content_width,
+            content_block: None,
+            basis,
+            quirks,
+            cols: table.structure.cols,
+            items: table.items.len(),
+            cells: &table.cells,
+            rows: &table.rows,
+            captions: !table.structure.top_caps.is_empty()
+                || !table.structure.bottom_caps.is_empty(),
+            column_specs: !table.structure.col_specs.is_empty(),
+            collapsed_tracks: table.structure.collapsed_rows.iter().any(|&v| v)
+                || table.structure.collapsed_cols.iter().any(|&v| v),
+        };
+        let zeros = vec![0.0f32; table.structure.cols];
+        let result = {
+            let mut run = Run {
+                ctx: &mut *ctx,
+                boxes,
+                space: &space,
+                table_mode: style.writing_mode,
+                table_dir: style.direction,
+                percent_basis: content_width,
+                exclusions: crate::context::ExclusionSpace::new(),
+            };
+            let laid = run.plan_cells(&table.structure, None, &zeros, sx);
+            let mut sizes = ProbeItems {
+                run: &mut run,
+                ids: &table.items,
+                laid: &laid,
+            };
+            layout(&input, &mut sizes, &mut scratch, &mut out)
+        };
+        if let Err(reason) = result {
+            let index = REFUSALS.iter().position(|(r, _)| *r == reason).unwrap_or(0);
+            counts[index] += 1;
+            continue;
+        }
+        handled += 1;
+        items += table.cells.len() as u32;
+        questions += out.questions[0] + out.questions[1];
+        let mut is_same = (out.block_size + 0.0).to_bits() == (table.old_height + 0.0).to_bits();
+        let same_baselines = |own: Option<f32>, old: Option<f32>| match old {
+            None => true,
+            Some(old) => own.is_some_and(|own| (own + 0.0).to_bits() == (old + 0.0).to_bits()),
+        };
+        is_same &= same_baselines(out.first_baseline, table.old_baselines.0);
+        is_same &= same_baselines(out.last_baseline, table.old_baselines.1);
+        let mut worst: Option<String> = None;
+        for (index, old) in table.old.iter().enumerate() {
+            let own = out.rects.get(index).copied().unwrap_or_default();
+            if bits(own) == bits(*old) {
+                continue;
+            }
+            is_same = false;
+            if worst.is_none() {
+                worst = Some(format!(
+                    "table {} item {} ({}): {} instead of {}",
+                    table.table.raw(),
+                    index,
+                    table.node.map_or_else(String::new, |n| format!("{n:?}")),
+                    show(own),
+                    show(*old),
+                ));
+            }
+        }
+        if is_same {
+            equal += 1;
+        } else if differences.len() < MAX_LISTED {
+            differences.push(worst.unwrap_or_else(|| {
+                format!(
+                    "table {}: height {} instead of {}, baselines {:?} instead of {:?}",
+                    table.table.raw(),
+                    out.block_size,
+                    table.old_height,
+                    (out.first_baseline, out.last_baseline),
+                    table.old_baselines,
+                )
+            }));
+        }
+    }
+    let mut report = String::from("{");
+    let _ = write!(
+        report,
+        "\"containers\":{},\"handled\":{handled},\"equal\":{equal},\"items\":{items},\"questions\":{questions}",
+        tables.len(),
+    );
+    let per = if items == 0 {
+        0.0
+    } else {
+        questions as f64 / items as f64
+    };
+    let _ = write!(report, ",\"questionsPerItem\":{per:.2}");
+    report.push_str(",\"refusals\":{");
+    for (index, (_, name)) in REFUSALS.iter().enumerate() {
+        if index > 0 {
+            report.push(',');
+        }
+        let _ = write!(report, "\"{name}\":{}", counts[index]);
+    }
+    report.push_str("},\"differences\":[");
+    for (index, line) in differences.iter().enumerate() {
+        if index > 0 {
+            report.push(',');
+        }
+        let _ = write!(report, "{line:?}");
+    }
+    report.push_str("]}");
+    report
+}
+
+fn show(rect: PhysicalRect) -> String {
+    format!("({} {} {} {})", rect.x, rect.y, rect.width, rect.height)
+}

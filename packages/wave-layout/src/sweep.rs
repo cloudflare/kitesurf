@@ -14,7 +14,10 @@ mod island;
 mod probe;
 mod record;
 mod styles;
+mod table;
+mod table_probe;
 mod walk;
 
 pub use flex_probe::flex_probe;
 pub use probe::SweepProbe;
+pub use table_probe::TableProbe;
