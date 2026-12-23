@@ -37,7 +37,9 @@ use crate::style_extract::{BoxStyle, DisplayMode};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{BlockRecord, ParagraphRecord, RecordList, RECORD_DEAD};
+use crate::sweep::record::{
+    BlockRecord, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD,
+};
 use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
 
@@ -852,7 +854,18 @@ impl<'a> Sweep<'a, '_> {
             return self.text_item(child, parent, used, space);
         }
         let result = (|| {
-            let node = child.node.node_id.ok_or("anonymous")?;
+            let Some(node) = child.node.node_id else {
+                return match child.node.kind {
+                    BoxKind::Block | BoxKind::AnonymousBlock => self.anonymous_item(
+                        child.id,
+                        child.node.style_id,
+                        child.style,
+                        parent,
+                        used,
+                    ),
+                    _ => Err("anonymous".to_string()),
+                };
+            };
             let el = self.doc.element(node).ok_or("text")?;
             let style = self.styles.of(el).ok_or("unstyled")?;
             match child.node.kind {
@@ -980,6 +993,80 @@ impl<'a> Sweep<'a, '_> {
         });
         self.records.stats.handled += 1;
         Some(record)
+    }
+
+    /// An anonymous block item: its text, in the sweep's lines, with the container's inherited
+    /// style and the record of the item's parent node.
+    fn anonymous_item(
+        &mut self,
+        id: BoxId,
+        key: crate::box_tree::StyleId,
+        style: &BoxStyle,
+        parent: u32,
+        used: Used,
+    ) -> Result<u32, String> {
+        let boxes = self.islands.layout.boxes;
+        let (mut first, mut last) = (None, None);
+        for child in boxes.children(id) {
+            let node = boxes.get(child).ok_or("anonymous")?;
+            if node.kind != BoxKind::Text {
+                return Err("anonymous".to_string());
+            }
+            let text = node.node_id.ok_or("anonymous")?;
+            first.get_or_insert(text);
+            last = Some(text);
+        }
+        let container = self.records.blocks.get(parent).ok_or("anonymous")?.node;
+        let base = self
+            .doc
+            .element(container)
+            .and_then(|el| self.styles.of(el))
+            .ok_or("anonymous")?;
+        if self.styles.get(base).flat {
+            return Err("anonymous".to_string());
+        }
+        let style = self.styles.anonymous(base, key, style);
+        let next = last.and_then(|last| self.after(container, last, false));
+        let mark = self.records.mark();
+        let open = self.work.open.len();
+        let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
+        let saved_floats = std::mem::replace(
+            &mut self.state.floats,
+            self.float_pool.pop().unwrap_or_default(),
+        );
+        self.depth += 1;
+        let index = self.build_frame(container, style, used, parent, true);
+        let record = self.state.frames[index].record;
+        self.state.frames[index].flags |= FRAME_PLACED;
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.flags |= RECORD_ANONYMOUS;
+        }
+        let ok = match (first, next) {
+            (Some(first), next) => self.anonymous_lines(index, first, next),
+            (None, _) => true,
+        };
+        let frame = ok.then(|| self.state.frames.pop()).flatten();
+        self.depth -= 1;
+        self.work.open.truncate(open);
+        self.state.frames.clear();
+        self.pool
+            .push(std::mem::replace(&mut self.state.frames, saved));
+        self.state.floats.clear();
+        self.float_pool
+            .push(std::mem::replace(&mut self.state.floats, saved_floats));
+        let Some(frame) = frame else {
+            self.records.rollback(mark);
+            return Err("anonymous".to_string());
+        };
+        let ending = frame.ending(self.doc, 0.0, None);
+        let end = self.records.blocks.len();
+        let root = self.records.blocks.get_mut(record).ok_or("anonymous")?;
+        root.end = end;
+        root.height = ending.height;
+        root.first_baseline = frame.first_baseline;
+        root.last_baseline = frame.last_baseline;
+        root.reach_bottom = frame.reach.1.max(ending.height);
+        Ok(record)
     }
 
     pub(in crate::sweep) fn flow_container(

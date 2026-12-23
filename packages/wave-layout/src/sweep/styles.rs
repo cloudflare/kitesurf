@@ -73,6 +73,8 @@ pub(super) struct Styles<'a> {
     pseudo_roles: FxHashMap<usize, Option<Role>>,
     /// The generated text walker, made on the first pseudo that needs its text.
     generated: Option<GeneratedText<'a>>,
+    /// Styles of anonymous boxes, by the style they inherit from and their box tree style.
+    anonymous: FxHashMap<(u32, StyleId), u32>,
 }
 
 impl<'a> Styles<'a> {
@@ -83,7 +85,31 @@ impl<'a> Styles<'a> {
             list: Vec::new(),
             pseudo_roles: FxHashMap::default(),
             generated: None,
+            anonymous: FxHashMap::default(),
         }
+    }
+
+    /// The style of an anonymous box that inherits from `base` and has `style`.
+    pub(super) fn anonymous(&mut self, base: u32, key: StyleId, style: &BoxStyle) -> u32 {
+        if let Some(&id) = self.anonymous.get(&(base, key)) {
+            return id;
+        }
+        let parent = &self.list[base as usize];
+        let id = self.list.len() as u32;
+        let entry = SweepStyle {
+            tag: parent.tag.clone(),
+            auto_visibility: false,
+            role: box_role(style),
+            flat: false,
+            flags: flags_of(style),
+            hash: style.hash64(),
+            address: parent.address,
+            text: None,
+            style: style.clone(),
+        };
+        self.list.push(entry);
+        self.anonymous.insert((base, key), id);
+        id
     }
 
     /// The generated text piece of `node`'s `::before` or `::after`.

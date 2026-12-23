@@ -341,6 +341,30 @@ impl Sweep<'_, '_> {
         self.text_lines(index, &run, false, None, &[])
     }
 
+    /// Lines of an anonymous block item, from its first text node up to `next`.
+    pub(super) fn anonymous_lines(
+        &mut self,
+        index: usize,
+        first: NodeId,
+        next: Option<NodeId>,
+    ) -> bool {
+        let run = Run {
+            first: Some(first),
+            next,
+            has_content: true,
+            joins: false,
+            split: None,
+            has_block: false,
+            has_float: false,
+            obstacle: None,
+            positioned: Vec::new(),
+            pieces: Vec::new(),
+            flat: false,
+            atomics: Vec::new(),
+        };
+        self.line_obstacle(index).is_none() && self.text_lines(index, &run, true, Some(first), &[])
+    }
+
     /// Lines of text and inline elements only. False when the quick path refused the pieces.
     fn text_lines(
         &mut self,
