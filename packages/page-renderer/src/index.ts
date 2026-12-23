@@ -379,14 +379,25 @@ function makePhaseTimer(phases: string[]): Timed {
   };
 }
 
-function storeFetchedImage(key: string, bytes: Uint8Array | null | undefined): void {
+function storeFetchedImage(
+  key: string,
+  bytes: Uint8Array | null | undefined,
+): { error: string; stage: RenderStage } | null {
   if (bytes && bytes.length > 0) {
-    rasterizer.putImageBytes(key, bytes);
-    return;
+    try {
+      rasterizer.putImageBytes(key, bytes);
+      return null;
+    } catch (error) {
+      return {
+        error: `putImageBytes failed: ${errMsg(error)}`,
+        stage: "resources",
+      };
+    }
   }
   try {
     rasterizer.abandonImage(key);
   } catch {}
+  return null;
 }
 
 async function fetchFontAsset(
@@ -445,7 +456,15 @@ async function resolveResources(
   timed: Timed,
 ): Promise<{ error: string; stage: RenderStage } | null> {
   for (let round = 0; round <= MAX_RESOURCE_PULL_ROUNDS; round++) {
-    const missing = missingOf();
+    let missing: Uint8Array;
+    try {
+      missing = missingOf();
+    } catch (error) {
+      return {
+        error: `missingResources failed: ${errMsg(error)}`,
+        stage: "resources",
+      };
+    }
     const { imageHashes, fontDataHashes, count } = splitMissing(missing);
     if (count === 0) return null;
     if (round === MAX_RESOURCE_PULL_ROUNDS) {
@@ -476,7 +495,14 @@ async function resolveResources(
         stage: "resources",
       };
     }
-    rasterizer.putResources(batch);
+    try {
+      rasterizer.putResources(batch);
+    } catch (error) {
+      return {
+        error: `putResources failed: ${errMsg(error)}`,
+        stage: "resources",
+      };
+    }
     if (fetchImage) {
       const keys = pendingImageKeys();
       const pulls = keys.map((key) =>
@@ -491,7 +517,8 @@ async function resolveResources(
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i] ?? "";
         const bytes = await pulls[i];
-        storeFetchedImage(key, bytes);
+        const stored = storeFetchedImage(key, bytes);
+        if (stored) return stored;
       }
     }
     const fontPaths = pendingFontAssetPaths();
@@ -509,7 +536,14 @@ async function resolveResources(
           const bytes = await batchPulls[i];
           // Empty bytes are not a face, so the store marks the path broken and later scans skip it,
           // as a failed font load stays failed for the document.
-          rasterizer.putFontAsset(path, bytes && bytes.length > 0 ? bytes : EMPTY_FONT_BYTES);
+          try {
+            rasterizer.putFontAsset(path, bytes && bytes.length > 0 ? bytes : EMPTY_FONT_BYTES);
+          } catch (error) {
+            return {
+              error: `putFontAsset failed: ${errMsg(error)}`,
+              stage: "resources",
+            };
+          }
         }
       }
     }

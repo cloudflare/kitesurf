@@ -245,3 +245,62 @@ test("renderer cancellation releases the page gate and a subsequent PDF render s
   assert.equal(state.paused, false);
   assert.equal(state.sourceFreed, 2);
 });
+
+// [count u32][kind u8][hash u64]: one missing image, so the renderer pulls resources.
+const MISSING_IMAGE_RESOURCE = Uint8Array.of(1, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0);
+
+test("renderFrame returns a resources-stage error when putResources throws", async () => {
+  const SceneRasterizer = class {
+    resetResources() {}
+    missingResources() {
+      return MISSING_IMAGE_RESOURCE.slice();
+    }
+    putResources() {
+      throw new Error("wasm decode trap");
+    }
+  };
+  const renderer = loadRenderer(SceneRasterizer);
+  const port = {
+    recordScene: async () => ({ scene: Uint8Array.of(1, 2, 3), seq: 1 }),
+    getPaintResources: async () => ({ batch: Uint8Array.of(0, 0, 0, 0) }),
+  };
+
+  const result = await renderer.renderFrame(port, {}, async () => null);
+  assert.equal(result.stage, "resources");
+  assert.match(result.error, /putResources failed: wasm decode trap/);
+});
+
+test("renderFrame returns a resources-stage error when putImageBytes throws", async () => {
+  const SceneRasterizer = class {
+    resetResources() {}
+    missingResources() {
+      return MISSING_IMAGE_RESOURCE.slice();
+    }
+    putResources() {
+      return 0;
+    }
+    pendingImages() {
+      return ["42"];
+    }
+    putImageBytes() {
+      throw new Error("wasm image trap");
+    }
+    pendingFontAssets() {
+      return "[]";
+    }
+  };
+  const renderer = loadRenderer(SceneRasterizer);
+  const port = {
+    recordScene: async () => ({ scene: Uint8Array.of(1, 2, 3), seq: 1 }),
+    getPaintResources: async () => ({ batch: Uint8Array.of(0, 0, 0, 0) }),
+  };
+
+  const result = await renderer.renderFrame(
+    port,
+    {},
+    async () => null,
+    async () => Uint8Array.of(0xff, 0xd8, 0xff, 0xd9),
+  );
+  assert.equal(result.stage, "resources");
+  assert.match(result.error, /putImageBytes failed: wasm image trap/);
+});

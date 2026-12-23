@@ -572,6 +572,181 @@ fn decoded_size_ok(w: u32, h: u32) -> bool {
     (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
 }
 
+// Rejects JPEG headers with sampling ratios or APP14 color transforms that trigger
+// panics in zune-jpeg's upsampler/post-processing paths (critical on panic=abort targets).
+fn validate_jpeg_for_decode(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return false;
+    }
+    let mut pos = 2usize;
+    let mut sof_components: Option<Vec<(u8, u8, u8)>> = None;
+    let mut adobe_transform: Option<u8> = None;
+    let mut saw_sos = false;
+
+    while pos < bytes.len() {
+        if bytes[pos] != 0xff {
+            return false;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        match marker {
+            0x00 => return false,
+            0x01 | 0xd0..=0xd8 => continue,
+            0xd9 => break,
+            _ => {}
+        }
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return false;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        pos += seg_len;
+
+        match marker {
+            0xee => {
+                if payload.len() >= 12 && &payload[..5] == b"Adobe" {
+                    adobe_transform = Some(payload[11]);
+                }
+            }
+            0xc0..=0xc2 => {
+                if sof_components.is_some() || payload.len() < 6 {
+                    return false;
+                }
+                let precision = payload[0];
+                let height = u16::from_be_bytes([payload[1], payload[2]]);
+                let width = u16::from_be_bytes([payload[3], payload[4]]);
+                let num_comp = payload[5] as usize;
+                if precision != 8
+                    || width == 0
+                    || height == 0
+                    || !matches!(num_comp, 1 | 3 | 4)
+                    || payload.len() != 6 + num_comp * 3
+                {
+                    return false;
+                }
+                let mut comps = Vec::with_capacity(num_comp);
+                for chunk in payload[6..].chunks_exact(3) {
+                    let id = chunk[0];
+                    let hv = chunk[1];
+                    let qt = chunk[2];
+                    let h = hv >> 4;
+                    let v = hv & 0x0f;
+                    if h == 0
+                        || h > 4
+                        || v == 0
+                        || v > 4
+                        || qt >= 4
+                        || comps.iter().any(|(prev_id, _, _)| *prev_id == id)
+                    {
+                        return false;
+                    }
+                    comps.push((id, h, v));
+                }
+                sof_components = Some(comps);
+            }
+            0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return false,
+            0xda => {
+                let Some(comps) = sof_components.as_ref() else {
+                    return false;
+                };
+                if payload.len() < 4 {
+                    return false;
+                }
+                let ns = payload[0] as usize;
+                if ns == 0 || ns > comps.len() || ns > 4 || payload.len() != 4 + ns * 2 {
+                    return false;
+                }
+                let mut seen_ids = [0u8; 4];
+                for (i, pair) in payload[1..1 + ns * 2].chunks_exact(2).enumerate() {
+                    let sel = pair[0];
+                    let tables = pair[1];
+                    if (tables >> 4) >= 4
+                        || (tables & 0x0f) >= 4
+                        || !comps.iter().any(|(id, _, _)| *id == sel)
+                        || seen_ids[..i].contains(&sel)
+                    {
+                        return false;
+                    }
+                    seen_ids[i] = sel;
+                }
+                saw_sos = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_sos {
+        return false;
+    }
+    let Some(comps) = sof_components else {
+        return false;
+    };
+    if let Some(transform) = adobe_transform {
+        if transform > 2 || (comps.len() == 4 && transform == 1) {
+            return false;
+        }
+    }
+    if comps.len() == 1 {
+        return true;
+    }
+
+    let h_max = comps.iter().map(|(_, h, _)| *h).max().unwrap_or(1);
+    let v_max = comps.iter().map(|(_, _, v)| *v).max().unwrap_or(1);
+    let mcu_blocks: u16 = comps.iter().map(|(_, h, v)| u16::from(*h) * u16::from(*v)).sum();
+    if mcu_blocks > 10 {
+        return false;
+    }
+    if comps.iter().any(|(_, h, v)| h_max % *h != 0 || v_max % *v != 0) {
+        return false;
+    }
+    if h_max == 1 && v_max == 1 {
+        return true;
+    }
+
+    let is_vertically_sampled = comps
+        .iter()
+        .any(|(_, h, v)| matches!((h_max / *h, v_max / *v), (1, 2) | (2, 2)));
+    let (_, h0, v0) = comps[0];
+    for (idx, &(_, h, v)) in comps.iter().enumerate() {
+        let hs = h_max / h;
+        let vs = v_max / v;
+        let fix_v = if (h0 == 2 || v0 == 2) && idx != 0 && (h != 1 || v != 1) {
+            2
+        } else {
+            1
+        };
+        match (hs, vs) {
+            (1, 1) => {}
+            (2, 1) => {
+                if v != fix_v {
+                    return false;
+                }
+            }
+            (1, 2) | (2, 2) => {
+                if v != 1 {
+                    return false;
+                }
+            }
+            _ => {
+                if is_vertically_sampled || u16::from(hs) * u16::from(vs) > 8 || v != fix_v {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn decode_image_payload(
     w: u32,
     h: u32,
@@ -581,7 +756,11 @@ pub(crate) fn decode_image_payload(
 ) -> Option<ImageData> {
     let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
         0 => {
-            if bytes.len() != (w as usize) * (h as usize) * 4 {
+            let expected = usize::try_from(w)
+                .ok()?
+                .checked_mul(usize::try_from(h).ok()?)?
+                .checked_mul(4)?;
+            if bytes.len() != expected {
                 return None;
             }
             (bytes.into_owned(), w, h)
@@ -590,8 +769,16 @@ pub(crate) fn decode_image_payload(
             if !decoded_size_ok(w, h) {
                 return None;
             }
-            let decoded =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
+            let decoded = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()
+            })) {
+                Ok(Some(img)) => img,
+                Ok(None) => return None,
+                Err(_) => {
+                    crate::console_warn_str("[ks-replay] webp image decode panicked");
+                    return None;
+                }
+            };
             let rgba = decoded.to_rgba8();
             if rgba.width() != w || rgba.height() != h {
                 return None;
@@ -611,7 +798,22 @@ pub(crate) fn decode_image_payload(
                         return None;
                     }
                 }
-                match reader.into_dimensions() {
+                if reader.format() == Some(image::ImageFormat::Jpeg)
+                    && !validate_jpeg_for_decode(bytes.as_ref())
+                {
+                    crate::console_warn_str("[ks-replay] rejected malformed jpeg before decode");
+                    return None;
+                }
+                let dims = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    reader.into_dimensions()
+                })) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        crate::console_warn_str("[ks-replay] dims sniff panicked");
+                        return None;
+                    }
+                };
+                match dims {
                     Ok((sw, sh)) => {
                         if !decoded_size_ok(sw, sh) {
                             crate::console_warn_str(&format!(
@@ -629,22 +831,31 @@ pub(crate) fn decode_image_payload(
                     }
                 }
             }
-            let decoded = image::load_from_memory(&bytes).ok()?;
-            let (tw, th) = mip_dims(
-                decoded.width(),
-                decoded.height(),
-                hint.0,
-                hint.1,
-                REPLAY_DECODE_CEILING,
-            );
-            let scaled = if decoded.width() > tw || decoded.height() > th {
-                use image::imageops::FilterType;
-                decoded.resize_exact(tw, th, FilterType::Triangle)
-            } else {
-                decoded
-            };
-            let (dw, dh) = (scaled.width(), scaled.height());
-            (scaled.into_rgba8().into_raw(), dw, dh)
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let decoded = image::load_from_memory(&bytes).ok()?;
+                let (tw, th) = mip_dims(
+                    decoded.width(),
+                    decoded.height(),
+                    hint.0,
+                    hint.1,
+                    REPLAY_DECODE_CEILING,
+                );
+                let scaled = if decoded.width() > tw || decoded.height() > th {
+                    use image::imageops::FilterType;
+                    decoded.resize_exact(tw, th, FilterType::Triangle)
+                } else {
+                    decoded
+                };
+                let (dw, dh) = (scaled.width(), scaled.height());
+                Some((scaled.into_rgba8().into_raw(), dw, dh))
+            })) {
+                Ok(Some(out)) => out,
+                Ok(None) => return None,
+                Err(_) => {
+                    crate::console_warn_str("[ks-replay] image decode panicked");
+                    return None;
+                }
+            }
         }
         _ => return None,
     };
@@ -3373,7 +3584,18 @@ impl SceneRasterizer {
         wasm_bindgen(js_name = "putResources")
     )]
     pub fn put_resources(&self, batch: &[u8]) -> u32 {
-        self.store.borrow_mut().put_batch(batch)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut store = self.store.borrow_mut();
+            let stored = store.put_batch(batch);
+            drop(store);
+            stored
+        })) {
+            Ok(stored) => stored,
+            Err(_) => {
+                crate::console_warn_str("[ks-replay] put_resources panicked");
+                0
+            }
+        }
     }
 
     /// Drop every cached font and image. Batch entries are stored under the hash the page
@@ -3439,7 +3661,18 @@ impl SceneRasterizer {
         let Ok(parsed) = key.parse::<u64>() else {
             return 0;
         };
-        self.store.borrow_mut().put_image_bytes(parsed, bytes)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut store = self.store.borrow_mut();
+            let stored = store.put_image_bytes(parsed, bytes);
+            drop(store);
+            stored
+        })) {
+            Ok(stored) => stored,
+            Err(_) => {
+                crate::console_warn_str("[ks-replay] put_image_bytes panicked");
+                0
+            }
+        }
     }
 
     /// JSON array of { hash: "<u64 as decimal string>", path }
@@ -6252,6 +6485,130 @@ mod tests {
         assert!(
             decode_image_payload(100_000, 100_000, 1, (0, 0), (&[0u8; 8][..]).into()).is_none()
         );
+    }
+
+    fn build_synthetic_jpeg(
+        sof_marker: u8,
+        w: u16,
+        h: u16,
+        components: &[(u8, u8, u8)],
+        adobe_transform: Option<u8>,
+    ) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        // Minimal 8-bit quantization table 0 (all ones).
+        out.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+        out.extend(std::iter::repeat_n(1u8, 64));
+        // SOF0 / SOF2 frame header.
+        let sof_len = (8 + components.len() * 3) as u16;
+        out.extend_from_slice(&[0xff, sof_marker]);
+        out.extend_from_slice(&sof_len.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.push(components.len() as u8);
+        for &(id, hs, vs) in components {
+            out.push(id);
+            out.push((hs << 4) | (vs & 0x0f));
+            out.push(0);
+        }
+        if let Some(transform) = adobe_transform {
+            // Adobe APP14 marker (placed after SOF to exercise late transform override).
+            out.extend_from_slice(&[0xff, 0xee, 0x00, 0x0e]);
+            out.extend_from_slice(b"Adobe");
+            out.extend_from_slice(&[0x00, 0x64, 0x00, 0x00, 0x00, 0x00, transform]);
+        }
+        // Minimal single-symbol DC (0x00) and AC (0x10) Huffman tables.
+        for tc_th in [0x00u8, 0x10u8] {
+            out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x14, tc_th]);
+            out.push(1);
+            out.extend(std::iter::repeat_n(0u8, 15));
+            out.push(0);
+        }
+        // Start of Scan referencing all components.
+        let sos_len = (6 + components.len() * 2) as u16;
+        out.extend_from_slice(&[0xff, 0xda]);
+        out.extend_from_slice(&sos_len.to_be_bytes());
+        out.push(components.len() as u8);
+        for &(id, _, _) in components {
+            out.push(id);
+            out.push(0x00);
+        }
+        let (ss, se) = if sof_marker == 0xc2 { (0, 0) } else { (0, 63) };
+        out.extend_from_slice(&[ss, se, 0x00]);
+        out.extend_from_slice(&[0x00, 0x00, 0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn malformed_jpeg_sampling_factors_rejected_without_panic() {
+        let malformed_cases = [
+            build_synthetic_jpeg(0xc0, 32, 32, &[(1, 4, 4), (2, 2, 2), (3, 1, 1)], None),
+            build_synthetic_jpeg(0xc0, 32, 32, &[(1, 2, 4), (2, 1, 4), (3, 1, 1)], None),
+            build_synthetic_jpeg(0xc0, 32, 32, &[(1, 1, 4), (2, 1, 2), (3, 1, 1)], None),
+            build_synthetic_jpeg(0xc0, 32, 32, &[(1, 1, 2), (2, 2, 2), (3, 1, 1)], None),
+            build_synthetic_jpeg(
+                0xc2,
+                16,
+                16,
+                &[(1, 2, 2), (2, 1, 1), (3, 1, 1), (4, 1, 1)],
+                Some(1),
+            ),
+        ];
+        for (idx, jpeg) in malformed_cases.iter().enumerate() {
+            assert!(
+                !validate_jpeg_for_decode(jpeg),
+                "malformed jpeg case {idx} must fail pre-validation"
+            );
+            assert!(
+                decode_image_payload(32, 32, 2, (32, 32), jpeg.as_slice().into()).is_none(),
+                "malformed jpeg case {idx} must return None without panicking"
+            );
+
+            let hash = 9000u64 + idx as u64;
+            let raster = SceneRasterizer::new();
+            let mut batch = Vec::new();
+            batch.extend_from_slice(&1u32.to_le_bytes());
+            batch.push(RBI_RESOURCE_KIND_IMAGE);
+            batch.extend_from_slice(&hash.to_le_bytes());
+            let entry_len = (IMAGE_RESOURCE_HEADER_BYTES + jpeg.len()) as u32;
+            batch.extend_from_slice(&entry_len.to_le_bytes());
+            batch.extend_from_slice(&32u32.to_le_bytes());
+            batch.extend_from_slice(&32u32.to_le_bytes());
+            batch.push(2u8);
+            batch.extend_from_slice(jpeg);
+            assert_eq!(
+                raster.put_resources(&batch),
+                0,
+                "put_resources must reject malformed jpeg case {idx}"
+            );
+
+            raster.put_resources(&engine_ref_batch(hash + 100, 32, 32, (32, 32)));
+            assert_eq!(
+                raster.put_image_bytes(&(hash + 100).to_string(), jpeg),
+                0,
+                "put_image_bytes must reject malformed jpeg case {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_jpegs_still_decode() {
+        let mut rgba = vec![120u8; 16 * 16 * 4];
+        let baseline = encode_jpeg(&mut rgba, 16, 16, 80).expect("baseline jpeg encode");
+        assert!(validate_jpeg_for_decode(&baseline));
+        let decoded =
+            decode_image_payload(16, 16, 2, (16, 16), baseline.as_slice().into()).expect("decode");
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+
+        let mut gray_bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(12, 10, image::Luma([64])))
+            .write_to(&mut Cursor::new(&mut gray_bytes), image::ImageFormat::Jpeg)
+            .expect("grayscale jpeg encode");
+        assert!(validate_jpeg_for_decode(&gray_bytes));
+        let gray_decoded =
+            decode_image_payload(12, 10, 2, (12, 10), gray_bytes.as_slice().into())
+                .expect("grayscale decode");
+        assert_eq!((gray_decoded.width, gray_decoded.height), (12, 10));
     }
 
     #[test]
