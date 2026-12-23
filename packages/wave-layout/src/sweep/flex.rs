@@ -77,11 +77,11 @@ pub(super) struct Container<'a> {
 }
 
 /// The last space asked for one item of a flex container.
-#[derive(Clone, Copy, Default)]
-pub(super) struct SpaceKey {
+pub(super) struct Space {
     pub generation: u32,
     pub inline: f32,
     pub block: Option<f32>,
+    pub space: ConstraintSpace,
 }
 
 #[derive(Default)]
@@ -95,7 +95,7 @@ pub(super) struct Scratch {
     pub rects: Vec<PhysicalRect>,
     pub margins: Vec<PhysicalEdges>,
     pub positioned: Vec<OofStaticPosition>,
-    pub keys: Vec<SpaceKey>,
+    pub spaces: Vec<Space>,
     pub generation: u32,
 }
 
@@ -561,7 +561,7 @@ impl Container<'_> {
             rects,
             margins,
             positioned,
-            keys: _,
+            spaces: _,
             generation: _,
         } = scratch;
         positioned.clear();

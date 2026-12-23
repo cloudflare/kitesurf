@@ -12,7 +12,7 @@ use crate::fc::replaced_oof::fills_available;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::style_extract::{BoxStyle, FlexDirection, FlexWrap, LengthPctAuto};
-use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch, SpaceKey};
+use crate::sweep::flex::{Container, Intrinsic, ItemInfo, ItemSize, ItemSizes, Scratch, Space};
 
 impl Child<'_> {
     fn info(&self, boxes: &BoxTree) -> ItemInfo {
@@ -264,10 +264,9 @@ pub(in crate::sweep) fn config<'a>(
 struct Flex<'s, 'i, 'a, 'r, 'c> {
     items: &'s mut Items<'i, 'a, 'r>,
     cfg: &'s Cfg<'c>,
-    keys: &'s mut Vec<SpaceKey>,
+    spaces: &'s mut Vec<Space>,
     generation: u32,
-    space: ConstraintSpace,
-    measure: ConstraintSpace,
+    measure: Option<ConstraintSpace>,
 }
 
 impl Flex<'_, '_, '_, '_, '_> {
@@ -294,42 +293,47 @@ impl Flex<'_, '_, '_, '_, '_> {
         let Self {
             items,
             cfg,
-            keys,
+            spaces,
             generation,
-            space,
             ..
         } = self;
-        let (items, cfg, keys, generation, space) =
-            (&mut **items, &**cfg, &mut **keys, *generation, &mut *space);
-        let space = cached_space(items, cfg, keys, generation, space, i, inline, block);
+        let (items, cfg, spaces, generation) = (&mut **items, &**cfg, &mut **spaces, *generation);
+        let space = cached_space(items, cfg, spaces, generation, i, inline, block);
         items.place(i, inline, block, space, rect, margins)
     }
 }
 
-/// The item's space for `(inline, block)`, rewritten only when it differs from the last ask.
+/// The item's space for `(inline, block)`, rewritten in place only when it differs from
+/// the last ask of the same item in this container.
 fn cached_space<'s>(
     items: &mut Items<'_, '_, '_>,
     cfg: &Cfg<'_>,
-    keys: &mut Vec<SpaceKey>,
+    spaces: &'s mut Vec<Space>,
     generation: u32,
-    space: &'s mut ConstraintSpace,
     item: usize,
     inline: f32,
     block: Option<f32>,
 ) -> &'s ConstraintSpace {
-    if keys.len() <= item {
-        keys.resize(item + 1, SpaceKey::default());
-    }
-    let key = &mut keys[item];
-    if key.generation != generation || key.inline != inline || key.block != block {
-        write_item_space(space, cfg, &items.children[item], inline, block);
-        *key = SpaceKey {
+    if spaces.len() <= item {
+        spaces.resize_with(item + 1, || Space {
             generation,
-            inline,
-            block,
-        };
+            inline: f32::NAN,
+            block: None,
+            space: cfg.space.clone(),
+        });
     }
-    space
+    let slot = &mut spaces[item];
+    if slot.generation != generation {
+        slot.space = cfg.space.clone();
+        slot.generation = generation;
+        slot.inline = f32::NAN;
+    }
+    if slot.inline != inline || slot.block != block {
+        write_item_space(&mut slot.space, cfg, &items.children[item], inline, block);
+        slot.inline = inline;
+        slot.block = block;
+    }
+    &slot.space
 }
 
 impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
@@ -348,7 +352,8 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
             measure,
             ..
         } = self;
-        let (items, cfg, measure) = (&mut **items, &**cfg, &mut *measure);
+        let (items, cfg, measure) = (&mut **items, &**cfg, measure);
+        let measure = measure.get_or_insert_with(|| cfg.space.clone());
         let child = &items.children[item];
         write_measure_space(
             measure,
@@ -395,14 +400,12 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
         let Self {
             items,
             cfg,
-            keys,
+            spaces,
             generation,
-            space,
             ..
         } = self;
-        let (items, cfg, keys, generation, space) =
-            (&mut **items, &**cfg, &mut **keys, *generation, &mut *space);
-        let space = cached_space(items, cfg, keys, generation, space, item, inline, block);
+        let (items, cfg, spaces, generation) = (&mut **items, &**cfg, &mut **spaces, *generation);
+        let space = cached_space(items, cfg, spaces, generation, item, inline, block);
         items.answer(item, inline, block, space, false).size
     }
 }
@@ -437,23 +440,22 @@ impl Adapter for Scratch {
         let count = items.children.len();
         let space = items.space;
         let cfg = config(&container, space);
-        let mut keys = std::mem::take(&mut self.keys);
+        let mut spaces = std::mem::take(&mut self.spaces);
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            keys.clear();
+            for slot in &mut spaces {
+                slot.generation = 0;
+            }
             self.generation = 1;
         }
         let generation = self.generation;
-        let space = cfg.space.clone();
-        let measure = cfg.space.clone();
         let result = (|| {
             let mut flex = Flex {
                 items,
                 cfg: &cfg,
-                keys: &mut keys,
+                spaces: &mut spaces,
                 generation,
-                space,
-                measure,
+                measure: None,
             };
             let size = container.layout(count, &mut flex, self).ok()?;
             for (i, &rect) in self.rects.iter().enumerate() {
@@ -465,7 +467,7 @@ impl Adapter for Scratch {
             }
             Some(size)
         })();
-        self.keys = keys;
+        self.spaces = spaces;
         result
     }
 
