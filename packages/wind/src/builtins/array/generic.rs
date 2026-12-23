@@ -22,23 +22,8 @@ use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 use super::index_key;
 
 /// Returns true when `value` is callable, unwrapping live proxies.
-/// Mirrors `vm::property::is_callable`, which is not reachable from builtins.
 pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        return vm
-            .heap
-            .proxies
-            .get_raw(header.payload as u32)
-            .is_some_and(|data| !data.revoked && is_callable(vm, data.target));
-    }
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
+    proxy::is_callable_value(vm, value)
 }
 
 /// Interns an array index as its property key atom.

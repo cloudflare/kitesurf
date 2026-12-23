@@ -39,18 +39,6 @@ pub const TYPED_BIGUINT64: u8 = 11;
 /// `TypedArrayData::kind` sentinel for `DataView` objects.
 pub const TYPED_DATA_VIEW: u8 = 255;
 
-/// Returns the element width in bytes for a typed array kind, or 0 for `DataView`.
-#[inline]
-pub const fn typed_elem_size(kind: u8) -> usize {
-    match kind {
-        TYPED_INT8 | TYPED_UINT8 | TYPED_UINT8_CLAMPED => 1,
-        TYPED_INT16 | TYPED_UINT16 | TYPED_FLOAT16 => 2,
-        TYPED_INT32 | TYPED_UINT32 | TYPED_FLOAT32 => 4,
-        TYPED_FLOAT64 | TYPED_BIGINT64 | TYPED_BIGUINT64 => 8,
-        _ => 0,
-    }
-}
-
 /// The prototype of a kind of built-in iterator and the `next` method it started with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IteratorIds {

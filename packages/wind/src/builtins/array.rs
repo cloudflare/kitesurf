@@ -131,7 +131,7 @@ fn install_array(
             PropertyFlags::NONE,
         );
     }
-    install_array_species(vm, host, ctor_value);
+    install_species_getter(vm, host, ctor_value);
     method(vm, host, ctor_value, "isArray", array_is_array);
     method(vm, host, ctor_value, "from", array_from);
     method(vm, host, ctor_value, "of", array_of);
@@ -170,11 +170,12 @@ fn array_species_getter(
     Ok(this)
 }
 
-fn install_array_species(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
+/// Installs the built-in `[Symbol.species]` getter on a constructor.
+pub(super) fn install_species_getter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let Some(_ctor_id) = ctor_value.as_object() else {
         return;
     };
-    let species_name = vm.atoms.intern("species");
+    let species_name = vm.atoms.intern("get [Symbol.species]");
     let getter = vm.register_native(species_name, array_species_getter);
     crate::builtins::object::set_function_meta(vm, getter, "get [Symbol.species]", 0);
     let desc_id = fresh_object(

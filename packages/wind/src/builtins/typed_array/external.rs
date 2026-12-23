@@ -4,9 +4,8 @@
 
 //! Host-backed ArrayBuffer, TypedArray, and DataView integration.
 
-use crate::builtins::typed_array_ops::TypedArrayKind as Kind;
+use crate::builtins::typed_array_ops::{OOB, TypedArrayKind as Kind, read_le, type_error, write_le};
 use crate::builtins::R;
-use crate::error::{ErrorKind, JsError};
 use crate::heap::external::{ExternalBuffer, ExternalView};
 use crate::heap::{ObjHeader, ObjectKind, PAGE_GRANULES, SlabClass, TypedArrayData};
 use crate::host::{BufferViewSpec, HostHandle, HostHooks};
@@ -145,17 +144,22 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
         } else {
             declared
         };
-        if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
-            slot.length = length;
-        }
-        let mut header = vm.heap.header(id);
-        if oob {
-            header.flags |= VIEW_OOB;
-        } else {
-            header.flags &= !VIEW_OOB;
-        }
-        vm.heap.set_header(id, &header);
+        set_view_length(vm, id, payload, length, oob);
     }
+}
+
+/// Writes a view's length and out-of-bounds flag back to the heap.
+fn set_view_length(vm: &mut Vm, id: ObjectId, payload: u32, length: u32, oob: bool) {
+    if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
+        slot.length = length;
+    }
+    let mut header = vm.heap.header(id);
+    if oob {
+        header.flags |= VIEW_OOB;
+    } else {
+        header.flags &= !VIEW_OOB;
+    }
+    vm.heap.set_header(id, &header);
 }
 
 /// Refreshes the lengths of V8-owned external views of `buf` from their V8 values.
@@ -202,16 +206,7 @@ fn sync_external_views(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, buf: ObjectId)
             }
             None => (0, true),
         };
-        if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
-            slot.length = length;
-        }
-        let mut header = vm.heap.header(id);
-        if oob {
-            header.flags |= VIEW_OOB;
-        } else {
-            header.flags &= !VIEW_OOB;
-        }
-        vm.heap.set_header(id, &header);
+        set_view_length(vm, id, payload, length, oob);
     }
 }
 
@@ -475,13 +470,9 @@ pub(crate) fn external_atomic_read(
     let handle = external_buffer_handle(vm, buffer)?;
     let mut bytes = [0u8; 8];
     if !host.host_buffer_read(vm, handle, start as u32, &mut bytes[..size]) {
-        let error = JsError::new(ErrorKind::TypeError, "TypedArray view is out of bounds");
-        return Some(Err(error));
+        return Some(Err(type_error(OOB)));
     }
-    Some(Ok(bytes[..size]
-        .iter()
-        .rev()
-        .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))))
+    Some(Ok(read_le(&bytes[..size])))
 }
 
 /// Writes a little-endian Atomics value to an external buffer.
@@ -495,14 +486,9 @@ pub(crate) fn external_atomic_write(
 ) -> Option<R<()>> {
     let handle = external_buffer_handle(vm, buffer)?;
     let mut bytes = [0u8; 8];
-    let mut value = raw;
-    for byte in &mut bytes[..size] {
-        *byte = value as u8;
-        value >>= 8;
-    }
+    write_le(&mut bytes[..size], raw);
     if !host.host_buffer_write(vm, handle, start as u32, &bytes[..size]) {
-        let error = JsError::new(ErrorKind::TypeError, "TypedArray view is out of bounds");
-        return Some(Err(error));
+        return Some(Err(type_error(OOB)));
     }
     Some(Ok(()))
 }
@@ -516,8 +502,8 @@ pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId
     vm.heap.external.link_view(payload, view);
 }
 
-fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
-    let mut views = Vec::new();
+/// Calls `visit` for every allocated object id in the heap slabs.
+fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
     let cells_len = vm.heap.cells.len() as u32;
     for page in 0..vm.heap.page_class.len() {
         let Some(class) = SlabClass::from_u8(vm.heap.page_class[page]) else {
@@ -532,23 +518,29 @@ fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
             if granule >= cells_len {
                 break;
             }
-            let Some(id) = ObjectId::from_raw(granule) else {
-                continue;
-            };
-            if vm.heap.kind_of(id) != ObjectKind::TypedArray {
-                continue;
-            }
-            let payload = vm.heap.header(id).payload as u32;
-            if vm
-                .heap
-                .typed_arrays
-                .get_raw(payload)
-                .is_some_and(|view| view.buffer == Some(buf))
-            {
-                views.push(id);
+            if let Some(id) = ObjectId::from_raw(granule) {
+                visit(id);
             }
         }
     }
+}
+
+fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
+    let mut views = Vec::new();
+    visit_heap_cells(vm, |id| {
+        if vm.heap.kind_of(id) != ObjectKind::TypedArray {
+            return;
+        }
+        let payload = vm.heap.header(id).payload as u32;
+        if vm
+            .heap
+            .typed_arrays
+            .get_raw(payload)
+            .is_some_and(|view| view.buffer == Some(buf))
+        {
+            views.push(id);
+        }
+    });
     views
 }
 
@@ -565,26 +557,7 @@ fn buffer_view_targets(vm: &Vm, buf: ObjectId) -> Vec<(ObjectId, u32, u32, bool,
         }
         return targets;
     }
-    let cells_len = vm.heap.cells.len() as u32;
-    for page in 0..vm.heap.page_class.len() {
-        let Some(class) = SlabClass::from_u8(vm.heap.page_class[page]) else {
-            continue;
-        };
-        let base = page as u32 * PAGE_GRANULES;
-        let stride = class.granules_per_cell();
-        let mut offset = 0u32;
-        while offset < PAGE_GRANULES {
-            let granule = base + offset;
-            offset += stride;
-            if granule >= cells_len {
-                break;
-            }
-            let Some(id) = ObjectId::from_raw(granule) else {
-                continue;
-            };
-            collect_view_target(vm, buf, id, &mut targets);
-        }
-    }
+    visit_heap_cells(vm, |id| collect_view_target(vm, buf, id, &mut targets));
     targets
 }
 

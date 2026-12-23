@@ -364,17 +364,6 @@ fn buffer_info(
     Ok((buffer_byte_len(vm, id), detached, resizable, growable, max))
 }
 
-macro_rules! value_getter {
-    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
-        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
-            let $vm = v;
-            let $host = h;
-            let $this = t;
-            $body
-        }
-    };
-}
-
 value_getter!(ab_byte_length, |vm, host, this| {
     let (len, detached, ..) = buffer_info(vm, host, this, false)?;
     Ok(Value::from_number(if detached { 0.0 } else { len as f64 }))

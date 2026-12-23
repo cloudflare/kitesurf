@@ -792,27 +792,60 @@ pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
     Ok(!data.detached && !parts.oob && index < parts.view.length)
 }
 
+fn search_ta(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    reverse: bool,
+    same_zero: bool,
+) -> R<Option<u32>> {
+    let len = ta_checked(vm, this)?.view.length;
+    if len == 0 {
+        return Ok(None);
+    }
+    let from = if !reverse {
+        from_start(vm, host, arg(args, 1), len)?
+    } else if args.len() < 2 {
+        len - 1
+    } else {
+        let Some(start) = from_end(vm, host, arg(args, 1), len)? else {
+            return Ok(None);
+        };
+        start
+    };
+    let search = arg(args, 0);
+    let (mut cursor, limit, step) = if reverse {
+        (i64::from(from), -1, -1)
+    } else {
+        (i64::from(from), i64::from(len), 1)
+    };
+    while cursor != limit {
+        let index = cursor as u32;
+        cursor += step;
+        if has_iter_index(vm, this, index)? {
+            let value = get_iter_value(vm, host, this, index)?;
+            if values_equal(vm, value, search, same_zero) {
+                return Ok(Some(index));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn index_result(found: Option<u32>) -> Value {
+    found.map_or(Value::from_i32(-1), |index| {
+        Value::from_number(f64::from(index))
+    })
+}
+
 pub(super) fn ta_index_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let len = ta_checked(vm, this)?.view.length;
-    if len == 0 {
-        return Ok(Value::from_i32(-1));
-    }
-    let from = from_start(vm, host, arg(args, 1), len)?;
-    let search = arg(args, 0);
-    for index in from..len {
-        if has_iter_index(vm, this, index)? {
-            let value = get_iter_value(vm, host, this, index)?;
-            if values_equal(vm, value, search, false) {
-                return Ok(Value::from_number(f64::from(index)));
-            }
-        }
-    }
-    Ok(Value::from_i32(-1))
+    Ok(index_result(search_ta(vm, host, this, args, false, false)?))
 }
 
 pub(super) fn ta_rindex(
@@ -821,28 +854,7 @@ pub(super) fn ta_rindex(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let len = ta_checked(vm, this)?.view.length;
-    if len == 0 {
-        return Ok(Value::from_i32(-1));
-    }
-    let start = if args.len() < 2 {
-        len - 1
-    } else {
-        match from_end(vm, host, arg(args, 1), len)? {
-            Some(start) => start,
-            None => return Ok(Value::from_i32(-1)),
-        }
-    };
-    let search = arg(args, 0);
-    for index in (0..=start).rev() {
-        if has_iter_index(vm, this, index)? {
-            let value = get_iter_value(vm, host, this, index)?;
-            if values_equal(vm, value, search, false) {
-                return Ok(Value::from_number(f64::from(index)));
-            }
-        }
-    }
-    Ok(Value::from_i32(-1))
+    Ok(index_result(search_ta(vm, host, this, args, true, false)?))
 }
 
 pub(super) fn ta_includes(
@@ -851,19 +863,8 @@ pub(super) fn ta_includes(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let len = ta_checked(vm, this)?.view.length;
-    if len == 0 {
-        return Ok(FALSE);
-    }
-    let from = from_start(vm, host, arg(args, 1), len)?;
-    let search = arg(args, 0);
-    for index in from..len {
-        let value = get_iter_value(vm, host, this, index)?;
-        if values_equal(vm, value, search, true) {
-            return Ok(TRUE);
-        }
-    }
-    Ok(FALSE)
+    let found = search_ta(vm, host, this, args, false, true)?;
+    Ok(if found.is_some() { TRUE } else { FALSE })
 }
 
 pub(super) fn ta_join(

@@ -683,16 +683,6 @@ pub(super) fn read_values(vm: &mut Vm, parts: &ResolvedView) -> R<Vec<Value>> {
 
 use super::buffer::{dv_buffer, dv_byte_length, dv_byte_offset, dv_ctor, register_dv_methods};
 
-macro_rules! value_getter {
-    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
-        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
-            let $vm = v;
-            let $host = h;
-            let $this = t;
-            $body
-        }
-    };
-}
 /// Installs the DataView prototype, methods, and constructor.
 pub(super) fn install_data_view(
     vm: &mut Vm,

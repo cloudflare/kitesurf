@@ -393,44 +393,52 @@ fn reduce_initial(
     this: Value,
     args: &[Value],
     len: u64,
+    reverse: bool,
 ) -> R<(Value, u64)> {
     if args.len() > 1 {
-        return Ok((args[1], 0));
+        return Ok((args[1], if reverse { len } else { 0 }));
     }
-    let mut cursor = 0u64;
-    while cursor < len && !has_at(vm, host, this, cursor)? {
-        cursor += 1;
-    }
-    if cursor >= len {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Reduce of empty array with no initial value",
-        ));
-    }
-    Ok((get_at(vm, host, this, cursor)?, cursor + 1))
-}
-
-fn reduce_right_initial(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    len: u64,
-) -> R<(Value, u64)> {
-    if args.len() > 1 {
-        return Ok((args[1], len));
-    }
-    let mut cursor = len;
-    while cursor > 0 {
-        cursor -= 1;
-        if has_at(vm, host, this, cursor)? {
-            return Ok((get_at(vm, host, this, cursor)?, cursor));
+    let mut cursor = if reverse { len } else { 0 };
+    let end = if reverse { 0 } else { len };
+    while cursor != end {
+        let index = if reverse { cursor - 1 } else { cursor };
+        let next = if reverse { index } else { index + 1 };
+        if has_at(vm, host, this, index)? {
+            return Ok((get_at(vm, host, this, index)?, next));
         }
+        cursor = next;
     }
     Err(err(
         ErrorKind::TypeError,
         "Reduce of empty array with no initial value",
     ))
+}
+
+fn reduce_impl(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    reverse: bool,
+) -> R<Value> {
+    let this_arg = Value::UNDEFINED;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len, reverse)?;
+        let roots = vm.heap.roots.len();
+        let end = if reverse { 0 } else { list.len };
+        let mut cursor = start;
+        while cursor != end {
+            let index = if reverse { cursor - 1 } else { cursor };
+            cursor = if reverse { index } else { index + 1 };
+            vm.heap.roots.truncate(roots);
+            vm.root_temp(acc);
+            if let Some(value) = present_at(vm, host, list.source, index)? {
+                let args = [acc, value, index_key(index), list.source];
+                acc = list.callback.call(vm, host, args)?;
+            }
+        }
+        Ok(acc)
+    })
 }
 
 fn array_reduce(
@@ -439,20 +447,7 @@ fn array_reduce(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = Value::UNDEFINED;
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len)?;
-        let roots = vm.heap.roots.len();
-        for index in start..list.len {
-            vm.heap.roots.truncate(roots);
-            vm.root_temp(acc);
-            if let Some(value) = present_at(vm, host, list.source, index)? {
-                let args = [acc, value, index_key(index), list.source];
-                acc = list.callback.call(vm, host, args)?;
-            }
-        }
-        Ok(acc)
-    })
+    reduce_impl(vm, host, this, args, false)
 }
 
 fn array_reduce_right(
@@ -461,20 +456,7 @@ fn array_reduce_right(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = Value::UNDEFINED;
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let (mut acc, end) = reduce_right_initial(vm, host, list.source, args, list.len)?;
-        let roots = vm.heap.roots.len();
-        for index in (0..end).rev() {
-            vm.heap.roots.truncate(roots);
-            vm.root_temp(acc);
-            if let Some(value) = present_at(vm, host, list.source, index)? {
-                let args = [acc, value, index_key(index), list.source];
-                acc = list.callback.call(vm, host, args)?;
-            }
-        }
-        Ok(acc)
-    })
+    reduce_impl(vm, host, this, args, true)
 }
 
 fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {

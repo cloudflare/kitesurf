@@ -7,7 +7,7 @@
 use smallvec::SmallVec;
 
 use super::array_ops::IndexEqMode;
-use super::sort_host::{sort_defined_values, sort_generic};
+use super::sort_host::{collect_sortable, sort_defined_values, sort_generic};
 use super::*;
 use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str, to_text};
@@ -677,17 +677,7 @@ pub(super) fn sorted(
         if len > MAX_ARRAY_MATERIALIZE_LEN {
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
-        let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
-        let mut undefined_count: u64 = 0;
-        for index in 0..len {
-            let value = get_at(vm, host, this, index)?;
-            if value.is_undefined() {
-                undefined_count += 1;
-            } else {
-                vm.root_temp(value);
-                values.push(value);
-            }
-        }
+        let (mut values, undefined_count) = collect_sortable(vm, host, this, len, false)?;
         sort_defined_values(vm, host, &mut values, comparator)?;
         values.resize(values.len() + undefined_count as usize, Value::UNDEFINED);
         make_array_owned(vm, values)

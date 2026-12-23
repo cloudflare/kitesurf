@@ -6,7 +6,7 @@
 
 use super::{
     Buf, DETACHED, Res, TypedArrayKind, TypedElement, View, element_from_bits, element_to_bits,
-    range_error, type_error,
+    range_error, read_le, type_error, write_le,
 };
 
 const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
@@ -72,19 +72,6 @@ fn round_shift_even(value: u64, shift: u32) -> u64 {
     quotient + u64::from(round_up)
 }
 
-pub(super) fn to_int32(value: f64) -> i32 {
-    if !value.is_finite() || value == 0.0 {
-        return 0;
-    }
-    let modulo = value.trunc() % 4_294_967_296.0;
-    let unsigned = if modulo < 0.0 {
-        modulo + 4_294_967_296.0
-    } else {
-        modulo
-    };
-    unsigned as u32 as i32
-}
-
 pub(super) fn to_uint8_clamp(value: f64) -> u8 {
     if value.is_nan() || value <= 0.0 {
         return 0;
@@ -119,28 +106,22 @@ fn reject_clamped(kind: TypedArrayKind) -> Res<()> {
 
 fn read_ordered(bytes: &[u8], little_endian: bool) -> u64 {
     if little_endian {
-        bytes
-            .iter()
-            .rev()
-            .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
-    } else {
-        bytes
-            .iter()
-            .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
+        return read_le(bytes);
     }
+    bytes
+        .iter()
+        .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
 }
 
-fn write_ordered(bytes: &mut [u8], mut raw: u64, little_endian: bool) {
+fn write_ordered(bytes: &mut [u8], raw: u64, little_endian: bool) {
     if little_endian {
-        for slot in bytes {
-            *slot = raw as u8;
-            raw >>= 8;
-        }
+        write_le(bytes, raw);
         return;
     }
+    let mut value = raw;
     for slot in bytes.iter_mut().rev() {
-        *slot = raw as u8;
-        raw >>= 8;
+        *slot = value as u8;
+        value >>= 8;
     }
 }
 

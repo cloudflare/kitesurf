@@ -20,22 +20,40 @@ pub(super) fn sort_generic(
     with_roots(vm, |vm| {
         vm.root_temp(target);
         let len = length_of(vm, host, target)?;
-        let mut values: Vec<Value> = Vec::new();
-        let mut undefined_count: u64 = 0;
-        for index in 0..len {
-            match present_at(vm, host, target, index)? {
-                None => {}
-                Some(value) if value.is_undefined() => undefined_count += 1,
-                Some(value) => {
-                    vm.root_temp(value);
-                    values.push(value);
-                }
-            }
-        }
+        let (mut values, undefined_count) = collect_sortable(vm, host, target, len, true)?;
         sort_defined_values(vm, host, &mut values, comparator)?;
         write_sorted_values(vm, host, target, len, &values, undefined_count)?;
         Ok(())
     })
+}
+
+/// Collects rooted defined values plus the count of `undefined` entries.
+pub(super) fn collect_sortable(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    len: u64,
+    skip_holes: bool,
+) -> R<(Vec<Value>, u64)> {
+    let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
+    let mut undefined_count: u64 = 0;
+    for index in 0..len {
+        let found = if skip_holes {
+            present_at(vm, host, source, index)?
+        } else {
+            Some(get_at(vm, host, source, index)?)
+        };
+        let Some(value) = found else {
+            continue;
+        };
+        if value.is_undefined() {
+            undefined_count += 1;
+        } else {
+            vm.root_temp(value);
+            values.push(value);
+        }
+    }
+    Ok((values, undefined_count))
 }
 
 /// Sorts rooted values, none of them undefined, in the order in which V8 compares them.

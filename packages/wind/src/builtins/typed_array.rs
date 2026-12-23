@@ -4,6 +4,17 @@
 
 //! ArrayBuffer, SharedArrayBuffer, and TypedArray builtins.
 
+macro_rules! value_getter {
+    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
+        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
+            let $vm = v;
+            let $host = h;
+            let $this = t;
+            $body
+        }
+    };
+}
+
 pub mod view;
 
 mod buffer;
@@ -14,18 +25,17 @@ mod methods;
 use buffer::*;
 use methods::*;
 
-use super::object::{define_data, get_global, set_function_meta};
-use super::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES, SYMBOL_TO_STRING_TAG};
+use super::array::install_species_getter;
+use super::object::{define_data, set_function_meta};
+use super::symbol::{SYMBOL_ITERATOR, SYMBOL_TO_STRING_TAG};
 use super::typed_array_ops::TypedArrayKind as Kind;
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
-use crate::builtins::{
-    FALSE, R, TRUE, arg, ctor, fresh_object, method, set_prop, sval, to_bool, to_text, with_roots,
-};
-use crate::heap::{ObjectKind, SlabClass};
+use crate::builtins::{FALSE, R, TRUE, arg, ctor, method, set_prop, sval, to_bool, to_text, with_roots};
+use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 use view::{
     TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom, re,
@@ -37,74 +47,35 @@ const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags:
 
 const DETACHED: &str = "detached ArrayBuffer";
 
+/// Constructor name and function for each kind, in installation order.
+const KIND_SPECS: [(&str, Kind, NativeFnPtr); 12] = [
+    ("Int8Array", Kind::Int8, int8_array_ctor),
+    ("Uint8Array", Kind::Uint8, uint8_array_ctor),
+    (
+        "Uint8ClampedArray",
+        Kind::Uint8Clamped,
+        uint8_clamped_array_ctor,
+    ),
+    ("Int16Array", Kind::Int16, int16_array_ctor),
+    ("Uint16Array", Kind::Uint16, uint16_array_ctor),
+    ("Int32Array", Kind::Int32, int32_array_ctor),
+    ("Uint32Array", Kind::Uint32, uint32_array_ctor),
+    ("Float16Array", Kind::Float16, float16_array_ctor),
+    ("Float32Array", Kind::Float32, float32_array_ctor),
+    ("Float64Array", Kind::Float64, float64_array_ctor),
+    ("BigInt64Array", Kind::BigInt64, big_int64_array_ctor),
+    ("BigUint64Array", Kind::BigUint64, big_uint64_array_ctor),
+];
+
 fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Int8 => "Int8Array",
-        Kind::Uint8 => "Uint8Array",
-        Kind::Uint8Clamped => "Uint8ClampedArray",
-        Kind::Int16 => "Int16Array",
-        Kind::Uint16 => "Uint16Array",
-        Kind::Int32 => "Int32Array",
-        Kind::Uint32 => "Uint32Array",
-        Kind::Float16 => "Float16Array",
-        Kind::Float32 => "Float32Array",
-        Kind::Float64 => "Float64Array",
-        Kind::BigInt64 => "BigInt64Array",
-        Kind::BigUint64 => "BigUint64Array",
-    }
+    KIND_SPECS
+        .iter()
+        .find(|spec| spec.1 == kind)
+        .map_or("", |spec| spec.0)
 }
 
 fn ta_intrinsic_ctor(_vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> R<Value> {
     Err(te("%TypedArray% is not directly constructible"))
-}
-
-fn ta_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    Ok(this)
-}
-
-fn ab_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    Ok(this)
-}
-
-fn install_species_getter(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    ctor_value: Value,
-    getter_func: NativeFnPtr,
-) {
-    let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
-    let species_getter = vm.register_native(species_atom, getter_func);
-    set_function_meta(vm, species_getter, "get [Symbol.species]", 0);
-    if let Some(object_value) = get_global(vm, "Object") {
-        let get_atom = vm.atoms.intern("get");
-        let configurable_atom = vm.atoms.intern("configurable");
-        let desc_id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class0,
-            ShapeId::EMPTY,
-            vm.intrinsics.object_proto,
-        );
-        let desc = Value::from_object(desc_id);
-        let _ = define_data(
-            vm,
-            desc_id,
-            get_atom,
-            species_getter,
-            PropertyFlags::DEFAULT,
-        );
-        let _ = define_data(vm, desc_id, configurable_atom, TRUE, PropertyFlags::DEFAULT);
-        let define_property_atom = vm.atoms.intern("defineProperty");
-        if let Ok(define_property) = get_property(vm, host, object_value, define_property_atom) {
-            let species_key = Value::from_symbol(SYMBOL_SPECIES);
-            let _ = vm.call_value(
-                define_property,
-                object_value,
-                &[ctor_value, species_key, desc],
-                host,
-            );
-        }
-    }
 }
 
 fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
@@ -483,6 +454,7 @@ macro_rules! external_guards {
                 $orig(vm, host, this, args)
             }
         )+
+        const TA_METHODS: &[(&str, NativeFnPtr)] = &[$(($name, $wrap)),+];
     };
 }
 
@@ -570,7 +542,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, ab_value, PropertyFlags::NONE);
     }
-    install_species_getter(vm, &mut host, ab_ctor_value, ab_species_getter);
+    install_species_getter(vm, &mut host, ab_ctor_value);
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
     let sab_proto = dict_proto(vm, object_proto);
@@ -594,7 +566,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, sab_value, PropertyFlags::NONE);
     }
-    install_species_getter(vm, &mut host, sab_ctor_value, ab_species_getter);
+    install_species_getter(vm, &mut host, sab_ctor_value);
 
     let ta_proto = dict_proto(vm, object_proto);
     let ta_value = Value::from_object(ta_proto);
@@ -609,39 +581,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         "get [Symbol.toStringTag]",
         ta_to_string_tag,
     );
-    let methods: [(&str, NativeFnPtr); 30] = [
-        ("at", ta_at_x),
-        ("set", ta_set_x),
-        ("subarray", ta_subarray_x),
-        ("slice", ta_slice_x),
-        ("fill", ta_fill_x),
-        ("copyWithin", ta_copyin_x),
-        ("reverse", ta_reverse_x),
-        ("sort", ta_sort_x),
-        ("indexOf", ta_index_of_x),
-        ("lastIndexOf", ta_rindex_x),
-        ("includes", ta_includes_x),
-        ("join", ta_join_x),
-        ("toLocaleString", ta_to_locale_string_x),
-        ("map", ta_map_x),
-        ("filter", ta_filter_x),
-        ("reduce", ta_reduce_x),
-        ("reduceRight", ta_reduce_right_x),
-        ("forEach", ta_for_each_x),
-        ("every", ta_every_x),
-        ("some", ta_some_x),
-        ("find", ta_find_x),
-        ("findIndex", ta_find_index_x),
-        ("findLast", ta_find_last_x),
-        ("findLastIndex", ta_find_last_index_x),
-        ("toReversed", ta_reversed_x),
-        ("toSorted", ta_to_sorted_x),
-        ("with", ta_with_x),
-        ("keys", ta_keys_x),
-        ("values", ta_values_x),
-        ("entries", ta_entries_x),
-    ];
-    for (name, func) in methods {
+    for &(name, func) in TA_METHODS {
         method(vm, &mut host, ta_value, name, func);
     }
     let values_atom = vm.atoms.intern("values");
@@ -676,31 +616,13 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let _ = define_data(vm, ta_ctor, proto_atom, ta_value, PropertyFlags::NONE);
     let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
-    install_species_getter(vm, &mut host, ta_ctor_value, ta_species_getter);
+    install_species_getter(vm, &mut host, ta_ctor_value);
     let _ = ta_ctor;
     method(vm, &mut host, ta_ctor_value, "from", ta_from);
     method(vm, &mut host, ta_ctor_value, "of", ta_of);
 
-    let specs: [(&str, Kind, NativeFnPtr); 12] = [
-        ("Int8Array", Kind::Int8, int8_array_ctor),
-        ("Uint8Array", Kind::Uint8, uint8_array_ctor),
-        (
-            "Uint8ClampedArray",
-            Kind::Uint8Clamped,
-            uint8_clamped_array_ctor,
-        ),
-        ("Int16Array", Kind::Int16, int16_array_ctor),
-        ("Uint16Array", Kind::Uint16, uint16_array_ctor),
-        ("Int32Array", Kind::Int32, int32_array_ctor),
-        ("Uint32Array", Kind::Uint32, uint32_array_ctor),
-        ("Float16Array", Kind::Float16, float16_array_ctor),
-        ("Float32Array", Kind::Float32, float32_array_ctor),
-        ("Float64Array", Kind::Float64, float64_array_ctor),
-        ("BigInt64Array", Kind::BigInt64, big_int64_array_ctor),
-        ("BigUint64Array", Kind::BigUint64, big_uint64_array_ctor),
-    ];
     let mut protos = [None; 12];
-    for (name, kind, func) in specs {
+    for (name, kind, func) in KIND_SPECS {
         let proto = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto, ta_ctor);
         protos[kind.code() as usize] = Some(proto);
     }
