@@ -24,7 +24,7 @@ pub(crate) struct SharedBaseline {
 /// that baseline's offset from the item's inline start. Items share a baseline when they start
 /// from the same side of the column; a last baseline counts from the opposite side.
 /// `own` is the baseline of an orthogonal item, measured from its block start.
-pub(super) fn inline_baseline_group(
+pub(crate) fn inline_baseline_group(
     own: Option<f32>,
     item_mode: WritingMode,
     mode: WritingMode,
@@ -177,7 +177,7 @@ pub(super) fn grow_columns_for_baselines(
 }
 
 /// The value of a table at `line` for `mode`; column groups share across writing modes.
-pub(super) fn table_base(
+pub(crate) fn table_base(
     table: &[Vec<(WritingMode, f32)>],
     line: usize,
     mode: WritingMode,

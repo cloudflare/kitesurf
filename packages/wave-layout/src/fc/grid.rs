@@ -85,7 +85,7 @@ pub(crate) enum Axis {
     Rows,
 }
 #[derive(Clone, Copy)]
-enum Sizing {
+pub(crate) enum Sizing {
     Fixed(f32),
     Auto,
     MinContent,
@@ -98,8 +98,8 @@ pub(crate) struct Track {
     base: f32,
     limit: f32,
     open_limit: bool,
-    min: Sizing,
-    max: Sizing,
+    pub(crate) min: Sizing,
+    pub(crate) max: Sizing,
     fr: f32,
     stretch: bool,
 }
@@ -5096,12 +5096,12 @@ fn collapse_auto_fit_names(names: &mut Vec<Vec<String>>, keep: &[bool]) {
     *names = out;
 }
 
-fn fit_content_inline(i: &Item, inset: f32, margins: [f32; 2], available: f32) -> f32 {
+pub(crate) fn fit_content_inline(i: &Item, inset: f32, margins: [f32; 2], available: f32) -> f32 {
     let min_i = (i.contribution.min_i - inset - margins[0] - margins[1]).max(0.0);
     let max_i = (i.contribution.max_i - inset - margins[0] - margins[1]).max(0.0);
     max_i.min(available.max(min_i))
 }
-fn auto_count(a: Option<f32>, b: Option<f32>) -> usize {
+pub(crate) fn auto_count(a: Option<f32>, b: Option<f32>) -> usize {
     (if a.is_none() { 1 } else { 0 }) + (if b.is_none() { 1 } else { 0 })
 }
 // Form controls stretch under normal alignment even when they are replaced boxes.
@@ -5132,7 +5132,7 @@ fn effective(a: AlignValue, b: AlignValue, replaced: bool) -> AlignValue {
     }
 }
 
-fn effective_safe(
+pub(crate) fn effective_safe(
     a: AlignValue,
     b: AlignValue,
     replaced: bool,
@@ -5147,7 +5147,11 @@ fn effective_safe(
     (effective(a, b, replaced), safe)
 }
 
-fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
+pub(crate) fn relative_offset(
+    style: &BoxStyle,
+    cb_inline: f32,
+    cb_block: Option<f32>,
+) -> (f32, f32) {
     if style.position != PositionKind::Relative {
         return (0.0, 0.0);
     }
@@ -5271,7 +5275,7 @@ fn align_offset(
     }
 }
 
-fn content_align_offset(
+pub(crate) fn content_align_offset(
     align: AlignValue,
     free: f32,
     safe: bool,
@@ -5311,7 +5315,7 @@ fn content_align_offset(
         _ => Some(0.0),
     }
 }
-fn auto_margins(a: Option<f32>, b: Option<f32>, free: f32) -> ([f32; 2], f32) {
+pub(crate) fn auto_margins(a: Option<f32>, b: Option<f32>, free: f32) -> ([f32; 2], f32) {
     let n = auto_count(a, b);
     if n == 0 {
         return ([a.unwrap_or(0.0), b.unwrap_or(0.0)], free);

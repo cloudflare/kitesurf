@@ -36,6 +36,9 @@ impl ItemSizes for Answers<'_, '_> {
             BoxKind::Table | BoxKind::AnonymousTableWrapper
         )
     }
+    fn is_grid(&self, n: usize) -> bool {
+        self.kinds[n] == BoxKind::Grid
+    }
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
         self.intrinsic += 1;
         let mut space = self.space.clone();
@@ -51,8 +54,9 @@ impl ItemSizes for Answers<'_, '_> {
         &mut self,
         n: usize,
         inline: f32,
-        area_inline: f32,
+        area: (f32, f32),
         block: Option<f32>,
+        block_definite: bool,
     ) -> Option<ItemSize> {
         self.at += 1;
         let mut space = self.space.clone();
@@ -71,17 +75,25 @@ impl ItemSizes for Answers<'_, '_> {
             inline,
             block: block.unwrap_or(0.0),
         };
-        space.pct_inline = Some(area_inline);
+        space.pct_inline = Some(area.0);
         space.fixed_inline = Some(inline);
         space.used_inline = Some(inline);
         match block {
             Some(h) => {
-                space.pct_block = Some(h);
+                space.available.block = h;
                 space.fixed_block = Some(h);
-                space.used_block = Some(h);
-                space.definite_block = true;
+                if block_definite {
+                    space.pct_block = Some(h);
+                    space.used_block = Some(h);
+                    space.definite_block = true;
+                } else {
+                    space.pct_block = Some(area.1);
+                    space.used_block = None;
+                    space.definite_block = false;
+                }
             }
             None => {
+                space.available.block = 0.0;
                 space.pct_block = None;
                 space.fixed_block = None;
                 space.used_block = None;
@@ -94,6 +106,7 @@ impl ItemSizes for Answers<'_, '_> {
         let f = self.ctx.fragments.get(id)?;
         let block = f.border_rect.height;
         Some(ItemSize {
+            inline: f.border_rect.width,
             block,
             first: f.first_baseline().or(f.last_baseline()).unwrap_or(block),
             last: f.last_baseline().or(f.first_baseline()).unwrap_or(block),

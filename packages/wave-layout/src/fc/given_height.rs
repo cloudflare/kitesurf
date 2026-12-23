@@ -51,7 +51,7 @@ impl LayoutCtx<'_> {
 
     /// Whether the box looks different if a container gives it the height that it has anyway. Only
     /// blocks and simple flex containers are known not to.
-    pub(super) fn reads_own_height(&self, id: BoxId, space: &ConstraintSpace) -> bool {
+    pub(crate) fn reads_own_height(&self, id: BoxId, space: &ConstraintSpace) -> bool {
         #[cfg(test)]
         {
             if ALWAYS_NOTICED.get() {
