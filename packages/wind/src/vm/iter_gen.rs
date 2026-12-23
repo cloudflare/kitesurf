@@ -31,8 +31,37 @@ pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) 
     values
 }
 
+const DENSE_SPREAD_CHUNK: u64 = 1024;
+
+fn range_error() -> JsError {
+    JsError::new(ErrorKind::RangeError, "Invalid array length")
+}
+
+/// Reserves room for `added` values, failing as an array that is too long would.
+fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
+    let Some(total) = out.len().checked_add(added) else {
+        return Err(range_error());
+    };
+    if total > u32::MAX as usize {
+        return Err(range_error());
+    }
+    out.try_reserve(added).map_err(|_| range_error())
+}
+
+/// Dense elements are copied in bulk, so charge one step per 1024 of them and keep small
+/// spreads free.
+fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError> {
+    let chunks = len as u64 / DENSE_SPREAD_CHUNK;
+    if chunks > 0 {
+        vm.charge_work(chunks * crate::vm::NATIVE_WORK_PER_STEP)?;
+    }
+    Ok(())
+}
+
 fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
-    vm.root_temp(value);
+    if value.is_gc_managed() {
+        vm.root_temp(value);
+    }
     out.push(value);
 }
 
@@ -44,21 +73,26 @@ fn flatten_array(
     out: &mut Vec<Value>,
 ) -> Result<(), JsError> {
     // A hole can have an inherited getter, which can change the length.
-    let mut index = 0;
+    let mut index = 0u32;
     while index < property::array_length(vm, id) {
-        let item = property::get_element(vm, host, value, Value::from_i32(index as i32))?;
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
+        reserve_spread(out, 1)?;
+        let item = property::get_element(vm, host, value, Value::from_number(f64::from(index)))?;
         push_rooted(vm, out, item);
         index += 1;
     }
     Ok(())
 }
 
-fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) {
+fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) -> Result<(), JsError> {
     let mut cursor = 0;
     while let Some((piece, next_cursor)) = vm.heap.strings.next_code_point(id, cursor) {
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
+        reserve_spread(out, 1)?;
         push_rooted(vm, out, Value::from_string(piece));
         cursor = next_cursor;
     }
+    Ok(())
 }
 
 fn flatten_iterator(
@@ -88,6 +122,7 @@ fn flatten_iterator(
             return Ok(());
         };
         vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
+        reserve_spread(out, 1)?;
         push_rooted(vm, out, item);
     }
 }
@@ -137,19 +172,24 @@ fn flatten_values_inner(
     let mut out = Vec::new();
     for &value in values {
         if let Some(id) = value.as_string() {
-            flatten_string(vm, id, &mut out);
+            flatten_string(vm, id, &mut out)?;
             continue;
         }
         let Some(id) = value.as_object() else {
             return Err(known_error::value_not_iterable(vm, value));
         };
         if let Some(kind) = complete_elements(vm, id) {
+            let added = kind.len() as usize;
             let start = out.len();
+            reserve_spread(&mut out, added)?;
             kind.append_to(&mut out);
+            charge_dense_spread(vm, added)?;
             // The iterator of a later value may remove these from the array.
             // Until then the array keeps them alive.
             for &item in out[start..].iter().filter(|_| values.len() > 1) {
-                vm.root_temp(item);
+                if item.is_gc_managed() {
+                    vm.root_temp(item);
+                }
             }
         } else if builtin::is_plain_array(vm, id) {
             flatten_array(vm, host, value, id, &mut out)?;
@@ -186,7 +226,9 @@ pub(crate) fn array_from_spread(
     let only = (count == 1).then(|| vm.regs.get(base + usize::from(start)));
     let source = only.flatten().and_then(|value| value.as_object());
     if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
+        let len = kind.len() as usize;
         let kind = kind.clone();
+        charge_dense_spread(vm, len)?;
         return Ok(new_array(vm, kind));
     }
     let values = spread_arguments(vm, host, base, start, count)?;
@@ -215,7 +257,9 @@ pub(crate) fn object_with<const N: usize>(
 pub(crate) fn array_from_values(vm: &mut Vm, values: &[Value]) -> Value {
     let base_roots = vm.enter_roots();
     for &value in values {
-        vm.root_temp(value);
+        if value.is_gc_managed() {
+            vm.root_temp(value);
+        }
     }
     let array = new_array(vm, kind_from_values(values));
     vm.exit_roots(base_roots);
@@ -500,6 +544,24 @@ mod tests {
         engine.realm_mut().vm.reset_fuel(1_000);
         let endless = "[...{ [Symbol.iterator]: () => ({ next: () => ({}) }) }]";
         let error = engine.eval_script(endless).expect_err("endless");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    #[test]
+    fn spreading_a_large_sparse_array_runs_out_of_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let source = "var a = []; a.length = 5000000; [...a].length";
+        let error = engine.eval_script(source).expect_err("sparse spread");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    #[test]
+    fn spreading_a_long_string_uses_up_the_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let source = "[...'x'.repeat(5000)].length";
+        let error = engine.eval_script(source).expect_err("long string spread");
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     }
 
