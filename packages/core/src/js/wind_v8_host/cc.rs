@@ -103,7 +103,7 @@ fn export_realm(handle: &RealmHandle) -> Option<RealmGraph> {
     let vm = lease.vm();
     let all_roots = vm.collect_roots();
     let mut remove: HashMap<u64, usize> = HashMap::new();
-    for value in &vm.native_objects {
+    for value in vm.host_roots.iter() {
         let bits = value.to_bits();
         if proxy_bits.contains(&bits) {
             *remove.entry(bits).or_insert(0) += 1;
