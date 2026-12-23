@@ -881,8 +881,8 @@ impl<'a> Sweep<'a, '_> {
                         if let Some(b) = space.border_override {
                             let border = child.style.border.map(|v| v.max(0.0));
                             used.edge_left += b[3] - border[3];
-                            used.edge_top += b[0] - border[0];
                             used.top_parts = (b[0], used.top_parts.1);
+                            used.edge_top = used.top_parts.1 + b[0];
                             used.edges_x += (b[3] + b[1]) - (border[3] + border[1]);
                             used.edges_y += (b[0] + b[2]) - (border[0] + border[2]);
                         }
@@ -1079,8 +1079,7 @@ impl<'a> Sweep<'a, '_> {
         if !matches!(
             own.display,
             DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
-        ) || self.has_floats()
-        {
+        ) {
             return None;
         }
         let layout = self.islands.layout;
@@ -1090,6 +1089,7 @@ impl<'a> Sweep<'a, '_> {
         let (edge_left, parent_record, parent_style) =
             (parent.used.edge_left, parent.record, parent.style);
         let parent_style = &self.styles.get(parent_style).style;
+        let parent_dir = parent_style.direction;
         let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
         let used = resolve_in(
             own,
@@ -1113,6 +1113,19 @@ impl<'a> Sweep<'a, '_> {
             space.available.block = parent_height.unwrap_or(0.0);
             space.fixed_inline = Some(parent_width);
         }
+        let blocked = {
+            let parent = &self.state.frames[index];
+            let mut pending = parent.pending;
+            pending.append_start(self.doc, Some(node), used.margin_top);
+            let closed = parent.open.with(pending);
+            let at =
+                parent.bfc_top + parent.cursor + closed.sum().min(closed.sum() - parent.open.sum());
+            self.floats_of(index)
+                .is_some_and(|floats| floats.has_old() || (!floats.is_empty() && floats.end() > at))
+        };
+        if blocked {
+            return None;
+        }
         let x = edge_left + used.margin_left + used.shift.0;
         let result = self.container(id, parent_record, used, &space);
         if self.work.depth == 0 {
@@ -1123,7 +1136,11 @@ impl<'a> Sweep<'a, '_> {
         }
         let record = result.ok()?;
         let root = self.records.blocks.get_mut(record)?;
-        root.x = x;
+        let delta = match parent_dir {
+            Direction::Ltr => 0.0,
+            Direction::Rtl => used.width + used.edges_x - root.width,
+        };
+        root.x = x + delta;
         let island = Island {
             rect: root.rect(),
             margin_top: used.margin_top,
