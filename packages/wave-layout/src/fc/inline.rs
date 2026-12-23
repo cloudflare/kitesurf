@@ -14,10 +14,12 @@ mod justify;
 mod prepared;
 mod ruby_lines;
 mod spacing_trim;
+mod word_pieces;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
+use word_pieces::{Piece, WordPieces};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
 use super::floats::{FloatFrame, LineFloat};
 use super::first_line::{first_line_break_before, first_line_cutoff, first_line_marker, first_line_note_break, first_line_style_at, split_first_line_text, FirstLineRun};
@@ -2419,6 +2421,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let lang = markup5ever::LocalName::from("lang");
     let mut language_cache = None;
     let (mut carried, mut next_language) = (None, None);
+    let mut open_inset = 0.0f32;
+    let mut open_edges: Vec<f32> = Vec::new();
     for ri in 0..s.raw.len() {
         match s.raw[ri] {
             Raw::Text(text) => {
@@ -2451,7 +2455,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                     (next, language)
                 });
                 next_language = next.map(|(_, language)| language);
-                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, available, ja_zh_locale, language, boundary_break, carried, next);
+                let room = available.map(|a| (a - open_inset).max(0.0));
+                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, room, open_inset, ja_zh_locale, language, boundary_break, carried, next);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -2475,6 +2480,15 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 }));
             }
             Raw::Edge(edge, start) => {
+                if !edge.is_ruby {
+                    if start {
+                        let total = edge.width + edge.other_width;
+                        open_edges.push(total);
+                        open_inset += total;
+                    } else if let Some(total) = open_edges.pop() {
+                        open_inset -= total;
+                    }
+                }
                 s.items.push(Item::Edge(edge));
                 if let Some(owner) = edge.node_id.filter(|_| start).and_then(|node| s.relative_owners.get_mut(&node)) {
                     (owner.offset_y, owner.base) = (edge.offset_y, edge.base);
@@ -2953,6 +2967,7 @@ fn shape_text(
     s: &mut InlineScratch,
     advance_only: bool,
     available: Option<f32>,
+    open_inset: f32,
     ja_zh_locale: bool,
     language: Option<&str>,
     boundary_break: bool,
@@ -3028,7 +3043,6 @@ fn shape_text(
         // Kept spaces before a newline are part of the line, unless its word was cut.
         let mut hangs = !(is_kept && br.mandatory);
         let mut part_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
-        let shaped_glyphs_mark = shaped.glyphs.len();
         let shaped_runs_mark = shaped.runs.len();
         let mut trailing = 0.0;
         macro_rules! make_input {
@@ -3086,23 +3100,17 @@ fn shape_text(
         }
         let segment_chars = source[start..visible_end].chars().count();
         let total_advance: f32 = parts_pool[part_start as usize..].iter().map(|part| part.run.advance).sum();
-        // Spaces before a kept newline hang when they do not fit, so they neither split the word
-        // before them nor move to a line of their own.
-        let mut word_end = visible_end;
-        let mut hanging = 0.0f32;
-        if br.mandatory && style.white_space == WhiteSpaceMode::PreWrap && style.overflow_wrap != OverflowWrap::Normal {
-            word_end = start + trim_end_ws_len(&source[start..visible_end]);
-            let spaces = shaped.glyphs[shaped_glyphs_mark..].iter().filter(|glyph| glyph.cluster as usize >= word_end);
-            hanging = spaces.map(|glyph| if is_vertical { glyph.y_advance } else { glyph.x_advance }).sum();
-        }
-        let word_advance = total_advance - hanging;
+        // A collapsible space at the end of a line takes no advance, so the word before it is
+        // measured without that space.
+        let word_end = trim.max(start);
+        let word_advance = (total_advance - trailing).max(0.0);
         let split_overflow = match style.overflow_wrap {
             OverflowWrap::Anywhere => available.map_or(advance_only, |avail| word_advance > avail),
             OverflowWrap::BreakWord => available.is_some_and(|avail| word_advance > avail),
             OverflowWrap::Normal => false,
         };
         if style.overflow_wrap != OverflowWrap::Normal && segment_chars > 1 {
-            size_use.widest_word = size_use.widest_word.max(word_advance);
+            size_use.widest_word = size_use.widest_word.max(word_advance + open_inset);
             size_use.split |= split_overflow;
             if style.overflow_wrap == OverflowWrap::Anywhere && !split_overflow && style.white_space.allows_wrap() {
                 let clusters = Clusters::of(&parts_pool[part_start as usize..], &shaped.glyphs);
@@ -3113,36 +3121,43 @@ fn shape_text(
             && segment_chars > 1
             && !source[start..visible_end].chars().all(char::is_whitespace)
         {
+            let mut pieces = WordPieces::new(if advance_only { Vec::new() } else { parts_pool[part_start as usize..].to_vec() });
             parts_pool.truncate(part_start as usize);
-            shaped.glyphs.truncate(shaped_glyphs_mark);
             shaped.runs.truncate(shaped_runs_mark);
             let mut run_idx = 0usize;
             let boundaries = grapheme_boundaries(&source[start..word_end]);
-            for window in boundaries.windows(2) {
+            let last_piece = boundaries.len().saturating_sub(2);
+            for (piece_index, window) in boundaries.windows(2).enumerate() {
                 let char_start = start + window[0] as usize;
                 let char_end = start + window[1] as usize;
+                let attach_trailing = piece_index == last_piece && !br.mandatory;
+                let slice_end = if attach_trailing { visible_end } else { char_end };
                 let level = if let Some(level) = single_level {
                     level
                 } else {
                     run_level_at(bidi, &mut run_idx, char_start, source.len(), base_level)
                 };
                 let piece_start = u32::try_from(parts_pool.len()).unwrap_or(u32::MAX);
-                let mut piece_trailing = 0.0;
-                if char_start < char_end {
+                let mut piece_trailing = 0.0f32;
+                let piece_trim = if attach_trailing { trim } else { slice_end };
+                if advance_only {
                     let mut input = make_input!(level);
-                    input.trim = char_end;
+                    input.trim = piece_trim;
                     input.trailing = &mut piece_trailing;
-                    shape_range_with_bidi(&mut input, char_start, char_end);
+                    shape_range_with_bidi(&mut input, char_start, slice_end);
+                } else {
+                    let piece = Piece { start: char_start, word_end: char_end, trim: piece_trim, end: slice_end };
+                    piece_trailing = pieces.push(piece, &shaped.glyphs, parts_pool);
                 }
-                let piece_len = u16::try_from(parts_pool.len() - piece_start as usize).unwrap_or(u16::MAX);
+                let piece_len = u16::try_from(parts_pool.len().saturating_sub(piece_start as usize)).unwrap_or(u16::MAX);
                 let visible = content(&source[char_start..char_end], style.white_space);
                 let breaks_after_word = !br.mandatory && (!is_sentinel || boundary_break);
                 items.push(Item::Text(TextAtom {
                     part_start: piece_start,
                     part_len: piece_len,
-                    trailing_width: if style.white_space == WhiteSpaceMode::BreakSpaces { 0.0 } else { piece_trailing },
-                    trailing_space: piece_trailing,
-                    kept_space: 0.0,
+                    trailing_width: if attach_trailing && hangs && style.white_space != WhiteSpaceMode::BreakSpaces { piece_trailing } else { 0.0 },
+                    trailing_space: if attach_trailing { piece_trailing } else { 0.0 },
+                    kept_space: if attach_trailing && is_kept { piece_trailing } else { 0.0 },
                     starts_space: source[char_start..char_end].chars().next().is_some_and(is_collapsible_space),
                     visible,
                     break_after: style.white_space.allows_wrap() && (char_end < word_end || breaks_after_word),

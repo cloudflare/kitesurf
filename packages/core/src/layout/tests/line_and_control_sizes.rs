@@ -16,6 +16,13 @@ fn assert_boxes(html: &str, want: &str) {
     assert_page(&format!("{STYLE}{html}"), want);
 }
 
+fn rect(dom: &DomHandle, selector: &str) -> (f32, f32, f32, f32) {
+    let node = dom.query_selector(selector).expect("selector");
+    dom.test_get_inline_aware_rect(node as u32)
+}
+
+const SERIF_FONT: &[u8] = include_bytes!("../../../../engine/public/fonts/NotoSerif.ttf");
+
 #[test]
 fn a_percentage_width_lets_a_text_control_shrink_but_not_a_check_box() {
     assert_boxes(
@@ -102,6 +109,123 @@ fn a_child_with_a_margin_does_not_grow_the_rect_of_its_span() {
         (a, b),
         (c + 2.0, c + 2.0),
         "the padding of the link counts without a margin"
+    );
+}
+
+#[test]
+fn a_trailing_space_takes_no_advance_with_overflow_wrap() {
+    let measure = DomHandle::new(
+        "<!DOCTYPE html><style>body{margin:0;font:16px/20px sans-serif}\
+         span{display:inline-block;white-space:nowrap}</style><span id=w>Word</span>",
+        "https://example.com/",
+    );
+    measure.set_viewport(800, 600);
+    measure.resolve_layout();
+    let width = rect(&measure, "#w").2;
+    let html = format!(
+        "<!DOCTYPE html><style>body{{margin:0;font:16px/20px sans-serif}}\
+         a{{display:block;width:{width}px;overflow-wrap:break-word}}\
+         span{{display:inline-block;white-space:pre}}</style>\
+         <a id=with>Word </a><a id=without>Word</a>\
+         <a id=anywhere style='overflow-wrap:anywhere'>Word </a>\
+         <a id=normal style='overflow-wrap:normal'>Word </a>\
+         <span id=pre>Word </span><span id=preword>Word</span>"
+    );
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let line = rect(&dom, "#without").3;
+    for selector in ["#with", "#without", "#anywhere", "#normal"] {
+        assert!(
+            (rect(&dom, selector).3 - line).abs() < 0.05,
+            "{selector} must stay on one line"
+        );
+    }
+    assert!((rect(&dom, "#with").2 - width).abs() < 0.05);
+    assert!(
+        rect(&dom, "#pre").2 > rect(&dom, "#preword").2 + 0.05,
+        "pre keeps the space"
+    );
+}
+
+#[test]
+fn inline_insets_count_when_a_word_must_split() {
+    let measure = DomHandle::new(
+        "<!DOCTYPE html><style>body{margin:0;font:16px/20px sans-serif}\
+         span{display:inline-block;white-space:nowrap}</style>\
+         <span id=w>ConverterNotFoundError</span>",
+        "https://example.com/",
+    );
+    measure.set_viewport(800, 600);
+    measure.resolve_layout();
+    let width = rect(&measure, "#w").2 + 4.0;
+    let html = format!(
+        "<!DOCTYPE html><style>body{{margin:0;font:16px/20px sans-serif}}\
+         div{{width:{width}px;overflow-wrap:break-word}}</style>\
+         <div id=plain>ConverterNotFoundError</div>\
+         <div id=small><span style='padding:0 1px'>ConverterNotFoundError</span></div>\
+         <div id=pad><span style='padding:0 4px'>ConverterNotFoundError</span></div>\
+         <div id=margin><span style='margin:0 4px'>ConverterNotFoundError</span></div>\
+         <div id=border><span style='border-left:4px solid;border-right:4px solid'>\
+         ConverterNotFoundError</span></div>"
+    );
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let one = rect(&dom, "#plain").3;
+    assert!(
+        (rect(&dom, "#small").3 - one).abs() < 0.05,
+        "a small inset still fits"
+    );
+    for selector in ["#pad", "#margin", "#border"] {
+        assert!(
+            rect(&dom, selector).3 > one + 0.05,
+            "{selector} must split the word"
+        );
+    }
+}
+
+#[test]
+fn a_split_word_keeps_its_kerning_on_each_line() {
+    let text = "PA".repeat(200);
+    let deliver = |dom: &DomHandle| {
+        dom.doc_for_test()
+            .borrow_mut()
+            .deliver_font("plain", SERIF_FONT.to_vec());
+        dom.layout_dirty.set(true);
+    };
+    let measure_html = format!(
+        "<!DOCTYPE html><style>html,body{{margin:0}}\
+         span{{display:inline-block;font:16px/20px plain;white-space:nowrap}}</style>\
+         <span id=kern>{text}</span>\
+         <span id=raw style='word-break:break-all'>{text}</span>"
+    );
+    let measure = DomHandle::new(&measure_html, "https://example.com/");
+    measure.set_viewport(10000, 200);
+    deliver(&measure);
+    measure.resolve_layout();
+    let kern = rect(&measure, "#kern").2;
+    let raw = rect(&measure, "#raw").2;
+    assert!(
+        kern < raw - 0.05,
+        "the font must kern the pair: {kern} vs {raw}"
+    );
+    let width = (kern + raw) / 4.0;
+    let html = format!(
+        "<!DOCTYPE html><style>html,body{{margin:0}}\
+         div{{display:block;width:{width}px;font:16px/20px plain;margin:0}}</style>\
+         <div id=wrapped style='overflow-wrap:break-word'>{text}</div>\
+         <div id=raw style='word-break:break-all'>{text}</div>"
+    );
+    let dom = DomHandle::new(&html, "https://example.com/");
+    dom.set_viewport(10000, 600);
+    deliver(&dom);
+    dom.resolve_layout();
+    let wrapped = rect(&dom, "#wrapped").3;
+    let raw = rect(&dom, "#raw").3;
+    assert!(
+        wrapped < raw,
+        "a kerned split word takes fewer lines: {wrapped} vs {raw}"
     );
 }
 
