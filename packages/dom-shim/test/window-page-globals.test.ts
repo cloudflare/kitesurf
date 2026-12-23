@@ -40,7 +40,6 @@ it("keeps host globals captured at the baseline off the window's own keys", () =
   });
   const { window: win } = installWindow({} as DocumentImpl);
   captureWindowGlobalBaseline();
-  Reflect.deleteProperty(globalThis, BASELINE_NAME);
 
   expect(Object.getOwnPropertyNames(win)).not.toContain(BASELINE_NAME);
   expect(Object.getOwnPropertyDescriptor(win, BASELINE_NAME)).toBeUndefined();
