@@ -11,11 +11,11 @@ use crate::heap::Heap;
 use crate::host::HostHooks;
 use crate::value::Value;
 
-pub(crate) const MARK_STEP: usize = 75_000;
+pub(crate) const MARK_STEP: usize = 150000;
 pub(crate) const MIN_OBJECTS: usize = 100_000;
 pub(crate) const MIN_LIVE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MIN_ROOM: usize = 2 * 1024 * 1024;
-const MAX_MARK_WINDOW: usize = 12 * 1024 * 1024;
+const MAX_MARK_WINDOW: usize = 6 * 1024 * 1024;
 const MIN_INTERVAL: usize = 64 * 1024;
 const MAX_STEP_MULT: usize = 4;
 const FINISH_QUEUED: usize = 256;
@@ -50,7 +50,7 @@ impl Marking {
         Self {
             work: Work::new(true),
             limit,
-            pace_goal: limit.saturating_sub(room / 4),
+            pace_goal: limit.saturating_sub(room / 8),
             nodes_at_start: nodes.max(1),
             expected: expected.max(MARK_STEP),
             live_bytes,
