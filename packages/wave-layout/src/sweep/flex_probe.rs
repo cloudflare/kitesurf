@@ -50,14 +50,16 @@ impl ItemSizes for Answers<'_, '_> {
             space.fixed_block = stretch;
             space.available.block = height;
         }
-        set_item_block_basis(
-            &mut space,
-            child.node.kind,
-            child.style,
-            self.cfg.content_block,
-            stretch,
-        );
-        space.ignore_preferred_inline = true;
+        if self.cfg.is_row {
+            set_item_block_basis(
+                &mut space,
+                child.node.kind,
+                child.style,
+                self.cfg.content_block,
+                stretch,
+            );
+            space.ignore_preferred_inline = true;
+        }
         let sizes = self.ctx.measure_intrinsic(child.id, &space);
         (sizes.min_content, sizes.max_content)
     }
@@ -73,7 +75,24 @@ impl ItemSizes for Answers<'_, '_> {
             block.unwrap_or(0.0),
             block.is_some(),
         );
-        space.definite_block = block.is_some() && child.style.height.is_auto();
+        if self.cfg.is_row {
+            space.definite_block = block.is_some() && child.style.height.is_auto();
+        } else if block.is_none() {
+            if !child.style.height.is_auto() {
+                space.content_sized = Some(child.id);
+            }
+        } else {
+            let has_basis = child
+                .style
+                .flex_basis
+                .resolve(self.cfg.content_block)
+                .is_some()
+                || child.style.height.resolve(self.cfg.content_block).is_some();
+            let grown = self.cfg.content_block.is_none()
+                && (!has_basis || child.style.flex_basis.has_percentage());
+            space.grown_box = grown.then_some(child.id);
+            space.definite_block = !grown;
+        }
         let m = self.ctx.probe(child.id, &space);
         let mode = self.cfg.style.writing_mode;
         ItemSize {
@@ -202,13 +221,17 @@ impl<'a> Probe<'a> {
         let cfg = Cfg {
             style,
             space,
-            is_row: true,
+            is_row: style.flex_direction == FlexDirection::Row,
             main_reverse: false,
             cross_reverse: false,
             content_inline: inline,
             content_block: block,
             content_origin_block: container.origin.1,
-            main_gap: style.column_gap.resolve(inline),
+            main_gap: if style.flex_direction == FlexDirection::Row {
+                style.column_gap.resolve(inline)
+            } else {
+                style.row_gap.resolve(block.unwrap_or(0.0))
+            },
             is_grown: false,
         };
         let mut answers = Answers {

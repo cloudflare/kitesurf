@@ -7,9 +7,10 @@
 use crate::fc::flex::helpers::{
     align_lines, align_offset, aligns_by_baseline, aligns_safely, assign_column_offsets,
     box_border_size, build_lines, clamp_size, effective_align, flex_line, is_oof, logical_margins,
-    margin_sum, relative_offset, resolve_box, resolve_len, stretched_row_cross, AxisCtx,
+    line_extent, line_hyp_extent, margin_sum, relative_offset, resolve_box, resolve_len,
+    stretched_row_cross, AxisCtx,
 };
-use crate::fc::flex::{Item, Line};
+use crate::fc::flex::{Item, Line, EPS};
 use crate::geometry::{Direction, PhysicalRect};
 use crate::style_extract::{
     AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPct, LengthPctAuto, OverflowMode,
@@ -40,7 +41,6 @@ pub(super) enum Refusal {
     Positioned,
     Percentage,
     Ratio,
-    Column,
     Keyword,
     SpecialItem,
     Missing,
@@ -84,38 +84,84 @@ fn stretch(item: &Item, style: &BoxStyle) -> bool {
 }
 
 impl Container<'_> {
-    fn item(&self, i: usize, sizes: &mut impl ItemSizes) -> Result<Item, Refusal> {
+    fn row(&self) -> bool {
+        self.style.flex_direction == FlexDirection::Row
+    }
+
+    fn axes<T>(&self, inline: T, block: T) -> (T, T) {
+        if self.row() {
+            (inline, block)
+        } else {
+            (block, inline)
+        }
+    }
+
+    fn item(
+        &self,
+        i: usize,
+        sizes: &mut impl ItemSizes,
+        measured: &mut Option<ItemSize>,
+    ) -> Result<Item, Refusal> {
         let s = sizes.style(i);
         let pad = s.padding.map(|v| v.resolve(self.inline).max(0.0));
         let border = s.border.map(|v| v.max(0.0));
         let edge = |k: usize| pad[k] + border[k];
-        let main_pb = edge(3) + edge(1);
-        let cross_pb = edge(0) + edge(2);
+        let (main_pb, cross_pb) = self.axes(edge(3) + edge(1), edge(0) + edge(2));
         let margin = logical_margins(
             s.margin.map(|v| resolve_len(v, Some(self.inline))),
             s.writing_mode,
             s.direction,
         );
-        let main_margin = [margin[0], margin[1]];
-        let cross_margin = [margin[2], margin[3]];
-        let main = |v| resolve_box(v, Some(self.inline), main_pb, s.box_sizing);
-        let cross = |v| resolve_box(v, self.block, cross_pb, s.box_sizing);
-        let preferred = main(s.width);
+        let (main_margin, cross_margin) = self.axes([margin[0], margin[1]], [margin[2], margin[3]]);
+        let (main_basis, cross_basis) = self.axes(Some(self.inline), self.block);
+        let (main_style, cross_style) = self.axes(s.width, s.height);
+        let (main_min, cross_min) = self.axes(s.min_width, s.min_height);
+        let (main_max, cross_max) = self.axes(s.max_width, s.max_height);
+        let (overflow, _) = self.axes(s.overflow_x, s.overflow_y);
+        let main = |v| resolve_box(v, main_basis, main_pb, s.box_sizing);
+        let cross = |v| resolve_box(v, cross_basis, cross_pb, s.box_sizing);
+        let preferred = main(main_style);
         let fixed = main(s.flex_basis).or(preferred);
-        let mut min_main = main(s.min_width).unwrap_or(0.0);
-        let max_main = main(s.max_width).unwrap_or(f32::INFINITY).max(min_main);
-        let min_cross = cross(s.min_height).unwrap_or(0.0);
-        let max_cross = cross(s.max_height).unwrap_or(f32::INFINITY).max(min_cross);
-        let cross_prop = cross(s.height);
-        let auto_min = s.min_width.is_auto()
-            && matches!(s.overflow_x, OverflowMode::Visible | OverflowMode::Clip);
+        let mut min_main = main(main_min).unwrap_or(0.0);
+        let max_main = main(main_max).unwrap_or(f32::INFINITY).max(min_main);
+        let min_cross = cross(cross_min).unwrap_or(0.0);
+        let max_cross = cross(cross_max).unwrap_or(f32::INFINITY).max(min_cross);
+        let cross_prop = cross(cross_style);
+        let auto_min =
+            main_min.is_auto() && matches!(overflow, OverflowMode::Visible | OverflowMode::Clip);
         let can_shrink = s.flex_shrink > 0.0 || fixed != preferred;
         let needs_min = auto_min && can_shrink && preferred != Some(0.0) && max_main > 0.0;
-        let stretched = stretched_row_cross(self.style, s, self.block, cross_pb, cross_margin);
-        let (min, max) = if fixed.is_none() || needs_min {
-            sizes.intrinsic(i, stretched)
+        let mut cross_pre = 0.0;
+        let (min, max) = if self.row() {
+            let stretched = stretched_row_cross(self.style, s, self.block, cross_pb, cross_margin);
+            if fixed.is_none() || needs_min {
+                sizes.intrinsic(i, stretched)
+            } else {
+                (0.0, 0.0)
+            }
         } else {
-            (0.0, 0.0)
+            let fills = effective_align(s.align_self, self.style.align_items)
+                == AlignValue::Stretch
+                && cross_style.is_auto()
+                && cross_margin.iter().all(Option::is_some)
+                && self.style.flex_wrap == FlexWrap::NoWrap;
+            let width = if let Some(width) = cross_prop {
+                width
+            } else if fills {
+                (self.inline - cross_pb - margin_sum(cross_margin)).max(0.0)
+            } else {
+                let (min, max) = sizes.intrinsic(i, None);
+                max.max(0.0).min(self.inline.max(min.max(0.0)))
+            };
+            cross_pre = clamp_size(width, min_cross, max_cross);
+            if fixed.is_none() || needs_min {
+                let size = sizes.at(i, cross_pre, None);
+                *measured = Some(size);
+                let content = (size.block - main_pb).max(0.0);
+                (content, content)
+            } else {
+                (0.0, 0.0)
+            }
         };
         if needs_min {
             min_main = min_main.max(min.min(max_main).min(preferred.unwrap_or(f32::INFINITY)));
@@ -151,9 +197,9 @@ impl Container<'_> {
             border_cross: cross_pb,
             baseline: 0.0,
             last_baseline: 0.0,
-            cross_pre: 0.0,
+            cross_pre,
             block_offset: 0.0,
-            cross_auto: s.height.is_auto(),
+            cross_auto: cross_style.is_auto(),
             main_definite: fixed.is_some(),
             ortho_cross: None,
             tried: Default::default(),
@@ -168,13 +214,14 @@ impl Container<'_> {
             return Err(Refusal::Positioned);
         }
         if self.block.is_none()
-            && [s.height, s.min_height, s.max_height, s.inset[0], s.inset[2]]
-                .into_iter()
-                .any(LengthPctAuto::has_percentage)
+            && ((!self.row() && s.flex_basis.has_percentage())
+                || [s.height, s.min_height, s.max_height, s.inset[0], s.inset[2]]
+                    .into_iter()
+                    .any(LengthPctAuto::has_percentage))
         {
             return Err(Refusal::Percentage);
         }
-        if [s.width, s.min_width, s.flex_basis]
+        if [s.width, s.min_width, s.height, s.min_height, s.flex_basis]
             .into_iter()
             .any(|v| !v.is_auto() && v.resolve(Some(self.inline)).is_none())
             || s.height == LengthPctAuto::Stretch
@@ -188,7 +235,7 @@ impl Container<'_> {
         let mode = self.style.writing_mode;
         let dir = self.style.direction;
         AxisCtx {
-            is_inline: false,
+            is_inline: !self.row(),
             reverse: false,
             mode,
             dir,
@@ -213,8 +260,11 @@ impl Container<'_> {
         if style.has_size_containment() {
             return Err(Refusal::Containment);
         }
-        if style.flex_direction != FlexDirection::Row {
-            return Err(Refusal::Column);
+        if !matches!(
+            style.flex_direction,
+            FlexDirection::Row | FlexDirection::Column
+        ) {
+            return Err(Refusal::Direction);
         }
         if style.flex_wrap == FlexWrap::WrapReverse {
             return Err(Refusal::Direction);
@@ -240,36 +290,66 @@ impl Container<'_> {
         lines.clear();
         measured.clear();
         rects.clear();
-        for i in 0..count {
-            items.push(self.item(i, sizes)?);
-        }
         measured.resize(count, None);
-        let gap = style.column_gap.resolve(self.inline).max(0.0);
-        let cross_gap = style.row_gap.resolve(self.block.unwrap_or(0.0)).max(0.0);
-        build_lines(items, style.flex_wrap, true, self.inline, gap, lines);
-        for line in lines.iter_mut() {
-            line.main_size = self.inline;
-            flex_line(items, line.start, line.end, self.inline, gap);
-            self.measure_line(line, items, measured, sizes);
+        for (i, size) in measured.iter_mut().enumerate() {
+            items.push(self.item(i, sizes, size)?);
         }
-        let auto = lines.iter().map(|l| l.cross).sum::<f32>()
-            + cross_gap * lines.len().saturating_sub(1) as f32;
-        let block = self.block.unwrap_or_else(|| {
-            clamp_size(
-                auto,
-                self.limit(style.min_height).unwrap_or(0.0),
-                self.limit(style.max_height).unwrap_or(f32::INFINITY),
-            )
+        let (gap, cross_gap) = self.axes(
+            style.column_gap.resolve(self.inline).max(0.0),
+            style.row_gap.resolve(self.block.unwrap_or(0.0)).max(0.0),
+        );
+        let min = self.limit(style.min_height).unwrap_or(0.0);
+        let max = self.limit(style.max_height).unwrap_or(f32::INFINITY);
+        let main = if self.row() {
+            Some(self.inline)
+        } else {
+            self.block
+        };
+        let limit = main.unwrap_or(max);
+        build_lines(items, style.flex_wrap, limit.is_finite(), limit, gap, lines);
+        let main_size = main.unwrap_or_else(|| {
+            let longest = lines
+                .iter()
+                .map(|l| line_hyp_extent(items, l.start, l.end, gap))
+                .fold(0.0, f32::max);
+            clamp_size(longest, min, max)
         });
+        for line in lines.iter_mut() {
+            line.main_size = main_size;
+            flex_line(items, line.start, line.end, main_size, gap);
+            if self.row() {
+                self.measure_line(line, items, measured, sizes);
+            } else {
+                self.column_line(line, items, measured, sizes);
+            }
+        }
+        let block = self.block.unwrap_or_else(|| {
+            let auto = if self.row() {
+                lines.iter().map(|l| l.cross).sum::<f32>()
+                    + cross_gap * lines.len().saturating_sub(1) as f32
+            } else {
+                lines
+                    .iter()
+                    .map(|l| line_extent(items, l.start, l.end, gap))
+                    .fold(0.0, f32::max)
+            };
+            clamp_size(auto, min, max)
+        });
+        let (main_size, cross_size) = self.axes(self.inline, block);
+        if main.is_none() {
+            for line in lines.iter_mut() {
+                line.main_size = block;
+            }
+        }
         if style.flex_wrap == FlexWrap::NoWrap {
             if let Some(line) = lines.first_mut() {
-                line.cross = block;
+                line.cross = cross_size;
             }
         }
         align_lines(
             lines,
             (style.align_content, style.align_content_safe()),
-            block,
+            cross_size,
             cross_gap,
             style.flex_wrap,
             self.cross_axis(),
@@ -277,14 +357,14 @@ impl Container<'_> {
         // The offset helper uses the block axis. In horizontal LTR rows only right needs
         // translating: on a block axis it would fall back to start.
         let justify = match style.justify_content {
-            AlignValue::Right => AlignValue::End,
+            AlignValue::Right if self.row() => AlignValue::End,
             other => other,
         };
         assign_column_offsets(
             items,
             lines,
             (justify, style.justify_content_safe()),
-            self.inline,
+            main_size,
             gap,
             false,
             style.writing_mode,
@@ -299,7 +379,7 @@ impl Container<'_> {
             for i in line.start..line.end {
                 let item = &mut items[i];
                 let align = effective_align(item.align_self, style.align_items);
-                if stretch(item, style) {
+                if self.row() && stretch(item, style) {
                     let keeps = measured[i].is_some_and(|m| {
                         m.block == item.border_cross
                             && m.block + margin_sum(item.cross_margin) == line.cross
@@ -312,15 +392,22 @@ impl Container<'_> {
                         measured[i] = None;
                     }
                 }
+                if !self.row() && stretch(item, style) && style.flex_wrap != FlexWrap::NoWrap {
+                    let content =
+                        (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
+                    item.cross = clamp_size(content, item.min_cross, item.max_cross);
+                    item.border_cross = item.cross + item.cross_pb;
+                }
                 let rect = self.place(line, item, sizes.style(i), align);
                 rects.push(rect);
-                let first = line.start == 0
+                let first = self.row()
+                    && line.start == 0
                     && align == AlignValue::Baseline
                     && aligns_by_baseline(item, align)
                     && result.first.is_none();
                 if i == 0 || first || i + 1 == count {
-                    let m =
-                        measured[i].unwrap_or_else(|| sizes.at(i, item.target, Some(item.cross)));
+                    let (inline, height) = self.axes(item.target, item.cross);
+                    let m = measured[i].unwrap_or_else(|| sizes.at(i, inline, Some(height)));
                     let base = rect.y + m.first.unwrap_or(rect.height);
                     fallback.get_or_insert(base);
                     if first {
@@ -332,6 +419,36 @@ impl Container<'_> {
         }
         result.first = result.first.or(fallback);
         Ok(result)
+    }
+
+    fn column_line(
+        &self,
+        line: &mut Line,
+        items: &mut [Item],
+        measured: &mut [Option<ItemSize>],
+        sizes: &impl ItemSizes,
+    ) {
+        for i in line.start..line.end {
+            let item = &mut items[i];
+            item.cross = item.cross_pre;
+            item.border_cross = item.cross + item.cross_pb;
+            line.cross = line
+                .cross
+                .max(item.border_cross + margin_sum(item.cross_margin));
+            let Some(m) = measured[i] else {
+                continue;
+            };
+            let given =
+                self.block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS;
+            if self.style.flex_wrap == FlexWrap::NoWrap
+                && item.target == (m.block - item.main_pb).max(0.0)
+                && !sizes.notices_height(i, given)
+            {
+                item.border_main = m.block;
+            } else if given || self.style.flex_wrap != FlexWrap::NoWrap {
+                measured[i] = None;
+            }
+        }
     }
 
     fn measure_line(
@@ -432,11 +549,13 @@ impl Container<'_> {
             )
         };
         let (dx, dy) = relative_offset(own, self.inline, self.block);
+        let (x, y) = self.axes(item.block_offset, line.origin + offset + start);
+        let (width, height) = self.axes(item.border_main, item.border_cross);
         PhysicalRect {
-            x: self.origin.0 + item.block_offset + dx,
-            y: self.origin.1 + (line.origin + offset + start) + dy,
-            width: item.border_main,
-            height: item.border_cross,
+            x: self.origin.0 + x + dx,
+            y: self.origin.1 + y + dy,
+            width,
+            height,
         }
     }
 }
