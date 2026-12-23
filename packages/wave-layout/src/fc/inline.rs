@@ -19,7 +19,7 @@ mod spacing_trim;
 pub(super) mod widths;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
-pub(crate) use plain::{LineFinder, Piece, Pieces};
+pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, Piece, Pieces};
 pub(crate) use prepared::PreparedInlines;
 use prepared::{prepare, ContentKey, SizeUse};
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -2130,10 +2130,13 @@ fn collect_direct_dom(
                     let Some(dummy) = crate::BoxId::from_index(0) else {
                         continue;
                     };
+                    let base = s.alignment.atomic(base, style_by_id(boxes, &s.dom_styles, sid).vertical_align);
+                    let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
+                    s.collapsed_buf.push(ATOMIC_PLACEHOLDER);
                     seen = true;
                     prior_space = false;
                     s.raw
-                        .push(Raw::Atomic(dummy, Some(nid), base, 0, (0.0, 0.0)));
+                        .push(Raw::Atomic(dummy, Some(nid), base, offset, (off_x, off_y)));
                     continue;
                 }
                 let offset = u32::try_from(s.collapsed_buf.len()).unwrap_or(u32::MAX);
@@ -6932,11 +6935,11 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{LineFinder, Piece, Pieces, PreparedInlines};
+pub(crate) use inner::{AtomicPos, AtomicSpec, LineFinder, Piece, Pieces, PreparedInlines};
 pub(crate) use inner::widths::Request as WidthsRequest;
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, file_line_metrics,
-    has_native_look, leading_extents, node_language, rounded_metrics, run_font_box,
-    style_font_box, style_font_metrics, style_metrics, text_field_metrics,
+    has_native_look, leading_extents, node_language, rounded_metrics, run_font_box, style_font_box,
+    style_font_metrics, style_metrics, text_field_metrics,
 };
 pub use inner::{layout_inline, measure_beside_floats, measure_inline, InlineScratch};
