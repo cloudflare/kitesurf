@@ -120,6 +120,7 @@ struct Indices {
     start: u32,
     epoch: u32,
     names: Names,
+    plain_array: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +135,7 @@ impl Indices {
         start: 0,
         epoch: 0,
         names: Names::Unknown,
+        plain_array: false,
     };
 }
 
@@ -183,7 +185,56 @@ pub(crate) fn inherits_no_index_at(vm: &mut Vm, start: Option<ObjectId>, index: 
     let Some(start) = start else {
         return true;
     };
+    if fast_chain_clear(vm, start) {
+        return true;
+    }
     !stores_indices(vm, start) && (names_no_index(vm, start) || !names_index(vm, start, index))
+}
+
+#[inline(always)]
+fn has_no_elements(vm: &Vm, id: ObjectId) -> bool {
+    vm.heap
+        .elements_of(id)
+        .is_none_or(|elements| vm.heap.elements.len(elements) == 0)
+}
+
+/// Verifies the standard `Array.prototype -> Object.prototype -> null` chain once per epoch so
+/// subsequent appends only check that neither prototype has elements.
+#[inline(always)]
+fn fast_chain_clear(vm: &Vm, start: ObjectId) -> bool {
+    let slot = start.raw() as usize % INDEX_CHAINS;
+    let known = vm.proto_cache.indices[slot];
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if known.start != start.raw()
+        || known.epoch != epoch
+        || !matches!(known.names, Names::Clear)
+        || !known.plain_array
+    {
+        return false;
+    }
+    has_no_elements(vm, start)
+        && vm
+            .intrinsics
+            .object_proto
+            .is_none_or(|proto| has_no_elements(vm, proto))
+}
+
+/// Fast path for `push` that skips reading the array length when the prototype chain is known
+/// clear of indices. Any prototype index or non-standard chain falls back to the indexed check.
+#[inline(always)]
+pub(crate) fn inherits_no_index_push(
+    vm: &mut Vm,
+    start: Option<ObjectId>,
+    elements: crate::value::ElementsId,
+) -> bool {
+    let Some(start) = start else {
+        return true;
+    };
+    if fast_chain_clear(vm, start) {
+        return true;
+    }
+    let length = vm.heap.elements.len(elements);
+    inherits_no_index_at(vm, Some(start), length)
 }
 
 /// Built-ins write elements without bumping an epoch, so those are looked at every time.
@@ -240,6 +291,7 @@ fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
         start: start.raw(),
         epoch,
         names: Names::Unknown,
+        plain_array: false,
     };
     if known.start == next.start && known.epoch == epoch {
         match known.names {
@@ -247,24 +299,48 @@ fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
             Names::Some => return false,
             // Reading every name costs more than one lookup, so it has to be worth it. Code that
             // changes prototypes between its writes never gets this far.
-            Names::Unknown => next.names = read_names(vm, start),
+            Names::Unknown => {
+                let (names, plain_array) = read_names(vm, start);
+                next.names = names;
+                next.plain_array = plain_array;
+            }
         }
     }
     vm.proto_cache.indices[slot] = next;
     matches!(next.names, Names::Clear)
 }
 
-fn read_names(vm: &mut Vm, start: ObjectId) -> Names {
+fn read_names(vm: &mut Vm, start: ObjectId) -> (Names, bool) {
     watch(vm, start, None);
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
         if own_names(vm, header).any(|atom| atom_index(vm, atom).is_some()) {
-            return Names::Some;
+            return (Names::Some, false);
         }
         current = header.proto;
     }
-    Names::Clear
+    (Names::Clear, is_plain_array_chain(vm, start))
+}
+
+fn is_plain_array_chain(vm: &Vm, start: ObjectId) -> bool {
+    if Some(start) != vm.intrinsics.array_proto {
+        return false;
+    }
+    let Some(object_proto) = vm.intrinsics.object_proto else {
+        return false;
+    };
+    let h1 = vm.heap.header(start);
+    let Some(second) = h1.proto else {
+        return false;
+    };
+    let h2 = vm.heap.header(second);
+    second == object_proto
+        && h2.proto.is_none()
+        && h1.kind == ObjectKind::Array
+        && h2.kind == ObjectKind::Ordinary
+        && !computes_properties(h1)
+        && !computes_properties(h2)
 }
 
 fn own_names(vm: &Vm, header: ObjHeader) -> impl Iterator<Item = Atom> + '_ {
