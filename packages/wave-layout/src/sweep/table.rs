@@ -18,7 +18,9 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
 use wave_dom::Document;
 use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
-use crate::style_extract::{BorderCollapse, BoxStyle, LengthPctAuto, TableLayoutMode};
+use crate::style_extract::{
+    BorderCollapse, BoxStyle, DisplayMode, FloatSide, LengthPctAuto, PositionKind, TableLayoutMode,
+};
 use crate::BoxId;
 
 /// What one item answers when it is laid out at a used inline size.
@@ -275,11 +277,20 @@ pub(super) fn layout(
     let spacing = track_spacing(sx, input.cols);
     let (min_b, max_b) = measure_columns(input, sizes, scratch, out);
     let avail = input.available.max(0.0);
+    let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+    let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute;
     let width = match input.imposed {
         Some(used) => used.max(min_b),
         None => match style.width.resolve(Some(input.basis)) {
             Some(w) => box_border_size(style, w.max(0.0), bp).max(min_b),
-            None => max_b.min(avail.max(min_b)).max(min_b),
+            None if absolute || is_float || style.display == DisplayMode::InlineTable => {
+                max_b.min(avail).max(min_b)
+            }
+            None => {
+                let margin =
+                    |side: usize| style.margin[side].resolve(Some(input.basis)).unwrap_or(0.0);
+                max_b.min(avail - margin(1) - margin(3)).max(min_b)
+            }
         },
     };
     let min_w = style
