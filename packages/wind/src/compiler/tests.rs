@@ -41,6 +41,7 @@ mod register_reuse;
 mod spill;
 mod super_home;
 mod switch_tables;
+mod syntax_order;
 mod tagged_template;
 mod generated;
 mod typeof_parens;
