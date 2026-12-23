@@ -241,7 +241,6 @@ fn step_ext(
     header: u32,
     payload: u32,
 ) -> ExtOutcome {
-    super::call::store_pc(vm, *pc);
     let op_byte = (header >> 8) as u8;
     let args = ExtArgs {
         arg0: (header >> 16) as u16,
@@ -250,21 +249,23 @@ fn step_ext(
     let base = vm.top_reg_base();
     // Loops and generators run these once per value, and often do less than what follows. All
     // they call keeps its own values alive.
-    if op_byte == ExtOp::IterStep as u8 {
-        let iter = base + usize::from(args.arg0 >> 8);
-        if let Some(generator) = iter::generator_of_loop(vm, iter)
-            && iter::start_step(vm, generator, instr_pc + 2)
-        {
-            return ExtOutcome::Pushed;
-        }
-        return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
-    }
     if op_byte == ExtOp::Yield as u8 {
         let source = base + usize::from(args.b0());
         if let Some(outcome) = iter::yield_plain(vm, source, args.arg0, instr_pc) {
             return outcome;
         }
+        super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
+    }
+    super::call::store_pc(vm, *pc);
+    if op_byte == ExtOp::IterStep as u8 {
+        let iter = base + usize::from(args.arg0 >> 8);
+        if let Some(generator) = iter::generator_of_loop(vm, iter)
+            && iter::start_step(vm, generator, args.reg0(), payload)
+        {
+            return ExtOutcome::Pushed;
+        }
+        return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
     // With a payload it makes the error itself, and the register only holds what that is about.
     if op_byte == ExtOp::Throw as u8

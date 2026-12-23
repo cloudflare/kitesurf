@@ -306,7 +306,7 @@ pub(crate) use iter_gen::{
 use super::*;
 
 pub(super) const GEN_META: usize = 10;
-const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; pub(super) const META_PC: usize = 2; const META_REG: usize = 3;
+const META_CLOSURE: usize = 0; const META_ARGC: usize = 1; pub(super) const META_PC: usize = 2; pub(super) const META_REG: usize = 3;
 pub(super) const META_YIELDED: usize = 4; pub(super) const META_DELEGATE: usize = 5; pub(super) const META_NEXT: usize = 6; pub(super) const META_YIELDSTAR: usize = 7; pub(super) const META_INITIAL: usize = 8; pub(super) const META_AWAIT: usize = 9;
 const HIDDEN_ASYNC_PROTO: &str = "__ks_async_gen_proto";
 
@@ -347,7 +347,7 @@ pub(super) fn push_meta(saved: &mut Vec<Value>, closure: ObjectId, argc: u16, me
 /// Moves the yielded value out of a suspended frame, which must not keep it alive: a frame
 /// can wait for much longer than anything else needs the value it waits for.
 pub(super) fn take_yielded(vm: &mut Vm, payload: u32) -> Value {
-    let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) else { return Value::UNDEFINED; };
+    let Some(mut data) = vm.heap.generators.get_raw_mut_storing(payload, Value::UNDEFINED) else { return Value::UNDEFINED; };
     data.saved.get_mut(META_YIELDED).map(core::mem::take).unwrap_or_default()
 }
 pub(super) fn saved_meta(saved: &[Value]) -> GenMeta {

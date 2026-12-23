@@ -13,7 +13,7 @@ use super::*;
 use crate::compiler::bytecode::decode_bx;
 use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_generator, push_suspended};
 use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
-use crate::vm::frame::{MAX_CALL_DEPTH, NO_RESULT};
+use crate::vm::frame::MAX_CALL_DEPTH;
 use crate::vm::{
     CallOutcome, NativeCallGuard, ReturnOutcome, VmRunGuard, exception, ic, sign_extend_24, upvalue,
 };
@@ -42,8 +42,38 @@ struct Consumer {
 /// A loop gets the value where its instruction says, and has no use for a result object.
 const LOOP: Consumer = Consumer {
     flags: FRAME_FEEDS_LOOP,
-    dest: NO_RESULT,
+    dest: 0,
 };
+
+#[inline(always)]
+fn loop_consumer(val_reg: u8, payload: u32) -> Consumer {
+    let delta = sign_extend_24(payload);
+    let dest = if delta > 0 && delta <= 255 {
+        u16::from(val_reg) | ((delta as u16) << 8)
+    } else {
+        0
+    };
+    Consumer {
+        flags: FRAME_FEEDS_LOOP,
+        dest,
+    }
+}
+
+#[inline(always)]
+fn feed_value(vm: &mut Vm, dest: u16, value: Value) {
+    let skip = dest >> 8;
+    if skip != 0 {
+        if let Some(caller) = vm.frames.last_mut() {
+            caller.pc = caller.pc.wrapping_add(u32::from(skip));
+            let slot = caller.reg_base as usize + usize::from(dest as u8);
+            if let Some(reg) = vm.regs.get_mut(slot) {
+                *reg = value;
+            }
+        }
+        return;
+    }
+    feed(vm, Some(value));
+}
 
 /// Where a suspended generator goes on, as its buffer has it. The registers stay there until
 /// the frame has room for them.
@@ -175,7 +205,11 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
     };
     let frame = push_generator(vm, closure.as_object()?, place)?;
     vm.regs[base - 1] = Value::from_object(generator);
-    if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+    if let Some(mut data) = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(payload, Value::UNDEFINED)
+    {
         let registers = &mut vm.regs[base..frame.reg_end as usize];
         let saved = data.saved.get_mut(GEN_META..);
         move_back(saved.unwrap_or_default(), registers);
@@ -192,17 +226,20 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
 
 /// Starts a step for the loop in the top frame, whose `IterStep` ends at `resume_pc`. False
 /// leaves the step to the instruction, which has done nothing yet.
-#[inline(never)]
-pub(crate) fn start_step(vm: &mut Vm, generator: ObjectId, resume_pc: u32) -> bool {
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
-    }
-    resume_plain(vm, generator, Value::UNDEFINED, LOOP).is_some()
+#[inline]
+pub(crate) fn start_step(vm: &mut Vm, generator: ObjectId, val_reg: u8, payload: u32) -> bool {
+    resume_plain(
+        vm,
+        generator,
+        Value::UNDEFINED,
+        loop_consumer(val_reg, payload),
+    )
+    .is_some()
 }
 
 /// Runs the `yield` of most generators: its value goes to a spread, a loop or a call right below,
 /// and no closure shares a variable. `None` leaves everything as it was, for `handle_yield`.
-#[inline(never)]
+#[inline]
 pub(crate) fn yield_plain(
     vm: &mut Vm,
     source: usize,
@@ -236,19 +273,19 @@ pub(crate) fn yield_plain(
         return None;
     }
     move_values(vm.regs.get_mut(base..base + saved.len())?, saved);
-    position[META_PC..META_INITIAL].copy_from_slice(&[
-        Value::from_i32(instr_pc as i32 + 2),
-        Value::from_i32(i32::from(reg)),
-        Value::UNDEFINED,
-        Value::UNDEFINED,
-        Value::UNDEFINED,
-        Value::FALSE,
-    ]);
+    position[META_PC] = Value::from_i32(instr_pc as i32 + 2);
+    position[META_REG] = Value::from_i32(i32::from(reg));
+    if position[META_YIELDSTAR] != Value::FALSE || !position[META_YIELDED].is_undefined() {
+        position[META_YIELDED] = Value::UNDEFINED;
+        position[META_DELEGATE] = Value::UNDEFINED;
+        position[META_NEXT] = Value::UNDEFINED;
+        position[META_YIELDSTAR] = Value::FALSE;
+    }
     data.state = GeneratorState::SuspendedYield;
     drop(data);
     vm.frames.pop();
     if flags & FRAME_FEEDS_LOOP != 0 {
-        feed(vm, Some(value));
+        feed_value(vm, dest, value);
         return Some(ExtOutcome::Caught);
     }
     let result = gen_result(vm, value, false);
@@ -334,7 +371,11 @@ fn resume(
         next,
         dest,
     });
-    if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+    if let Some(mut data) = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(payload, Value::UNDEFINED)
+    {
         data.state = GeneratorState::Executing;
         // Until its `yield*` ends, a generator does not touch its registers. So the copy
         // stays valid, and the next value of the delegate needs no new one.
@@ -419,7 +460,11 @@ fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
         if vm.open_upvals_top > frame.reg_base {
             close_captured(vm, payload, GEN_META, frame.reg_base);
         }
-        if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+        if let Some(mut data) = vm
+            .heap
+            .generators
+            .get_raw_mut_storing(payload, Value::UNDEFINED)
+        {
             data.state = GeneratorState::SuspendedYield;
         }
         pop_frame_cleanup(vm, frame);
@@ -443,7 +488,11 @@ fn deliver(vm: &mut Vm, frame: CallFrame, value: Value, done: bool) -> ExtOutcom
         return ExtOutcome::Unhandled;
     }
     if frame.has_flag(FRAME_FEEDS_LOOP) {
-        feed(vm, (!done).then_some(value));
+        if done {
+            feed(vm, None);
+        } else {
+            feed_value(vm, frame.ret_dst, value);
+        }
         return ExtOutcome::Caught;
     }
     let result = gen_result(vm, value, done);
