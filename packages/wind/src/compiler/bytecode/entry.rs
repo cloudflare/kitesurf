@@ -106,6 +106,11 @@ impl Entry {
     pub(crate) const fn parameters(self) -> usize {
         (self.0 >> 16) as u16 as usize
     }
+
+    #[inline(always)]
+    pub(crate) const fn from_raw(bits: u64) -> Self {
+        Self(bits)
+    }
 }
 
 fn is_default_derived_body(body: &ChunkBody) -> bool {

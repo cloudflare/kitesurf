@@ -46,6 +46,19 @@ impl Resume {
         let pc = pin.address(frame.pc);
         Self { pin, pc }
     }
+    /// Continues in `frame` at a cached code address, skipping the body's code pointer read.
+    /// Only for newly pushed frames whose `pc` is zero.
+    #[inline(always)]
+    pub(super) fn at_code(vm: &mut Vm, frame: &CallFrame, code: usize) -> Self {
+        let pin = Pin {
+            body: core::ptr::with_exposed_provenance(frame.body),
+            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
+            upvals: core::ptr::with_exposed_provenance(frame.upvals),
+            upvals_len: frame.upvals_len,
+        };
+        let pc = core::ptr::with_exposed_provenance(code);
+        Self { pin, pc }
+    }
     /// Continues in the top frame after anything but the fast paths has changed the frames: an
     /// exception, an accessor, `super()` or a call that had to prepare something.
     #[inline(always)]

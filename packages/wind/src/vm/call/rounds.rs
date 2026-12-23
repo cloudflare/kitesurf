@@ -17,13 +17,14 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::super::frame::{
     CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
+use super::super::packed::Packed;
 use super::super::{
     CallOutcome, ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, OpResult, ReturnOutcome,
     TIER_UP_BACK_EDGES, Vm, exception, ops, upvalue,
 };
 use super::callback::{constant_receiver, missing_code};
 use super::start::{Place, find_plain, pass, push, rewind_known};
-use super::{CallSite, fail_call, pop_frame_cleanup};
+use super::{fail_call, pop_frame_cleanup};
 
 #[cfg(test)]
 mod tests;
@@ -117,29 +118,49 @@ fn state(vm: &mut Vm, window: usize) -> &mut State {
     registers.expect("the caller owns these registers")
 }
 
-/// Starts `method` for the call at `site`. `None` has changed nothing and leaves the call to the
-/// built-in itself, which knows all kinds of functions and objects and has the errors for them.
+/// Starts `method` for the call at `site`. `Value::EMPTY` has changed nothing and leaves the call
+/// to the built-in itself, which knows all kinds of functions and objects and has the errors.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn start(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     method: Method,
-    site: CallSite,
-) -> Option<CallOutcome> {
-    let depth = vm.frames.last()?.call_depth(MAX_CALL_DEPTH);
-    let size = usize::from(site.a) + STATE;
-    if site.argc == 0 || vm.frames.len() >= depth || size > usize::from(WIDE_SLOT_BASE) {
-        return None;
+    window: usize,
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> u64 {
+    let Some(frame) = vm.frames.last() else {
+        return Value::EMPTY.to_bits();
+    };
+    let depth = frame.call_depth(MAX_CALL_DEPTH);
+    let size = usize::from(a) + STATE;
+    if argc == 0 || vm.frames.len() >= depth || size > usize::from(WIDE_SLOT_BASE) {
+        return Value::EMPTY.to_bits();
     }
-    let window = site.window();
-    let source = *vm.regs.get(window + SOURCE)?;
-    let callback = *vm.regs.get(window + CALLBACK)?;
+    let Some(source) = vm.regs.get(window + SOURCE).copied() else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(callback) = vm.regs.get(window + CALLBACK).copied() else {
+        return Value::EMPTY.to_bits();
+    };
     let extra = vm.regs.get(window + THIS).copied();
-    let extra = extra.filter(|_| site.argc > 1);
-    let entry = find_plain(vm, callback.as_object()?)?.entry;
+    let extra = extra.filter(|_| argc > 1);
+    let Some(callback_id) = callback.as_object() else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(entry) = find_plain(vm, callback_id).map(|target| target.entry) else {
+        return Value::EMPTY.to_bits();
+    };
     let receiver = extra.filter(|_| method != Method::REDUCE);
-    let this = constant_receiver(vm, entry, receiver.unwrap_or_default())?;
-    let object = source.as_object()?;
+    let Some(this) = constant_receiver(vm, entry, receiver.unwrap_or_default()) else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(object) = source.as_object() else {
+        return Value::EMPTY.to_bits();
+    };
     let (position, end, result) = if method.visits_entries() {
         let entries = method == Method::FOR_EACH_ENTRY;
         let kind = if entries {
@@ -148,14 +169,22 @@ pub(super) fn start(
             ObjectKind::Set
         };
         if vm.heap.kind_of(object) != kind {
-            return None;
+            return Value::EMPTY.to_bits();
         }
         (0, 0, Value::UNDEFINED)
     } else {
-        let length = dense_length(vm, object)?;
+        let Some(length) = dense_length(vm, object) else {
+            return Value::EMPTY.to_bits();
+        };
         let result = match method {
-            Method::MAP => new_list(vm, source, length)?,
-            Method::FILTER => new_list(vm, source, 0)?,
+            Method::MAP => match new_list(vm, source, length) {
+                Some(list) => list,
+                None => return Value::EMPTY.to_bits(),
+            },
+            Method::FILTER => match new_list(vm, source, 0) {
+                Some(list) => list,
+                None => return Value::EMPTY.to_bits(),
+            },
             Method::REDUCE => extra.unwrap_or(Value::EMPTY),
             _ => Value::UNDEFINED,
         };
@@ -163,7 +192,7 @@ pub(super) fn start(
     };
     vm.claim_registers(window + STATE);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = site.resume_pc;
+        caller.pc = resume_pc;
     }
     *state(vm, window) = [
         pack_method(method, entry.parameters()),
@@ -175,14 +204,15 @@ pub(super) fn start(
         result,
         Value::UNDEFINED,
     ];
-    Some(match next(vm, host, window, &mut false) {
+    let outcome = match next(vm, host, window, &mut false) {
         Ok(None) => CallOutcome::Pushed,
         Ok(Some(value)) => {
             complete(vm, window, value);
             CallOutcome::Value(value)
         }
-        Err(error) => fail_call(vm, site.instr_pc, error),
-    })
+        Err(error) => fail_call(vm, instr_pc, error),
+    };
+    Packed::from_call(outcome).to_bits()
 }
 
 /// The length of an array that keeps it with its elements. In a sparse one most indices are
@@ -417,7 +447,10 @@ fn go_on_slow(
 ) -> ReturnOutcome {
     let outcome = next(vm, host, window, &mut running);
     if let Ok(None) = outcome {
-        return count_round(vm, host);
+        return match count_round(vm, host) {
+            ReturnOutcome::Rewound => ReturnOutcome::Resumed,
+            other => other,
+        };
     }
     if running {
         vm.frames.pop();
@@ -696,7 +729,7 @@ fn count_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ReturnOutcome {
     let rounds = vm.tier_up.rounds.wrapping_add(1);
     vm.tier_up.rounds = rounds;
     if (rounds & (TIER_UP_BACK_EDGES - 1)) != 0 && vm.heap.call_limit() != 0 {
-        return ReturnOutcome::Resumed;
+        return ReturnOutcome::Rewound;
     }
     count_round_slow(vm, host, rounds)
 }

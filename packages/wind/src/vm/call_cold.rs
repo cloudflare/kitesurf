@@ -6,13 +6,14 @@ use crate::atom::Atom;
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, generator::iterator_proto, with_roots};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, Value};
 use super::call::{
-    ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fast_prototype, instance,
-    is_default_derived_ctor, is_host_callable, pop_frame_cleanup, push_from_rust,
+    CallSite, ERR_MAX_STACK, body_of, chunk_is_derived_ctor, closure_flags, fail_call, fail_callee,
+    fast_prototype, instance, is_default_derived_ctor, is_host_callable, pop_frame_cleanup,
+    push_from_rust, read_call_args, settle_code, store_pc,
 };
 use super::frame::{
     CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
@@ -20,7 +21,7 @@ use super::frame::{
 };
 use super::Vm;
 use super::property_errors;
-use super::{OpResult, ReturnOutcome, exception, property, upvalue};
+use super::{CallOutcome, OpResult, ReturnOutcome, exception, property, upvalue};
 const NEW_TARGET_ATOM: &str = "\0ks_new_target";
 const FALLBACK_PROTO_ATOM: &str = "\0ks_new_target_fallback";
 const PROTOTYPE_READ_ATOM: &str = "\0ks_new_target_read";
@@ -693,6 +694,40 @@ pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
     }
     pop_frame_cleanup(vm, frame);
 }
+#[cold]
+#[inline(never)]
+pub(super) fn call_unusual(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    called: Value,
+    site: CallSite,
+) -> u32 {
+    let header = vm.heap.header(callee);
+    store_pc(vm, site.resume_pc);
+    let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
+    let args = read_call_args(vm, site.window() + 2, site.argc);
+    let result = match header.kind {
+        ObjectKind::Host if is_host_callable(&header) => {
+            host.host_call(vm, header.host_handle(), this, &args)
+        }
+        ObjectKind::Proxy if header.flags & FLAG_CALLABLE != 0 => {
+            crate::builtins::proxy::proxy_apply(vm, host, callee, this, &args)
+        }
+        _ => {
+            let outcome = fail_callee(vm, site.instr_pc, called);
+            return settle_code(vm, site.window(), outcome);
+        }
+    };
+    match result {
+        Ok(value) => settle_code(vm, site.window(), CallOutcome::Value(value)),
+        Err(error) => {
+            let outcome = fail_call(vm, site.instr_pc, error);
+            settle_code(vm, site.window(), outcome)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
