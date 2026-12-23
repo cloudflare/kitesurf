@@ -33,6 +33,7 @@ fn rooted_native(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn define_iterator_accessors(vm: &mut Vm, target: ObjectId) -> Result<(), JsError> {
     let specs: [(Atom, &str, NativeFnPtr, NativeFnPtr); 2] = [
         (
@@ -70,6 +71,7 @@ fn define_iterator_accessors(vm: &mut Vm, target: ObjectId) -> Result<(), JsErro
 
 /// Builds the iterator object graph, declares its hidden globals, and returns `Iterator.prototype`.
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn build_iterator_objects(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -374,6 +376,7 @@ pub(super) fn compile_methods(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Resu
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn install_global_methods(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -386,6 +389,7 @@ fn install_global_methods(
     Ok(target)
 }
 
+#[optimize(size)]
 fn create_ctor(
     vm: &mut Vm,
     name: &str,
@@ -419,6 +423,7 @@ const ITERATOR_CTOR_SOURCE: &str = concat!(
     r#")"#
 );
 
+#[optimize(size)]
 fn create_iterator_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -472,6 +477,7 @@ const ASYNC_FROM_SYNC_METHODS: [MethodSpec; 3] = [
 ];
 
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn install_iterator_natives(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

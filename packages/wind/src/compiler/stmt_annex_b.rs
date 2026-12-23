@@ -17,6 +17,7 @@ use crate::value::Value;
 
 impl Compiler<'_> {
     /// Copies a block-scoped function value to its Annex B outer var binding.
+    #[optimize(size)]
     pub(super) fn emit_annex_b_function_update(
         &mut self,
         func: FnId,
@@ -57,6 +58,7 @@ impl Compiler<'_> {
     }
 
     /// Compiles a single-statement function declaration in an if clause.
+    #[optimize(size)]
     pub(super) fn compile_implicit_block_function(
         &mut self,
         stmt: StmtId,
@@ -76,6 +78,7 @@ impl Compiler<'_> {
 
     /// Whether every test is a constant, so that no test can change the value they compare with.
     /// A test that is missing marks the default clause.
+    #[optimize(size)]
     fn has_constant_cases(&mut self, cases: Range) -> bool {
         let arena = self.arena;
         arena.cases(cases).iter().all(|case| {
@@ -86,6 +89,7 @@ impl Compiler<'_> {
     }
 
     /// Compiles a switch statement with its shared case-clause lexical scope.
+    #[optimize(size)]
     pub(super) fn compile_switch_scoped(
         &mut self,
         discriminant: ExprId,
@@ -130,6 +134,7 @@ impl Compiler<'_> {
         result
     }
 
+    #[optimize(size)]
     fn compile_switch_cases(
         &mut self,
         disc: u8,
@@ -186,6 +191,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_constant_cases(
         &mut self,
         disc: u8,

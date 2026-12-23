@@ -123,6 +123,7 @@ const FROM_ASYNC_SPEC: PreludeSpec = PreludeSpec {
     result_hidden: true,
 };
 
+#[optimize(size)]
 fn from_async_is_constructor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -136,6 +137,7 @@ fn from_async_is_constructor(
     })
 }
 
+#[optimize(size)]
 fn from_async_is_sloppy(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -164,6 +166,7 @@ fn from_async_is_sloppy(
     Ok(if sloppy { TRUE } else { FALSE })
 }
 
+#[optimize(size)]
 fn from_async_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -183,6 +186,7 @@ fn from_async_construct(
     })
 }
 
+#[optimize(size)]
 fn from_async_intrinsic_promise(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -197,6 +201,7 @@ fn from_async_intrinsic_promise(
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let base = vm.enter_roots();
     FROM_ASYNC_SPEC.capture(vm, host).expect("Array.fromAsync intrinsics");
@@ -209,6 +214,7 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn array_from_async(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

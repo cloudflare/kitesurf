@@ -119,6 +119,7 @@ const HELPERS_SPEC: PreludeSpec = PreludeSpec {
     result_hidden: false,
 };
 
+#[optimize(size)]
 fn call_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -173,6 +174,7 @@ fn compile_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsEr
     HELPERS_SPEC.ensure(vm, host).map(|_| ())
 }
 
+#[optimize(size)]
 fn mark_non_constructible_fn(vm: &mut Vm, value: Value) {
     if let Some(id) = value.as_object() {
         let mut header = vm.heap.header(id);
@@ -185,6 +187,7 @@ fn mark_non_constructible_fn(vm: &mut Vm, value: Value) {
     }
 }
 
+#[optimize(size)]
 fn iterator_constructor_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -195,6 +198,7 @@ fn iterator_constructor_get(
     Ok(binding_value(vm, atom).unwrap_or(Value::UNDEFINED))
 }
 
+#[optimize(size)]
 fn iterator_tag_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -204,6 +208,7 @@ fn iterator_tag_get(
     Ok(crate::builtins::sval(vm, "Iterator"))
 }
 
+#[optimize(size)]
 fn weird_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -256,6 +261,7 @@ macro_rules! weird_setter {
 weird_setter!(iterator_constructor_set, Atom::CONSTRUCTOR);
 weird_setter!(iterator_tag_set, Atom::from_symbol(SYMBOL_TO_STRING_TAG));
 
+#[optimize(size)]
 fn shared_is_object(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -270,6 +276,7 @@ fn shared_is_object(
     })
 }
 
+#[optimize(size)]
 fn shared_is_callable(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -284,6 +291,7 @@ fn shared_is_callable(
     })
 }
 
+#[optimize(size)]
 fn shared_reflect_apply(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -305,6 +313,7 @@ fn shared_reflect_apply(
     })
 }
 
+#[optimize(size)]
 fn shared_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -344,6 +353,7 @@ fn shared_method(
     })
 }
 
+#[optimize(size)]
 fn async_function_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

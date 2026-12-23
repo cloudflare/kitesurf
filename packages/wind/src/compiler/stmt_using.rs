@@ -52,6 +52,7 @@ pub(super) struct UsingScope {
     pub resources: Vec<UsingResource>,
 }
 
+#[optimize(size)]
 pub(super) fn collect_using_stmt_entries(arena: &AstArena, stmts: &[StmtId]) -> Vec<UsingEntry> {
     let mut out = Vec::new();
     for &stmt in stmts {
@@ -62,6 +63,7 @@ pub(super) fn collect_using_stmt_entries(arena: &AstArena, stmts: &[StmtId]) -> 
     out
 }
 
+#[optimize(size)]
 pub(super) fn collect_using_range_entries(
     arena: &AstArena,
     kind: VarKind,
@@ -81,6 +83,7 @@ pub(super) fn collect_using_range_entries(
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn compile_module_items_with_using(
         &mut self,
         items: &[ModItem],
@@ -127,6 +130,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn prepare_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -153,6 +157,7 @@ impl<'a> Compiler<'a> {
         Ok(resources)
     }
 
+    #[optimize(size)]
     pub(super) fn reset_prepared_using(&mut self, resources: Option<&[UsingResource]>, span: Span) {
         let Some(resources) = resources else {
             return;
@@ -162,6 +167,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn enter_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -173,6 +179,7 @@ impl<'a> Compiler<'a> {
         self.enter_prepared_using_scope(ctx, span)
     }
 
+    #[optimize(size)]
     pub(super) fn enter_prepared_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -202,6 +209,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     pub(super) fn finish_using_scope(&mut self, ctx: &mut Ctx, enter: UsingEnter, span: Span) -> R {
         let frame = self.pop_finalizer(ctx).ok_or_else(|| {
             JsError::new(
@@ -240,6 +248,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn compile_for_body_with_using(
         &mut self,
         ctx: &mut Ctx,
@@ -258,6 +267,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn resource_for_pat(&self, ctx: &Ctx, pat: PatId) -> Option<UsingResource> {
         ctx.using_scopes
             .last()?
@@ -267,6 +277,7 @@ impl<'a> Compiler<'a> {
             .copied()
     }
 
+    #[optimize(size)]
     pub(super) fn emit_using_declaration(
         &mut self,
         ctx: &mut Ctx,
@@ -291,6 +302,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_using_head_binding(
         &mut self,
         ctx: &mut Ctx,
@@ -305,6 +317,7 @@ impl<'a> Compiler<'a> {
         self.bind_pattern_from_reg(pat, value_reg, span)
     }
 
+    #[optimize(size)]
     fn emit_using_record(
         &mut self,
         resource: UsingResource,
@@ -365,6 +378,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_using_name(&mut self, value_reg: u8, atom: Atom, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(8, span)?;
@@ -396,6 +410,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_require_typeof(
         &mut self,
         reg: u8,
@@ -421,6 +436,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_using_cleanup(
         &mut self,
         resources: &[UsingResource],
@@ -493,6 +509,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_finalizer_return(&mut self, ctx: &Ctx, value: u8, span: Span) -> R {
         let Some(frame) = ctx.finalizers.last() else {
             self.emit_abx(Opcode::Return, value, 0, span);
@@ -506,6 +523,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_finalizer_jump(
         &mut self,
         ctx: &mut Ctx,
@@ -535,6 +553,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
         if arg.is_none() && finalized.is_none() {
@@ -572,6 +591,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn compile_break_continue(
         &mut self,
         lbl: Option<Atom>,
@@ -594,6 +614,7 @@ impl<'a> Compiler<'a> {
         self.emit_finalizer_jump(ctx, stack_index, is_cont, span)
     }
 
+    #[optimize(size)]
     pub(crate) fn push_handler(
         &mut self,
         try_start: usize,
@@ -610,6 +631,7 @@ impl<'a> Compiler<'a> {
         });
     }
 
+    #[optimize(size)]
     pub(super) fn emit_finalizer_dispatch(
         &mut self,
         ctx: &mut Ctx,

@@ -55,6 +55,7 @@ impl<'a> Compiler<'a> {
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "missing hidden class binding"))
     }
 
+    #[optimize(size)]
     pub(crate) fn load_name_to(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
         match self.resolve_static(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(dst, reg, span),
@@ -75,6 +76,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Derives a function name from a runtime property key value (string or symbol).
+    #[optimize(size)]
     pub(super) fn emit_key_name(
         &mut self,
         key_reg: u8,
@@ -146,6 +148,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn define_function_prop(
         &mut self,
         func_reg: u8,
@@ -163,6 +166,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     pub(super) fn define_function_prop_reg(
         &mut self,
         func_reg: u8,
@@ -174,6 +178,7 @@ impl<'a> Compiler<'a> {
         self.define_function_prop(func_reg, key_atom, value_reg, attributes, span)
     }
 
+    #[optimize(size)]
     fn define_computed_name(
         &mut self,
         value_reg: u8,
@@ -190,6 +195,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn apply_computed_key_name(
         &mut self,
         atom: Atom,
@@ -206,6 +212,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     pub(crate) fn apply_computed_member_name(
         &mut self,
         value_reg: u8,
@@ -216,6 +223,7 @@ impl<'a> Compiler<'a> {
         self.define_computed_name(value_reg, key_reg, kind, span)
     }
 
+    #[optimize(size)]
     pub(super) fn apply_length(
         &mut self,
         func_reg: u8,
@@ -235,6 +243,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     pub(super) fn apply_name_atom(
         &mut self,
         func_reg: u8,
@@ -250,6 +259,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     pub(super) fn apply_class_metadata(
         &mut self,
         class_reg: u8,
@@ -267,6 +277,7 @@ impl<'a> Compiler<'a> {
         self.define_function_prop(class_reg, key_atom, proto_reg, attributes, span)
     }
 
+    #[optimize(size)]
     fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
         Some(match key {
             PropKey::Ident(atom) => atom,
@@ -282,6 +293,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     fn field_key_name_atom(&mut self, key: FieldKey) -> Option<Atom> {
         match key {
             FieldKey::Literal(PropKey::Private(atom)) => {
@@ -293,6 +305,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn finalize_function(&mut self, params: Range) -> Result<ChunkId, JsError> {
         let length = self.function_length(params) as u16;
         let id = self.finalize_current()?;
@@ -306,6 +319,7 @@ impl<'a> Compiler<'a> {
         Ok(id)
     }
 
+    #[optimize(size)]
     pub(crate) fn function_length(&self, params: Range) -> usize {
         let mut length = 0usize;
         for &pat in self.arena.pat_items(params) {
@@ -320,6 +334,7 @@ impl<'a> Compiler<'a> {
         length
     }
 
+    #[optimize(size)]
     pub(super) fn apply_method_metadata(
         &mut self,
         key: FieldKey,
@@ -349,6 +364,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn set_field_function_metadata(
         &mut self,
         value_expr: ExprId,
@@ -372,6 +388,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn define_instance_literal_field(
         &mut self,
         key: PropKey,
@@ -386,6 +403,7 @@ impl<'a> Compiler<'a> {
 
     /// Defines a field like a property of an object literal, which can remember where it went.
     /// Indices are elements instead, and have to be told apart when they are defined.
+    #[optimize(size)]
     fn emit_named_field(
         &mut self,
         obj: u8,
@@ -413,6 +431,7 @@ impl<'a> Compiler<'a> {
 
     /// Makes a constructor set the fields. That comes before its parameters are looked at, or
     /// right after `super()`, which an implicit constructor calls with its own arguments.
+    #[optimize(size)]
     pub(super) fn patch_constructor_fields(
         &mut self,
         chunk: ChunkId,
@@ -437,6 +456,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn load_hidden_key(&mut self, atom: Atom, span: Span) -> Result<u8, JsError> {
         let (stored, wide) = self.local_binding_slot(atom)?;
         match wide {
@@ -449,6 +469,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn define_member_key(
         &mut self,
         obj: u8,
@@ -496,6 +517,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn define_field_key(
         &mut self,
         obj: u8,
@@ -519,6 +541,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_descriptor(
         &mut self,
         target: u8,
@@ -535,6 +558,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_accessor(
         &mut self,
         target: u8,
@@ -554,6 +578,7 @@ impl<'a> Compiler<'a> {
         self.emit_descriptor(target, key, value, attributes, span)
     }
 
+    #[optimize(size)]
     pub(super) fn key_atom(&mut self, key: PropKey) -> Result<Atom, JsError> {
         match key {
             PropKey::Private(atom) => Ok(private_atom(atom)),

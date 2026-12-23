@@ -7,6 +7,7 @@
 use super::BigUint;
 
 impl BigUint {
+    #[optimize(size)]
     pub fn parse_bytes(buf: &[u8], radix: u32) -> Option<BigUint> {
         if !(2..=36).contains(&radix) {
             return None;
@@ -39,6 +40,7 @@ impl BigUint {
         };
         Some(BigUint::new(limbs))
     }
+    #[optimize(size)]
     pub fn to_str_radix(&self, radix: u32) -> String {
         assert!((2..=36).contains(&radix), "radix must be in 2..=36");
         if self.is_zero() {
@@ -50,6 +52,7 @@ impl BigUint {
             self.to_str_general(radix)
         }
     }
+    #[optimize(size)]
     fn to_str_pow2(&self, radix: u32) -> String {
         let bits = u64::from(radix.trailing_zeros());
         let mut remaining = self.bits();
@@ -66,6 +69,7 @@ impl BigUint {
         }
         out
     }
+    #[optimize(size)]
     fn bits_at(&self, start: u64, count: u32) -> u32 {
         let index = (start / 32) as usize;
         let offset = (start % 32) as u32;
@@ -78,6 +82,7 @@ impl BigUint {
         };
         ((u64::from(low) | high) & ((1u64 << count) - 1)) as u32
     }
+    #[optimize(size)]
     fn to_str_general(&self, radix: u32) -> String {
         let mut chunk_base = 1u32;
         let mut chunk_digits = 0u32;
@@ -110,6 +115,7 @@ impl BigUint {
         }
         out
     }
+    #[optimize(size)]
     pub fn div_rem(&self, other: &BigUint) -> (BigUint, BigUint) {
         assert!(!other.is_zero(), "attempt to divide by zero");
         if self < other {
@@ -125,6 +131,7 @@ impl BigUint {
     }
 }
 
+#[optimize(size)]
 fn digit_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -140,6 +147,7 @@ fn digit_char(digit: u32) -> u8 {
         b'a' + (digit - 10) as u8
     }
 }
+#[optimize(size)]
 fn parse_pow2(values: &[u8], radix: u32) -> Vec<u32> {
     let bits = radix.trailing_zeros();
     let mut limbs = Vec::new();
@@ -158,6 +166,7 @@ fn parse_pow2(values: &[u8], radix: u32) -> Vec<u32> {
     }
     limbs
 }
+#[optimize(size)]
 fn mul_add_u32(limbs: &mut Vec<u32>, multiplier: u32, addend: u32) {
     let mut carry = u64::from(addend);
     for limb in limbs.iter_mut() {
@@ -170,6 +179,7 @@ fn mul_add_u32(limbs: &mut Vec<u32>, multiplier: u32, addend: u32) {
         carry >>= 32;
     }
 }
+#[optimize(size)]
 fn parse_general(values: &[u8], radix: u32) -> Vec<u32> {
     let mut chunk_base = 1u32;
     while let Some(next) = chunk_base.checked_mul(radix) {
@@ -190,6 +200,7 @@ fn parse_general(values: &[u8], radix: u32) -> Vec<u32> {
     }
     limbs
 }
+#[optimize(size)]
 fn push_u32_digits(out: &mut String, mut value: u32, radix: u32) {
     let mut buf = [0u8; 32];
     let mut len = 0;
@@ -206,6 +217,7 @@ fn push_u32_digits(out: &mut String, mut value: u32, radix: u32) {
         out.push(char::from(byte));
     }
 }
+#[optimize(size)]
 fn push_padded(out: &mut String, mut value: u32, radix: u32, width: u32) {
     let mut buf = [b'0'; 32];
     let mut index = width as usize;
@@ -218,6 +230,7 @@ fn push_padded(out: &mut String, mut value: u32, radix: u32, width: u32) {
         out.push(char::from(byte));
     }
 }
+#[optimize(size)]
 fn div_rem_small(u: &[u32], divisor: u32) -> (Vec<u32>, u32) {
     let d = u64::from(divisor);
     let (mut q, mut rem) = (vec![0u32; u.len()], 0u64);
@@ -228,6 +241,7 @@ fn div_rem_small(u: &[u32], divisor: u32) -> (Vec<u32>, u32) {
     }
     (q, rem as u32)
 }
+#[optimize(size)]
 fn shift_left_into(src: &[u32], shift: u32, out: &mut Vec<u32>) -> u32 {
     if shift == 0 {
         out.extend_from_slice(src);
@@ -240,6 +254,7 @@ fn shift_left_into(src: &[u32], shift: u32, out: &mut Vec<u32>) -> u32 {
     }
     carry
 }
+#[optimize(size)]
 fn mul_sub(un: &mut [u32], vn: &[u32], mut qhat: u64, j: usize) -> u64 {
     let n = vn.len();
     let (mut carry, mut borrow) = (0u64, 0i64);
@@ -270,6 +285,7 @@ fn mul_sub(un: &mut [u32], vn: &[u32], mut qhat: u64, j: usize) -> u64 {
     }
     qhat
 }
+#[optimize(size)]
 fn knuth_div(u: &[u32], v: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let (n, m) = (v.len(), u.len() - v.len());
     let shift = v[n - 1].leading_zeros();

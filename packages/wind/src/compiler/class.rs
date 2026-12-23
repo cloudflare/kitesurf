@@ -34,6 +34,7 @@ pub(crate) fn private_atom(atom: Atom) -> Atom {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn compile_class_into(
         &mut self,
         class_id: ClassId,
@@ -45,6 +46,7 @@ impl<'a> Compiler<'a> {
 
     /// Compiles an initializer, passing a NamedEvaluation name into an anonymous class before its
     /// static elements run. Other expressions keep the runtime name definition.
+    #[optimize(size)]
     pub(crate) fn compile_named_initializer(
         &mut self,
         expr: ExprId,
@@ -68,6 +70,7 @@ impl<'a> Compiler<'a> {
 
     // NamedEvaluation names an anonymous class before its static elements run, so a static
     // `name` member still overrides `fn_name` and static initializers already observe it.
+    #[optimize(size)]
     pub(crate) fn compile_named_class_into(
         &mut self,
         class_id: ClassId,
@@ -279,6 +282,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn emit_class_definition_ops(
         &mut self,
         class_id: ClassId,
@@ -364,6 +368,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_class_chunk_call(
         &mut self,
         chunk: ChunkId,
@@ -381,6 +386,7 @@ impl<'a> Compiler<'a> {
         Ok(base)
     }
 
+    #[optimize(size)]
     fn emit_static_ops(
         &mut self,
         entries: &[StaticEntry],
@@ -417,6 +423,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn is_anonymous_function_definition(&self, expr: ExprId) -> bool {
         let id = unwrap_paren(self.arena, expr);
         match &self.arena.expr(id).kind {
@@ -451,6 +458,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn begin_synthetic_function(&mut self, parent: usize, span: Span) -> Result<(), JsError> {
         self.push_func(Some(parent), true, false, Atom::INVALID);
         self.ctx_mut().source_span = span;
@@ -461,6 +469,7 @@ impl<'a> Compiler<'a> {
         self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)
     }
 
+    #[optimize(size)]
     fn finish_synthetic(&mut self, span: Span) -> Result<ChunkId, JsError> {
         let mark = self.temp_mark();
         let dst = self.alloc_temp(span)?;
@@ -478,6 +487,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn compile_expression_chunk(
         &mut self,
         parent: usize,
@@ -496,6 +506,7 @@ impl<'a> Compiler<'a> {
         self.fail_child(parent, result)
     }
 
+    #[optimize(size)]
     fn compile_instance_fields_chunk(
         &mut self,
         parent: usize,
@@ -554,6 +565,7 @@ impl<'a> Compiler<'a> {
         self.fail_child(parent, result)
     }
 
+    #[optimize(size)]
     fn compile_static_block_chunk(
         &mut self,
         parent: usize,
@@ -616,6 +628,7 @@ impl<'a> Compiler<'a> {
         self.fail_child(parent, result)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_instance_fields(
         &mut self,
         fields: &[(PropKey, ExprId)],

@@ -19,6 +19,7 @@ use crate::value::ChunkId;
 use crate::vm::eval_scope::{EvalBinding, EvalKind, EvalScope};
 use smallvec::SmallVec;
 
+#[optimize(size)]
 fn binding_kind_from_eval(kind: EvalKind) -> BindingKind {
     match kind {
         EvalKind::Var => BindingKind::Var,
@@ -33,6 +34,7 @@ fn binding_kind_from_eval(kind: EvalKind) -> BindingKind {
     }
 }
 
+#[optimize(size)]
 fn push_eval_binding(
     c: &mut Compiler<'_>,
     binding: &EvalBinding,
@@ -69,6 +71,7 @@ fn push_eval_binding(
 }
 
 impl Compiler<'_> {
+    #[optimize(size)]
     fn emit_set_global(&mut self, atom: Atom, value_reg: u8, span: Span) -> Result<(), JsError> {
         let idx = self.chunk_atom_idx(atom)?;
         self.emit_ext(
@@ -80,6 +83,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn store_eval_var(
         &mut self,
         atom: Atom,
@@ -130,6 +134,7 @@ impl Program {
     }
 
     /// Compiles eval source against caller bindings as an isolated scope.
+    #[optimize(size)]
     pub(crate) fn compile_direct_eval(
         &mut self,
         heap: &mut crate::heap::Heap,
@@ -175,6 +180,7 @@ impl Program {
         result
     }
 
+    #[optimize(size)]
     fn compile_eval_body(
         &self,
         c: &mut Compiler<'_>,

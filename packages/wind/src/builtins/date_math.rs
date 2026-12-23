@@ -69,6 +69,7 @@ pub fn day_from_year(y: f64) -> f64 {
 pub fn time_from_year(y: f64) -> f64 {
     MS_PER_DAY * day_from_year(y)
 }
+#[optimize(size)]
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -87,6 +88,7 @@ fn days_to_civil(t: f64) -> Option<(i64, u32, u32)> {
     (t.is_finite() && days.abs() <= 1.0e12).then(|| civil_from_days(days as i64))
 }
 /// ECMAScript `YearFromTime(t)`.
+#[optimize(size)]
 pub fn year_from_time(t: f64) -> f64 {
     if let Some((year, _, _)) = days_to_civil(t) {
         return year as f64;
@@ -135,6 +137,7 @@ pub fn ms_from_time(t: f64) -> f64 {
 /// Short aliases for the time-part functions.
 pub use self::{hour_from_time as hour, min_from_time as min, ms_from_time as ms, sec_from_time as sec};
 /// ECMAScript `MakeTime(hour, min, sec, ms)`.
+#[optimize(size)]
 pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
     if !hour.is_finite() || !min.is_finite() || !sec.is_finite() || !ms.is_finite() {
         return f64::NAN;
@@ -145,6 +148,7 @@ pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
         + ms.trunc()
 }
 /// ECMAScript `MakeDay(year, month, date)`.
+#[optimize(size)]
 pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !year.is_finite() || !month.is_finite() || !date.is_finite() {
         return f64::NAN;
@@ -177,6 +181,7 @@ struct DateTime {
     sec: u32,
     ms: u32,
 }
+#[optimize(size)]
 fn split_utc(t: f64) -> Option<DateTime> {
     let clipped = time_clip(t);
     if !clipped.is_finite() {
@@ -210,6 +215,7 @@ fn year_utc(year: i64) -> String {
     format!("{sign}{:04}", year.unsigned_abs())
 }
 /// Formats `t` as an ISO-8601 UTC string, throwing `RangeError` for an invalid time.
+#[optimize(size)]
 pub fn to_iso_string(t: f64) -> Result<String, JsError> {
     let Some(parts) = split_utc(t) else {
         return Err(JsError::new(ErrorKind::RangeError, "Invalid time value"));
@@ -221,6 +227,7 @@ pub fn to_iso_string(t: f64) -> Result<String, JsError> {
     ))
 }
 /// Formats `t` like `Date.prototype.toUTCString` (UTC calendar fields).
+#[optimize(size)]
 pub fn to_utc_string(t: f64) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();
@@ -234,6 +241,7 @@ pub fn to_utc_string(t: f64) -> String {
     )
 }
 /// Formats `t` like `Date.prototype.toDateString` (UTC calendar fields).
+#[optimize(size)]
 pub fn to_date_string(t: f64) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();
@@ -248,6 +256,7 @@ pub fn to_date_string(t: f64) -> String {
 }
 /// Formats the local time `t` like `Date.prototype.toTimeString`. The host tells only the offset
 /// of its time zone, and the specification lets the name be left out.
+#[optimize(size)]
 pub fn to_time_string(t: f64, offset_ms: i32) -> String {
     let Some(parts) = split_utc(t) else {
         return "Invalid Date".to_owned();

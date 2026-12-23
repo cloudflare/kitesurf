@@ -8,6 +8,7 @@ use crate::compiler::bytecode::*;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 
+#[optimize(size)]
 pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
     body.code.splice(0..0, prefix.iter().copied());
     let mut spans = body.spans.unpack();
@@ -23,6 +24,7 @@ pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
 
 /// Inserts `insert` immediately after every `SuperConstruct` instruction; jumps
 /// and handlers relocate through the old-to-new word index map.
+#[optimize(size)]
 pub(super) fn insert_fields_after_super(
     body: &mut ChunkBody,
     insert: &[u32],

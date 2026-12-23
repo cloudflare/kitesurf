@@ -43,6 +43,7 @@ pub(crate) fn dynamic_error() -> JsError {
     )
 }
 
+#[optimize(size)]
 fn scope_depth(ctx: &FuncCtx, frame_idx: usize, base: usize) -> u8 {
     let own = ctx
         .dynamic_scopes
@@ -52,6 +53,7 @@ fn scope_depth(ctx: &FuncCtx, frame_idx: usize, base: usize) -> u8 {
     base.saturating_add(own).min(255) as u8
 }
 
+#[optimize(size)]
 fn eval_kind(kind: BindingKind) -> EvalKind {
     match kind {
         BindingKind::Var => EvalKind::Var,
@@ -67,6 +69,7 @@ fn eval_kind(kind: BindingKind) -> EvalKind {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     fn parent_has_dynamic(&self) -> bool {
         let mut parent = self.ctx().parent;
         while let Some(index) = parent {
@@ -89,6 +92,7 @@ impl<'a> Compiler<'a> {
         self.has_dynamic_scopes() && self.dynamic_depth(atom) > 0
     }
 
+    #[optimize(size)]
     pub(crate) fn dynamic_depth(&self, atom: Atom) -> u8 {
         let mut depth = 0usize;
         let mut cursor = Some(self.cur);
@@ -116,6 +120,7 @@ impl<'a> Compiler<'a> {
         self.parent_has_dynamic().then_some(SCOPE_FROM_CLOSURE)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_find_scope(
         &mut self,
         atom: Atom,
@@ -131,6 +136,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_scope_branch(
         &mut self,
         scope: u8,
@@ -149,6 +155,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_scope_get(
         &mut self,
         dst: u8,
@@ -162,6 +169,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_scope_set(
         &mut self,
         value: u8,
@@ -179,6 +187,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::ScopeThis, u16::from(reg), 0, span);
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_scope_delete(
         &mut self,
         dst: u8,
@@ -198,6 +207,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::NewClosure, u16::from(dst), payload, span);
     }
 
+    #[optimize(size)]
     fn emit_dynamic_action(
         &mut self,
         atom: Atom,
@@ -251,6 +261,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_dynamic_read(
         &mut self,
         atom: Atom,
@@ -262,6 +273,7 @@ impl<'a> Compiler<'a> {
         self.emit_dynamic_action(atom, depth, span, ScopeAction::Read { dst, at })
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_dynamic_typeof(
         &mut self,
         atom: Atom,
@@ -273,6 +285,7 @@ impl<'a> Compiler<'a> {
         self.emit_dynamic_action(atom, depth, span, ScopeAction::Typeof { dst, arg_span })
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_static_typeof(
         &mut self,
         atom: Atom,
@@ -298,6 +311,7 @@ impl<'a> Compiler<'a> {
         Ok(matches!(self.resolve_name(atom)?, Resolved::Dynamic { .. }))
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_callee(
         &mut self,
         callee: ExprId,
@@ -322,6 +336,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_delete_name(
         &mut self,
         atom: Atom,
@@ -336,6 +351,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_static_delete_name(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
         if !matches!(self.resolve_static(atom)?, Resolved::Global) {
             self.emit_bool(false, dst, span);
@@ -346,6 +362,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn store_name(
         &mut self,
         atom: Atom,
@@ -361,6 +378,7 @@ impl<'a> Compiler<'a> {
 
     /// Loads the scope that holds `atom` now, because evaluating a value for it can delete or
     /// add the name. `None` means that the compiler already knows the binding.
+    #[optimize(size)]
     pub(crate) fn find_target_scope(
         &mut self,
         atom: Atom,
@@ -374,6 +392,7 @@ impl<'a> Compiler<'a> {
         Ok(Some(scope))
     }
 
+    #[optimize(size)]
     pub(crate) fn store_in_scope(
         &mut self,
         atom: Atom,
@@ -392,6 +411,7 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_variable_scope(
         &mut self,
         atom: Atom,
@@ -407,6 +427,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn find_own_binding(
         &self,
         atom: Atom,
@@ -433,6 +454,7 @@ impl<'a> Compiler<'a> {
         None
     }
 
+    #[optimize(size)]
     pub(crate) fn record_eval_scope(&mut self, in_params: bool) -> Result<u16, JsError> {
         struct Entry {
             name: String,
@@ -571,6 +593,7 @@ impl<'a> Compiler<'a> {
             .map_err(|_| JsError::new(ErrorKind::InternalError, "constant pool overflow"))
     }
 
+    #[optimize(size)]
     pub(crate) fn store_static_name(
         &mut self,
         atom: Atom,

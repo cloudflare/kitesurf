@@ -26,6 +26,7 @@ pub(super) enum IterKind {
 
 impl<'a> Compiler<'a> {
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     pub(super) fn compile_for_head(
         &mut self,
         kind: IterKind,
@@ -60,6 +61,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles the RHS of a for head inside its TDZ scope, then restores the local allocators.
+    #[optimize(size)]
     pub(super) fn compile_for_rhs(
         &mut self,
         left: &ForHead,
@@ -100,6 +102,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn compile_for_iter_body(
         &mut self,
         kind: IterKind,
@@ -298,6 +301,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(in crate::compiler) fn emit_sync_iter_open(
         &mut self,
         obj: u8,
@@ -324,6 +328,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_symbol_prop(
         &mut self,
         dst: u8,
@@ -340,6 +345,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Calls the iterator return method when present, optionally awaiting and checking it.
+    #[optimize(size)]
     pub(in crate::compiler) fn emit_iterator_return_call(
         &mut self,
         iter: u8,
@@ -365,6 +371,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Closes the iterator, forwarding errors only for non-throw completions.
+    #[optimize(size)]
     fn emit_iterator_close(
         &mut self,
         is_async: bool,
@@ -403,6 +410,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(in crate::compiler) fn emit_call_zero(
         &mut self,
         dst: u8,
@@ -420,6 +428,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_get_prop_atom(
         &mut self,
         dst: u8,
