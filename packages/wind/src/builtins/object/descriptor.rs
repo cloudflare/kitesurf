@@ -11,10 +11,12 @@ use crate::builtins::reflect::{object_get, object_has};
 use crate::builtins::{FALSE, Host, R, TRUE, err, to_bool};
 use crate::error::ErrorKind;
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::host::PropDesc;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property, has_property, object_with, plain_object};
 
+use crate::builtins::proxy;
 use super::imp::{Desc, OwnEntry, is_callable};
 
 /// The order in which a getter or a proxy sees the lookups.
@@ -28,17 +30,19 @@ const FIELDS: [Atom; 6] = [
     Atom::SET,
 ];
 
-/// Converts an object to a descriptor, which holds only the fields that the object has or
-/// inherits.
-pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
-    let type_error = |message: &str| Err(err(ErrorKind::TypeError, message));
+fn descriptor_from_object(vm: &mut Vm, host: Host<'_>, value: Value, v8: bool) -> R<PropDesc> {
     let Some(id) = value.as_object() else {
-        return type_error(&format!(
-            "Property description must be an object: {}",
-            crate::builtins::describe::value_text(vm, value)
-        ));
+        let message = if v8 {
+            format!(
+                "Property description must be an object: {}",
+                value_text(vm, value)
+            )
+        } else {
+            "property description must be an object".to_owned()
+        };
+        return Err(err(ErrorKind::TypeError, &message));
     };
-    let mut desc = Desc::default();
+    let mut desc = PropDesc::default();
     for field in FIELDS {
         let Some(found) = read_field(vm, host, id, field)? else {
             continue;
@@ -49,26 +53,50 @@ pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
             Atom::WRITABLE => desc.writable = Some(to_bool(vm, found)),
             Atom::VALUE => desc.value = Some(found),
             _ if !found.is_undefined() && !is_callable(vm, found) => {
+                if !v8 {
+                    return Err(err(ErrorKind::TypeError, "accessor must be callable"));
+                }
                 let kind = if field == Atom::GET {
                     "Getter"
                 } else {
                     "Setter"
                 };
                 let text = value_text(vm, found);
-                return type_error(&format!("{kind} must be a function: {text}"));
+                return Err(err(
+                    ErrorKind::TypeError,
+                    &format!("{kind} must be a function: {text}"),
+                ));
             }
             Atom::GET => desc.get = Some(found),
             _ => desc.set = Some(found),
         }
     }
-    if desc.accessor() && (desc.value.is_some() || desc.writable.is_some()) {
+    if desc.is_accessor() && (desc.value.is_some() || desc.writable.is_some()) {
+        if !v8 {
+            return Err(err(
+                ErrorKind::TypeError,
+                "invalid descriptor with mixed fields",
+            ));
+        }
         let text = value_text(vm, Value::from_object(id));
-        return type_error(&format!(
-            "Invalid property descriptor. Cannot both specify accessors and a value or writable \
-             attribute, {text}"
+        return Err(err(
+            ErrorKind::TypeError,
+            &format!(
+                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, {text}"
+            ),
         ));
     }
     Ok(desc)
+}
+
+/// Converts an object to a descriptor, which holds only the fields that the object has or
+/// inherits.
+pub(super) fn to_desc(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Desc> {
+    Ok(Desc::from(descriptor_from_object(vm, host, value, true)?))
+}
+
+pub(crate) fn to_property_descriptor(vm: &mut Vm, host: Host<'_>, value: Value) -> R<PropDesc> {
+    descriptor_from_object(vm, host, value, false)
 }
 
 fn read_field(vm: &mut Vm, host: Host<'_>, id: ObjectId, field: Atom) -> R<Option<Value>> {
@@ -88,6 +116,55 @@ fn read_field(vm: &mut Vm, host: Host<'_>, id: ObjectId, field: Atom) -> R<Optio
     object_get(vm, host, value, field, value).map(Some)
 }
 
+fn entry_to_prop(entry: OwnEntry) -> PropDesc {
+    let flags = entry.flags;
+    let (enumerable, configurable) = (
+        flags.contains(PropertyFlags::ENUMERABLE),
+        flags.contains(PropertyFlags::CONFIGURABLE),
+    );
+    if flags.is_accessor() {
+        PropDesc::accessor(entry.value, entry.setter, enumerable, configurable)
+    } else {
+        PropDesc::data(entry.value, flags.is_writable(), enumerable, configurable)
+    }
+}
+pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
+    let mut flags = PropertyFlags::NONE;
+    if desc.enumerable == Some(true) {
+        flags = flags.union(PropertyFlags::ENUMERABLE);
+    }
+    if desc.configurable == Some(true) {
+        flags = flags.union(PropertyFlags::CONFIGURABLE);
+    }
+    if desc.is_accessor() {
+        return OwnEntry {
+            flags: flags.union(PropertyFlags::ACCESSOR),
+            value: desc.get.unwrap_or(Value::UNDEFINED),
+            setter: desc.set.unwrap_or(Value::UNDEFINED),
+        };
+    }
+    if desc.writable == Some(true) {
+        flags = flags.union(PropertyFlags::WRITABLE);
+    }
+    OwnEntry {
+        flags,
+        value: desc.value.unwrap_or(Value::UNDEFINED),
+        setter: Value::UNDEFINED,
+    }
+}
+pub(crate) fn merge_desc(vm: &Vm, cur: OwnEntry, desc: &Desc) -> Option<OwnEntry> {
+    let current = entry_to_prop(cur);
+    let incoming = PropDesc::from(desc);
+    if !proxy::is_compatible_descriptor(vm, true, &incoming, Some(&current)) {
+        return None;
+    }
+    Some(entry_from_desc(&proxy::merge_descriptor(
+        &current, &incoming,
+    )))
+}
+pub(super) fn fresh_entry(desc: &Desc) -> OwnEntry {
+    entry_from_desc(&PropDesc::from(desc))
+}
 /// Creates the object that describes `entry`. It defines its properties instead of assigning
 /// them, so a setter that a page adds to `Object.prototype` does not see them.
 pub(super) fn entry_object(vm: &mut Vm, entry: OwnEntry) -> Value {

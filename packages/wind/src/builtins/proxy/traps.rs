@@ -34,23 +34,9 @@ fn active_proxy(vm: &Vm, id: ObjectId) -> R<ProxyData> {
     Ok(data)
 }
 
-fn get_trap(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    handler: Value,
-    atom: Atom,
-) -> R<Option<Value>> {
-    let value = object_get(vm, host, handler, atom, handler)?;
-    if value.is_nullish() {
-        return Ok(None);
-    }
-    if !is_callable_value(vm, value) {
-        let name = vm.atoms.resolve(atom).unwrap_or("");
-        return Err(type_error(&format!(
-            "proxy handler trap {name} is not a function"
-        )));
-    }
-    Ok(Some(value))
+fn rooted_proxy(vm: &mut Vm, id: ObjectId) -> R<ProxyData> {
+    vm.root_temp(Value::from_object(id));
+    active_proxy(vm, id)
 }
 
 /// Reads the handler's trap `atom` and roots it. `None` means the handler has no trap.
@@ -60,9 +46,16 @@ fn trap_for(
     handler: Value,
     atom: Atom,
 ) -> R<Option<Value>> {
-    let Some(trap) = get_trap(vm, host, handler, atom)? else {
+    let trap = object_get(vm, host, handler, atom, handler)?;
+    if trap.is_nullish() {
         return Ok(None);
-    };
+    }
+    if !is_callable_value(vm, trap) {
+        let name = vm.atoms.resolve(atom).unwrap_or("");
+        return Err(type_error(&format!(
+            "proxy handler trap {name} is not a function"
+        )));
+    }
     vm.root_temp(trap);
     Ok(Some(trap))
 }
@@ -100,6 +93,35 @@ fn key_trap(
     let len = tail.len() + 2;
     args[2..len].copy_from_slice(tail);
     call_trap(vm, host, trap, data.handler, &args[..len]).map(Some)
+}
+
+fn bool_trap(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    data: ProxyData,
+    atom: Atom,
+    args: &[Value],
+) -> R<Option<bool>> {
+    let Some(result) = run_trap(vm, host, data, atom, args)? else {
+        return Ok(None);
+    };
+    vm.root_temp(result);
+    Ok(Some(to_bool(vm, result)))
+}
+
+fn key_bool_trap(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    data: ProxyData,
+    trap_atom: Atom,
+    atom: Atom,
+    tail: &[Value],
+) -> R<Option<bool>> {
+    let Some(result) = key_trap(vm, host, data, trap_atom, atom, tail)? else {
+        return Ok(None);
+    };
+    vm.root_temp(result);
+    Ok(Some(to_bool(vm, result)))
 }
 
 /// Implements the `Proxy` `[[Apply]]` internal method and its trap.
@@ -198,11 +220,11 @@ pub fn proxy_set(
         vm.root_temp(value);
         vm.root_temp(receiver);
         let data = active_proxy(vm, id)?;
-        let Some(result) = key_trap(vm, host, data, Atom::SET, atom, &[value, receiver])? else {
+        let Some(allowed) = key_bool_trap(vm, host, data, Atom::SET, atom, &[value, receiver])?
+        else {
             return object_set(vm, host, data.target, atom, value, receiver);
         };
-        vm.root_temp(result);
-        if !to_bool(vm, result) {
+        if !allowed {
             return Ok(false);
         }
         checks::set(vm, host, data.target, atom, value)?;
@@ -213,13 +235,10 @@ pub fn proxy_set(
 /// Implements the `Proxy` `[[HasProperty]]` internal method and its trap.
 pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
-        let Some(result) = key_trap(vm, host, data, Atom::HAS, atom, &[])? else {
+        let data = rooted_proxy(vm, id)?;
+        let Some(present) = key_bool_trap(vm, host, data, Atom::HAS, atom, &[])? else {
             return object_has(vm, host, data.target, atom);
         };
-        vm.root_temp(result);
-        let present = to_bool(vm, result);
         checks::has(vm, host, data.target, atom, present)?;
         Ok(present)
     })
@@ -233,13 +252,11 @@ pub fn proxy_delete_property(
     atom: Atom,
 ) -> R<bool> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
-        let Some(result) = key_trap(vm, host, data, Atom::DELETE_PROPERTY, atom, &[])? else {
+        let data = rooted_proxy(vm, id)?;
+        let Some(deleted) = key_bool_trap(vm, host, data, Atom::DELETE_PROPERTY, atom, &[])? else {
             return object_delete(vm, host, data.target, atom);
         };
-        vm.root_temp(result);
-        if !to_bool(vm, result) {
+        if !deleted {
             return Ok(false);
         }
         let Some(target_desc) = object_get_own_descriptor(vm, host, data.target, atom)? else {
@@ -267,8 +284,7 @@ pub fn proxy_get_prototype_of(
     id: ObjectId,
 ) -> R<Option<ObjectId>> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
+        let data = rooted_proxy(vm, id)?;
         let Some(result) = run_trap(vm, host, data, Atom::GET_PROTOTYPE_OF, &[data.target])? else {
             return object_get_proto(vm, host, data.target);
         };
@@ -300,10 +316,9 @@ pub fn proxy_set_prototype_of(
     proto: Option<ObjectId>,
 ) -> R<bool> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
+        let data = rooted_proxy(vm, id)?;
         let proto_value = proto.map_or(Value::NULL, Value::from_object);
-        let Some(result) = run_trap(
+        let Some(allowed) = bool_trap(
             vm,
             host,
             data,
@@ -313,8 +328,7 @@ pub fn proxy_set_prototype_of(
         else {
             return object_set_proto(vm, host, data.target, proto);
         };
-        vm.root_temp(result);
-        if !to_bool(vm, result) {
+        if !allowed {
             return Ok(false);
         }
         if object_is_extensible(vm, host, data.target)? {
@@ -332,13 +346,11 @@ pub fn proxy_set_prototype_of(
 /// Implements the `Proxy` `[[IsExtensible]]` internal method and its trap.
 pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<bool> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
-        let Some(result) = run_trap(vm, host, data, Atom::IS_EXTENSIBLE, &[data.target])? else {
+        let data = rooted_proxy(vm, id)?;
+        let Some(trap_result) = bool_trap(vm, host, data, Atom::IS_EXTENSIBLE, &[data.target])?
+        else {
             return object_is_extensible(vm, host, data.target);
         };
-        vm.root_temp(result);
-        let trap_result = to_bool(vm, result);
         let target_extensible = object_is_extensible(vm, host, data.target)?;
         if trap_result != target_extensible {
             return Err(type_error(&format!(
@@ -356,14 +368,12 @@ pub fn proxy_prevent_extensions(
     id: ObjectId,
 ) -> R<bool> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
-        let Some(result) = run_trap(vm, host, data, Atom::PREVENT_EXTENSIONS, &[data.target])?
+        let data = rooted_proxy(vm, id)?;
+        let Some(trap_result) =
+            bool_trap(vm, host, data, Atom::PREVENT_EXTENSIONS, &[data.target])?
         else {
             return object_prevent_extensions(vm, host, data.target);
         };
-        vm.root_temp(result);
-        let trap_result = to_bool(vm, result);
         if trap_result && object_is_extensible(vm, host, data.target)? {
             return Err(type_error(
                 "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible",
@@ -381,8 +391,7 @@ pub fn proxy_get_own_property_descriptor(
     atom: Atom,
 ) -> R<Option<PropDesc>> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
+        let data = rooted_proxy(vm, id)?;
         let Some(result) = key_trap(vm, host, data, Atom::GET_OWN_PROPERTY_DESCRIPTOR, atom, &[])?
         else {
             return object_get_own_descriptor(vm, host, data.target, atom);
@@ -452,8 +461,7 @@ pub fn proxy_define_own_property(
     desc: &PropDesc,
 ) -> R<bool> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
+        let data = rooted_proxy(vm, id)?;
         let Some(trap) = trap_for(vm, host, data.handler, Atom::DEFINE_PROPERTY)? else {
             return object_define_own(vm, host, data.target, atom, desc);
         };
@@ -530,8 +538,7 @@ fn require_included(vm: &Vm, required: &[Value], unchecked: &mut Vec<Value>) -> 
 /// Implements the `Proxy` `[[OwnPropertyKeys]]` internal method and its trap.
 pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Vec<Value>> {
     with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(id));
-        let data = active_proxy(vm, id)?;
+        let data = rooted_proxy(vm, id)?;
         let Some(result) = run_trap(vm, host, data, Atom::OWN_KEYS, &[data.target])? else {
             return object_own_keys(vm, host, data.target);
         };

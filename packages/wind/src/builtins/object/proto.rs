@@ -11,19 +11,22 @@ use crate::heap::{FLAG_EXTENSIBLE, ObjectKind};
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
-use super::imp::{Host, get_global, is_proxy_header, nn, parse_proto};
+use super::imp::{Host, bump_proto, get_global, is_proxy_header, nn, parse_proto};
+
+pub(crate) fn get_proto(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Option<ObjectId>> {
+    let header = vm.heap.header(id);
+    if is_proxy_header(header) {
+        return proxy::proxy_get_prototype_of(vm, host, id);
+    }
+    if header.kind == ObjectKind::Host {
+        return host.host_get_proto(vm, header.host_handle());
+    }
+    Ok(header.proto)
+}
 
 pub(super) fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     if let Some(id) = value.as_object() {
-        let header = vm.heap.header(id);
-        let proto = if is_proxy_header(header) {
-            proxy::proxy_get_prototype_of(vm, host, id)?
-        } else if header.kind == ObjectKind::Host {
-            host.host_get_proto(vm, header.host_handle())?
-        } else {
-            header.proto
-        };
-        return Ok(proto.map_or(Value::NULL, Value::from_object));
+        return Ok(get_proto(vm, host, id)?.map_or(Value::NULL, Value::from_object));
     }
     nn(value)?;
     let proto = match value {
@@ -39,35 +42,6 @@ pub(super) fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R
         }
     };
     Ok(proto.map_or(Value::NULL, Value::from_object))
-}
-
-fn ordinary_set_proto(vm: &mut Vm, id: ObjectId, proto: Option<ObjectId>) -> bool {
-    if Some(id) == vm.intrinsics.object_proto {
-        return proto.is_none();
-    }
-    let h = vm.heap.header(id);
-    if h.proto == proto {
-        return true;
-    }
-    if h.flags & FLAG_EXTENSIBLE == 0 {
-        return false;
-    }
-    let mut cursor = proto;
-    while let Some(next) = cursor {
-        if next == id {
-            return false;
-        }
-        let header = vm.heap.header(next);
-        if is_proxy_header(header) {
-            break;
-        }
-        cursor = header.proto;
-    }
-    let mut next = h;
-    next.proto = proto;
-    vm.heap.set_header(id, &next);
-    vm.heap.shapes.bump_all_proto_epochs();
-    true
 }
 
 pub(super) fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
@@ -87,7 +61,7 @@ pub(super) fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
 
 /// A page object keeps its prototype in the host. The wrapper notes it too, and answers for the
 /// page once it is closed, because nothing tells the page about `preventExtensions`.
-pub(super) fn set_proto(
+pub(crate) fn set_proto(
     vm: &mut Vm,
     host: Host<'_>,
     id: ObjectId,
@@ -97,16 +71,42 @@ pub(super) fn set_proto(
     if is_proxy_header(header) {
         return proxy::proxy_set_prototype_of(vm, host, id, proto);
     }
-    if header.kind != ObjectKind::Host || header.flags & FLAG_EXTENSIBLE == 0 {
-        return Ok(ordinary_set_proto(vm, id, proto));
+    if Some(id) == vm.intrinsics.object_proto {
+        return Ok(proto.is_none());
     }
-    if !host.host_set_proto(vm, header.host_handle(), proto)? {
+    if header.kind == ObjectKind::Host {
+        if header.flags & FLAG_EXTENSIBLE == 0 {
+            return Ok(host.host_get_proto(vm, header.host_handle())? == proto);
+        }
+        if !host.host_set_proto(vm, header.host_handle(), proto)? {
+            return Ok(false);
+        }
+        let mut next = vm.heap.header(id);
+        next.proto = proto;
+        vm.heap.set_header(id, &next);
+        bump_proto(vm, id);
+        return Ok(true);
+    }
+    if header.proto == proto {
+        return Ok(true);
+    }
+    if header.flags & FLAG_EXTENSIBLE == 0 {
         return Ok(false);
     }
-    let mut next = vm.heap.header(id);
+    let mut cursor = proto;
+    while let Some(next) = cursor {
+        if next == id {
+            return Ok(false);
+        }
+        if is_proxy_header(vm.heap.header(next)) {
+            break;
+        }
+        cursor = vm.heap.header(next).proto;
+    }
+    let mut next = header;
     next.proto = proto;
     vm.heap.set_header(id, &next);
-    vm.heap.shapes.bump_all_proto_epochs();
+    bump_proto(vm, id);
     Ok(true)
 }
 

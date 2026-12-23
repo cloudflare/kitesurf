@@ -11,11 +11,9 @@ use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::plain_object;
-use crate::vm::{Vm, ops, unwrap_proxy};
-use super::reflect::{
-    bool_value, desc_is_accessor, desc_is_data, desc_is_generic, ensure_dict, object_get,
-    object_has,
-};
+use crate::vm::{Vm, unwrap_proxy};
+use super::reflect::{bool_value, desc_is_accessor, desc_is_generic, ensure_dict, object_get};
+pub(crate) use super::object::descriptor::to_property_descriptor;
 use super::describe::value_text;
 use super::{
     FLAG_NON_CONSTRUCTIBLE, R, arg, ctor, err, fresh_object, method, set_prop, sval, to_num,
@@ -31,7 +29,6 @@ pub use traps::{
     proxy_get_own_property_descriptor, proxy_get_prototype_of, proxy_has, proxy_is_extensible,
     proxy_own_keys, proxy_prevent_extensions, proxy_set, proxy_set_prototype_of,
 };
-const DF: &str = "enumerable,configurable,value,writable,get,set";
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
@@ -47,25 +44,15 @@ fn quoted_value(vm: &Vm, value: Value) -> String {
     format!("'{}'", value_text(vm, value))
 }
 pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
-    if left.is_number() && right.is_number() {
-        let a = left.as_f64().unwrap_or(f64::NAN);
-        let b = right.as_f64().unwrap_or(f64::NAN);
-        return a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
-    }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return vm.heap.strings.code_units(a) == vm.heap.strings.code_units(b);
     }
     if let (Some(a), Some(b)) = (left.as_bigint(), right.as_bigint()) {
         return vm.heap.bigint(a) == vm.heap.bigint(b);
     }
-    left.to_bits() == right.to_bits()
+    Value::same_value(left, right)
 }
-pub(crate) fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
-    ops::value_to_atom(vm, host, key)
-}
-pub(crate) fn index_to_key(vm: &mut Vm, index: u32) -> Value {
-    sval(vm, &index.to_string())
-}
+pub(crate) use crate::vm::ops::value_to_atom as key_to_atom;
 fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
     let body = vm
         .heap
@@ -230,44 +217,6 @@ fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
         vm.intrinsics.object_proto,
     )
 }
-pub(crate) fn to_property_descriptor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> R<PropDesc> {
-    if !value.is_object() {
-        return Err(type_error("property description must be an object"));
-    }
-    let mut desc = PropDesc::default();
-    for name in DF.split(',') {
-        let atom = vm.atoms.intern(name);
-        if !object_has(vm, host, value, atom)? {
-            continue;
-        }
-        let item = object_get(vm, host, value, atom, value)?;
-        match name {
-            "enumerable" => desc.enumerable = Some(crate::vm::ops::to_boolean(vm, item)),
-            "configurable" => desc.configurable = Some(crate::vm::ops::to_boolean(vm, item)),
-            "value" => desc.value = Some(item),
-            "writable" => desc.writable = Some(crate::vm::ops::to_boolean(vm, item)),
-            "get" | "set" => {
-                if !item.is_undefined() && !is_callable_value(vm, item) {
-                    return Err(type_error("accessor must be callable"));
-                }
-                if name == "get" {
-                    desc.get = Some(item);
-                } else {
-                    desc.set = Some(item);
-                }
-            }
-            _ => {}
-        }
-    }
-    if desc_is_accessor(&desc) && desc_is_data(&desc) {
-        return Err(type_error("invalid descriptor with mixed fields"));
-    }
-    Ok(desc)
-}
 pub(crate) fn from_property_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -304,7 +253,7 @@ pub(crate) fn create_list_from_array_like(
         return Err(type_error("CreateListFromArrayLike called on non-object"));
     }
     let is_key = |item: &Value| item.is_string() || item.is_symbol();
-    if let Some(list) = copy_elements::<Vec<Value>>(vm, value) {
+    if let Some(list) = copy_elements(vm, value) {
         if keys_only && let Some(&item) = list.iter().find(|item| !is_key(item)) {
             return Err(type_error(&format!(
                 "{} is not a valid property name",
@@ -330,7 +279,7 @@ pub(crate) fn create_list_from_array_like(
     with_roots(vm, |vm| {
         vm.root_temp(value);
         for index in 0..count {
-            let key = index_to_key(vm, index);
+            let key = sval(vm, &index.to_string());
             let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;
             if keys_only && !is_key(&item) {

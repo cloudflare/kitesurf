@@ -60,8 +60,7 @@ pub(super) fn reflect_define_property(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = require_object(arg(args, 0), "Reflect.defineProperty")?;
-    let atom = key_to_atom(vm, host, arg(args, 1))?;
+    let (target, atom) = keyed_target(vm, host, args, "Reflect.defineProperty")?;
     with_roots(vm, |vm| {
         let desc = to_property_descriptor(vm, host, arg(args, 2))?;
         for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
@@ -77,10 +76,8 @@ pub(super) fn reflect_delete_property(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = require_object(arg(args, 0), "Reflect.deleteProperty")?;
-    let atom = key_to_atom(vm, host, arg(args, 1))?;
-    let result = object_delete(vm, host, target, atom)?;
-    Ok(bool_value(result))
+    let (target, atom) = keyed_target(vm, host, args, "Reflect.deleteProperty")?;
+    Ok(bool_value(object_delete(vm, host, target, atom)?))
 }
 pub(super) fn reflect_get(
     vm: &mut Vm,
@@ -88,8 +85,7 @@ pub(super) fn reflect_get(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = require_object(arg(args, 0), "Reflect.get")?;
-    let atom = key_to_atom(vm, host, arg(args, 1))?;
+    let (target, atom) = keyed_target(vm, host, args, "Reflect.get")?;
     let receiver = if args.len() > 2 { args[2] } else { target };
     object_get(vm, host, target, atom, receiver)
 }
@@ -99,8 +95,7 @@ pub(super) fn reflect_get_own_property_descriptor(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = require_object(arg(args, 0), "Reflect.getOwnPropertyDescriptor")?;
-    let atom = key_to_atom(vm, host, arg(args, 1))?;
+    let (target, atom) = keyed_target(vm, host, args, "Reflect.getOwnPropertyDescriptor")?;
     let Some(desc) = object_get_own_descriptor(vm, host, target, atom)? else {
         return Ok(Value::UNDEFINED);
     };
@@ -122,10 +117,8 @@ pub(super) fn reflect_has(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = require_object(arg(args, 0), "Reflect.has")?;
-    let atom = key_to_atom(vm, host, arg(args, 1))?;
-    let result = object_has(vm, host, target, atom)?;
-    Ok(bool_value(result))
+    let (target, atom) = keyed_target(vm, host, args, "Reflect.has")?;
+    Ok(bool_value(object_has(vm, host, target, atom)?))
 }
 pub(super) fn reflect_is_extensible(
     vm: &mut Vm,
@@ -134,8 +127,7 @@ pub(super) fn reflect_is_extensible(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0), "Reflect.isExtensible")?;
-    let result = object_is_extensible(vm, host, target)?;
-    Ok(bool_value(result))
+    Ok(bool_value(object_is_extensible(vm, host, target)?))
 }
 pub(super) fn reflect_own_keys(
     vm: &mut Vm,
@@ -154,8 +146,7 @@ pub(super) fn reflect_prevent_extensions(
     args: &[Value],
 ) -> R<Value> {
     let target = require_object(arg(args, 0), "Reflect.preventExtensions")?;
-    let result = object_prevent_extensions(vm, host, target)?;
-    Ok(bool_value(result))
+    Ok(bool_value(object_prevent_extensions(vm, host, target)?))
 }
 pub(super) fn reflect_set(
     vm: &mut Vm,
@@ -163,12 +154,12 @@ pub(super) fn reflect_set(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let target = require_object(arg(args, 0), "Reflect.set")?;
-    let atom = key_to_atom(vm, host, arg(args, 1))?;
+    let (target, atom) = keyed_target(vm, host, args, "Reflect.set")?;
     let value = arg(args, 2);
     let receiver = if args.len() > 3 { args[3] } else { target };
-    let result = object_set(vm, host, target, atom, value, receiver)?;
-    Ok(bool_value(result))
+    Ok(bool_value(object_set(
+        vm, host, target, atom, value, receiver,
+    )?))
 }
 pub(super) fn reflect_set_prototype_of(
     vm: &mut Vm,

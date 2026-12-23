@@ -30,27 +30,47 @@ fn fixed_property(
     Ok(found.filter(|desc| !desc.configurable.unwrap_or(false)))
 }
 
-/// A property that cannot be changed has to keep its value.
-/// One that has no getter either is always undefined.
-pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result: Value) -> R<()> {
+/// Checks a get or set trap answer against a property that cannot be changed.
+fn check_fixed(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: Value,
+    atom: Atom,
+    value: Value,
+    set: bool,
+) -> R<()> {
     if allows_any_answer(vm, target, atom) {
         return Ok(());
     }
-    let Some(desc) = fixed_property(vm, host, target, atom, result)? else {
+    let Some(desc) = fixed_property(vm, host, target, atom, value)? else {
         return Ok(());
     };
     let accessor = desc_is_accessor(&desc);
     let expected = desc.value.unwrap_or(Value::UNDEFINED);
     let violated = if accessor {
-        desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !result.is_undefined()
+        if set {
+            desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
+        } else {
+            desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !value.is_undefined()
+        }
     } else {
-        !desc.writable.unwrap_or(true) && !same_value(vm, result, expected)
+        !desc.writable.unwrap_or(true) && !same_value(vm, value, expected)
     };
     if !violated {
         return Ok(());
     }
     let name = key_text(vm, atom);
-    let got = quoted_value(vm, result);
+    if set {
+        let kind = if accessor {
+            "accessor property without a setter"
+        } else {
+            "data property with a different value"
+        };
+        return Err(type_error(&format!(
+            "'set' on proxy: trap returned truish for property {name} which exists in the proxy target as a non-configurable and non-writable {kind}"
+        )));
+    }
+    let got = quoted_value(vm, value);
     let message = if accessor {
         format!(
             "'get' on proxy: property {name} is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got {got})"
@@ -64,34 +84,16 @@ pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result
     Err(type_error(&message))
 }
 
+/// A property that cannot be changed has to keep its value.
+/// One that has no getter either is always undefined.
+pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result: Value) -> R<()> {
+    check_fixed(vm, host, target, atom, result, false)
+}
+
 /// Checks a trap that reports success. It must not claim to have changed a property that
 /// cannot be changed.
 pub(crate) fn set(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, value: Value) -> R<()> {
-    if allows_any_answer(vm, target, atom) {
-        return Ok(());
-    }
-    let Some(desc) = fixed_property(vm, host, target, atom, value)? else {
-        return Ok(());
-    };
-    let accessor = desc_is_accessor(&desc);
-    let violated = if accessor {
-        desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
-    } else {
-        !desc.writable.unwrap_or(true)
-            && !same_value(vm, value, desc.value.unwrap_or(Value::UNDEFINED))
-    };
-    if !violated {
-        return Ok(());
-    }
-    let kind = if accessor {
-        "accessor property without a setter"
-    } else {
-        "data property with a different value"
-    };
-    Err(type_error(&format!(
-        "'set' on proxy: trap returned truish for property {} which exists in the proxy target as a non-configurable and non-writable {kind}",
-        key_text(vm, atom)
-    )))
+    check_fixed(vm, host, target, atom, value, true)
 }
 
 /// A trap must not hide a property that cannot be deleted, nor one of an object that cannot get

@@ -8,7 +8,7 @@ use crate::heap::ObjectKind;
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
-use super::imp::{convert_dict, index_flags};
+use super::imp::convert_dict;
 
 pub(super) fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let h = vm.heap.header(id);
@@ -20,7 +20,7 @@ pub(super) fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let Some(elements) = h.elements else {
         return;
     };
-    let flags = index_flags(h);
+    let flags = crate::vm::property_cold::element_flags(h);
     for index in 0..vm.heap.elements.len(elements) {
         let Some(value) = vm.heap.elements.get_elem(elements, index) else {
             continue;

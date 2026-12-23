@@ -102,3 +102,17 @@ fn is_prototype_of_follows_the_prototypes_of_page_objects() {
     let expected = "true,true,false,false,true,true,false,false,true";
     assert_eq!(eval(&mut PrototypeHost::default(), source), expected);
 }
+
+#[test]
+fn a_non_extensible_page_object_compares_its_host_prototype() {
+    let source = "Object.preventExtensions(node);
+        const same = Object.setPrototypeOf(node, base) === node;
+        let threw = false;
+        try { Object.setPrototypeOf(node, null) } catch (e) { threw = e.name === 'TypeError' }
+        [same, threw, Reflect.setPrototypeOf(node, base), Reflect.setPrototypeOf(node, null),
+         Object.getPrototypeOf(node) === base].join()";
+    assert_eq!(
+        eval(&mut PrototypeHost::default(), source),
+        "true,true,true,false,true"
+    );
+}
