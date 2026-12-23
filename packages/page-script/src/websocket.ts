@@ -6,100 +6,35 @@
 
 import { ksGlobal, ksGlobalByKey, shimEventCtor, state } from "./state.ts";
 import { markTrustedWebSocketUpgrade } from "./fetch-shim.ts";
+import { isBadPort } from "./http-shared.ts";
+
+type AnyFn = (...args: unknown[]) => unknown;
 
 const CONNECTING = 0;
 const OPEN = 1;
 const CLOSING = 2;
 const CLOSED = 3;
 const WEBSOCKET_NORMAL_CLOSURE_CODE = 1000;
-const WEBSOCKET_NO_STATUS_RECEIVED_CODE = 1005;
 const WEBSOCKET_ABNORMAL_CLOSURE_CODE = 1006;
 const MAX_CLOSE_REASON_BYTES = 123;
-const MAX_PENDING_SEND_ITEMS = 1024;
-const MAX_PENDING_SEND_BYTES = 64 * 1024 * 1024;
 // RFC 9110 tchar / RFC 6455 subprotocol token.
 const PROTOCOL_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-// Fetch standard §2.9 "bad port" table: a WebSocket handshake must never target these.
-export const WEBSOCKET_BAD_PORTS: ReadonlySet<number> = new Set([
-  0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
-  103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
-  512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
-  995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668,
-  6669, 6679, 6697, 10080,
-]);
-
-const DEFAULT_TLS_PORT = 443;
-const DEFAULT_PLAIN_PORT = 80;
-
-export function isBlockedWebSocketPort(url: URL): boolean {
-  const port =
-    url.port !== ""
-      ? Number(url.port)
-      : url.protocol === "wss:" || url.protocol === "https:"
-        ? DEFAULT_TLS_PORT
-        : DEFAULT_PLAIN_PORT;
-  return WEBSOCKET_BAD_PORTS.has(port);
-}
-
-// WebIDL DOMString conversion throws for Symbols; String(Symbol()) would return "Symbol()".
 function toDomString(value: unknown): string {
   if (typeof value === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
   return String(value);
 }
 
-const HIGH_SURROGATE_START = 0xd800;
-const HIGH_SURROGATE_END = 0xdbff;
-const LOW_SURROGATE_START = 0xdc00;
-const LOW_SURROGATE_END = 0xdfff;
 const REPLACEMENT_CHARACTER = "\uFFFD";
+const UNPAIRED_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
-function isSurrogateCodeUnit(unit: number): boolean {
-  return unit >= HIGH_SURROGATE_START && unit <= LOW_SURROGATE_END;
-}
-
-// WebIDL USVString conversion: replace unpaired surrogates with U+FFFD.
 function toUsvString(value: unknown): string {
-  const text = toDomString(value);
-  let firstSurrogate = -1;
-  for (let index = 0; index < text.length; index++) {
-    if (isSurrogateCodeUnit(text.charCodeAt(index))) {
-      firstSurrogate = index;
-      break;
-    }
-  }
-  // Common ASCII/BMP path: return the original string with zero allocations.
-  if (firstSurrogate === -1) return text;
-  let result = "";
-  let runStart = 0;
-  for (let index = 0; index < text.length; index++) {
-    const unit = text.charCodeAt(index);
-    if (unit >= HIGH_SURROGATE_START && unit <= HIGH_SURROGATE_END) {
-      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
-      if (next >= LOW_SURROGATE_START && next <= LOW_SURROGATE_END) {
-        index++;
-        continue;
-      }
-      result += text.slice(runStart, index) + REPLACEMENT_CHARACTER;
-      runStart = index + 1;
-    } else if (unit >= LOW_SURROGATE_START && unit <= LOW_SURROGATE_END) {
-      result += text.slice(runStart, index) + REPLACEMENT_CHARACTER;
-      runStart = index + 1;
-    }
-  }
-  return result + text.slice(runStart);
-}
-
-function isHttpWhitespaceCode(code: number): boolean {
-  return code === 0x09 || code === 0x0a || code === 0x0d || code === 0x20;
+  return toDomString(value).replace(UNPAIRED_SURROGATE, REPLACEMENT_CHARACTER);
 }
 
 function trimHttpWhitespace(value: string): string {
-  let start = 0;
-  let end = value.length;
-  while (start < end && isHttpWhitespaceCode(value.charCodeAt(start))) start++;
-  while (end > start && isHttpWhitespaceCode(value.charCodeAt(end - 1))) end--;
-  return value.slice(start, end);
+  return value.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
 }
 
 // HTML [LegacyTreatNonObjectAsNull]: retain objects, drop every other primitive.
@@ -109,196 +44,41 @@ function toEventHandlerValue(value: unknown): object | null {
   return null;
 }
 
-// Captured before page code can replace them.
 const nativeTextEncoder = new TextEncoder();
 const NativeAbortController = AbortController;
-const NativeBlob = Blob;
 const nativeSetTimeout = setTimeout;
-const nativeClearTimeout = clearTimeout;
 
 interface BlobLike {
   readonly size: number;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
-interface TextSend {
-  kind: "text";
-  text: string;
-  byteLength: number;
-}
-interface BytesSend {
-  kind: "bytes";
-  bytes: Uint8Array;
-  byteLength: number;
-}
-interface BlobSend {
-  kind: "blob";
-  blob: BlobLike;
-  byteLength: number;
-}
-type SendPayload = TextSend | BytesSend | BlobSend;
-
-interface EventHandlerSlot {
-  fn: object;
-  wrapper: (event: object) => void;
+function isBlobLike(value: unknown): value is BlobLike {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof Reflect.get(value, "arrayBuffer") === "function" &&
+    typeof Reflect.get(value, "size") === "number"
+  );
 }
 
-interface CloseRequest {
-  code: number | undefined;
-  reason: string;
-}
-
-interface WebSocketState {
-  url: string;
-  origin: string;
-  readyState: number;
-  binaryType: "blob" | "arraybuffer";
-  bufferedAmount: number;
-  extensions: string;
-  protocol: string;
-  handlers: Map<string, EventHandlerSlot>;
-  socket: WebSocket | null;
-  closeRequested: CloseRequest | null;
-  connectAbort: AbortController | null;
-  settled: boolean;
-  sendQueue: SendPayload[];
-  pendingSendBytes: number;
-  draining: boolean;
-  delivery: Promise<void>;
-  drainTimers: Set<number>;
-}
-
-interface CloseEventState {
-  wasClean: boolean;
-  code: number;
-  reason: string;
-}
-
-const wsStates = new WeakMap<object, WebSocketState>();
-const closeEventStates = new WeakMap<object, CloseEventState>();
-
-// Resolved inside installWebSocketFacade, once the realm's constructors are installed.
-type DispatchImpl = (target: object, event: object) => void;
-let dispatchEventImpl: DispatchImpl | null = null;
-let eventCtor: Function | null = null;
-let messageEventCtor: Function | null = null;
-let closeEventCtor: Function | null = null;
-
-function logWarn(message: string): void {
+function mkEvent(type: string, fields: Record<string, unknown>): any {
+  let ev: any;
   try {
-    console.warn("[kitesurf] " + message);
-  } catch {}
-}
-
-function logError(message: string, error: unknown): void {
-  try {
-    console.error("[kitesurf] " + message, error);
-  } catch {}
-}
-
-function describeError(error: unknown): string {
-  if (error !== null && typeof error === "object") {
-    const message: unknown = Reflect.get(error, "message");
-    if (typeof message === "string") return message;
+    ev = new (shimEventCtor("Event"))(type);
+  } catch {
+    ev = { type };
   }
-  return String(error);
+  for (const [k, v] of Object.entries(fields)) {
+    try {
+      ev[k] = v;
+    } catch {}
+  }
+  return ev;
 }
 
 function domException(message: string, name: string): Error {
   return new ksGlobal.DOMException(message, name);
-}
-
-function requireState(receiver: unknown): WebSocketState {
-  const wsState =
-    receiver !== null && typeof receiver === "object" ? wsStates.get(receiver) : undefined;
-  if (!wsState) throw new TypeError("Illegal invocation");
-  return wsState;
-}
-
-function requireCloseEventState(receiver: unknown): CloseEventState {
-  const eventState =
-    receiver !== null && typeof receiver === "object" ? closeEventStates.get(receiver) : undefined;
-  if (!eventState) throw new TypeError("Illegal invocation");
-  return eventState;
-}
-
-function constructEvent(ctor: Function | null, args: unknown[]): object {
-  if (!ctor) throw new TypeError("WebSocket events are not installed");
-  return Reflect.construct(ctor, args);
-}
-
-function createSimpleEvent(type: string): object {
-  return constructEvent(eventCtor, [type]);
-}
-
-function createMessageEvent(data: unknown, origin: string): object {
-  return constructEvent(messageEventCtor, ["message", { data, origin }]);
-}
-
-function createCloseEvent(code: number, reason: string, wasClean: boolean): object {
-  return constructEvent(closeEventCtor, ["close", { code, reason, wasClean }]);
-}
-
-function dispatchInternal(ws: object, event: object): void {
-  if (state.scriptExecutionDisabled) return;
-  const dispatch = dispatchEventImpl;
-  if (!dispatch) return;
-  dispatch(ws, event);
-}
-
-function resolveBaseUrl(): string | undefined {
-  try {
-    const base = ksGlobal.document?.baseURI;
-    if (typeof base === "string" && base !== "") return base;
-  } catch {}
-  try {
-    const href = ksGlobal.location?.href;
-    if (typeof href === "string" && href !== "") return href;
-  } catch {}
-  return undefined;
-}
-
-interface ParsedWebSocketUrl {
-  href: string;
-  origin: string;
-  fetchUrl: string;
-  blockedPort: boolean;
-}
-
-function parseWebSocketUrl(url: unknown): ParsedWebSocketUrl {
-  const raw = toDomString(url);
-  let parsed: URL;
-  try {
-    parsed = new URL(raw, resolveBaseUrl());
-  } catch {
-    throw domException(
-      `Failed to construct 'WebSocket': The URL '${raw}' is invalid.`,
-      "SyntaxError",
-    );
-  }
-  // WHATWG WebSockets step 4: the URL must not carry a fragment.
-  if (parsed.hash !== "" || parsed.href.includes("#")) {
-    throw domException(
-      "Failed to construct 'WebSocket': The URL contains a fragment identifier.",
-      "SyntaxError",
-    );
-  }
-  if (parsed.protocol === "http:") parsed.protocol = "ws:";
-  else if (parsed.protocol === "https:") parsed.protocol = "wss:";
-  else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
-    throw domException(
-      `Failed to construct 'WebSocket': The URL's scheme must be either 'ws' or 'wss'. '${parsed.protocol}' is not allowed.`,
-      "SyntaxError",
-    );
-  }
-  const href = parsed.href;
-  const origin =
-    parsed.origin && parsed.origin !== "null"
-      ? parsed.origin
-      : `${parsed.protocol}//${parsed.host}`;
-  const fetchUrl =
-    (parsed.protocol === "wss:" ? "https:" : "http:") + href.slice(parsed.protocol.length);
-  return { href, origin, fetchUrl, blockedPort: isBlockedWebSocketPort(parsed) };
 }
 
 function normalizeProtocols(protocols: unknown): string[] {
@@ -332,294 +112,13 @@ function validateProtocols(protocolList: string[]): void {
   }
 }
 
-function responseHeader(resp: Response | null | undefined, name: string): string {
-  if (!resp) return "";
-  try {
-    const headers = resp.headers;
-    if (!headers || typeof headers.get !== "function") return "";
-    const value = headers.get(name);
-    return value === null ? "" : value;
-  } catch {
-    return "";
-  }
-}
-
-function closeRejectedSocket(socket: WebSocket | null): void {
-  if (!socket) return;
-  try {
-    socket.accept();
-  } catch {}
-  try {
-    socket.close(WEBSOCKET_NORMAL_CLOSURE_CODE, "");
-  } catch {}
-}
-
-function finishClose(
-  ws: object,
-  wsState: WebSocketState,
-  code: number,
-  reason: string,
-  wasClean: boolean,
-): void {
-  if (wsState.settled) return;
-  wsState.settled = true;
-  wsState.readyState = CLOSED;
-  wsState.socket = null;
-  wsState.sendQueue.length = 0;
-  wsState.pendingSendBytes = 0;
-  for (const timer of wsState.drainTimers) nativeClearTimeout(timer);
-  wsState.drainTimers.clear();
-  abortConnect(wsState);
-  wsState.connectAbort = null;
-  dispatchInternal(ws, createCloseEvent(code, reason, wasClean));
-}
-
-function failConnection(ws: object, wsState: WebSocketState, message: string): void {
-  if (wsState.settled) return;
-  logWarn(message);
-  dispatchInternal(ws, createSimpleEvent("error"));
-  finishClose(ws, wsState, WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
-}
-
-function abortConnect(wsState: WebSocketState): void {
-  const controller = wsState.connectAbort;
-  if (!controller) return;
-  try {
-    controller.abort();
-  } catch {}
-}
-
-function isBlobLike(value: unknown): value is BlobLike {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    typeof Reflect.get(value, "arrayBuffer") === "function" &&
-    typeof Reflect.get(value, "size") === "number"
-  );
-}
-
-// The page realm's Blob, so a delivered binary frame is `instanceof Blob` for page code.
-function toBlob(part: ArrayBuffer | Uint8Array): Blob {
-  const BlobConstructor = ksGlobal.Blob;
-  if (typeof BlobConstructor === "function") return new BlobConstructor([part]);
-  return new NativeBlob([part]);
-}
-
-async function convertMessageData(raw: unknown, binaryType: string): Promise<unknown> {
-  if (typeof raw === "string") return raw;
-  if (raw instanceof ArrayBuffer) {
-    return binaryType === "arraybuffer" ? raw : toBlob(raw);
-  }
-  if (ArrayBuffer.isView(raw)) {
-    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
-    return binaryType === "arraybuffer" ? bytes.buffer : toBlob(bytes);
-  }
-  if (isBlobLike(raw)) return binaryType === "blob" ? raw : await raw.arrayBuffer();
-  return raw;
-}
-
-async function deliverMessage(ws: object, wsState: WebSocketState, raw: unknown): Promise<void> {
-  if (wsState.settled) return;
-  const data = await convertMessageData(raw, wsState.binaryType);
-  if (wsState.settled) return;
-  dispatchInternal(ws, createMessageEvent(data, wsState.origin));
-}
-
-function queueMessageDelivery(ws: object, wsState: WebSocketState, raw: unknown): void {
-  wsState.delivery = wsState.delivery
-    .then(() => deliverMessage(ws, wsState, raw))
-    .catch((error: unknown) => {
-      logWarn("WebSocket message delivery failed: " + describeError(error));
-    });
-}
-
-function attachSocketListeners(ws: object, wsState: WebSocketState, socket: WebSocket): void {
-  socket.addEventListener("message", (event) => {
-    queueMessageDelivery(ws, wsState, event.data);
-  });
-  socket.addEventListener("close", (event) => {
-    const code = typeof event.code === "number" ? event.code : WEBSOCKET_NO_STATUS_RECEIVED_CODE;
-    finishClose(ws, wsState, code, String(event.reason ?? ""), event.wasClean !== false);
-  });
-  socket.addEventListener("error", () => {
-    if (!wsState.settled) dispatchInternal(ws, createSimpleEvent("error"));
-  });
-}
-
-function acceptNegotiatedProtocol(
-  ws: object,
-  wsState: WebSocketState,
-  resp: Response,
-  socket: WebSocket,
-  protocolList: string[],
-): boolean {
-  const negotiated = trimHttpWhitespace(responseHeader(resp, "sec-websocket-protocol"));
-  // RFC 6455 §4.1: the server selects at most one subprotocol token.
-  if (negotiated.includes(",")) {
-    closeRejectedSocket(socket);
-    failConnection(ws, wsState, "WebSocket handshake selected multiple subprotocols");
-    return false;
-  }
-  if (protocolList.length === 0) {
-    if (negotiated === "") return true;
-    closeRejectedSocket(socket);
-    failConnection(ws, wsState, "WebSocket handshake selected an unrequested subprotocol");
-    return false;
-  }
-  if (negotiated !== "" && protocolList.includes(negotiated)) {
-    wsState.protocol = negotiated;
-    return true;
-  }
-  closeRejectedSocket(socket);
-  failConnection(ws, wsState, "WebSocket handshake selected no requested subprotocol");
-  return false;
-}
-
-// A blocked port must fail asynchronously: the constructor still returns a CONNECTING socket.
-function scheduleBlockedPortFailure(ws: object, wsState: WebSocketState): void {
-  const timer = nativeSetTimeout(() => {
-    wsState.drainTimers.delete(timer);
-    if (wsState.settled) return;
-    if (wsState.closeRequested) {
-      finishClose(ws, wsState, WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
-      return;
-    }
-    failConnection(ws, wsState, "WebSocket connection failed: port is blocked");
-  }, 0);
-  wsState.drainTimers.add(timer);
-}
-
-async function connect(
-  ws: object,
-  wsState: WebSocketState,
-  parsed: ParsedWebSocketUrl,
-  protocolList: string[],
-): Promise<void> {
-  if (parsed.blockedPort) {
-    scheduleBlockedPortFailure(ws, wsState);
-    return;
-  }
-  const abortController = new NativeAbortController();
-  wsState.connectAbort = abortController;
-  const headers: Record<string, string> = { Upgrade: "websocket" };
-  if (protocolList.length > 0) headers["Sec-WebSocket-Protocol"] = protocolList.join(", ");
-  // The handshake needs the two headers the fetch shim strips from page requests.
-  const init = markTrustedWebSocketUpgrade({ headers, signal: abortController.signal });
-  let resp: Response | null | undefined;
-  try {
-    resp = await ksGlobal.fetch(parsed.fetchUrl, init);
-  } catch (error) {
-    wsState.connectAbort = null;
-    if (wsState.closeRequested) {
-      finishClose(ws, wsState, WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
-    } else {
-      failConnection(ws, wsState, "WebSocket connect failed: " + describeError(error));
-    }
-    return;
-  }
-  wsState.connectAbort = null;
-  if (wsState.closeRequested) {
-    // Closing while CONNECTING is abnormal even when the upgrade completed.
-    closeRejectedSocket(resp?.webSocket ?? null);
-    finishClose(ws, wsState, WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
-    return;
-  }
-  const socket = resp?.webSocket ?? null;
-  if (!socket) {
-    failConnection(ws, wsState, "WebSocket upgrade failed: HTTP " + String(resp?.status ?? "?"));
-    return;
-  }
-  if (!acceptNegotiatedProtocol(ws, wsState, resp, socket, protocolList)) return;
-  wsState.extensions = responseHeader(resp, "sec-websocket-extensions");
-  socket.accept();
-  wsState.socket = socket;
-  attachSocketListeners(ws, wsState, socket);
-  wsState.readyState = OPEN;
-  dispatchInternal(ws, createSimpleEvent("open"));
-}
-
-function toSendPayload(data: unknown): SendPayload {
-  if (data instanceof ArrayBuffer) {
-    const bytes = new Uint8Array(data).slice();
-    return { kind: "bytes", bytes, byteLength: data.byteLength };
-  }
-  if (ArrayBuffer.isView(data)) {
-    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
-    return { kind: "bytes", bytes, byteLength: data.byteLength };
-  }
-  if (isBlobLike(data)) return { kind: "blob", blob: data, byteLength: data.size };
-  const text = toUsvString(data);
-  return { kind: "text", text, byteLength: nativeTextEncoder.encode(text).byteLength };
-}
-
-function scheduleBufferedAmountDrain(wsState: WebSocketState, byteLength: number): void {
-  const timer = nativeSetTimeout(() => {
-    wsState.drainTimers.delete(timer);
-    wsState.bufferedAmount = Math.max(0, wsState.bufferedAmount - byteLength);
-  }, 0);
-  wsState.drainTimers.add(timer);
-}
-
-async function sendPayload(socket: WebSocket, payload: SendPayload): Promise<void> {
-  if (payload.kind === "text") {
-    socket.send(payload.text);
-    return;
-  }
-  if (payload.kind === "bytes") {
-    socket.send(payload.bytes);
-    return;
-  }
-  const buffer = await payload.blob.arrayBuffer();
-  socket.send(buffer);
-}
-
-async function drainSendQueue(ws: object, wsState: WebSocketState): Promise<void> {
-  if (wsState.draining) return;
-  wsState.draining = true;
-  try {
-    for (;;) {
-      const payload = wsState.sendQueue.shift();
-      if (!payload) return;
-      wsState.pendingSendBytes = Math.max(0, wsState.pendingSendBytes - payload.byteLength);
-      if (wsState.readyState !== OPEN || !wsState.socket) return;
-      const socket = wsState.socket;
-      try {
-        await sendPayload(socket, payload);
-      } catch (error) {
-        logWarn("WebSocket.send failed: " + describeError(error));
-        return;
-      }
-      if (wsState.readyState !== OPEN || wsState.socket !== socket) return;
-    }
-  } finally {
-    wsState.draining = false;
-  }
-}
-
-function enqueueSend(ws: object, wsState: WebSocketState, payload: SendPayload): void {
-  if (
-    wsState.sendQueue.length >= MAX_PENDING_SEND_ITEMS ||
-    wsState.pendingSendBytes + payload.byteLength > MAX_PENDING_SEND_BYTES
-  ) {
-    failConnection(ws, wsState, "WebSocket send queue exceeded its bound");
-    return;
-  }
-  wsState.sendQueue.push(payload);
-  wsState.pendingSendBytes += payload.byteLength;
-  scheduleBufferedAmountDrain(wsState, payload.byteLength);
-  void drainSendQueue(ws, wsState);
-}
-
 function validateCloseCode(code: unknown): number | undefined {
   if (code === undefined) return undefined;
-  // WebIDL [Clamp] unsigned short: NaN -> 0, clamp to [0, 65535], round half to even.
   const num = Number(code);
   let closeCode: number;
-  if (Number.isNaN(num) || num <= 0) {
-    closeCode = 0;
-  } else if (num >= 65535) {
-    closeCode = 65535;
-  } else {
+  if (Number.isNaN(num) || num <= 0) closeCode = 0;
+  else if (num >= 65535) closeCode = 65535;
+  else {
     const fl = Math.floor(num);
     const frac = num - fl;
     closeCode = frac > 0.5 ? fl + 1 : frac < 0.5 ? fl : fl % 2 === 0 ? fl : fl + 1;
@@ -645,373 +144,404 @@ function validateCloseReason(reason: unknown): string {
   return closeReason;
 }
 
-function toUint16(value: unknown): number {
-  if (value === undefined) return 0;
-  const num = Number(value);
-  return Number.isFinite(num) ? Math.trunc(num) & 0xffff : 0;
-}
-
-function defineReadonlyAttribute(
-  proto: object,
-  name: string,
-  read: (wsState: WebSocketState) => unknown,
-): void {
-  Object.defineProperty(proto, name, {
-    configurable: true,
-    enumerable: true,
-    get(this: unknown): unknown {
-      return read(requireState(this));
-    },
-  });
-}
-
-function defineReadWriteAttribute(
-  proto: object,
-  name: string,
-  read: (wsState: WebSocketState) => unknown,
-  write: (wsState: WebSocketState, value: unknown) => void,
-): void {
-  Object.defineProperty(proto, name, {
-    configurable: true,
-    enumerable: true,
-    get(this: unknown): unknown {
-      return read(requireState(this));
-    },
-    set(this: unknown, value: unknown): void {
-      write(requireState(this), value);
-    },
-  });
-}
-
-function invokeEventHandler(
-  wsState: WebSocketState,
-  receiver: unknown,
-  type: string,
-  event: object,
-): void {
-  const handler = wsState.handlers.get(type)?.fn;
-  if (typeof handler !== "function") return;
+function responseHeader(resp: Response | null | undefined, name: string): string {
   try {
-    Reflect.apply(handler, receiver, [event]);
-  } catch (error) {
-    logError("WebSocket on" + type + " threw:", error);
-  }
-}
-
-function setEventHandler(
-  wsState: WebSocketState,
-  receiver: unknown,
-  type: string,
-  value: unknown,
-  nativeAdd: Function,
-  nativeRemove: Function,
-): void {
-  const stored = toEventHandlerValue(value);
-  const existing = wsState.handlers.get(type);
-  if (existing) {
-    if (existing.fn === stored) return;
-    if (stored !== null) {
-      existing.fn = stored;
-      return;
-    }
-    wsState.handlers.delete(type);
-    Reflect.apply(nativeRemove, receiver, [type, existing.wrapper]);
-    return;
-  }
-  if (stored === null) return;
-  const slot: EventHandlerSlot = {
-    fn: stored,
-    wrapper: (event: object): void => {
-      invokeEventHandler(wsState, receiver, type, event);
-    },
-  };
-  wsState.handlers.set(type, slot);
-  Reflect.apply(nativeAdd, receiver, [type, slot.wrapper]);
-}
-
-function defineEventHandler(
-  proto: object,
-  type: string,
-  nativeAdd: Function,
-  nativeRemove: Function,
-): void {
-  Object.defineProperty(proto, "on" + type, {
-    configurable: true,
-    enumerable: true,
-    get(this: unknown): unknown {
-      return requireState(this).handlers.get(type)?.fn ?? null;
-    },
-    set(this: unknown, value: unknown): void {
-      setEventHandler(requireState(this), this, type, value, nativeAdd, nativeRemove);
-    },
-  });
-}
-
-function makeEnumerableMethod(proto: object, name: string): void {
-  const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-  if (!descriptor || typeof descriptor.value !== "function") return;
-  Object.defineProperty(proto, name, {
-    value: descriptor.value,
-    writable: descriptor.writable ?? true,
-    enumerable: true,
-    configurable: descriptor.configurable ?? true,
-  });
-}
-
-function defineConstants(holder: object): void {
-  const constants: Array<[string, number]> = [
-    ["CONNECTING", CONNECTING],
-    ["OPEN", OPEN],
-    ["CLOSING", CLOSING],
-    ["CLOSED", CLOSED],
-  ];
-  for (const [name, value] of constants) {
-    Object.defineProperty(holder, name, {
-      value,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    });
+    const headers = resp?.headers;
+    const get = headers?.get;
+    if (typeof get !== "function") return "";
+    const value: unknown = Reflect.apply(get, headers, [name]);
+    return value === null || value === undefined ? "" : String(value);
+  } catch {
+    return "";
   }
 }
 
 export function installWebSocketFacade(): void {
-  const EventTargetBase = ksGlobal.EventTarget;
-  const nativeAddEventListener = EventTargetBase.prototype.addEventListener;
-  const nativeRemoveEventListener = EventTargetBase.prototype.removeEventListener;
-  const nativeDispatchEvent = EventTargetBase.prototype.dispatchEvent;
+  class KsWebSocket {
+    static CONNECTING = CONNECTING;
+    static OPEN = OPEN;
+    static CLOSING = CLOSING;
+    static CLOSED = CLOSED;
 
-  dispatchEventImpl = (target, event) => {
-    if (state.scriptExecutionDisabled) return;
-    try {
-      Reflect.apply(nativeDispatchEvent, target, [event]);
-    } catch (error) {
-      logWarn("WebSocket event dispatch failed: " + describeError(error));
-    }
-  };
+    readyState = CONNECTING;
+    private _origin = "";
+    _binaryType = "blob";
+    bufferedAmount = 0;
+    extensions = "";
+    protocol = "";
+    url: string;
 
-  const EventBase = (() => {
-    try {
-      return shimEventCtor("Event");
-    } catch {
-      return ksGlobal.Event;
-    }
-  })();
-  eventCtor = EventBase;
-  try {
-    messageEventCtor = shimEventCtor("MessageEvent");
-  } catch {
-    messageEventCtor = ksGlobal.MessageEvent;
-  }
+    private _handlers = new Map<string, unknown>();
+    private _listeners = new Map<string, Set<AnyFn>>();
+    private _socket: WebSocket | null = null;
+    private _closeRequested: { code?: number; reason?: string } | null = null;
+    private _settled = false;
+    private _abort: AbortController | null = null;
 
-  const existingCloseEvent = ksGlobalByKey.CloseEvent;
-  const hasCompliantCloseEvent =
-    typeof existingCloseEvent === "function" &&
-    Object.getPrototypeOf(existingCloseEvent) === EventBase;
-
-  if (hasCompliantCloseEvent) {
-    closeEventCtor = existingCloseEvent;
-  } else {
-    class KsCloseEvent extends EventBase {
-      constructor(type: unknown, eventInitDict: unknown = undefined) {
-        if (arguments.length < 1) {
-          throw new TypeError(
-            "Failed to construct 'CloseEvent': 1 argument required, but only 0 present.",
-          );
-        }
-        if (
-          eventInitDict !== undefined &&
-          eventInitDict !== null &&
-          typeof eventInitDict !== "object"
-        ) {
-          throw new TypeError(
-            "Failed to construct 'CloseEvent': The provided value is not of type 'CloseEventInit'.",
-          );
-        }
-        super(toDomString(type), eventInitDict as ConstructorParameters<typeof EventBase>[1]);
-        const dict: object =
-          eventInitDict === undefined || eventInitDict === null ? {} : eventInitDict;
-        const reasonValue = Reflect.get(dict, "reason");
-        closeEventStates.set(this, {
-          wasClean: Boolean(Reflect.get(dict, "wasClean")),
-          code: toUint16(Reflect.get(dict, "code")),
-          reason: reasonValue === undefined ? "" : toUsvString(reasonValue),
-        });
-      }
-    }
-
-    const closeProto = KsCloseEvent.prototype;
-    Object.defineProperty(KsCloseEvent, "name", {
-      value: "CloseEvent",
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
-    Object.defineProperty(KsCloseEvent, "length", {
-      value: 1,
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
-    Object.defineProperty(closeProto, Symbol.toStringTag, {
-      value: "CloseEvent",
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
-    for (const name of ["wasClean", "code", "reason"] as const) {
-      Object.defineProperty(closeProto, name, {
-        configurable: true,
-        enumerable: true,
-        get(this: unknown): unknown {
-          return requireCloseEventState(this)[name];
-        },
-      });
-    }
-
-    closeEventCtor = KsCloseEvent;
-    try {
-      Object.defineProperty(ksGlobal, "CloseEvent", {
-        value: KsCloseEvent,
-        writable: true,
-        configurable: true,
-        enumerable: false,
-      });
-    } catch {
-      ksGlobalByKey.CloseEvent = KsCloseEvent;
-    }
-  }
-
-  class KsWebSocket extends EventTargetBase {
-    constructor(url: unknown, protocols: unknown = undefined) {
+    constructor(url: unknown, protocols?: unknown) {
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to construct 'WebSocket': 1 argument required, but only 0 present.",
         );
       }
-      const parsed = parseWebSocketUrl(url);
+      const raw = toDomString(url);
+      let base: string | undefined;
+      try {
+        base = ksGlobal.document?.baseURI;
+      } catch {}
+      let parsed: URL;
+      try {
+        parsed = new URL(raw, base);
+      } catch {
+        throw domException(
+          `Failed to construct 'WebSocket': The URL '${raw}' is invalid.`,
+          "SyntaxError",
+        );
+      }
+      if (parsed.hash !== "" || parsed.href.includes("#")) {
+        throw domException(
+          "Failed to construct 'WebSocket': The URL contains a fragment identifier.",
+          "SyntaxError",
+        );
+      }
+      if (parsed.protocol === "http:") parsed.protocol = "ws:";
+      else if (parsed.protocol === "https:") parsed.protocol = "wss:";
+      else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+        throw domException(
+          `Failed to construct 'WebSocket': The URL's scheme must be either 'ws' or 'wss'. '${parsed.protocol}' is not allowed.`,
+          "SyntaxError",
+        );
+      }
       const protocolList = normalizeProtocols(protocols);
       validateProtocols(protocolList);
-      super();
-      const wsState: WebSocketState = {
-        url: parsed.href,
-        origin: parsed.origin,
-        readyState: CONNECTING,
-        binaryType: "blob",
-        bufferedAmount: 0,
-        extensions: "",
-        protocol: "",
-        handlers: new Map<string, EventHandlerSlot>(),
-        socket: null,
-        closeRequested: null,
-        connectAbort: null,
-        settled: false,
-        sendQueue: [],
-        pendingSendBytes: 0,
-        draining: false,
-        delivery: Promise.resolve(),
-        drainTimers: new Set<number>(),
-      };
-      wsStates.set(this, wsState);
-      void connect(this, wsState, parsed, protocolList);
-    }
-
-    close(code: unknown = undefined, reason: unknown = undefined): void {
-      const wsState = requireState(this);
-      // WebIDL validates both arguments before the ready state short-circuit.
-      const closeCode = validateCloseCode(code);
-      const closeReason = validateCloseReason(reason);
-      if (wsState.readyState === CLOSING || wsState.readyState === CLOSED) return;
-      if (wsState.readyState === CONNECTING || !wsState.socket) {
-        wsState.closeRequested = { code: closeCode, reason: closeReason };
-        wsState.readyState = CLOSING;
-        abortConnect(wsState);
+      this.url = parsed.href;
+      this._origin = parsed.origin || `${parsed.protocol}//${parsed.host}`;
+      if (isBadPort(parsed)) {
+        this._scheduleBlockedPortFailure();
         return;
       }
-      wsState.readyState = CLOSING;
-      try {
-        // §9.3: an omitted code with an empty reason sends an empty Close frame.
-        if (closeCode === undefined && closeReason === "") {
-          wsState.socket.close();
-        } else {
-          wsState.socket.close(closeCode ?? WEBSOCKET_NORMAL_CLOSURE_CODE, closeReason);
+      const fetchUrl =
+        (parsed.protocol === "wss:" ? "https:" : "http:") + this.url.slice(parsed.protocol.length);
+      void this._connect(fetchUrl, protocolList);
+    }
+
+    get binaryType(): string {
+      return this._binaryType;
+    }
+
+    set binaryType(value: unknown) {
+      const next = toDomString(value);
+      if (next === "blob" || next === "arraybuffer") this._binaryType = next;
+    }
+
+    get onopen(): unknown {
+      return this._handlers.get("open") ?? null;
+    }
+
+    set onopen(value: unknown) {
+      this._handlers.set("open", toEventHandlerValue(value));
+    }
+
+    get onmessage(): unknown {
+      return this._handlers.get("message") ?? null;
+    }
+
+    set onmessage(value: unknown) {
+      this._handlers.set("message", toEventHandlerValue(value));
+    }
+
+    get onerror(): unknown {
+      return this._handlers.get("error") ?? null;
+    }
+
+    set onerror(value: unknown) {
+      this._handlers.set("error", toEventHandlerValue(value));
+    }
+
+    get onclose(): unknown {
+      return this._handlers.get("close") ?? null;
+    }
+
+    set onclose(value: unknown) {
+      this._handlers.set("close", toEventHandlerValue(value));
+    }
+
+    private _scheduleBlockedPortFailure(): void {
+      nativeSetTimeout(() => {
+        if (this._settled) return;
+        if (this._closeRequested) {
+          this._finishClose(WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
+          return;
         }
-      } catch {
-        finishClose(this, wsState, WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
+        this._fail("WebSocket connection failed: port is blocked");
+      }, 0);
+    }
+
+    private async _connect(fetchUrl: string, protocolList: string[]): Promise<void> {
+      const abortController = new NativeAbortController();
+      this._abort = abortController;
+      try {
+        const headers: Record<string, string> = { Upgrade: "websocket" };
+        if (protocolList.length > 0) headers["Sec-WebSocket-Protocol"] = protocolList.join(", ");
+        // The facade's handshake needs the two headers the fetch shim strips from page requests.
+        const init = markTrustedWebSocketUpgrade({ headers, signal: abortController.signal });
+        const resp: Response | null | undefined = await (ksGlobal.fetch as typeof globalThis.fetch)(
+          fetchUrl,
+          init,
+        );
+        this._abort = null;
+        if (this._closeRequested) {
+          this._closeRejectedSocket(resp?.webSocket ?? null);
+          this._finishClose(WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
+          return;
+        }
+        const socket = resp?.webSocket ?? null;
+        if (!socket) {
+          this._fail("WebSocket upgrade failed: HTTP " + String(resp?.status ?? "?"));
+          return;
+        }
+        if (!this._acceptProtocol(resp, socket, protocolList)) return;
+        this.extensions = responseHeader(resp, "sec-websocket-extensions");
+        socket.accept();
+        this._socket = socket;
+        this._attachSocket(socket);
+        this.readyState = OPEN;
+        this._emit("open", mkEvent("open", {}));
+      } catch (err) {
+        this._abort = null;
+        if (this._closeRequested) {
+          this._finishClose(WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
+          return;
+        }
+        this._fail(
+          "WebSocket connect failed: " + ((err as { message?: unknown })?.message ?? String(err)),
+        );
       }
+    }
+
+    private _acceptProtocol(
+      resp: Response | null | undefined,
+      socket: WebSocket,
+      protocolList: string[],
+    ): boolean {
+      const negotiated = trimHttpWhitespace(responseHeader(resp, "sec-websocket-protocol"));
+      if (negotiated.includes(",")) {
+        this._closeRejectedSocket(socket);
+        this._fail("WebSocket handshake selected multiple subprotocols");
+        return false;
+      }
+      if (protocolList.length === 0) {
+        if (negotiated === "") return true;
+        this._closeRejectedSocket(socket);
+        this._fail("WebSocket handshake selected an unrequested subprotocol");
+        return false;
+      }
+      if (negotiated !== "" && protocolList.includes(negotiated)) {
+        this.protocol = negotiated;
+        return true;
+      }
+      this._closeRejectedSocket(socket);
+      this._fail("WebSocket handshake selected no requested subprotocol");
+      return false;
+    }
+
+    private _attachSocket(socket: WebSocket): void {
+      socket.addEventListener("message", (ev) => {
+        void this._deliver(ev?.data);
+      });
+      socket.addEventListener("close", (ev) => {
+        this._finishClose(
+          typeof ev?.code === "number" ? ev.code : 1005,
+          String(ev?.reason ?? ""),
+          ev?.wasClean !== false,
+        );
+      });
+      socket.addEventListener("error", () => {
+        if (!this._settled) this._emit("error", mkEvent("error", {}));
+      });
+    }
+
+    private async _deliver(raw: unknown): Promise<void> {
+      if (this._settled) return;
+      let data = raw;
+      if (typeof raw !== "string") {
+        if (this._binaryType === "arraybuffer") {
+          if (isBlobLike(raw)) data = await raw.arrayBuffer();
+          else if (ArrayBuffer.isView(raw)) {
+            data = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
+          }
+        } else if (raw instanceof ArrayBuffer) {
+          const BlobConstructor = ksGlobal.Blob;
+          data = typeof BlobConstructor === "function" ? new BlobConstructor([raw]) : raw;
+        } else if (ArrayBuffer.isView(raw)) {
+          const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
+          const BlobConstructor = ksGlobal.Blob;
+          data = typeof BlobConstructor === "function" ? new BlobConstructor([bytes]) : bytes;
+        }
+      }
+      if (this._settled) return;
+      this._emit("message", mkEvent("message", { data, origin: this._origin }));
+    }
+
+    private _closeRejectedSocket(socket: WebSocket | null): void {
+      if (!socket) return;
+      try {
+        socket.accept();
+      } catch {}
+      try {
+        socket.close(WEBSOCKET_NORMAL_CLOSURE_CODE, "");
+      } catch {}
+    }
+
+    private _fail(message: string): void {
+      if (this._settled) return;
+      try {
+        console.warn("[kitesurf] " + message);
+      } catch {}
+      this._emit("error", mkEvent("error", { message }));
+      this._finishClose(WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
+    }
+
+    private _finishClose(code: number, reason: string, wasClean: boolean): void {
+      if (this._settled) return;
+      this._settled = true;
+      this.readyState = CLOSED;
+      this._abort = null;
+      this._emit("close", mkEvent("close", { code, reason, wasClean }));
+    }
+
+    private _emit(type: string, event: any): void {
+      if (state.scriptExecutionDisabled) return;
+      try {
+        event.target = event.currentTarget = this;
+      } catch {}
+      const handler = this._handlers.get(type);
+      if (typeof handler === "function") {
+        try {
+          handler.call(this, event);
+        } catch (error) {
+          try {
+            console.error("[kitesurf] WebSocket on" + type + " threw:", error);
+          } catch {}
+        }
+      }
+      const listeners = this._listeners.get(type);
+      if (listeners) {
+        for (const listener of Array.from(listeners)) {
+          try {
+            listener.call(this, event);
+          } catch (error) {
+            try {
+              console.error("[kitesurf] WebSocket listener threw:", error);
+            } catch {}
+          }
+        }
+      }
+    }
+
+    addEventListener(type: string, listener: AnyFn): void {
+      if (typeof listener !== "function") return;
+      let listeners = this._listeners.get(String(type));
+      if (!listeners) {
+        listeners = new Set();
+        this._listeners.set(String(type), listeners);
+      }
+      listeners.add(listener);
+    }
+
+    removeEventListener(type: string, listener: AnyFn): void {
+      this._listeners.get(String(type))?.delete(listener);
+    }
+
+    dispatchEvent(event: any): boolean {
+      this._emit(String(event?.type ?? ""), event);
+      return true;
     }
 
     send(data: unknown): void {
-      const wsState = requireState(this);
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.",
         );
       }
-      if (wsState.readyState === CONNECTING) {
+      if (this.readyState === CONNECTING) {
         throw domException(
           "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
           "InvalidStateError",
         );
       }
-      const payload = toSendPayload(data);
-      // WHATWG counts every send, including one that never transmits because the socket closed.
-      wsState.bufferedAmount += payload.byteLength;
-      if (wsState.readyState !== OPEN || !wsState.socket) return;
-      enqueueSend(this, wsState, payload);
+      let payload: unknown;
+      let byteLength: number;
+      if (data instanceof ArrayBuffer) {
+        payload = new Uint8Array(data).slice();
+        byteLength = data.byteLength;
+      } else if (ArrayBuffer.isView(data)) {
+        payload = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+        byteLength = data.byteLength;
+      } else if (isBlobLike(data)) {
+        payload = data;
+        byteLength = data.size;
+      } else {
+        const text = toUsvString(data);
+        payload = text;
+        byteLength = nativeTextEncoder.encode(text).byteLength;
+      }
+      this.bufferedAmount += byteLength;
+      nativeSetTimeout(() => {
+        this.bufferedAmount = Math.max(0, this.bufferedAmount - byteLength);
+      }, 0);
+      if (this.readyState !== OPEN || !this._socket) return;
+      const socket = this._socket;
+      if (isBlobLike(payload)) {
+        void payload.arrayBuffer().then((buffer) => {
+          try {
+            socket.send(buffer);
+          } catch (e) {
+            try {
+              console.warn("[kitesurf] WebSocket.send failed:", e);
+            } catch {}
+          }
+        });
+        return;
+      }
+      try {
+        socket.send(payload as Parameters<WebSocket["send"]>[0]);
+      } catch (e) {
+        try {
+          console.warn("[kitesurf] WebSocket.send failed:", e);
+        } catch {}
+      }
+    }
+
+    close(code?: unknown, reason?: unknown): void {
+      const closeCode = validateCloseCode(code);
+      const closeReason = validateCloseReason(reason);
+      if (this.readyState === CLOSED || this.readyState === CLOSING) return;
+      if (this.readyState === CONNECTING || !this._socket) {
+        this._closeRequested = { code: closeCode, reason: closeReason };
+        this.readyState = CLOSING;
+        try {
+          this._abort?.abort();
+        } catch {}
+        return;
+      }
+      this.readyState = CLOSING;
+      try {
+        if (closeCode === undefined && closeReason === "") this._socket.close();
+        else this._socket.close(closeCode ?? WEBSOCKET_NORMAL_CLOSURE_CODE, closeReason);
+      } catch {
+        this._finishClose(WEBSOCKET_ABNORMAL_CLOSURE_CODE, "", false);
+      }
     }
   }
 
-  const proto = KsWebSocket.prototype;
-  Object.defineProperty(KsWebSocket, "name", {
-    value: "WebSocket",
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(KsWebSocket, "length", {
-    value: 1,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(proto, Symbol.toStringTag, {
-    value: "WebSocket",
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  defineConstants(KsWebSocket);
-  defineConstants(proto);
-
-  defineReadonlyAttribute(proto, "url", (wsState) => wsState.url);
-  defineReadonlyAttribute(proto, "readyState", (wsState) => wsState.readyState);
-  defineReadonlyAttribute(proto, "bufferedAmount", (wsState) => wsState.bufferedAmount);
-  defineReadonlyAttribute(proto, "extensions", (wsState) => wsState.extensions);
-  defineReadonlyAttribute(proto, "protocol", (wsState) => wsState.protocol);
-  defineReadWriteAttribute(
-    proto,
-    "binaryType",
-    (wsState) => wsState.binaryType,
-    (wsState, value) => {
-      const next = toDomString(value);
-      if (next === "blob" || next === "arraybuffer") wsState.binaryType = next;
-    },
-  );
-  for (const type of ["open", "error", "close", "message"] as const) {
-    defineEventHandler(proto, type, nativeAddEventListener, nativeRemoveEventListener);
+  for (const [k, v] of Object.entries({ CONNECTING, OPEN, CLOSING, CLOSED })) {
+    (KsWebSocket.prototype as any)[k] = v;
   }
-  makeEnumerableMethod(proto, "close");
-  makeEnumerableMethod(proto, "send");
-
   try {
-    Object.defineProperty(ksGlobal, "WebSocket", {
-      value: KsWebSocket,
-      writable: true,
-      configurable: true,
-      enumerable: false,
-    });
-  } catch {
-    ksGlobalByKey.WebSocket = KsWebSocket;
-  }
+    Object.defineProperty(KsWebSocket, "name", { value: "WebSocket" });
+  } catch {}
+  // Through the untyped view: the page's WebSocket has no workerd-only READY_STATE_* statics, so
+  // it isn't `typeof WebSocket`.
+  ksGlobalByKey.WebSocket = KsWebSocket;
 }

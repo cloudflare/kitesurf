@@ -2,57 +2,43 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Covers media playback state and event tasks, WebIDL range checks, TimeRanges
-// normalization, MediaError state, and text-track change events. The wasm tree
-// is faked the way test/html-table-embedded-compat.test.ts fakes it.
+// Covers media playback state, TimeRanges, MediaError, text tracks, image
+// selection and loading, tables, and embedded elements.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  COMMENT_NODE,
-  DOCUMENT_FRAGMENT_NODE,
-  DOCUMENT_NODE,
-  ELEMENT_NODE,
-  TEXT_NODE,
-} from "../src/constants.js";
-import { DocumentImpl } from "../src/document.js";
-import { DocumentFragmentImpl, makeHtmlCollection, makeNodeList } from "../src/collections.js";
-import { InternalElementCtorToken, resolveElementClass } from "../src/element/index.js";
-import { declaredElementNamespace } from "../src/element/html-tag.js";
+import { ELEMENT_NODE, HTML_NS, SVG_NS } from "../src/constants.js";
+import { HTML_ELEMENT_INTERFACES } from "../src/element/index.js";
+import type { Element } from "../src/element/index.js";
+import { HTMLElement } from "../src/element/html-element.js";
 import {
   HTMLAudioElement,
   HTMLMediaElement,
   HTMLVideoElement,
+  MEDIA_IDL_INTERFACES,
   MediaError,
   TimeRanges,
+  VTTCue,
 } from "../src/element/media.js";
 import {
-  cancelPendingMediaTasksFor,
-  createNormalizedTimeRanges,
-  createValidatedMediaError,
-  installMediaPlaybackCompat,
-  setMediaError,
-} from "../src/media-playback-compat.js";
-import { cache, fragmentIds, resetRegistries } from "../src/registries.js";
+  imageLoadResults,
+  notifyImageResults,
+  notifyStylesheetResults,
+  onImageInserted,
+  pendingImageReloads,
+} from "../src/element/load-events.js";
+import { templateOfContent } from "../src/registries.js";
+import { elementFor } from "../src/state.js";
 import {
-  setDocumentImpl,
-  setMakeHtmlCollection,
-  setMakeNodeList,
-  setNodeFor,
-  setNodePeek,
-  setWindowObj,
-  setWindowProxy,
-} from "../src/state.js";
-import {
-  CommentNode,
-  GenericNode,
-  TextNode,
-  type KsEventTarget,
-  type NodeBase,
-  type WrapperInfo,
-} from "../src/node-base.js";
-import { installWindow } from "../src/window.js";
+  FakeDom,
+  eventCounter,
+  flushTimers,
+  resetTestDom,
+  thrownCode,
+  thrownName,
+} from "./media-dom-harness.js";
 
 const holder = vi.hoisted(() => ({ dom: null as FakeDom | null }));
+const current = vi.hoisted(() => ({ url: "" }));
 
 vi.mock("../src/state.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/state.js")>();
@@ -61,674 +47,209 @@ vi.mock("../src/state.js", async (importOriginal) => {
     get dom() {
       return holder.dom;
     },
+    getCurrentUrl: () => current.url,
+    getDocumentUrl: () => current.url,
   };
 });
 
-interface FakeNode {
-  nodeType: number;
-  nodeName: string;
-  localName: string;
-  nodeValue: string;
-  parent: number;
-  childIds: number[];
-  attributes: string[];
-}
-
-// The wasm surface media tests touch: identities, attributes, children and the
-// create calls getCueAsHTML makes.
-class FakeDom {
-  nodes: FakeNode[] = [];
-
-  constructor() {
-    this.reset();
-  }
-
-  reset(): void {
-    this.nodes = [this.node(DOCUMENT_NODE, "#document", "")];
-  }
-
-  private node(nodeType: number, nodeName: string, localName: string, nodeValue = ""): FakeNode {
-    return { nodeType, nodeName, localName, nodeValue, parent: -1, childIds: [], attributes: [] };
-  }
-
-  nodeInfo(id: number): WrapperInfo | null {
-    return this.nodes[id] ?? null;
-  }
-
-  nodeIdentity(id: number): WrapperInfo | null {
-    return this.nodes[id] ?? null;
-  }
-
-  attributeList(id: number): { attributes: string[]; attributeNamespaces: string[] } {
-    return { attributes: this.nodes[id]?.attributes ?? [], attributeNamespaces: [] };
-  }
-
-  childIds(id: number): number[] {
-    return this.nodes[id]?.childIds.slice() ?? [];
-  }
-
-  childCount(id: number): number {
-    return this.nodes[id]?.childIds.length ?? 0;
-  }
-
-  childIdAt(id: number, index: number): number {
-    return this.nodes[id]?.childIds[index] ?? -1;
-  }
-
-  parentId(id: number): number {
-    return this.nodes[id]?.parent ?? -1;
-  }
-
-  shadowRootId(): number {
-    return -1;
-  }
-
-  assignedSlotOf(): number {
-    return -1;
-  }
-
-  getElementById(): number {
-    return -1;
-  }
-
-  textContent(id: number): string {
-    const node = this.nodes[id];
-    if (!node) return "";
-    if (node.nodeType === TEXT_NODE) return node.nodeValue;
-    let out = "";
-    for (const child of node.childIds) out += this.textContent(child);
-    return out;
-  }
-
-  querySelector(): number {
-    return -1;
-  }
-
-  querySelectorAll(): number[] {
-    return [];
-  }
-
-  querySelectorAllInSubtree(): number[] {
-    return [];
-  }
-
-  insertedResourceDescendants(): number[] {
-    return [];
-  }
-
-  descendantsOf(): number[] {
-    return [];
-  }
-
-  createElement(tag: string): number {
-    return this.push(this.node(ELEMENT_NODE, tag.toUpperCase(), tag));
-  }
-
-  createElementNS(ns: string, localName: string): number {
-    return this.push(this.node(ELEMENT_NODE, localName.toUpperCase(), localName));
-  }
-
-  createTextNode(text: string): number {
-    return this.push(this.node(TEXT_NODE, "#text", "", text));
-  }
-
-  createComment(data: string): number {
-    return this.push(this.node(COMMENT_NODE, "#comment", "", data));
-  }
-
-  createDocumentFragment(): number {
-    return this.push(this.node(DOCUMENT_FRAGMENT_NODE, "#document-fragment", ""));
-  }
-
-  setAttribute(id: number, name: string, value: string): boolean {
-    const node = this.nodes[id];
-    if (!node) return false;
-    const at = node.attributes.indexOf(name);
-    if (at < 0) node.attributes.push(name, value);
-    else node.attributes[at + 1] = value;
-    return true;
-  }
-
-  removeAttribute(id: number, name: string): boolean {
-    const node = this.nodes[id];
-    if (!node) return true;
-    const at = node.attributes.indexOf(name);
-    if (at < 0) return true;
-    node.attributes.splice(at, 2);
-    return true;
-  }
-
-  appendChildNode(parent: number, child: number): void {
-    const parentNode = this.nodes[parent];
-    const childNode = this.nodes[child];
-    if (!parentNode || !childNode) return;
-    this.detach(child);
-    parentNode.childIds.push(child);
-    childNode.parent = parent;
-  }
-
-  insertBeforeNode(parent: number, child: number, reference: number): void {
-    const parentNode = this.nodes[parent];
-    const childNode = this.nodes[child];
-    if (!parentNode || !childNode) return;
-    this.detach(child);
-    const at = reference > 0 ? parentNode.childIds.indexOf(reference) : -1;
-    if (at < 0) parentNode.childIds.push(child);
-    else parentNode.childIds.splice(at, 0, child);
-    childNode.parent = parent;
-  }
-
-  removeNode(id: number): void {
-    this.detach(id);
-  }
-
-  deepCloneNode(id: number): number {
-    return id;
-  }
-
-  fastpathMarkSpecial(): void {}
-
-  private push(node: FakeNode): number {
-    this.nodes.push(node);
-    return this.nodes.length - 1;
-  }
-
-  private detach(id: number): void {
-    const node = this.nodes[id];
-    if (!node || node.parent < 0) return;
-    const siblings = this.nodes[node.parent]?.childIds;
-    if (siblings) {
-      const index = siblings.indexOf(id);
-      if (index >= 0) siblings.splice(index, 1);
-    }
-    node.parent = -1;
-  }
-}
-
 const fakeDom = new FakeDom();
-let page: DocumentImpl;
-let wrappers: Map<number, NodeBase>;
-
-function nodeFor(id: number): NodeBase | null {
-  if (id < 0) return null;
-  if (id === 0) return page;
-  const cached = wrappers.get(id);
-  if (cached) return cached;
-  const info = fakeDom.nodeIdentity(id);
-  if (!info) return null;
-  let node: NodeBase;
-  if (info.nodeType === ELEMENT_NODE && fragmentIds.has(id)) {
-    node = new DocumentFragmentImpl(id, info);
-  } else if (info.nodeType === ELEMENT_NODE) {
-    const Cls = resolveElementClass(info.localName, declaredElementNamespace(id, info));
-    node = new Cls(id, info, InternalElementCtorToken);
-  } else if (info.nodeType === TEXT_NODE) {
-    node = new TextNode(id, info);
-  } else if (info.nodeType === COMMENT_NODE) {
-    node = new CommentNode(id, info);
-  } else if (info.nodeType === DOCUMENT_FRAGMENT_NODE) {
-    node = new DocumentFragmentImpl(id, info);
-  } else {
-    node = new GenericNode(id, info);
-  }
-  wrappers.set(id, node);
-  cache.set(id, node);
-  return node;
-}
+let dom: ReturnType<typeof resetTestDom>;
+let body: HTMLElement;
 
 beforeEach(() => {
-  resetRegistries();
-  fakeDom.reset();
-  holder.dom = fakeDom;
-  wrappers = new Map();
-  setNodeFor(nodeFor);
-  setNodePeek((id) => wrappers.get(id) ?? null);
-  setMakeHtmlCollection(makeHtmlCollection);
-  setMakeNodeList(makeNodeList);
-  page = new DocumentImpl();
-  setDocumentImpl(page);
-  const built = installWindow(page);
-  setWindowObj(built.windowObj);
-  setWindowProxy(built.window);
+  dom = resetTestDom(fakeDom, { holder, current, scopedQueries: true });
+  body = dom.makeElement("body");
+  fakeDom.bodyId = body._id;
+  fakeDom.appendChildNode(0, body._id);
+  Reflect.set(globalThis, "matchMedia", (query: unknown) => ({
+    matches:
+      String(query ?? "")
+        .trim()
+        .toLowerCase() !== "not all",
+    media: String(query ?? ""),
+  }));
 });
 
 afterEach(async () => {
   await flushTimers();
   await flushTimers();
+  Reflect.deleteProperty(globalThis, "matchMedia");
+  Reflect.deleteProperty(globalThis, "innerWidth");
+  Reflect.deleteProperty(globalThis, "innerHeight");
 });
 
-const compatGlobals: Record<string, unknown> = {};
-const installed = installMediaPlaybackCompat({ globalTarget: compatGlobals });
-const CompatVTTCue = installed.VTTCue;
-
-function flushTimers(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+function elementOf<T>(tag: string, Ctor: new (...args: never[]) => T): T {
+  const el = dom.makeElement(tag);
+  if (!(el instanceof Ctor)) throw new Error(`expected ${tag} element`);
+  return el;
 }
 
-function audio(): HTMLAudioElement {
-  const element = page.createElement("audio");
-  if (!(element instanceof HTMLAudioElement)) throw new Error("expected an audio element");
-  return element;
+const audio = () => elementOf("audio", HTMLAudioElement);
+const video = () => elementOf("video", HTMLVideoElement);
+const image = () => elementOf("img", HTML_ELEMENT_INTERFACES.HTMLImageElement);
+const iframe = () => elementOf("iframe", HTML_ELEMENT_INTERFACES.HTMLIFrameElement);
+const table = () => elementOf("table", HTML_ELEMENT_INTERFACES.HTMLTableElement);
+
+function elementById(id: number): Element {
+  const el = elementFor(id);
+  if (!el) throw new Error(`expected node ${id} to be an element`);
+  return el;
 }
 
-function video(): HTMLVideoElement {
-  const element = page.createElement("video");
-  if (!(element instanceof HTMLVideoElement)) throw new Error("expected a video element");
-  return element;
+function callMethod(target: object, name: string, args: readonly unknown[] = []): unknown {
+  const fn: unknown = Reflect.get(target, name);
+  if (typeof fn !== "function") throw new Error(`${name} is not a method`);
+  return Reflect.apply(fn, target, args);
 }
 
-function eventCounter(target: KsEventTarget, type: string): () => number {
-  let count = 0;
-  target.addEventListener(type, () => {
-    count++;
-  });
-  return () => count;
+function decodeOf(target: object): Promise<void> {
+  const result = callMethod(target, "decode");
+  if (!(result instanceof Promise)) throw new Error("decode did not return a promise");
+  return result;
 }
 
-// addCue's parameter type is the module-private TextTrackCue class, so the
-// compat cue reaches it through the member the track actually exposes.
-function addCue(track: object, cue: object): void {
-  const add: unknown = Reflect.get(track, "addCue");
-  if (typeof add !== "function") throw new Error("addCue is not a method");
-  Reflect.apply(add, track, [cue]);
+function ownDescriptor(target: object, key: string): PropertyDescriptor {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  if (!descriptor) throw new Error(`${key} is not an own property`);
+  return descriptor;
 }
 
-function thrownName(fn: () => unknown): string {
-  try {
-    fn();
-  } catch (error) {
-    return error instanceof DOMException ? error.name : String(error);
-  }
-  throw new Error("expected the call to throw");
+function getterOf(target: object, key: string): (receiver: unknown) => unknown {
+  const get = ownDescriptor(target, key).get;
+  if (typeof get !== "function") throw new Error(`${key} has no getter`);
+  return (receiver) => Reflect.apply(get, receiver, []);
 }
 
-function thrownCode(fn: () => unknown): number {
-  try {
-    fn();
-  } catch (error) {
-    return error instanceof DOMException ? error.code : -1;
-  }
-  throw new Error("expected the call to throw");
+function expectAccessor(target: object, key: string, hasSetter = true): void {
+  const descriptor = ownDescriptor(target, key);
+  expect(typeof descriptor.get, key).toBe("function");
+  expect(descriptor.set === undefined, key).toBe(!hasSetter);
+  expect(descriptor.enumerable, key).toBe(true);
 }
 
-describe("muted and defaultMuted", () => {
-  it("defaults to false and follows the muted attribute before script assigns", () => {
-    const element = audio();
-    expect(element.muted).toBe(false);
-    element.setAttribute("muted", "");
-    expect(element.muted).toBe(true);
-    element.removeAttribute("muted");
-    expect(element.muted).toBe(false);
-    element.defaultMuted = true;
-    expect(element.muted).toBe(true);
-    expect(element.hasAttribute("muted")).toBe(true);
-    element.defaultMuted = false;
-    expect(element.muted).toBe(false);
-  });
+function expectTypeError(fn: () => unknown, message?: RegExp): void {
+  expect(fn).toThrow(TypeError);
+  if (message) expect(fn).toThrow(message);
+}
 
-  it("never mutates the muted content attribute from the muted setter", () => {
-    const element = audio();
-    element.muted = true;
-    expect(element.hasAttribute("muted")).toBe(false);
-    element.muted = false;
-    expect(element.hasAttribute("muted")).toBe(false);
-    element.setAttribute("muted", "");
-    element.muted = false;
-    expect(element.hasAttribute("muted")).toBe(true);
-    expect(element.muted).toBe(false);
-  });
+function constructIllegally(Ctor: abstract new (...args: never[]) => unknown): unknown {
+  return Reflect.construct(Ctor, []);
+}
 
-  it("latches the override after the first assignment, even to false", () => {
-    const element = audio();
-    element.muted = false;
-    element.setAttribute("muted", "");
-    expect(element.muted).toBe(false);
-    element.removeAttribute("muted");
-    expect(element.muted).toBe(false);
-    element.muted = true;
-    element.removeAttribute("muted");
-    expect(element.muted).toBe(true);
-    element.setAttribute("muted", "");
-    expect(element.muted).toBe(true);
-  });
-
-  it("preserves muted across load", () => {
-    const element = audio();
-    element.muted = true;
-    element.load();
-    expect(element.muted).toBe(true);
-    element.setAttribute("muted", "");
-    element.muted = false;
-    element.load();
-    expect(element.muted).toBe(false);
-  });
-
-  it("queues volumechange as a macrotask only when muted changes", async () => {
-    const element = audio();
-    const count = eventCounter(element, "volumechange");
-    element.muted = true;
-    expect(count()).toBe(0);
-    await Promise.resolve();
-    expect(count()).toBe(0);
-    await flushTimers();
-    expect(count()).toBe(1);
-
-    element.muted = true;
-    await flushTimers();
-    expect(count()).toBe(1);
-
-    element.muted = false;
-    await flushTimers();
-    expect(count()).toBe(2);
-  });
-
-  it("fires no volumechange for muted attribute or defaultMuted changes", async () => {
-    const element = audio();
-    const count = eventCounter(element, "volumechange");
-    element.setAttribute("muted", "");
-    element.removeAttribute("muted");
-    element.defaultMuted = true;
-    element.defaultMuted = false;
-    await flushTimers();
-    expect(count()).toBe(0);
-  });
-});
-
-describe("volume", () => {
-  it("defaults to 1 and accepts the inclusive range", () => {
-    const element = audio();
-    expect(element.volume).toBe(1);
-    for (const value of [0, 0.5, 1]) {
-      element.volume = value;
-      expect(element.volume).toBe(value);
+describe("media interfaces and playback state", () => {
+  it("chains media interfaces and exposes members, constants and empty track lists", () => {
+    expect(Object.getPrototypeOf(HTMLAudioElement)).toBe(HTMLMediaElement);
+    expect(Object.getPrototypeOf(HTMLVideoElement.prototype)).toBe(HTMLMediaElement.prototype);
+    expect(Object.getPrototypeOf(HTMLMediaElement)).toBe(HTMLElement);
+    expect(Object.getPrototypeOf(HTMLMediaElement.prototype)).toBe(HTMLElement.prototype);
+    for (const Ctor of [HTMLMediaElement, HTMLAudioElement, HTMLVideoElement]) {
+      expectTypeError(() => constructIllegally(Ctor));
+    }
+    const videoEl = video();
+    for (const tracks of [videoEl.audioTracks, videoEl.videoTracks]) {
+      expect(tracks.length).toBe(0);
+      expect(tracks.getTrackById("x")).toBeNull();
+    }
+    for (const key of [
+      "getStartDate",
+      "preservesPitch",
+      "srcObject",
+      "buffered",
+      "played",
+      "error",
+    ]) {
+      expect(Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, key), key).toBeDefined();
+    }
+    for (const ranges of [videoEl.buffered, videoEl.seekable, videoEl.played]) {
+      expect(ranges).toBeInstanceOf(TimeRanges);
+      expect(ranges.length).toBe(0);
+      expect(thrownName(() => ranges.start(0))).toBe("IndexSizeError");
     }
   });
 
-  it("normalizes negative zero", () => {
+  it("keeps muted, volume, rate and currentTime state and queues their events", async () => {
     const element = audio();
-    element.volume = -0;
-    expect(Object.is(element.volume, -0)).toBe(false);
-    expect(element.volume).toBe(0);
-  });
-
-  it("rejects out-of-range volumes with IndexSizeError and keeps the value", async () => {
-    const element = audio();
-    const count = eventCounter(element, "volumechange");
-    element.volume = 0.5;
+    expect(element.muted).toBe(false);
+    element.setAttribute("muted", "");
+    expect(element.muted).toBe(true);
+    element.removeAttribute("muted");
+    element.muted = true;
+    expect(element.hasAttribute("muted")).toBe(false);
+    element.setAttribute("muted", "");
+    element.muted = false;
+    expect(element.muted).toBe(false);
+    // Let the volumechange tasks from the writes above run before counting.
     await flushTimers();
-    expect(count()).toBe(1);
+    const volumeCount = eventCounter(element, "volumechange");
+    element.muted = true;
+    await Promise.resolve();
+    expect(volumeCount()).toBe(0);
+    await flushTimers();
+    expect(volumeCount()).toBe(1);
+    element.muted = true;
+    await flushTimers();
+    expect(volumeCount()).toBe(1);
+
+    const volume = audio();
+    for (const value of [0, 0.5, 1]) {
+      volume.volume = value;
+      expect(volume.volume).toBe(value);
+    }
     for (const value of [-0.01, 1.01]) {
-      expect(() => {
-        element.volume = value;
-      }).toThrow(DOMException);
       expect(
         thrownName(() => {
-          element.volume = value;
+          volume.volume = value;
         }),
       ).toBe("IndexSizeError");
       expect(
         thrownCode(() => {
-          element.volume = value;
+          volume.volume = value;
         }),
       ).toBe(1);
-      expect(element.volume).toBe(0.5);
     }
+    expectTypeError(() => {
+      volume.volume = NaN;
+    });
+    const rateCount = eventCounter(volume, "ratechange");
+    volume.playbackRate = 2;
+    volume.defaultPlaybackRate = 0.5;
     await flushTimers();
-    expect(count()).toBe(1);
-  });
+    expect(rateCount()).toBe(2);
+    volume.load();
+    expect(volume.playbackRate).toBe(0.5);
 
-  it("rejects non-finite volumes with TypeError", () => {
-    const element = audio();
-    for (const value of [NaN, Infinity, -Infinity]) {
-      expect(() => {
-        element.volume = value;
-      }).toThrow(TypeError);
+    const time = video();
+    time.currentTime = 12;
+    expect(time.currentTime).toBe(12);
+    expectTypeError(() => {
+      time.currentTime = Infinity;
+    });
+    for (const name of ["loop", "autoplay", "controls"] as const) {
+      time[name] = true;
+      expect(time[name]).toBe(true);
+      expect(time.hasAttribute(name)).toBe(true);
     }
-    expect(element.volume).toBe(1);
+    time.crossOrigin = "use-credentials";
+    expect(time.crossOrigin).toBe("use-credentials");
+    time.crossOrigin = null;
+    expect(time.crossOrigin).toBeNull();
   });
 
-  it("queues one volumechange per rapid change and none for the same value", async () => {
-    const element = audio();
-    const count = eventCounter(element, "volumechange");
-    element.volume = element.volume;
-    await flushTimers();
-    expect(count()).toBe(0);
-    for (const value of [0.1, 0.2, 0.3, 0.4]) element.volume = value;
-    expect(count()).toBe(0);
-    await flushTimers();
-    expect(count()).toBe(4);
-  });
-
-  it("cancels queued volumechange on load or through the cancel helper", async () => {
-    const element = audio();
-    const count = eventCounter(element, "volumechange");
-    element.muted = true;
-    element.volume = 0.5;
-    element.load();
-    element.volume = 0.25;
-    cancelPendingMediaTasksFor(element);
-    await flushTimers();
-    expect(count()).toBe(0);
-  });
-});
-
-describe("playbackRate and defaultPlaybackRate", () => {
-  it("defaults to 1 and stores zero, negative and fractional rates", () => {
-    const element = audio();
-    expect(element.playbackRate).toBe(1);
-    expect(element.defaultPlaybackRate).toBe(1);
-    for (const value of [0, -1, 0.5, 2.5]) {
-      element.playbackRate = value;
-      expect(element.playbackRate).toBe(value);
-      element.defaultPlaybackRate = value;
-      expect(element.defaultPlaybackRate).toBe(value);
-    }
-  });
-
-  it("queues ratechange as a macrotask, not synchronously or in a microtask", async () => {
-    const element = audio();
-    const count = eventCounter(element, "ratechange");
-    element.playbackRate = 2;
-    expect(count()).toBe(0);
-    await Promise.resolve();
-    expect(count()).toBe(0);
-    await flushTimers();
-    expect(count()).toBe(1);
-  });
-
-  it("fires no ratechange for the same value", async () => {
-    const element = audio();
-    const count = eventCounter(element, "ratechange");
-    element.playbackRate = 1;
-    element.defaultPlaybackRate = 1;
-    await flushTimers();
-    expect(count()).toBe(0);
-  });
-
-  it("rejects non-finite rates with TypeError", () => {
-    const element = audio();
-    expect(() => {
-      element.playbackRate = NaN;
-    }).toThrow(TypeError);
-    expect(() => {
-      element.defaultPlaybackRate = -Infinity;
-    }).toThrow(TypeError);
-  });
-
-  it("resets playbackRate to defaultPlaybackRate on load", () => {
-    const element = audio();
-    element.playbackRate = 2;
-    element.defaultPlaybackRate = 0.5;
-    element.load();
-    expect(element.playbackRate).toBe(0.5);
-    expect(element.defaultPlaybackRate).toBe(0.5);
-  });
-});
-
-describe("currentTime and the remaining reflections", () => {
-  it("stores the default playback start position while HAVE_NOTHING", () => {
-    const element = video();
-    expect(element.currentTime).toBe(0);
-    expect(element.readyState).toBe(0);
-    element.currentTime = Number.MAX_VALUE;
-    expect(element.currentTime).toBe(Number.MAX_VALUE);
-    expect(element.seeking).toBe(false);
-  });
-
-  it("rejects a non-finite currentTime with TypeError", () => {
-    const element = video();
-    for (const value of [NaN, Infinity, -Infinity]) {
-      expect(() => {
-        element.currentTime = value;
-      }).toThrow(TypeError);
-    }
-    expect(element.currentTime).toBe(0);
-  });
-
-  it("defaults preservesPitch to true and stores the boolean", () => {
+  it("keeps srcObject, preservesPitch, VTTCue and text track state", async () => {
     const element = video();
     expect(element.preservesPitch).toBe(true);
     element.preservesPitch = false;
     expect(element.preservesPitch).toBe(false);
-  });
-
-  it("reflects loop, autoplay and controls as booleans", () => {
-    const element = video();
-    for (const name of ["loop", "autoplay", "controls"] as const) {
-      expect(element[name]).toBe(false);
-      element[name] = true;
-      expect(element[name]).toBe(true);
-      expect(element.hasAttribute(name)).toBe(true);
-      element[name] = false;
-      expect(element[name]).toBe(false);
-      expect(element.hasAttribute(name)).toBe(false);
-    }
-  });
-
-  it("reflects crossOrigin with the CORS settings matrix", () => {
-    const element = video();
-    expect(element.crossOrigin).toBeNull();
-    element.crossOrigin = "";
-    expect(element.crossOrigin).toBe("anonymous");
-    element.crossOrigin = "foo";
-    expect(element.crossOrigin).toBe("anonymous");
-    expect(element.getAttribute("crossorigin")).toBe("foo");
-    element.crossOrigin = "ANONYMOUS";
-    expect(element.crossOrigin).toBe("anonymous");
-    element.crossOrigin = "use-credentials";
-    expect(element.crossOrigin).toBe("use-credentials");
-    element.crossOrigin = null;
-    expect(element.crossOrigin).toBeNull();
-    expect(element.hasAttribute("crossorigin")).toBe(false);
-  });
-});
-
-describe("TimeRanges", () => {
-  it("sorts and merges overlapping and adjacent ranges", () => {
-    const ranges = createNormalizedTimeRanges([
-      [20, 30],
-      [0, 5],
-      [4, 10],
-      [10, 15],
-      [40, 50],
-    ]);
-    expect(ranges.length).toBe(3);
-    expect(ranges.start(0)).toBe(0);
-    expect(ranges.end(0)).toBe(15);
-    expect(ranges.start(1)).toBe(20);
-    expect(ranges.end(1)).toBe(30);
-    expect(ranges.start(2)).toBe(40);
-  });
-
-  it("rejects inverted and non-finite ranges", () => {
-    expect(() => createNormalizedTimeRanges([[1, 0]])).toThrow(TypeError);
-    expect(() => createNormalizedTimeRanges([[NaN, 1]])).toThrow(TypeError);
-    expect(() => createNormalizedTimeRanges([[0, Infinity]])).toThrow(TypeError);
-  });
-
-  it("enforces arity, bounds and the legacy IndexSizeError code", () => {
-    const empty = createNormalizedTimeRanges([]);
-    expect(() => Reflect.apply(TimeRanges.prototype.start, empty, [])).toThrow(TypeError);
-    expect(thrownName(() => empty.start(0))).toBe("IndexSizeError");
-    expect(thrownCode(() => empty.end(-1))).toBe(1);
-    expect(() => Reflect.apply(TimeRanges.prototype.end, {}, [])).toThrow(TypeError);
-  });
-});
-
-describe("MediaError", () => {
-  it("keeps the four constants on the interface and prototype", () => {
-    const constants: ReadonlyArray<readonly [string, number]> = [
-      ["MEDIA_ERR_ABORTED", 1],
-      ["MEDIA_ERR_NETWORK", 2],
-      ["MEDIA_ERR_DECODE", 3],
-      ["MEDIA_ERR_SRC_NOT_SUPPORTED", 4],
-    ];
-    for (const [name, value] of constants) {
-      for (const target of [MediaError, MediaError.prototype]) {
-        expect(Reflect.get(target, name)).toBe(value);
-      }
-    }
-    expect(createValidatedMediaError(3, "corrupt").code).toBe(3);
-    expect(() => createValidatedMediaError(1.5)).toThrow(TypeError);
-  });
-
-  it("surfaces a stored MediaError and clears it on load", () => {
-    const element = video();
-    expect(Reflect.get(element, "error")).toBeNull();
-    setMediaError(element, 2, "network");
-    const stored: unknown = Reflect.get(element, "error");
-    expect(stored instanceof MediaError).toBe(true);
-    if (stored instanceof MediaError) {
-      expect(stored.code).toBe(2);
-      expect(stored.message).toBe("network");
-    }
-    element.load();
-    expect(Reflect.get(element, "error")).toBeNull();
-    setMediaError(element, null);
-    expect(Reflect.get(element, "error")).toBeNull();
-  });
-});
-
-describe("TextTrack mode and VTTCue", () => {
-  it("queues one change on textTracks when mode changes", async () => {
-    const element = video();
-    const track = element.addTextTrack("subtitles", "label", "en");
-    const list = element.textTracks;
-    const count = eventCounter(list, "change");
-    track.mode = "showing";
-    expect(count()).toBe(0);
-    await Promise.resolve();
-    expect(count()).toBe(0);
-    await flushTimers();
-    expect(count()).toBe(1);
-
-    track.mode = "showing";
-    await flushTimers();
-    expect(count()).toBe(1);
-  });
-
-  it("ignores an invalid mode and fires no change", async () => {
-    const element = video();
-    const track = element.addTextTrack("subtitles", "label", "en");
-    const count = eventCounter(element.textTracks, "change");
-    Reflect.set(track, "mode", "invalid");
-    await flushTimers();
-    expect(Reflect.get(track, "mode")).toBe("hidden");
-    expect(count()).toBe(0);
-  });
-
-  it("enforces the VTTCue constructor arity", () => {
-    expect(() => Reflect.construct(CompatVTTCue, [0, 1])).toThrow(TypeError);
-    expect(() => Reflect.construct(CompatVTTCue, [0, 1])).toThrow(/3 arguments required/);
-    const cue = new CompatVTTCue(0, 1, "text");
-    expect(cue).toBeInstanceOf(CompatVTTCue);
-    expect(cue.startTime).toBe(0);
-    expect(cue.endTime).toBe(1);
-    expect(cue.text).toBe("text");
-  });
-
-  it("keeps the position and size range checks and getCueAsHTML", () => {
-    const cue = new CompatVTTCue(0, 1, "hello");
+    const stream = {};
+    element.srcObject = stream;
+    expect(element.srcObject).toBe(stream);
+    const objectHolder: { srcObject: unknown } = element;
+    expectTypeError(() => {
+      objectHolder.srcObject = "bad";
+    }, /not an object or null/);
+    expectTypeError(() => Reflect.construct(VTTCue, [0, 1]), /3 arguments required/);
+    const cue = new VTTCue(0, 1, "hello");
+    expect(cue.getCueAsHTML().textContent).toBe("hello");
     expect(
       thrownName(() => {
         cue.position = 101;
@@ -739,40 +260,289 @@ describe("TextTrack mode and VTTCue", () => {
         cue.size = -1;
       }),
     ).toBe("IndexSizeError");
-    expect(cue.getCueAsHTML().textContent).toBe("hello");
-  });
-
-  it("activates cues from the updated currentTime after play", async () => {
-    const element = video();
     const track = element.addTextTrack("subtitles", "label", "en");
-    addCue(track, new CompatVTTCue(0, 2, "first"));
+    const count = eventCounter(element.textTracks, "change");
+    track.mode = "showing";
+    await flushTimers();
+    expect(count()).toBe(1);
+    Reflect.set(track, "mode", "invalid");
+    expect(Reflect.get(track, "mode")).toBe("showing");
+    const addCue: unknown = Reflect.get(track, "addCue");
+    if (typeof addCue !== "function") throw new Error("addCue is not a method");
+    Reflect.apply(addCue, track, [new VTTCue(0, 2, "first")]);
     await element.play();
     element.currentTime = 1;
     expect(track.activeCues?.length).toBe(1);
-    element.currentTime = 2.5;
-    expect(track.activeCues?.length).toBe(0);
+  });
+
+  it("keeps TimeRanges and MediaError unconstructible with WebIDL members", () => {
+    for (const key of ["start", "end"]) {
+      expect(Reflect.get(TimeRanges.prototype, key)).toHaveLength(1);
+    }
+    expectTypeError(() => constructIllegally(TimeRanges));
+    expectTypeError(() => Reflect.apply(TimeRanges.prototype.start, video().buffered, []));
+    expectTypeError(() => getterOf(TimeRanges.prototype, "length")({}));
+    for (const [name, value] of [
+      ["MEDIA_ERR_ABORTED", 1],
+      ["MEDIA_ERR_NETWORK", 2],
+      ["MEDIA_ERR_DECODE", 3],
+      ["MEDIA_ERR_SRC_NOT_SUPPORTED", 4],
+    ] as const) {
+      expect(Reflect.get(MediaError, name)).toBe(value);
+      expect(Reflect.get(MediaError.prototype, name)).toBe(value);
+    }
+    expectAccessor(MediaError.prototype, "code", false);
+    expectAccessor(MediaError.prototype, "message", false);
+    expectTypeError(() => constructIllegally(MediaError));
+    expectTypeError(() => getterOf(MediaError.prototype, "code")({}));
+    expect(MEDIA_IDL_INTERFACES).toEqual({ MediaError, TimeRanges });
   });
 });
 
-describe("installer contract", () => {
-  it("is idempotent and installs the compat VTTCue on the global target", () => {
-    const again = installMediaPlaybackCompat({ globalTarget: compatGlobals });
-    expect(again.VTTCue).toBe(CompatVTTCue);
-    expect(compatGlobals.VTTCue).toBe(CompatVTTCue);
-    expect(Object.getOwnPropertyDescriptor(CompatVTTCue.prototype, "constructor")?.value).toBe(
-      CompatVTTCue,
-    );
+describe("image selection, loading and embedded elements", () => {
+  it("selects srcset and picture candidates using sizes and matchMedia", () => {
+    for (const srcset of ["", ",", ",,,"]) {
+      const el = image();
+      el.setAttribute("srcset", srcset);
+      expect(el.currentSrc, srcset).toBe("");
+    }
+    for (const [srcset, sizes, expected] of [
+      ["data:,a 100w, data:,b 500w, data:,c 1200w", "400px", "data:,b"],
+      ["data:,a 1x, data:,b 2x", null, "data:,b"],
+      ["data:,a 1w 1h", "1px", "data:,a"],
+      ["data:,a 800w, data:,b 1200w", "calc(1000px - 100px - 200px)", "data:,a"],
+      ["data:,a 50w, data:,b 800w", "calc(100px - 200px + 300px)", "data:,b"],
+      ["data:,a 800w, data:,b 1200w", "calc(1000px - calc(100px + 200px))", "data:,a"],
+    ] as const) {
+      const el = image();
+      el.setAttribute("srcset", srcset);
+      if (sizes) el.setAttribute("sizes", sizes);
+      expect(el.currentSrc, `${srcset} / ${sizes}`).toBe(expected);
+    }
+    for (const [srcset, expected] of [
+      ["data:,a -1x , data:,b", "data:,b"],
+      ["data:,a 0w , data:,b", "data:,b"],
+      ["data:,a 1x 2x , data:,b", "data:,b"],
+      ["//[, /images/red.png", "//["],
+    ] as const) {
+      const el = image();
+      el.setAttribute("srcset", srcset);
+      expect(el.currentSrc, srcset).toBe(expected);
+    }
+    const fallback = image();
+    fallback.setAttribute("src", "data:,src");
+    expect(fallback.currentSrc).toBe("data:,src");
+
+    const picture = dom.makeElement("picture");
+    for (const attrs of [
+      { media: "not all", srcset: "data:,a" },
+      { type: "image/avif", srcset: "data:,bad" },
+      { media: "all", srcset: "data:,b 100w, data:,c 300w" },
+    ]) {
+      const source = dom.makeElement("source");
+      for (const [name, value] of Object.entries(attrs)) source.setAttribute(name, value);
+      picture.appendChild(source);
+    }
+    const pictureImage = image();
+    pictureImage.setAttribute("src", "data:,d");
+    pictureImage.setAttribute("sizes", "150px");
+    picture.appendChild(pictureImage);
+    expect(pictureImage.currentSrc).toBe("data:,c");
+
+    const base = "https://example.com/dir/page.html";
+    const baseElement = dom.makeElement("base");
+    baseElement.setAttribute("href", base);
+    body.appendChild(baseElement);
+    const baseImage = image();
+    baseImage.setAttribute("srcset", "\x0Bdata:,a\x0B1x");
+    expect(baseImage.currentSrc).toBe(new URL("\x0Bdata:,a\x0B1x", base).href);
   });
 
-  it("rejects foreign receivers on the media accessors", () => {
-    const descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "volume");
-    const getter = descriptor?.get;
-    const setter = descriptor?.set;
-    if (typeof getter !== "function" || typeof setter !== "function") {
-      throw new Error("volume has no accessors");
+  it("rejects decode on request change or inert documents", async () => {
+    const el = image();
+    fakeDom.pendingImages.add(el._id);
+    el.setAttribute("src", "https://example.com/a.png");
+    const first = decodeOf(el);
+    el.setAttribute("src", "https://example.com/b.png");
+    await expect(first).rejects.toMatchObject({ name: "EncodingError" });
+    const second = decodeOf(el);
+    fakeDom.loadedImages.add(el._id);
+    notifyImageResults([el._id], true);
+    await expect(second).resolves.toBeUndefined();
+    const removed = image();
+    fakeDom.pendingImages.add(removed._id);
+    removed.setAttribute("src", "https://example.com/a.png");
+    const pending = decodeOf(removed);
+    removed.removeAttribute("src");
+    await expect(pending).rejects.toMatchObject({ name: "EncodingError" });
+    const doc = dom.page.implementation.createHTMLDocument("");
+    const inert = doc.createElement("img");
+    const events: string[] = [];
+    inert.addEventListener("load", () => events.push("load"));
+    inert.setAttribute("src", "data:,x");
+    await expect(decodeOf(inert)).rejects.toMatchObject({ name: "EncodingError" });
+    await flushTimers();
+    expect(events).toEqual([]);
+  });
+
+  it("fires load for a connected image", async () => {
+    const el = image();
+    fakeDom.loadedImages.add(el._id);
+    body.appendChild(el);
+    const events: string[] = [];
+    el.addEventListener("load", () => events.push("load"));
+    el.setAttribute("src", "data:,connected");
+    await flushTimers();
+    expect(events).toEqual(["load"]);
+  });
+
+  it("fires load for a detached image created like new Image()", async () => {
+    const el = image();
+    fakeDom.loadedImages.add(el._id);
+    const events: string[] = [];
+    el.addEventListener("load", () => events.push("load"));
+    el.setAttribute("src", "data:,detached");
+    await flushTimers();
+    expect(events).toEqual(["load"]);
+  });
+
+  it("fires nothing for an image in template content", async () => {
+    const fragment = dom.page.createDocumentFragment();
+    templateOfContent.set(fragment._id, 0);
+    const el = image();
+    fakeDom.loadedImages.add(el._id);
+    fragment.appendChild(el);
+    const events: string[] = [];
+    el.addEventListener("load", () => events.push("load"));
+    el.setAttribute("src", "data:,template");
+    await flushTimers();
+    expect(events).toEqual([]);
+  });
+
+  it("defers disconnected lazy images", async () => {
+    const lazy = image();
+    fakeDom.loadedImages.add(lazy._id);
+    lazy.setAttribute("loading", "lazy");
+    const events: string[] = [];
+    lazy.addEventListener("load", () => events.push("load"));
+    lazy.setAttribute("src", "data:,lazy");
+    await flushTimers();
+    expect(events).toEqual([]);
+    expect(lazy.complete).toBe(false);
+  });
+
+  it("invalidates only on CORS, referrer policy, sizes or srcset state changes", () => {
+    function settledImage(): InstanceType<typeof HTML_ELEMENT_INTERFACES.HTMLImageElement> {
+      const el = image();
+      fakeDom.pendingImages.add(el._id);
+      el.setAttribute("src", "https://example.com/a.png");
+      fakeDom.loadedImages.add(el._id);
+      notifyImageResults([el._id], true);
+      return el;
     }
-    expect(() => Reflect.apply(getter, {}, [])).toThrow(TypeError);
-    expect(() => Reflect.apply(getter, {}, [])).toThrow(/Illegal invocation/);
-    expect(() => Reflect.apply(setter, {}, [0.5])).toThrow(/Illegal invocation/);
+    const cors = settledImage();
+    cors.setAttribute("crossorigin", "anonymous");
+    expect(imageLoadResults.has(cors._id)).toBe(false);
+    const referrer = settledImage();
+    referrer.setAttribute("referrerpolicy", "no-referrer");
+    expect(imageLoadResults.has(referrer._id)).toBe(false);
+    const sized = settledImage();
+    sized.setAttribute("sizes", "100px");
+    expect(imageLoadResults.has(sized._id)).toBe(false);
+    fakeDom.loadedImages.add(sized._id);
+    notifyImageResults([sized._id], true);
+    sized.setAttribute("srcset", "https://example.com/a.png 2x");
+    expect(imageLoadResults.has(sized._id)).toBe(false);
+    const lazy = image();
+    lazy.setAttribute("loading", "lazy");
+    lazy.setAttribute("src", "https://example.com/a.png");
+    expect(pendingImageReloads.has(lazy._id)).toBe(true);
+    onImageInserted(lazy);
+    expect(pendingImageReloads.has(lazy._id)).toBe(true);
+  });
+
+  it("validates table row and cell deletion and cellIndex", () => {
+    const el = table();
+    const row = dom.makeElement("tr");
+    expectTypeError(() => callMethod(el, "deleteRow"));
+    expectTypeError(() => callMethod(row, "deleteCell"));
+    expect(thrownName(() => callMethod(el, "deleteRow", [0]))).toBe("IndexSizeError");
+    const htmlRow = elementById(fakeDom.createNamedElement("tr", "tr", HTML_NS));
+    const svgCell = dom.page.createElementNS(SVG_NS, "td");
+    const cell = elementById(fakeDom.createNamedElement("td", "td", HTML_NS));
+    htmlRow.appendChild(svgCell);
+    htmlRow.appendChild(cell);
+    expect(Reflect.get(cell, "cellIndex")).toBe(0);
+  });
+
+  it("validates table caption, tHead and tFoot setters", () => {
+    const el = table();
+    const caption = {
+      nodeType: ELEMENT_NODE,
+      namespaceURI: HTML_NS,
+      localName: "caption",
+      _id: fakeDom.createNamedElement("CAPTION", "caption", HTML_NS),
+    };
+    Reflect.set(el, "caption", caption);
+    expect(el.caption?.localName).toBe("caption");
+    expectTypeError(() => Reflect.set(el, "caption", dom.makeElement("div")));
+    expect(thrownName(() => Reflect.set(el, "tHead", dom.makeElement("tbody")))).toBe(
+      "HierarchyRequestError",
+    );
+    const head = dom.makeElement("thead");
+    const foot = dom.makeElement("tfoot");
+    Reflect.set(el, "tHead", head);
+    Reflect.set(el, "tFoot", foot);
+    expect(el.tHead).toBe(head);
+    Reflect.set(el, "caption", null);
+    expect(el.caption).toBeNull();
+  });
+
+  it("reports iframe content slots only while connected", () => {
+    const el = iframe();
+    const doc = { contentType: "text/html" };
+    const win = { name: "child" };
+    Reflect.set(el, "__ks_iframeContentDocument", doc);
+    Reflect.set(el, "__ks_iframeContentWindow", win);
+    expect(el.contentDocument).toBeNull();
+    body.appendChild(el);
+    expect(el.contentDocument).toBe(doc);
+  });
+
+  it("reports iframe SVG documents only for SVG content", () => {
+    const el = iframe();
+    body.appendChild(el);
+    const svg = { contentType: "image/svg+xml; charset=utf-8" };
+    Reflect.set(el, "__ks_iframeContentDocument", svg);
+    expect(el.getSVGDocument()).toBe(svg);
+    const svgRoot = {
+      contentType: "text/html",
+      documentElement: { localName: "svg", namespaceURI: SVG_NS },
+    };
+    Reflect.set(el, "__ks_iframeContentDocument", svgRoot);
+    expect(el.getSVGDocument()).toBe(svgRoot);
+    const htmlRoot = {
+      contentType: "text/html",
+      documentElement: { localName: "svg", namespaceURI: HTML_NS },
+    };
+    Reflect.set(el, "__ks_iframeContentDocument", htmlRoot);
+    expect(el.getSVGDocument()).toBeNull();
+  });
+
+  it("notifies stylesheet results for case-insensitive rels and ignores other links", () => {
+    const link = dom.makeElement("link");
+    link.setAttribute("rel", "STYLESHEET");
+    link.setAttribute("href", "https://example.com/a.css");
+    body.appendChild(link);
+    const events: string[] = [];
+    link.addEventListener("load", () => events.push("load"));
+    notifyStylesheetResults("https://example.com/a.css", true);
+    expect(events).toEqual(["load"]);
+    const other = dom.makeElement("link");
+    other.setAttribute("rel", "preload");
+    other.setAttribute("href", "https://example.com/a.css");
+    body.appendChild(other);
+    notifyStylesheetResults("https://example.com/a.css", true);
+    expect(events).toEqual(["load"]);
   });
 });

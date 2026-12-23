@@ -15,6 +15,7 @@
     "./fetch-shim": "./src/fetch-shim.ts",
     "./file-api-compat": "./src/file-api-compat.ts",
     "./message-channel": "./src/message-channel.ts",
+    "./performance-timeline": "./src/performance-timeline.ts",
     "./session-outbound": "./src/session-outbound.ts",
     "./shared-memory": "./src/shared-memory.ts",
     "./source-scan": "./src/source-scan.ts",
@@ -22,7 +23,6 @@
     "./streams-compat": "./src/streams-compat.ts",
     "./tail-channel": "./src/tail-channel.ts",
     "./trusted-fetch": "./src/trusted-fetch.ts",
-    "./urlpattern-shim": "./src/urlpattern-shim.ts",
     "./web-locks": "./src/web-locks.ts",
     "./webcrypto-compat": "./src/webcrypto-compat.ts"
   },

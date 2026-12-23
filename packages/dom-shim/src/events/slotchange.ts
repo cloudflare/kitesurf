@@ -12,8 +12,6 @@ const snapshots: Map<number, string> = new Map();
 const pendingRoots: Set<number> = new Set();
 let scheduled = false;
 let manualRootScanner: ((rootId: number) => boolean) | null = null;
-
-/** Registers the manual-slot scanner owned by element/shadow.ts. */
 export function registerManualSlotScanner(fn: (rootId: number) => boolean): void {
   manualRootScanner = fn;
 }

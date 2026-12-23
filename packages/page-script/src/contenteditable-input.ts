@@ -28,6 +28,11 @@ type EditSelection = NonNullable<ReturnType<NonNullable<ShimDocument["getSelecti
 
 type EditingEventCtor = new (type: string, init: Record<string, unknown>) => unknown;
 
+// Structural views of the shim members this module reads; types.ts omits them.
+type EditingDocument = ShimDocument & { readonly designMode?: string };
+type EditingElement = ShimElement & { getRootNode?(): unknown };
+type EditingCaretNode = ShimCaretNode & { readonly childNodes?: ArrayLike<unknown> | null };
+
 // Chrome gives InputEvent and TextEvent the window as their view; the shim's window is not a
 // DOM-typed Window, so these two constructors take a looser init here.
 export function editingEvent(
@@ -56,20 +61,14 @@ export function editingHostOf(el: ShimElement | null): ShimElement | null {
   return host;
 }
 
-function designModeOn(doc: ShimDocument | null): boolean {
+function designModeOn(doc: EditingDocument | null): boolean {
   if (!doc) return false;
-  const value: unknown = Reflect.get(doc, "designMode");
+  const value = doc.designMode;
   return typeof value === "string" && value.toLowerCase() === "on";
 }
 
-function rootOf(el: ShimElement): unknown {
-  const getRootNode: unknown = Reflect.get(el, "getRootNode");
-  if (typeof getRootNode !== "function") return null;
-  try {
-    return Reflect.apply(getRootNode, el, []);
-  } catch {
-    return null;
-  }
+function rootOf(el: EditingElement): unknown {
+  return el.getRootNode?.() ?? null;
 }
 
 function isPlaintextOnlyHost(host: ShimElement): boolean {
@@ -95,24 +94,16 @@ function firstCaretPosition(host: ShimCaretNode): [ShimCaretNode, number] {
   return [node, 0];
 }
 
-function childCountOf(node: ShimCaretNode): number {
-  const childNodes: unknown = Reflect.get(node, "childNodes");
-  if (childNodes === null || typeof childNodes !== "object") return 0;
-  const length: unknown = Reflect.get(childNodes, "length");
-  return typeof length === "number" ? length : 0;
-}
-
 // Element containers count children, text containers count UTF-16 code units;
 // both are clamped so a stale offset cannot throw the StaticRange constructor.
-function clampOffset(node: ShimCaretNode, offset: number): number {
+function clampOffset(node: EditingCaretNode, offset: number): number {
+  let max = Infinity;
   if (node.nodeType === 3) {
-    const length = typeof node.data === "string" ? node.data.length : 0;
-    return Math.min(Math.max(offset, 0), length);
+    max = typeof node.data === "string" ? node.data.length : 0;
+  } else if (node.nodeType === 1) {
+    max = node.childNodes?.length ?? 0;
   }
-  if (node.nodeType === 1) {
-    return Math.min(Math.max(offset, 0), childCountOf(node));
-  }
-  return Math.max(offset, 0);
+  return Math.min(Math.max(offset, 0), max);
 }
 
 function targetRanges(sel: EditSelection, inputType: EditInputType): unknown[] {
@@ -126,18 +117,10 @@ function targetRanges(sel: EditSelection, inputType: EditInputType): unknown[] {
   if (r.collapsed && r.startContainer.nodeType === 3) {
     const data = typeof r.startContainer.data === "string" ? r.startContainer.data : "";
     if (inputType === "deleteContentBackward" && start > 0) {
-      const pair =
-        start > 1 &&
-        isLowSurrogate(data.charCodeAt(start - 1)) &&
-        isHighSurrogate(data.charCodeAt(start - 2));
-      start -= pair ? 2 : 1;
+      start -= start > 1 && isSurrogatePair(data, start - 2) ? 2 : 1;
     }
     if (inputType === "deleteContentForward" && end < data.length) {
-      const pair =
-        end + 1 < data.length &&
-        isHighSurrogate(data.charCodeAt(end)) &&
-        isLowSurrogate(data.charCodeAt(end + 1));
-      end += pair ? 2 : 1;
+      end += end + 1 < data.length && isSurrogatePair(data, end) ? 2 : 1;
     }
   }
   try {
@@ -154,26 +137,10 @@ function targetRanges(sel: EditSelection, inputType: EditInputType): unknown[] {
   }
 }
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-// Select-all inside <html contenteditable> anchors in the body, so the host
-// contains it and the caret must survive. Only a selection that is really
-// outside the host is moved to its first position.
-function selectionWithinHost(sel: EditSelection, host: ShimElement): boolean {
-  if (sel.rangeCount === 0) return false;
-  if (sel.anchorNode && host.contains?.(sel.anchorNode)) return true;
-  try {
-    const r = sel.getRangeAt(0);
-    return host.contains?.(r.startContainer) === true && host.contains?.(r.endContainer) === true;
-  } catch {
-    return false;
-  }
+function isSurrogatePair(data: string, highIndex: number): boolean {
+  const high = data.charCodeAt(highIndex);
+  const low = data.charCodeAt(highIndex + 1);
+  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
 }
 
 export function editContentEditable(
@@ -185,7 +152,15 @@ export function editContentEditable(
   const doc = state.document;
   const sel = doc?.getSelection?.();
   if (!doc || !sel || typeof ksEventCtors.InputEvent !== "function") return true;
-  if (!selectionWithinHost(sel, host)) {
+  // Select-all inside <html contenteditable> anchors in the body, so the host contains it and
+  // the caret must survive. Only a selection really outside the host moves to its first position.
+  let withinHost = sel.rangeCount > 0;
+  if (withinHost && !(sel.anchorNode && host.contains?.(sel.anchorNode))) {
+    const r = sel.getRangeAt(0);
+    withinHost =
+      host.contains?.(r.startContainer) === true && host.contains?.(r.endContainer) === true;
+  }
+  if (!withinHost) {
     const [node, offset] = firstCaretPosition(host);
     sel.collapse(node, offset);
   }

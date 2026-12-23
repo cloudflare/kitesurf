@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// ARIA element reflection, shadow scope, enumerated defaults, HTML-AAM roles and Accname.
+// ARIA element reflection, shadow scope, and enumerated ARIA attributes.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,11 +10,11 @@ import {
   DOCUMENT_FRAGMENT_NODE,
   DOCUMENT_NODE,
   ELEMENT_NODE,
-  SVG_NS,
   TEXT_NODE,
 } from "../src/constants.js";
 import {
   DocumentFragmentImpl,
+  makeChildrenCollection,
   makeDOMTokenList,
   makeHtmlCollection,
   makeNamedNodeMap,
@@ -24,14 +24,6 @@ import {
   scopedQuerySelectorAll,
 } from "../src/collections.js";
 import { DocumentImpl } from "../src/document.js";
-import {
-  type AccnameOptions,
-  computeAccessibleName,
-  computeAccessibleRole,
-  computeImplicitRole,
-  getEnumeratedAriaValue,
-  isAriaElementInValidScope,
-} from "../src/element/aria.js";
 import { InternalElementCtorToken, resolveElementClass } from "../src/element/index.js";
 import { declaredElementNamespace } from "../src/element/html-tag.js";
 import type { Element } from "../src/element/element.js";
@@ -51,6 +43,7 @@ import {
 import {
   setDocumentId,
   setDocumentImpl,
+  setMakeChildrenCollection,
   setMakeDOMTokenList,
   setMakeHtmlCollection,
   setMakeNamedNodeMap,
@@ -181,6 +174,13 @@ class FakeDom {
   }
   childIdAt(id: number, index: number): number {
     return this.nodes[id]?.childIds[index] ?? -1;
+  }
+  elementChildIds(id: number): Uint32Array {
+    const out: number[] = [];
+    for (const childId of this.nodes[id]?.childIds ?? []) {
+      if (this.nodes[childId]?.nodeType === ELEMENT_NODE) out.push(childId);
+    }
+    return new Uint32Array(out);
   }
   parentId(id: number): number {
     return this.nodes[id]?.parent ?? -1;
@@ -355,6 +355,7 @@ beforeEach(() => {
   setNodePeek((id) => wrapperCache.get(id) ?? null);
   // index.ts wires the collection factories and the scoped queries during install.
   setMakeNodeList(makeNodeList);
+  setMakeChildrenCollection(makeChildrenCollection);
   setMakeHtmlCollection(makeHtmlCollection);
   setMakeDOMTokenList(makeDOMTokenList);
   setMakeNamedNodeMap(makeNamedNodeMap);
@@ -371,21 +372,6 @@ function add(tag: string, attributes: Record<string, string> = {}): Element {
   for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
   tree.appendChild(element);
   return element;
-}
-
-function addChild(parent: Element, tag: string, attributes: Record<string, string> = {}): Element {
-  const element = page.createElement(tag);
-  for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
-  parent.appendChild(element);
-  return element;
-}
-
-function addText(parent: Element, text: string): void {
-  parent.appendChild(page.createTextNode(text));
-}
-
-function nameOf(element: Element, options?: AccnameOptions): string {
-  return computeAccessibleName(element, options);
 }
 
 describe("ARIA element reflection", () => {
@@ -469,7 +455,6 @@ describe("ARIA element reflection scope", () => {
     root.appendChild(inner);
     host.ariaLabelledByElements = [inner];
     expect(host.ariaLabelledByElements).toEqual([]);
-    expect(isAriaElementInValidScope(host, inner)).toBe(false);
   });
 
   it("accepts a shadow reference to a light-DOM ancestor", () => {
@@ -480,7 +465,6 @@ describe("ARIA element reflection scope", () => {
     const light = add("div", { id: "light" });
     inner.ariaLabelledByElements = [light];
     expect(inner.ariaLabelledByElements).toEqual([light]);
-    expect(isAriaElementInValidScope(inner, light)).toBe(true);
   });
 
   it("resolves a reference after its target moves into the referrer's tree", () => {
@@ -542,538 +526,5 @@ describe("enumerated ARIA attributes", () => {
     expect(element.ariaSort).toBe("none");
     element.setAttribute("aria-invalid", "SPELLING");
     expect(element.ariaInvalid).toBe("spelling");
-  });
-
-  it("resolves the w3c/aria#2484 defaults", () => {
-    const element = add("div");
-    expect(getEnumeratedAriaValue(element, "ariaAutoComplete")).toBe("none");
-    expect(getEnumeratedAriaValue(element, "ariaBusy")).toBe("false");
-    expect(getEnumeratedAriaValue(element, "ariaLive")).toBe("off");
-    expect(getEnumeratedAriaValue(element, "ariaChecked")).toBeNull();
-    expect(getEnumeratedAriaValue(element, "ariaExpanded")).toBeNull();
-    element.setAttribute("aria-autocomplete", "INLINE");
-    expect(getEnumeratedAriaValue(element, "ariaAutoComplete")).toBe("inline");
-    element.setAttribute("aria-busy", "");
-    expect(getEnumeratedAriaValue(element, "ariaBusy")).toBe("false");
-    element.setAttribute("aria-sort", "bogus");
-    expect(getEnumeratedAriaValue(element, "ariaSort")).toBe("none");
-  });
-});
-
-describe("HTML-AAM implicit roles", () => {
-  it("maps the direct table", () => {
-    const cases: Array<[string, string]> = [
-      ["address", "group"],
-      ["article", "article"],
-      ["blockquote", "blockquote"],
-      ["button", "button"],
-      ["caption", "caption"],
-      ["code", "code"],
-      ["dd", "definition"],
-      ["del", "deletion"],
-      ["details", "group"],
-      ["dfn", "term"],
-      ["dialog", "dialog"],
-      ["dt", "term"],
-      ["em", "emphasis"],
-      ["fieldset", "group"],
-      ["figure", "figure"],
-      ["h1", "heading"],
-      ["h6", "heading"],
-      ["hgroup", "group"],
-      ["hr", "separator"],
-      ["li", "listitem"],
-      ["main", "main"],
-      ["mark", "mark"],
-      ["menu", "list"],
-      ["meter", "meter"],
-      ["nav", "navigation"],
-      ["ol", "list"],
-      ["optgroup", "group"],
-      ["option", "option"],
-      ["output", "status"],
-      ["p", "paragraph"],
-      ["progress", "progressbar"],
-      ["search", "search"],
-      ["strong", "strong"],
-      ["sub", "subscript"],
-      ["summary", "button"],
-      ["sup", "superscript"],
-      ["table", "table"],
-      ["tbody", "rowgroup"],
-      ["tfoot", "rowgroup"],
-      ["thead", "rowgroup"],
-      ["textarea", "textbox"],
-      ["time", "time"],
-      ["tr", "row"],
-      ["ul", "list"],
-    ];
-    for (const [tag, role] of cases) {
-      expect(computeImplicitRole(page.createElement(tag)), tag).toBe(role);
-    }
-  });
-
-  it("maps generic and unmapped tags", () => {
-    for (const tag of [
-      "b",
-      "bdi",
-      "bdo",
-      "data",
-      "div",
-      "i",
-      "pre",
-      "q",
-      "samp",
-      "small",
-      "span",
-      "u",
-    ]) {
-      expect(computeImplicitRole(page.createElement(tag)), tag).toBe("generic");
-    }
-    for (const tag of [
-      "base",
-      "br",
-      "col",
-      "colgroup",
-      "head",
-      "link",
-      "meta",
-      "noscript",
-      "param",
-      "script",
-      "slot",
-      "source",
-      "style",
-      "template",
-      "title",
-      "track",
-      "wbr",
-      "unknown-widget",
-    ]) {
-      expect(computeImplicitRole(page.createElement(tag)), tag).toBe("");
-    }
-  });
-
-  it("maps links by their href", () => {
-    const anchor = page.createElement("a");
-    expect(computeImplicitRole(anchor)).toBe("generic");
-    anchor.setAttribute("href", "/x");
-    expect(computeImplicitRole(anchor)).toBe("link");
-    const area = page.createElement("area");
-    expect(computeImplicitRole(area)).toBe("generic");
-    area.setAttribute("href", "/x");
-    expect(computeImplicitRole(area)).toBe("link");
-  });
-
-  it("narrows aside to generic inside sectioning content without a name", () => {
-    const bare = page.createElement("aside");
-    expect(computeImplicitRole(bare)).toBe("complementary");
-    for (const parentTag of ["article", "aside", "nav", "section"]) {
-      const parent = page.createElement(parentTag);
-      const aside = addChild(parent, "aside");
-      expect(computeImplicitRole(aside), parentTag).toBe("generic");
-      aside.setAttribute("aria-label", "Related");
-      expect(computeImplicitRole(aside), parentTag).toBe("complementary");
-    }
-  });
-
-  it("narrows header and footer inside landmark sectioning", () => {
-    expect(computeImplicitRole(page.createElement("header"))).toBe("banner");
-    expect(computeImplicitRole(page.createElement("footer"))).toBe("contentinfo");
-    for (const parentTag of ["article", "aside", "main", "nav", "section"]) {
-      const parent = page.createElement(parentTag);
-      expect(computeImplicitRole(addChild(parent, "header")), parentTag).toBe("generic");
-      expect(computeImplicitRole(addChild(parent, "footer")), parentTag).toBe("generic");
-    }
-  });
-
-  it("needs a name for section and form", () => {
-    const section = page.createElement("section");
-    expect(computeImplicitRole(section)).toBe("generic");
-    section.setAttribute("aria-label", "News");
-    expect(computeImplicitRole(section)).toBe("region");
-
-    const form = page.createElement("form");
-    expect(computeImplicitRole(form)).toBe("generic");
-    form.setAttribute("aria-label", "Search");
-    expect(computeImplicitRole(form)).toBe("form");
-
-    const labelled = page.createElement("section");
-    const heading = addChild(labelled, "h2", { id: "section-heading" });
-    addText(heading, "Heading");
-    expect(computeImplicitRole(labelled)).toBe("generic");
-    labelled.setAttribute("aria-labelledby", "section-heading");
-    expect(computeImplicitRole(labelled)).toBe("region");
-  });
-
-  it("turns a decorative img into none unless it has an ARIA name", () => {
-    expect(computeImplicitRole(page.createElement("img"))).toBe("image");
-    const decorative = page.createElement("img");
-    decorative.setAttribute("alt", "");
-    expect(computeImplicitRole(decorative)).toBe("none");
-    decorative.setAttribute("aria-label", "Logo");
-    expect(computeImplicitRole(decorative)).toBe("image");
-    const titled = page.createElement("img");
-    titled.setAttribute("alt", "");
-    titled.setAttribute("title", "Logo");
-    expect(computeImplicitRole(titled)).toBe("none");
-    const described = page.createElement("img");
-    described.setAttribute("alt", "A cat");
-    expect(computeImplicitRole(described)).toBe("image");
-  });
-
-  it("maps input types", () => {
-    const cases: Array<[Record<string, string>, string]> = [
-      [{ type: "hidden" }, ""],
-      [{ type: "submit" }, "button"],
-      [{ type: "reset" }, "button"],
-      [{ type: "button" }, "button"],
-      [{ type: "image" }, "button"],
-      [{ type: "checkbox" }, "checkbox"],
-      [{ type: "checkbox", switch: "" }, "switch"],
-      [{ type: "radio" }, "radio"],
-      [{ type: "range" }, "slider"],
-      [{ type: "number" }, "spinbutton"],
-      [{ type: "search" }, "searchbox"],
-      [{ type: "search", list: "ids" }, "combobox"],
-      [{ type: "text" }, "textbox"],
-      [{ type: "text", list: "ids" }, "combobox"],
-      [{ type: "bogus" }, "textbox"],
-      [{}, "textbox"],
-    ];
-    for (const [attributes, role] of cases) {
-      const element = page.createElement("input");
-      for (const [attribute, value] of Object.entries(attributes)) {
-        element.setAttribute(attribute, value);
-      }
-      expect(computeImplicitRole(element), JSON.stringify(attributes)).toBe(role);
-    }
-  });
-
-  it("maps select and table cells", () => {
-    expect(computeImplicitRole(page.createElement("select"))).toBe("combobox");
-    const multiple = page.createElement("select");
-    multiple.setAttribute("multiple", "");
-    expect(computeImplicitRole(multiple)).toBe("listbox");
-    const sized = page.createElement("select");
-    sized.setAttribute("size", "3");
-    expect(computeImplicitRole(sized)).toBe("listbox");
-    const single = page.createElement("select");
-    single.setAttribute("size", "1");
-    expect(computeImplicitRole(single)).toBe("combobox");
-
-    const table = page.createElement("table");
-    const row = addChild(table, "tr");
-    const cell = addChild(row, "td");
-    expect(computeImplicitRole(cell)).toBe("cell");
-    const header = addChild(row, "th");
-    expect(computeImplicitRole(header)).toBe("columnheader");
-    header.setAttribute("scope", "row");
-    expect(computeImplicitRole(header)).toBe("rowheader");
-    table.setAttribute("role", "grid");
-    expect(computeImplicitRole(cell)).toBe("gridcell");
-  });
-
-  it("returns no role for a foreign element", () => {
-    expect(computeImplicitRole(page.createElementNS(SVG_NS, "rect"))).toBe("");
-  });
-});
-
-describe("explicit role resolution", () => {
-  it("falls back through invalid and abstract tokens", () => {
-    const element = page.createElement("div");
-    element.setAttribute("role", "invalid abstract button");
-    expect(computeAccessibleRole(element)).toBe("button");
-    element.setAttribute("role", "img");
-    expect(computeAccessibleRole(element)).toBe("image");
-    element.setAttribute("role", "directory");
-    expect(computeAccessibleRole(element)).toBe("list");
-    element.setAttribute("role", "BUTTON");
-    expect(computeAccessibleRole(element)).toBe("button");
-    element.setAttribute("role", "");
-    expect(computeAccessibleRole(element)).toBe("generic");
-  });
-
-  it("resolves none and presentation against the conflict rules", () => {
-    const button = page.createElement("button");
-    button.setAttribute("role", "none");
-    expect(computeAccessibleRole(button)).toBe("button");
-
-    const labelled = page.createElement("div");
-    labelled.setAttribute("role", "none");
-    labelled.setAttribute("aria-label", "x");
-    expect(computeAccessibleRole(labelled)).toBe("generic");
-
-    const decorative = page.createElement("img");
-    decorative.setAttribute("role", "none");
-    decorative.setAttribute("alt", "x");
-    expect(computeAccessibleRole(decorative)).toBe("none");
-
-    const plain = page.createElement("div");
-    plain.setAttribute("role", "presentation");
-    expect(computeAccessibleRole(plain)).toBe("none");
-
-    const focusable = page.createElement("div");
-    focusable.setAttribute("role", "none");
-    focusable.setAttribute("tabindex", "0");
-    expect(computeAccessibleRole(focusable)).toBe("generic");
-
-    const anchor = page.createElement("a");
-    anchor.setAttribute("role", "none");
-    anchor.setAttribute("href", "/x");
-    expect(computeAccessibleRole(anchor)).toBe("link");
-  });
-});
-
-describe("accessible name", () => {
-  it("computes area names in HTML-AAM order", () => {
-    const area = add("area");
-    const first = add("span", { id: "area-one" });
-    addText(first, "First");
-    const second = add("span", { id: "area-two" });
-    addText(second, "Second");
-    area.setAttribute("aria-labelledby", "area-one area-two");
-    expect(nameOf(area)).toBe("First Second");
-    area.setAttribute("aria-labelledby", "area-one");
-    expect(nameOf(area)).toBe("First");
-    area.removeAttribute("aria-labelledby");
-    area.setAttribute("aria-label", "Labelled");
-    area.setAttribute("alt", "Alt text");
-    expect(nameOf(area)).toBe("Labelled");
-    area.removeAttribute("aria-label");
-    expect(nameOf(area)).toBe("Alt text");
-    area.setAttribute("alt", "");
-    area.setAttribute("title", "Title text");
-    expect(nameOf(area)).toBe("");
-    area.removeAttribute("alt");
-    expect(nameOf(area)).toBe("Title text");
-    area.removeAttribute("title");
-    expect(nameOf(area)).toBe("");
-  });
-
-  it("computes button names from associated and encapsulating labels", () => {
-    const first = add("label", { for: "button-one" });
-    addText(first, "First");
-    const second = add("label", { for: "button-one" });
-    addText(second, "Second");
-    const button = add("button", { id: "button-one" });
-    expect(nameOf(button)).toBe("First Second");
-    second.remove();
-    expect(nameOf(button)).toBe("First");
-    first.remove();
-    expect(nameOf(button)).toBe("");
-
-    const wrapping = add("label");
-    addText(wrapping, "Wrapped");
-    const inner = addChild(wrapping, "button");
-    expect(nameOf(inner)).toBe("Wrapped");
-  });
-
-  it("computes button names from content and title", () => {
-    const button = add("button");
-    addText(button, "  Save\n  draft ");
-    expect(nameOf(button)).toBe("Save draft");
-    button.textContent = "";
-    expect(nameOf(button)).toBe("");
-    button.setAttribute("title", "Title");
-    expect(nameOf(button)).toBe("Title");
-  });
-
-  it("computes img names in HTML-AAM order", () => {
-    const image = add("img", { alt: "A cat" });
-    expect(nameOf(image)).toBe("A cat");
-    image.setAttribute("aria-label", "Labelled");
-    expect(nameOf(image)).toBe("Labelled");
-    const external = add("span", { id: "img-name" });
-    addText(external, "External");
-    image.setAttribute("aria-labelledby", "img-name");
-    expect(nameOf(image)).toBe("External");
-    image.removeAttribute("aria-labelledby");
-    image.removeAttribute("aria-label");
-    image.setAttribute("alt", "");
-    image.setAttribute("title", "Title");
-    expect(nameOf(image)).toBe("");
-    image.removeAttribute("alt");
-    expect(nameOf(image)).toBe("Title");
-  });
-
-  it("falls back to an ancestor figure caption", () => {
-    const figure = add("figure");
-    const image = addChild(figure, "img");
-    const caption = addChild(figure, "figcaption");
-    addText(caption, "Figure caption");
-    expect(nameOf(image)).toBe("Figure caption");
-    image.setAttribute("alt", "");
-    expect(nameOf(image)).toBe("");
-  });
-
-  it("uses the first fieldset legend", () => {
-    const fieldset = add("fieldset");
-    const first = addChild(fieldset, "legend");
-    addText(first, "First");
-    const second = addChild(fieldset, "legend");
-    addText(second, "Second");
-    expect(nameOf(fieldset)).toBe("First");
-    first.remove();
-    expect(nameOf(fieldset)).toBe("Second");
-    second.remove();
-    fieldset.setAttribute("title", "Title");
-    expect(nameOf(fieldset)).toBe("Title");
-  });
-
-  it("uses the figure and table captions", () => {
-    const figure = add("figure");
-    const figcaption = addChild(figure, "figcaption");
-    addText(figcaption, "Caption");
-    expect(nameOf(figure)).toBe("Caption");
-    figcaption.remove();
-    figure.setAttribute("title", "Figure title");
-    expect(nameOf(figure)).toBe("Figure title");
-
-    const table = add("table");
-    const caption = addChild(table, "caption");
-    addText(caption, "Data");
-    expect(nameOf(table)).toBe("Data");
-    caption.remove();
-    table.setAttribute("title", "Table title");
-    expect(nameOf(table)).toBe("Table title");
-  });
-
-  it("labels form controls with title before placeholder", () => {
-    const label = add("label", { for: "field" });
-    addText(label, "Name");
-    const input = add("input", { id: "field", type: "text" });
-    input.setAttribute("placeholder", "Placeholder");
-    input.setAttribute("title", "Title");
-    expect(nameOf(input)).toBe("Name");
-    label.remove();
-    expect(nameOf(input)).toBe("Title");
-    input.removeAttribute("title");
-    expect(nameOf(input)).toBe("Placeholder");
-
-    const textarea = add("textarea");
-    textarea.setAttribute("placeholder", "Placeholder");
-    textarea.setAttribute("title", "Title");
-    expect(nameOf(textarea)).toBe("Title");
-    textarea.removeAttribute("title");
-    expect(nameOf(textarea)).toBe("Placeholder");
-
-    const select = add("select");
-    select.setAttribute("title", "Choice");
-    expect(nameOf(select)).toBe("Choice");
-
-    const output = add("output");
-    addText(output, "Ignored");
-    expect(nameOf(output)).toBe("");
-    output.setAttribute("title", "Result");
-    expect(nameOf(output)).toBe("Result");
-  });
-
-  it("computes the input button defaults", () => {
-    const submit = add("input", { type: "submit" });
-    expect(nameOf(submit)).toBe("Submit");
-    submit.setAttribute("value", "Go");
-    expect(nameOf(submit)).toBe("Go");
-    const reset = add("input", { type: "reset" });
-    expect(nameOf(reset)).toBe("Reset");
-    const button = add("input", { type: "button" });
-    expect(nameOf(button)).toBe("");
-    button.setAttribute("value", "Press");
-    expect(nameOf(button)).toBe("Press");
-    const image = add("input", { type: "image" });
-    expect(nameOf(image)).toBe("Submit");
-    image.setAttribute("alt", "Search");
-    expect(nameOf(image)).toBe("Search");
-    image.removeAttribute("alt");
-    image.setAttribute("value", "Go");
-    expect(nameOf(image)).toBe("Go");
-    image.setAttribute("title", "Title");
-    expect(nameOf(image)).toBe("Go");
-    image.removeAttribute("value");
-    expect(nameOf(image)).toBe("Title");
-  });
-
-  it("names labels, headings, and sectioning elements", () => {
-    const label = add("label");
-    addText(label, "Text");
-    expect(nameOf(label)).toBe("Text");
-
-    const heading = add("h2");
-    addText(heading, "Title");
-    expect(nameOf(heading)).toBe("Title");
-
-    const section = add("section");
-    addText(section, "Ignored");
-    expect(nameOf(section)).toBe("");
-    section.setAttribute("title", "Section title");
-    expect(nameOf(section)).toBe("Section title");
-
-    const div = add("div");
-    addText(div, "Ignored");
-    expect(nameOf(div)).toBe("");
-  });
-
-  it("skips hidden subtree nodes but includes a hidden labelledby target", () => {
-    const button = add("button");
-    addText(button, "Visible ");
-    const hidden = addChild(button, "span");
-    hidden.setAttribute("hidden", "");
-    addText(hidden, "Hidden");
-    const ariaHidden = addChild(button, "span");
-    ariaHidden.setAttribute("aria-hidden", "true");
-    addText(ariaHidden, "Aria hidden");
-    const styled = addChild(button, "span");
-    styled.setAttribute("style", "display: none");
-    addText(styled, "Styled");
-    expect(nameOf(button)).toBe("Visible");
-
-    const target = add("span", { id: "hidden-target" });
-    target.setAttribute("hidden", "");
-    addText(target, "Referenced");
-    const referrer = add("div", { "aria-labelledby": "hidden-target" });
-    expect(nameOf(referrer)).toBe("Referenced");
-  });
-
-  it("terminates cyclic labelledby", () => {
-    const first = add("div", { id: "cycle-a", "aria-labelledby": "cycle-b" });
-    add("div", { id: "cycle-b", "aria-labelledby": "cycle-a" });
-    expect(nameOf(first)).toBe("");
-
-    const self = add("div", { id: "self", "aria-labelledby": "self" });
-    self.setAttribute("aria-label", "Fallback");
-    expect(nameOf(self)).toBe("Fallback");
-  });
-
-  it("uses explicit ariaLabelledByElements and tracks updates", () => {
-    const input = add("input");
-    const first = add("span", { id: "name-one" });
-    addText(first, "First");
-    const second = add("span", { id: "name-two" });
-    addText(second, "Second");
-    input.ariaLabelledByElements = [first];
-    expect(nameOf(input)).toBe("First");
-    input.ariaLabelledByElements = [second, first];
-    expect(nameOf(input)).toBe("Second First");
-    input.ariaLabelledByElements = null;
-    expect(nameOf(input)).toBe("");
-  });
-
-  it("ignores a labelledby reference outside the referrer's tree", () => {
-    const host = add("div");
-    const root = host.attachShadow({ mode: "open" });
-    const inner = page.createElement("span");
-    inner.setAttribute("id", "shadow-name");
-    root.appendChild(inner);
-    addText(inner, "Shadow");
-    host.setAttribute("aria-labelledby", "shadow-name");
-    expect(nameOf(host)).toBe("");
-  });
-
-  it("honors a custom visibility predicate", () => {
-    const button = add("button");
-    const skipped = addChild(button, "span");
-    addText(skipped, "Skip");
-    addText(button, "Keep");
-    expect(nameOf(button, { isHidden: (element) => element === skipped })).toBe("Keep");
   });
 });

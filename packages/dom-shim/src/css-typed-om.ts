@@ -5,6 +5,16 @@
 // Implements CSS Typed OM values, property maps, and style-value conversion.
 
 import type * as Idl from "./idl/types.generated.js";
+import { cssEscape, scanDeclarationValue } from "./cssom-compat.js";
+import {
+  isCssWhitespaceCode,
+  lookupTable,
+  matchingParenEnd,
+  skipCssString,
+  skipCssToken,
+  splitTopLevelCommas,
+  trimCssWhitespace,
+} from "./cssom-rules.js";
 import { cloneDOMMatrix, DOMMatrix, DOMMatrixReadOnly } from "./geometry.js";
 import { ksGlobal, opts } from "./state.js";
 
@@ -179,47 +189,6 @@ function formatNumber(value: number): string {
   return String(value);
 }
 
-// CSSOM §2.1 "serialize an identifier": what CSS.escape does, so a keyword that is not a
-// plain identifier (a leading digit, a space) serializes as valid CSS.
-function escapeCssIdent(identifier: string): string {
-  const text = String(identifier);
-  let out = "";
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    const code = text.charCodeAt(i);
-    if (code === 0) {
-      out += "\uFFFD";
-      continue;
-    }
-    if ((code >= 0x1 && code <= 0x1f) || code === 0x7f) {
-      out += "\\" + code.toString(16) + " ";
-      continue;
-    }
-    if (code >= 0x80) {
-      out += char;
-      continue;
-    }
-    if (i === 0 && code >= 0x30 && code <= 0x39) {
-      out += "\\" + code.toString(16) + " ";
-      continue;
-    }
-    if (i === 1 && code >= 0x30 && code <= 0x39 && text.charCodeAt(0) === 0x2d) {
-      out += "\\" + code.toString(16) + " ";
-      continue;
-    }
-    if (i === 0 && char === "-" && text.length === 1) {
-      out += "\\-";
-      continue;
-    }
-    if (/[a-zA-Z0-9_-]/.test(char)) {
-      out += char;
-      continue;
-    }
-    out += "\\" + char;
-  }
-  return out;
-}
-
 // A custom property name read back from CSSOM is already serialized, so its escapes must be
 // copied as they are: `--a\,fail` must not become `--a\\,fail`.
 function escapeCustomPropertyName(name: string): string {
@@ -267,7 +236,7 @@ export class CSSStyleValue implements Idl.CSSStyleValue {
     const property = normalizeProperty(propertyName);
     assertSupportedProperty(property);
     const text = String(cssText);
-    if (!text || hasTopLevelSemicolon(text) || hasTopLevelImportant(text)) {
+    if (!text || invalidDeclarationValue(text)) {
       throw new TypeError(`Invalid value for ${property}`);
     }
     if (!property.startsWith("--")) {
@@ -316,7 +285,7 @@ export class CSSKeywordValue extends CSSStyleValue implements Idl.CSSKeywordValu
   }
   // The value is an identifier, so serialization escapes it; `value` stays unescaped.
   override toString() {
-    return escapeCssIdent(this._value);
+    return cssEscape(this._value);
   }
 }
 
@@ -1447,9 +1416,6 @@ function colorAlpha(value: unknown): CSSNumericValue {
 }
 
 function numericIndex(property: PropertyKey): number | null {
-  if (typeof property === "number") {
-    return Number.isSafeInteger(property) && property >= 0 ? property : null;
-  }
   if (typeof property !== "string" || !/^(0|[1-9]\d*)$/.test(property)) return null;
   const index = Number(property);
   return Number.isSafeInteger(index) ? index : null;
@@ -1703,8 +1669,7 @@ function needsCommentSeparator(previous: string, next: string): boolean {
   const left = previous[previous.length - 1];
   const right = next[0];
   if (left === "/" && right === "*") return true;
-  if (left === "@" && CSS_IDENT_CHAR.test(right)) return true;
-  if (left === "#" && CSS_IDENT_CHAR.test(right)) return true;
+  if ((left === "@" || left === "#") && CSS_IDENT_CHAR.test(right)) return true;
   if (CSS_IDENT_CHAR.test(left) && CSS_IDENT_CHAR.test(right)) return true;
   if (left === "." && /[0-9]/.test(right)) return true;
   if (/[0-9]/.test(left) && right === ".") return true;
@@ -2449,6 +2414,13 @@ function listSeparator(property: string): ", " | " " | null {
   return null;
 }
 
+const BOX_SIDES = ["top", "right", "bottom", "left"] as const;
+const BORDER_PARTS = ["color", "style", "width"] as const;
+
+const borderSide = (side: string): string[] => BORDER_PARTS.map((part) => `border-${side}-${part}`);
+const borderFamily = (part: string): string[] => BOX_SIDES.map((side) => `border-${side}-${part}`);
+const boxFamily = (prefix: string): string[] => BOX_SIDES.map((side) => `${prefix}-${side}`);
+
 // The longhands a shorthand expands to, so deleting the shorthand also clears what the
 // declaration actually stores.
 const SHORTHAND_LONGHANDS: Readonly<Record<string, readonly string[]>> = {
@@ -2474,48 +2446,15 @@ const SHORTHAND_LONGHANDS: Readonly<Record<string, readonly string[]>> = {
     "background-repeat",
     "background-size",
   ],
-  border: [
-    "border-bottom-color",
-    "border-bottom-style",
-    "border-bottom-width",
-    "border-left-color",
-    "border-left-style",
-    "border-left-width",
-    "border-right-color",
-    "border-right-style",
-    "border-right-width",
-    "border-top-color",
-    "border-top-style",
-    "border-top-width",
-  ],
-  "border-bottom": ["border-bottom-color", "border-bottom-style", "border-bottom-width"],
-  "border-color": [
-    "border-bottom-color",
-    "border-left-color",
-    "border-right-color",
-    "border-top-color",
-  ],
-  "border-left": ["border-left-color", "border-left-style", "border-left-width"],
-  "border-radius": [
-    "border-bottom-left-radius",
-    "border-bottom-right-radius",
-    "border-top-left-radius",
-    "border-top-right-radius",
-  ],
-  "border-right": ["border-right-color", "border-right-style", "border-right-width"],
-  "border-style": [
-    "border-bottom-style",
-    "border-left-style",
-    "border-right-style",
-    "border-top-style",
-  ],
-  "border-top": ["border-top-color", "border-top-style", "border-top-width"],
-  "border-width": [
-    "border-bottom-width",
-    "border-left-width",
-    "border-right-width",
-    "border-top-width",
-  ],
+  border: BOX_SIDES.flatMap(borderSide),
+  "border-bottom": borderSide("bottom"),
+  "border-color": borderFamily("color"),
+  "border-left": borderSide("left"),
+  "border-radius": borderFamily("radius"),
+  "border-right": borderSide("right"),
+  "border-style": borderFamily("style"),
+  "border-top": borderSide("top"),
+  "border-width": borderFamily("width"),
   columns: ["column-count", "column-width"],
   flex: ["flex-basis", "flex-grow", "flex-shrink"],
   font: [
@@ -2529,12 +2468,12 @@ const SHORTHAND_LONGHANDS: Readonly<Record<string, readonly string[]>> = {
   ],
   gap: ["column-gap", "row-gap"],
   "grid-gap": ["column-gap", "row-gap"],
-  inset: ["bottom", "left", "right", "top"],
+  inset: [...BOX_SIDES],
   "list-style": ["list-style-image", "list-style-position", "list-style-type"],
-  margin: ["margin-bottom", "margin-left", "margin-right", "margin-top"],
+  margin: boxFamily("margin"),
   outline: ["outline-color", "outline-style", "outline-width"],
   overflow: ["overflow-x", "overflow-y"],
-  padding: ["padding-bottom", "padding-left", "padding-right", "padding-top"],
+  padding: boxFamily("padding"),
   "place-content": ["align-content", "justify-content"],
   "place-items": ["align-items", "justify-items"],
   "place-self": ["align-self", "justify-self"],
@@ -2554,22 +2493,22 @@ function splitListItems(text: string, separator: ", " | " "): string[] {
   const items: string[] = [];
   let start = 0;
   let depth = 0;
-  let quote = "";
   for (let i = 0; i < text.length; i++) {
+    const skipped = skipCssToken(text, i);
+    if (skipped !== i) {
+      i = skipped - 1;
+      continue;
+    }
     const char = text[i];
-    if (quote) {
-      if (char === "\\") i++;
-      else if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === "(") depth++;
+    if (char === "(") depth++;
     else if (char === ")") depth--;
-    else if (/\s/.test(char) && depth === 0) {
-      const item = text.slice(start, i).trim();
+    else if (depth === 0 && isCssWhitespaceCode(text.charCodeAt(i))) {
+      const item = trimCssWhitespace(text.slice(start, i));
       if (item) items.push(item);
       start = i + 1;
     }
   }
-  const last = text.slice(start).trim();
+  const last = trimCssWhitespace(text.slice(start));
   if (last) items.push(last);
   return items;
 }
@@ -2585,99 +2524,18 @@ function isColorProperty(property: string): boolean {
   );
 }
 
-function splitTopLevelCommas(text: string): string[] {
-  const values: string[] = [];
-  let start = 0;
-  let depth = 0;
-  let quote = "";
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (quote) {
-      if (char === "\\") i++;
-      else if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === "(") depth++;
-    else if (char === ")") depth--;
-    else if (char === "," && depth === 0) {
-      values.push(text.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  values.push(text.slice(start).trim());
-  return values;
-}
-
 // https://drafts.csswg.org/css-values-4/#css-wide-keywords
 function isCssWideKeyword(text: string): boolean {
   return /^\s*(?:initial|inherit|unset|revert|revert-layer)\s*$/i.test(text);
 }
 
-function hasTopLevelSemicolon(text: string): boolean {
-  let depth = 0;
-  let quote = "";
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (quote) {
-      if (char === "\\") i++;
-      else if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === "(") depth++;
-    else if (char === ")") depth--;
-    else if (char === ";" && depth === 0) return true;
-  }
-  return false;
-}
-
-function hasTopLevelImportant(text: string): boolean {
-  let depth = 0;
-  let quote = "";
-  let bang = -1;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (quote) {
-      if (char === "\\") i++;
-      else if (char === quote) quote = "";
-    } else if (char === '"' || char === "'") quote = char;
-    else if (char === "(") depth++;
-    else if (char === ")") depth--;
-    else if (char === "!" && depth === 0) bang = i;
-  }
-  return bang >= 0 && /^!\s*important\s*$/i.test(text.slice(bang));
-}
-
-function skipCssString(text: string, start: number): number {
-  const quote = text[start];
-  let i = start + 1;
-  while (i < text.length) {
-    if (text[i] === "\\") i += 2;
-    else if (text[i] === quote) return i + 1;
-    else i++;
-  }
-  return text.length;
-}
-
-// The index of the ")" matching the "(" at `open`, or -1 when the text is unbalanced.
-function matchingParen(text: string, open: number): number {
-  let depth = 0;
-  let i = open;
-  while (i < text.length) {
-    const char = text[i];
-    if (char === '"' || char === "'") {
-      i = skipCssString(text, i);
-      continue;
-    }
-    if (char === "\\") {
-      i += 2;
-      continue;
-    }
-    if (char === "(") depth++;
-    else if (char === ")") {
-      depth--;
-      if (depth === 0) return i;
-    }
-    i++;
-  }
-  return -1;
+// A top-level `;` starts a second declaration and `!important` is a declaration flag,
+// so neither belongs in a `<declaration-value>`.
+function invalidDeclarationValue(text: string): boolean {
+  const scan = scanDeclarationValue(text);
+  if (scan.topLevelSemicolon) return true;
+  if (scan.lastTopLevelBang < 0) return false;
+  return /^!\s*important\s*$/i.test(text.slice(scan.lastTopLevelBang));
 }
 
 function isVarFunctionAt(text: string, index: number): boolean {
@@ -2688,22 +2546,6 @@ function isVarFunctionAt(text: string, index: number): boolean {
   );
 }
 
-function hasVarFunction(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (char === '"' || char === "'") {
-      i = skipCssString(text, i) - 1;
-      continue;
-    }
-    if (char === "\\") {
-      i++;
-      continue;
-    }
-    if (isVarFunctionAt(text, i)) return true;
-  }
-  return false;
-}
-
 interface ParsedVarReference {
   value: CSSVariableReferenceValue;
   end: number;
@@ -2712,7 +2554,7 @@ interface ParsedVarReference {
 // var( <custom-property-name> [ , <declaration-value>? ] ). The fallback keeps its exact
 // text, including the space after the comma, and is parsed recursively.
 function parseVarReference(text: string, at: number): ParsedVarReference | null {
-  const close = matchingParen(text, at + 3);
+  const close = matchingParenEnd(text, at + 3);
   if (close < 0) return null;
   const body = text.slice(at + 4, close);
   let depth = 0;
@@ -2784,11 +2626,15 @@ function reify(property: string, cssText: string): CSSStyleValue | undefined {
   const text = String(cssText).trim();
   if (!text) return undefined;
   if (property.startsWith("--")) return new CSSUnparsedValue(parseUnparsedTokens(text));
-  if (hasVarFunction(text)) return new CSSUnparsedValue(parseUnparsedTokens(text));
+  // A value that contains a var() reference reifies as an unparsed value.
+  const segments = parseUnparsedTokens(text);
+  if (segments.some((segment) => segment instanceof CSSVariableReferenceValue)) {
+    return new CSSUnparsedValue(segments);
+  }
   if (IMAGE_PROPERTIES.has(property) && IMAGE_FUNCTION.test(text))
     return new CSSImageValue(text, property);
   if (BORDER_WIDTH_PROPERTY.test(property)) {
-    const width = BORDER_WIDTH_KEYWORDS[text.toLowerCase()];
+    const width = lookupTable(BORDER_WIDTH_KEYWORDS, text.toLowerCase());
     if (width !== undefined) return new CSSUnitValue(width, "px");
   }
   const typed = reifyTypedList(property, text);
@@ -2858,7 +2704,6 @@ interface StyleDeclarationLike {
   getPropertyValue(name: string): string;
   setProperty?(name: string, value: string): void;
   removeProperty?(name: string): string;
-  [Symbol.iterator]?(): Iterator<string>;
 }
 
 export class StylePropertyMapReadOnly
@@ -2891,23 +2736,16 @@ export class StylePropertyMapReadOnly
   }
   protected _entries() {
     const declaration = this._declaration();
-    // The declaration's own iterator is the order the page sees from [...getComputedStyle()],
-    // and it is the only enumeration that includes custom properties.
-    const names: string[] = [];
-    const iterate = declaration[Symbol.iterator];
-    if (typeof iterate === "function") {
-      const iterator = iterate.call(declaration);
-      for (let step = iterator.next(); !step.done; step = iterator.next()) names.push(step.value);
-    } else if (typeof declaration.item === "function" && typeof declaration.length === "number") {
-      for (let i = 0; i < declaration.length; i++) names.push(declaration.item(i));
-    }
     const entries: [string, CSSStyleValue[]][] = [];
     const seen = new Set<string>();
-    for (const property of names) {
-      if (!property || seen.has(property)) continue;
-      seen.add(property);
-      const values = this.getAll(property);
-      if (values.length) entries.push([property, values]);
+    if (typeof declaration.item === "function" && typeof declaration.length === "number") {
+      for (let i = 0; i < declaration.length; i++) {
+        const property = declaration.item(i);
+        if (!property || seen.has(property)) continue;
+        seen.add(property);
+        const values = this.getAll(property);
+        if (values.length) entries.push([property, values]);
+      }
     }
     return entries;
   }
@@ -2976,7 +2814,9 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
       throw new TypeError("Cannot combine a variable reference with other values");
     }
     let cssText = String(value);
-    if (hasTopLevelSemicolon(cssText)) throw new TypeError(`Invalid value for ${property}`);
+    if (scanDeclarationValue(cssText).topLevelSemicolon) {
+      throw new TypeError(`Invalid value for ${property}`);
+    }
     let associatedValue = values.length === 1 ? values[0] : value;
     const canon =
       opts && typeof opts.canonicalizeInlineStyle === "function"
@@ -3102,7 +2942,7 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
           valid = false;
         }
       }
-      if (!valid || hasTopLevelSemicolon(value)) {
+      if (!valid || scanDeclarationValue(value).topLevelSemicolon) {
         throw new TypeError(`Invalid value for ${property}`);
       }
     }
@@ -3119,7 +2959,7 @@ export class StylePropertyMap extends StylePropertyMapReadOnly implements Idl.St
     this._associatedValues.delete(property);
     declaration.removeProperty?.(property);
     // A shorthand's longhands may be what the declaration actually stores.
-    for (const longhand of SHORTHAND_LONGHANDS[property] ?? []) {
+    for (const longhand of lookupTable(SHORTHAND_LONGHANDS, property) ?? []) {
       this._associatedValues.delete(longhand);
       declaration.removeProperty?.(longhand);
     }
@@ -3283,16 +3123,12 @@ function cloneTransformComponent(value: CSSTransformComponent): CSSTransformComp
           : cloneNumericValue(length),
     );
   } else if (value instanceof CSSMatrixComponent) {
-    clone = new CSSMatrixComponent(cloneMatrix(value.matrix), { is2D: value.is2D });
+    clone = new CSSMatrixComponent(cloneDOMMatrix(value.matrix), { is2D: value.is2D });
   } else {
     throw new TypeError("Unknown CSS transform component");
   }
   clone.is2D = value.is2D;
   return clone;
-}
-
-function cloneMatrix(value: DOMMatrixReadOnly): DOMMatrix {
-  return cloneDOMMatrix(value);
 }
 
 function cloneColorChannel(value: CSSColorChannel): CSSColorChannel {
@@ -3327,9 +3163,16 @@ export function makeStylePropertyMap(declaration: StyleDeclarationLike): Idl.Sty
   return new StylePropertyMap(() => declaration);
 }
 
+function defaultComputedStyle(element: unknown): StyleDeclarationLike {
+  if (typeof element !== "object" || element === null) {
+    throw new TypeError("computedStyleMap() requires an element");
+  }
+  return ksGlobal.getComputedStyle(element);
+}
+
 export function makeComputedStyleMap(
   element: unknown,
-  getComputedStyle: (element: unknown) => StyleDeclarationLike,
+  getComputedStyle: (element: unknown) => StyleDeclarationLike = defaultComputedStyle,
   specified?: StylePropertyMap,
 ): StylePropertyMapReadOnly {
   const map = new StylePropertyMapReadOnly(() => getComputedStyle(element));
@@ -3346,23 +3189,9 @@ export function makeComputedStyleMap(
   return map;
 }
 
-function defaultComputedStyle(element: unknown): StyleDeclarationLike {
-  if (typeof element !== "object" || element === null) {
-    throw new TypeError("computedStyleMap() requires an element");
-  }
-  return ksGlobal.getComputedStyle(element);
-}
-
-// The Element.computedStyleMap() hook. The element module passes its own computed-style
-// reader and the attribute map, so inherited color keywords reify from the specified value;
-// called with only the element it reads window.getComputedStyle.
-export function createComputedStylePropertyMap(
-  element: unknown,
-  getComputedStyle: (element: unknown) => StyleDeclarationLike = defaultComputedStyle,
-  specified?: StylePropertyMap,
-): StylePropertyMapReadOnly {
-  return makeComputedStyleMap(element, getComputedStyle, specified);
-}
+// The Element.computedStyleMap() hook, also called with only the element, which then
+// reads window.getComputedStyle.
+export const createComputedStylePropertyMap = makeComputedStyleMap;
 
 export const CSS_TYPED_OM_GLOBALS = {
   CSSStyleValue,

@@ -4,7 +4,6 @@
 
 // Pure focus-management helpers: tabindex parsing and defaults, inertness, focusability,
 // shadow-tree activeElement retargeting, delegatesFocus resolution, and the IDL installer.
-// Hub files call these so the focus rules live in one place; nothing here reads module state.
 
 import {
   DOCUMENT_FRAGMENT_NODE,
@@ -25,63 +24,48 @@ export function unmarkAdoptedIntoMutableDocument(node: object): void {
   adoptedInMutableDocument.delete(node);
 }
 
-export function isAdoptedIntoMutableDocument(node: object): boolean {
-  return adoptedInMutableDocument.has(node);
-}
-
 // The node surface focus rules read, kept structural so a detached node, a shadow root, or a
-// test fake all qualify. Everything except nodeType is optional: a partial node simply fails
-// the checks that need the missing member.
+// test fake all qualify. Members present on every node wrapper are required; element-only
+// members stay optional.
 export interface FocusableNodeLike {
   readonly nodeType: number;
-  readonly _id?: number;
   readonly localName?: string;
-  readonly tagName?: string;
   readonly namespaceURI?: string | null;
-  readonly isConnected?: boolean;
-  readonly parentNode?: FocusableNodeLike | null;
-  readonly parentElement?: FocusableNodeLike | null;
-  readonly firstElementChild?: FocusableNodeLike | null;
-  readonly nextElementSibling?: FocusableNodeLike | null;
-  readonly childNodes?: ArrayLike<FocusableNodeLike | null> | null;
+  readonly isConnected: boolean;
+  readonly parentNode: FocusableNodeLike | null;
+  readonly parentElement: FocusableNodeLike | null;
+  readonly childNodes: ArrayLike<FocusableNodeLike | null>;
   readonly host?: FocusableNodeLike | null;
-  readonly body?: FocusableNodeLike | null;
-  readonly documentElement?: FocusableNodeLike | null;
-  readonly ownerDocument?: FocusableDocumentLike | null;
+  readonly ownerDocument?: FocusableOwnerDocumentLike | null;
   readonly isContentEditable?: boolean;
   readonly shadowRoot?: FocusableShadowRootLike | null;
   readonly style?: object | null;
   hasAttribute?(name: string): boolean;
   getAttribute?(name: string): string | null;
   setAttribute?(name: string, value: string): void;
-  getRootNode?(options?: { composed?: boolean }): FocusableNodeLike;
-  dispatchEvent?(event: Idl.Event): boolean;
+  getRootNode(options?: { composed?: boolean }): FocusableNodeLike;
 }
 
 export interface FocusableShadowRootLike extends FocusableNodeLike {
-  readonly host?: FocusableNodeLike | null;
-  readonly delegatesFocus?: boolean;
-  readonly mode?: "open" | "closed";
+  readonly delegatesFocus: boolean;
 }
 
-export interface FocusableDocumentLike extends FocusableNodeLike {
+// What focus rules read from an owner document. Loose on purpose: a parsed document answers
+// defaultView with null, a detached document has no defaultView, and neither has tree methods.
+export interface FocusableOwnerDocumentLike {
+  readonly nodeType?: number;
   readonly defaultView?: Idl.Window | null;
-  readonly body?: FocusableNodeLike | null;
-  readonly documentElement?: FocusableNodeLike | null;
 }
+
+export type FocusableDocumentLike = FocusableNodeLike &
+  FocusableOwnerDocumentLike & {
+    readonly body: FocusableNodeLike | null;
+    readonly documentElement: FocusableNodeLike | null;
+  };
 
 export interface FocusContextHooks {
-  /** Returns the shadow root of a host even when mode === "closed". */
-  readonly getShadowRoot?: (host: FocusableNodeLike) => FocusableShadowRootLike | null;
-  /** Returns the topmost open modal <dialog>, if any, for inertness outside modal dialogs. */
-  readonly getActiveModalDialog?: (doc: FocusableDocumentLike) => FocusableNodeLike | null;
-  /** Optional computed-style check for display:none / visibility:hidden without forcing layout. */
-  readonly isHiddenByStyle?: (el: FocusableNodeLike) => boolean;
+  readonly getActiveModalDialog?: (doc: FocusableOwnerDocumentLike) => FocusableNodeLike | null;
 }
-
-export type FocusResolution =
-  | { readonly kind: "noop" }
-  | { readonly kind: "focus"; readonly target: FocusableNodeLike };
 
 export interface FocusManagementInstallTargets {
   readonly HTMLElementProto: object;
@@ -89,7 +73,6 @@ export interface FocusManagementInstallTargets {
   readonly DocumentProto?: object;
   readonly ShadowRootProto?: object;
   readonly getActiveElement: () => FocusableNodeLike | null;
-  readonly hooks?: FocusContextHooks;
 }
 
 // Every walk is bounded so a malformed tree (a cycle, a pathological depth) terminates.
@@ -97,7 +80,7 @@ const MAX_ANCESTOR_HOPS = 512;
 const MAX_SHADOW_DEPTH = 64;
 const MAX_DELEGATES_FOCUS_WALK = 4096;
 
-const DEFAULT_ZERO_TABINDEX_TAGS: ReadonlySet<string> = new Set([
+const ZERO_TABINDEX_TAGS = new Set([
   "a",
   "area",
   "button",
@@ -109,7 +92,7 @@ const DEFAULT_ZERO_TABINDEX_TAGS: ReadonlySet<string> = new Set([
   "object",
 ]);
 
-const DISABLED_CONTROL_TAGS: ReadonlySet<string> = new Set([
+const DISABLED_CONTROL_TAGS = new Set([
   "button",
   "input",
   "select",
@@ -124,7 +107,7 @@ function namespaceOf(el: FocusableNodeLike): string {
 }
 
 function localNameOf(el: FocusableNodeLike): string {
-  return (el.localName ?? el.tagName ?? "").toLowerCase();
+  return (el.localName ?? "").toLowerCase();
 }
 
 function hasAttr(el: FocusableNodeLike, name: string): boolean {
@@ -140,78 +123,46 @@ function flatParent(node: FocusableNodeLike): FocusableNodeLike | null {
   return node.parentElement ?? node.parentNode?.host ?? null;
 }
 
-function isAsciiWhitespace(code: number): boolean {
-  return code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d || code === 0x20;
+function firstChildByTag(parent: FocusableNodeLike, tag: string): FocusableNodeLike | null {
+  return (
+    Array.from(parent.childNodes).find(
+      (child) =>
+        child?.nodeType === ELEMENT_NODE &&
+        localNameOf(child) === tag &&
+        namespaceOf(child) === HTML_NS,
+    ) ?? null
+  );
 }
 
-/** Parses a tabindex attribute with the HTML "rules for parsing integers"; null on error. */
 export function parseTabIndexAttribute(raw: string | null | undefined): number | null {
   if (raw == null) return null;
-  let index = 0;
-  while (index < raw.length && isAsciiWhitespace(raw.charCodeAt(index))) index++;
-  let sign = 1;
-  const signCode = index < raw.length ? raw.charCodeAt(index) : -1;
-  if (signCode === 0x2b) index++;
-  else if (signCode === 0x2d) {
-    sign = -1;
-    index++;
-  }
-  const digitsStart = index;
-  let value = 0;
-  while (index < raw.length) {
-    const code = raw.charCodeAt(index);
-    if (code < 0x30 || code > 0x39) break;
-    // Cap before the multiply so a long digit run cannot overflow to Infinity.
-    if (value <= 2147483648) value = value * 10 + (code - 0x30);
-    index++;
-  }
-  if (index === digitsStart) return null;
-  if (sign === 1 ? value > 2147483647 : value > 2147483648) return null;
-  const signed = sign === -1 ? -value : value;
-  return signed === 0 ? 0 : signed;
+  const match = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
+  if (match === null) return null;
+  const value = Number(match[1]);
+  if (!Number.isSafeInteger(value) || value < -2147483648 || value > 2147483647) return null;
+  return value === 0 ? 0 : value;
 }
 
-// The first HTML <legend> element child of a <fieldset>, or null when it has none.
-function firstLegendOf(fieldset: FocusableNodeLike): FocusableNodeLike | null {
-  const children = fieldset.childNodes;
-  if (!children) return null;
-  for (let index = 0; index < children.length; index++) {
-    const child = children[index];
-    if (!child || child.nodeType !== ELEMENT_NODE) continue;
-    if (localNameOf(child) === "legend" && namespaceOf(child) === HTML_NS) return child;
-  }
-  return null;
-}
-
-function isFirstSummaryOfDetails(el: FocusableNodeLike): boolean {
+export function isFirstSummaryOfDetails(el: FocusableNodeLike): boolean {
   if (localNameOf(el) !== "summary" || namespaceOf(el) !== HTML_NS) return false;
-  const parent = el.parentElement ?? null;
+  const parent = el.parentElement;
   if (parent === null || localNameOf(parent) !== "details" || namespaceOf(parent) !== HTML_NS) {
     return false;
   }
-  const children = parent.childNodes;
-  if (!children) return false;
-  for (let index = 0; index < children.length; index++) {
-    const child = children[index];
-    if (!child || child.nodeType !== ELEMENT_NODE) continue;
-    if (localNameOf(child) === "summary" && namespaceOf(child) === HTML_NS) return child === el;
-  }
-  return false;
+  return firstChildByTag(parent, "summary") === el;
 }
 
-/** The tabindex an element has when the attribute is absent or invalid (HTML §6.6.3). */
 export function defaultTabIndex(el: FocusableNodeLike): 0 | -1 {
   const ns = namespaceOf(el);
   const tag = localNameOf(el);
   if (ns === SVG_NS) return tag === "a" ? 0 : -1;
   if (ns !== HTML_NS) return -1;
-  if (DEFAULT_ZERO_TABINDEX_TAGS.has(tag)) return 0;
+  if (ZERO_TABINDEX_TAGS.has(tag)) return 0;
   if (tag === "summary") return isFirstSummaryOfDetails(el) ? 0 : -1;
   if ((tag === "audio" || tag === "video") && hasAttr(el, "controls")) return 0;
   return -1;
 }
 
-/** Reflects the tabindex content attribute, falling back to the element's default. */
 export function getTabIndex(el: FocusableNodeLike): number {
   const parsed = parseTabIndexAttribute(attr(el, "tabindex"));
   return parsed !== null ? parsed : defaultTabIndex(el);
@@ -219,72 +170,59 @@ export function getTabIndex(el: FocusableNodeLike): number {
 
 /** Writes the tabindex content attribute, coercing the value as a WebIDL long. */
 export function setTabIndex(el: FocusableNodeLike, value: unknown): void {
-  const n = Number(value) | 0;
-  el.setAttribute?.("tabindex", String(n));
-}
-
-// A node is a composed descendant of `ancestor` when walking flat-tree parents reaches it.
-function isComposedDescendantOrSelf(node: FocusableNodeLike, ancestor: FocusableNodeLike): boolean {
-  let cur: FocusableNodeLike | null = node;
-  for (let hops = 0; cur !== null && hops < MAX_ANCESTOR_HOPS; hops++) {
-    if (cur === ancestor) return true;
-    cur = flatParent(cur);
-  }
-  return false;
+  el.setAttribute?.("tabindex", String(Number(value) | 0));
 }
 
 /** Whether the element is inert, by its own/ancestor inert attribute or a modal dialog. */
 export function isInert(el: FocusableNodeLike, hooks?: FocusContextHooks): boolean {
-  let cur: FocusableNodeLike | null = el;
-  for (let hops = 0; cur !== null && hops < MAX_ANCESTOR_HOPS; hops++) {
-    if (cur.nodeType === ELEMENT_NODE && hasAttr(cur, "inert")) return true;
-    cur = flatParent(cur);
-  }
   const doc = el.ownerDocument ?? null;
-  if (hooks?.getActiveModalDialog !== undefined && doc !== null) {
-    const modal = hooks.getActiveModalDialog(doc);
-    if (modal !== null && !isComposedDescendantOrSelf(el, modal)) return true;
+  const modal =
+    hooks?.getActiveModalDialog !== undefined && doc !== null
+      ? hooks.getActiveModalDialog(doc)
+      : null;
+  let insideModal = false;
+  for (
+    let cur: FocusableNodeLike | null = el, hops = 0;
+    cur !== null && hops < MAX_ANCESTOR_HOPS;
+    cur = flatParent(cur), hops++
+  ) {
+    if (cur.nodeType === ELEMENT_NODE && hasAttr(cur, "inert")) return true;
+    if (cur === modal) insideModal = true;
   }
-  return false;
+  return modal !== null && !insideModal;
 }
 
-function isHiddenElement(
-  el: FocusableNodeLike,
-  isSelf: boolean,
-  hooks?: FocusContextHooks,
-): boolean {
-  if (hasAttr(el, "hidden")) return true;
-  const style = el.style ?? null;
-  if (style !== null && Reflect.get(style, "display") === "none") return true;
-  if (isSelf && style !== null && Reflect.get(style, "visibility") === "hidden") return true;
-  return hooks?.isHiddenByStyle?.(el) === true;
-}
-
-// One upward pass for the hidden/display:none ancestors and a disabled fieldset on the path.
-function isHiddenOrDisabledAncestry(el: FocusableNodeLike, hooks?: FocusContextHooks): boolean {
+// One upward pass for hidden ancestors and a disabled fieldset on the path.
+function isHiddenOrDisabledAncestry(el: FocusableNodeLike): boolean {
   const isDisabledControl =
     namespaceOf(el) === HTML_NS && DISABLED_CONTROL_TAGS.has(localNameOf(el));
   if (isDisabledControl && hasAttr(el, "disabled")) return true;
   let cur: FocusableNodeLike | null = el;
-  let childOnPath: FocusableNodeLike | null = null;
+  let childOnPath: FocusableNodeLike = el;
   for (let hops = 0; cur !== null && hops < MAX_ANCESTOR_HOPS; hops++) {
-    if (cur.nodeType === ELEMENT_NODE && isHiddenElement(cur, cur === el, hooks)) return true;
-    if (isDisabledControl && cur !== el && isDisabledFieldsetOnPath(cur, childOnPath)) return true;
+    if (cur.nodeType === ELEMENT_NODE) {
+      const style = cur.style ?? null;
+      if (hasAttr(cur, "hidden")) return true;
+      if (style !== null && Reflect.get(style, "display") === "none") return true;
+      if (cur === el && style !== null && Reflect.get(style, "visibility") === "hidden") {
+        return true;
+      }
+    }
+    if (
+      isDisabledControl &&
+      cur !== el &&
+      localNameOf(cur) === "fieldset" &&
+      namespaceOf(cur) === HTML_NS &&
+      hasAttr(cur, "disabled")
+    ) {
+      // Descendants of the first legend are the one exempt branch of a disabled fieldset.
+      const legend = firstChildByTag(cur, "legend");
+      if (childOnPath !== legend) return true;
+    }
     childOnPath = cur;
     cur = flatParent(cur);
   }
   return false;
-}
-
-function isDisabledFieldsetOnPath(
-  ancestor: FocusableNodeLike,
-  childOnPath: FocusableNodeLike | null,
-): boolean {
-  if (localNameOf(ancestor) !== "fieldset" || namespaceOf(ancestor) !== HTML_NS) return false;
-  if (!hasAttr(ancestor, "disabled")) return false;
-  if (childOnPath === null) return true;
-  // Descendants of the first legend are the one exempt branch of a disabled fieldset.
-  return childOnPath !== firstLegendOf(ancestor);
 }
 
 function isScrollOverflow(value: unknown): boolean {
@@ -295,33 +233,25 @@ function isScrollContainer(el: FocusableNodeLike): boolean {
   const style = el.style ?? null;
   if (
     style !== null &&
-    (isScrollOverflow(Reflect.get(style, "overflow")) ||
-      isScrollOverflow(Reflect.get(style, "overflowX")) ||
-      isScrollOverflow(Reflect.get(style, "overflowY")))
+    ["overflow", "overflowX", "overflowY"].some((prop) =>
+      isScrollOverflow(Reflect.get(style, prop)),
+    )
   ) {
     return true;
   }
-  const doc = el.ownerDocument as
-    | {
-        defaultView?: {
-          getComputedStyle?: (node: unknown) => {
-            overflow?: string;
-            overflowX?: string;
-            overflowY?: string;
-          } | null;
-        } | null;
-      }
-    | null
-    | undefined;
-  const getCS = doc?.defaultView?.getComputedStyle;
+  const view: unknown = el.ownerDocument?.defaultView ?? null;
+  const getCS: unknown = view === null ? null : Reflect.get(Object(view), "getComputedStyle");
   if (typeof getCS !== "function") return false;
   try {
-    const cs = getCS(el);
-    if (!cs) return false;
+    const cs: unknown = Reflect.apply(getCS, view, [el]);
+    if (cs === null || typeof cs !== "object") return false;
+    const overflow = Reflect.get(cs, "overflow");
     return (
-      isScrollOverflow(cs.overflowX ?? cs.overflow) || isScrollOverflow(cs.overflowY ?? cs.overflow)
+      isScrollOverflow(Reflect.get(cs, "overflowX") ?? overflow) ||
+      isScrollOverflow(Reflect.get(cs, "overflowY") ?? overflow)
     );
   } catch {
+    // Page getComputedStyle can throw; a style failure must not make the element focusable.
     return false;
   }
 }
@@ -331,40 +261,22 @@ function isNativelyFocusable(el: FocusableNodeLike, ns: string, tag: string): bo
   if (ns !== HTML_NS) return false;
   // The editing host itself takes focus; descendants inherit isContentEditable but not focus.
   if (el.isContentEditable === true && el.parentElement?.isContentEditable !== true) return true;
-  switch (tag) {
-    case "a":
-    case "area":
-      return hasAttr(el, "href");
-    case "button":
-    case "input":
-    case "select":
-    case "textarea":
-    case "iframe":
-    case "frame":
-      return true;
-    case "summary":
-      return isFirstSummaryOfDetails(el);
-    case "audio":
-    case "video":
-      return hasAttr(el, "controls");
-    default:
-      return isScrollContainer(el);
-  }
+  if (tag === "a" || tag === "area") return hasAttr(el, "href");
+  if (["button", "input", "select", "textarea", "iframe", "frame"].includes(tag)) return true;
+  if (tag === "summary") return isFirstSummaryOfDetails(el);
+  if (tag === "audio" || tag === "video") return hasAttr(el, "controls");
+  return isScrollContainer(el);
 }
 
 /** Whether Element.focus() may move focus to the element (HTML §6.6.3 focusable area). */
 export function isFocusable(el: FocusableNodeLike, hooks?: FocusContextHooks): boolean {
   if (el.nodeType !== ELEMENT_NODE) return false;
-  if (el.isConnected === false && !isAdoptedIntoMutableDocument(el)) {
+  if (el.isConnected === false && !adoptedInMutableDocument.has(el)) {
     const root = rootOfNode(el);
-    const activeDoc =
-      root.nodeType === DOCUMENT_NODE &&
-      (root as { defaultView?: unknown }).defaultView !== null &&
-      (root as { defaultView?: unknown }).defaultView !== undefined;
-    if (!activeDoc) return false;
+    const view = (root as { defaultView?: unknown }).defaultView;
+    if (root.nodeType !== DOCUMENT_NODE || view == null) return false;
   }
-  if (isInert(el, hooks)) return false;
-  if (isHiddenOrDisabledAncestry(el, hooks)) return false;
+  if (isInert(el, hooks) || isHiddenOrDisabledAncestry(el)) return false;
   const ns = namespaceOf(el);
   const tag = localNameOf(el);
   // <input type="hidden"> is never rendered, so even an explicit tabindex cannot focus it.
@@ -376,45 +288,32 @@ export function isFocusable(el: FocusableNodeLike, hooks?: FocusContextHooks): b
 }
 
 function rootOfNode(node: FocusableNodeLike): FocusableNodeLike {
-  const root = node.getRootNode?.();
-  if (root !== undefined) return root;
-  let cur = node;
-  for (let hops = 0; hops < MAX_ANCESTOR_HOPS; hops++) {
-    const parent = cur.parentNode ?? null;
-    if (parent === null) return cur;
-    cur = parent;
-  }
-  return cur;
+  return node.getRootNode();
 }
 
 /** Retargets an active element to the document or shadow root that owns it. */
 export function retargetActiveElement(
-  root: FocusableDocumentLike | FocusableShadowRootLike,
+  root: FocusableNodeLike,
   currentActive: FocusableNodeLike | null,
 ): FocusableNodeLike | null {
-  const isDocumentRoot = root.nodeType === DOCUMENT_NODE;
-  const fallback = (): FocusableNodeLike | null =>
-    isDocumentRoot ? (root.body ?? root.documentElement ?? null) : null;
-  if (currentActive === null || currentActive.isConnected === false) return fallback();
+  const docRoot = root.nodeType === DOCUMENT_NODE ? (root as FocusableDocumentLike) : null;
+  const fallback = docRoot ? (docRoot.body ?? docRoot.documentElement ?? null) : null;
+  if (currentActive === null || currentActive.isConnected === false) return fallback;
   let cur: FocusableNodeLike | null = currentActive;
   for (let hops = 0; cur !== null && hops < MAX_SHADOW_DEPTH; hops++) {
     const curRoot = rootOfNode(cur);
     if (curRoot === root) return cur;
-    if (curRoot.nodeType === DOCUMENT_FRAGMENT_NODE && curRoot.host) {
-      cur = curRoot.host;
-      continue;
-    }
-    return fallback();
+    if (curRoot.nodeType !== DOCUMENT_FRAGMENT_NODE || !curRoot.host) return fallback;
+    cur = curRoot.host;
   }
-  return fallback();
+  return fallback;
 }
 
 function pushElementChildren(stack: FocusableNodeLike[], parent: FocusableNodeLike): void {
   const children = parent.childNodes;
-  if (!children) return;
-  for (let index = children.length - 1; index >= 0; index--) {
-    const child = children[index];
-    if (child && child.nodeType === ELEMENT_NODE) stack.push(child);
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (child?.nodeType === ELEMENT_NODE) stack.push(child);
   }
 }
 
@@ -428,17 +327,14 @@ export function findFirstFocusableInShadowTree(
 ): FocusableNodeLike | null {
   const stack: FocusableNodeLike[] = [];
   pushElementChildren(stack, shadowRoot);
-  let visited = 0;
-  while (stack.length > 0) {
+  for (let visited = 0; stack.length > 0; visited++) {
     if (visited >= MAX_DELEGATES_FOCUS_WALK) return null;
-    visited++;
     const node = stack.pop();
-    if (node === undefined) return null;
-    const innerShadow = hooks?.getShadowRoot?.(node) ?? node.shadowRoot ?? null;
-    if (innerShadow?.delegatesFocus === true) {
+    if (node === undefined) continue;
+    if (node.shadowRoot?.delegatesFocus === true) {
       // Inner shadow first, then this host's light children; the host itself delegates.
       pushElementChildren(stack, node);
-      pushElementChildren(stack, innerShadow);
+      pushElementChildren(stack, node.shadowRoot);
       continue;
     }
     if (isFocusable(node, hooks)) return node;
@@ -452,9 +348,9 @@ export function resolveFocusTarget(
   target: FocusableNodeLike,
   currentActive: FocusableNodeLike | null,
   hooks?: FocusContextHooks,
-): FocusResolution {
+): { readonly kind: "noop" } | { readonly kind: "focus"; readonly target: FocusableNodeLike } {
   if (isInert(target, hooks)) return { kind: "noop" };
-  const shadow = hooks?.getShadowRoot?.(target) ?? target.shadowRoot ?? null;
+  const shadow = target.shadowRoot ?? null;
   if (shadow?.delegatesFocus === true) {
     // A shadow descendant already has focus: the host's focus() call keeps it.
     if (retargetActiveElement(shadow, currentActive) !== null) return { kind: "noop" };
@@ -462,7 +358,7 @@ export function resolveFocusTarget(
     return delegated !== null ? { kind: "focus", target: delegated } : { kind: "noop" };
   }
   if (isFocusable(target, hooks)) return { kind: "focus", target };
-  // HTML §4.10.4: focusing a non-focusable `<label>` forwards focus to its associated control.
+  // HTML §4.10.4: focusing a non-focusable <label> forwards focus to its associated control.
   if (namespaceOf(target) === HTML_NS && localNameOf(target) === "label") {
     const control = Reflect.get(target, "control") as FocusableNodeLike | null | undefined;
     if (control && control !== target && isFocusable(control, hooks)) {
@@ -472,10 +368,10 @@ export function resolveFocusTarget(
   return { kind: "noop" };
 }
 
-/** The FocusEventInit focus/blur events need, including the window as `view`. */
+/** The FocusEventInit focus/blur events need, including the window as view. */
 export function createFocusEventInit(
   relatedTarget: Idl.EventTarget | null,
-  ownerDocument: FocusableDocumentLike | null | undefined,
+  ownerDocument: FocusableOwnerDocumentLike | null | undefined,
   bubbles: boolean,
 ): Idl.FocusEventInit {
   return {
@@ -488,7 +384,7 @@ export function createFocusEventInit(
 }
 
 /** document.hasFocus(): false for a document with no browsing context. */
-export function documentHasFocus(doc: FocusableDocumentLike): boolean {
+export function documentHasFocus(doc: FocusableOwnerDocumentLike): boolean {
   return doc.defaultView != null;
 }
 
@@ -499,10 +395,6 @@ function isNodeType(value: unknown, nodeType: number): value is FocusableNodeLik
 function requireElement(value: unknown): FocusableNodeLike {
   if (!isNodeType(value, ELEMENT_NODE)) throw new TypeError("Illegal invocation");
   return value;
-}
-
-function isShadowRootLike(node: FocusableNodeLike): node is FocusableShadowRootLike {
-  return node.host !== undefined && node.host !== null;
 }
 
 function installTabIndexAccessors(proto: object): void {
@@ -528,9 +420,8 @@ function installActiveElementGetter(
     enumerable: true,
     get(this: unknown) {
       if (!isNodeType(this, nodeType)) throw new TypeError("Illegal invocation");
-      if (nodeType === DOCUMENT_FRAGMENT_NODE) {
-        if (!isShadowRootLike(this)) throw new TypeError("Illegal invocation");
-        return retargetActiveElement(this, getActiveElement());
+      if (nodeType === DOCUMENT_FRAGMENT_NODE && (this.host === undefined || this.host === null)) {
+        throw new TypeError("Illegal invocation");
       }
       return retargetActiveElement(this, getActiveElement());
     },

@@ -6,8 +6,8 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import type { Element } from "./element.js";
-import { makeHtmlCollection, elementDocument, dom } from "../state.js";
+import { sameCollection, type Element } from "./element.js";
+import { elementDocument, dom } from "../state.js";
 import { adoptIntoDom } from "../node-base.js";
 import { parsedHandle } from "../registries.js";
 import { HTML_NS } from "../constants.js";
@@ -152,19 +152,6 @@ function sectionRows(section: Element): Element[] {
 const rowsCollections = new WeakMap<object, Idl.HTMLCollection>();
 const tBodiesCollections = new WeakMap<object, Idl.HTMLCollection>();
 const cellsCollections = new WeakMap<object, Idl.HTMLCollection>();
-function sameCollection(
-  cache: WeakMap<object, Idl.HTMLCollection>,
-  owner: object,
-  getList: () => Element[],
-): Idl.HTMLCollection {
-  let coll = cache.get(owner);
-  if (!coll) {
-    coll = makeHtmlCollection(getList);
-    cache.set(owner, coll);
-  }
-  return coll;
-}
-
 // deleteRow and deleteCell: -1 removes the last item, if any.
 function deleteAt(method: string, items: Element[], index: number): void {
   if (index < -1 || index >= items.length) throw rangeError(method, index);

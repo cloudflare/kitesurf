@@ -29,8 +29,10 @@ import type * as Idl from "../../idl/types.generated.js";
 type SubmissionFile = File & { __ksBits?: string };
 type SubmissionEntry = [name: string, value: string | SubmissionFile];
 
-// The page-visible FormData shape; the factory hands one over from form-data.ts.
-type SubmissionFormData = Idl.FormData;
+export interface SubmissionFormData {
+  append(name: string, value: string | Blob, filename?: string): void;
+  entries(): IterableIterator<[string, string | File]>;
+}
 
 type FormDataFactory = () => SubmissionFormData;
 let formDataFactory: FormDataFactory | null = null;
@@ -38,7 +40,10 @@ function setFormDataFactory(factory: FormDataFactory | null): void {
   formDataFactory = factory;
 }
 
-type FormDataEventCtor = new (type: string, init: Idl.FormDataEventInit) => KsEvent;
+// The realm registers the shim's FormDataEvent; this module only sets the members the event
+// carries, and its FormData is the same instance the event constructor validates.
+type FormDataEventInitLike = Idl.EventInit & { readonly formData: SubmissionFormData };
+type FormDataEventCtor = new (type: string, init: FormDataEventInitLike) => KsEvent;
 
 // FormDataEvent lives in events/web-events.ts, which imports form-data.ts: taking it through a
 // registration seam (or the installed global) keeps submission.ts out of that cycle.
@@ -66,28 +71,16 @@ function createFormDataEvent(formData: SubmissionFormData): KsEvent {
   return event;
 }
 
-const LONE_SURROGATE_RE = /[\uD800-\uDFFF]/;
+const SURROGATE_RE = /[\uD800-\uDFFF]/;
+// UTF-8 cannot encode an unpaired surrogate, so the round trip replaces it with U+FFFD, which is
+// exactly WebIDL's USVString conversion. ignoreBOM keeps a leading U+FEFF in the text.
+const usvEncoder = new TextEncoder();
+const usvDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
-// WebIDL USVString conversion: each unpaired surrogate becomes U+FFFD.
 // https://webidl.spec.whatwg.org/#idl-USVString
 function toUsvString(value: string): string {
-  if (!LONE_SURROGATE_RE.test(value)) return value;
-  let result = "";
-  for (let i = 0; i < value.length; i++) {
-    const unit = value.charCodeAt(i);
-    if (unit < 0xd800 || unit > 0xdfff) {
-      result += value[i];
-      continue;
-    }
-    const next = value.charCodeAt(i + 1);
-    if (unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-      result += value.slice(i, i + 2);
-      i++;
-    } else {
-      result += "\uFFFD";
-    }
-  }
-  return result;
+  if (!SURROGATE_RE.test(value)) return value;
+  return usvDecoder.decode(usvEncoder.encode(value));
 }
 
 // Entry-list construction keeps newlines as they are; encoding normalizes them.
@@ -198,20 +191,12 @@ function dirnameEntry(control: Element): [string, string] | null {
   return [dirname, directionalityOf(control)];
 }
 
-function appendDirnameEntry(entries: SubmissionEntry[], control: Element): void {
-  const entry = dirnameEntry(control);
-  if (entry) entries.push([toUsvString(entry[0]), entry[1]]);
-}
+// One entry of the entry list under construction: FormData stores objects, submissions tuples.
+type EntrySink = (name: string, value: string | File) => void;
 
-// An image submit button contributes its click coordinates, not its value, and it is not in
-// form.elements, so its entries go where the control sits in tree order.
-function imageSubmitterEntryPairs(input: Element): SubmissionEntry[] {
-  const rawName = input.getAttribute("name");
-  const prefix = rawName ? rawName + "." : "";
-  return [
-    [toUsvString(prefix + "x"), "0"],
-    [toUsvString(prefix + "y"), "0"],
-  ];
+function pushDirnameEntry(push: EntrySink, control: Element): void {
+  const entry = dirnameEntry(control);
+  if (entry) push(toUsvString(entry[0]), entry[1]);
 }
 
 function imageSubmitterOf(submitter: unknown): Element | null {
@@ -219,34 +204,69 @@ function imageSubmitterOf(submitter: unknown): Element | null {
   return submitter;
 }
 
-function appendInputEntries(
-  entries: SubmissionEntry[],
-  name: string,
+// The value a hidden _charset_ control submits: "UTF-8" for a FormData, the form's encoding
+// when the entry list is encoded for submission.
+function pushInputEntries(
+  push: EntrySink,
   input: HTMLInputElement,
+  name: string,
   submitter: unknown,
-  encoding: string,
-) {
+  charset: string,
+): void {
   const type = inputTypeOf(input);
   if (type === "checkbox" || type === "radio") {
-    if (input.checked) entries.push([name, toUsvString(input.value)]);
-  } else if (type === "image") {
-    if (input === submitter) entries.push(...imageSubmitterEntryPairs(input));
-  } else if (type === "submit" || type === "reset" || type === "button") {
-    if (input === submitter) {
-      entries.push([name, toUsvString(input.value)]);
-      if (type === "submit") appendDirnameEntry(entries, input);
-    }
-  } else if (type === "hidden" && name.toLowerCase() === "_charset_") {
-    entries.push([name, encoding]);
-    appendDirnameEntry(entries, input);
-  } else if (type === "file") {
+    if (input.checked) push(name, toUsvString(input.value));
+    return;
+  }
+  if (type === "submit" || type === "reset" || type === "button") {
+    if (input !== submitter) return;
+    push(name, toUsvString(input.value));
+    if (type === "submit") pushDirnameEntry(push, input);
+    return;
+  }
+  if (type === "hidden" && name.toLowerCase() === "_charset_") {
+    push(name, charset);
+    pushDirnameEntry(push, input);
+    return;
+  }
+  if (type === "file") {
     const files = fileInputFiles.get(input._id) || [];
+    // HTML §4.10.21.4 step 5.8: an empty file input still contributes an empty File.
     if (files.length === 0) {
-      entries.push([name, new ksGlobal.File([], "", { type: "application/octet-stream" })]);
-    } else for (const file of files) entries.push([name, file]);
-  } else {
-    entries.push([name, toUsvString(input.value)]);
-    appendDirnameEntry(entries, input);
+      push(name, new ksGlobal.File([], "", { type: "application/octet-stream" }));
+    } else for (const file of files) push(name, file);
+    return;
+  }
+  push(name, toUsvString(input.value));
+  pushDirnameEntry(push, input);
+}
+
+// One successful control's entries. Fieldset, object and output are listed but submit nothing.
+function pushControlEntries(
+  push: EntrySink,
+  control: Element,
+  name: string,
+  submitter: unknown,
+  charset: string,
+): void {
+  if (isDisabledInFormContext(control)) return;
+  if (isHtmlTag(control, "input")) {
+    pushInputEntries(push, control, name, submitter, charset);
+    return;
+  }
+  if (isHtmlTag(control, "textarea")) {
+    push(name, toUsvString(control.value));
+    pushDirnameEntry(push, control);
+    return;
+  }
+  if (isHtmlTag(control, "select")) {
+    for (const option of selectedOptionsOf(control)) {
+      if (!isOptionEffectivelyDisabled(option)) push(name, toUsvString(option.value));
+    }
+    return;
+  }
+  if (isHtmlTag(control, "button") && control === submitter) {
+    push(name, toUsvString(control.value));
   }
 }
 
@@ -278,18 +298,10 @@ function dispatchFormDataEvent(
     const factory = formDataFactory;
     if (!factory) return initial;
     const formData = factory();
-    // append's overloads discriminate string from Blob, so branch instead of widening the union.
-    for (const [name, value] of initial) {
-      if (typeof value === "string") formData.append(name, value);
-      else formData.append(name, value);
-    }
+    for (const [name, value] of initial) formData.append(name, value);
     dispatchFormDataEventTo(key, formData);
     const entries: SubmissionEntry[] = [];
-    // The IDL iterator types entries as the structural Idl.File; these are the shim's Files.
-    for (const [name, value] of formData) {
-      if (isFileEntry(value)) entries.push([name, value]);
-      else entries.push([name, String(value)]);
-    }
+    for (const [name, value] of formData.entries()) entries.push([name, value]);
     return entries;
   } finally {
     endFormDataConstruction(key);
@@ -390,12 +402,15 @@ function submissionControlsFor(form: HTMLFormElement, submitter: unknown): Eleme
   return controls;
 }
 
-function collectFormEntries(
+// HTML "Constructing the entry list": the form's successful controls in tree order, with
+// form-associated custom elements merged in where they sit. FormData's constructor collects the
+// same list with its own storage, so the entries go through the caller's sink.
+function pushFormEntries(
   form: HTMLFormElement,
   submitter: unknown,
-  encoding: string,
-): SubmissionEntry[] | null {
-  const entries: SubmissionEntry[] = [];
+  charset: string,
+  push: EntrySink,
+): void {
   const associated = formAssociatedControlsFor(form);
   let nextAssociated = 0;
   // Emit each form-associated control before the next native control in tree order.
@@ -403,50 +418,41 @@ function collectFormEntries(
     while (nextAssociated < associated.length) {
       const candidate = associated[nextAssociated];
       if (compareTreeOrder(candidate, control) >= 0) return;
-      entries.push(...formAssociatedEntriesFor(candidate));
+      for (const [name, value] of formAssociatedEntriesFor(candidate)) push(name, value);
       nextAssociated++;
     }
   };
   // The form behind the proxy: a control named "elements" must not hide the controls.
-  for (const el of submissionControlsFor(form, submitter)) {
-    appendAssociatedBefore(el);
-    if (
-      !isHtmlTag(el, "input") &&
-      !isHtmlTag(el, "textarea") &&
-      !isHtmlTag(el, "select") &&
-      !isHtmlTag(el, "button")
-    )
-      continue;
-    if (isDisabledInFormContext(el)) continue;
-    // HTML §4.10.22.4: an image submitter emits x/y coordinates even when its name is empty.
-    if (isHtmlTag(el, "input") && el === submitter && inputTypeOf(el) === "image") {
-      entries.push(...imageSubmitterEntryPairs(el));
+  for (const control of submissionControlsFor(form, submitter)) {
+    appendAssociatedBefore(control);
+    if (isDisabledInFormContext(control)) continue;
+    const rawName = control.getAttribute("name");
+    // HTML §4.10.22.4: an image submitter emits x/y coordinates even when its name is empty. It
+    // contributes no value and is not in form.elements, so its entries go in tree order here.
+    if (isHtmlTag(control, "input") && control === submitter && inputTypeOf(control) === "image") {
+      const prefix = rawName ? rawName + "." : "";
+      push(toUsvString(prefix + "x"), "0");
+      push(toUsvString(prefix + "y"), "0");
       continue;
     }
-    const rawName = el.getAttribute("name");
-    if (typeof rawName !== "string" || !rawName) continue;
-    const name = toUsvString(rawName);
-    if (isHtmlTag(el, "input")) {
-      appendInputEntries(entries, name, el, submitter, encoding);
-      continue;
-    }
-    if (isHtmlTag(el, "textarea")) {
-      entries.push([name, toUsvString(el.value)]);
-      appendDirnameEntry(entries, el);
-      continue;
-    }
-    if (isHtmlTag(el, "select")) {
-      for (const o of selectedOptionsOf(el)) {
-        if (!isOptionEffectivelyDisabled(o)) entries.push([name, toUsvString(o.value)]);
-      }
-      continue;
-    }
-    if (isHtmlTag(el, "button") && el === submitter) entries.push([name, toUsvString(el.value)]);
+    if (!rawName) continue;
+    pushControlEntries(push, control, toUsvString(rawName), submitter, charset);
   }
   while (nextAssociated < associated.length) {
-    entries.push(...formAssociatedEntriesFor(associated[nextAssociated]));
+    for (const [name, value] of formAssociatedEntriesFor(associated[nextAssociated])) {
+      push(name, value);
+    }
     nextAssociated++;
   }
+}
+
+function collectFormEntries(
+  form: HTMLFormElement,
+  submitter: unknown,
+  encoding: string,
+): SubmissionEntry[] | null {
+  const entries: SubmissionEntry[] = [];
+  pushFormEntries(form, submitter, encoding, (name, value) => entries.push([name, value]));
   return dispatchFormDataEvent(form, entries);
 }
 
@@ -504,33 +510,29 @@ function encodeFormBody(
   }
   if (enctype === "multipart/form-data") {
     const boundary = generateMultipartBoundary();
-    const chunks: string[] = [];
+    let body = "";
     for (const [n, v] of entries) {
       const name = multipartEscape(normalizeLineBreaksCrlf(n));
       if (isFileEntry(v)) {
         const bits = typeof v.__ksBits === "string" ? v.__ksBits : "";
         // A filename is escaped as-is: its newlines are not normalized to CRLF.
-        chunks.push(
-          toLatin1Wire(
-            `--${boundary}\r\n` +
-              `Content-Disposition: form-data; name="${name}"; filename="${multipartEscape(v.name)}"\r\n` +
-              `Content-Type: ${sanitizeMimeType(v.type)}\r\n\r\n`,
-          ),
+        body += toLatin1Wire(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="${name}"; filename="${multipartEscape(v.name)}"\r\n` +
+            `Content-Type: ${sanitizeMimeType(v.type)}\r\n\r\n`,
         );
-        chunks.push(bits);
-        chunks.push(toLatin1Wire("\r\n"));
+        body += bits;
+        body += toLatin1Wire("\r\n");
       } else {
-        chunks.push(
-          toLatin1Wire(
-            `--${boundary}\r\n` +
-              `Content-Disposition: form-data; name="${name}"\r\n\r\n` +
-              `${normalizeLineBreaksCrlf(v)}\r\n`,
-          ),
+        body += toLatin1Wire(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="${name}"\r\n\r\n` +
+            `${normalizeLineBreaksCrlf(v)}\r\n`,
         );
       }
     }
-    chunks.push(toLatin1Wire(`--${boundary}--\r\n`));
-    return { body: chunks.join(""), contentType: `multipart/form-data; boundary=${boundary}` };
+    body += toLatin1Wire(`--${boundary}--\r\n`);
+    return { body, contentType: `multipart/form-data; boundary=${boundary}` };
   }
   return {
     body: urlencodedSerialize(formStringEntries(entries), encoding),
@@ -577,17 +579,14 @@ export {
   dispatchFormDataEventTo,
   encodeFormBody,
   endFormDataConstruction,
-  formAssociatedControlsFor,
-  formAssociatedEntriesFor,
   formEncoding,
   formStringEntries,
-  imageSubmitterEntryPairs,
   namedTargetIframe,
   normalizeLineBreaksCrlf,
+  pushFormEntries,
   setFormAssociatedValue,
   setFormDataEventConstructor,
   setFormDataFactory,
-  submissionControlsFor,
   submitButtonOf,
   toUsvString,
 };

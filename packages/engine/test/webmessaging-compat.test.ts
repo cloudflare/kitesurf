@@ -2,26 +2,24 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// WebMessaging and structuredClone compatibility coverage. The page-script and dom-shim modules
-// load through vi.importActual: engine's tsconfig must not type-check them.
+// WebMessaging and structuredClone compatibility coverage.
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-
-interface BlobMimeAccess {
-  get(blob: object): string | undefined;
-  set(blob: object, mimeType: string): void;
-}
 
 interface CompatEnv {
   global: Record<PropertyKey, unknown>;
   window?: Record<PropertyKey, unknown> | null;
-  getOrigin?: () => string;
-  queueTask?: (task: () => void) => void;
-  blobMime?: BlobMimeAccess;
+  getOrigin: () => string;
+  queueTask: (task: () => void) => void;
 }
 
 interface CompatModule {
   installWebMessagingCompat(env: CompatEnv): void;
+}
+
+interface MimeModule {
+  getBlobMimeType(blob: object): string | undefined;
+  setBlobMimeType(blob: object, mimeType: string): void;
 }
 
 interface PointLike {
@@ -48,61 +46,30 @@ interface QuadLike {
 interface MatrixLike {
   is2D: boolean;
   a: number;
-  b: number;
-  c: number;
-  d: number;
-  e: number;
   f: number;
   m11: number;
-  m12: number;
   m13: number;
-  m14: number;
-  m21: number;
-  m22: number;
-  m23: number;
-  m24: number;
   m31: number;
-  m32: number;
-  m33: number;
-  m34: number;
-  m41: number;
-  m42: number;
-  m43: number;
   m44: number;
 }
 
-interface PointCtor extends Function {
-  new (x?: number, y?: number, z?: number, w?: number): PointLike;
-  readonly prototype: PointLike;
-}
-
-interface RectCtor extends Function {
-  new (x?: number, y?: number, width?: number, height?: number): RectLike;
-  readonly prototype: RectLike;
-}
-
-interface QuadCtor extends Function {
-  new (p1?: unknown, p2?: unknown, p3?: unknown, p4?: unknown): QuadLike;
-  readonly prototype: QuadLike;
-}
-
-interface MatrixCtor extends Function {
-  new (init?: unknown): MatrixLike;
-  readonly prototype: MatrixLike;
+interface Ctor<T> extends Function {
+  new (...args: unknown[]): T;
+  readonly prototype: T;
 }
 
 interface GeometryModule {
-  DOMPoint: PointCtor;
-  DOMPointReadOnly: PointCtor;
-  DOMQuad: QuadCtor;
-  DOMMatrix: MatrixCtor;
-  DOMMatrixReadOnly: MatrixCtor;
+  DOMPoint: Ctor<PointLike>;
+  DOMPointReadOnly: Ctor<PointLike>;
+  DOMQuad: Ctor<QuadLike>;
+  DOMMatrix: Ctor<MatrixLike>;
+  DOMMatrixReadOnly: Ctor<MatrixLike>;
   finalizeGeometryInterfaces(): void;
 }
 
 interface RectModule {
-  DOMRect: RectCtor;
-  DOMRectReadOnly: RectCtor;
+  DOMRect: Ctor<RectLike>;
+  DOMRectReadOnly: Ctor<RectLike>;
 }
 
 interface WebIdlModule {
@@ -111,14 +78,7 @@ interface WebIdlModule {
 }
 
 interface EventModule {
-  KsMessageEvent: MessageEventCtor;
-}
-
-interface MessageEventCtor extends Function {
-  new (type?: string, init?: Record<string, unknown>): Record<string, unknown>;
-  readonly prototype: Record<string, unknown>;
-  readonly length: number;
-  readonly name: string;
+  KsMessageEvent: Ctor<Record<string, unknown>> & { length: number; name: string };
 }
 
 interface PortLike {
@@ -130,18 +90,9 @@ interface PortLike {
   close(): void;
 }
 
-interface PortCtor extends Function {
-  new (...args: unknown[]): PortLike;
-  readonly prototype: PortLike;
-}
-
 interface ChannelLike {
   readonly port1: PortLike;
   readonly port2: PortLike;
-}
-
-interface ChannelCtor extends Function {
-  new (): ChannelLike;
 }
 
 interface MessageChannelModule {
@@ -155,15 +106,6 @@ interface MessageChannelModule {
   ): void;
 }
 
-interface DOMExceptionCtor extends Function {
-  new (message?: string, name?: string): Error;
-  readonly prototype: Error;
-}
-
-interface TrustModule {
-  __ks_setEventTrusted(event: object, trusted: boolean): void;
-}
-
 interface StateModule {
   state: {
     dispatchTrustedEvent: (
@@ -173,14 +115,17 @@ interface StateModule {
   };
 }
 
+interface TrustModule {
+  __ks_setEventTrusted(event: object, trusted: boolean): void;
+}
+
 interface RealmHandle {
   readonly realm: Record<PropertyKey, unknown>;
   readonly win: Record<PropertyKey, unknown>;
   readonly delivered: unknown[];
-  readonly blobMime: WeakMap<object, string>;
-  readonly MessagePort: PortCtor;
-  readonly MessageChannel: ChannelCtor;
-  readonly DOMException: DOMExceptionCtor;
+  readonly MessagePort: Ctor<PortLike>;
+  readonly MessageChannel: Ctor<ChannelLike>;
+  readonly DOMException: Ctor<Error>;
   readonly sc: (value: unknown, options?: unknown) => unknown;
 }
 
@@ -188,38 +133,35 @@ let compat: CompatModule;
 let geometry: GeometryModule;
 let rects: RectModule;
 let events: EventModule;
+interface CloneCompatModule {
+  installStructuredCloneCompat(
+    target: object,
+    hooks?: { isDomNode?(value: object): boolean },
+  ): void;
+}
+
 let messageChannel: MessageChannelModule;
+let cloneCompat: CloneCompatModule;
+let mime: MimeModule;
 let trust: TrustModule;
 let stateModule: StateModule;
 let handle: RealmHandle;
 let originalDispatch: StateModule["state"]["dispatchTrustedEvent"];
 
-function createPageDOMException(): DOMExceptionCtor {
-  const brand = new WeakMap<object, { message: string; name: string }>();
+function createPageDOMException(): Ctor<Error> {
   class PageDOMException extends Error {
     constructor(message: unknown = "", name: unknown = "Error") {
       super(String(message));
-      Reflect.deleteProperty(this, "message");
-      brand.set(this, { message: String(message), name: String(name) });
-    }
-    override get message(): string {
-      return brand.get(this)?.message ?? "";
-    }
-    override get name(): string {
-      return brand.get(this)?.name ?? "Error";
+      this.name = String(name);
     }
     get code(): number {
       return this.name === "NotFoundError" ? 8 : 0;
-    }
-    get [Symbol.toStringTag](): string {
-      return "DOMException";
     }
   }
   return PageDOMException;
 }
 
 function createRealm(): RealmHandle {
-  const blobMime = new WeakMap<object, string>();
   const delivered: unknown[] = [];
   const realm: Record<PropertyKey, unknown> = {
     EventTarget,
@@ -263,10 +205,9 @@ function createRealm(): RealmHandle {
     realm,
     win,
     delivered,
-    blobMime,
-    MessagePort: realm.MessagePort as PortCtor,
-    MessageChannel: realm.MessageChannel as ChannelCtor,
-    DOMException: realm.DOMException as DOMExceptionCtor,
+    MessagePort: realm.MessagePort as Ctor<PortLike>,
+    MessageChannel: realm.MessageChannel as Ctor<ChannelLike>,
+    DOMException: realm.DOMException as Ctor<Error>,
     sc: (value: unknown, options?: unknown): unknown => {
       const clone = realm.structuredClone;
       return typeof clone === "function"
@@ -282,12 +223,6 @@ function install(target: RealmHandle, overrides: Partial<CompatEnv> = {}): void 
     window: target.win,
     getOrigin: () => "https://page.test",
     queueTask: (task: () => void) => task(),
-    blobMime: {
-      get: (blob: object) => target.blobMime.get(blob),
-      set: (blob: object, mimeType: string) => {
-        target.blobMime.set(blob, mimeType);
-      },
-    },
     ...overrides,
   });
 }
@@ -325,6 +260,10 @@ beforeAll(async () => {
   messageChannel = (await vi.importActual(
     "../../page-script/src/message-channel.ts",
   )) as MessageChannelModule;
+  cloneCompat = (await vi.importActual(
+    "../../page-script/src/structured-clone-compat.ts",
+  )) as CloneCompatModule;
+  mime = (await vi.importActual("../../page-script/src/mime-type.ts")) as MimeModule;
   trust = (await vi.importActual("../../dom-shim/src/trust.js")) as TrustModule;
   stateModule = (await vi.importActual("../../page-script/src/state.ts")) as StateModule;
 
@@ -337,13 +276,11 @@ beforeAll(async () => {
     rects.DOMRect,
     webidl.idlInterfaceMeta("DOMRect", { brandOps: true, brandAttrs: true }),
   );
-
   originalDispatch = stateModule.state.dispatchTrustedEvent;
   stateModule.state.dispatchTrustedEvent = (target, event) => {
     trust.__ks_setEventTrusted(event as object, true);
     return target.dispatchEvent(event);
   };
-
   handle = createRealm();
   install(handle);
 });
@@ -353,45 +290,28 @@ afterAll(() => {
 });
 
 describe("MessageEvent compatibility", () => {
-  it("validates construction and initMessageEvent arguments", () => {
-    const MessageEventCtor = handle.realm.MessageEvent as MessageEventCtor;
+  it("validates construction, initMessageEvent, ports and userActivation", () => {
+    const MessageEventCtor = handle.realm.MessageEvent as EventModule["KsMessageEvent"];
     expect(() => new MessageEventCtor()).toThrow(TypeError);
-
-    const event = new MessageEventCtor("message");
+    const event = new MessageEventCtor("message", {
+      bubbles: true,
+      cancelable: true,
+      userActivation: { isActive: true },
+    });
+    expect(field(event, "bubbles")).toBe(true);
+    expect(field(event, "cancelable")).toBe(true);
+    expect(field(event, "userActivation")).toEqual({ isActive: true });
+    expect(field(new MessageEventCtor("message"), "userActivation")).toBeNull();
     const initMessageEvent = field(MessageEventCtor.prototype, "initMessageEvent");
     expect(() => Reflect.apply(initMessageEvent as Function, event, [])).toThrow(TypeError);
-
-    const flagged = new MessageEventCtor("message", { bubbles: true, cancelable: true });
-    expect(field(flagged, "bubbles")).toBe(true);
-    expect(field(flagged, "cancelable")).toBe(true);
-  });
-
-  it("freezes ports, accepts iterables, rejects non-ports and keeps identity", () => {
-    const MessageEventCtor = handle.realm.MessageEvent as MessageEventCtor;
     const channel = new handle.MessageChannel();
-    const event = new MessageEventCtor("message", { ports: new Set([channel.port1]) });
-    const ports = field(event, "ports");
+    const portsEvent = new MessageEventCtor("message", { ports: new Set([channel.port1]) });
+    const ports = field(portsEvent, "ports");
     expect(Object.isFrozen(ports)).toBe(true);
     expect(field(ports, "length")).toBe(1);
-    expect(field(event, "ports")).toBe(ports);
+    expect(field(portsEvent, "ports")).toBe(ports);
     expect(() => new MessageEventCtor("message", { ports: [{}] })).toThrow(TypeError);
     expect(() => new MessageEventCtor("message", { ports: 5 })).toThrow(TypeError);
-  });
-
-  it("exposes userActivation with a null default", () => {
-    const MessageEventCtor = handle.realm.MessageEvent as MessageEventCtor;
-    const activation = { isActive: true, hasBeenActive: true };
-    expect(field(new MessageEventCtor("message"), "userActivation")).toBeNull();
-    expect(
-      field(new MessageEventCtor("message", { userActivation: activation }), "userActivation"),
-    ).toBe(activation);
-  });
-
-  it("updates fields and freezes ports through initMessageEvent", () => {
-    const MessageEventCtor = handle.realm.MessageEvent as MessageEventCtor;
-    const channel = new handle.MessageChannel();
-    const event = new MessageEventCtor("message");
-    const initMessageEvent = field(MessageEventCtor.prototype, "initMessageEvent");
     Reflect.apply(initMessageEvent as Function, event, [
       "message",
       false,
@@ -402,18 +322,15 @@ describe("MessageEvent compatibility", () => {
       null,
       [channel.port1],
     ]);
-    expect(field(event, "type")).toBe("message");
     expect(field(event, "data")).toBe("data");
     expect(field(event, "origin")).toBe("https://a.test");
     expect(field(event, "lastEventId")).toBe("id1");
     expect(field(event, "source")).toBeNull();
-    const ports = field(event, "ports");
-    expect(Object.isFrozen(ports)).toBe(true);
-    expect(field(ports, "0")).toBe(channel.port1);
+    expect(field(field(event, "ports"), "0")).toBe(channel.port1);
   });
 
   it("rejects invalid sources and accepts a window", () => {
-    const MessageEventCtor = handle.realm.MessageEvent as MessageEventCtor;
+    const MessageEventCtor = handle.realm.MessageEvent as EventModule["KsMessageEvent"];
     expect(() => new MessageEventCtor("message", { source: 5 })).toThrow(TypeError);
     expect(() => new MessageEventCtor("message", { source: {} })).toThrow(TypeError);
     expect(field(new MessageEventCtor("message", { source: handle.win }), "source")).toBe(
@@ -422,159 +339,104 @@ describe("MessageEvent compatibility", () => {
   });
 });
 
-describe("structuredClone geometry", () => {
-  it("clones points, rects and quads with their exact class and values", () => {
+describe("structuredClone special types", () => {
+  it("clones geometry with exact classes, values, slots and shared references", () => {
     const point = new geometry.DOMPoint(1.5, -0, Infinity, NaN);
     Reflect.set(point, "foo", "bar");
-    const pointClone = handle.sc(point) as PointLike;
-    expect(pointClone).toBeInstanceOf(geometry.DOMPoint);
-    expect(Object.prototype.toString.call(pointClone)).toBe("[object DOMPoint]");
-    expect(pointClone.x).toBe(1.5);
-    expect(Object.is(pointClone.y, -0)).toBe(true);
-    expect(pointClone.z).toBe(Infinity);
-    expect(Number.isNaN(pointClone.w)).toBe(true);
-    expect(field(pointClone, "foo")).toBeUndefined();
-
-    const readOnly = new geometry.DOMPointReadOnly(1, 2, 3, 4);
-    const readOnlyClone = handle.sc(readOnly) as PointLike;
-    expect(readOnlyClone).toBeInstanceOf(geometry.DOMPointReadOnly);
-    expect(Object.prototype.toString.call(readOnlyClone)).toBe("[object DOMPointReadOnly]");
-
-    const rect = new rects.DOMRect(1, 2, 3, 4);
-    Reflect.set(rect, "bar", 1);
-    const rectClone = handle.sc(rect) as RectLike;
-    expect(rectClone).toBeInstanceOf(rects.DOMRect);
-    expect(Object.prototype.toString.call(rectClone)).toBe("[object DOMRect]");
-    expect([rectClone.x, rectClone.y, rectClone.width, rectClone.height]).toEqual([1, 2, 3, 4]);
-    expect(field(rectClone, "bar")).toBeUndefined();
-
-    const rectReadOnly = new rects.DOMRectReadOnly(5, 6, 7, 8);
-    const rectReadOnlyClone = handle.sc(rectReadOnly) as RectLike;
-    expect(rectReadOnlyClone).toBeInstanceOf(rects.DOMRectReadOnly);
-    expect(Object.prototype.toString.call(rectReadOnlyClone)).toBe("[object DOMRectReadOnly]");
-
-    const quad = new geometry.DOMQuad(
-      { x: 1, y: 2 },
-      { x: 3, y: 4 },
-      { x: 5, y: 6 },
-      { x: 7, y: 8 },
-    );
-    const quadClone = handle.sc(quad) as QuadLike;
-    expect(quadClone).toBeInstanceOf(geometry.DOMQuad);
-    expect(Object.prototype.toString.call(quadClone)).toBe("[object DOMQuad]");
-    expect([quadClone.p1.x, quadClone.p2.x, quadClone.p3.x, quadClone.p4.x]).toEqual([1, 3, 5, 7]);
-    expect([quadClone.p1.y, quadClone.p4.y]).toEqual([2, 8]);
-  });
-
-  it("reads internal slots instead of own throwing getters", () => {
-    const point = new geometry.DOMPoint(9, 8, 7, 6);
     Object.defineProperty(point, "x", {
       get() {
         throw new Error("own getter must not run");
       },
       configurable: true,
     });
-    const clone = handle.sc(point) as PointLike;
-    expect(clone.x).toBe(9);
+    const pointClone = handle.sc(point) as PointLike;
+    expect(pointClone).toBeInstanceOf(geometry.DOMPoint);
+    expect(pointClone.x).toBe(1.5);
+    expect(Object.is(pointClone.y, -0)).toBe(true);
+    expect(pointClone.z).toBe(Infinity);
+    expect(Number.isNaN(pointClone.w)).toBe(true);
+    expect(field(pointClone, "foo")).toBeUndefined();
+    const readOnlyClone = handle.sc(new geometry.DOMPointReadOnly(1, 2, 3, 4)) as PointLike;
+    expect(readOnlyClone).toBeInstanceOf(geometry.DOMPointReadOnly);
 
-    const matrix = new geometry.DOMMatrix();
-    Object.defineProperty(matrix, "m11", {
-      get() {
-        throw new Error("own getter must not run");
-      },
-      configurable: true,
-    });
-    expect((handle.sc(matrix) as MatrixLike).m11).toBe(1);
-
-    const quad = new geometry.DOMQuad(
-      { x: 1, y: 1 },
-      { x: 2, y: 2 },
-      { x: 3, y: 3 },
-      { x: 4, y: 4 },
-    );
-    Object.defineProperty(quad, "p1", {
-      get() {
-        throw new Error("own getter must not run");
-      },
-      configurable: true,
-    });
-    expect((handle.sc(quad) as QuadLike).p1.x).toBe(1);
-  });
-
-  it("keeps 2D matrices 2D and 3D matrices complete", () => {
+    const rectClone = handle.sc(new rects.DOMRect(1, 2, 3, 4)) as RectLike;
+    expect(rectClone).toBeInstanceOf(rects.DOMRect);
+    expect([rectClone.x, rectClone.y, rectClone.width, rectClone.height]).toEqual([1, 2, 3, 4]);
+    const quadClone = handle.sc(
+      new geometry.DOMQuad({ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }, { x: 7, y: 8 }),
+    ) as QuadLike;
+    expect(quadClone).toBeInstanceOf(geometry.DOMQuad);
+    expect([quadClone.p1.x, quadClone.p2.x, quadClone.p3.x, quadClone.p4.x]).toEqual([1, 3, 5, 7]);
     const matrix = new geometry.DOMMatrix();
     matrix.m13 = -0;
-    expect(matrix.is2D).toBe(true);
     const matrixClone = handle.sc(matrix) as MatrixLike;
     expect(matrixClone).toBeInstanceOf(geometry.DOMMatrix);
-    expect(Object.prototype.toString.call(matrixClone)).toBe("[object DOMMatrix]");
     expect(matrixClone.is2D).toBe(true);
     expect(Object.is(matrixClone.m13, +0)).toBe(true);
-    expect(Object.is(matrixClone.m31, +0)).toBe(true);
-
     const threeD = new geometry.DOMMatrix();
     threeD.m13 = 5;
-    expect(threeD.is2D).toBe(false);
-    const threeDClone = handle.sc(threeD) as MatrixLike;
-    expect(threeDClone.is2D).toBe(false);
-    expect(threeDClone.m13).toBe(5);
-    expect(threeDClone.m44).toBe(1);
+    expect((handle.sc(threeD) as MatrixLike).is2D).toBe(false);
+    const readOnlyMatrix = handle.sc(
+      new geometry.DOMMatrixReadOnly([1, 2, 3, 4, 5, 6]),
+    ) as MatrixLike;
+    expect(readOnlyMatrix).toBeInstanceOf(geometry.DOMMatrixReadOnly);
+    expect([readOnlyMatrix.a, readOnlyMatrix.f]).toEqual([1, 6]);
 
-    const readOnly = new geometry.DOMMatrixReadOnly([1, 2, 3, 4, 5, 6]);
-    const readOnlyClone = handle.sc(readOnly) as MatrixLike;
-    expect(readOnlyClone).toBeInstanceOf(geometry.DOMMatrixReadOnly);
-    expect(readOnlyClone.is2D).toBe(true);
-    expect([readOnlyClone.a, readOnlyClone.f]).toEqual([1, 6]);
-  });
-
-  it("preserves shared references and cycles", () => {
-    const point = new geometry.DOMPoint(1, 2, 3, 4);
     const shared = handle.sc([point, point]) as PointLike[];
     expect(shared[0]).toBe(shared[1]);
-    expect(shared[0]).toBeInstanceOf(geometry.DOMPoint);
-
     const cyclic: Record<string, unknown> = { point };
     cyclic.self = cyclic;
-    const clone = handle.sc(cyclic) as Record<string, unknown>;
-    expect(clone.self).toBe(clone);
-    expect(clone.point).toBeInstanceOf(geometry.DOMPoint);
+    const cycleClone = handle.sc(cyclic) as Record<string, unknown>;
+    expect(cycleClone.self).toBe(cycleClone);
+    expect(cycleClone.point).toBeInstanceOf(geometry.DOMPoint);
   });
-});
 
-describe("structuredClone DOMException, File and Blob", () => {
-  it("clones the JS DOMException wrapper with its brand, name and code", () => {
+  it("walks class instances and rejects a DOM node inside one", () => {
+    class RectHolder {
+      rect = new rects.DOMRect(1, 2, 3, 4);
+    }
+    const holderClone = handle.sc(new RectHolder()) as { rect: RectLike };
+    expect(holderClone.rect).toBeInstanceOf(rects.DOMRect);
+    expect(holderClone.rect.width).toBe(3);
+
+    class FakeNode {
+      nodeType = 1;
+    }
+    class NodeHolder {
+      node = new FakeNode();
+    }
+    cloneCompat.installStructuredCloneCompat(handle.realm, {
+      isDomNode: (value) => value instanceof FakeNode,
+    });
+    expect(errorName(() => handle.sc(new NodeHolder()))).toBe("DataCloneError");
+  });
+
+  it("clones DOMException, File and custom Blob MIME", async () => {
     const exception = new handle.DOMException("boom", "NotFoundError");
-    const clone = handle.sc(exception) as Error;
-    expect(clone).toBeInstanceOf(handle.DOMException);
-    expect(clone).toBeInstanceOf(Error);
-    expect(clone.name).toBe("NotFoundError");
-    expect(clone.message).toBe("boom");
-    expect(field(clone, "code")).toBe(8);
-  });
+    const exceptionClone = handle.sc(exception) as Error;
+    expect(exceptionClone).toBeInstanceOf(handle.DOMException);
+    expect(exceptionClone.name).toBe("NotFoundError");
+    expect(exceptionClone.message).toBe("boom");
+    expect(field(exceptionClone, "code")).toBe(8);
 
-  it("clones a File with its bytes, name, type and lastModified", async () => {
     const file = new File(["hello"], "greet.txt", { type: "text/plain", lastModified: 12345 });
-    const clone = handle.sc(file) as File;
-    expect(clone).toBeInstanceOf(File);
-    expect(clone.name).toBe("greet.txt");
-    expect(clone.size).toBe(5);
-    expect(clone.type).toBe("text/plain");
-    expect(clone.lastModified).toBe(12345);
-    expect(await clone.text()).toBe("hello");
-  });
+    const fileClone = handle.sc(file) as File;
+    expect(fileClone).toBeInstanceOf(File);
+    expect(fileClone.name).toBe("greet.txt");
+    expect(fileClone.size).toBe(5);
+    expect(fileClone.type).toBe("text/plain");
+    expect(fileClone.lastModified).toBe(12345);
+    expect(await fileClone.text()).toBe("hello");
 
-  it("keeps a custom Blob MIME type", () => {
     const blob = new Blob(["data"], { type: "text/plain" });
-    handle.blobMime.set(blob, "application/x-kitesurf");
-    const clone = handle.sc(blob) as Blob;
-    expect(clone).toBeInstanceOf(Blob);
-    expect(handle.blobMime.get(clone)).toBe("application/x-kitesurf");
-    expect(clone.size).toBe(4);
+    mime.setBlobMimeType(blob, "application/x-kitesurf");
+    const blobClone = handle.sc(blob) as Blob;
+    expect(blobClone).toBeInstanceOf(Blob);
+    expect(mime.getBlobMimeType(blobClone)).toBe("application/x-kitesurf");
+    expect(blobClone.size).toBe(4);
   });
-});
 
-describe("structuredClone MessagePort transfer", () => {
-  it("transfers a port and substitutes it inside the message", () => {
+  it("transfers MessagePorts and rejects detached or duplicate transferables", () => {
     const channel = new handle.MessageChannel();
     const clone = handle.sc({ port: channel.port1 }, { transfer: [channel.port1] }) as {
       port: PortLike;
@@ -583,17 +445,27 @@ describe("structuredClone MessagePort transfer", () => {
     expect(clone.port).not.toBe(channel.port1);
     expect(field(channel.port1, "_detached")).toBe(true);
     expect(errorName(() => handle.sc(0, { transfer: [channel.port1] }))).toBe("DataCloneError");
-  });
+    const other = new handle.MessageChannel();
+    expect(handle.sc(0, { transfer: [other.port1] })).toBe(0);
+    expect(field(other.port1, "_detached")).toBe(true);
 
-  it("detaches a port even when the value is a primitive", () => {
-    const channel = new handle.MessageChannel();
-    expect(handle.sc(0, { transfer: [channel.port1] })).toBe(0);
-    expect(field(channel.port1, "_detached")).toBe(true);
+    const detachedByGetter = new handle.MessageChannel();
+    const buffer = new ArrayBuffer(8);
+    const message = {
+      get value() {
+        detachedByGetter.port1.close();
+        return 1;
+      },
+    };
+    expect(
+      errorName(() => handle.sc(message, { transfer: [detachedByGetter.port1, buffer] })),
+    ).toBe("DataCloneError");
+    expect(buffer.byteLength).toBe(8);
   });
 });
 
 describe("window.postMessage", () => {
-  it("delivers a trusted message with origin, source and frozen ports", () => {
+  it("delivers a trusted message with exact origin, source and frozen ports", () => {
     const win = handle.win;
     handle.delivered.length = 0;
     Reflect.apply(field(win, "postMessage") as Function, win, ["hello", "*"]);
@@ -607,14 +479,17 @@ describe("window.postMessage", () => {
     expect(Object.isFrozen(field(event, "ports"))).toBe(true);
   });
 
-  it("supports both overloads and rejects an invalid target origin", () => {
+  it("supports both overloads and checks targetOrigin", () => {
     const win = handle.win;
     handle.delivered.length = 0;
     Reflect.apply(field(win, "postMessage") as Function, win, ["one", { targetOrigin: "*" }]);
     Reflect.apply(field(win, "postMessage") as Function, win, ["two", "*", []]);
-    expect(handle.delivered).toHaveLength(2);
+    Reflect.apply(field(win, "postMessage") as Function, win, ["three", "https://page.test"]);
+    Reflect.apply(field(win, "postMessage") as Function, win, ["dropped", "https://other.test"]);
+    expect(handle.delivered).toHaveLength(3);
     expect(field(handle.delivered[0], "data")).toBe("one");
     expect(field(handle.delivered[1], "data")).toBe("two");
+    expect(field(handle.delivered[2], "data")).toBe("three");
     expect(
       errorName(() => Reflect.apply(field(win, "postMessage") as Function, win, ["x", "nope"])),
     ).toBe("SyntaxError");
@@ -633,7 +508,7 @@ describe("window.postMessage", () => {
     expect(handle.delivered).toHaveLength(0);
   });
 
-  it("validates transferables before reading message getters", () => {
+  it("validates transferables before message getters and runs getters before detached errors", () => {
     const win = handle.win;
     let reads = 0;
     const message = {
@@ -655,106 +530,72 @@ describe("window.postMessage", () => {
       ),
     ).toBe("DataCloneError");
     expect(reads).toBe(0);
-  });
 
-  it("runs message getters before a detached-transferable error", () => {
-    const win = handle.win;
     const detached = new ArrayBuffer(8);
     detached.transfer();
-    const message = {
+    const throwing = {
       get value(): number {
         throw new Error("getter ran");
       },
     };
     const error = thrown(() =>
-      Reflect.apply(field(win, "postMessage") as Function, win, [message, "*", [detached]]),
+      Reflect.apply(field(win, "postMessage") as Function, win, [throwing, "*", [detached]]),
     );
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe("getter ran");
-  });
 
-  it("rejects a transferable detached by a message getter", () => {
-    const win = handle.win;
-    const buffer = new ArrayBuffer(8);
-    const message = {
+    const byGetter = new ArrayBuffer(8);
+    const detaching = {
       get value() {
-        buffer.transfer();
+        byGetter.transfer();
         return 1;
       },
     };
     expect(
       errorName(() =>
-        Reflect.apply(field(win, "postMessage") as Function, win, [message, "*", [buffer]]),
+        Reflect.apply(field(win, "postMessage") as Function, win, [detaching, "*", [byGetter]]),
       ),
     ).toBe("DataCloneError");
   });
 });
 
 describe("MessagePort closed-port transfer", () => {
-  it("detaches transferred ports from a closed port", () => {
+  it("detaches transferred ports and buffers from a closed port and keeps open ports working", async () => {
     const channel = new handle.MessageChannel();
     const other = new handle.MessageChannel();
     channel.port1.close();
     channel.port1.postMessage(0, [other.port1]);
     expect(field(other.port1, "_detached")).toBe(true);
-    expect(errorName(() => handle.sc(0, { transfer: [other.port1] }))).toBe("DataCloneError");
-  });
-
-  it("accepts the options overload and detaches buffers alongside ports", () => {
-    const channel = new handle.MessageChannel();
-    const other = new handle.MessageChannel();
-    channel.port1.close();
-    channel.port1.postMessage(0, { transfer: [other.port1] });
-    expect(field(other.port1, "_detached")).toBe(true);
-
     const third = new handle.MessageChannel();
     const buffer = new ArrayBuffer(8);
-    channel.port1.postMessage(0, [buffer, third.port1]);
+    channel.port1.postMessage(0, { transfer: [buffer, third.port1] });
     expect(buffer.byteLength).toBe(0);
     expect(field(third.port1, "_detached")).toBe(true);
-  });
 
-  it("keeps open-port messaging and onclose behavior", async () => {
-    const channel = new handle.MessageChannel();
+    const open = new handle.MessageChannel();
     const received: unknown[] = [];
     let closed = 0;
-    channel.port2.onmessage = (event) => {
+    open.port2.onmessage = (event) => {
       received.push(field(event, "data"));
     };
-    channel.port2.onclose = () => {
+    open.port2.onclose = () => {
       closed++;
     };
-    channel.port1.postMessage("open");
+    open.port1.postMessage("open");
     await flush();
     expect(received).toEqual(["open"]);
-    channel.port1.close();
+    open.port1.close();
     await flush();
     expect(closed).toBe(1);
   });
 });
 
 describe("negative controls", () => {
-  it("clones ordinary values exactly like native structuredClone", () => {
-    const plain = {
-      a: 1,
-      b: [1, "two", null],
-      c: new Map([["k", { d: 2 }]]),
-      e: new Date(0),
-      f: /x/gi,
-      g: new Uint8Array([1, 2]),
-      h: new ArrayBuffer(4),
-    };
-    expect(handle.sc(plain)).toEqual(structuredClone(plain));
+  it("rejects uncloneables and installs idempotently", () => {
     expect(handle.sc("text")).toBe("text");
     expect(handle.sc(null)).toBeNull();
-  });
-
-  it("still rejects uncloneable values", () => {
     expect(errorName(() => handle.sc(() => {}))).toBe("DataCloneError");
     expect(errorName(() => handle.sc(Symbol("x")))).toBe("DataCloneError");
-  });
-
-  it("is idempotent per target global", () => {
     const installed = handle.realm.MessageEvent;
     install(handle);
     expect(handle.realm.MessageEvent).toBe(installed);

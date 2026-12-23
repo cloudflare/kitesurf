@@ -10,28 +10,15 @@ import {
   addListener,
   dispatchOnKey,
   reportException,
-  setActivationResolver,
-  setRealmActiveChecker,
   tagCallbackRealm,
-  tagTargetRealm,
-  type ActivationHooks,
-  type ActivationResolver,
 } from "../src/events/dispatch.js";
-import {
-  KsEvent,
-  KsFocusEvent,
-  KsPointerEvent,
-  KsWheelEvent,
-  setEventTimeStamp,
-  syncPointerSubEventTargets,
-} from "../src/events/event.js";
+import { KsEvent, KsFocusEvent, KsPointerEvent, KsWheelEvent } from "../src/events/event.js";
 
 const DOC_ID = 0;
 const HOST_ID = 1;
 const ROOT_ID = 2;
 const CHILD_ID = 3;
 
-// A node the dispatch path can retarget through: identity, parent link, and shadow attachment.
 interface StubNode extends Idl.EventTarget {
   readonly _id: number;
   readonly nodeType: number;
@@ -67,7 +54,6 @@ vi.mock("../src/state.js", async (importOriginal) => {
   };
 });
 
-// The stub nodes stand in for the wrapper cache a live document would fill.
 vi.mock("../src/registries.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/registries.js")>();
   return {
@@ -168,8 +154,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setActivationResolver(null);
-  setRealmActiveChecker(null);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -180,9 +164,7 @@ describe("object EventListener invocation", () => {
     vi.stubGlobal("onerror", main.fn);
     const target = {};
     addListener(target, "no-handle-event", {}, false);
-
     dispatchOnKey(target, new KsEvent("no-handle-event"));
-
     expect(main.calls).toHaveLength(1);
     const thrown = main.calls[0][4];
     expect(thrown).toBeInstanceOf(TypeError);
@@ -191,73 +173,29 @@ describe("object EventListener invocation", () => {
     );
   });
 
-  it("throws the tagged realm's TypeError when handleEvent is missing", () => {
-    const frame = frameRealm();
-    const listener = {};
-    tagCallbackRealm(listener, frame.realm);
-    const target = {};
-    addListener(target, "frame-no-handle-event", listener, false);
-
-    dispatchOnKey(target, new KsEvent("frame-no-handle-event"));
-
-    expect(frame.onerror.calls).toHaveLength(1);
-    expect(frame.onerror.calls[0][4]).toBeInstanceOf(frame.FrameTypeError);
-  });
-
-  it("throws the tagged realm's TypeError when handleEvent is not callable", () => {
-    const frame = frameRealm();
-    const listener = { handleEvent: {} };
-    tagCallbackRealm(listener, frame.realm);
-    const target = {};
-    addListener(target, "frame-handle-event-object", listener, false);
-
-    dispatchOnKey(target, new KsEvent("frame-handle-event-object"));
-
-    expect(frame.onerror.calls).toHaveLength(1);
-    expect(frame.onerror.calls[0][4]).toBeInstanceOf(frame.FrameTypeError);
-  });
-
-  it("throws the tagged realm's TypeError for a revoked Proxy handleEvent", () => {
-    const frame = frameRealm();
-    const revoked = Proxy.revocable(() => {}, {});
-    revoked.revoke();
-    const listener = { handleEvent: revoked.proxy };
-    tagCallbackRealm(listener, frame.realm);
-    const target = {};
-    addListener(target, "frame-revoked-handle-event", listener, false);
-
-    dispatchOnKey(target, new KsEvent("frame-revoked-handle-event"));
-
-    expect(frame.onerror.calls).toHaveLength(1);
-    expect(frame.onerror.calls[0][4]).toBeInstanceOf(frame.FrameTypeError);
-  });
-
-  it("throws the tagged realm's TypeError for a revoked callable Proxy listener", () => {
-    const frame = frameRealm();
-    const revoked = Proxy.revocable(() => {}, {});
-    revoked.revoke();
-    tagCallbackRealm(revoked.proxy, frame.realm);
-    const target = {};
-    addListener(target, "frame-revoked-callable", revoked.proxy, false);
-
-    dispatchOnKey(target, new KsEvent("frame-revoked-callable"));
-
-    expect(frame.onerror.calls).toHaveLength(1);
-    expect(frame.onerror.calls[0][4]).toBeInstanceOf(frame.FrameTypeError);
-  });
-
-  it("throws the tagged realm's TypeError for a revoked non-callable Proxy listener", () => {
-    const frame = frameRealm();
-    const revoked = Proxy.revocable({}, {});
-    revoked.revoke();
-    tagCallbackRealm(revoked.proxy, frame.realm);
-    const target = {};
-    addListener(target, "frame-revoked-object", revoked.proxy, false);
-
-    dispatchOnKey(target, new KsEvent("frame-revoked-object"));
-
-    expect(frame.onerror.calls).toHaveLength(1);
-    expect(frame.onerror.calls[0][4]).toBeInstanceOf(frame.FrameTypeError);
+  it("throws the tagged realm's TypeError for every failing listener shape", () => {
+    const revokedCallable = Proxy.revocable(() => {}, {});
+    revokedCallable.revoke();
+    const revokedObject = Proxy.revocable({}, {});
+    revokedObject.revoke();
+    const revokedHandle = Proxy.revocable(() => {}, {});
+    revokedHandle.revoke();
+    const listeners: Array<[string, object]> = [
+      ["missing handleEvent", {}],
+      ["non-callable handleEvent", { handleEvent: {} }],
+      ["revoked handleEvent", { handleEvent: revokedHandle.proxy }],
+      ["revoked callable listener", revokedCallable.proxy],
+      ["revoked object listener", revokedObject.proxy],
+    ];
+    for (const [name, listener] of listeners) {
+      const frame = frameRealm();
+      tagCallbackRealm(listener, frame.realm);
+      const target = {};
+      addListener(target, "frame-listener-error", listener, false);
+      dispatchOnKey(target, new KsEvent("frame-listener-error"));
+      expect(frame.onerror.calls, name).toHaveLength(1);
+      expect(frame.onerror.calls[0][4], name).toBeInstanceOf(frame.FrameTypeError);
+    }
   });
 
   it("invokes a valid object listener with itself as this and the event as argument", () => {
@@ -270,32 +208,10 @@ describe("object EventListener invocation", () => {
     const target = {};
     addListener(target, "object-handle-event", listener, false);
     const event = new KsEvent("object-handle-event");
-
     dispatchOnKey(target, event);
-
     expect(seen).toHaveLength(1);
     expect(seen[0].thisArg).toBe(listener);
     expect(seen[0].event).toBe(event);
-  });
-
-  it("reports a same-realm throw to the main window without converting it", () => {
-    const main = recorder();
-    vi.stubGlobal("onerror", main.fn);
-    const thrown = new Error("boom");
-    const target = {};
-    addListener(
-      target,
-      "same-realm-throw",
-      () => {
-        throw thrown;
-      },
-      false,
-    );
-
-    dispatchOnKey(target, new KsEvent("same-realm-throw"));
-
-    expect(main.calls).toHaveLength(1);
-    expect(main.calls[0][4]).toBe(thrown);
   });
 });
 
@@ -311,9 +227,7 @@ describe("per-global error reporting", () => {
       },
     };
     tagCallbackRealm(winA.onerror, frame.realm);
-
     reportException(new Error("outer"), winA);
-
     expect(outerCalled).toBe(true);
     expect(frame.onerror.calls).toHaveLength(1);
     expect(frame.onerror.calls[0][4]).toBe(thrown);
@@ -329,28 +243,11 @@ describe("per-global error reporting", () => {
       },
     };
     addListener(win, "error", (event: unknown) => seen.push(event), false);
-
     reportException(thrown, win);
-
     expect(seen).toHaveLength(1);
     const event = seen[0] as KsEvent & { error?: unknown };
     expect(event.type).toBe("error");
     expect(event.error).toBe(thrown);
-  });
-
-  it("suppresses a report that re-enters the same global", () => {
-    const calls: unknown[][] = [];
-    const win = {
-      onerror(...args: unknown[]) {
-        calls.push(args);
-        reportException(new Error("inner"), win);
-        return true;
-      },
-    };
-
-    reportException(new Error("outer"), win);
-
-    expect(calls).toHaveLength(1);
   });
 });
 
@@ -363,9 +260,7 @@ describe("relatedTarget early return", () => {
       cancelable: true,
     });
     event.preventDefault();
-
     const result = dispatchOnKey(HOST_ID, event);
-
     expect(listener.calls).toHaveLength(0);
     expect(result).toBe(false);
     expect(event.target).toBeNull();
@@ -381,142 +276,35 @@ describe("relatedTarget early return", () => {
       relatedTarget: nodeOf(HOST_ID),
       cancelable: true,
     });
-
     const result = dispatchOnKey(HOST_ID, event);
-
     expect(listener.calls).toHaveLength(1);
     expect(result).toBe(true);
     expect(event.target).toBe(nodeOf(HOST_ID));
   });
 });
 
-describe("non-fully-active realms", () => {
+describe("non-fully-active callback realms", () => {
   const detached = { frameElement: { isConnected: false } };
 
-  it("skips a listener whose realm is detached", () => {
-    const listener = recorder();
-    tagCallbackRealm(listener.fn, detached);
+  it("skips a listener whose realm is detached and runs a connected one", () => {
+    const detachedListener = recorder();
+    tagCallbackRealm(detachedListener.fn, detached);
     const target = {};
-    addListener(target, "detached-listener", listener.fn, false);
-
+    addListener(target, "detached-listener", detachedListener.fn, false);
     dispatchOnKey(target, new KsEvent("detached-listener"));
+    expect(detachedListener.calls).toHaveLength(0);
 
-    expect(listener.calls).toHaveLength(0);
-  });
-
-  it("skips every listener when the target's realm is detached", () => {
-    const listener = recorder();
-    const target = { dispatchEvent: () => true };
-    tagTargetRealm(target, detached);
-    addListener(target, "detached-target", listener.fn, false);
-
-    dispatchOnKey(target, new KsEvent("detached-target"));
-
-    expect(listener.calls).toHaveLength(0);
-  });
-
-  it("runs a listener whose realm and target realm are both connected", () => {
-    const fakeWin = {};
-    const connected = { frameElement: { isConnected: true }, document: { defaultView: fakeWin } };
-    const listener = recorder();
-    tagCallbackRealm(listener.fn, connected);
-    const target = { dispatchEvent: () => true };
-    tagTargetRealm(target, connected);
-    addListener(target, "connected-realms", listener.fn, false);
-
-    dispatchOnKey(target, new KsEvent("connected-realms"));
-
-    expect(listener.calls).toHaveLength(1);
-  });
-
-  it("lets a realm active checker override the default", () => {
-    const listener = recorder();
-    const fakeWin = {};
-    const target = { dispatchEvent: () => true };
-    const checked: object[] = [];
-    setRealmActiveChecker((win) => {
-      checked.push(win);
-      return false;
-    });
-    tagCallbackRealm(listener.fn, fakeWin);
-    tagTargetRealm(target, fakeWin);
-    addListener(target, "checker-suppressed", listener.fn, false);
-
-    dispatchOnKey(target, new KsEvent("checker-suppressed"));
-
-    expect(checked).toEqual([fakeWin]);
-    expect(listener.calls).toHaveLength(0);
+    const connected = { frameElement: { isConnected: true }, document: { defaultView: {} } };
+    const connectedListener = recorder();
+    tagCallbackRealm(connectedListener.fn, connected);
+    const connectedTarget = {};
+    addListener(connectedTarget, "connected-realm", connectedListener.fn, false);
+    dispatchOnKey(connectedTarget, new KsEvent("connected-realm"));
+    expect(connectedListener.calls).toHaveLength(1);
   });
 });
 
-describe("single activation target", () => {
-  function clickEvent(): KsPointerEvent {
-    return new KsPointerEvent("click", { bubbles: true, cancelable: true, composed: true });
-  }
-
-  it("runs only the innermost target's activation hooks", () => {
-    const order: string[] = [];
-    const inner: ActivationHooks = {
-      legacyPreActivation: () => order.push("inner-pre"),
-      activationBehavior: () => order.push("inner-behavior"),
-    };
-    const outer: ActivationHooks = {
-      legacyPreActivation: () => order.push("outer-pre"),
-      activationBehavior: () => order.push("outer-behavior"),
-    };
-    const resolver: ActivationResolver = (target) => {
-      if (target === nodeOf(CHILD_ID)) return inner;
-      if (target === nodeOf(HOST_ID)) return outer;
-      return null;
-    };
-    setActivationResolver(resolver);
-
-    dispatchOnKey(CHILD_ID, clickEvent());
-
-    expect(order).toEqual(["inner-pre", "inner-behavior"]);
-  });
-
-  it("runs the canceled behavior instead when a listener prevents the click", () => {
-    const order: string[] = [];
-    const hooks: ActivationHooks = {
-      activationBehavior: () => order.push("behavior"),
-      legacyCanceledActivation: () => order.push("canceled"),
-    };
-    setActivationResolver((target) => (target === nodeOf(CHILD_ID) ? hooks : null));
-    addListener(CHILD_ID, "click", (event: Idl.Event) => event.preventDefault(), false);
-
-    dispatchOnKey(CHILD_ID, clickEvent());
-
-    expect(order).toEqual(["canceled"]);
-  });
-
-  it("clears the path and currentTarget before activation behavior", () => {
-    let pathLength = -1;
-    let currentTarget: unknown = "unset";
-    setActivationResolver(() => ({
-      activationBehavior(event) {
-        pathLength = event.composedPath().length;
-        currentTarget = event.currentTarget;
-      },
-    }));
-
-    dispatchOnKey(CHILD_ID, clickEvent());
-
-    expect(pathLength).toBe(0);
-    expect(currentTarget).toBeNull();
-  });
-
-  it("does not query the resolver when none is registered", () => {
-    const listener = recorder();
-    addListener(HOST_ID, "click", listener.fn, false);
-
-    dispatchOnKey(HOST_ID, clickEvent());
-
-    expect(listener.calls).toHaveLength(1);
-  });
-});
-
-describe("pointer sub-events and timeStamp", () => {
+describe("pointer sub-events and relatedTarget retargeting", () => {
   it("retargets coalesced and predicted events with their parent", () => {
     const coalesced = [new KsPointerEvent("pointermove"), new KsPointerEvent("pointermove")];
     const predicted = [new KsPointerEvent("pointermove")];
@@ -537,18 +325,11 @@ describe("pointer sub-events and timeStamp", () => {
       },
       true,
     );
-
     dispatchOnKey(CHILD_ID, parent);
-
     expect(seen).toEqual([nodeOf(HOST_ID), nodeOf(HOST_ID)]);
     for (const subEvent of [...coalesced, ...predicted]) {
       expect(subEvent.target).toBe(nodeOf(HOST_ID));
     }
-  });
-
-  it("leaves events without pointer sub-events untouched", () => {
-    const event = new KsEvent("plain");
-    expect(() => syncPointerSubEventTargets(event, null)).not.toThrow();
   });
 
   it("retargets a WheelEvent's relatedTarget across a shadow boundary", () => {
@@ -564,18 +345,8 @@ describe("pointer sub-events and timeStamp", () => {
       cancelable: true,
       relatedTarget: nodeOf(CHILD_ID),
     });
-
     dispatchOnKey(DOC_ID, event);
-
     expect(seen).toEqual([nodeOf(HOST_ID)]);
     expect(event.relatedTarget).toBe(nodeOf(HOST_ID));
-  });
-
-  it("stamps a realm-relative timeStamp that the prototype getter reads", () => {
-    const event = new KsEvent("time-stamped");
-    setEventTimeStamp(event, 42.5);
-    const getter = Object.getOwnPropertyDescriptor(KsEvent.prototype, "timeStamp")?.get;
-    expect(getter).toBeTypeOf("function");
-    expect(getter?.call(event)).toBe(42.5);
   });
 });

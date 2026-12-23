@@ -17,162 +17,71 @@ const FRAME_MS = 16;
 
 const MAX_FORCED_BACKOFF_MS = 250;
 
-// V2 visibility bounds: a fixed ancestor walk and a fixed candidate set keep every check
-// O(depth + k) and independent of the document size.
 const MAX_VISIBILITY_ANCESTOR_HOPS = 256;
-const MAX_INK_OUTSET_CANDIDATES = 128;
-// A Gaussian blur's visible ink reaches about three standard deviations past the element's box.
-const BLUR_OUTSET_FACTOR = 3;
-const TRANSFORM_EPSILON = 1e-4;
 const ANIMATING_POLL_RESOLVE_EVERY = 2;
 const OCCLUSION_SAMPLE_INSET_MAX_PX = 1;
 
 type Margin = { value: number; percent: boolean };
 
-// Structural views of the DOM-shim values this module reads. Keeping them narrow lets the
-// observer run against the shim and against test doubles without an `any` escape hatch.
-interface ObserverTargetLike {
-  nodeType: number;
-  _id?: number;
-  localName?: string;
-  getAttribute?: (name: string) => string | null;
-  ownerDocument?: {
-    defaultView?: unknown;
-    body?: ObserverTargetLike | null;
-    documentElement?: ObserverTargetLike | null;
-  } | null;
-  parentElement?: ObserverTargetLike | null;
-  parentNode?: (ObserverTargetLike & { host?: ObserverTargetLike | null }) | null;
-  children?: ArrayLike<ObserverTargetLike>;
-  isConnected?: boolean;
-  contains?: (other: unknown) => boolean;
-  getBoundingClientRect?: () => Partial<Rect> | null;
-  style?: Record<string, unknown>;
-}
-
-interface ComputedStyleLike {
-  getPropertyValue?: (prop: string) => string;
-  [prop: string]: unknown;
-}
-
-interface ObserverWindowLike {
-  innerWidth?: number;
-  innerHeight?: number;
-  scrollX?: number;
-  scrollY?: number;
-  addEventListener?: (type: string, listener: () => void) => void;
-  dispatchEvent?: (event: unknown) => boolean;
-  getComputedStyle?: (element: ObserverTargetLike) => ComputedStyleLike | null;
-}
-
-interface DomGeometryHandle {
-  intersectionGeometry?: (
-    targetId: number,
-    rootId: number,
-    rootMargin: Float32Array,
-    scrollMargin: Float32Array,
-    scrollX: number,
-    scrollY: number,
-    resolve: boolean,
-  ) => string;
-  layoutClean?: () => boolean;
-  isAnimating?: () => boolean;
-  elementsFromPoint?: (x: number, y: number) => ArrayLike<number>;
-  computedStyleValue?: (id: number, name: string) => string | undefined;
-  parentId?: (id: number) => number;
-  shadowHostId?: (id: number) => number;
-}
-
-interface EntryData {
+type EntryData = {
   time: number;
-  target: ObserverTargetLike;
+  target: any;
   rootBounds: Rect | null;
   boundingClientRect: Rect;
   intersectionRect: Rect;
   isIntersecting: boolean;
   isVisible: boolean;
   intersectionRatio: number;
-}
+};
 
-interface IntersectionGeometry {
+type IntersectionGeometry = {
   target: Rect;
   rootBounds: Rect | null;
   intersectionRect: Rect;
   isIntersecting: boolean;
   intersectionRatio: number;
   isVisible?: boolean;
-}
+};
 
-interface ObserverEntry {
-  readonly time: number;
-  readonly target: ObserverTargetLike;
-  readonly rootBounds: Rect | null;
-  readonly boundingClientRect: Rect;
-  readonly intersectionRect: Rect;
-  readonly isIntersecting: boolean;
-  readonly isVisible: boolean;
-  readonly intersectionRatio: number;
-}
-
-// `entry` is the latest observed state; `lastNotifiedTime` is when the last queued entry was
-// produced. Separating them keeps the v2 delay window measured from the last notification.
-interface TargetRecord {
-  readonly entry: EntryData;
-  readonly lastNotifiedTime: number;
-}
-
+type TargetRecord = { entry: EntryData; lastNotifiedTime: number };
 type ObserverRecord = TargetRecord | null | undefined;
 
-interface IntersectionObserverInitLike {
-  root?: unknown;
-  rootMargin?: unknown;
-  scrollMargin?: unknown;
-  threshold?: unknown;
-  delay?: unknown;
-  trackVisibility?: unknown;
-}
+type VisibilityElement = {
+  _id?: number;
+  parentElement?: VisibilityElement | null;
+  parentNode?: { host?: VisibilityElement | null } | null;
+};
 
-interface IntersectionObserverEntryInitLike {
-  time: number;
-  rootBounds: Rect | null;
-  boundingClientRect: Rect;
-  intersectionRect: Rect;
-  isIntersecting: boolean;
-  isVisible: boolean;
-  intersectionRatio: number;
-  target: ObserverTargetLike;
-}
+type VisibilityPaint = {
+  computedStyleValue?: (id: number, name: string) => string | undefined;
+  elementsFromPoint?: (x: number, y: number) => ArrayLike<number>;
+  parentId?: (id: number) => number;
+  shadowHostId?: (id: number) => number;
+};
 
-interface ObserverInstance {
-  _callback: (entries: ObserverEntry[], observer: ObserverInstance) => void;
-  _targets: Map<ObserverTargetLike, ObserverRecord>;
-  _pending: ObserverEntry[];
+type ObserverInstance = {
+  _callback: (entries: any[], observer: any) => void;
+  _targets: Map<any, ObserverRecord>;
+  _pending: any[];
   _delivery: true | null;
   _delayTimer: unknown;
   _delayDueAt: number;
   _margins: Margin[];
   _scrollMargins: Margin[];
-  _root: ObserverTargetLike | null;
+  _root: any;
   _rootId: number;
   _thresholds: readonly number[];
   _delay: number;
   _trackVisibility: boolean;
   _createdWhileDisabled: boolean;
-  _check: (target: ObserverTargetLike, resolve: boolean) => void;
+  _check: (target: any, resolve: boolean) => void;
   _checkAll: (resolve: boolean) => void;
-  takeRecords: () => ObserverEntry[];
-}
-
-interface Outset {
-  top: number;
-  right: number;
-  bottom: number;
-  left: number;
-}
+  takeRecords: () => any[];
+};
 
 const active = new Set<ObserverInstance>();
 let timer: unknown = null;
-let installedWindow: ObserverWindowLike | null = null;
+let installedWindow: any = null;
 let gate: string | null = null;
 let scrollTask: true | null = null;
 let setTask: ((callback: () => void, ms?: number) => unknown) | null = null;
@@ -180,6 +89,7 @@ let clearTask: ((id: unknown) => void) | null = null;
 let forcedBackoffMs = 0;
 let lastForcedAt = 0;
 let animatingPollCount = 0;
+let recheckVisualEffectMemo: Map<number, boolean> | null = null;
 const stats = { free: 0, forced: 0, skipped: 0 };
 
 export function intersectionObserverStats(): { free: number; forced: number; skipped: number } {
@@ -199,7 +109,7 @@ function zeroRect(): Rect {
   };
 }
 
-function rect(value: ObserverTargetLike | null): Rect | null {
+function rect(value: any): Rect | null {
   try {
     const result = value?.getBoundingClientRect?.();
     if (!result) return null;
@@ -219,7 +129,7 @@ function rect(value: ObserverTargetLike | null): Rect | null {
   }
 }
 
-function viewport(win: ObserverWindowLike | null): Rect {
+function viewport(win: any): Rect {
   const width = Math.max(0, Number(win?.innerWidth) || 0);
   const height = Math.max(0, Number(win?.innerHeight) || 0);
   return {
@@ -232,33 +142,6 @@ function viewport(win: ObserverWindowLike | null): Rect {
     width,
     height,
   };
-}
-
-// Entry rects are DOMRectReadOnly when the page has one, matching the WebIDL attribute types.
-function toDomRectReadOnly(rectData: Rect | null): Rect | null {
-  if (rectData === null) return null;
-  const Ctor = Reflect.get(ksGlobal, "DOMRectReadOnly");
-  if (typeof Ctor === "function") {
-    try {
-      const constructed: Rect = Reflect.construct(Ctor, [
-        rectData.x,
-        rectData.y,
-        rectData.width,
-        rectData.height,
-      ]);
-      return constructed;
-    } catch {}
-  }
-  return Object.freeze({
-    x: rectData.x,
-    y: rectData.y,
-    top: rectData.top,
-    right: rectData.right,
-    bottom: rectData.bottom,
-    left: rectData.left,
-    width: rectData.width,
-    height: rectData.height,
-  });
 }
 
 function syntaxError(message: string): Error {
@@ -341,21 +224,19 @@ function defineAttribute(
   prototype: object,
   name: string,
   slot: string,
-  map: (value: unknown) => unknown = (value) => value,
+  map: (value: any) => unknown = (value) => value,
 ): void {
-  const getter = function (this: unknown): unknown {
-    if (
-      this === null ||
-      typeof this !== "object" ||
-      !Object.prototype.hasOwnProperty.call(this, slot)
-    ) {
+  const getter = function (this: any): unknown {
+    if (!this || !Object.prototype.hasOwnProperty.call(this, slot)) {
       throw new TypeError(`Illegal invocation of ${name}`);
     }
-    return map(Reflect.get(this, slot));
+    return map(this[slot]);
   };
   try {
     Object.defineProperty(getter, "name", { configurable: true, value: `get ${name}` });
-  } catch {}
+  } catch {
+    // The getter name property may not be configurable.
+  }
   Object.defineProperty(prototype, name, {
     configurable: true,
     enumerable: true,
@@ -363,8 +244,30 @@ function defineAttribute(
   });
 }
 
-function entryFrom(data: EntryData): ObserverEntry {
-  const entry = Object.create(IntersectionObserverEntry.prototype) as ObserverEntry;
+function toDomRectReadOnly(rectData: Rect | null): Rect | null {
+  if (rectData === null) return null;
+  const Ctor = Reflect.get(ksGlobal, "DOMRectReadOnly");
+  if (typeof Ctor === "function") {
+    try {
+      return Reflect.construct(Ctor, [rectData.x, rectData.y, rectData.width, rectData.height]);
+    } catch {
+      // A page-supplied DOMRectReadOnly constructor may throw.
+    }
+  }
+  return Object.freeze({
+    x: rectData.x,
+    y: rectData.y,
+    top: rectData.top,
+    right: rectData.right,
+    bottom: rectData.bottom,
+    left: rectData.left,
+    width: rectData.width,
+    height: rectData.height,
+  });
+}
+
+function entryFrom(data: EntryData): EntryData {
+  const entry = Object.create(IntersectionObserverEntry.prototype);
   Object.defineProperties(entry, {
     _time: { value: data.time },
     _target: { value: data.target },
@@ -378,17 +281,14 @@ function entryFrom(data: EntryData): ObserverEntry {
   return entry;
 }
 
-export function IntersectionObserverEntry(
-  this: unknown,
-  init?: IntersectionObserverEntryInitLike,
-): void {
+export function IntersectionObserverEntry(this: any, init?: any): void {
   if (!(this instanceof IntersectionObserverEntry)) {
     throw new TypeError("Illegal constructor");
   }
   if (!init || typeof init !== "object") {
     throw new TypeError("IntersectionObserverEntry init is required");
   }
-  const required: Array<keyof IntersectionObserverEntryInitLike> = [
+  const required = [
     "time",
     "rootBounds",
     "boundingClientRect",
@@ -401,7 +301,7 @@ export function IntersectionObserverEntry(
   if (required.some((name) => !(name in init))) {
     throw new TypeError("IntersectionObserverEntry init is missing a required member");
   }
-  Object.defineProperties(this as object, {
+  Object.defineProperties(this, {
     _time: { value: Number(init.time) },
     _target: { value: init.target },
     _rootBounds: { value: toDomRectReadOnly(init.rootBounds) },
@@ -425,8 +325,7 @@ Object.defineProperty(IntersectionObserverEntry.prototype, Symbol.toStringTag, {
   configurable: true,
   value: "IntersectionObserverEntry",
 });
-
-function reportCallbackError(win: ObserverWindowLike | null, thrown: unknown): void {
+function reportCallbackError(win: any, thrown: unknown): void {
   pushException(thrown, {
     scriptId: "intersection-observer",
     url: "/__ks_intersection_observer.js",
@@ -448,10 +347,14 @@ function reportCallbackError(win: ObserverWindowLike | null, thrown: unknown): v
         }),
       );
     }
-  } catch {}
+  } catch {
+    // Page ErrorEvent construction or dispatch may throw.
+  }
   try {
     console.error("[kitesurf] IntersectionObserver callback threw:", thrown);
-  } catch {}
+  } catch {
+    // A page console implementation may throw.
+  }
 }
 
 function assertObserver(value: unknown): asserts value is ObserverInstance {
@@ -460,7 +363,7 @@ function assertObserver(value: unknown): asserts value is ObserverInstance {
   }
 }
 
-function gateValue(win: ObserverWindowLike | null): string {
+function gateValue(win: any): string {
   const internal = getInternalState();
   return [
     internal.mutationSeq | 0,
@@ -509,661 +412,21 @@ function stopPolling(): void {
   if (active.size === 0 && timer !== null) {
     try {
       clearTask?.(timer);
-    } catch {}
+    } catch {
+      // Page timer implementations may throw while clearing a stale id.
+    }
     timer = null;
   }
 }
 
-function layoutCommitted(): boolean {
-  return (
-    state.dom?.layoutClean() === true &&
-    state.paintCacheViewportW === state.paintViewportW &&
-    state.paintCacheViewportH === state.paintViewportH
-  );
-}
-
-function rootBounds(observer: ObserverInstance, win: ObserverWindowLike | null): Rect | null {
+function rootBounds(observer: ObserverInstance, win: any): Rect | null {
   return observer._root && observer._root.nodeType === 1 ? rect(observer._root) : viewport(win);
-}
-
-// ---- V2 visibility --------------------------------------------------------
-
-const SHADOW_TOKEN_RE = /[a-z-]+\([^)]*\)|[^\s]+/gi;
-const LENGTH_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px)?$/i;
-const CSS_FUNCTION_RE = /[a-z0-9]+\([^)]*\)/g;
-
-function splitCssList(value: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let index = 0; index < value.length; index++) {
-    const char = value[index];
-    if (char === "(") {
-      depth++;
-    } else if (char === ")") {
-      depth = Math.max(0, depth - 1);
-    } else if (char === "," && depth === 0) {
-      parts.push(value.slice(start, index).trim());
-      start = index + 1;
-    }
-  }
-  parts.push(value.slice(start).trim());
-  return parts.filter((part) => part !== "");
-}
-
-function shadowLengths(shadow: string): number[] {
-  const tokens = shadow.match(SHADOW_TOKEN_RE) ?? [];
-  const lengths: number[] = [];
-  for (const token of tokens) {
-    if (!LENGTH_TOKEN_RE.test(token)) continue;
-    const number = parseFloat(token);
-    if (Number.isFinite(number)) lengths.push(number);
-  }
-  return lengths;
-}
-
-function shadowColorIsTransparent(shadow: string): boolean {
-  const lower = shadow.toLowerCase();
-  if (/\btransparent\b/.test(lower)) return true;
-  const rgba = /rgba\(\s*[^)]*?,\s*([0-9.]+)\s*\)/.exec(lower);
-  if (rgba) {
-    const alpha = parseFloat(rgba[1]);
-    if (Number.isFinite(alpha) && alpha <= 0) return true;
-  }
-  const hex = /#([0-9a-f]{4}|[0-9a-f]{8})\b/.exec(lower);
-  if (hex) {
-    const digits = hex[1];
-    if (digits.slice(-1) === "0" || digits.slice(-2) === "00") return true;
-  }
-  return false;
-}
-
-// A box-shadow's ink can reach past the border box; only non-inset shadows paint outside it.
-export function parseBoxShadowOutset(boxShadow: string): Outset {
-  const outset: Outset = { top: 0, right: 0, bottom: 0, left: 0 };
-  const value = boxShadow.trim();
-  if (value === "" || value.toLowerCase() === "none") return outset;
-  for (const shadow of splitCssList(value)) {
-    if (/\binset\b/i.test(shadow)) continue;
-    if (shadowColorIsTransparent(shadow)) continue;
-    const lengths = shadowLengths(shadow);
-    if (lengths.length < 2) continue;
-    const offsetX = lengths[0];
-    const offsetY = lengths[1];
-    const blur = Math.max(0, lengths[2] ?? 0);
-    const spread = lengths[3] ?? 0;
-    const blurOutset = blur * BLUR_OUTSET_FACTOR;
-    outset.left = Math.max(outset.left, Math.max(0, -offsetX + spread + blurOutset));
-    outset.right = Math.max(outset.right, Math.max(0, offsetX + spread + blurOutset));
-    outset.top = Math.max(outset.top, Math.max(0, -offsetY + spread + blurOutset));
-    outset.bottom = Math.max(outset.bottom, Math.max(0, offsetY + spread + blurOutset));
-  }
-  return outset;
-}
-
-export function parseTextShadowOutset(textShadow: string): Outset {
-  const outset: Outset = { top: 0, right: 0, bottom: 0, left: 0 };
-  const value = textShadow.trim();
-  if (value === "" || value.toLowerCase() === "none") return outset;
-  for (const shadow of splitCssList(value)) {
-    if (shadowColorIsTransparent(shadow)) continue;
-    const lengths = shadowLengths(shadow);
-    if (lengths.length < 2) continue;
-    const offsetX = lengths[0];
-    const offsetY = lengths[1];
-    const blur = Math.max(0, lengths[2] ?? 0);
-    const blurOutset = blur * BLUR_OUTSET_FACTOR;
-    outset.left = Math.max(outset.left, Math.max(0, -offsetX + blurOutset));
-    outset.right = Math.max(outset.right, Math.max(0, offsetX + blurOutset));
-    outset.top = Math.max(outset.top, Math.max(0, -offsetY + blurOutset));
-    outset.bottom = Math.max(outset.bottom, Math.max(0, offsetY + blurOutset));
-  }
-  return outset;
-}
-
-export function parseBlurOutset(filter: string): number {
-  const value = filter.trim();
-  if (value === "" || value.toLowerCase() === "none") return 0;
-  let maxRadius = 0;
-  const re = /blur\(\s*([+-]?(?:\d+\.?\d*|\.\d+))px\s*\)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(value)) !== null) {
-    const radius = parseFloat(match[1]);
-    if (Number.isFinite(radius) && radius > maxRadius) maxRadius = radius;
-  }
-  return maxRadius * BLUR_OUTSET_FACTOR;
-}
-
-function isTranslationFunction(name: string, args: string): boolean {
-  switch (name) {
-    case "translate":
-    case "translatex":
-    case "translatey":
-      return true;
-    case "translate3d": {
-      const parts = args.split(",").map((part) => part.trim());
-      if (parts.length !== 3) return false;
-      const z = parseFloat(parts[2]);
-      return !Number.isFinite(z) || z === 0;
-    }
-    case "translatez": {
-      const z = parseFloat(args);
-      return !Number.isFinite(z) || z === 0;
-    }
-    default:
-      return false;
-  }
-}
-
-// True when a transform changes the painted shape (scale, rotate, skew, perspective). Pure 2D
-// translation leaves visibility unchanged, so it is not "effective".
-export function isEffectiveVisualTransform(transform: string): boolean {
-  const value = transform.trim().toLowerCase();
-  if (value === "" || value === "none") return false;
-  const matrix = /^matrix\(([^)]*)\)$/.exec(value);
-  if (matrix) {
-    const parts = matrix[1].split(",").map((part) => Number(part.trim()));
-    if (parts.length !== 6 || parts.some((part) => !Number.isFinite(part))) return true;
-    const [a, b, c, d] = parts;
-    return (
-      Math.abs(a - 1) > TRANSFORM_EPSILON ||
-      Math.abs(b) > TRANSFORM_EPSILON ||
-      Math.abs(c) > TRANSFORM_EPSILON ||
-      Math.abs(d - 1) > TRANSFORM_EPSILON
-    );
-  }
-  const matrix3d = /^matrix3d\(([^)]*)\)$/.exec(value);
-  if (matrix3d) {
-    const parts = matrix3d[1].split(",").map((part) => Number(part.trim()));
-    if (parts.length !== 16 || parts.some((part) => !Number.isFinite(part))) return true;
-    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    for (let index = 0; index < 16; index++) {
-      // m13 and m14 are the translation column; everything else must stay identity.
-      if (index === 12 || index === 13) continue;
-      if (Math.abs(parts[index] - identity[index]) > TRANSFORM_EPSILON) return true;
-    }
-    return false;
-  }
-  const functions = value.match(CSS_FUNCTION_RE);
-  if (functions === null) return false;
-  return functions.some((entry) => {
-    const open = entry.indexOf("(");
-    return !isTranslationFunction(entry.slice(0, open), entry.slice(open + 1, -1));
-  });
-}
-
-function readStyleProperty(
-  paint: DomGeometryHandle | null,
-  win: ObserverWindowLike | null,
-  element: ObserverTargetLike,
-  property: string,
-): string {
-  const nodeId = element._id;
-  if (paint && typeof nodeId === "number" && typeof paint.computedStyleValue === "function") {
-    try {
-      const value = paint.computedStyleValue(nodeId, property);
-      if (value !== undefined && value !== null) return String(value);
-    } catch {}
-  }
-  try {
-    const style = win?.getComputedStyle?.(element);
-    const value = style?.getPropertyValue?.(property);
-    if (value !== undefined && value !== null) return String(value);
-  } catch {}
-  return "";
-}
-
-let recheckVisualEffectMemo: Map<number, boolean> | null = null;
-
-function elementHasOwnBlockingVisualEffect(
-  paint: DomGeometryHandle | null,
-  win: ObserverWindowLike | null,
-  current: ObserverTargetLike,
-): boolean {
-  const opacityText = readStyleProperty(paint, win, current, "opacity").trim();
-  if (opacityText !== "") {
-    const opacity = parseFloat(opacityText);
-    if (Number.isFinite(opacity) && opacity < 1 - TRANSFORM_EPSILON) return true;
-  }
-  const visibility = readStyleProperty(paint, win, current, "visibility").trim().toLowerCase();
-  if (visibility === "hidden" || visibility === "collapse") return true;
-  const filter = readStyleProperty(paint, win, current, "filter").trim().toLowerCase();
-  if (filter !== "" && filter !== "none") return true;
-  const mixBlendMode = readStyleProperty(paint, win, current, "mix-blend-mode")
-    .trim()
-    .toLowerCase();
-  if (mixBlendMode !== "" && mixBlendMode !== "normal") return true;
-  const backdropFilter = readStyleProperty(paint, win, current, "backdrop-filter")
-    .trim()
-    .toLowerCase();
-  if (backdropFilter !== "" && backdropFilter !== "none") return true;
-  const transform = readStyleProperty(paint, win, current, "transform").trim();
-  if (transform !== "" && transform.toLowerCase() !== "none") {
-    if (isEffectiveVisualTransform(transform)) return true;
-  }
-  return false;
-}
-
-function hasVisualEffectBlockingVisibility(
-  paint: DomGeometryHandle | null,
-  win: ObserverWindowLike | null,
-  target: ObserverTargetLike,
-): boolean {
-  const memo = recheckVisualEffectMemo;
-  const visitedIds: number[] = [];
-  let current: ObserverTargetLike | null = target;
-  for (let hops = 0; current !== null && hops < MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
-    const id = current._id;
-    if (memo !== null && typeof id === "number") {
-      const cached = memo.get(id);
-      if (cached !== undefined) {
-        for (const seenId of visitedIds) memo.set(seenId, cached);
-        return cached;
-      }
-      visitedIds.push(id);
-    }
-    if (elementHasOwnBlockingVisualEffect(paint, win, current)) {
-      if (memo !== null) {
-        for (const seenId of visitedIds) memo.set(seenId, true);
-      }
-      return true;
-    }
-    current = current.parentElement ?? current.parentNode?.host ?? null;
-  }
-  if (memo !== null) {
-    for (const seenId of visitedIds) memo.set(seenId, false);
-  }
-  return false;
-}
-
-function isOccluderTransparent(paint: DomGeometryHandle, nodeId: number): boolean {
-  const opacityText = paint.computedStyleValue?.(nodeId, "opacity");
-  if (opacityText !== undefined && opacityText !== null && opacityText !== "") {
-    const opacity = parseFloat(String(opacityText));
-    if (Number.isFinite(opacity) && opacity <= TRANSFORM_EPSILON) return true;
-  }
-  const visibility = String(paint.computedStyleValue?.(nodeId, "visibility") ?? "")
-    .trim()
-    .toLowerCase();
-  if (visibility === "hidden" || visibility === "collapse") return true;
-  const display = String(paint.computedStyleValue?.(nodeId, "display") ?? "")
-    .trim()
-    .toLowerCase();
-  return display === "none";
-}
-
-function isDescendantNodeId(
-  paint: DomGeometryHandle,
-  candidateId: number,
-  ancestorId: number,
-): boolean {
-  let current = candidateId;
-  for (let hops = 0; hops < MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
-    const parent = paint.parentId?.(current) ?? -1;
-    if (parent < 0) {
-      const host = paint.shadowHostId?.(current) ?? -1;
-      if (host < 0) return false;
-      current = host;
-      continue;
-    }
-    if (parent === ancestorId) return true;
-    current = parent;
-  }
-  return false;
-}
-
-function occlusionSamplePoints(rectData: Rect): Array<[number, number]> {
-  const insetX = Math.min(OCCLUSION_SAMPLE_INSET_MAX_PX, rectData.width / 4);
-  const insetY = Math.min(OCCLUSION_SAMPLE_INSET_MAX_PX, rectData.height / 4);
-  return [
-    [rectData.left + rectData.width / 2, rectData.top + rectData.height / 2],
-    [rectData.left + insetX, rectData.top + insetY],
-    [rectData.right - insetX, rectData.top + insetY],
-    [rectData.left + insetX, rectData.bottom - insetY],
-    [rectData.right - insetX, rectData.bottom - insetY],
-  ];
-}
-
-function isOccludedByElementsFromPoint(
-  paint: DomGeometryHandle,
-  targetId: number,
-  intersectionRect: Rect,
-): boolean {
-  if (intersectionRect.width <= 0 || intersectionRect.height <= 0) return false;
-  if (typeof paint.elementsFromPoint !== "function") return false;
-  for (const [x, y] of occlusionSamplePoints(intersectionRect)) {
-    let stack: ArrayLike<number>;
-    try {
-      stack = paint.elementsFromPoint(x, y);
-    } catch {
-      continue;
-    }
-    if (!stack || typeof stack.length !== "number") continue;
-    for (let index = 0; index < stack.length; index++) {
-      const id = Number(stack[index]);
-      if (!Number.isFinite(id)) continue;
-      // Reaching the target (or one of its descendants) means this point is not covered.
-      if (id === targetId || isDescendantNodeId(paint, id, targetId)) break;
-      if (!isOccluderTransparent(paint, id)) return true;
-    }
-  }
-  return false;
-}
-
-function isAncestorOrSelf(candidate: ObserverTargetLike, target: ObserverTargetLike): boolean {
-  let current: ObserverTargetLike | null = target;
-  for (let hops = 0; current !== null && hops <= MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
-    if (current === candidate) return true;
-    current = current.parentElement ?? current.parentNode?.host ?? null;
-  }
-  return false;
-}
-
-function indexOfNode(list: ArrayLike<ObserverTargetLike>, node: ObserverTargetLike | null): number {
-  if (node === null) return -1;
-  for (let index = 0; index < list.length; index++) {
-    if (list[index] === node) return index;
-  }
-  return -1;
-}
-
-function extractDropShadowArgs(value: string): string[] {
-  const results: string[] = [];
-  const lower = value.toLowerCase();
-  const needle = "drop-shadow(";
-  let pos = 0;
-  while (pos < lower.length) {
-    const idx = lower.indexOf(needle, pos);
-    if (idx < 0) break;
-    const start = idx + needle.length;
-    let depth = 1;
-    let i = start;
-    while (i < value.length && depth > 0) {
-      const ch = value[i];
-      if (ch === "(") depth++;
-      else if (ch === ")") depth--;
-      i++;
-    }
-    if (depth === 0) {
-      results.push(value.slice(start, i - 1));
-    }
-    pos = i;
-  }
-  return results;
-}
-
-function parseFilterEffect(filter: string): { outset: Outset; hasUrl: boolean } {
-  const outset: Outset = { top: 0, right: 0, bottom: 0, left: 0 };
-  const value = filter.trim();
-  if (value === "" || value.toLowerCase() === "none") return { outset, hasUrl: false };
-  const blur = parseBlurOutset(value);
-  outset.top = blur;
-  outset.right = blur;
-  outset.bottom = blur;
-  outset.left = blur;
-  for (const args of extractDropShadowArgs(value)) {
-    if (shadowColorIsTransparent(args)) continue;
-    const lengths = shadowLengths(args);
-    if (lengths.length < 2) continue;
-    const offsetX = lengths[0];
-    const offsetY = lengths[1];
-    const spread = Math.max(0, lengths[2] ?? 0) * BLUR_OUTSET_FACTOR;
-    outset.left = Math.max(outset.left, Math.max(0, -offsetX + spread));
-    outset.right = Math.max(outset.right, Math.max(0, offsetX + spread));
-    outset.top = Math.max(outset.top, Math.max(0, -offsetY + spread));
-    outset.bottom = Math.max(outset.bottom, Math.max(0, offsetY + spread));
-  }
-  const hasUrl = /\burl\s*\(/i.test(value);
-  return { outset, hasUrl };
-}
-
-function appendSvgDescendants(
-  out: Array<{ element: ObserverTargetLike; later: boolean }>,
-  root: ObserverTargetLike,
-  later: boolean,
-  depth: number,
-): void {
-  if (depth > 4 || !root.children) return;
-  for (let i = 0; i < root.children.length && out.length < MAX_INK_OUTSET_CANDIDATES; i++) {
-    const sub = root.children[i];
-    if (!sub) continue;
-    out.push({ element: sub, later });
-    appendSvgDescendants(out, sub, later, depth + 1);
-  }
-}
-
-function appendCandidates(
-  out: Array<{ element: ObserverTargetLike; later: boolean }>,
-  children: ArrayLike<ObserverTargetLike>,
-  referenceIndex: number,
-): void {
-  for (let index = 0; index < children.length && out.length < MAX_INK_OUTSET_CANDIDATES; index++) {
-    const child = children[index];
-    if (!child) continue;
-    const later = referenceIndex < 0 ? true : index > referenceIndex;
-    out.push({ element: child, later });
-    // SVG filter occluders may sit inside `<svg><g><rect>` or `<svg><svg><rect>`;
-    // include bounded descendants up to depth 4.
-    if (child.localName?.toLowerCase() === "svg") {
-      appendSvgDescendants(out, child, later, 1);
-    }
-  }
-}
-
-// Candidates come only from the target's sibling set and its parent's sibling set, so the scan
-// is bounded no matter how large the document is.
-function collectInkCandidates(
-  target: ObserverTargetLike,
-): Array<{ element: ObserverTargetLike; later: boolean }> {
-  const candidates: Array<{ element: ObserverTargetLike; later: boolean }> = [];
-  const parent = target.parentElement ?? null;
-  if (parent?.children) {
-    appendCandidates(candidates, parent.children, indexOfNode(parent.children, target));
-  }
-  const grandparent = parent?.parentElement ?? null;
-  if (grandparent?.children && candidates.length < MAX_INK_OUTSET_CANDIDATES) {
-    appendCandidates(candidates, grandparent.children, indexOfNode(grandparent.children, parent));
-  }
-  return candidates;
-}
-
-function zIndexOf(paint: DomGeometryHandle, element: ObserverTargetLike): number | null {
-  const nodeId = element._id;
-  if (typeof nodeId !== "number") return null;
-  const raw = String(paint.computedStyleValue?.(nodeId, "z-index") ?? "")
-    .trim()
-    .toLowerCase();
-  if (raw === "" || raw === "auto") return null;
-  const value = Number(raw);
-  return Number.isFinite(value) ? value : null;
-}
-
-function inkOutset(
-  paint: DomGeometryHandle,
-  element: ObserverTargetLike,
-): { outset: Outset | null; hasUrlFilter: boolean } {
-  const nodeId = element._id;
-  if (typeof nodeId !== "number" || typeof paint.computedStyleValue !== "function") {
-    return { outset: null, hasUrlFilter: false };
-  }
-  const cssFilter = String(paint.computedStyleValue(nodeId, "filter") ?? "");
-  const inlineFilter = String(element.style?.filter ?? "");
-  const attrFilter = String(element.getAttribute?.("filter") ?? "");
-  const effectiveFilter =
-    cssFilter && cssFilter !== "none" ? cssFilter : inlineFilter || attrFilter;
-  const filterEffect = parseFilterEffect(effectiveFilter);
-  const box = parseBoxShadowOutset(String(paint.computedStyleValue(nodeId, "box-shadow") ?? ""));
-  const text = parseTextShadowOutset(String(paint.computedStyleValue(nodeId, "text-shadow") ?? ""));
-  const outset: Outset = {
-    top: Math.max(filterEffect.outset.top, box.top, text.top),
-    right: Math.max(filterEffect.outset.right, box.right, text.right),
-    bottom: Math.max(filterEffect.outset.bottom, box.bottom, text.bottom),
-    left: Math.max(filterEffect.outset.left, box.left, text.left),
-  };
-  const nonZero = outset.top > 0 || outset.right > 0 || outset.bottom > 0 || outset.left > 0;
-  return { outset: nonZero ? outset : null, hasUrlFilter: filterEffect.hasUrl };
-}
-
-function rectsOverlap(left: Rect, right: Rect): boolean {
-  return (
-    Math.min(left.right, right.right) > Math.max(left.left, right.left) &&
-    Math.min(left.bottom, right.bottom) > Math.max(left.top, right.top)
-  );
-}
-
-function svgEffectiveRect(element: ObserverTargetLike): Rect | null {
-  const direct = rect(element);
-  if (direct !== null && (direct.width > 0 || direct.height > 0)) return direct;
-  let cur: ObserverTargetLike | null = element.parentElement ?? null;
-  let ancestorBox: Rect | null = null;
-  for (let hops = 0; cur !== null && hops < 6; hops++) {
-    if (cur.localName?.toLowerCase() === "svg") {
-      const box = rect(cur);
-      if (box !== null && (box.width > 0 || box.height > 0)) {
-        ancestorBox = box;
-        break;
-      }
-    }
-    cur = cur.parentElement ?? null;
-  }
-  if (ancestorBox === null) return direct;
-  const attrNum = (name: string, fallback: number): number => {
-    const raw = element.getAttribute?.(name);
-    if (raw === null || raw === undefined || raw === "") return fallback;
-    const n = parseFloat(raw);
-    return Number.isFinite(n) ? n : fallback;
-  };
-  const x = ancestorBox.left + attrNum("x", 0);
-  const y = ancestorBox.top + attrNum("y", 0);
-  const width = Math.max(0, attrNum("width", ancestorBox.width));
-  const height = Math.max(0, attrNum("height", ancestorBox.height));
-  return { x, y, top: y, left: x, right: x + width, bottom: y + height, width, height };
-}
-
-interface GapDecorationSheetScan {
-  readonly rawTexts: string[];
-  readonly matchingRules: string[];
-}
-
-const GAP_DECORATION_INLINE_RE = /\b(?:row|column)?-?rule\s*:/i;
-const GAP_DECORATION_SHEET_RE = /\b(?:row|column)-rule\s*:/i;
-
-function scanGapDecorationSheets(ownerDocument: unknown): GapDecorationSheetScan {
-  const rawTexts: string[] = [];
-  const matchingRules: string[] = [];
-  const doc = ownerDocument as
-    | {
-        styleSheets?: ArrayLike<{
-          ownerNode?: { textContent?: string | null } | null;
-          cssRules?: ArrayLike<{ cssText?: string }>;
-        }>;
-      }
-    | null
-    | undefined;
-  const sheets = doc?.styleSheets;
-  if (!sheets) return { rawTexts, matchingRules };
-  for (let i = 0; i < sheets.length && i < 16; i++) {
-    const rawText = sheets[i]?.ownerNode?.textContent;
-    if (typeof rawText === "string" && GAP_DECORATION_SHEET_RE.test(rawText)) {
-      rawTexts.push(rawText);
-    }
-    let rules: ArrayLike<{ cssText?: string }> | undefined;
-    try {
-      rules = sheets[i]?.cssRules;
-    } catch {
-      continue;
-    }
-    if (!rules) continue;
-    for (let j = 0; j < rules.length && j < 64; j++) {
-      const css = String(rules[j]?.cssText ?? "");
-      if (GAP_DECORATION_SHEET_RE.test(css)) matchingRules.push(css);
-    }
-  }
-  return { rawTexts, matchingRules };
-}
-
-function hasGapDecorationRule(element: ObserverTargetLike, scan: GapDecorationSheetScan): boolean {
-  const inline = String(element.getAttribute?.("style") ?? "");
-  if (GAP_DECORATION_INLINE_RE.test(inline)) return true;
-  if (scan.rawTexts.length === 0 && scan.matchingRules.length === 0) return false;
-  const id = element.getAttribute?.("id");
-  for (const rawText of scan.rawTexts) {
-    if (!id || rawText.includes(`#${id}`)) return true;
-  }
-  if (id) {
-    const idToken = `#${id}`;
-    for (const css of scan.matchingRules) {
-      if (css.includes(idToken)) return true;
-    }
-  }
-  return false;
-}
-
-function hasInkOutsetOccluder(
-  paint: DomGeometryHandle,
-  target: ObserverTargetLike,
-  intersectionRect: Rect,
-): boolean {
-  const candidates = collectInkCandidates(target);
-  if (candidates.length === 0) return false;
-  const gapScan = scanGapDecorationSheets(target.ownerDocument);
-  const targetZ = zIndexOf(paint, target);
-  for (const { element, later } of candidates) {
-    if (element === target) continue;
-    if (isAncestorOrSelf(element, target)) continue;
-    if (target.contains?.(element) === true) continue;
-    const candidateZ = zIndexOf(paint, element);
-    const targetHigher = targetZ !== null && (candidateZ === null || targetZ > candidateZ);
-    const candidateHigher = candidateZ !== null && (targetZ === null || candidateZ > targetZ);
-    if (!candidateHigher && !(later && !targetHigher)) continue;
-    const nodeId = element._id;
-    if (typeof nodeId !== "number") continue;
-    if (isOccluderTransparent(paint, nodeId)) continue;
-    const box = svgEffectiveRect(element);
-    if (box === null) continue;
-    const pointerEvents = String(paint.computedStyleValue?.(nodeId, "pointer-events") ?? "")
-      .trim()
-      .toLowerCase();
-    if (pointerEvents === "none" && rectsOverlap(box, intersectionRect)) return true;
-    if (hasGapDecorationRule(element, gapScan)) return true;
-    const { outset, hasUrlFilter } = inkOutset(paint, element);
-    if (hasUrlFilter) return true;
-    if (outset === null) continue;
-    const ink: Rect = {
-      x: box.left - outset.left,
-      y: box.top - outset.top,
-      top: box.top - outset.top,
-      left: box.left - outset.left,
-      right: box.right + outset.right,
-      bottom: box.bottom + outset.bottom,
-      width: box.right + outset.right - (box.left - outset.left),
-      height: box.bottom + outset.bottom - (box.top - outset.top),
-    };
-    if (rectsOverlap(ink, intersectionRect)) return true;
-  }
-  return false;
-}
-
-// O(1) for v1 observers and for a non-intersecting target; the bounded walk runs only for a
-// visible v2 observation.
-function computeVisibility(
-  paint: DomGeometryHandle | null,
-  win: ObserverWindowLike | null,
-  target: ObserverTargetLike,
-  targetId: number,
-  intersectionRect: Rect,
-): boolean {
-  if (hasVisualEffectBlockingVisibility(paint, win, target)) return false;
-  if (paint === null) return true;
-  if (isOccludedByElementsFromPoint(paint, targetId, intersectionRect)) return false;
-  if (hasInkOutsetOccluder(paint, target, intersectionRect)) return false;
-  return true;
 }
 
 function entryFor(
   observer: ObserverInstance,
-  target: ObserverTargetLike,
-  win: ObserverWindowLike | null,
+  target: any,
+  win: any,
   resolve: boolean,
 ): EntryData | null {
   const fallback = (): EntryData | null =>
@@ -1179,15 +442,15 @@ function entryFor(
           intersectionRatio: 0,
         }
       : null;
-  const nodeId = target._id;
+  const nodeId = target?._id;
   if (typeof nodeId !== "number") return fallback();
 
   const pairs = (margins: Margin[]) =>
     new Float32Array(margins.flatMap(({ value, percent }) => [value, percent ? 1 : 0]));
-  const paint: DomGeometryHandle | null = resolve ? ensurePaintDom() : state.dom;
+  const paint = resolve ? ensurePaintDom() : state.dom;
   if (!paint || typeof paint.intersectionGeometry !== "function") return fallback();
   try {
-    const geometry = JSON.parse(
+    const geometry: IntersectionGeometry = JSON.parse(
       paint.intersectionGeometry(
         nodeId,
         observer._rootId,
@@ -1197,15 +460,11 @@ function entryFor(
         state.scrollY,
         resolve,
       ),
-    ) as IntersectionGeometry;
+    );
     if (!geometry?.target || !geometry.intersectionRect) return fallback();
     const intersectionRatio = Number(geometry.intersectionRatio) || 0;
     const isIntersecting =
       Boolean(geometry.isIntersecting) && intersectionRatio >= (observer._thresholds[0] ?? 0);
-    const isVisible =
-      observer._trackVisibility && isIntersecting
-        ? computeVisibility(paint, win, target, nodeId, geometry.intersectionRect)
-        : false;
     return {
       time: Number(ksGlobal.performance?.now?.()) || Date.now(),
       target,
@@ -1213,7 +472,10 @@ function entryFor(
       boundingClientRect: geometry.target,
       intersectionRect: geometry.intersectionRect,
       isIntersecting,
-      isVisible,
+      isVisible:
+        observer._trackVisibility && isIntersecting
+          ? computeVisibility(paint, target, nodeId, geometry.intersectionRect)
+          : false,
       intersectionRatio,
     };
   } catch {
@@ -1239,17 +501,172 @@ function crossed(
   );
 }
 
+function readStyle(
+  paint: VisibilityPaint | null,
+  element: VisibilityElement,
+  property: string,
+): string {
+  const id = element._id;
+  if (paint === null || typeof id !== "number") return "";
+  if (typeof paint.computedStyleValue !== "function") return "";
+  try {
+    const value = paint.computedStyleValue(id, property);
+    return value === undefined || value === null ? "" : String(value);
+  } catch {
+    // A page paint computed-style read may throw.
+    return "";
+  }
+}
+
+// Computed transforms serialize as matrix() or matrix3d(); matrix3d() is emitted only for
+// non-affine transforms, so it is always an effective transform here.
+function hasEffectiveTransform(transform: string): boolean {
+  const value = transform.trim().toLowerCase();
+  if (value === "" || value === "none") return false;
+  const matrix = /^matrix\(([^)]*)\)$/.exec(value);
+  if (!matrix) return true;
+  const parts = matrix[1].split(",").map((part) => Number(part.trim()));
+  if (parts.length !== 6 || parts.some((part) => !Number.isFinite(part))) return true;
+  return (
+    Math.abs(parts[0] - 1) > 1e-4 ||
+    Math.abs(parts[1]) > 1e-4 ||
+    Math.abs(parts[2]) > 1e-4 ||
+    Math.abs(parts[3] - 1) > 1e-4
+  );
+}
+
+function blockingVisualEffect(paint: VisibilityPaint | null, element: VisibilityElement): boolean {
+  const read = (property: string): string =>
+    readStyle(paint, element, property).trim().toLowerCase();
+  const opacity = parseFloat(read("opacity"));
+  if (Number.isFinite(opacity) && opacity < 1 - 1e-4) return true;
+  const visibility = read("visibility");
+  if (visibility === "hidden" || visibility === "collapse") return true;
+  for (const property of ["filter", "backdrop-filter"]) {
+    const value = read(property);
+    if (value !== "" && value !== "none") return true;
+  }
+  const blend = read("mix-blend-mode");
+  if (blend !== "" && blend !== "normal") return true;
+  return hasEffectiveTransform(read("transform"));
+}
+
+function visualEffectBlocksVisibility(
+  paint: VisibilityPaint | null,
+  target: VisibilityElement,
+): boolean {
+  const memo = recheckVisualEffectMemo;
+  const visitedIds: number[] = [];
+  const remember = (value: boolean): boolean => {
+    if (memo !== null) for (const id of visitedIds) memo.set(id, value);
+    return value;
+  };
+  let current: VisibilityElement | null = target;
+  for (let hops = 0; current !== null && hops < MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
+    const id = current._id;
+    if (memo !== null && typeof id === "number") {
+      const cached = memo.get(id);
+      if (cached !== undefined) return remember(cached);
+      visitedIds.push(id);
+    }
+    if (blockingVisualEffect(paint, current)) return remember(true);
+    current = current.parentElement ?? current.parentNode?.host ?? null;
+  }
+  return remember(false);
+}
+
+function paintStyle(paint: VisibilityPaint, nodeId: number, name: string): string {
+  return String(paint.computedStyleValue?.(nodeId, name) ?? "");
+}
+
+function occluderTransparent(paint: VisibilityPaint, nodeId: number): boolean {
+  const opacity = parseFloat(paintStyle(paint, nodeId, "opacity"));
+  if (Number.isFinite(opacity) && opacity <= 1e-4) return true;
+  const visibility = paintStyle(paint, nodeId, "visibility").trim().toLowerCase();
+  if (visibility === "hidden" || visibility === "collapse") return true;
+  return paintStyle(paint, nodeId, "display").trim().toLowerCase() === "none";
+}
+
+function isDescendantNodeId(
+  paint: VisibilityPaint,
+  candidateId: number,
+  ancestorId: number,
+): boolean {
+  let current = candidateId;
+  for (let hops = 0; hops < MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
+    const parent = paint.parentId?.(current) ?? -1;
+    if (parent < 0) {
+      const host = paint.shadowHostId?.(current) ?? -1;
+      if (host < 0) return false;
+      current = host;
+      continue;
+    }
+    if (parent === ancestorId) return true;
+    current = parent;
+  }
+  return false;
+}
+
+function occludedByStack(
+  paint: VisibilityPaint,
+  targetId: number,
+  intersectionRect: Rect,
+): boolean | null {
+  if (intersectionRect.width <= 0 || intersectionRect.height <= 0) return false;
+  if (typeof paint.elementsFromPoint !== "function") return null;
+  const insetX = Math.min(OCCLUSION_SAMPLE_INSET_MAX_PX, intersectionRect.width / 4);
+  const insetY = Math.min(OCCLUSION_SAMPLE_INSET_MAX_PX, intersectionRect.height / 4);
+  const points = [
+    [
+      intersectionRect.left + intersectionRect.width / 2,
+      intersectionRect.top + intersectionRect.height / 2,
+    ],
+    [intersectionRect.left + insetX, intersectionRect.top + insetY],
+    [intersectionRect.right - insetX, intersectionRect.top + insetY],
+    [intersectionRect.left + insetX, intersectionRect.bottom - insetY],
+    [intersectionRect.right - insetX, intersectionRect.bottom - insetY],
+  ];
+  for (const [x, y] of points) {
+    let stack: ArrayLike<number>;
+    try {
+      stack = paint.elementsFromPoint(x, y);
+    } catch {
+      // Occlusion cannot be checked when the hit-test read fails.
+      return null;
+    }
+    if (!stack || typeof stack.length !== "number") return null;
+    for (let index = 0; index < stack.length; index++) {
+      const id = Number(stack[index]);
+      if (!Number.isFinite(id)) continue;
+      if (id === targetId || isDescendantNodeId(paint, id, targetId)) break;
+      if (!occluderTransparent(paint, id)) return true;
+    }
+  }
+  return false;
+}
+// Shadows and filters from other elements are not considered: only the target's ancestor
+// effects and the hit-test stack can decide visibility.
+function computeVisibility(
+  paint: VisibilityPaint | null,
+  target: VisibilityElement,
+  targetId: number,
+  intersectionRect: Rect,
+): boolean {
+  if (paint === null) return false;
+  if (visualEffectBlocksVisibility(paint, target)) return false;
+  return occludedByStack(paint, targetId, intersectionRect) === false;
+}
 function clearDelayTimer(observer: ObserverInstance): void {
   if (observer._delayTimer === null) return;
   try {
     clearTask?.(observer._delayTimer);
-  } catch {}
+  } catch {
+    // Page timer implementations may throw while clearing a stale id.
+  }
   observer._delayTimer = null;
   observer._delayDueAt = Infinity;
 }
 
-// A mutation inside the delay window still owes a notification at the trailing edge, so arm one
-// timer for the remaining window instead of dropping the update.
 function scheduleDelayWake(observer: ObserverInstance, ms: number): void {
   const dueAt = (Number(ksGlobal.performance?.now?.()) || Date.now()) + ms;
   if (observer._delayTimer !== null && observer._delayDueAt <= dueAt) return;
@@ -1289,31 +706,24 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
   }
   const next = gateValue(installedWindow);
   const animating = state.dom?.isAnimating?.() === true;
-  let mustForce = false;
-  let forcePoll = false;
   if (next === gate) {
-    if (!animating) return;
-    if (kind === "layout") return;
+    if (!animating || kind === "layout") return;
     if (kind === "poll") {
       animatingPollCount++;
       if (animatingPollCount % ANIMATING_POLL_RESOLVE_EVERY !== 0) {
         stats.skipped++;
         return;
       }
-      // A poll's cadence is its own gate: resolve every second one so an animation advances.
-      forcePoll = true;
+      gate = next;
+      stats.forced++;
+      runIntersectionObservers(true);
+      return;
     }
-    // An unchanged gate with a running animation still needs fresh geometry, but only on the
-    // forced path so the idle-page fast path stays zero-work.
-    mustForce = true;
-  }
-  if (forcePoll) {
-    gate = next;
-    stats.forced++;
-    runIntersectionObservers(true);
-    return;
-  }
-  if (!mustForce && layoutCommitted()) {
+  } else if (
+    state.dom?.layoutClean() === true &&
+    state.paintCacheViewportW === state.paintViewportW &&
+    state.paintCacheViewportH === state.paintViewportH
+  ) {
     gate = next;
     forcedBackoffMs = 0;
     stats.free++;
@@ -1339,12 +749,6 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
 export function resetIntersectionObserverForTests(): void {
   for (const observer of active) clearDelayTimer(observer);
   active.clear();
-  if (timer !== null) {
-    try {
-      clearTask?.(timer);
-    } catch {}
-    timer = null;
-  }
   gate = null;
   scrollTask = null;
   forcedBackoffMs = 0;
@@ -1356,18 +760,17 @@ export function resetIntersectionObserverForTests(): void {
 }
 
 export function installIntersectionObserver(
-  win: unknown,
+  win: any,
   schedule: (callback: () => void, ms?: number) => unknown,
   cancel: (id: unknown) => void,
   defineEnumerableProto: (prototype: object, methods: Record<string, Function>) => void,
 ): void {
   setTask = schedule;
   clearTask = cancel;
-  const pageWindow = (win ?? null) as ObserverWindowLike | null;
-  if (installedWindow !== pageWindow) {
-    installedWindow = pageWindow;
+  if (installedWindow !== win) {
+    installedWindow = win;
     try {
-      pageWindow?.addEventListener?.("scroll", () => {
+      win?.addEventListener?.("scroll", () => {
         if (scrollTask !== null) return;
         scrollTask = true;
         queueTask(() => {
@@ -1376,14 +779,16 @@ export function installIntersectionObserver(
           recheckIntersectionObservers("frame");
         });
       });
-    } catch {}
+    } catch {
+      // The window may reject adding the scroll listener.
+    }
   }
   if (typeof globalThis.IntersectionObserver === "function") return;
 
   const IntersectionObserverImpl = function (
     this: ObserverInstance,
     callback: unknown,
-    options?: unknown,
+    options?: any,
   ): void {
     if (typeof callback !== "function") {
       throw new TypeError("IntersectionObserver callback must be a function");
@@ -1399,17 +804,16 @@ export function installIntersectionObserver(
     ) {
       throw new TypeError("IntersectionObserver options must be an object");
     }
-    const init = (options ?? {}) as IntersectionObserverInitLike;
+    const init = options == null ? {} : Object(options);
     const rootValue = init.root;
-    let root: ObserverTargetLike | null = null;
+    let root = null;
     let rootId = -1;
     if (rootValue !== null && rootValue !== undefined) {
-      const candidate = rootValue as ObserverTargetLike;
-      if (candidate.nodeType === 1 && typeof candidate._id === "number") {
-        root = candidate;
-        rootId = candidate._id;
-      } else if (candidate.nodeType === 9) {
-        root = candidate;
+      if (rootValue.nodeType === 1 && typeof rootValue._id === "number") {
+        root = rootValue;
+        rootId = rootValue._id;
+      } else if (rootValue.nodeType === 9) {
+        root = rootValue;
       } else {
         throw new TypeError("root must be an Element or Document");
       }
@@ -1421,9 +825,8 @@ export function installIntersectionObserver(
     let delay = Math.max(0, Math.trunc(Number(init.delay) || 0));
     if (!Number.isFinite(delay)) delay = 0;
     if (trackVisibility && delay < MIN_VISIBILITY_DELAY_MS) delay = MIN_VISIBILITY_DELAY_MS;
-    const callbackFn = callback as (entries: ObserverEntry[], observer: ObserverInstance) => void;
     Object.defineProperties(this, {
-      _callback: { configurable: true, value: callbackFn },
+      _callback: { configurable: true, value: callback },
       _targets: { configurable: true, value: new Map() },
       _pending: { configurable: true, value: [], writable: true },
       _delivery: { configurable: true, value: null, writable: true },
@@ -1441,14 +844,15 @@ export function installIntersectionObserver(
         value: state.scriptExecutionDisabled,
       },
     });
-  };
+  } as any;
 
   defineAttribute(IntersectionObserverImpl.prototype, "root", "_root");
-  defineAttribute(IntersectionObserverImpl.prototype, "rootMargin", "_margins", (value) =>
-    serializeMargins(value as Margin[]),
-  );
-  defineAttribute(IntersectionObserverImpl.prototype, "scrollMargin", "_scrollMargins", (value) =>
-    serializeMargins(value as Margin[]),
+  defineAttribute(IntersectionObserverImpl.prototype, "rootMargin", "_margins", serializeMargins);
+  defineAttribute(
+    IntersectionObserverImpl.prototype,
+    "scrollMargin",
+    "_scrollMargins",
+    serializeMargins,
   );
   defineAttribute(IntersectionObserverImpl.prototype, "thresholds", "_thresholds");
   defineAttribute(IntersectionObserverImpl.prototype, "delay", "_delay");
@@ -1459,7 +863,7 @@ export function installIntersectionObserver(
   });
 
   defineEnumerableProto(IntersectionObserverImpl.prototype, {
-    observe(this: ObserverInstance, target: ObserverTargetLike): void {
+    observe(this: ObserverInstance, target: any): void {
       assertObserver(this);
       if (!target || target.nodeType !== 1) {
         throw new TypeError("target must be an Element");
@@ -1473,7 +877,7 @@ export function installIntersectionObserver(
         if (this._targets.has(target)) this._check(target, true);
       });
     },
-    unobserve(this: ObserverInstance, target: ObserverTargetLike): void {
+    unobserve(this: ObserverInstance, target: any): void {
       assertObserver(this);
       if (arguments.length === 0 || !target || target.nodeType !== 1) {
         throw new TypeError("target must be an Element");
@@ -1494,7 +898,7 @@ export function installIntersectionObserver(
       active.delete(this);
       stopPolling();
     },
-    takeRecords(this: ObserverInstance): ObserverEntry[] {
+    takeRecords(this: ObserverInstance): any[] {
       assertObserver(this);
       const records = this._pending;
       this._pending = [];
@@ -1505,27 +909,24 @@ export function installIntersectionObserver(
   Object.defineProperties(IntersectionObserverImpl.prototype, {
     _check: {
       configurable: true,
-      value: function (this: ObserverInstance, target: ObserverTargetLike, resolve: boolean): void {
+      value: function (this: ObserverInstance, target: any, resolve: boolean): void {
         if (!this._targets.has(target)) return;
         const previous = this._targets.get(target);
         if (this._root == null && target.ownerDocument?.defaultView == null) {
           this._targets.set(target, null);
           return;
         }
-        const current = entryFor(this, target, pageWindow, resolve);
+        const current = entryFor(this, target, win, resolve);
         if (current === null) return;
-        let notify: boolean;
-        if (previous == null) {
-          // The first observation is never delayed.
-          notify = true;
-        } else if (this._delay > 0) {
-          const elapsed = current.time - previous.lastNotifiedTime;
-          if (elapsed <= this._delay) {
-            scheduleDelayWake(this, Math.max(1, Math.ceil(this._delay - elapsed) + 1));
-            return;
+        let notify = true;
+        if (previous != null) {
+          if (this._delay > 0) {
+            const elapsed = current.time - previous.lastNotifiedTime;
+            if (elapsed < this._delay) {
+              scheduleDelayWake(this, Math.ceil(this._delay - elapsed));
+              return;
+            }
           }
-          notify = crossed(previous, current, this._thresholds, this._trackVisibility);
-        } else {
           notify = crossed(previous, current, this._thresholds, this._trackVisibility);
         }
         this._targets.set(target, {
@@ -1544,7 +945,7 @@ export function installIntersectionObserver(
           try {
             this._callback.call(this, records, this);
           } catch (error) {
-            reportCallbackError(pageWindow, error);
+            reportCallbackError(win, error);
           }
         });
       },
@@ -1575,8 +976,10 @@ export function installIntersectionObserver(
     };
     if (win && win !== globalThis) {
       try {
-        Object.defineProperty(win as object, name, descriptor);
-      } catch {}
+        Object.defineProperty(win, name, descriptor);
+      } catch {
+        // The window may reject redefining a global property.
+      }
     }
     try {
       Object.defineProperty(globalThis, name, descriptor);

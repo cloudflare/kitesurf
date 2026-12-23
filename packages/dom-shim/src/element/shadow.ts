@@ -4,28 +4,17 @@
 
 // Implements shadow roots and slots plus declarative shadow-root conversion.
 
+import type { WrapperInfo } from "../node-base.js";
+import type * as Idl from "../idl/types.generated.js";
 import { animationsFor, type KsAnimation } from "../animations.js";
-import {
-  COMMENT_NODE,
-  DOCUMENT_FRAGMENT_NODE,
-  ELEMENT_NODE,
-  HTML_NS,
-  PROCESSING_INSTRUCTION_NODE,
-  TEXT_NODE,
-} from "../constants.js";
+import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
+import type { ShadowRootImpl } from "../collections.js";
 import { isValidCustomElementName } from "../custom-element-registry-idl.js";
 import { dispatchTrustedOnKey } from "../events/dispatch.js";
 import { KsEvent } from "../events/event.js";
 import { registerManualSlotScanner } from "../events/slotchange.js";
-import type * as Idl from "../idl/types.generated.js";
-import {
-  NodeBase,
-  ensureTemplateContent,
-  isTemplateElement,
-  type WrapperInfo,
-} from "../node-base.js";
-import { nodeOwnerDoc } from "../registries.js";
-import { recordCdpMutation } from "../record.js";
+import { installIdlHandlersOn } from "./event-handlers.js";
+import { defineReflectedBoolean, defineReflectedEnum, defineReflectedString } from "./reflect.js";
 import {
   customElementIsValue,
   declarativeShadowRoots,
@@ -40,10 +29,32 @@ import {
   shadowRootModes,
   shadowRootOptions,
 } from "../state.js";
-import { Element, elementAttributes } from "./element.js";
-import { installIdlHandlersOn } from "./event-handlers.js";
+import { ensureTemplateContent, isTemplateElement } from "../node-base.js";
+import { nodeOwnerDoc, templateOfContent } from "../registries.js";
+import { NodeBase, moveBefore, moveBeforeDetachedDocument } from "../node-base.js";
+import { DocumentImpl, DetachedDocument } from "../document.js";
+import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
+import { recordCdpMutation } from "../record.js";
+import { Element } from "./element.js";
+import { defineAttribute } from "./reflect.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
-import { asciiLowercaseFast, defineAttribute } from "./reflect.js";
+
+declare module "../idl/types.generated.js" {
+  interface HTMLTemplateElement {
+    shadowRootMode: string;
+    shadowRootDelegatesFocus: boolean;
+    shadowRootSerializable: boolean;
+    shadowRootSlotAssignment: string;
+    shadowRootClonable: boolean;
+    shadowRootCustomElementRegistry: string;
+  }
+}
+declare module "../collections.js" {
+  interface ShadowRootImpl {
+    readonly customElementRegistry: unknown;
+    fullscreenElement: Element | null;
+  }
+}
 
 // tag-attributes.ts installs name.
 interface HTMLSlotElement extends Pick<Idl.HTMLSlotElement, "name"> {}
@@ -59,77 +70,63 @@ function isSlotInShadowTree(slotId: number): boolean {
 // ----- manual slot assignment ---------------------------------------------
 // Per-document state, cleared on navigation so node ids from the previous document never answer
 // for the new one.
-const shadowRootSlotAssignment = new Map<number, "named" | "manual">();
-// The registry attachShadow({ customElementRegistry }) was given, by root id. An absent entry
-// means the root reads the global registry.
-const shadowRootCustomElementRegistries = new Map<number, object | null>();
-// A manual-mode slot's ordered nodes, by slot id. A node that left the host or moved to another
-// slot stays here until the next assign(); manualAssignedNodes filters it out.
-const manualSlotNodes = new Map<number, NodeBase[]>();
-// node id -> slot id, for O(1) reassignment checks and assignedSlot lookups.
-const manualNodeToSlot = new Map<number, number>();
-// slot id -> comma-joined effective assigned node ids, for coalescing slotchange.
-const manualSlotSnapshots = new Map<number, string>();
-
+const shadowRootStates = new Map<
+  number,
+  { slotAssignment: "named" | "manual"; registry: object | null | undefined }
+>();
+// A manual-mode slot's ordered nodes and last reported assignment, by slot id. A node that left
+// the host or moved to another slot stays here until the next assign() filters it out.
+const manualSlots = new Map<number, { nodes: NodeBase[]; snapshot: string }>();
 const pendingSlotchangeSlots = new Set<number>();
 let slotchangeScheduled = false;
 
 registerDocumentResetHook(() => {
-  shadowRootSlotAssignment.clear();
-  shadowRootCustomElementRegistries.clear();
-  manualSlotNodes.clear();
-  manualNodeToSlot.clear();
-  manualSlotSnapshots.clear();
+  shadowRootStates.clear();
+  manualSlots.clear();
   pendingSlotchangeSlots.clear();
   slotchangeScheduled = false;
 });
 
+registerDocumentResetHook(() => {
+  Object.assign(DocumentImpl.prototype, { moveBefore });
+  Object.assign(DetachedDocument.prototype, { moveBefore: moveBeforeDetachedDocument });
+});
+
+function domNumber(method: (id: number) => number, id: number): number {
+  try {
+    return method.call(dom, id);
+  } catch {
+    return -1;
+  }
+}
 function containingShadowRootOf(nodeId: number): number {
-  try {
-    return dom.containingShadowRootId(nodeId);
-  } catch {
-    return -1;
-  }
+  return domNumber(dom.containingShadowRootId, nodeId);
 }
-
 function shadowHostOf(rootId: number): number {
-  try {
-    return dom.shadowHostId(rootId);
-  } catch {
-    return -1;
-  }
+  return domNumber(dom.shadowHostId, rootId);
 }
-
 function parentNodeId(nodeId: number): number {
-  try {
-    return dom.parentId(nodeId);
-  } catch {
-    return -1;
-  }
+  return domNumber(dom.parentId, nodeId);
 }
 
 function isManualShadowRoot(rootId: number): boolean {
-  return rootId >= 0 && shadowRootSlotAssignment.get(rootId) === "manual";
+  return shadowRootStates.get(rootId)?.slotAssignment === "manual";
+}
+function slotContaining(nodeId: number): number | undefined {
+  for (const [slotId, record] of manualSlots) {
+    if (record.nodes.some((node) => node._id === nodeId)) return slotId;
+  }
+  return undefined;
 }
 
 // A manual assignment only shows while the slot sits in a manual root and the node is still a
 // direct child of that root's host and has not been handed to another slot.
 function manualAssignedNodes(slotId: number): NodeBase[] {
-  const candidates = manualSlotNodes.get(slotId);
-  if (!candidates || candidates.length === 0) return [];
-  // A disconnected slot, or one in a named root, keeps its recorded nodes for a later move into
-  // a manual root but reports none while it is outside one.
   const rootId = containingShadowRootOf(slotId);
   if (!isManualShadowRoot(rootId)) return [];
   const hostId = shadowHostOf(rootId);
   if (hostId < 0) return [];
-  const out: NodeBase[] = [];
-  for (const node of candidates) {
-    if (manualNodeToSlot.get(node._id) !== slotId) continue;
-    if (parentNodeId(node._id) !== hostId) continue;
-    out.push(node);
-  }
-  return out;
+  return (manualSlots.get(slotId)?.nodes ?? []).filter((node) => parentNodeId(node._id) === hostId);
 }
 
 function manualSnapshot(slotId: number): string {
@@ -146,7 +143,7 @@ function scheduleSlotchange(slotId: number): void {
   while (cur !== undefined && !visited.has(cur)) {
     visited.add(cur);
     pendingSlotchangeSlots.add(cur);
-    const outer = manualNodeToSlot.get(cur);
+    const outer = slotContaining(cur);
     cur =
       outer !== undefined && isManualShadowRoot(containingShadowRootOf(outer)) ? outer : undefined;
   }
@@ -187,16 +184,10 @@ function dispatchPendingSlotchanges(): void {
 // Re-checks manual-assignment slots when host children or slots in a manual root mutate.
 registerManualSlotScanner((rootId: number): boolean => {
   if (!isManualShadowRoot(rootId)) return false;
-  const seen = new Set<number>();
-  try {
-    for (const id of dom.querySelectorAllInSubtree(rootId, "slot")) seen.add(id);
-  } catch {}
-  for (const id of manualSlotSnapshots.keys()) seen.add(id);
-  for (const slotId of seen) {
-    const prev = manualSlotSnapshots.get(slotId) ?? "";
+  for (const [slotId, record] of manualSlots) {
     const next = manualSnapshot(slotId);
-    if (prev === next) continue;
-    manualSlotSnapshots.set(slotId, next);
+    if (record.snapshot === next) continue;
+    record.snapshot = next;
     scheduleSlotchange(slotId);
   }
   return true;
@@ -217,33 +208,25 @@ function directAssignedNodes(slotId: number): NodeBase[] {
 // DOM "find flattened slottables": a slot's assigned nodes, recursing through
 // nested slots and using its own slottable children when nothing is assigned.
 // https://dom.spec.whatwg.org/#find-flattened-slottables
-function findFlattenedSlottables(
-  slot: HTMLSlotElement,
-  activeStack = new Set<number>(),
-): NodeBase[] {
-  // activeStack holds the ancestor slots only, so a cycle stops while sibling slots still expand.
-  if (!isSlotInShadowTree(slot._id) || activeStack.has(slot._id)) return [];
-  activeStack.add(slot._id);
-  try {
-    let slottables = directAssignedNodes(slot._id);
-    if (slottables.length === 0) {
-      slottables = Array.from(slot.childNodes).filter(
-        (n) => n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE,
-      );
-    }
-
-    const result: NodeBase[] = [];
-    for (const node of slottables) {
-      if (node instanceof HTMLSlotElement && isSlotInShadowTree(node._id)) {
-        result.push(...findFlattenedSlottables(node, activeStack));
-      } else {
-        result.push(node);
-      }
-    }
-    return result;
-  } finally {
-    activeStack.delete(slot._id);
+function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number>()): NodeBase[] {
+  if (!isSlotInShadowTree(slot._id) || visited.has(slot._id)) return [];
+  visited.add(slot._id);
+  let slottables = directAssignedNodes(slot._id);
+  if (slottables.length === 0) {
+    slottables = Array.from(slot.childNodes).filter(
+      (n) => n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE,
+    );
   }
+  const result: NodeBase[] = [];
+  for (const node of slottables) {
+    if (node instanceof HTMLSlotElement && isSlotInShadowTree(node._id)) {
+      result.push(...findFlattenedSlottables(node, visited));
+    } else {
+      result.push(node);
+    }
+  }
+  visited.delete(slot._id);
+  return result;
 }
 
 // Slots take their assigned nodes from the wasm DOM in named mode, and from assign() in a manual
@@ -276,86 +259,54 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
     // assign() records the assignment wherever the slot is: a disconnected slot or one in a named
     // root keeps it for a later move into a manual root, and still unassigns from a manual slot
     // that held the node. https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign
-    const ordered = dedupeSlottables(nodes);
+    const ordered = Array.from(new Map(nodes.map((node) => [node._id, node])).values());
+    const ids = new Set(ordered.map((node) => node._id));
     const affected = new Set<number>();
     if (isManualShadowRoot(containingShadowRootOf(this._id))) affected.add(this._id);
-    for (const node of ordered) {
-      const previousSlotId = manualNodeToSlot.get(node._id);
-      if (previousSlotId === undefined || previousSlotId === this._id) continue;
-      if (isManualShadowRoot(containingShadowRootOf(previousSlotId))) affected.add(previousSlotId);
+    for (const [slotId, record] of manualSlots) {
+      if (record.nodes.some((node) => ids.has(node._id))) {
+        if (isManualShadowRoot(containingShadowRootOf(slotId))) affected.add(slotId);
+      }
     }
     // The last reported assignment is the pre-change state; the first assign falls back to the
     // current effective one. Comparing against it is what makes slotchange coalescing exact.
-    const before = new Map<number, string>();
-    for (const slotId of affected) {
-      before.set(slotId, manualSlotSnapshots.get(slotId) ?? manualSnapshot(slotId));
+    const before = new Map(
+      [...affected].map((id) => [id, manualSlots.get(id)?.snapshot ?? manualSnapshot(id)]),
+    );
+    for (const record of manualSlots.values()) {
+      record.nodes = record.nodes.filter((node) => !ids.has(node._id));
     }
-
-    clearSlotAssignment(this._id);
-    for (const node of ordered) {
-      const previousSlotId = manualNodeToSlot.get(node._id);
-      if (previousSlotId !== undefined && previousSlotId !== this._id) {
-        detachFromSlot(previousSlotId, node._id);
-      }
-      manualNodeToSlot.set(node._id, this._id);
-    }
-    if (ordered.length > 0) manualSlotNodes.set(this._id, ordered);
-    else manualSlotNodes.delete(this._id);
-
+    const current = manualSlots.get(this._id);
+    if (current) current.nodes = ordered;
+    else manualSlots.set(this._id, { nodes: ordered, snapshot: "" });
     for (const slotId of affected) {
+      const record = manualSlots.get(slotId);
+      if (!record) continue;
       const snapshot = manualSnapshot(slotId);
       if ((before.get(slotId) ?? "") === snapshot) continue;
-      manualSlotSnapshots.set(slotId, snapshot);
+      record.snapshot = snapshot;
       scheduleSlotchange(slotId);
     }
   }
 }
 
-// An ordered set: the first occurrence of a node wins.
-function dedupeSlottables(nodes: Array<NodeBase>): NodeBase[] {
-  const ordered: NodeBase[] = [];
-  const seen = new Set<number>();
-  for (const node of nodes) {
-    if (seen.has(node._id)) continue;
-    seen.add(node._id);
-    ordered.push(node);
-  }
-  return ordered;
-}
-
-// Drops a slot's recorded nodes and the reverse lookups that still point at it.
-function clearSlotAssignment(slotId: number): void {
-  const previous = manualSlotNodes.get(slotId);
-  if (!previous) return;
-  for (const node of previous) {
-    if (manualNodeToSlot.get(node._id) === slotId) manualNodeToSlot.delete(node._id);
-  }
-}
-
-function detachFromSlot(slotId: number, nodeId: number): void {
-  const list = manualSlotNodes.get(slotId);
-  if (!list) return;
-  const at = list.findIndex((candidate) => candidate._id === nodeId);
-  if (at >= 0) list.splice(at, 1);
-  if (list.length === 0) manualSlotNodes.delete(slotId);
-}
-
 // A manual assignment takes an Element or a Text; a comment, fragment, document or plain object
 // is not slottable.
 function isSlottableNode(value: unknown): value is NodeBase {
-  if (!(value instanceof NodeBase)) return false;
-  if (typeof value._id !== "number") return false;
-  return value.nodeType === ELEMENT_NODE || value.nodeType === TEXT_NODE;
+  return (
+    value instanceof NodeBase &&
+    typeof value._id === "number" &&
+    (value.nodeType === ELEMENT_NODE || value.nodeType === TEXT_NODE)
+  );
 }
 
 // The slot a node was manually assigned to, when that assignment is still in effect and the root
 // is open. https://dom.spec.whatwg.org/#dom-slotable-assignedslot
-function manualAssignedSlotFor(nodeId: number): HTMLSlotElement | null {
-  const slotId = manualNodeToSlot.get(nodeId);
+export function manualAssignedSlotFor(nodeId: number): HTMLSlotElement | null {
+  const slotId = slotContaining(nodeId);
   if (slotId === undefined) return null;
   const rootId = containingShadowRootOf(slotId);
-  if (!isManualShadowRoot(rootId)) return null;
-  if (shadowHostOf(rootId) !== parentNodeId(nodeId)) return null;
+  if (!isManualShadowRoot(rootId) || shadowHostOf(rootId) !== parentNodeId(nodeId)) return null;
   if (shadowRootModes.get(rootId) === "closed") return null;
   const slot = nodeFor(slotId);
   return slot instanceof HTMLSlotElement ? slot : null;
@@ -363,25 +314,14 @@ function manualAssignedSlotFor(nodeId: number): HTMLSlotElement | null {
 
 // The slot a node is assigned to: manual assignment in a manual root, the wasm algorithm in a
 // named one. https://dom.spec.whatwg.org/#dom-slotable-assignedslot
-function resolvedAssignedSlotFor(nodeId: number): HTMLSlotElement | null {
+export function resolvedAssignedSlotFor(nodeId: number): HTMLSlotElement | null {
   const parentId = parentNodeId(nodeId);
   if (parentId < 0) return null;
-  let rootId: number;
-  try {
-    rootId = dom.shadowRootId(parentId);
-  } catch {
-    return null;
-  }
-  if (rootId < 0) return null;
-  if (shadowRootModes.get(rootId) === "closed") return null;
+  const rootId = domNumber(dom.shadowRootId, parentId);
+  if (rootId < 0 || shadowRootModes.get(rootId) === "closed") return null;
   // A manual root never falls through to the named-slot result the wasm tree still holds.
   if (isManualShadowRoot(rootId)) return manualAssignedSlotFor(nodeId);
-  let slotId: number;
-  try {
-    slotId = dom.assignedSlotOf(nodeId);
-  } catch {
-    return null;
-  }
+  const slotId = domNumber(dom.assignedSlotOf, nodeId);
   if (slotId < 0) return null;
   const slot = nodeFor(slotId);
   return slot instanceof HTMLSlotElement ? slot : null;
@@ -389,7 +329,7 @@ function resolvedAssignedSlotFor(nodeId: number): HTMLSlotElement | null {
 
 // DOM §4.9: built-in HTML elements allowed to host a shadow root.
 // https://dom.spec.whatwg.org/#dom-element-attachshadow
-const SHADOW_HOST_SAFELIST: ReadonlySet<string> = new Set([
+export const SHADOW_HOST_SAFELIST = new Set([
   "article",
   "aside",
   "blockquote",
@@ -410,74 +350,38 @@ const SHADOW_HOST_SAFELIST: ReadonlySet<string> = new Set([
   "span",
 ]);
 
-function isValidShadowHostName(localName: string): boolean {
+export function isValidShadowHostName(localName: string): boolean {
   return SHADOW_HOST_SAFELIST.has(localName) || isValidCustomElementName(localName);
 }
 
-// ShadowRootInit.slotAssignment: an omitted member takes the "named" default.
-function shadowRootSlotAssignmentFrom(value: unknown): "named" | "manual" {
-  if (value === undefined || value === "named") return "named";
-  if (value === "manual") return "manual";
-  throw new TypeError(
-    `Failed to execute 'attachShadow' on 'Element': The provided value '${String(value)}' is not a valid enum value of type SlotAssignmentMode.`,
+function isIterableValue(value: unknown): value is Iterable<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof Reflect.get(value, Symbol.iterator) === "function"
   );
-}
-
-// ShadowRootInit.customElementRegistry: null explicitly detaches the root from every registry.
-function shadowRootRegistryFrom(value: unknown): object | null | undefined {
-  if (value === undefined || value === null) return value;
-  if (typeof value === "object") return value;
-  throw new TypeError(
-    "Failed to execute 'attachShadow' on 'Element': Failed to read the 'customElementRegistry' property from 'ShadowRootInit'.",
-  );
-}
-
-// The `is` value a customized built-in was created with, else its attribute, else "".
-function shadowHostIsValue(host: Element): string {
-  return customElementIsValue.get(host) ?? host.getAttribute("is") ?? "";
-}
-
-function isIterableValue(value: object | Function): value is Iterable<unknown> {
-  return typeof Reflect.get(value, Symbol.iterator) === "function";
 }
 
 // HTML §4.13.3: a definition whose `disabledFeatures` contains the exact string "shadow"
 // forbids attachShadow. The registry's record is private, so the constructor is read through
 // get(); a customized built-in is looked up by its `is` value.
 function definitionDisablesShadow(registry: object, host: Element): boolean {
-  const get = Reflect.get(registry, "get");
+  if (host.namespaceURI !== HTML_NS) return false;
+  const get: unknown = Reflect.get(registry, "get");
   if (typeof get !== "function") return false;
   const lookupKey = isValidCustomElementName(host.localName)
     ? host.localName
-    : shadowHostIsValue(host);
+    : (customElementIsValue.get(host) ?? host.getAttribute("is") ?? "");
   if (lookupKey === "") return false;
   const ctor: unknown = Reflect.apply(get, registry, [lookupKey]);
   if (ctor === null || (typeof ctor !== "function" && typeof ctor !== "object")) return false;
   const features: unknown = Reflect.get(ctor, "disabledFeatures");
-  if (features === null || features === undefined) return false;
-  if (typeof features !== "object" && typeof features !== "function") return false;
+  if (features === null || (typeof features !== "object" && typeof features !== "function")) {
+    return false;
+  }
   if (!isIterableValue(features)) return false;
-  for (const feature of features) {
-    if (feature === "shadow") return true;
-  }
+  for (const feature of features) if (feature === "shadow") return true;
   return false;
-}
-
-function isShadowDisabledForHost(host: Element): boolean {
-  const customElements: unknown = ksGlobalByKey.customElements;
-  if (!customElements || typeof customElements !== "object") return false;
-  // The host seam some embeddings install: an explicit feature query on the registry.
-  const check = Reflect.get(customElements, Symbol.for("kitesurf.customElementDisabledFeatures"));
-  if (typeof check === "function") {
-    const disabled: unknown = Reflect.apply(check, undefined, [
-      host.localName,
-      shadowHostIsValue(host),
-      "shadow",
-    ]);
-    if (disabled === true) return true;
-  }
-  if (host.namespaceURI !== HTML_NS) return false;
-  return definitionDisablesShadow(customElements, host);
 }
 
 Object.defineProperty(Element.prototype, "attachShadow", {
@@ -493,8 +397,22 @@ Object.defineProperty(Element.prototype, "attachShadow", {
     }
     // WebIDL dictionary conversion: the enum and the registry are read before the algorithm, so a
     // bad value throws a TypeError rather than a NotSupportedError.
-    const slotAssignment = shadowRootSlotAssignmentFrom(opts.slotAssignment);
-    const customElementRegistry = shadowRootRegistryFrom(opts.customElementRegistry);
+    const slotAssignment = opts.slotAssignment === undefined ? "named" : opts.slotAssignment;
+    if (slotAssignment !== "named" && slotAssignment !== "manual") {
+      throw new TypeError(
+        `Failed to execute 'attachShadow' on 'Element': The provided value '${String(slotAssignment)}' is not a valid enum value of type SlotAssignmentMode.`,
+      );
+    }
+    const customElementRegistry = opts.customElementRegistry;
+    if (
+      customElementRegistry !== undefined &&
+      customElementRegistry !== null &&
+      typeof customElementRegistry !== "object"
+    ) {
+      throw new TypeError(
+        "Failed to execute 'attachShadow' on 'Element': Failed to read the 'customElementRegistry' property from 'ShadowRootInit'.",
+      );
+    }
     if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
       throw new DOMException(
         "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
@@ -521,7 +439,30 @@ Object.defineProperty(Element.prototype, "attachShadow", {
       );
     }
     // HTML §4.13.3: a custom element whose definition disables shadow roots cannot attach one.
-    if (isShadowDisabledForHost(this)) {
+    const customElements: unknown = ksGlobalByKey.customElements;
+    const checkDisabled =
+      customElements && typeof customElements === "object"
+        ? Reflect.get(customElements, Symbol.for("kitesurf.customElementDisabledFeatures"))
+        : undefined;
+    if (typeof checkDisabled === "function") {
+      const isAttr = customElementIsValue.get(this) ?? this.getAttribute("is") ?? "";
+      const isDisabled = checkDisabled as (
+        localName: string,
+        isAttr: string,
+        feature: string,
+      ) => boolean;
+      if (isDisabled(this.localName, isAttr, "shadow")) {
+        throw new DOMException(
+          "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element",
+          "NotSupportedError",
+        );
+      }
+    }
+    if (
+      customElements &&
+      typeof customElements === "object" &&
+      definitionDisablesShadow(customElements, this)
+    ) {
       throw new DOMException(
         "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element",
         "NotSupportedError",
@@ -532,10 +473,7 @@ Object.defineProperty(Element.prototype, "attachShadow", {
       throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
     }
     shadowRootModes.set(rootId, mode);
-    shadowRootSlotAssignment.set(rootId, slotAssignment);
-    if (customElementRegistry !== undefined) {
-      shadowRootCustomElementRegistries.set(rootId, customElementRegistry);
-    }
+    shadowRootStates.set(rootId, { slotAssignment, registry: customElementRegistry });
     shadowRootOptions.set(rootId, {
       delegatesFocus: Boolean(opts.delegatesFocus),
       serializable: Boolean(opts.serializable),
@@ -580,7 +518,7 @@ defineAttribute(Element.prototype, "shadowRoot", {
 
 // `contextHost` is the element a fragment was parsed into: during parsing it is the fragment's
 // root, so a template that is its direct child never gives it a shadow root.
-function applyDeclarativeShadowRoots(
+export function applyDeclarativeShadowRoots(
   root: Pick<Idl.Document, "querySelectorAll"> & { _id?: number },
   contextHost?: number,
   preScannedTemplateIds?: readonly number[],
@@ -656,21 +594,16 @@ function applyDeclarativeShadowRoots(
   const tplCount = tpls ? tpls.length : 0;
   if (rawMatches.length <= tplCount) return;
   const nestedTemplates = new Set<number>();
-  for (let i = 0; i < rawMatches.length; i++) {
-    let cur = rawMatches[i];
-    let outerTpl = -1;
+  for (let match = 0; match < rawMatches.length; match++) {
+    let cur = rawMatches[match];
     for (let depth = 0; depth < 256; depth++) {
-      let parent: number;
-      try {
-        parent = dom.parentId(cur);
-      } catch {
-        break;
-      }
+      const parent = domNumber(dom.parentId, cur);
       if (parent < 0 || parent === rootId) break;
-      if (isTemplateElement(parent)) outerTpl = parent;
-      cur = parent;
+      const templateId = templateOfContent.get(parent);
+      if (templateId !== undefined) nestedTemplates.add(templateId);
+      else if (isTemplateElement(parent)) nestedTemplates.add(parent);
+      cur = templateId ?? parent;
     }
-    if (outerTpl >= 0) nestedTemplates.add(outerTpl);
   }
   for (const tplId of nestedTemplates) {
     try {
@@ -691,20 +624,18 @@ function shadowHostOfNode(node: object): Element | null {
 function isShadowRootNodeLike(
   node: { readonly nodeType: number } | null | undefined,
 ): node is NodeBase {
-  return (
-    !!node && node.nodeType === DOCUMENT_FRAGMENT_NODE && shadowHostOfNode(node) instanceof Element
-  );
+  return node?.nodeType === DOCUMENT_FRAGMENT_NODE && shadowHostOfNode(node) instanceof Element;
 }
 
 /** True when `node` currently sits inside any shadow tree (open or closed). */
-function isInShadowTree(node: NodeBase | null | undefined): boolean {
+export function isInShadowTree(node: NodeBase | null | undefined): boolean {
   if (!node || typeof node._id !== "number" || node._id < 0) return false;
   return containingShadowRootOf(node._id) >= 0;
 }
 
 // HTML "execute the script block": a script in a shadow tree reports no currentScript, while one
 // removed from the tree before it ran is ordinary again.
-function resolveCurrentScriptForDocument(candidate: Element | null): Element | null {
+export function resolveCurrentScriptForDocument(candidate: Element | null): Element | null {
   if (!candidate) return null;
   return isInShadowTree(candidate) ? null : candidate;
 }
@@ -715,38 +646,34 @@ function isShadowIncludingInclusiveAncestorNode(ancestor: NodeBase, node: NodeBa
   let cur: NodeBase | null = node;
   for (let hops = 0; cur && hops < MAX_RETARGET_HOPS; hops++) {
     if (cur === ancestor) return true;
-    const parent: NodeBase["parentNode"] = cur.parentNode;
-    if (parent && "_id" in parent) {
-      cur = parent;
-    } else if (isShadowRootNodeLike(cur)) {
-      cur = shadowHostOfNode(cur);
-    } else {
-      break;
-    }
+    const parent: NodeBase | DetachedDocument | null = cur.parentNode;
+    if (parent && "_id" in parent) cur = parent;
+    else if (isShadowRootNodeLike(cur)) cur = shadowHostOfNode(cur);
+    else return false;
   }
   return false;
 }
 
 // CSSOM View hit testing reports Text nodes and the root itself; both retarget through the host.
-function retargetHitTestElement(rawHit: NodeBase | null, contextRoot: NodeBase): Element | null {
-  let cur: NodeBase | null = rawHit;
-  if (!cur) return null;
-  if (cur.nodeType === TEXT_NODE) {
-    const parent: NodeBase["parentNode"] = cur.parentNode;
+export function retargetHitTestElement(
+  rawHit: NodeBase | null,
+  contextRoot: NodeBase,
+): Element | null {
+  let cur = rawHit;
+  if (cur?.nodeType === TEXT_NODE) {
+    const parent = cur.parentNode;
     cur = parent && "_id" in parent ? parent : null;
   }
   // A text child of a shadow root has no element inside that tree, so its flat-tree parent is
   // the shadow host.
-  if (cur && cur.nodeType === DOCUMENT_FRAGMENT_NODE) {
-    const host = shadowHostOfNode(cur);
-    if (host) cur = host;
-  }
+  if (cur?.nodeType === DOCUMENT_FRAGMENT_NODE) cur = shadowHostOfNode(cur) ?? cur;
   if (!(cur instanceof Element)) return null;
   let element: Element = cur;
   for (let hops = 0; hops < MAX_RETARGET_HOPS; hops++) {
     const root = element.getRootNode();
-    if (!isShadowRootNodeLike(root)) return element;
-    if (isShadowIncludingInclusiveAncestorNode(root, contextRoot)) return element;
+    if (!isShadowRootNodeLike(root) || isShadowIncludingInclusiveAncestorNode(root, contextRoot)) {
+      return element;
+    }
     const host = shadowHostOfNode(root);
     if (!host) return element;
     element = host;
@@ -755,7 +682,7 @@ function retargetHitTestElement(rawHit: NodeBase | null, contextRoot: NodeBase):
 }
 
 // The element stack `elementsFromPoint` answers, deduplicated after retargeting.
-function retargetHitTestElements(
+export function retargetHitTestElements(
   rawHits: ReadonlyArray<NodeBase | null>,
   contextRoot: NodeBase,
 ): Element[] {
@@ -772,32 +699,28 @@ function retargetHitTestElements(
 
 // DOM §4.5 "clone a node" step 5: a clonable root is deep-cloned onto the clone whatever the
 // shallow flag said. The cloned root is not declarative, so a later attachShadow can replace it.
-function cloneClonableShadowRoot(
+export function cloneClonableShadowRoot(
   source: NodeBase,
   target: NodeBase,
   cloneChild: (child: NodeBase) => NodeBase | null,
 ): boolean {
   if (!(source instanceof Element) || !(target instanceof Element)) return false;
   const srcRootId = dom.shadowRootId(source._id);
-  if (srcRootId < 0) return false;
   const opts = shadowRootOptions.get(srcRootId);
-  if (!opts?.clonable) return false;
-  if (dom.shadowRootId(target._id) >= 0) return false;
-  const registry = shadowRootCustomElementRegistries.get(srcRootId);
+  if (srcRootId < 0 || !opts?.clonable || dom.shadowRootId(target._id) >= 0) return false;
+  const state = shadowRootStates.get(srcRootId);
+  const registry = state?.registry;
   const cloned = target.attachShadow({
     mode: shadowRootModes.get(srcRootId) ?? "open",
     delegatesFocus: opts.delegatesFocus,
     serializable: opts.serializable,
     clonable: true,
-    slotAssignment: shadowRootSlotAssignment.get(srcRootId) ?? "named",
+    slotAssignment: state?.slotAssignment ?? "named",
     ...(registry !== undefined ? { customElementRegistry: registry } : {}),
   });
-  const srcRoot = shadowRootFor(srcRootId);
-  if (srcRoot) {
-    for (const child of Array.from(srcRoot.childNodes)) {
-      const clone = cloneChild(child);
-      if (clone) cloned.appendChild(clone);
-    }
+  for (const child of Array.from(shadowRootFor(srcRootId)?.childNodes ?? [])) {
+    const clone = cloneChild(child);
+    if (clone) cloned.appendChild(clone);
   }
   return true;
 }
@@ -813,166 +736,87 @@ function shadowRootFlags(rootId: number): number {
 }
 
 // ----- getHTML serialization with manual shadow roots ----------------------
-const MAX_SERIALIZE_NODES = 100_000;
-
-const VOID_ELEMENTS: ReadonlySet<string> = new Set([
-  "area",
-  "base",
-  "br",
-  "col",
-  "embed",
-  "hr",
-  "img",
-  "input",
-  "link",
-  "meta",
-  "param",
-  "source",
-  "track",
-  "wbr",
-]);
-
-const RAW_TEXT_ELEMENTS: ReadonlySet<string> = new Set([
-  "script",
-  "style",
-  "xmp",
-  "iframe",
-  "noembed",
-  "noframes",
-  "plaintext",
-]);
-
-const ATTRIBUTE_ESCAPES: Record<string, string> = {
-  "&": "&amp;",
-  '"': "&quot;",
-  "<": "&lt;",
-  ">": "&gt;",
-  "\u00a0": "&nbsp;",
-};
-
-const TEXT_ESCAPES: Record<string, string> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  "\u00a0": "&nbsp;",
-};
-
-function escapeAttributeValue(value: string): string {
-  return value.replace(/[&"<>\u00a0]/g, (ch) => ATTRIBUTE_ESCAPES[ch] ?? ch);
-}
-
-function escapeTextContent(value: string): string {
-  return value.replace(/[&<>\u00a0]/g, (ch) => TEXT_ESCAPES[ch] ?? ch);
-}
-
-function isRawTextElement(localName: string, scriptless: boolean): boolean {
-  return RAW_TEXT_ELEMENTS.has(localName) || (!scriptless && localName === "noscript");
-}
-
-interface SerializeState {
-  budget: number;
-  includedRootIds: ReadonlySet<number>;
-  scriptless: boolean;
-}
-
 // The declarative template's start tag, in the HTML serialization algorithm's attribute order:
 // mode, delegatesFocus, serializable, slotAssignment, clonable.
-function formatDeclarativeShadowTemplateOpenTag(rootId: number): string {
+export function formatDeclarativeShadowTemplateOpenTag(rootId: number): string {
   const opts = shadowRootOptions.get(rootId);
   const mode = shadowRootModes.get(rootId) === "closed" ? "closed" : "open";
   let tag = `<template shadowrootmode="${mode}"`;
   if (opts?.delegatesFocus) tag += ` shadowrootdelegatesfocus=""`;
   if (opts?.serializable) tag += ` shadowrootserializable=""`;
-  if (shadowRootSlotAssignment.get(rootId) === "manual") {
+  if (shadowRootStates.get(rootId)?.slotAssignment === "manual") {
     tag += ` shadowrootslotassignment="manual"`;
   }
   if (opts?.clonable) tag += ` shadowrootclonable=""`;
   return tag + ">";
 }
 
-function serializeNode(node: NodeBase, state: SerializeState): string {
-  if (state.budget <= 0) return "";
-  state.budget -= 1;
-  if (node instanceof Element) return serializeElement(node, state);
-  switch (node.nodeType) {
-    case TEXT_NODE:
-      return escapeTextContent(node.data ?? "");
-    case COMMENT_NODE:
-      return `<!--${node.data ?? ""}-->`;
-    case PROCESSING_INSTRUCTION_NODE:
-      return `<?${node.nodeName} ${node.data ?? ""}?>`;
-    default:
-      return "";
-  }
+function outerHtmlOf(nodeId: number, scriptless: boolean): string {
+  return scriptless ? dom.outerHTMLWithoutScripting(nodeId) : dom.outerHTML(nodeId);
 }
 
-function serializeElement(element: Element, state: SerializeState): string {
-  const tag = element.localName;
-  let out = `<${tag}`;
-  for (const name of element.getAttributeNames()) {
-    const value = element.getAttribute(name);
-    if (value === null) continue;
-    out += ` ${name}="${escapeAttributeValue(value)}"`;
-  }
-  out += ">";
-  if (VOID_ELEMENTS.has(tag)) return out;
-  // A host's declarative template comes before its light DOM children.
-  out += serializeShadowTemplateOf(element, state);
-  out += serializeChildrenOf(element._id, state, isRawTextElement(tag, state.scriptless));
-  return out + `</${tag}>`;
-}
-
-function serializeShadowTemplateOf(element: Element, state: SerializeState): string {
-  const rootId = dom.shadowRootId(element._id);
-  if (rootId < 0 || !state.includedRootIds.has(rootId)) return "";
-  return (
-    formatDeclarativeShadowTemplateOpenTag(rootId) +
-    serializeChildrenOf(rootId, state, false) +
-    "</template>"
-  );
-}
-
-function serializeChildrenOf(nodeId: number, state: SerializeState, rawText: boolean): string {
-  const parent = nodeFor(nodeId);
-  if (!parent) return "";
-  // A settled template keeps its children in its content fragment.
-  const children = isTemplateElement(nodeId)
-    ? ensureTemplateContent(nodeId).childNodes
-    : parent.childNodes;
-  let out = "";
-  for (let i = 0; i < children.length; i++) {
-    const child = children[i];
-    if (!child) continue;
-    if (rawText && child.nodeType === TEXT_NODE) {
-      out += child.data ?? "";
-      continue;
-    }
-    out += serializeNode(child, state);
-  }
-  return out;
-}
-
-// The HTML fragment serialization algorithm over `rootNode`'s children, used when a manual shadow
-// root must be written and the wasm fast path cannot express shadowrootslotassignment.
-function serializeSubtreeWithShadowRoots(
-  rootNode: number,
-  includedRootIds: ReadonlySet<number>,
-  isScriptless: boolean,
+// The wasm serializer cannot write shadowrootslotassignment, so a manual root makes the tree
+// around it walk in JS while unmarked subtrees still serialize through the wasm path.
+function serializeWithManualRoots(
+  target: number,
+  ids: readonly number[],
+  scriptless: boolean,
 ): string {
-  const state: SerializeState = {
-    budget: MAX_SERIALIZE_NODES,
-    includedRootIds,
-    scriptless: isScriptless,
-  };
-  const node = nodeFor(rootNode);
-  if (!node) return "";
-  // getHTML on a host writes that host's own root before its light DOM children.
-  const ownTemplate = node instanceof Element ? serializeShadowTemplateOf(node, state) : "";
-  return ownTemplate + serializeChildrenOf(rootNode, state, false);
+  const included = new Set(ids);
+  const manual = new Set(ids.filter((id) => shadowRootStates.get(id)?.slotAssignment === "manual"));
+  const nonManual = ids.filter((id) => !manual.has(id));
+  const nonManualRoots = Uint32Array.from(nonManual);
+  const flags = Uint8Array.from(nonManual, shadowRootFlags);
+  const marked = new Set<number>();
+  for (const rootId of manual) {
+    let cur = shadowHostOf(rootId);
+    while (cur >= 0 && !marked.has(cur)) {
+      marked.add(cur);
+      const templateId = templateOfContent.get(cur);
+      if (templateId !== undefined) {
+        cur = templateId;
+        continue;
+      }
+      const parent = dom.parentId(cur);
+      cur = parent >= 0 ? parent : shadowHostOf(cur);
+    }
+  }
+  function serializeNode(nodeId: number): string {
+    if (isTemplateElement(nodeId)) ensureTemplateContent(nodeId);
+    const outer = outerHtmlOf(nodeId, scriptless);
+    const open = outer.slice(0, outer.indexOf(">") + 1);
+    const node = nodeFor(nodeId);
+    if (!(node instanceof Element) || outer.length === open.length) return outer;
+    const isMarked = marked.has(nodeId);
+    const rootId = isMarked ? dom.shadowRootId(nodeId) : -1;
+    const template =
+      rootId >= 0 && included.has(rootId)
+        ? formatDeclarativeShadowTemplateOpenTag(rootId) + serializeChildren(rootId) + "</template>"
+        : "";
+    const inner = isMarked
+      ? serializeChildren(nodeId)
+      : dom.getHTML(nodeId, nonManualRoots, flags, scriptless);
+    return open + template + inner + `</${node.localName}>`;
+  }
+  function serializeChildren(parentId: number): string {
+    const id = isTemplateElement(parentId) ? ensureTemplateContent(parentId)._id : parentId;
+    let out = "";
+    for (const childId of dom.childIds(id)) out += serializeNode(childId);
+    return out;
+  }
+  const targetNode = nodeFor(target);
+  const ownRootId = targetNode instanceof Element ? dom.shadowRootId(target) : -1;
+  let out = "";
+  if (ownRootId >= 0 && included.has(ownRootId)) {
+    out += formatDeclarativeShadowTemplateOpenTag(ownRootId);
+    out += serializeChildren(ownRootId);
+    out += "</template>";
+  }
+  return out + serializeChildren(target);
 }
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
-function getHTMLOf(node: Element, options: unknown): string {
+export function getHTMLOf(node: Element, options: unknown): string {
   const fail = (what: string): never => {
     throw new TypeError(`Failed to execute 'getHTML': ${what}`);
   };
@@ -1013,10 +857,8 @@ function getHTMLOf(node: Element, options: unknown): string {
     }
   }
   const scriptless = inScriptlessDocument(node);
-  // The wasm serializer cannot write shadowrootslotassignment, so one manual root anywhere in
-  // the set moves the whole serialization to the JS walk.
-  if (ids.some((id) => shadowRootSlotAssignment.get(id) === "manual")) {
-    return serializeSubtreeWithShadowRoots(target, new Set(ids), scriptless);
+  if (ids.some((id) => shadowRootStates.get(id)?.slotAssignment === "manual")) {
+    return serializeWithManualRoots(target, ids, scriptless);
   }
   const flags = Uint8Array.from(ids, shadowRootFlags);
   return dom.getHTML(target, Uint32Array.from(ids), flags, scriptless);
@@ -1027,213 +869,70 @@ function getHTMLOf(node: Element, options: unknown): string {
 Element.prototype.getHTML = function getHTML(this: Element, options: unknown = undefined): string {
   return getHTMLOf(this, options);
 };
+Object.assign(Element.prototype, { moveBefore });
 
 // ----- IDL gap installers -------------------------------------------------
 // The parent wiring calls these before finalizeInterface, which then brand-checks and re-shapes
 // the members. Both installers are idempotent, and install only own, enumerable members.
 
-function requireShadowRootId(receiver: unknown): number {
-  if (receiver === null || typeof receiver !== "object") {
-    throw new TypeError("Illegal invocation");
-  }
-  const id: unknown = Reflect.get(receiver, "_id");
-  if (typeof id !== "number") throw new TypeError("Illegal invocation");
-  return id;
-}
-
-function requireElement(receiver: unknown): Element {
-  if (!(receiver instanceof Element)) throw new TypeError("Illegal invocation");
-  return receiver;
-}
-
-function defineOwnAccessor(
-  proto: object,
-  name: string,
-  get: (this: unknown) => unknown,
-  set?: (this: unknown, value: unknown) => void,
-): void {
-  const current = Object.getOwnPropertyDescriptor(proto, name);
-  if (current && !current.configurable) return;
-  Object.defineProperty(proto, name, {
-    get,
-    ...(set === undefined ? {} : { set }),
-    enumerable: true,
-    configurable: true,
-  });
-}
-
-function templateAttribute(receiver: unknown, name: string): string | null {
-  return elementAttributes.get.call(requireElement(receiver), name);
-}
-
-function setTemplateAttribute(receiver: unknown, name: string, value: string): void {
-  elementAttributes.set.call(requireElement(receiver), name, value);
-}
-
-function templateBooleanAttribute(receiver: unknown, name: string): boolean {
-  return elementAttributes.has.call(requireElement(receiver), name);
-}
-
-function setTemplateBooleanAttribute(receiver: unknown, name: string, value: unknown): void {
-  const element = requireElement(receiver);
-  if (value) elementAttributes.set.call(element, name, "");
-  else elementAttributes.remove.call(element, name);
-}
-
-// A reflected enumerated attribute reads its canonical keyword and stores the raw input.
-// https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
-function templateEnumAttribute(
-  receiver: unknown,
-  name: string,
-  keywords: ReadonlySet<string>,
-): string {
-  const raw = templateAttribute(receiver, name);
-  if (raw === null) return "";
-  const lower = asciiLowercaseFast(raw);
-  return keywords.has(lower) ? lower : "";
-}
-
-const TEMPLATE_SHADOW_ROOT_MODES: ReadonlySet<string> = new Set(["open", "closed"]);
-const TEMPLATE_SLOT_ASSIGNMENT_MODES: ReadonlySet<string> = new Set(["named", "manual"]);
-
 let shadowRootIdlGapsInstalled = false;
 let templateIdlGapsInstalled = false;
 
 /** Installs ShadowRoot's non-sanitizer IDL gaps, and manual slot assignment, on its prototype. */
-function installShadowRootIdlGaps(shadowRootProto: object): void {
+export function installShadowRootIdlGaps(shadowRootProto: ShadowRootImpl): void {
   if (shadowRootIdlGapsInstalled) return;
   shadowRootIdlGapsInstalled = true;
-  defineOwnAccessor(shadowRootProto, "slotAssignment", function (this: unknown) {
-    return shadowRootSlotAssignment.get(requireShadowRootId(this)) ?? "named";
+  defineAttribute(shadowRootProto, "slotAssignment", {
+    get() {
+      return shadowRootStates.get(this._id)?.slotAssignment ?? "named";
+    },
   });
-  defineOwnAccessor(shadowRootProto, "customElementRegistry", function (this: unknown) {
-    const id = requireShadowRootId(this);
-    if (shadowRootCustomElementRegistries.has(id)) {
-      return shadowRootCustomElementRegistries.get(id) ?? null;
-    }
-    const registry: unknown = ksGlobalByKey.customElements;
-    return registry === undefined ? null : registry;
+  defineAttribute(shadowRootProto, "customElementRegistry", {
+    get() {
+      const state = shadowRootStates.get(this._id);
+      if (state && state.registry !== undefined) return state.registry;
+      return ksGlobalByKey.customElements ?? null;
+    },
   });
   // model.generated.ts marks fullscreenElement lenientSetter, so idl-conformance requires a
   // setter; nothing inside a shadow root is ever fullscreen.
-  defineOwnAccessor(
-    shadowRootProto,
-    "fullscreenElement",
-    function (this: unknown) {
-      requireShadowRootId(this);
+  defineAttribute(shadowRootProto, "fullscreenElement", {
+    get() {
       return null;
     },
-    function (this: unknown, _value: unknown) {},
-  );
-  Object.defineProperty(shadowRootProto, "getAnimations", {
-    value: function getAnimations(this: unknown): KsAnimation[] {
-      requireShadowRootId(this);
+    set() {},
+  });
+  Object.assign(shadowRootProto, {
+    getAnimations(this: unknown): KsAnimation[] {
       return animationsFor(this, true);
     },
-    writable: true,
-    enumerable: true,
-    configurable: true,
   });
   installIdlHandlersOn(shadowRootProto, ["onslotchange"] as const);
 }
 
 /** Installs all eight HTMLTemplateElement IDL gaps, including the declarative shadow DOM set. */
-function installTemplateIdlGaps(templateProto: object): void {
+export function installTemplateIdlGaps(templateProto: Element & Idl.HTMLTemplateElement): void {
   if (templateIdlGapsInstalled) return;
   templateIdlGapsInstalled = true;
-  defineOwnAccessor(templateProto, "content", function (this: unknown) {
-    return ensureTemplateContent(requireElement(this)._id);
+  defineAttribute(templateProto, "content", {
+    get() {
+      return ensureTemplateContent(this._id);
+    },
   });
-  defineOwnAccessor(
-    templateProto,
-    "htmlFor",
-    function (this: unknown) {
-      return templateAttribute(this, "for") ?? "";
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateAttribute(this, "for", String(value));
-    },
-  );
-  defineOwnAccessor(
-    templateProto,
-    "shadowRootMode",
-    function (this: unknown) {
-      return templateEnumAttribute(this, "shadowrootmode", TEMPLATE_SHADOW_ROOT_MODES);
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateAttribute(this, "shadowrootmode", String(value));
-    },
-  );
-  defineOwnAccessor(
-    templateProto,
-    "shadowRootDelegatesFocus",
-    function (this: unknown) {
-      return templateBooleanAttribute(this, "shadowrootdelegatesfocus");
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateBooleanAttribute(this, "shadowrootdelegatesfocus", value);
-    },
-  );
-  defineOwnAccessor(
-    templateProto,
-    "shadowRootClonable",
-    function (this: unknown) {
-      return templateBooleanAttribute(this, "shadowrootclonable");
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateBooleanAttribute(this, "shadowrootclonable", value);
-    },
-  );
-  defineOwnAccessor(
-    templateProto,
-    "shadowRootSerializable",
-    function (this: unknown) {
-      return templateBooleanAttribute(this, "shadowrootserializable");
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateBooleanAttribute(this, "shadowrootserializable", value);
-    },
-  );
-  defineOwnAccessor(
-    templateProto,
-    "shadowRootSlotAssignment",
-    function (this: unknown) {
-      return templateEnumAttribute(
-        this,
-        "shadowrootslotassignment",
-        TEMPLATE_SLOT_ASSIGNMENT_MODES,
-      );
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateAttribute(this, "shadowrootslotassignment", String(value));
-    },
-  );
-  defineOwnAccessor(
+  defineReflectedString(templateProto, "htmlFor", "for");
+  defineReflectedEnum(templateProto, "shadowRootMode", "shadowrootmode", ["open", "closed"]);
+  defineReflectedBoolean(templateProto, "shadowRootDelegatesFocus", "shadowrootdelegatesfocus");
+  defineReflectedBoolean(templateProto, "shadowRootClonable", "shadowrootclonable");
+  defineReflectedBoolean(templateProto, "shadowRootSerializable", "shadowrootserializable");
+  defineReflectedEnum(templateProto, "shadowRootSlotAssignment", "shadowrootslotassignment", [
+    "named",
+    "manual",
+  ]);
+  defineReflectedString(
     templateProto,
     "shadowRootCustomElementRegistry",
-    function (this: unknown) {
-      return templateAttribute(this, "shadowrootcustomelementregistry") ?? "";
-    },
-    function (this: unknown, value: unknown) {
-      setTemplateAttribute(this, "shadowrootcustomelementregistry", String(value));
-    },
+    "shadowrootcustomelementregistry",
   );
 }
 
-export {
-  HTMLSlotElement,
-  SHADOW_HOST_SAFELIST,
-  applyDeclarativeShadowRoots,
-  cloneClonableShadowRoot,
-  formatDeclarativeShadowTemplateOpenTag,
-  getHTMLOf,
-  installShadowRootIdlGaps,
-  installTemplateIdlGaps,
-  isInShadowTree,
-  isValidShadowHostName,
-  manualAssignedSlotFor,
-  resolvedAssignedSlotFor,
-  resolveCurrentScriptForDocument,
-  retargetHitTestElement,
-  retargetHitTestElements,
-};
+export { HTMLSlotElement };

@@ -29,6 +29,13 @@ function parentNodeOf(node: NodeBase): NodeBase | null {
   return parent instanceof NodeBase ? parent : null;
 }
 
+// An ancestor that ends an option-list walk: these tags have no typed interface in HtmlTagMap.
+function isOptionWalkStop(node: NodeBase | null | undefined): boolean {
+  return (
+    isHtmlNamed(node, "hr") || isHtmlNamed(node, "datalist") || isHtmlNamed(node, "selectedcontent")
+  );
+}
+
 // An option is disabled when its own disabled attribute is present, or when the nearest ancestor
 // among optgroup, select, hr, datalist and option is an optgroup with a disabled attribute.
 // https://html.spec.whatwg.org/#concept-option-disabled
@@ -87,14 +94,7 @@ function selectOptions(select: Element): HTMLOptionElement[] {
       if (!entry.insideOptgroup) pushOptionWalkChildren(stack, node, true);
       continue;
     }
-    if (
-      isHtmlTag(node, "select") ||
-      isHtmlNamed(node, "hr") ||
-      isHtmlNamed(node, "datalist") ||
-      isHtmlNamed(node, "selectedcontent")
-    ) {
-      continue;
-    }
+    if (isHtmlTag(node, "select") || isOptionWalkStop(node)) continue;
     pushOptionWalkChildren(stack, node, entry.insideOptgroup);
   }
   return out;
@@ -127,10 +127,7 @@ function setOptionSelectedness(
 }
 
 function deselectOtherOptions(select: HTMLSelectElement, keep: HTMLOptionElement): void {
-  for (const o of selectOptions(select)) {
-    if (o === keep) continue;
-    setOptionSelectedness(o, false);
-  }
+  for (const o of selectOptions(select)) if (o !== keep) setOptionSelectedness(o, false);
 }
 
 // The nearest ancestor select, or null when a datalist, hr, option or selectedcontent ancestor
@@ -143,14 +140,7 @@ function ownerSelectOf(element: Element): HTMLSelectElement | null {
   while (p && hops++ < MAX_NODE_ANCESTOR_HOPS) {
     if (!isElementNode(p)) return null;
     if (isHtmlTag(p, "select")) return p;
-    if (
-      isHtmlTag(p, "option") ||
-      isHtmlNamed(p, "datalist") ||
-      isHtmlNamed(p, "hr") ||
-      isHtmlNamed(p, "selectedcontent")
-    ) {
-      return null;
-    }
+    if (isHtmlTag(p, "option") || isOptionWalkStop(p)) return null;
     if (isHtmlTag(p, "optgroup")) {
       if (seenOptgroup) return null;
       seenOptgroup = true;
@@ -176,23 +166,19 @@ function markSelectPresent(): void {
 }
 
 function mayHaveSelectInDocument(node: NodeBase): boolean {
-  if (anySelectPresent) return true;
-  if (isHtmlTag(node, "select") || isHtmlTag(node, "optgroup") || isHtmlTag(node, "option")) {
-    anySelectPresent = true;
-    return true;
-  }
-  if (!initialSelectChecked) {
-    initialSelectChecked = true;
-    try {
-      if (dom.querySelectorAll("select").length > 0) {
-        anySelectPresent = true;
+  if (!anySelectPresent) {
+    if (isHtmlTag(node, "select") || isHtmlTag(node, "optgroup") || isHtmlTag(node, "option")) {
+      anySelectPresent = true;
+    } else if (!initialSelectChecked) {
+      initialSelectChecked = true;
+      try {
+        anySelectPresent = dom.querySelectorAll("select").length > 0;
+      } catch {
         return true;
       }
-    } catch {
-      return true;
     }
   }
-  return false;
+  return anySelectPresent;
 }
 
 // The nearest ancestor select of a mutated node, or null when the mutation cannot change a
@@ -207,24 +193,11 @@ function selectOwnerOfNode(node: NodeBase): HTMLSelectElement | null {
   while (p && hops++ < MAX_NODE_ANCESTOR_HOPS) {
     if (isHtmlTag(p, "select")) return p;
     if (isHtmlTag(p, "option")) return first ? ownerSelectOf(p) : null;
-    if (isHtmlNamed(p, "datalist") || isHtmlNamed(p, "hr") || isHtmlNamed(p, "selectedcontent")) {
-      return null;
-    }
+    if (isOptionWalkStop(p)) return null;
     p = parentNodeOf(p);
     first = false;
   }
   return null;
-}
-
-function hasOptgroupAncestorBeforeSelect(option: Element, select: HTMLSelectElement): boolean {
-  let p = parentNodeOf(option);
-  let hops = 0;
-  while (p && hops++ < MAX_NODE_ANCESTOR_HOPS) {
-    if (p === select) return false;
-    if (isHtmlTag(p, "optgroup")) return true;
-    p = parentNodeOf(p);
-  }
-  return false;
 }
 
 function singleSelectChoice(
@@ -233,9 +206,7 @@ function singleSelectChoice(
 ): HTMLOptionElement | null {
   let last: HTMLOptionElement | null = null;
   for (const o of opts) if (explicitlySelected(o)) last = o;
-  if (last) return last;
-  // A display size above 1 allows no option to be selected at all.
-  if (selectDisplaySize(select) > 1) return null;
+  if (last || select.size > 1) return last;
   // Preserve an explicit empty selection until the option list or its selectedness changes.
   const cleared = selectClearedWith.get(select);
   if (cleared) {
@@ -269,15 +240,13 @@ function selectedOptionsOf(
   return chosen ? [chosen] : [];
 }
 
-// The placeholder label option: the first option in the list, with an empty value, and no
-// optgroup ancestor between it and the select. A multiple select has none.
+// The placeholder label option: the first option in the list, with an empty value, whose parent
+// node is the select itself rather than an optgroup or a wrapper. A multiple select has none.
 // https://html.spec.whatwg.org/#placeholder-label-option
 function placeholderLabelOptionOf(select: HTMLSelectElement): HTMLOptionElement | null {
   if (select.multiple || selectDisplaySize(select) !== 1) return null;
   const first = selectOptions(select)[0];
-  if (!first) return null;
-  if (first.value !== "") return null;
-  if (hasOptgroupAncestorBeforeSelect(first, select)) return null;
+  if (first === undefined || first.parentNode !== select || first.value !== "") return null;
   return first;
 }
 
@@ -286,8 +255,7 @@ function isSelectValueMissing(select: HTMLSelectElement): boolean {
   if (!select.required) return false;
   const selected = selectedOptionsOf(select);
   if (selected.length === 0) return true;
-  const placeholder = placeholderLabelOptionOf(select);
-  return placeholder !== null && selected.length === 1 && selected[0] === placeholder;
+  return selected.length === 1 && selected[0] === placeholderLabelOptionOf(select);
 }
 
 // The selectedness setting algorithm: keep only the last option in tree order whose selectedness
@@ -340,23 +308,17 @@ function onSelectTreeMutation(node: NodeBase, inserted?: NodeBase | readonly Nod
   ) {
     // A parser-populated single select had already implicitly selected its first enabled option
     // before any JS mutation ran; preserve that selection when an unselected option is prepended.
-    const insertedList = Array.isArray(inserted) ? inserted : [inserted];
-    const preexisting = opts.filter((o) => !insertedList.some((c) => o === c || c.contains(o)));
-    const anyExplicit = opts.some((o) => explicitlySelected(o));
-    if (!anyExplicit && preexisting.length > 0 && preexisting.length < opts.length) {
-      for (const o of preexisting) {
-        if (!isOptionEffectivelyDisabled(o)) {
-          setOptionSelectedness(o, true);
-          break;
-        }
-      }
+    const added = Array.isArray(inserted) ? inserted : [inserted];
+    const kept = opts.filter((o) => !added.some((c) => o === c || c.contains(o)));
+    if (kept.length > 0 && kept.length < opts.length && !opts.some(explicitlySelected)) {
+      const firstEnabled = kept.find((o) => !isOptionEffectivelyDisabled(o));
+      if (firstEnabled) setOptionSelectedness(firstEnabled, true);
     }
   }
   if (previous !== undefined && !select.multiple) {
     const known = new Set<number>(previous);
     for (const o of opts) {
-      if (known.has(o._id) || !explicitlySelected(o)) continue;
-      deselectOtherOptions(select, o);
+      if (!known.has(o._id) && explicitlySelected(o)) deselectOtherOptions(select, o);
     }
   }
   resetSelectSelectedness(select, opts);

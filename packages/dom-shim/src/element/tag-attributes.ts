@@ -6,7 +6,10 @@
 
 import { parseUrlForNode } from "../text-encoding.js";
 import { WINDOW_EVENT_HANDLERS } from "../event-handler-names.js";
+import { installAsOwn } from "../webidl.js";
+import { NodeBase } from "../node-base.js";
 import {
+  asciiLowercaseFast,
   defineAttribute,
   defineReflectedEnum,
   defineReflectedCrossOrigin,
@@ -17,10 +20,11 @@ import {
   defineReflectedEnumWithDefaults,
   defineReflectedLong,
   defineReflectedUnsignedLong,
+  htmlParseInteger,
   REFERRER_POLICY_KEYWORDS,
 } from "./reflect.js";
 import { clearScriptForceAsync, scriptForceAsync } from "../mutations/observer.js";
-import { attributeChangeSteps, Element, elementAttributes } from "./element.js";
+import { attributeChangeSteps, Element, elementAttributes, reflectedTokenList } from "./element.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLImageElement } from "./image.js";
@@ -65,6 +69,7 @@ import {
   HTMLTitleElement,
 } from "./html-classes.js";
 import { HTMLSlotElement } from "./shadow.js";
+import { HTMLOutputElement } from "./forms/output.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
 import { HTMLMediaElement, HTMLAudioElement, HTMLVideoElement } from "./media.js";
 import {
@@ -135,6 +140,85 @@ defineReflectedBoolean(HTMLHRElement.prototype, "noShade", "noshade");
 
 defineReflectedBoolean(HTMLDetailsElement.prototype, "open", "open");
 defineReflectedBoolean(HTMLDialogElement.prototype, "open", "open");
+
+// Type gaps in the pinned IDL model reflect through the same content-attribute rules as the
+// typed helpers above, without the key check that needs an IDL declaration.
+function reflectGap(
+  proto: object,
+  prop: string,
+  attr: string,
+  read: (raw: string | null) => unknown,
+  write: (value: unknown) => string | null,
+): void {
+  Object.defineProperty(proto, prop, {
+    enumerable: true,
+    configurable: true,
+    get(this: Element) {
+      return read(elementAttributes.get.call(this, attr) ?? null);
+    },
+    set(this: Element, value: unknown) {
+      const next = write(value);
+      if (next === null) elementAttributes.remove.call(this, attr);
+      else elementAttributes.set.call(this, attr, next);
+    },
+  });
+}
+
+const stringWrite = (value: unknown): string => String(value);
+
+function enumRead(keywords: readonly string[]): (raw: string | null) => string {
+  const lookup = new Set(keywords.map(asciiLowercaseFast));
+  return (raw) => {
+    if (raw === null) return "";
+    const lc = asciiLowercaseFast(String(raw));
+    return lookup.has(lc) ? lc : "";
+  };
+}
+
+function unsignedLongRead(def: number): (raw: string | null) => number {
+  return (raw) => {
+    if (raw === null) return def;
+    const n = htmlParseInteger(raw);
+    return n == null || n < 0 ? def : n;
+  };
+}
+
+function unsignedLongWrite(def: number): (value: unknown) => string {
+  return (value) => {
+    const u = Number(value) >>> 0;
+    return String(u > 2147483647 ? def : u);
+  };
+}
+
+reflectGap(
+  HTMLDialogElement.prototype,
+  "closedBy",
+  "closedby",
+  enumRead(["any", "closerequest", "none"]),
+  stringWrite,
+);
+for (const proto of [HTMLEmbedElement.prototype, HTMLInputElement.prototype]) {
+  reflectGap(proto, "hspace", "hspace", unsignedLongRead(0), unsignedLongWrite(0));
+  reflectGap(proto, "vspace", "vspace", unsignedLongRead(0), unsignedLongWrite(0));
+}
+reflectGap(HTMLIFrameElement.prototype, "allow", "allow", (raw) => raw ?? "", stringWrite);
+reflectGap(
+  HTMLImageElement.prototype,
+  "controls",
+  "controls",
+  (raw) => raw !== null,
+  (value) => (value ? "" : null),
+);
+
+// These interfaces share Element's accessor behavior but declare the member as their own.
+installAsOwn(HTMLLinkElement, Element.prototype, ["disabled", "href", "relList", "sheet", "sizes"]);
+installAsOwn(HTMLScriptElement, Element.prototype, ["innerText"]);
+installAsOwn(HTMLScriptElement, NodeBase.prototype, ["textContent"]);
+installAsOwn(HTMLStyleElement, Element.prototype, ["disabled", "sheet"]);
+installAsOwn(HTMLAnchorElement, Element.prototype, ["href", "relList"]);
+installAsOwn(HTMLAreaElement, Element.prototype, ["href", "relList"]);
+installAsOwn(HTMLOutputElement, Element.prototype, ["htmlFor"]);
+installAsOwn(HTMLIFrameElement, Element.prototype, ["sandbox"]);
 
 defineReflectedBoolean(HTMLScriptElement.prototype, "defer", "defer");
 defineReflectedBoolean(HTMLScriptElement.prototype, "noModule", "nomodule");
@@ -374,41 +458,24 @@ defineAttribute(HTMLTitleElement.prototype, "text", {
 
 defineReflectedString(HTMLLinkElement.prototype, "imageSrcset", "imagesrcset");
 defineReflectedString(HTMLLinkElement.prototype, "imageSizes", "imagesizes");
-// blocking returns an array-like stub, not a DOMTokenList. That makes it a
-// type gap (idl/type-gaps.json), so the generated types have no blocking
-// member for defineAttribute to check against.
-type BlockingStub = string[] & {
-  value: string;
-  contains(token: string): boolean;
-  add(...tokens: string[]): void;
-  remove(...tokens: string[]): void;
-  replace(token: string, newToken: string): undefined;
-  supports(token: string): boolean;
-  toggle(token: string, force?: boolean): boolean;
-};
-
-function blockingStub(): BlockingStub {
-  const arr: string[] = [];
-  return Object.assign(arr, {
-    value: "",
-    contains: (_token: string) => false,
-    add: (..._tokens: string[]) => {},
-    remove: (..._tokens: string[]) => {},
-    replace: () => undefined,
-    supports: (_token: string) => false,
-    toggle: () => false,
-  });
-}
+// `blocking` is [SameObject] and [PutForwards=value]: one cached DOMTokenList per element,
+// and an assignment forwards to its value.
+// https://html.spec.whatwg.org/#dom-blocking
+const BLOCKING_SUPPORTED: ReadonlySet<string> = new Set(["render"]);
+const blockingCache = new WeakMap<object, ReturnType<typeof reflectedTokenList>>();
 for (const proto of [
   HTMLLinkElement.prototype,
   HTMLStyleElement.prototype,
   HTMLScriptElement.prototype,
 ]) {
   Object.defineProperty(proto, "blocking", {
-    configurable: true,
     enumerable: true,
-    get() {
-      return blockingStub();
+    configurable: true,
+    get(this: Element) {
+      return reflectedTokenList(this, blockingCache, "blocking", BLOCKING_SUPPORTED);
+    },
+    set(this: Element, value: unknown) {
+      this.setAttribute("blocking", String(value));
     },
   });
 }

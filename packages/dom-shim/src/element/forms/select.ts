@@ -12,11 +12,11 @@ import {
   elementDocument,
   isElementNode,
 } from "../../state.js";
-import { ELEMENT_NODE, HTML_NS, SVG_NS, TEXT_NODE } from "../../constants.js";
+import { HTML_NS, SVG_NS, TEXT_NODE } from "../../constants.js";
 import { optionSelected, optionsCache } from "../../registries.js";
 import { NodeBase } from "../../node-base.js";
 import { defineReflectedUnsignedLong } from "../reflect.js";
-import { resolveFormOwner } from "./listed.js";
+import { isDisabledInFormContext, resolveFormOwner } from "./listed.js";
 import {
   MAX_DESCENDANT_NODES,
   selectOptions,
@@ -140,19 +140,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   }
   set selectedIndex(n) {
     const idx = Number(n) | 0;
-    const opts = selectOptions(this);
-    let matched: HTMLOptionElement | null = null;
-    for (let i = 0; i < opts.length; i++) {
-      const o = opts[i];
-      setOptionSelectedness(o, false);
-      if (!matched && i === idx) matched = o;
-    }
-    // Only the option the setter selects becomes dirty, so later attribute changes still apply
-    // to the others. https://html.spec.whatwg.org/#dom-select-selectedindex
-    if (matched) setOptionSelectedness(matched, true, true);
-    if (matched) selectClearedWith.delete(this);
-    else selectClearedWith.set(this, opts);
-    resyncSelectLabel(this);
+    selectOptionAt(this, (_, i) => i === idx);
   }
   get selectedOptions() {
     const cached = selectedOptionsCache.get(this);
@@ -167,16 +155,7 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   }
   set value(v) {
     const str = String(v);
-    const opts = selectOptions(this);
-    let matched: HTMLOptionElement | null = null;
-    for (const o of opts) {
-      setOptionSelectedness(o, false);
-      if (!matched && o.value === str) matched = o;
-    }
-    if (matched) setOptionSelectedness(matched, true, true);
-    if (matched) selectClearedWith.delete(this);
-    else selectClearedWith.set(this, opts);
-    resyncSelectLabel(this);
+    selectOptionAt(this, (o) => o.value === str);
   }
   add(
     item: Idl.HTMLOptionElement | Idl.HTMLOptGroupElement,
@@ -231,6 +210,14 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   get labels() {
     return labelsForControl(this);
   }
+  showPicker(): void {
+    if (isDisabledInFormContext(this)) {
+      throw new DOMException(
+        "Failed to execute 'showPicker' on 'HTMLSelectElement': select element is disabled.",
+        "InvalidStateError",
+      );
+    }
+  }
   [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
     if (localName === "size") {
@@ -240,14 +227,30 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     if (localName !== "multiple" || value !== null) return;
     // Removing multiple keeps the first selected option in tree order, then re-runs the
     // selectedness setting algorithm. https://html.spec.whatwg.org/#the-select-element
-    let kept = false;
-    for (const o of selectOptions(this)) {
-      if (!explicitlySelected(o)) continue;
-      if (kept) setOptionSelectedness(o, false);
-      else kept = true;
-    }
+    const selected = selectOptions(this).filter(explicitlySelected);
+    for (const o of selected.slice(1)) setOptionSelectedness(o, false);
     resetSelectSelectedness(this);
   }
+}
+
+// The selectedIndex and value setters: clear every option's selectedness, then select the first
+// match. Only the option the setter selects becomes dirty, so later attribute changes still
+// apply to the others. https://html.spec.whatwg.org/#dom-select-selectedindex
+function selectOptionAt(
+  select: HTMLSelectElement,
+  matches: (option: HTMLOptionElement, index: number) => boolean,
+): void {
+  const opts = selectOptions(select);
+  let matched: HTMLOptionElement | null = null;
+  for (let i = 0; i < opts.length; i++) {
+    const o = opts[i];
+    setOptionSelectedness(o, false);
+    if (!matched && matches(o, i)) matched = o;
+  }
+  if (matched) setOptionSelectedness(matched, true, true);
+  if (matched) selectClearedWith.delete(select);
+  else selectClearedWith.set(select, opts);
+  resyncSelectLabel(select);
 }
 
 // A select's selectedOptions is [SameObject] and live; one collection per select.
@@ -280,7 +283,6 @@ function collectOptionText(root: NodeBase): string {
       out += node.data || "";
       continue;
     }
-    if (node.nodeType !== ELEMENT_NODE) continue;
     if (!isElementNode(node)) continue;
     const local = String(node.localName || "").toLowerCase();
     const ns = node.namespaceURI;
@@ -303,7 +305,9 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     return attr !== null ? attr : this.text;
   }
   set value(v) {
-    this.setAttribute("value", String(v));
+    // HTML reflection sets the null-namespace attribute; setAttribute would change a
+    // namespaced attribute that shares the qualified name.
+    this.setAttributeNS(null, "value", String(v));
   }
   get text() {
     return stripAndCollapseAsciiWhitespace(collectOptionText(this));
@@ -316,7 +320,7 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     return attr !== null ? attr : this.text;
   }
   set label(v) {
-    this.setAttribute("label", String(v));
+    this.setAttributeNS(null, "label", String(v));
   }
   get defaultSelected() {
     return this.hasAttribute("selected");

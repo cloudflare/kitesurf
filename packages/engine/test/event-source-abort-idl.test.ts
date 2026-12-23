@@ -14,7 +14,6 @@ let KsEvent: any;
 let installEventSource: () => void;
 let installLazyAbortController: (target: object) => void;
 let patchAbortSignalInterface: (target: object, eventTarget: any) => void;
-let installSharedWorkerInterface: (target: object, eventTarget: any) => void;
 
 beforeAll(async () => {
   // The shared state module is the object the installers read their globals from.
@@ -34,12 +33,10 @@ beforeAll(async () => {
   });
   installLazyAbortController = abortIdl.installLazyAbortController;
   patchAbortSignalInterface = abortIdl.patchAbortSignalInterface;
-  installSharedWorkerInterface = abortIdl.installSharedWorkerInterface;
   installEventSource = eventSource.installEventSource;
   // globals.ts installs the shim EventTarget, then these patches, then EventSource.
   installLazyAbortController(globalThis);
   patchAbortSignalInterface(globalThis, KsEventTarget);
-  installSharedWorkerInterface(globalThis, KsEventTarget);
   installEventSource();
 });
 
@@ -125,52 +122,39 @@ describe("EventSource WebIDL", () => {
 });
 
 describe("AbortController WebIDL", () => {
-  it("has the interface metadata", () => {
+  it("has the IDL metadata, enumerable members and brand checks", () => {
     const Controller = pageGlobal("AbortController");
     expect(Controller.name).toBe("AbortController");
     expect(Controller.length).toBe(0);
     expect(Object.prototype.toString.call(Controller.prototype)).toBe("[object AbortController]");
     expect(Object.getPrototypeOf(Controller)).toBe(Function.prototype);
     expect(Object.getPrototypeOf(Controller.prototype)).toBe(Object.prototype);
-  });
-
-  it("exposes signal and abort as enumerable own members", () => {
-    const proto = pageGlobal("AbortController").prototype;
+    const proto = Controller.prototype;
     const signal = descriptorOf(proto, "signal");
     expect(signal).toMatchObject({ enumerable: true, configurable: true, set: undefined });
     expect(typeof signal.get).toBe("function");
     const abort = descriptorOf(proto, "abort");
     expect(abort).toMatchObject({ enumerable: true, writable: true, configurable: true });
     expect(methodOf(proto, "abort").length).toBe(0);
-  });
-
-  it("rejects a foreign receiver", () => {
-    const proto = pageGlobal("AbortController").prototype;
     const signalGetter = accessorOf(proto, "signal", "get");
-    const abort = methodOf(proto, "abort");
+    const abortMethod = methodOf(proto, "abort");
     for (const receiver of [proto, {}]) {
       expect(() => Reflect.apply(signalGetter, receiver, [])).toThrow(TypeError);
-      expect(() => Reflect.apply(abort, receiver, [])).toThrow(TypeError);
+      expect(() => Reflect.apply(abortMethod, receiver, [])).toThrow(TypeError);
     }
   });
 
-  it("aborts with AbortError by default", () => {
+  it("aborts with AbortError by default, preserves falsy reasons and installs once", () => {
     const controller = new AbortController();
     controller.abort();
     expect(controller.signal.aborted).toBe(true);
     expect(controller.signal.reason.name).toBe("AbortError");
-  });
-
-  it("preserves falsy reasons", () => {
     const nullReason = new AbortController();
     nullReason.abort(null);
     expect(nullReason.signal.reason).toBeNull();
     const custom = new AbortController();
     custom.abort("custom");
     expect(custom.signal.reason).toBe("custom");
-  });
-
-  it("installs once", () => {
     const installed = pageGlobal("AbortController");
     installLazyAbortController(globalThis);
     expect(pageGlobal("AbortController")).toBe(installed);
@@ -179,17 +163,13 @@ describe("AbortController WebIDL", () => {
 });
 
 describe("AbortSignal WebIDL", () => {
-  it("inherits from the realm EventTarget", () => {
+  it("inherits the realm EventTarget and grades its statics", () => {
     const Signal = pageGlobal("AbortSignal");
     expect(Object.getPrototypeOf(Signal)).toBe(KsEventTarget);
     expect(Object.getPrototypeOf(Signal.prototype)).toBe(KsEventTarget.prototype);
     // The bridged methods stay on the shared EventTarget prototype, never on AbortSignal.
     expect(Object.prototype.hasOwnProperty.call(Signal.prototype, "addEventListener")).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(Signal.prototype, "dispatchEvent")).toBe(false);
-  });
-
-  it("grades the static operations", () => {
-    const Signal = pageGlobal("AbortSignal");
     expect(descriptorOf(Signal, "any")).toMatchObject({
       enumerable: true,
       writable: true,
@@ -200,13 +180,10 @@ describe("AbortSignal WebIDL", () => {
     expect(descriptorOf(Signal, "timeout").enumerable).toBe(true);
     expect(Signal.abort.length).toBe(0);
     expect(descriptorOf(Signal, "abort").enumerable).toBe(true);
-  });
-
-  it("rejects AbortSignal.any with no arguments", () => {
     expect(() => pageGlobal("AbortSignal").any()).toThrow(TypeError);
   });
 
-  it("delivers abort to a listener after the reparent", () => {
+  it("delivers abort, any and timeout after reparent and keeps shim targets", async () => {
     const controller = new AbortController();
     expect(controller.signal instanceof KsEventTarget).toBe(true);
     expect(controller.signal instanceof pageGlobal("AbortSignal")).toBe(true);
@@ -216,29 +193,23 @@ describe("AbortSignal WebIDL", () => {
     });
     controller.abort();
     expect(fired).toBe(1);
-  });
 
-  it("delivers an AbortSignal.any abort", () => {
-    const controller = new AbortController();
-    const combined = pageGlobal("AbortSignal").any([controller.signal]);
-    let fired = 0;
+    const combinedSource = new AbortController();
+    const combined = pageGlobal("AbortSignal").any([combinedSource.signal]);
+    let anyFired = 0;
     combined.addEventListener("abort", () => {
-      fired += 1;
+      anyFired += 1;
     });
-    controller.abort();
-    expect([fired, combined.aborted]).toEqual([1, true]);
-  });
+    combinedSource.abort();
+    expect([anyFired, combined.aborted]).toEqual([1, true]);
 
-  it("delivers an AbortSignal.timeout abort", async () => {
-    const signal = pageGlobal("AbortSignal").timeout(5);
-    expect(signal instanceof KsEventTarget).toBe(true);
+    const timeoutSignal = pageGlobal("AbortSignal").timeout(5);
+    expect(timeoutSignal instanceof KsEventTarget).toBe(true);
     await new Promise<void>((resolve) => {
-      signal.addEventListener("abort", () => resolve());
+      timeoutSignal.addEventListener("abort", () => resolve());
     });
-    expect(signal.aborted).toBe(true);
-  });
+    expect(timeoutSignal.aborted).toBe(true);
 
-  it("keeps shim targets dispatching shim events", () => {
     const target = new KsEventTarget();
     let seen = 0;
     target.addEventListener("ping", () => {
@@ -246,54 +217,5 @@ describe("AbortSignal WebIDL", () => {
     });
     target.dispatchEvent(new KsEvent("ping"));
     expect(seen).toBe(1);
-  });
-});
-
-describe("SharedWorker WebIDL", () => {
-  it("has the interface metadata", () => {
-    const SharedWorkerCtor = pageGlobal("SharedWorker");
-    expect(SharedWorkerCtor.name).toBe("SharedWorker");
-    expect(SharedWorkerCtor.length).toBe(1);
-    expect(Object.getPrototypeOf(SharedWorkerCtor)).toBe(KsEventTarget);
-    expect(Object.getPrototypeOf(SharedWorkerCtor.prototype)).toBe(KsEventTarget.prototype);
-    expect(Object.prototype.toString.call(SharedWorkerCtor.prototype)).toBe(
-      "[object SharedWorker]",
-    );
-  });
-
-  it("exposes port and onerror as enumerable own accessors", () => {
-    const proto = pageGlobal("SharedWorker").prototype;
-    const port = descriptorOf(proto, "port");
-    expect(port).toMatchObject({ enumerable: true, configurable: true, set: undefined });
-    expect(typeof port.get).toBe("function");
-    const onerror = descriptorOf(proto, "onerror");
-    expect(onerror).toMatchObject({ enumerable: true, configurable: true });
-    expect(typeof onerror.get).toBe("function");
-    expect(typeof onerror.set).toBe("function");
-  });
-
-  it("rejects a foreign receiver", () => {
-    const proto = pageGlobal("SharedWorker").prototype;
-    const port = accessorOf(proto, "port", "get");
-    const onerror = accessorOf(proto, "onerror", "get");
-    const setOnerror = accessorOf(proto, "onerror", "set");
-    for (const receiver of [proto, {}]) {
-      expect(() => Reflect.apply(port, receiver, [])).toThrow(TypeError);
-      expect(() => Reflect.apply(onerror, receiver, [])).toThrow(TypeError);
-      expect(() => Reflect.apply(setOnerror, receiver, [null])).toThrow(TypeError);
-    }
-  });
-
-  it("throws a SecurityError when constructed", () => {
-    const SharedWorkerCtor = pageGlobal("SharedWorker");
-    expect(() => new SharedWorkerCtor()).toThrow(TypeError);
-    let thrown: any = null;
-    try {
-      new SharedWorkerCtor("/worker.js");
-    } catch (error) {
-      thrown = error;
-    }
-    expect(thrown?.name).toBe("SecurityError");
-    expect(thrown instanceof pageGlobal("DOMException")).toBe(true);
   });
 });

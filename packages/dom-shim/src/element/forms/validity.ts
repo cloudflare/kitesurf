@@ -10,13 +10,12 @@ import { customValidity } from "../../registries.js";
 import { fileInputFiles } from "../../file-input.js";
 import { getInternalState } from "../../internal-state.js";
 import { registerDocumentResetHook } from "../../state.js";
-import { isStepMismatchExact, parseByType } from "../../input-types.js";
+import { attrNumber, isStepMismatch, isSteppable, parseByType } from "../../input-types.js";
 import { KsEvent } from "../../events/event.js";
 import { inputTypeOf, inputStateOf } from "./input-state.js";
 import type { HTMLInputElement } from "./input.js";
 import { isDisabledInFormContext, resolveFormOwner } from "./listed.js";
-import { selectOptions, selectedOptionsOf } from "./select-options.js";
-import type { HTMLOptionElement, HTMLSelectElement } from "./select.js";
+import { isSelectValueMissing } from "./select-options.js";
 import { isHtmlTag } from "../html-tag.js";
 import { HTMLDataListElement } from "../html-classes.js";
 import type { Element } from "../element.js";
@@ -106,7 +105,7 @@ function applyPatternMismatch(
 
 // Input types where the readonly attribute applies, so an immutable control is not missing.
 // https://html.spec.whatwg.org/#the-readonly-attribute
-const READONLY_APPLICABLE_TYPES = new Set([
+const READONLY_APPLICABLE_TYPES = [
   "text",
   "search",
   "url",
@@ -119,7 +118,7 @@ const READONLY_APPLICABLE_TYPES = new Set([
   "time",
   "datetime-local",
   "number",
-]);
+];
 
 // User-entered text that does not parse is not representable in `value`, so badInput lives
 // beside the control state, keyed by the wrapper so a recycled node id cannot inherit it.
@@ -130,13 +129,9 @@ function ksSetInputBadInput(control: object, flag: boolean): void {
   else userBadInput.delete(control);
 }
 
-function isInputBadInput(control: object): boolean {
-  return userBadInput.has(control);
-}
-
 function isInputMutable(control: HTMLInputElement, type: string): boolean {
   if (isDisabledInFormContext(control)) return false;
-  if (READONLY_APPLICABLE_TYPES.has(type) && control.readOnly) return false;
+  if (READONLY_APPLICABLE_TYPES.includes(type) && control.readOnly) return false;
   return true;
 }
 
@@ -149,8 +144,8 @@ function applyNumericValidity(control: Element, flags: ValidityFlags, type: stri
   const minRaw = control.getAttribute("min");
   const maxRaw = control.getAttribute("max");
   const stepRaw = control.getAttribute("step");
-  const minN = minRaw != null ? parseByType(type, minRaw) : null;
-  const maxN = maxRaw != null ? parseByType(type, maxRaw) : null;
+  const minN = attrNumber(type, minRaw);
+  const maxN = attrNumber(type, maxRaw);
   // A time range may wrap midnight: min="14:00" max="12:00" accepts 12:00..14:00 only.
   if (type === "time" && minN != null && maxN != null && minN > maxN) {
     if (num > maxN && num < minN) {
@@ -161,7 +156,7 @@ function applyNumericValidity(control: Element, flags: ValidityFlags, type: stri
     if (minN != null && num < minN) flags.rangeUnderflow = true;
     if (maxN != null && num > maxN) flags.rangeOverflow = true;
   }
-  if (isStepMismatchExact(type, value, minRaw, control.getAttribute("value"), stepRaw)) {
+  if (isStepMismatch(type, value, minRaw, control.getAttribute("value"), stepRaw)) {
     flags.stepMismatch = true;
   }
 }
@@ -280,27 +275,6 @@ function radioGroupValueMissing(control: HTMLInputElement): boolean {
   return summary.anyRequired && !summary.anyChecked;
 }
 
-// https://html.spec.whatwg.org/#the-select-element:the-placeholder-label-option
-function placeholderOptionOf(
-  control: HTMLSelectElement,
-  options: readonly HTMLOptionElement[],
-): HTMLOptionElement | null {
-  if (control.multiple) return null;
-  const sizeAttr = control.size;
-  if ((sizeAttr > 0 ? sizeAttr : 1) !== 1) return null;
-  const first = options[0];
-  // Only a direct child of the select is a placeholder label option, never one in an optgroup.
-  if (first === undefined || first.parentNode !== control || first.value !== "") return null;
-  return first;
-}
-
-function isSelectValueMissing(control: HTMLSelectElement): boolean {
-  const options = selectOptions(control);
-  const selected = selectedOptionsOf(control, options);
-  if (selected.length === 0) return true;
-  return selected.length === 1 && selected[0] === placeholderOptionOf(control, options);
-}
-
 function computeValidity(control: Element): ValidityFlags {
   const flags: ValidityFlags = {
     valueMissing: false,
@@ -329,7 +303,7 @@ function computeValidity(control: Element): ValidityFlags {
     } else if (type === "file") {
       const files = fileInputFiles.get(control._id);
       if (required && (!files || files.length === 0)) flags.valueMissing = true;
-    } else if (READONLY_APPLICABLE_TYPES.has(type)) {
+    } else if (READONLY_APPLICABLE_TYPES.includes(type)) {
       // A disabled or readonly control never suffers from being empty.
       if (required && !value && isInputMutable(control, type)) flags.valueMissing = true;
     }
@@ -344,16 +318,8 @@ function computeValidity(control: Element): ValidityFlags {
       const mn = control.minLength;
       if (mn >= 0 && value && value.length < mn) flags.tooShort = true;
     }
-    if (isInputBadInput(control)) flags.badInput = true;
-    const numericLike =
-      type === "number" ||
-      type === "range" ||
-      type === "date" ||
-      type === "month" ||
-      type === "week" ||
-      type === "time" ||
-      type === "datetime-local";
-    if (numericLike && value) applyNumericValidity(control, flags, type, value);
+    if (userBadInput.has(control)) flags.badInput = true;
+    if (value && isSteppable(type)) applyNumericValidity(control, flags, type, value);
   } else if (isHtmlTag(control, "textarea")) {
     const value = control.value;
     const required = control.required;
@@ -368,7 +334,7 @@ function computeValidity(control: Element): ValidityFlags {
       if (mn >= 0 && value && value.length < mn) flags.tooShort = true;
     }
   } else if (isHtmlTag(control, "select")) {
-    if (control.required && isSelectValueMissing(control)) flags.valueMissing = true;
+    if (isSelectValueMissing(control)) flags.valueMissing = true;
   }
 
   flags.valid = !(
@@ -528,12 +494,10 @@ function installValidityMixin(Cls: { prototype: ValidityHost }): void {
 
 export {
   type ValidityMember,
-  READONLY_APPLICABLE_TYPES,
   ValidityStateImpl,
   computeValidity,
   installValidityMixin,
-  isInputBadInput,
-  isSelectValueMissing,
+  isInputMutable,
   isValidEmail,
   isValidUrl,
   ksSetInputBadInput,

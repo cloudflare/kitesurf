@@ -10,11 +10,10 @@ import type { WrapperInfo } from "../node-base.js";
 import { ELEMENT_NODE, SVG_NS } from "../constants.js";
 import { defineWebidlConstants } from "../webidl.js";
 import { REFERRER_POLICY_KEYWORDS } from "./reflect.js";
-import { Element } from "./element.js";
+import { Element, getCachedDataset } from "./element.js";
 import { checkInternalConstruct } from "./html-element.js";
 import {
   SVGAngle,
-  SVGLength,
   svgAnimatedAngle,
   svgAnimatedEnumeration,
   svgAnimatedLength,
@@ -29,7 +28,6 @@ import {
   svgStringList,
   type SvgAttributeHost,
   type SvgEnumerationSpec,
-  type SvgLengthValue,
 } from "./svg-types.js";
 
 // nodeFor always passes the node's real identity; the defaults only keep `new SVGElement()`
@@ -41,7 +39,10 @@ const EMPTY_INFO: WrapperInfo = Object.freeze({
   nodeValue: "",
 });
 
-type SvgElementCtor = new (nodeId?: number, info?: WrapperInfo, token?: symbol) => SVGElement;
+type SvgElementCtor = Function & {
+  new (nodeId?: number, info?: WrapperInfo, token?: symbol): SVGElement;
+  readonly prototype: SVGElement;
+};
 
 // An SVG element interface is not user-constructable: only nodeFor holds the token.
 // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
@@ -52,9 +53,64 @@ class SVGElement extends Element {
   }
 }
 
+Object.defineProperty(SVGElement.prototype, "dataset", {
+  configurable: true,
+  enumerable: false,
+  get(this: Element) {
+    return getCachedDataset(this);
+  },
+});
+
+const SVG_ELEMENT_INTERFACES: Record<string, SvgElementCtor> = { SVGElement };
+const SVG_ELEMENT_CLASSES: Record<string, SvgElementCtor> = Object.create(null);
+
 // Every subclass repeats the token check, so a hand-written subclass of any concrete
-// interface is rejected too.
-const defineSvgElementClass = (base: SvgElementCtor, name: string): SvgElementCtor => {
+// interface is rejected too. Local names are lowercased because an HTML parse adjusts SVG
+// names (foreignObject, linearGradient, textPath) but createElementNS keeps the given case.
+const SVG_INTERFACE_TABLE: ReadonlyArray<readonly [string, string, string]> = [
+  ["SVGGraphicsElement", "SVGElement", ""],
+  ["SVGGeometryElement", "SVGGraphicsElement", ""],
+  ["SVGTextContentElement", "SVGGraphicsElement", ""],
+  ["SVGTextPositioningElement", "SVGTextContentElement", ""],
+  ["SVGGradientElement", "SVGElement", ""],
+  ["SVGComponentTransferFunctionElement", "SVGElement", ""],
+  ["SVGSVGElement", "SVGElement", "svg"],
+  ["SVGGElement", "SVGGraphicsElement", "g"],
+  ["SVGDefsElement", "SVGGraphicsElement", "defs"],
+  ["SVGSymbolElement", "SVGGraphicsElement", "symbol"],
+  ["SVGUseElement", "SVGGraphicsElement", "use"],
+  ["SVGImageElement", "SVGGraphicsElement", "image"],
+  ["SVGForeignObjectElement", "SVGGraphicsElement", "foreignobject"],
+  ["SVGAElement", "SVGGraphicsElement", "a"],
+  ["SVGRectElement", "SVGGeometryElement", "rect"],
+  ["SVGCircleElement", "SVGGeometryElement", "circle"],
+  ["SVGEllipseElement", "SVGGeometryElement", "ellipse"],
+  ["SVGLineElement", "SVGGeometryElement", "line"],
+  ["SVGPolylineElement", "SVGGeometryElement", "polyline"],
+  ["SVGPolygonElement", "SVGGeometryElement", "polygon"],
+  ["SVGPathElement", "SVGGeometryElement", "path"],
+  ["SVGTextElement", "SVGTextPositioningElement", "text"],
+  ["SVGTSpanElement", "SVGTextPositioningElement", "tspan"],
+  ["SVGTextPathElement", "SVGTextContentElement", "textpath"],
+  ["SVGMarkerElement", "SVGElement", "marker"],
+  ["SVGLinearGradientElement", "SVGGradientElement", "lineargradient"],
+  ["SVGRadialGradientElement", "SVGGradientElement", "radialgradient"],
+  ["SVGStopElement", "SVGElement", "stop"],
+  ["SVGPatternElement", "SVGElement", "pattern"],
+  ["SVGClipPathElement", "SVGElement", "clippath"],
+  ["SVGMaskElement", "SVGElement", "mask"],
+  ["SVGFilterElement", "SVGElement", "filter"],
+  ["SVGViewElement", "SVGElement", "view"],
+  ["SVGTitleElement", "SVGElement", "title"],
+  ["SVGDescElement", "SVGElement", "desc"],
+  ["SVGStyleElement", "SVGElement", "style"],
+  ["SVGScriptElement", "SVGElement", "script"],
+  ["SVGMetadataElement", "SVGElement", "metadata"],
+  ["SVGSwitchElement", "SVGGraphicsElement", "switch"],
+];
+
+for (const [name, parentName, localName] of SVG_INTERFACE_TABLE) {
+  const base = SVG_ELEMENT_INTERFACES[parentName];
   const cls = class extends base {
     constructor(nodeId?: number, info?: WrapperInfo, token?: symbol) {
       super(nodeId, info, token);
@@ -68,153 +124,16 @@ const defineSvgElementClass = (base: SvgElementCtor, name: string): SvgElementCt
     enumerable: false,
     configurable: true,
   });
-  return cls;
-};
+  SVG_ELEMENT_INTERFACES[name] = cls;
+  if (localName !== "") SVG_ELEMENT_CLASSES[localName] = cls;
+}
 
-const SVGGraphicsElement = defineSvgElementClass(SVGElement, "SVGGraphicsElement");
-const SVGGeometryElement = defineSvgElementClass(SVGGraphicsElement, "SVGGeometryElement");
-const SVGTextContentElement = defineSvgElementClass(SVGGraphicsElement, "SVGTextContentElement");
-const SVGTextPositioningElement = defineSvgElementClass(
-  SVGTextContentElement,
-  "SVGTextPositioningElement",
-);
-const SVGGradientElement = defineSvgElementClass(SVGElement, "SVGGradientElement");
-const SVGComponentTransferFunctionElement = defineSvgElementClass(
-  SVGElement,
-  "SVGComponentTransferFunctionElement",
-);
-
-const SVGSVGElement = defineSvgElementClass(SVGElement, "SVGSVGElement");
-const SVGGElement = defineSvgElementClass(SVGGraphicsElement, "SVGGElement");
-const SVGDefsElement = defineSvgElementClass(SVGGraphicsElement, "SVGDefsElement");
-const SVGSymbolElement = defineSvgElementClass(SVGGraphicsElement, "SVGSymbolElement");
-const SVGUseElement = defineSvgElementClass(SVGGraphicsElement, "SVGUseElement");
-const SVGImageElement = defineSvgElementClass(SVGGraphicsElement, "SVGImageElement");
-const SVGForeignObjectElement = defineSvgElementClass(
-  SVGGraphicsElement,
-  "SVGForeignObjectElement",
-);
-const SVGAElement = defineSvgElementClass(SVGGraphicsElement, "SVGAElement");
-const SVGRectElement = defineSvgElementClass(SVGGeometryElement, "SVGRectElement");
-const SVGCircleElement = defineSvgElementClass(SVGGeometryElement, "SVGCircleElement");
-const SVGEllipseElement = defineSvgElementClass(SVGGeometryElement, "SVGEllipseElement");
-const SVGLineElement = defineSvgElementClass(SVGGeometryElement, "SVGLineElement");
-const SVGPolylineElement = defineSvgElementClass(SVGGeometryElement, "SVGPolylineElement");
-const SVGPolygonElement = defineSvgElementClass(SVGGeometryElement, "SVGPolygonElement");
-const SVGPathElement = defineSvgElementClass(SVGGeometryElement, "SVGPathElement");
-const SVGTextElement = defineSvgElementClass(SVGTextPositioningElement, "SVGTextElement");
-const SVGTSpanElement = defineSvgElementClass(SVGTextPositioningElement, "SVGTSpanElement");
-const SVGTextPathElement = defineSvgElementClass(SVGTextContentElement, "SVGTextPathElement");
-const SVGMarkerElement = defineSvgElementClass(SVGElement, "SVGMarkerElement");
-const SVGLinearGradientElement = defineSvgElementClass(
-  SVGGradientElement,
-  "SVGLinearGradientElement",
-);
-const SVGRadialGradientElement = defineSvgElementClass(
-  SVGGradientElement,
-  "SVGRadialGradientElement",
-);
-const SVGStopElement = defineSvgElementClass(SVGElement, "SVGStopElement");
-const SVGPatternElement = defineSvgElementClass(SVGElement, "SVGPatternElement");
-const SVGClipPathElement = defineSvgElementClass(SVGElement, "SVGClipPathElement");
-const SVGMaskElement = defineSvgElementClass(SVGElement, "SVGMaskElement");
-const SVGFilterElement = defineSvgElementClass(SVGElement, "SVGFilterElement");
-const SVGViewElement = defineSvgElementClass(SVGElement, "SVGViewElement");
-const SVGTitleElement = defineSvgElementClass(SVGElement, "SVGTitleElement");
-const SVGDescElement = defineSvgElementClass(SVGElement, "SVGDescElement");
-const SVGStyleElement = defineSvgElementClass(SVGElement, "SVGStyleElement");
-const SVGScriptElement = defineSvgElementClass(SVGElement, "SVGScriptElement");
-const SVGMetadataElement = defineSvgElementClass(SVGElement, "SVGMetadataElement");
-const SVGSwitchElement = defineSvgElementClass(SVGGraphicsElement, "SVGSwitchElement");
-
-// The concrete interface for each local name. Local names are compared lowercased because an
-// HTML parse adjusts SVG names (foreignObject, linearGradient, textPath) but createElementNS
-// keeps whatever case the caller passed.
-const SVG_ELEMENT_CLASSES: Record<string, SvgElementCtor> = Object.create(null);
-const assignSvgClass = (localName: string, cls: SvgElementCtor): void => {
-  SVG_ELEMENT_CLASSES[localName] = cls;
-};
-assignSvgClass("svg", SVGSVGElement);
-assignSvgClass("g", SVGGElement);
-assignSvgClass("defs", SVGDefsElement);
-assignSvgClass("symbol", SVGSymbolElement);
-assignSvgClass("use", SVGUseElement);
-assignSvgClass("image", SVGImageElement);
-assignSvgClass("foreignobject", SVGForeignObjectElement);
-assignSvgClass("a", SVGAElement);
-assignSvgClass("rect", SVGRectElement);
-assignSvgClass("circle", SVGCircleElement);
-assignSvgClass("ellipse", SVGEllipseElement);
-assignSvgClass("line", SVGLineElement);
-assignSvgClass("polyline", SVGPolylineElement);
-assignSvgClass("polygon", SVGPolygonElement);
-assignSvgClass("path", SVGPathElement);
-assignSvgClass("text", SVGTextElement);
-assignSvgClass("tspan", SVGTSpanElement);
-assignSvgClass("textpath", SVGTextPathElement);
-assignSvgClass("marker", SVGMarkerElement);
-assignSvgClass("lineargradient", SVGLinearGradientElement);
-assignSvgClass("radialgradient", SVGRadialGradientElement);
-assignSvgClass("stop", SVGStopElement);
-assignSvgClass("pattern", SVGPatternElement);
-assignSvgClass("clippath", SVGClipPathElement);
-assignSvgClass("mask", SVGMaskElement);
-assignSvgClass("filter", SVGFilterElement);
-assignSvgClass("view", SVGViewElement);
-assignSvgClass("title", SVGTitleElement);
-assignSvgClass("desc", SVGDescElement);
-assignSvgClass("style", SVGStyleElement);
-assignSvgClass("script", SVGScriptElement);
-assignSvgClass("metadata", SVGMetadataElement);
-assignSvgClass("switch", SVGSwitchElement);
+const svgClass = (name: string): SvgElementCtor => SVG_ELEMENT_INTERFACES[name];
 
 // The interface nodeFor builds for an SVG-namespace element, falling back to SVGElement.
 function resolveSvgElementClass(localName: string): SvgElementCtor {
   return SVG_ELEMENT_CLASSES[String(localName || "").toLowerCase()] ?? SVGElement;
 }
-
-const SVG_ELEMENT_INTERFACES = {
-  SVGElement,
-  SVGGraphicsElement,
-  SVGGeometryElement,
-  SVGTextContentElement,
-  SVGTextPositioningElement,
-  SVGGradientElement,
-  SVGComponentTransferFunctionElement,
-  SVGSVGElement,
-  SVGGElement,
-  SVGDefsElement,
-  SVGSymbolElement,
-  SVGUseElement,
-  SVGImageElement,
-  SVGForeignObjectElement,
-  SVGAElement,
-  SVGRectElement,
-  SVGCircleElement,
-  SVGEllipseElement,
-  SVGLineElement,
-  SVGPolylineElement,
-  SVGPolygonElement,
-  SVGPathElement,
-  SVGTextElement,
-  SVGTSpanElement,
-  SVGTextPathElement,
-  SVGMarkerElement,
-  SVGLinearGradientElement,
-  SVGRadialGradientElement,
-  SVGStopElement,
-  SVGPatternElement,
-  SVGClipPathElement,
-  SVGMaskElement,
-  SVGFilterElement,
-  SVGViewElement,
-  SVGTitleElement,
-  SVGDescElement,
-  SVGStyleElement,
-  SVGScriptElement,
-  SVGMetadataElement,
-  SVGSwitchElement,
-} as const;
 
 // An IDL attribute whose value is one animated wrapper per element and attribute.
 const defineAnimatedAttribute = (
@@ -268,13 +187,6 @@ const defineSvgConstants = (cls: SvgElementCtor, constants: Readonly<Record<stri
   defineWebidlConstants(cls, cls.prototype, constants);
 };
 
-const length = (value: number, unit: number = SVGLength.SVG_LENGTHTYPE_NUMBER): SvgLengthValue => ({
-  value,
-  unit,
-});
-const percent = (value: number): SvgLengthValue =>
-  length(value, SVGLength.SVG_LENGTHTYPE_PERCENTAGE);
-
 const enumeration = (initial: number, keywords: readonly string[]): SvgEnumerationSpec => ({
   initial,
   keywords,
@@ -296,7 +208,7 @@ const isSvgNsElement = (el: Element): boolean => String(el?.namespaceURI || "") 
 
 // SVGGeometryElement keeps the receiver checks the old Element-wide method had, so an
 // element reached through a borrowed prototype still throws.
-Object.defineProperty(SVGGeometryElement.prototype, "getTotalLength", {
+Object.defineProperty(svgClass("SVGGeometryElement").prototype, "getTotalLength", {
   writable: true,
   enumerable: true,
   configurable: true,
@@ -366,109 +278,189 @@ Object.defineProperty(SVGGeometryElement.prototype, "getTotalLength", {
 });
 
 // SVGFitToViewBox: the five interfaces that carry viewBox and preserveAspectRatio.
-for (const cls of [
-  SVGSVGElement,
-  SVGSymbolElement,
-  SVGMarkerElement,
-  SVGPatternElement,
-  SVGViewElement,
+for (const name of [
+  "SVGSVGElement",
+  "SVGSymbolElement",
+  "SVGMarkerElement",
+  "SVGPatternElement",
+  "SVGViewElement",
 ]) {
+  const proto = svgClass(name).prototype;
   // Keep this attribute-backed because usvg reads viewBox during its next snapshot.
-  defineAnimatedAttribute(cls.prototype, "viewBox", (el) => svgAnimatedRect(el, "viewBox"));
-  defineAnimatedAttribute(cls.prototype, "preserveAspectRatio", (el) =>
+  defineAnimatedAttribute(proto, "viewBox", (el) => svgAnimatedRect(el, "viewBox"));
+  defineAnimatedAttribute(proto, "preserveAspectRatio", (el) =>
     svgAnimatedPreserveAspectRatio(el, "preserveAspectRatio"),
   );
 }
 
-// SVGElement
-defineAnimatedAttribute(SVGElement.prototype, "className", (el) => svgAnimatedString(el, "class"));
+const ANIMATED_STRING_ATTRIBUTES: ReadonlyArray<readonly [string, string, string]> = [
+  ["SVGElement", "className", "class"],
+  ["SVGAElement", "target", "target"],
+  ["SVGAElement", "href", "href"],
+  ["SVGScriptElement", "href", "href"],
+];
+for (const [element, name, attribute] of ANIMATED_STRING_ATTRIBUTES) {
+  defineAnimatedAttribute(svgClass(element).prototype, name, (el) =>
+    svgAnimatedString(el, attribute),
+  );
+}
 
 // SVGGraphicsElement
-defineAnimatedAttribute(SVGGraphicsElement.prototype, "transform", (el) =>
+defineAnimatedAttribute(svgClass("SVGGraphicsElement").prototype, "transform", (el) =>
   svgAnimatedTransformList(el, "transform"),
 );
 // SVGTests: plain string lists, not an animated wrapper.
-defineAnimatedAttribute(SVGGraphicsElement.prototype, "requiredExtensions", (el) =>
-  svgStringList(el, "requiredExtensions"),
-);
-defineAnimatedAttribute(SVGGraphicsElement.prototype, "systemLanguage", (el) =>
-  svgStringList(el, "systemLanguage"),
-);
+for (const name of ["requiredExtensions", "systemLanguage"]) {
+  defineAnimatedAttribute(svgClass("SVGGraphicsElement").prototype, name, (el) =>
+    svgStringList(el, name),
+  );
+}
 
-// SVGGeometryElement
-defineAnimatedAttribute(SVGGeometryElement.prototype, "pathLength", (el) =>
-  svgAnimatedNumber(el, "pathLength", 0),
-);
+const ANIMATED_NUMBER_ATTRIBUTES: ReadonlyArray<readonly [string, string]> = [
+  ["SVGGeometryElement", "pathLength"],
+  ["SVGStopElement", "offset"],
+];
+for (const [element, name] of ANIMATED_NUMBER_ATTRIBUTES) {
+  defineAnimatedAttribute(svgClass(element).prototype, name, (el) =>
+    svgAnimatedNumber(el, name, 0),
+  );
+}
 
-// SVGSVGElement
-defineAnimatedAttribute(SVGSVGElement.prototype, "x", (el) =>
-  svgAnimatedLength(el, "x", length(0)),
-);
-defineAnimatedAttribute(SVGSVGElement.prototype, "y", (el) =>
-  svgAnimatedLength(el, "y", length(0)),
-);
-defineAnimatedAttribute(SVGSVGElement.prototype, "width", (el) =>
-  svgAnimatedLength(el, "width", percent(100)),
-);
-defineAnimatedAttribute(SVGSVGElement.prototype, "height", (el) =>
-  svgAnimatedLength(el, "height", percent(100)),
-);
+// Initial values are [value, unit] with 1 = number and 2 = percentage.
+const LENGTH_ATTRIBUTES: ReadonlyArray<readonly [string, string, number, number]> = [
+  ["SVGSVGElement", "x", 0, 1],
+  ["SVGSVGElement", "y", 0, 1],
+  ["SVGSVGElement", "width", 100, 2],
+  ["SVGSVGElement", "height", 100, 2],
+  ["SVGUseElement", "x", 0, 1],
+  ["SVGUseElement", "y", 0, 1],
+  ["SVGUseElement", "width", 0, 1],
+  ["SVGUseElement", "height", 0, 1],
+  ["SVGForeignObjectElement", "x", 0, 1],
+  ["SVGForeignObjectElement", "y", 0, 1],
+  ["SVGForeignObjectElement", "width", 0, 1],
+  ["SVGForeignObjectElement", "height", 0, 1],
+  ["SVGImageElement", "x", 0, 1],
+  ["SVGImageElement", "y", 0, 1],
+  ["SVGImageElement", "width", 0, 1],
+  ["SVGImageElement", "height", 0, 1],
+  ["SVGRectElement", "x", 0, 1],
+  ["SVGRectElement", "y", 0, 1],
+  ["SVGRectElement", "width", 0, 1],
+  ["SVGRectElement", "height", 0, 1],
+  ["SVGRectElement", "rx", 0, 1],
+  ["SVGRectElement", "ry", 0, 1],
+  ["SVGCircleElement", "cx", 0, 1],
+  ["SVGCircleElement", "cy", 0, 1],
+  ["SVGCircleElement", "r", 0, 1],
+  ["SVGEllipseElement", "cx", 0, 1],
+  ["SVGEllipseElement", "cy", 0, 1],
+  ["SVGEllipseElement", "rx", 0, 1],
+  ["SVGEllipseElement", "ry", 0, 1],
+  ["SVGLineElement", "x1", 0, 1],
+  ["SVGLineElement", "y1", 0, 1],
+  ["SVGLineElement", "x2", 0, 1],
+  ["SVGLineElement", "y2", 0, 1],
+  ["SVGTextContentElement", "textLength", 0, 1],
+  ["SVGTextPathElement", "startOffset", 0, 1],
+  ["SVGMarkerElement", "refX", 0, 1],
+  ["SVGMarkerElement", "refY", 0, 1],
+  ["SVGMarkerElement", "markerWidth", 3, 1],
+  ["SVGMarkerElement", "markerHeight", 3, 1],
+  ["SVGLinearGradientElement", "x1", 0, 2],
+  ["SVGLinearGradientElement", "y1", 0, 2],
+  ["SVGLinearGradientElement", "x2", 100, 2],
+  ["SVGLinearGradientElement", "y2", 0, 2],
+  ["SVGRadialGradientElement", "cx", 50, 2],
+  ["SVGRadialGradientElement", "cy", 50, 2],
+  ["SVGRadialGradientElement", "r", 50, 2],
+  ["SVGRadialGradientElement", "fx", 50, 2],
+  ["SVGRadialGradientElement", "fy", 50, 2],
+  ["SVGRadialGradientElement", "fr", 0, 2],
+  ["SVGPatternElement", "x", 0, 1],
+  ["SVGPatternElement", "y", 0, 1],
+  ["SVGPatternElement", "width", 0, 1],
+  ["SVGPatternElement", "height", 0, 1],
+  ["SVGMaskElement", "x", -10, 2],
+  ["SVGMaskElement", "y", -10, 2],
+  ["SVGMaskElement", "width", 120, 2],
+  ["SVGMaskElement", "height", 120, 2],
+  ["SVGFilterElement", "x", -10, 2],
+  ["SVGFilterElement", "y", -10, 2],
+  ["SVGFilterElement", "width", 120, 2],
+  ["SVGFilterElement", "height", 120, 2],
+];
+for (const [element, name, value, unit] of LENGTH_ATTRIBUTES) {
+  const initial = { value, unit };
+  defineAnimatedAttribute(svgClass(element).prototype, name, (el) =>
+    svgAnimatedLength(el, name, initial),
+  );
+}
 
-// The boxes SVGUseElement, SVGForeignObjectElement, SVGImageElement and SVGRectElement share.
-const defineLengthAttributes = (
-  cls: SvgElementCtor,
-  attributes: ReadonlyArray<[name: string, initial: SvgLengthValue]>,
-): void => {
-  for (const [name, initial] of attributes) {
-    defineAnimatedAttribute(cls.prototype, name, (el) => svgAnimatedLength(el, name, initial));
-  }
-};
-const defineBoxAttributes = (cls: SvgElementCtor): void => {
-  defineLengthAttributes(cls, [
-    ["x", length(0)],
-    ["y", length(0)],
-    ["width", length(0)],
-    ["height", length(0)],
-  ]);
-};
-defineBoxAttributes(SVGUseElement);
-defineBoxAttributes(SVGForeignObjectElement);
-defineBoxAttributes(SVGImageElement);
-defineBoxAttributes(SVGRectElement);
-defineLengthAttributes(SVGRectElement, [
-  ["rx", length(0)],
-  ["ry", length(0)],
-]);
-defineLengthAttributes(SVGCircleElement, [
-  ["cx", length(0)],
-  ["cy", length(0)],
-  ["r", length(0)],
-]);
-defineLengthAttributes(SVGEllipseElement, [
-  ["cx", length(0)],
-  ["cy", length(0)],
-  ["rx", length(0)],
-  ["ry", length(0)],
-]);
-defineLengthAttributes(SVGLineElement, [
-  ["x1", length(0)],
-  ["y1", length(0)],
-  ["x2", length(0)],
-  ["y2", length(0)],
-]);
+const ENUMERATION_ATTRIBUTES: ReadonlyArray<readonly [string, string, number, readonly string[]]> =
+  [
+    ["SVGTextContentElement", "lengthAdjust", 1, ["spacing", "spacingAndGlyphs"]],
+    ["SVGTextPathElement", "method", 1, ["align", "stretch"]],
+    ["SVGTextPathElement", "spacing", 2, ["auto", "exact"]],
+    ["SVGTextPathElement", "side", 1, ["left", "right"]],
+    ["SVGMarkerElement", "markerUnits", 2, ["userSpaceOnUse", "strokeWidth"]],
+    ["SVGMarkerElement", "orientType", 2, ["auto", "angle", "auto-start-reverse"]],
+    ["SVGGradientElement", "gradientUnits", 2, UNIT_KEYWORDS],
+    ["SVGGradientElement", "spreadMethod", 1, ["pad", "reflect", "repeat"]],
+    ["SVGPatternElement", "patternUnits", 2, UNIT_KEYWORDS],
+    ["SVGPatternElement", "patternContentUnits", 1, UNIT_KEYWORDS],
+    ["SVGClipPathElement", "clipPathUnits", 1, UNIT_KEYWORDS],
+    ["SVGMaskElement", "maskUnits", 2, UNIT_KEYWORDS],
+    ["SVGMaskElement", "maskContentUnits", 1, UNIT_KEYWORDS],
+    ["SVGFilterElement", "filterUnits", 2, UNIT_KEYWORDS],
+    ["SVGFilterElement", "primitiveUnits", 1, UNIT_KEYWORDS],
+  ];
+for (const [element, name, initial, keywords] of ENUMERATION_ATTRIBUTES) {
+  const spec = enumeration(initial, keywords);
+  defineAnimatedAttribute(svgClass(element).prototype, name, (el) =>
+    svgAnimatedEnumeration(el, name, spec),
+  );
+}
 
-// SVGAElement
-defineAnimatedAttribute(SVGAElement.prototype, "target", (el) => svgAnimatedString(el, "target"));
-defineAnimatedAttribute(SVGAElement.prototype, "href", (el) => svgAnimatedString(el, "href"));
-defineStringAttribute(SVGAElement.prototype, "download", "download");
-defineStringAttribute(SVGAElement.prototype, "rel", "rel");
-defineStringAttribute(SVGAElement.prototype, "hreflang", "hreflang");
-defineStringAttribute(SVGAElement.prototype, "type", "type");
-defineStringAttribute(SVGAElement.prototype, "text", "text");
+const TRANSFORM_ATTRIBUTES: ReadonlyArray<readonly [string, string]> = [
+  ["SVGGradientElement", "gradientTransform"],
+  ["SVGPatternElement", "patternTransform"],
+  ["SVGClipPathElement", "transform"],
+];
+for (const [element, name] of TRANSFORM_ATTRIBUTES) {
+  defineAnimatedAttribute(svgClass(element).prototype, name, (el) =>
+    svgAnimatedTransformList(el, name),
+  );
+}
+
+const STRING_ATTRIBUTES: ReadonlyArray<readonly [string, string]> = [
+  ["SVGAElement", "download"],
+  ["SVGAElement", "rel"],
+  ["SVGAElement", "hreflang"],
+  ["SVGAElement", "type"],
+  ["SVGAElement", "text"],
+  ["SVGStyleElement", "type"],
+  ["SVGStyleElement", "media"],
+  ["SVGStyleElement", "title"],
+  ["SVGScriptElement", "type"],
+];
+for (const [element, name] of STRING_ATTRIBUTES) {
+  defineStringAttribute(svgClass(element).prototype, name, name);
+}
+
+const BOOLEAN_ATTRIBUTES: ReadonlyArray<readonly [string, string]> = [
+  ["SVGStyleElement", "disabled"],
+  ["SVGScriptElement", "async"],
+  ["SVGScriptElement", "defer"],
+];
+for (const [element, name] of BOOLEAN_ATTRIBUTES) {
+  defineBooleanAttribute(svgClass(element).prototype, name, name);
+}
+
 // referrerPolicy reflects only known policies, lowercased, and "" otherwise.
 // The keyword list is shared with HTML <a> so the two cannot diverge.
 const REFERRER_POLICIES = new Set<string>(REFERRER_POLICY_KEYWORDS);
-Object.defineProperty(SVGAElement.prototype, "referrerPolicy", {
+Object.defineProperty(svgClass("SVGAElement").prototype, "referrerPolicy", {
   configurable: true,
   enumerable: true,
   get(this: SvgAttributeHost) {
@@ -480,80 +472,28 @@ Object.defineProperty(SVGAElement.prototype, "referrerPolicy", {
   },
 });
 
-// SVGStyleElement
-defineStringAttribute(SVGStyleElement.prototype, "type", "type");
-defineStringAttribute(SVGStyleElement.prototype, "media", "media");
-defineStringAttribute(SVGStyleElement.prototype, "title", "title");
-defineBooleanAttribute(SVGStyleElement.prototype, "disabled", "disabled");
-
-// SVGScriptElement
-defineStringAttribute(SVGScriptElement.prototype, "type", "type");
-defineAnimatedAttribute(SVGScriptElement.prototype, "href", (el) => svgAnimatedString(el, "href"));
-defineBooleanAttribute(SVGScriptElement.prototype, "async", "async");
-defineBooleanAttribute(SVGScriptElement.prototype, "defer", "defer");
-
-// SVGStopElement
-defineAnimatedAttribute(SVGStopElement.prototype, "offset", (el) =>
-  svgAnimatedNumber(el, "offset", 0),
-);
-
 // SVGPolylineElement and SVGPolygonElement
-for (const cls of [SVGPolylineElement, SVGPolygonElement]) {
-  defineAnimatedAttribute(cls.prototype, "points", (el) => svgPointList(el, "points"));
-  defineAnimatedAttribute(cls.prototype, "animatedPoints", (el) =>
-    svgPointList(el, "points", true),
-  );
+for (const name of ["SVGPolylineElement", "SVGPolygonElement"]) {
+  const proto = svgClass(name).prototype;
+  defineAnimatedAttribute(proto, "points", (el) => svgPointList(el, "points"));
+  defineAnimatedAttribute(proto, "animatedPoints", (el) => svgPointList(el, "points", true));
 }
-
-// SVGTextContentElement
-defineAnimatedAttribute(SVGTextContentElement.prototype, "textLength", (el) =>
-  svgAnimatedLength(el, "textLength", length(0)),
-);
-defineAnimatedAttribute(SVGTextContentElement.prototype, "lengthAdjust", (el) =>
-  svgAnimatedEnumeration(el, "lengthAdjust", enumeration(1, ["spacing", "spacingAndGlyphs"])),
-);
 
 // SVGTextPositioningElement
 for (const name of ["x", "y", "dx", "dy"]) {
-  defineAnimatedAttribute(SVGTextPositioningElement.prototype, name, (el) =>
+  defineAnimatedAttribute(svgClass("SVGTextPositioningElement").prototype, name, (el) =>
     svgAnimatedLengthList(el, name),
   );
 }
-defineAnimatedAttribute(SVGTextPositioningElement.prototype, "rotate", (el) =>
+defineAnimatedAttribute(svgClass("SVGTextPositioningElement").prototype, "rotate", (el) =>
   svgAnimatedNumberList(el, "rotate"),
 );
 
-// SVGTextPathElement
-defineAnimatedAttribute(SVGTextPathElement.prototype, "startOffset", (el) =>
-  svgAnimatedLength(el, "startOffset", length(0)),
-);
-defineAnimatedAttribute(SVGTextPathElement.prototype, "method", (el) =>
-  svgAnimatedEnumeration(el, "method", enumeration(1, ["align", "stretch"])),
-);
-defineAnimatedAttribute(SVGTextPathElement.prototype, "spacing", (el) =>
-  svgAnimatedEnumeration(el, "spacing", enumeration(2, ["auto", "exact"])),
-);
-defineAnimatedAttribute(SVGTextPathElement.prototype, "side", (el) =>
-  svgAnimatedEnumeration(el, "side", enumeration(1, ["left", "right"])),
-);
-
 // SVGMarkerElement
-defineLengthAttributes(SVGMarkerElement, [
-  ["refX", length(0)],
-  ["refY", length(0)],
-  ["markerWidth", length(3)],
-  ["markerHeight", length(3)],
-]);
-defineAnimatedAttribute(SVGMarkerElement.prototype, "markerUnits", (el) =>
-  svgAnimatedEnumeration(el, "markerUnits", enumeration(2, ["userSpaceOnUse", "strokeWidth"])),
-);
-defineAnimatedAttribute(SVGMarkerElement.prototype, "orientType", (el) =>
-  svgAnimatedEnumeration(el, "orient", enumeration(2, ["auto", "angle", "auto-start-reverse"])),
-);
-defineAnimatedAttribute(SVGMarkerElement.prototype, "orientAngle", (el) =>
+defineAnimatedAttribute(svgClass("SVGMarkerElement").prototype, "orientAngle", (el) =>
   svgAnimatedAngle(el, "orient"),
 );
-Object.defineProperty(SVGMarkerElement.prototype, "setOrientToAuto", {
+Object.defineProperty(svgClass("SVGMarkerElement").prototype, "setOrientToAuto", {
   writable: true,
   enumerable: true,
   configurable: true,
@@ -561,7 +501,7 @@ Object.defineProperty(SVGMarkerElement.prototype, "setOrientToAuto", {
     this.setAttribute("orient", "auto");
   },
 });
-Object.defineProperty(SVGMarkerElement.prototype, "setOrientToAngle", {
+Object.defineProperty(svgClass("SVGMarkerElement").prototype, "setOrientToAngle", {
   writable: true,
   enumerable: true,
   configurable: true,
@@ -570,7 +510,8 @@ Object.defineProperty(SVGMarkerElement.prototype, "setOrientToAngle", {
     this.setAttribute("orient", angle.valueAsString);
   },
 });
-defineSvgConstants(SVGMarkerElement, {
+
+defineSvgConstants(svgClass("SVGMarkerElement"), {
   SVG_MARKERUNITS_UNKNOWN: 0,
   SVG_MARKERUNITS_USERSPACEONUSE: 1,
   SVG_MARKERUNITS_STROKEWIDTH: 2,
@@ -579,97 +520,12 @@ defineSvgConstants(SVGMarkerElement, {
   SVG_MARKER_ORIENT_ANGLE: 2,
   SVG_MARKER_ORIENT_AUTO_START_REVERSE: 3,
 });
-
-// SVGGradientElement
-defineAnimatedAttribute(SVGGradientElement.prototype, "gradientUnits", (el) =>
-  svgAnimatedEnumeration(el, "gradientUnits", enumeration(2, UNIT_KEYWORDS)),
-);
-defineAnimatedAttribute(SVGGradientElement.prototype, "gradientTransform", (el) =>
-  svgAnimatedTransformList(el, "gradientTransform"),
-);
-defineAnimatedAttribute(SVGGradientElement.prototype, "spreadMethod", (el) =>
-  svgAnimatedEnumeration(el, "spreadMethod", enumeration(1, ["pad", "reflect", "repeat"])),
-);
-defineSvgConstants(SVGGradientElement, {
-  SVG_SPREADMETHOD_UNKNOWN: 0,
-  SVG_SPREADMETHOD_PAD: 1,
-  SVG_SPREADMETHOD_REFLECT: 2,
-  SVG_SPREADMETHOD_REPEAT: 3,
-});
-
-// SVGLinearGradientElement
-defineLengthAttributes(SVGLinearGradientElement, [
-  ["x1", percent(0)],
-  ["y1", percent(0)],
-  ["x2", percent(100)],
-  ["y2", percent(0)],
-]);
-
-// SVGRadialGradientElement
-defineLengthAttributes(SVGRadialGradientElement, [
-  ["cx", percent(50)],
-  ["cy", percent(50)],
-  ["r", percent(50)],
-  ["fx", percent(50)],
-  ["fy", percent(50)],
-  ["fr", percent(0)],
-]);
-
-// SVGPatternElement
-defineAnimatedAttribute(SVGPatternElement.prototype, "patternUnits", (el) =>
-  svgAnimatedEnumeration(el, "patternUnits", enumeration(2, UNIT_KEYWORDS)),
-);
-defineAnimatedAttribute(SVGPatternElement.prototype, "patternContentUnits", (el) =>
-  svgAnimatedEnumeration(el, "patternContentUnits", enumeration(1, UNIT_KEYWORDS)),
-);
-defineAnimatedAttribute(SVGPatternElement.prototype, "patternTransform", (el) =>
-  svgAnimatedTransformList(el, "patternTransform"),
-);
-defineBoxAttributes(SVGPatternElement);
-
-// SVGClipPathElement
-defineAnimatedAttribute(SVGClipPathElement.prototype, "clipPathUnits", (el) =>
-  svgAnimatedEnumeration(el, "clipPathUnits", enumeration(1, UNIT_KEYWORDS)),
-);
-defineAnimatedAttribute(SVGClipPathElement.prototype, "transform", (el) =>
-  svgAnimatedTransformList(el, "transform"),
-);
-
-// SVGMaskElement
-defineAnimatedAttribute(SVGMaskElement.prototype, "maskUnits", (el) =>
-  svgAnimatedEnumeration(el, "maskUnits", enumeration(2, UNIT_KEYWORDS)),
-);
-defineAnimatedAttribute(SVGMaskElement.prototype, "maskContentUnits", (el) =>
-  svgAnimatedEnumeration(el, "maskContentUnits", enumeration(1, UNIT_KEYWORDS)),
-);
-defineLengthAttributes(SVGMaskElement, [
-  ["x", percent(-10)],
-  ["y", percent(-10)],
-  ["width", percent(120)],
-  ["height", percent(120)],
-]);
-
-// SVGFilterElement
-defineAnimatedAttribute(SVGFilterElement.prototype, "filterUnits", (el) =>
-  svgAnimatedEnumeration(el, "filterUnits", enumeration(2, UNIT_KEYWORDS)),
-);
-defineAnimatedAttribute(SVGFilterElement.prototype, "primitiveUnits", (el) =>
-  svgAnimatedEnumeration(el, "primitiveUnits", enumeration(1, UNIT_KEYWORDS)),
-);
-defineLengthAttributes(SVGFilterElement, [
-  ["x", percent(-10)],
-  ["y", percent(-10)],
-  ["width", percent(120)],
-  ["height", percent(120)],
-]);
-
-defineSvgConstants(SVGTextContentElement, {
+defineSvgConstants(svgClass("SVGTextContentElement"), {
   LENGTHADJUST_UNKNOWN: 0,
   LENGTHADJUST_SPACING: 1,
   LENGTHADJUST_SPACINGANDGLYPHS: 2,
 });
-
-defineSvgConstants(SVGTextPathElement, {
+defineSvgConstants(svgClass("SVGTextPathElement"), {
   TEXTPATH_METHODTYPE_UNKNOWN: 0,
   TEXTPATH_METHODTYPE_ALIGN: 1,
   TEXTPATH_METHODTYPE_STRETCH: 2,
@@ -678,6 +534,12 @@ defineSvgConstants(SVGTextPathElement, {
   TEXTPATH_SPACINGTYPE_EXACT: 2,
   TEXTPATH_SIDETYPE_LEFT: 1,
   TEXTPATH_SIDETYPE_RIGHT: 2,
+});
+defineSvgConstants(svgClass("SVGGradientElement"), {
+  SVG_SPREADMETHOD_UNKNOWN: 0,
+  SVG_SPREADMETHOD_PAD: 1,
+  SVG_SPREADMETHOD_REFLECT: 2,
+  SVG_SPREADMETHOD_REPEAT: 3,
 });
 
 // SVGUnitTypes is the interface whose members are only constants; page-script publishes the
@@ -713,6 +575,13 @@ for (const [name, body] of Object.entries({
 })) {
   Reflect.set(Element.prototype, name, body);
 }
+
+const SVGGraphicsElement = svgClass("SVGGraphicsElement");
+const SVGGeometryElement = svgClass("SVGGeometryElement");
+const SVGTextContentElement = svgClass("SVGTextContentElement");
+const SVGTextPositioningElement = svgClass("SVGTextPositioningElement");
+const SVGGradientElement = svgClass("SVGGradientElement");
+const SVGComponentTransferFunctionElement = svgClass("SVGComponentTransferFunctionElement");
 
 export {
   SVGElement,

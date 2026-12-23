@@ -1343,6 +1343,7 @@ function __decorateContentWindow(contentWindow: any) {
     "Document",
     "DocumentFragment",
     "DocumentType",
+    "ViewTransition",
     "Attr",
     "NamedNodeMap",
     "DOMTokenList",

@@ -8,6 +8,7 @@ import type { DomHandle, KsNodeInfo } from "../../core/pkg/kitesurf_core";
 import type * as Idl from "./idl/types.generated.js";
 import {
   ksGlobal,
+  ksGlobalByKey,
   dom,
   documentImpl as document,
   liveDocument,
@@ -17,6 +18,7 @@ import {
   mintedNode,
   elementFor,
   isElementNode,
+  isCharacterDataNode,
   isShadowRootNode,
   makeNodeList,
   runCloneSteps,
@@ -45,6 +47,7 @@ import {
 import { runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
 import { withCustomElementReactions } from "./custom-element-reactions.js";
+import { getNodeCustomElementRegistry } from "./custom-element-registry-idl.js";
 import {
   cache,
   hasLiveWrapper,
@@ -74,7 +77,7 @@ import {
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
 import type { DetachedDocument } from "./document.js";
-import type { ParsedElement } from "./parser.js";
+import type { ParsedDocument, ParsedElement } from "./parser.js";
 import type { Element } from "./element/element.js";
 import {
   ELEMENT_NODE,
@@ -122,117 +125,6 @@ import {
   syncNamedGlobals,
 } from "./window.js";
 
-export interface InvariantNode {
-  readonly nodeType: number;
-  readonly parentNode: InvariantNode | null;
-  readonly childNodes: ArrayLike<InvariantNode | null>;
-  readonly previousSibling?: InvariantNode | null;
-  readonly nextSibling?: InvariantNode | null;
-  readonly host?: InvariantNode | null;
-  readonly data?: string;
-}
-
-export interface NormalizeRun {
-  readonly primary: InvariantNode;
-  readonly absorbed: readonly { readonly node: InvariantNode; readonly offsetDelta: number }[];
-  readonly mergedSuffix: string;
-}
-
-export interface NormalizePlan {
-  readonly emptyTextNodes: readonly InvariantNode[];
-  readonly runs: readonly NormalizeRun[];
-  readonly elementChildren: readonly InvariantNode[];
-}
-
-function nodeTypeOf(node: InvariantNode | null): number {
-  if (node === null) return -1;
-  try {
-    const type = node.nodeType;
-    return typeof type === "number" ? type : -1;
-  } catch {
-    return -1;
-  }
-}
-
-function childrenOf(node: InvariantNode): InvariantNode[] {
-  const children: InvariantNode[] = [];
-  let list: ArrayLike<InvariantNode | null>;
-  try {
-    list = node.childNodes;
-  } catch {
-    return children;
-  }
-  if (list === null || list === undefined) return children;
-  let rawLength: number;
-  try {
-    rawLength = Number(list.length);
-  } catch {
-    return children;
-  }
-  const length = Number.isFinite(rawLength) && rawLength > 0 ? Math.floor(rawLength) : 0;
-  for (let i = 0; i < length; i++) {
-    let child: InvariantNode | null;
-    try {
-      child = list[i];
-    } catch {
-      child = null;
-    }
-    if (child !== null && child !== undefined) children.push(child);
-  }
-  return children;
-}
-
-function textDataOf(node: InvariantNode): string {
-  try {
-    const data = node.data;
-    return typeof data === "string" ? data : "";
-  } catch {
-    return "";
-  }
-}
-
-// Node.normalize() plan: empty Text nodes, contiguous merge runs, and element
-// children. CDATA/comments/PIs split runs and are never removed (DOM §4.4).
-export function planNormalizeRuns(parent: InvariantNode): NormalizePlan {
-  const children = childrenOf(parent);
-  const emptyTextNodes: InvariantNode[] = [];
-  const runs: NormalizeRun[] = [];
-  const elementChildren: InvariantNode[] = [];
-  let index = 0;
-  while (index < children.length) {
-    const node = children[index];
-    const nodeType = nodeTypeOf(node);
-    if (nodeType === ELEMENT_NODE) elementChildren.push(node);
-    if (nodeType !== TEXT_NODE) {
-      index++;
-      continue;
-    }
-    let end = index;
-    while (end < children.length && nodeTypeOf(children[end]) === TEXT_NODE) end++;
-    const texts: InvariantNode[] = [];
-    for (let i = index; i < end; i++) {
-      if (textDataOf(children[i]).length === 0) emptyTextNodes.push(children[i]);
-      else texts.push(children[i]);
-    }
-    if (texts.length > 1) {
-      const primary = texts[0];
-      const absorbed: Array<{ node: InvariantNode; offsetDelta: number }> = [];
-      let offsetDelta = textDataOf(primary).length;
-      let mergedSuffix = "";
-      for (let i = 1; i < texts.length; i++) {
-        const text = texts[i];
-        const data = textDataOf(text);
-        absorbed.push({ node: text, offsetDelta });
-        mergedSuffix += data;
-        offsetDelta += data.length;
-      }
-      runs.push({ primary, absorbed, mergedSuffix });
-    }
-    index = end;
-  }
-  return { emptyTextNodes, runs, elementChildren };
-}
-
 const MAX_CONNECTED_NODE_ANCESTOR_HOPS = 8192;
 
 function notifyConnectedCallbacks(child: NodeBase): void {
@@ -243,6 +135,8 @@ function notifyConnectedCallbacks(child: NodeBase): void {
     } catch {}
   }
 }
+
+const MOVE_MODE = Symbol("moveBefore");
 
 function ksState() {
   return getInternalState();
@@ -304,7 +198,7 @@ export function adoptSubtree(doc: NodeOwnerDocument, node: NodeBase): void {
           stampOwnerDocument(attribute, doc);
         }
       }
-      activeTreeMutationHooks?.onAdopt?.(n);
+      treeHooks?.onAdopt(n);
     }
     // Attr nodes have no _id and no children; reading n.childNodes would coerce undefined to 0.
     if (n.nodeType === ATTRIBUTE_NODE) return;
@@ -466,6 +360,7 @@ function treeId(n: object): unknown {
 
 // The parent side of the tree checks: a node wrapper, or a DetachedDocument.
 type TreeParent = NodeBase | DetachedDocument;
+type MoveParent = TreeParent | ParsedDocument | ParsedElement;
 // A node argument the tree checks read. The IDL says Node; page code may
 // pass any object, and the checks read nodeType, _id and the private
 // parsed handle themselves.
@@ -813,7 +708,7 @@ function assertNotAttrChild(child: TreeArg | null | undefined, op: string): void
 }
 
 function assertOneElementChild(
-  parent: TreeParent,
+  parent: MoveParent,
   newChild: TreeArg | null | undefined,
   op: string,
 ): void {
@@ -981,7 +876,7 @@ function assertDoctypeOnlyInDocument(
 }
 
 function assertNotTextIntoDocument(
-  parent: TreeParent,
+  parent: MoveParent,
   child: TreeArg | null | undefined,
   op: string,
 ): void {
@@ -1010,12 +905,12 @@ function assertNotTextIntoDocument(
   }
 }
 
-function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined, op: string): void {
+function assertNotAncestor(parent: MoveParent, node: TreeArg | null | undefined, op: string): void {
   if (!node) return;
   const rawNodeId = treeId(node);
   const nodeId = typeof rawNodeId === "number" ? rawNodeId : null;
   const nodeDom = parsedHandle(node);
-  let cur: TreeParent | null = parent;
+  let cur: MoveParent | null = parent;
   while (cur) {
     const curDom = parsedHandle(cur);
     const curId = treeId(cur);
@@ -1028,13 +923,14 @@ function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined,
         "HierarchyRequestError",
       );
     }
-    cur = cur.parentNode ?? contentHost(cur);
+    const host: unknown = cur.nodeType === DOCUMENT_FRAGMENT_NODE ? Reflect.get(cur, "host") : null;
+    cur = cur.parentNode ?? contentHost(cur) ?? (host instanceof NodeBase ? host : null);
   }
 }
 
 // A template's content has no parent, yet inserting the template or one of its ancestors there
 // would put the template inside itself; the host-including ancestor walk steps to the template.
-function contentHost(node: TreeParent): TreeParent | null {
+function contentHost(node: MoveParent): MoveParent | null {
   if (parsedHandle(node)) return null;
   const id = treeId(node);
   const template = typeof id === "number" ? templateOfContent.get(id) : undefined;
@@ -1139,8 +1035,8 @@ function copyTemplateContent(
   const srcFrag = onlyIfSettled ? templateContentFragment.get(srcId) : ensureTemplateContent(srcId);
   if (!srcFrag) return;
   const dstFrag = ensureTemplateContent(dstId);
-  for (let i = 0; i < srcFrag.childNodes.length; i++) {
-    const cloned = cloneChild(srcFrag.childNodes[i]);
+  for (const child of srcFrag.childNodes) {
+    const cloned = cloneChild(child);
     if (cloned && "_id" in cloned) dstFrag.appendChild(cloned);
   }
 }
@@ -1453,46 +1349,44 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return false;
   }
   normalize() {
-    const visit = (parent: NodeBase | null) => {
-      if (!parent) return;
-      const plan = planNormalizeRuns(parent);
-      for (const empty of plan.emptyTextNodes) {
-        try {
-          parent.removeChild(empty as NodeBase);
-        } catch {}
-      }
-      for (const run of plan.runs) {
-        const primary = run.primary as CharacterDataNode;
-        for (const item of run.absorbed) {
-          const absNode = item.node as CharacterDataNode;
-          const absIdx = nodeIndexOf(absNode);
-          if (absIdx >= 0) {
-            rangeBeforeNormalizeAbsorb(parent, primary, absNode, absIdx, item.offsetDelta);
-          }
-        }
-        if (run.mergedSuffix.length > 0) {
-          suppressRangeUpdate = true;
+    // DOM §4.4: empty Text children are removed, then each contiguous Text run is
+    // merged into its first node; CDATA/comments/PIs split runs and are never removed.
+    const visit = (parent: NodeBase): void => {
+      for (const child of Array.from(parent.childNodes)) {
+        if (child.nodeType === TEXT_NODE && (child as TextNode).data.length === 0) {
           try {
-            writeCharacterData(primary, primary.data + run.mergedSuffix);
-          } finally {
-            suppressRangeUpdate = false;
-          }
-        }
-        for (const item of run.absorbed) {
-          const absNode = item.node as NodeBase;
-          suppressRangeUpdate = true;
-          try {
-            parent.removeChild(absNode);
-          } catch {
-            // Node may already have been detached by an observer.
-          } finally {
-            suppressRangeUpdate = false;
-          }
+            parent.removeChild(child);
+          } catch {}
         }
       }
-      for (const child of plan.elementChildren) {
-        visit(child as NodeBase);
+      const children = Array.from(parent.childNodes);
+      suppressRangeUpdate = true;
+      try {
+        let removed = 0;
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (child.nodeType !== TEXT_NODE) continue;
+          const primary = child as TextNode;
+          let merged = primary.data;
+          let j = i + 1;
+          for (; j < children.length && children[j].nodeType === TEXT_NODE; j++) {
+            const abs = children[j] as TextNode;
+            rangeBeforeNormalizeAbsorb(parent, primary, abs, j - removed, merged.length);
+            merged += abs.data;
+          }
+          if (merged !== primary.data) writeCharacterData(primary, merged);
+          for (let k = i + 1; k < j; k++) {
+            try {
+              parent.removeChild(children[k]);
+            } catch {}
+          }
+          removed += j - i - 1;
+          i = j - 1;
+        }
+      } finally {
+        suppressRangeUpdate = false;
       }
+      for (const child of children) if (child.nodeType === ELEMENT_NODE) visit(child);
     };
     visit(this);
   }
@@ -1632,7 +1526,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
-      runTreeInsertBatchHooks(this, kids);
+      treeHooks?.onInsertBatch(this, kids);
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
@@ -1691,10 +1585,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       if (oldParent) syncNamedGlobals(child._id);
       else installConnectedNamedGlobals(child._id);
       notifySubtreeInserts(child);
-      if (oldParent && !intraParent) {
-        runTreeRemoveHooks(oldParent, child);
-      }
-      runTreeInsertHooks(this, child);
+      if (oldParent && !intraParent) treeHooks?.onRemove(oldParent, child);
+      treeHooks?.onInsert(this, child);
       notifyConnectedCallbacks(child);
       if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
       ksInternals.documentRootChildrenChanged?.(this);
@@ -1707,7 +1599,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     throw notSupported("appendChild: unsupported child node");
   }
-  insertBefore(newChild: NodeBase, refChild: NodeBase | null) {
+  insertBefore(newChild: NodeBase, refChild: NodeBase | null, mode: symbol | null = null) {
+    const isMove = mode === MOVE_MODE;
     maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
     if (arguments.length < 2) {
@@ -1802,7 +1695,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
-      runTreeInsertBatchHooks(this, kids);
+      treeHooks?.onInsertBatch(this, kids);
       ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
@@ -1839,6 +1732,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         oldNextSibling = newChild.nextSibling || null;
       }
     } catch {}
+    if (isMove && oldParent) maybeScheduleSlotchange(oldParent._id);
     const intraParent = oldParent === this;
     // Only live ranges read these indexes, and computing one wraps every sibling.
     const tracksRanges = hasLiveRanges();
@@ -1849,11 +1743,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     try {
       const curParent = dom.parentId(newId);
-      if (curParent === this._id) {
+      if (!isMove && curParent === this._id) {
         // Detach before the wasm move; an attached same-parent move corrupts Blitz's child list.
         dom.removeNode(newId);
       }
     } catch {}
+    if (isMove) runIteratorPreRemove(newChild);
     if (oldParent && insertBeforeOldIndex >= 0) {
       rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
     }
@@ -1886,13 +1781,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // A child that had a parent may have left the document; a fresh one had no name to lose.
     if (oldParent) syncNamedGlobals(newChild._id);
     else installConnectedNamedGlobals(newChild._id);
-    notifySubtreeInserts(newChild);
-    notifyConnectedCallbacks(newChild);
+    if (!isMove) {
+      notifySubtreeInserts(newChild);
+      notifyConnectedCallbacks(newChild);
+    }
     if (oldParent && oldParent !== this) {
-      runTreeRemoveHooks(oldParent, newChild);
+      if (isMove) treeHooks?.onMove?.(oldParent, this, newChild);
+      else treeHooks?.onRemove(oldParent, newChild);
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
     }
-    runTreeInsertHooks(this, newChild);
+    treeHooks?.onInsert(this, newChild);
     ksInternals.documentRootChildrenChanged?.(this);
     return newChild;
   }
@@ -1930,8 +1828,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const removedPrev = child.previousSibling || null;
     const removedNext = child.nextSibling || null;
     const removedNodeId = child._id;
-    const removedIndex = nodeIndexOf(child);
-    if (!suppressRangeUpdate && removedIndex >= 0) rangeBeforeRemove(this, removedIndex, child);
+    const removedIndex = suppressRangeUpdate ? -1 : nodeIndexOf(child);
+    if (removedIndex >= 0) rangeBeforeRemove(this, removedIndex, child);
     registerTransientObservers(removedNodeId);
     notifyIframeRemoves(child);
     dom.removeNode(child._id);
@@ -1943,7 +1841,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
-    runTreeRemoveHooks(this, child);
+    treeHooks?.onRemove(this, child);
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
@@ -2020,9 +1918,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (oldChildIdx >= 0) {
       rangeBeforeRemove(this, oldChildIdx, oldChild);
     }
-    if (!isSelfReplace) {
-      registerTransientObservers(oldChild._id);
-    }
+    if (!isSelfReplace) registerTransientObservers(oldChild._id);
     if (!isSelfReplace) notifyIframeRemoves(oldChild);
     dom.replaceChildNode(newChild._id, oldChild._id);
     if (oldChildIdx >= 0) {
@@ -2068,13 +1964,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
     if (movedFromParent && !replaceIntraParent) {
-      runTreeRemoveHooks(movedFromParent, newChild);
+      treeHooks?.onRemove(movedFromParent, newChild);
       ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
     }
-    if (!isSelfReplace) {
-      runTreeRemoveHooks(this, oldChild);
-    }
-    runTreeInsertHooks(this, newChild);
+    if (!isSelfReplace) treeHooks?.onRemove(this, oldChild);
+    treeHooks?.onInsert(this, newChild);
     ksInternals.documentRootChildrenChanged?.(this, isSelfReplace ? undefined : oldChild);
     return oldChild;
   }
@@ -2336,6 +2230,117 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return false;
   }
 }
+function moveRoot(node: object): unknown {
+  let cur: unknown = node;
+  while (cur && typeof cur === "object") {
+    const getRoot = Reflect.get(cur, "getRootNode");
+    if (typeof getRoot === "function") return Reflect.apply(getRoot, cur, [{ composed: true }]);
+    cur = Reflect.get(cur, "parentNode");
+  }
+  return node;
+}
+
+export function validateMoveBefore(
+  parent: MoveParent,
+  node: unknown,
+  child: unknown,
+  argCount: number,
+  op: string,
+): NodeBase | null {
+  if (!isNodeLike(node)) throw new TypeError(op + ": first argument is not a Node");
+  if (argCount < 2)
+    throw new TypeError(op + ": 2 arguments required, but only " + argCount + " present");
+  if (child != null && !isNodeLike(child))
+    throw new TypeError(op + ": second argument is not a Node");
+  const ref = child == null ? null : child;
+  if (!isElementNode(node) && !isCharacterDataNode(node)) {
+    throw new DOMException(op + ": node is not Element or CharacterData", "HierarchyRequestError");
+  }
+  if (moveRoot(parent) !== moveRoot(node)) {
+    throw new DOMException(op + ": node and parent must share a root", "HierarchyRequestError");
+  }
+  assertNotAncestor(parent, node, op);
+  if (ref) {
+    let ok = false;
+    try {
+      ok = ref.parentNode === parent;
+    } catch {}
+    if (!ok) throw new DOMException(op + ": child is not a child of parent", "NotFoundError");
+  }
+  return ref;
+}
+
+function invokeElementCallback(element: NodeBase, callback: unknown): void {
+  if (typeof callback !== "function") return;
+  try {
+    Reflect.apply(callback, element, []);
+  } catch (error) {
+    ksInternals.reportException?.(error);
+  }
+}
+
+function customElementConstructorFor(el: NodeBase, tag: string): unknown {
+  let registry: unknown = getNodeCustomElementRegistry(el);
+  if (registry === undefined) {
+    const root: unknown = el.getRootNode();
+    if (root && typeof root === "object") {
+      registry = getNodeCustomElementRegistry(root) ?? Reflect.get(root, "customElementRegistry");
+    }
+  }
+  if (registry === undefined) registry = ksGlobalByKey.customElements;
+  if (!registry || typeof registry !== "object") return null;
+  const get = Reflect.get(registry, "get");
+  return typeof get === "function" ? Reflect.apply(get, registry, [tag]) : null;
+}
+
+function notifyMovedCallbacks(node: NodeBase): void {
+  if (!node.isConnected) return;
+  let ids: ArrayLike<number>;
+  try {
+    ids = dom.customElementCandidates(node._id, true, "");
+  } catch {
+    return;
+  }
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const el = nodeFor(id);
+    const tag = el ? Reflect.get(el, "localName") : null;
+    if (!el || typeof tag !== "string") continue;
+    const ctor = customElementConstructorFor(el, tag);
+    const proto = typeof ctor === "function" ? Reflect.get(ctor, "prototype") : null;
+    if (!proto || typeof proto !== "object" || !Object.prototype.isPrototypeOf.call(proto, el))
+      continue;
+    const move = Reflect.get(el, "connectedMoveCallback");
+    if (typeof move === "function") {
+      invokeElementCallback(el, move);
+      continue;
+    }
+    invokeElementCallback(el, Reflect.get(el, "disconnectedCallback"));
+    invokeElementCallback(el, Reflect.get(el, "connectedCallback"));
+  }
+}
+
+export function moveBefore(this: NodeBase, node: NodeBase, child: NodeBase | null): void {
+  const ref = validateMoveBefore(this, node, child, arguments.length, "moveBefore");
+  if (node === ref) return;
+  NodeBase.prototype.insertBefore.call(this, node, ref, MOVE_MODE);
+  notifyMovedCallbacks(node);
+}
+
+export function moveBeforeDetachedDocument(
+  this: DetachedDocument,
+  node: NodeBase,
+  child: NodeBase | null,
+): void {
+  const ref = validateMoveBefore(this, node, child, arguments.length, "moveBefore");
+  if (node === ref) return;
+  assertNotTextIntoDocument(this, node, "moveBefore");
+  assertOneElementChild(this, node, "moveBefore");
+  if (ref) this.insertBefore(node, ref);
+  else this.appendChild(node);
+  notifyMovedCallbacks(node);
+}
+
 const NODE_CONSTANTS = {
   ELEMENT_NODE,
   ATTRIBUTE_NODE,
@@ -3052,32 +3057,21 @@ class DocumentTypeNode extends NodeBase implements Idl.DocumentType {
 class GenericNode extends NodeBase {}
 
 interface TreeMutationHooks {
-  onInsert?(parent: NodeBase, child: NodeBase): void;
-  onInsertBatch?(parent: NodeBase, children: readonly NodeBase[]): void;
-  onRemove?(parent: NodeBase, child: NodeBase): void;
-  onAdopt?(node: NodeBase): void;
-  onChildrenReplaced?(parent: NodeBase, htmlText: string): void;
+  onInsert(parent: NodeBase, child: NodeBase): void;
+  onInsertBatch(parent: NodeBase, children: readonly NodeBase[]): void;
+  onRemove(parent: NodeBase, child: NodeBase): void;
+  onMove?(oldParent: NodeBase, newParent: NodeBase, child: NodeBase): void;
+  onAdopt(node: NodeBase): void;
+  onChildrenReplaced(parent: NodeBase, htmlText: string): void;
 }
-let activeTreeMutationHooks: TreeMutationHooks | null = null;
+let treeHooks: TreeMutationHooks | null = null;
 
 function registerTreeMutationHooks(hooks: TreeMutationHooks): void {
-  activeTreeMutationHooks = hooks;
-}
-
-function runTreeInsertHooks(parent: NodeBase, child: NodeBase): void {
-  activeTreeMutationHooks?.onInsert?.(parent, child);
-}
-
-function runTreeInsertBatchHooks(parent: NodeBase, children: readonly NodeBase[]): void {
-  activeTreeMutationHooks?.onInsertBatch?.(parent, children);
-}
-
-function runTreeRemoveHooks(parent: NodeBase, child: NodeBase): void {
-  activeTreeMutationHooks?.onRemove?.(parent, child);
+  treeHooks = hooks;
 }
 
 function runTreeChildrenReplacedHooks(parent: NodeBase, htmlText: string): void {
-  activeTreeMutationHooks?.onChildrenReplaced?.(parent, htmlText);
+  treeHooks?.onChildrenReplaced(parent, htmlText);
 }
 
 export {

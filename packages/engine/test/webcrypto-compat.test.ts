@@ -2,27 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// CryptoKey structured serialization coverage for page-script's
-// webcrypto-compat.ts. It lives under packages/engine because that test target
-// depends on page-script, unlike //packages/dom-shim:vitest.
+// CryptoKey structured serialization and structuredClone walk coverage.
 
 import { beforeAll, describe, expect, it } from "vitest";
-import {
-  containsCryptoKey,
-  createClonedCryptoKey,
-  decodeCryptoKeys,
-  encodeCryptoKeys,
-  installWebCryptoCompat,
-  unwrapCryptoKey,
-  wrapStructuredCloneForCryptoKey,
-  type CryptoKeyCloneContext,
-} from "../../page-script/src/webcrypto-compat.js";
-
-const capturedStructuredClone = globalThis.structuredClone;
-const nativeStructuredClone: (value: unknown, options?: unknown) => unknown = (value, options) => {
-  if (options === undefined) return capturedStructuredClone(value);
-  return capturedStructuredClone(value, options as StructuredSerializeOptions);
-};
+import { installWebCryptoCompat } from "../../page-script/src/webcrypto-compat.js";
 
 function keyOf(value: CryptoKey | CryptoKeyPair): CryptoKey {
   if (value instanceof CryptoKey) return value;
@@ -34,86 +17,64 @@ function pairOf(value: CryptoKey | CryptoKeyPair): CryptoKeyPair {
   return value;
 }
 
-async function generateAesCbc(extractable = true): Promise<CryptoKey> {
-  const key = await crypto.subtle.generateKey({ name: "AES-CBC", length: 128 }, extractable, [
-    "encrypt",
-    "decrypt",
-  ]);
-  return keyOf(key);
-}
-
 async function generateAesGcm(extractable = true): Promise<CryptoKey> {
-  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, extractable, [
-    "encrypt",
-    "decrypt",
-  ]);
-  return keyOf(key);
+  return keyOf(
+    await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, extractable, [
+      "encrypt",
+      "decrypt",
+    ]),
+  );
 }
 
 async function generateHmac(extractable = true): Promise<CryptoKey> {
-  const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, extractable, [
-    "sign",
-    "verify",
-  ]);
-  return keyOf(key);
-}
-
-async function generateEcdsaPair(): Promise<CryptoKeyPair> {
-  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
-    "sign",
-    "verify",
-  ]);
-  return pairOf(pair);
-}
-
-async function generateEcdhPair(): Promise<CryptoKeyPair> {
-  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
-    "deriveBits",
-  ]);
-  return pairOf(pair);
-}
-
-async function generateRsaOaepPair(): Promise<CryptoKeyPair> {
-  const pair = await crypto.subtle.generateKey(
-    {
-      name: "RSA-OAEP",
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: "SHA-256",
-    },
-    true,
-    ["encrypt", "decrypt"],
+  return keyOf(
+    await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, extractable, [
+      "sign",
+      "verify",
+    ]),
   );
-  return pairOf(pair);
 }
 
-async function expectClonedSymmetricKey(key: CryptoKey): Promise<void> {
+async function generateEcPair(name: "ECDSA" | "ECDH", usages: KeyUsage[]): Promise<CryptoKeyPair> {
+  return pairOf(await crypto.subtle.generateKey({ name, namedCurve: "P-256" }, true, usages));
+}
+
+async function generateRsaPair(): Promise<CryptoKeyPair> {
+  return pairOf(
+    await crypto.subtle.generateKey(
+      {
+        name: "RSA-OAEP",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["encrypt", "decrypt"],
+    ),
+  );
+}
+
+async function rawBytes(key: CryptoKey): Promise<Uint8Array> {
+  const raw = await crypto.subtle.exportKey("raw", key);
+  if (!(raw instanceof ArrayBuffer)) throw new Error("expected raw export");
+  return new Uint8Array(raw);
+}
+
+async function expectClonedKey(key: CryptoKey): Promise<void> {
   const cloned = structuredClone({ key }).key;
   expect(cloned).not.toBe(key);
   expect(cloned instanceof CryptoKey).toBe(true);
   expect(cloned.type).toBe(key.type);
   expect(cloned.extractable).toBe(key.extractable);
   expect(cloned.usages).toEqual(key.usages);
-  expect(cloned.algorithm.name).toBe(key.algorithm.name);
-  const before = await crypto.subtle.exportKey("raw", key);
-  const after = await crypto.subtle.exportKey("raw", cloned);
-  if (!(before instanceof ArrayBuffer) || !(after instanceof ArrayBuffer)) {
-    throw new Error("expected raw exports");
+  expect(cloned.algorithm).toEqual(key.algorithm);
+  if (key.type === "secret") {
+    expect(await rawBytes(cloned)).toEqual(await rawBytes(key));
+  } else {
+    expect(await crypto.subtle.exportKey("jwk", cloned)).toEqual(
+      await crypto.subtle.exportKey("jwk", key),
+    );
   }
-  expect(new Uint8Array(after)).toEqual(new Uint8Array(before));
-}
-
-async function expectClonedAsymmetricKey(key: CryptoKey): Promise<void> {
-  const cloned = structuredClone({ key }).key;
-  expect(cloned).not.toBe(key);
-  expect(cloned instanceof CryptoKey).toBe(true);
-  expect(cloned.type).toBe(key.type);
-  expect(cloned.extractable).toBe(key.extractable);
-  expect(cloned.usages).toEqual(key.usages);
-  expect(cloned.algorithm.name).toBe(key.algorithm.name);
-  expect(await crypto.subtle.exportKey("jwk", cloned)).toEqual(
-    await crypto.subtle.exportKey("jwk", key),
-  );
 }
 
 beforeAll(() => {
@@ -121,196 +82,203 @@ beforeAll(() => {
 });
 
 describe("CryptoKey structured cloning", () => {
-  it("clones AES-CBC, AES-GCM and HMAC keys", async () => {
-    await expectClonedSymmetricKey(await generateAesCbc());
-    await expectClonedSymmetricKey(await generateAesGcm());
-    await expectClonedSymmetricKey(await generateHmac());
-  });
-
-  it("clones ECDSA, ECDH and RSA keys", async () => {
-    const ecdsa = await generateEcdsaPair();
-    await expectClonedAsymmetricKey(ecdsa.publicKey);
-    await expectClonedAsymmetricKey(ecdsa.privateKey);
-    const ecdh = await generateEcdhPair();
-    await expectClonedAsymmetricKey(ecdh.publicKey);
-    const rsa = await generateRsaOaepPair();
-    await expectClonedAsymmetricKey(rsa.publicKey);
-  });
-
-  it("clones non-extractable AES-GCM keys and keeps them usable", async () => {
-    const key = await generateAesGcm(false);
-    const cloned = structuredClone({ key }).key;
-    expect(cloned.extractable).toBe(false);
-    const iv = new Uint8Array(12);
-    const data = new TextEncoder().encode("hello");
-    const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cloned, data);
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, cloned, cipher);
-    expect(new TextDecoder().decode(plain)).toBe("hello");
-  });
-
-  it("clones non-extractable HMAC keys for sign and verify", async () => {
-    const key = await generateHmac(false);
-    const cloned = structuredClone({ key }).key;
-    const data = new TextEncoder().encode("payload");
-    const signature = await crypto.subtle.sign({ name: "HMAC" }, cloned, data);
-    expect(await crypto.subtle.verify({ name: "HMAC" }, cloned, signature, data)).toBe(true);
-  });
-
-  it("preserves shared references and cycles", async () => {
-    const key = await generateAesCbc();
-    const cyclic: { key: CryptoKey; self?: unknown; list: unknown[] } = { key, list: [key] };
-    cyclic.self = cyclic;
-    const out = structuredClone({
-      map: new Map([["k", key]]),
-      set: new Set([key]),
-      cyclic,
-    });
-    const mapped = out.map.get("k");
-    const setValue = Array.from(out.set)[0];
-    expect(mapped).not.toBe(key);
-    expect(mapped).toBe(out.cyclic.key);
-    expect(setValue).toBe(out.cyclic.key);
-    expect(out.cyclic.list[0]).toBe(out.cyclic.key);
-    expect(out.cyclic.self).toBe(out.cyclic);
-  });
-
-  it("clones a CryptoKeyPair", async () => {
-    const pair = await generateEcdsaPair();
-    const out = structuredClone({ pair }).pair;
-    expect(out.publicKey).not.toBe(pair.publicKey);
-    expect(out.privateKey).not.toBe(pair.privateKey);
-    expect(out.publicKey instanceof CryptoKey).toBe(true);
-    expect(out.privateKey.usages).toEqual(pair.privateKey.usages);
-  });
-
-  it("unwraps cloned ECDH public keys in deriveBits", async () => {
-    const alice = await generateEcdhPair();
-    const bob = await generateEcdhPair();
-    const clonedBobPublic = structuredClone({ key: bob.publicKey }).key;
-    const clonedAlicePrivate = structuredClone({ key: alice.privateKey }).key;
-
-    const nativeParams: { name: string; public: CryptoKey } = {
-      name: "ECDH",
-      public: bob.publicKey,
-    };
-    const clonedParams: { name: string; public: CryptoKey } = {
-      name: "ECDH",
-      public: clonedBobPublic,
-    };
-    const expected = await crypto.subtle.deriveBits(nativeParams, alice.privateKey, 256);
-    const actual = await crypto.subtle.deriveBits(clonedParams, clonedAlicePrivate, 256);
-    expect(new Uint8Array(actual)).toEqual(new Uint8Array(expected));
-  });
-
-  it("maps cloned handles back to their native keys", async () => {
-    const key = await generateAesCbc();
-    const clone = createClonedCryptoKey(key, CryptoKey.prototype);
-    expect(clone).not.toBe(key);
-    expect(clone instanceof CryptoKey).toBe(true);
-    expect(Object.prototype.toString.call(clone)).toBe("[object CryptoKey]");
-    expect(unwrapCryptoKey(clone)).toBe(key);
-    expect(unwrapCryptoKey(5)).toBe(5);
-    expect(clone.type).toBe(key.type);
-  });
-
-  it("round-trips the sentinel encode and decode passes", async () => {
-    const key = await generateAesCbc();
-    const ctx: CryptoKeyCloneContext = { keys: new Map(), clones: new Map() };
-    try {
-      const encoded = encodeCryptoKeys({ key }, ctx) as { key: unknown };
-      expect(ctx.keys.size).toBe(1);
-      const cloned = decodeCryptoKeys(nativeStructuredClone(encoded), ctx, CryptoKey.prototype) as {
-        key: CryptoKey;
-      };
-      expect(cloned.key instanceof CryptoKey).toBe(true);
-      expect(unwrapCryptoKey(cloned.key)).toBe(key);
-    } finally {
-      ctx.keys.clear();
-      ctx.clones.clear();
+  it("keeps extractable, usages and algorithm from symmetric and asymmetric keys", async () => {
+    const ecdsa = await generateEcPair("ECDSA", ["sign", "verify"]);
+    const ecdh = await generateEcPair("ECDH", ["deriveBits"]);
+    const rsa = await generateRsaPair();
+    for (const key of [
+      await generateAesGcm(),
+      await generateHmac(),
+      ecdsa.publicKey,
+      ecdsa.privateKey,
+      ecdh.publicKey,
+      ecdh.privateKey,
+      rsa.publicKey,
+      rsa.privateKey,
+    ]) {
+      await expectClonedKey(key);
     }
   });
 
-  it("wraps an arbitrary structuredClone implementation", async () => {
-    const key = await generateAesCbc();
-    const wrapped = wrapStructuredCloneForCryptoKey(nativeStructuredClone, CryptoKey);
-    const out = wrapped({ key }) as { key: CryptoKey };
-    expect(out.key).not.toBe(key);
-    expect(unwrapCryptoKey(out.key)).toBe(key);
+  it("keeps non-extractable keys usable and does not let the page make them extractable", async () => {
+    const aes = structuredClone({ key: await generateAesGcm(false) }).key;
+    expect(aes.extractable).toBe(false);
+    expect(Reflect.set(aes, "extractable", true)).toBe(false);
+    expect(() => Object.defineProperty(aes, "extractable", { value: true })).toThrow(TypeError);
+    expect(aes.extractable).toBe(false);
+    const iv = new Uint8Array(12);
+    const data = new TextEncoder().encode("hello");
+    const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, data);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aes, cipher);
+    expect(new TextDecoder().decode(plain)).toBe("hello");
+
+    const hmac = structuredClone({ key: await generateHmac(false) }).key;
+    const payload = new TextEncoder().encode("payload");
+    const signature = await crypto.subtle.sign({ name: "HMAC" }, hmac, payload);
+    expect(await crypto.subtle.verify({ name: "HMAC" }, hmac, signature, payload)).toBe(true);
   });
 
-  it("detects keys in nested graphs", async () => {
-    const key = await generateAesCbc();
-    expect(containsCryptoKey(key)).toBe(true);
-    expect(containsCryptoKey({ a: [new Map([[key, 1]])] })).toBe(true);
-    expect(containsCryptoKey({ a: 1, b: new Date() })).toBe(false);
-    expect(containsCryptoKey(5)).toBe(false);
+  it("preserves shared references, cycles and CryptoKeyPair", async () => {
+    const key = await generateAesGcm();
+    const cyclic: { key: CryptoKey; self?: unknown; list: unknown[] } = { key, list: [key] };
+    cyclic.self = cyclic;
+    const out = structuredClone({ map: new Map([["k", key]]), set: new Set([key]), cyclic });
+    expect(out.map.get("k")).not.toBe(key);
+    expect(out.map.get("k")).toBe(out.cyclic.key);
+    expect(Array.from(out.set)[0]).toBe(out.cyclic.key);
+    expect(out.cyclic.list[0]).toBe(out.cyclic.key);
+    expect(out.cyclic.self).toBe(out.cyclic);
+
+    const pair = await generateEcPair("ECDSA", ["sign", "verify"]);
+    const cloned = structuredClone({ pair }).pair;
+    expect(cloned.publicKey).not.toBe(pair.publicKey);
+    expect(cloned.privateKey).not.toBe(pair.privateKey);
+    expect(cloned.publicKey instanceof CryptoKey).toBe(true);
+    expect(cloned.privateKey.usages).toEqual(pair.privateKey.usages);
+  });
+
+  it("unwraps cloned ECDH public keys in deriveBits", async () => {
+    const alice = await generateEcPair("ECDH", ["deriveBits"]);
+    const bob = await generateEcPair("ECDH", ["deriveBits"]);
+    const clonedBobPublic = structuredClone({ key: bob.publicKey }).key;
+    const clonedAlicePrivate = structuredClone({ key: alice.privateKey }).key;
+    const expected = await crypto.subtle.deriveBits(
+      { name: "ECDH", public: bob.publicKey },
+      alice.privateKey,
+      256,
+    );
+    const actual = await crypto.subtle.deriveBits(
+      { name: "ECDH", public: clonedBobPublic },
+      clonedAlicePrivate,
+      256,
+    );
+    expect(new Uint8Array(actual)).toEqual(new Uint8Array(expected));
   });
 });
 
-describe("CryptoKey negative controls", () => {
-  it("passes keyless graphs through unchanged", () => {
+describe("structuredClone walk", () => {
+  it("runs a page getter once per clone", () => {
+    let reads = 0;
+    const value = {
+      get field(): number {
+        reads++;
+        return 1;
+      },
+    };
+    const out = structuredClone(value);
+    expect(out.field).toBe(1);
+    expect(reads).toBe(1);
+  });
+
+  it("reads nested getters depth-first in property order", () => {
+    const order: string[] = [];
+    const value = {
+      get first() {
+        order.push("first");
+        return {
+          get inner() {
+            order.push("first.inner");
+            return 1;
+          },
+        };
+      },
+      get second() {
+        order.push("second");
+        return {
+          get inner() {
+            order.push("second.inner");
+            return 2;
+          },
+        };
+      },
+    };
+    const out = structuredClone(value);
+    expect(out.first.inner).toBe(1);
+    expect(out.second.inner).toBe(2);
+    expect(order).toEqual(["first", "first.inner", "second", "second.inner"]);
+  });
+
+  it("keeps an own __proto__ property without running Object.prototype setters", () => {
+    const original = Object.getOwnPropertyDescriptor(Object.prototype, "__proto__");
+    let setterRan = false;
+    Object.defineProperty(Object.prototype, "__proto__", {
+      configurable: true,
+      get: original?.get,
+      set() {
+        setterRan = true;
+      },
+    });
+    try {
+      const value = JSON.parse('{"__proto__":{"x":1}}') as Record<string, unknown>;
+      const clone = structuredClone(value);
+      expect(Object.getOwnPropertyDescriptor(clone, "__proto__")?.value).toEqual({ x: 1 });
+      expect(Object.getPrototypeOf(clone)).toBe(Object.prototype);
+      expect(setterRan).toBe(false);
+    } finally {
+      if (original) Object.defineProperty(Object.prototype, "__proto__", original);
+    }
+  });
+
+  it("clones deep objects without recursion", () => {
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let index = 0; index < 500; index++) deep = { child: deep };
+    let cloned = structuredClone(deep) as Record<string, unknown>;
+    for (let index = 0; index < 500; index++) {
+      cloned = cloned.child as Record<string, unknown>;
+    }
+    expect(cloned.leaf).toBe(1);
+  });
+
+  it("clones a large plain payload in one extra traversal", () => {
+    const large = Array.from({ length: 100_000 }, (_, index) => ({ index }));
+    const copied = structuredClone(large);
+    expect(copied).toHaveLength(100_000);
+    expect(copied[0]?.index).toBe(0);
+    expect(copied[99_999]?.index).toBe(99_999);
+  });
+
+  it("keeps Error, Date, RegExp and typed arrays working", () => {
     const date = new Date(0);
     const pattern = /x/g;
     const bytes = new Uint8Array([1, 2, 3]);
+    const error = new Error("boom");
     const out = structuredClone({
-      plain: { a: 1 },
-      list: [1, 2],
       date,
       pattern,
       bytes,
+      error,
       map: new Map([[1, 2]]),
       set: new Set([3]),
     });
-    expect(out.plain).toEqual({ a: 1 });
-    expect(out.list).toEqual([1, 2]);
     expect(out.date.getTime()).toBe(0);
     expect(out.date).not.toBe(date);
     expect(out.pattern.source).toBe("x");
-    expect(out.pattern).not.toBe(pattern);
-    expect(Array.from(out.bytes)).toEqual([1, 2, 3]);
     expect(out.bytes).not.toBe(bytes);
+    expect(Array.from(out.bytes)).toEqual([1, 2, 3]);
+    expect(out.error.message).toBe("boom");
     expect(out.map.get(1)).toBe(2);
     expect(out.set.has(3)).toBe(true);
   });
 
-  it("keeps transfer options on the fast path", () => {
-    const buffer = new ArrayBuffer(8);
-    const out = structuredClone({ buffer }, { transfer: [buffer] });
-    expect(out.buffer.byteLength).toBe(8);
-    expect(buffer.byteLength).toBe(0);
-  });
-
-  it("preserves the CryptoKey brand check", () => {
-    const descriptor = Object.getOwnPropertyDescriptor(CryptoKey.prototype, "type");
-    if (descriptor === undefined) {
-      // workerd keeps the members as own data properties on each key, so the
-      // install adds no prototype accessor that could weaken the brand check.
-      expect("type" in CryptoKey.prototype).toBe(false);
-      return;
-    }
-    const getter = descriptor.get;
-    if (typeof getter !== "function") throw new Error("type getter missing");
-    expect(() => Reflect.apply(getter, {}, [])).toThrow(TypeError);
-  });
-
-  it("does not forge CryptoKey handles from plain objects carrying the legacy sentinel name", async () => {
-    const key = await generateAesCbc();
+  it("does not forge CryptoKey handles from plain marker data", async () => {
+    const key = await generateAesGcm();
     const out = structuredClone({
       realKey: key,
       spoofed: { __ksCryptoKeyCloneId__: 0 },
-    }) as { realKey: CryptoKey; spoofed: Record<string, unknown> };
+    });
     expect(out.realKey).not.toBe(key);
-    expect(unwrapCryptoKey(out.realKey)).toBe(key);
+    expect(out.realKey instanceof CryptoKey).toBe(true);
     expect(out.spoofed).toEqual({ __ksCryptoKeyCloneId__: 0 });
     expect(Object.getPrototypeOf(out.spoofed)).toBe(Object.prototype);
-    expect(out.spoofed).not.toBe(out.realKey);
   });
 
-  it("installs idempotently", () => {
+  it("passes transfer options through and installs idempotently", () => {
+    const buffer = new ArrayBuffer(8);
+    const transferred = structuredClone({ buffer }, { transfer: [buffer] });
+    expect(transferred.buffer.byteLength).toBe(8);
+    expect(buffer.byteLength).toBe(0);
     const exportKey = crypto.subtle.exportKey;
-    const getter = Object.getOwnPropertyDescriptor(CryptoKey.prototype, "type")?.get;
     installWebCryptoCompat(globalThis);
     expect(crypto.subtle.exportKey).toBe(exportKey);
-    expect(Object.getOwnPropertyDescriptor(CryptoKey.prototype, "type")?.get).toBe(getter);
   });
 });

@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// XMLSerializer. Wasm-backed DOM subtrees use the core Rust serializer (exact namespace
-// handling and fast path); JS-side XML documents from DOMParser fall back to serializeNodeToXml.
+// XMLSerializer. The core writes an element subtree in one call; the node kinds it does not
+// model (doctype, CDATA, processing instruction) and the leaf nodes are written here.
 
 import {
   ATTRIBUTE_NODE,
@@ -17,7 +17,6 @@ import {
   TEXT_NODE,
 } from "./constants.js";
 import type * as Idl from "./idl/types.generated.js";
-import { serializeNodeToXml } from "./dom-parsing-compat.js";
 import { attrNs, parsedHandle } from "./registries.js";
 import { dom } from "./state.js";
 
@@ -26,7 +25,6 @@ interface SerializableNode {
   _id?: number;
   childNodes?: ArrayLike<SerializableNode>;
   data?: string;
-  value?: string;
   target?: string;
   name?: string;
   publicId?: string;
@@ -72,30 +70,16 @@ function scriptedNames(): string {
   return out;
 }
 
-function isWasmTree(node: SerializableNode): boolean {
-  if (typeof node._id === "number") return true;
-  if (node.nodeType === DOCUMENT_NODE || node.nodeType === DOCUMENT_FRAGMENT_NODE) {
-    const children = node.childNodes;
-    if (children) {
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i];
-        if (child.nodeType === ELEMENT_NODE) return typeof child._id === "number";
-      }
-    }
-  }
-  return false;
-}
-
 function serializeWasmTree(node: SerializableNode, getScripted: () => string): string {
   switch (node.nodeType) {
     case ELEMENT_NODE: {
+      const id = node._id;
+      if (typeof id !== "number") throw new TypeError(NOT_A_NODE);
       const parsed = parsedHandle(node);
-      return parsed
-        ? parsed.serializeXml(node._id!, "")
-        : dom.serializeXml(node._id!, getScripted());
+      return parsed ? parsed.serializeXml(id, "") : dom.serializeXml(id, getScripted());
     }
     case ATTRIBUTE_NODE:
-      return node.value ?? "";
+      return "";
     case TEXT_NODE:
       return escapeText(node.data ?? "");
     case CDATA_SECTION_NODE:
@@ -125,7 +109,6 @@ function serializeWasmTree(node: SerializableNode, getScripted: () => string): s
 class XMLSerializer implements Idl.XMLSerializer {
   serializeToString(root: Idl.Node): string {
     if (!isNode(root)) throw new TypeError(NOT_A_NODE);
-    if (!isWasmTree(root)) return serializeNodeToXml(root);
     let cachedScripted: string | undefined;
     return serializeWasmTree(root, () => {
       cachedScripted ??= scriptedNames();

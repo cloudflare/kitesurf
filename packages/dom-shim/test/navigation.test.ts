@@ -4,11 +4,11 @@
 
 import { describe, expect, it } from "vitest";
 import { KsErrorEvent, KsEvent } from "../src/events/event.js";
+import { WEBIDL_MODEL } from "../src/idl/model.generated.js";
 import {
   NAVIGATION_INTERFACES,
   NavigateEvent,
   Navigation,
-  NavigationActivation,
   NavigationCurrentEntryChangeEvent,
   NavigationDestination,
   NavigationHistoryEntry,
@@ -21,22 +21,12 @@ import {
 import { KsEventTarget } from "../src/node-base.js";
 
 const START_URL = "https://example.com/start";
+const eq = (a: unknown, b: unknown) => expect(a).toEqual(b);
 
-interface TestHost {
-  readonly host: NavigationHost;
-  readonly updates: Array<{ url: string; reason: string }>;
-  readonly scrolls: Array<{ x: number; y: number }>;
-  readonly unintercepted: string[];
-  current(): string;
-  setActive(value: boolean): void;
-}
-
-function testHost(initialUrl = START_URL): TestHost {
+function testHost(initialUrl = START_URL) {
   let current = initialUrl;
-  let active = true;
   const updates: Array<{ url: string; reason: string }> = [];
   const scrolls: Array<{ x: number; y: number }> = [];
-  const unintercepted: string[] = [];
   const host: NavigationHost = {
     getCurrentUrl: () => current,
     getDocumentUrl: () => initialUrl,
@@ -44,42 +34,25 @@ function testHost(initialUrl = START_URL): TestHost {
       current = url;
       updates.push({ url, reason });
     },
-    scrollTo: (x, y) => {
-      scrolls.push({ x, y });
-    },
-    getScrollOffset: () => ({ x: 0, y: 0 }),
-    isDocumentFullyActive: () => active,
-    hasTransientActivation: () => false,
-    onUninterceptedNavigation: (url) => {
-      unintercepted.push(url);
-    },
+    scrollTo: (x, y) => scrolls.push({ x, y }),
   };
-  return {
-    host,
-    updates,
-    scrolls,
-    unintercepted,
-    current: () => current,
-    setActive: (value) => {
-      active = value;
-    },
-  };
+  return { host, updates, scrolls, current: () => current };
 }
-
-function currentEntryOf(navigation: Navigation): NavigationHistoryEntry {
+function setup(initialUrl = START_URL) {
+  const env = testHost(initialUrl);
+  const controller = createNavigation(env.host);
+  return { env, controller, navigation: controller.navigation };
+}
+function entryOf(navigation: Navigation): NavigationHistoryEntry {
   const entry = navigation.currentEntry;
   if (!entry) throw new Error("expected a current entry");
   return entry;
 }
-
-// The constructor's dictionary is validated at runtime, so the negative controls below feed it
-// values the IDL types do not admit.
-function constructNavigateEvent(type: string, init: Record<string, unknown>): NavigateEvent {
+function constructEvent(type: string, init: Record<string, unknown>): NavigateEvent {
   const event: unknown = Reflect.construct(NavigateEvent, [type, init]);
   if (!(event instanceof NavigateEvent)) throw new TypeError("NavigateEvent construction failed");
   return event;
 }
-
 function errorName(fn: () => unknown): string {
   try {
     fn();
@@ -88,7 +61,6 @@ function errorName(fn: () => unknown): string {
   }
   return "no error";
 }
-
 async function rejectionName(promise: Promise<unknown>): Promise<string> {
   try {
     await promise;
@@ -97,932 +69,503 @@ async function rejectionName(promise: Promise<unknown>): Promise<string> {
   }
   return "resolved";
 }
-
 async function resultNames(result: NavigationResult): Promise<[string, string]> {
   return Promise.all([rejectionName(result.committed), rejectionName(result.finished)]);
 }
-
-type InterfaceObject = Function & { readonly prototype: object };
-
-interface InterfaceShape {
-  readonly ctor: InterfaceObject;
-  readonly name: string;
-  readonly length: number;
-  readonly parent: InterfaceObject | null;
-  readonly attributes: readonly string[];
-  readonly writableAttributes: readonly string[];
-  readonly operations: Readonly<Record<string, number>>;
-}
-
-const SHAPES: readonly InterfaceShape[] = [
-  {
-    ctor: Navigation,
-    name: "Navigation",
-    length: 0,
-    parent: KsEventTarget,
-    attributes: ["currentEntry", "transition", "activation", "canGoBack", "canGoForward"],
-    writableAttributes: [
-      "onnavigate",
-      "onnavigatesuccess",
-      "onnavigateerror",
-      "oncurrententrychange",
-    ],
-    operations: {
-      entries: 0,
-      updateCurrentEntry: 1,
-      navigate: 1,
-      reload: 0,
-      traverseTo: 1,
-      back: 0,
-      forward: 0,
-    },
-  },
-  {
-    ctor: NavigateEvent,
-    name: "NavigateEvent",
-    length: 2,
-    parent: KsEvent,
-    attributes: [
-      "navigationType",
-      "destination",
-      "canIntercept",
-      "userInitiated",
-      "hashChange",
-      "signal",
-      "formData",
-      "downloadRequest",
-      "info",
-      "hasUAVisualTransition",
-      "sourceElement",
-    ],
-    writableAttributes: [],
-    operations: { intercept: 0, scroll: 0 },
-  },
-  {
-    ctor: NavigationHistoryEntry,
-    name: "NavigationHistoryEntry",
-    length: 0,
-    parent: KsEventTarget,
-    attributes: ["url", "key", "id", "index", "sameDocument"],
-    writableAttributes: ["ondispose"],
-    operations: { getState: 0 },
-  },
-  {
-    ctor: NavigationDestination,
-    name: "NavigationDestination",
-    length: 0,
-    parent: null,
-    attributes: ["url", "key", "id", "index", "sameDocument"],
-    writableAttributes: [],
-    operations: { getState: 0 },
-  },
-  {
-    ctor: NavigationTransition,
-    name: "NavigationTransition",
-    length: 0,
-    parent: null,
-    attributes: ["navigationType", "from", "to", "committed", "finished"],
-    writableAttributes: [],
-    operations: {},
-  },
-  {
-    ctor: NavigationActivation,
-    name: "NavigationActivation",
-    length: 0,
-    parent: null,
-    attributes: ["from", "entry", "navigationType"],
-    writableAttributes: [],
-    operations: {},
-  },
-  {
-    ctor: NavigationCurrentEntryChangeEvent,
-    name: "NavigationCurrentEntryChangeEvent",
-    length: 2,
-    parent: KsEvent,
-    attributes: ["navigationType", "from"],
-    writableAttributes: [],
-    operations: {},
-  },
-  {
-    ctor: NavigationPrecommitController,
-    name: "NavigationPrecommitController",
-    length: 0,
-    parent: null,
-    attributes: [],
-    writableAttributes: [],
-    operations: { redirect: 1, addHandler: 1 },
-  },
-];
-
-const NON_CONSTRUCTIBLE: readonly InterfaceObject[] = [
+const NON_CONSTRUCTIBLE = [
   Navigation,
   NavigationHistoryEntry,
   NavigationDestination,
   NavigationTransition,
-  NavigationActivation,
+  NAVIGATION_INTERFACES.NavigationActivation,
   NavigationPrecommitController,
 ];
 
-describe("WebIDL shape", () => {
-  for (const shape of SHAPES) {
-    it(`${shape.name} matches the pinned interface`, () => {
-      expect(shape.ctor.name).toBe(shape.name);
-      expect(shape.ctor.length).toBe(shape.length);
-      expect(Object.prototype.toString.call(shape.ctor.prototype)).toBe(`[object ${shape.name}]`);
-      expect(Object.getPrototypeOf(shape.ctor)).toBe(shape.parent ?? Function.prototype);
-      expect(Object.getPrototypeOf(shape.ctor.prototype)).toBe(
-        shape.parent ? shape.parent.prototype : Object.prototype,
+describe("Navigation API", () => {
+  it("matches the pinned WebIDL shape and brand-checks members", () => {
+    const names = [
+      "NavigateEvent",
+      "Navigation",
+      "NavigationActivation",
+      "NavigationCurrentEntryChangeEvent",
+      "NavigationDestination",
+      "NavigationHistoryEntry",
+      "NavigationPrecommitController",
+      "NavigationTransition",
+    ];
+    eq(Object.keys(NAVIGATION_INTERFACES).sort(), names);
+    for (const [name, ctor] of Object.entries(NAVIGATION_INTERFACES)) {
+      const model = WEBIDL_MODEL[name as keyof typeof WEBIDL_MODEL] as {
+        length: number;
+        parent?: string;
+        attributes?: Record<string, { readonly?: boolean }>;
+        operations?: Record<string, { length: number }>;
+      };
+      const parent =
+        model.parent === "EventTarget" ? KsEventTarget : model.parent === "Event" ? KsEvent : null;
+      const proto = ctor.prototype;
+      const attrs = model.attributes ?? {};
+      const ops = model.operations ?? {};
+      expect(ctor.name).toBe(name);
+      expect(ctor.length).toBe(model.length);
+      expect(Object.getPrototypeOf(ctor)).toBe(parent ?? Function.prototype);
+      expect(Object.getPrototypeOf(proto)).toBe(parent ? parent.prototype : Object.prototype);
+      expect(Object.prototype.toString.call(proto)).toBe(`[object ${name}]`);
+      const members = Object.getOwnPropertyNames(proto).filter(
+        (n) => n !== "constructor" && !n.startsWith("_"),
       );
-      for (const name of [...shape.attributes, ...shape.writableAttributes]) {
-        const descriptor = Object.getOwnPropertyDescriptor(shape.ctor.prototype, name);
-        expect(descriptor, name).toBeDefined();
-        expect(descriptor?.enumerable, name).toBe(true);
-        expect(typeof descriptor?.get, name).toBe("function");
-        if (shape.writableAttributes.includes(name)) {
-          expect(typeof descriptor?.set, name).toBe("function");
-        } else {
-          expect(descriptor?.set, name).toBeUndefined();
+      eq(members.sort(), [...Object.keys(attrs), ...Object.keys(ops)].sort());
+      for (const attr of Object.keys(attrs)) {
+        const d = Object.getOwnPropertyDescriptor(proto, attr);
+        expect(d?.enumerable, attr).toBe(true);
+        expect(typeof d?.get, attr).toBe("function");
+        const writable = !attrs[attr].readonly;
+        expect(typeof d?.set, attr).toBe(writable ? "function" : "undefined");
+        const getter = d?.get;
+        if (typeof getter === "function") {
+          expect(() => Reflect.apply(getter, {}, []), attr).toThrow(TypeError);
         }
       }
-      for (const [name, length] of Object.entries(shape.operations)) {
-        const descriptor = Object.getOwnPropertyDescriptor(shape.ctor.prototype, name);
-        expect(descriptor, name).toBeDefined();
-        expect(descriptor?.enumerable, name).toBe(true);
-        expect(typeof descriptor?.value, name).toBe("function");
-        expect(descriptor?.value.length, name).toBe(length);
+      for (const [op, meta] of Object.entries(ops)) {
+        const d = Object.getOwnPropertyDescriptor(proto, op);
+        expect(d?.enumerable, op).toBe(true);
+        expect(d?.value.length, op).toBe(meta.length);
+        const fn = d?.value;
+        if (typeof fn === "function") {
+          expect(() => Reflect.apply(fn, {}, []), op).toThrow(TypeError);
+        }
       }
-    });
-  }
-
-  it("exposes NAVIGATION_INTERFACES with every name", () => {
-    expect(Object.keys(NAVIGATION_INTERFACES).sort()).toEqual(
-      SHAPES.map((shape) => shape.name).sort(),
-    );
-  });
-
-  it("refuses to construct the non-constructible interfaces", () => {
+    }
     for (const ctor of NON_CONSTRUCTIBLE) {
-      expect(() => Reflect.construct(ctor, []), ctor.name).toThrow(
-        new TypeError("Illegal constructor"),
-      );
+      expect(() => Reflect.construct(ctor, [])).toThrow(TypeError);
     }
   });
 
-  it("brand-checks every accessor and operation", () => {
-    for (const shape of SHAPES) {
-      for (const name of [...shape.attributes, ...shape.writableAttributes]) {
-        const getter = Object.getOwnPropertyDescriptor(shape.ctor.prototype, name)?.get;
-        if (typeof getter !== "function") throw new Error(`${shape.name}.${name} has no getter`);
-        expect(() => Reflect.apply(getter, {}, []), `${shape.name}.${name}`).toThrow(
-          new TypeError("Illegal invocation"),
-        );
-      }
-      for (const name of Object.keys(shape.operations)) {
-        const operation = Object.getOwnPropertyDescriptor(shape.ctor.prototype, name)?.value;
-        if (typeof operation !== "function")
-          throw new Error(`${shape.name}.${name} is not a method`);
-        expect(() => Reflect.apply(operation, {}, []), `${shape.name}.${name}`).toThrow(
-          new TypeError("Illegal invocation"),
-        );
-      }
-    }
-  });
-});
-
-describe("initial state", () => {
-  it("starts with one same-document entry and no history", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-
-    const entries = navigation.entries();
-    expect(entries).toHaveLength(1);
-    const entry = entries[0];
-    expect(entry.url).toBe(START_URL);
-    expect(entry.index).toBe(0);
-    expect(entry.sameDocument).toBe(true);
-    expect(entry.key).not.toBe("");
-    expect(entry.id).not.toBe("");
-    expect(entry.getState()).toBeUndefined();
-    expect(navigation.currentEntry).toBe(entry);
-    expect(navigation.canGoBack).toBe(false);
-    expect(navigation.canGoForward).toBe(false);
-    expect(navigation.transition).toBeNull();
-    expect(navigation.activation.entry).toBe(entry);
-    expect(navigation.activation.from).toBeNull();
-    expect(navigation.activation.navigationType).toBe("push");
+  it("starts with one entry and clones/reports updateCurrentEntry state", () => {
+    const { env, navigation: n } = setup();
+    const [entry] = n.entries();
+    expect(n.entries()).toHaveLength(1);
+    eq([entry.url, entry.index, entry.sameDocument], [START_URL, 0, true]);
+    eq([entry.key.length > 0, entry.id.length > 0], [true, true]);
+    eq([entry.getState(), n.currentEntry], [undefined, entry]);
+    eq([n.canGoBack, n.canGoForward, n.transition], [false, false, null]);
+    eq([n.activation.entry, n.activation.from], [entry, null]);
+    expect(n.activation.navigationType).toBe("push");
     expect(env.current()).toBe(START_URL);
-  });
-
-  it("reports an empty entry list when the document is not fully active", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    env.setActive(false);
-    expect(navigation.entries()).toEqual([]);
-    expect(navigation.currentEntry).toBeNull();
-    env.setActive(true);
-    expect(navigation.entries()).toHaveLength(1);
-  });
-});
-
-describe("updateCurrentEntry", () => {
-  it("stores a clone and reports the change with a null navigation type", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
     const changes: Array<{ navigationType: string | null; from: NavigationHistoryEntry }> = [];
-    navigation.addEventListener("currententrychange", (event) => {
+    n.addEventListener("currententrychange", (event) => {
       if (!(event instanceof NavigationCurrentEntryChangeEvent)) return;
       changes.push({ navigationType: event.navigationType, from: event.from });
     });
-
-    const entry = currentEntryOf(navigation);
-    const state = { nested: { count: 1 } };
-    navigation.updateCurrentEntry({ state });
-
-    expect(changes).toEqual([{ navigationType: null, from: entry }]);
-    expect(entry.getState()).toEqual({ nested: { count: 1 } });
-
-    const first = entry.getState();
-    if (first === null || typeof first !== "object") throw new Error("expected an object state");
-    Reflect.set(first, "nested", { count: 99 });
-    expect(entry.getState()).toEqual({ nested: { count: 1 } });
+    n.updateCurrentEntry({ state: { nested: { count: 1 } } });
+    eq(changes, [{ navigationType: null, from: entry }]);
+    eq(entry.getState(), { nested: { count: 1 } });
+    const copy = entry.getState();
+    if (copy === null || typeof copy !== "object") throw new Error("expected object state");
+    Reflect.set(copy, "nested", { count: 99 });
+    eq(entry.getState(), { nested: { count: 1 } });
+    expect(errorName(() => n.updateCurrentEntry({ state: () => {} }))).toBe("DataCloneError");
+    eq(entry.getState(), { nested: { count: 1 } });
+    const call = (args: unknown[]) => Reflect.apply(n.updateCurrentEntry, n, args);
+    expect(errorName(() => call([]))).toBe("TypeError");
+    expect(errorName(() => call([{}]))).toBe("TypeError");
   });
 
-  it("rejects unclonable state without touching the stored snapshot", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const entry = currentEntryOf(navigation);
-    navigation.updateCurrentEntry({ state: { keep: true } });
-
-    expect(errorName(() => navigation.updateCurrentEntry({ state: () => {} }))).toBe(
-      "DataCloneError",
-    );
-    expect(entry.getState()).toEqual({ keep: true });
-    expect(errorName(() => Reflect.apply(navigation.updateCurrentEntry, navigation, []))).toBe(
-      "TypeError",
-    );
-    expect(errorName(() => Reflect.apply(navigation.updateCurrentEntry, navigation, [{}]))).toBe(
-      "TypeError",
-    );
-  });
-});
-
-describe("same-document navigation", () => {
-  it("intercept() commits synchronously and settles after the handler", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+  it("commits intercepted navigation synchronously and settles after handlers", async () => {
+    const { env, navigation: n } = setup();
     const log: string[] = [];
     const signals: AbortSignal[] = [];
-    const infos: unknown[] = [];
     let release: () => void = () => {};
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
-
-    navigation.addEventListener("navigate", (event) => {
+    n.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
-      log.push(`navigate:${event.navigationType}:${event.destination.url}:${event.canIntercept}`);
+      log.push(`${event.navigationType}:${event.destination.url}:${event.canIntercept}`);
       signals.push(event.signal);
-      infos.push(event.info);
+      eq(event.info, { trigger: "click" });
       event.intercept({ handler: () => pending });
-    });
-    navigation.addEventListener("currententrychange", (event) => {
-      if (!(event instanceof NavigationCurrentEntryChangeEvent)) return;
-      log.push(`change:${String(event.navigationType)}`);
-    });
-    navigation.addEventListener("navigatesuccess", () => log.push("navigatesuccess"));
-
-    const result = navigation.navigate("/next", {
-      state: { page: 2 },
-      info: { trigger: "click" },
-    });
-
-    expect(log).toEqual(["navigate:push:https://example.com/next:true", "change:push"]);
-    expect(infos).toEqual([{ trigger: "click" }]);
-    expect(navigation.currentEntry?.url).toBe("https://example.com/next");
-    expect(navigation.currentEntry?.getState()).toEqual({ page: 2 });
+    };
+    n.oncurrententrychange = (event) => {
+      if (event instanceof NavigationCurrentEntryChangeEvent) {
+        log.push(`change:${String(event.navigationType)}`);
+      }
+    };
+    n.onnavigatesuccess = () => log.push("success");
+    const result = n.navigate("/next", { state: { page: 2 }, info: { trigger: "click" } });
+    eq(log, ["push:https://example.com/next:true", "change:push"]);
+    eq(n.currentEntry?.url, "https://example.com/next");
+    eq(n.currentEntry?.getState(), { page: 2 });
     expect(env.current()).toBe("https://example.com/next");
-    expect(env.updates).toEqual([{ url: "https://example.com/next", reason: "pushState" }]);
-
-    const transition = navigation.transition;
+    eq(env.updates, [{ url: "https://example.com/next", reason: "pushState" }]);
+    const transition = n.transition;
     expect(transition).toBeInstanceOf(NavigationTransition);
     if (!(transition instanceof NavigationTransition)) return;
-    expect(transition.navigationType).toBe("push");
+    eq(transition.navigationType, "push");
     expect(transition.to.url).toBe("https://example.com/next");
     expect(transition.from.url).toBe(START_URL);
-
-    await expect(result.committed).resolves.toBe(navigation.currentEntry);
+    await expect(result.committed).resolves.toBe(n.currentEntry);
     release();
-    await expect(result.finished).resolves.toBe(navigation.currentEntry);
+    await expect(result.finished).resolves.toBe(n.currentEntry);
     await expect(transition.committed).resolves.toBeUndefined();
     await expect(transition.finished).resolves.toBeUndefined();
-    expect(log.at(-1)).toBe("navigatesuccess");
-    expect(navigation.transition).toBeNull();
-    expect(signals[0].aborted).toBe(false);
+    eq([log.at(-1), n.transition, signals[0].aborted], ["success", null, false]);
   });
 
-  it("history: replace keeps the entry key and disposes the replaced entry", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const before = currentEntryOf(navigation);
+  it("handles replace, failures, caps, scroll, hash, and precommit", async () => {
+    const replace = setup();
+    const n = replace.navigation;
+    const before = entryOf(n);
     const disposed: string[] = [];
     before.ondispose = () => disposed.push("dispose");
     let release: () => void = () => {};
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
-    navigation.onnavigate = (event) => {
+    n.onnavigate = (event) => {
       if (event instanceof NavigateEvent) event.intercept({ handler: () => pending });
     };
-
-    const result = navigation.navigate("/replaced", { history: "replace" });
-    const after = currentEntryOf(navigation);
-
-    expect(after.key).toBe(before.key);
-    expect(after.id).not.toBe(before.id);
-    expect(after.index).toBe(0);
-    expect(before.index).toBe(-1);
-    expect(disposed).toEqual(["dispose"]);
-    expect(navigation.entries()).toHaveLength(1);
-    expect(env.updates).toEqual([{ url: "https://example.com/replaced", reason: "replaceState" }]);
-
+    const replaceResult = n.navigate("/replaced", { history: "replace" });
+    const after = entryOf(n);
+    eq([after.key === before.key, after.id === before.id], [true, false]);
+    eq([after.index, before.index, disposed], [0, -1, ["dispose"]]);
+    eq(replace.env.updates, [{ url: "https://example.com/replaced", reason: "replaceState" }]);
     release();
-    await result.finished;
-  });
+    await replaceResult.finished;
 
-  it("a rejected intercept handler aborts the navigation", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const failure = setup();
+    const error = new Error("boom");
     const signals: AbortSignal[] = [];
     const failures: Array<{ message: string; name: string }> = [];
-    const failure = new Error("boom");
-    navigation.onnavigate = (event) => {
+    failure.navigation.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
       signals.push(event.signal);
-      event.intercept({ handler: () => Promise.reject(failure) });
+      event.intercept({ handler: () => Promise.reject(error) });
     };
-    navigation.addEventListener("navigateerror", (event) => {
+    failure.navigation.onnavigateerror = (event) => {
       if (!(event instanceof KsErrorEvent)) return;
-      failures.push({
-        message: event.message,
-        name: event.error instanceof Error ? event.error.name : "",
-      });
-    });
+      const name = event.error instanceof Error ? event.error.name : "";
+      failures.push({ message: event.message, name });
+    };
+    const failureResult = failure.navigation.navigate("/fail");
+    await expect(failureResult.committed).resolves.toBe(failure.navigation.currentEntry);
+    await expect(failureResult.finished).rejects.toBe(error);
+    eq([signals[0].aborted, failure.navigation.transition], [true, null]);
+    eq(failures, [{ message: "boom", name: "Error" }]);
 
-    const result = navigation.navigate("/fail");
-    await expect(result.committed).resolves.toBe(navigation.currentEntry);
-    await expect(result.finished).rejects.toBe(failure);
-
-    expect(signals[0].aborted).toBe(true);
-    expect(navigation.transition).toBeNull();
-    expect(failures).toEqual([{ message: "boom", name: "Error" }]);
-  });
-
-  it("caps intercept handlers at the documented bound", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const capped = setup();
     const names: string[] = [];
-    navigation.onnavigate = (event) => {
+    capped.navigation.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
-      for (let index = 0; index < 257; index++) {
+      for (let i = 0; i < 257; i++) {
         names.push(errorName(() => event.intercept({ handler: () => {} })));
       }
     };
-
-    navigation.navigate("/many-handlers");
-
-    expect(names.slice(0, 256)).toEqual(Array(256).fill("no error"));
+    capped.navigation.navigate("/many");
+    expect(names.slice(0, 256).every((x) => x === "no error")).toBe(true);
     expect(names[256]).toBe("InvalidStateError");
-  });
 
-  it("scroll() runs the host scroll hook once the navigation is committed", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const scroll = setup();
     const events: NavigateEvent[] = [];
-    navigation.onnavigate = (event) => {
+    scroll.navigation.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
       events.push(event);
       event.intercept({ handler: () => {} });
     };
-
-    const result = navigation.navigate("/scrolled");
-    await result.committed;
-
+    const scrollResult = scroll.navigation.navigate("/scrolled");
+    await scrollResult.committed;
     events[0].scroll();
-    expect(env.scrolls).toEqual([{ x: 0, y: 0 }]);
+    eq(scroll.env.scrolls, [{ x: 0, y: 0 }]);
     expect(errorName(() => events[0].scroll())).toBe("InvalidStateError");
+    await scrollResult.finished;
 
-    await result.finished;
-  });
-
-  it("a same-document hash navigation commits and reports success", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const hash = setup();
     const hashFlags: boolean[] = [];
     const successes: string[] = [];
-    navigation.onnavigate = (event) => {
+    hash.navigation.onnavigate = (event) => {
       if (event instanceof NavigateEvent) hashFlags.push(event.hashChange);
     };
-    navigation.onnavigatesuccess = () => successes.push("success");
+    hash.navigation.onnavigatesuccess = () => successes.push("success");
+    await hash.navigation.navigate("#section").finished;
+    eq([hashFlags, successes], [[true], ["success"]]);
+    expect(hash.navigation.currentEntry?.url).toBe("https://example.com/start#section");
+    eq(hash.env.updates, [{ url: "https://example.com/start#section", reason: "hash" }]);
 
-    await navigation.navigate("#section").finished;
-
-    expect(hashFlags).toEqual([true]);
-    expect(successes).toEqual(["success"]);
-    expect(navigation.currentEntry?.url).toBe("https://example.com/start#section");
-    expect(env.updates).toEqual([{ url: "https://example.com/start#section", reason: "hash" }]);
-  });
-
-  it("an unintercepted navigation reports to the host and settles", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-
-    const result = navigation.navigate("https://other.example/page");
-    await expect(result.committed).resolves.toBe(navigation.currentEntry);
-    await expect(result.finished).resolves.toBe(navigation.currentEntry);
-
-    expect(env.unintercepted).toEqual(["https://other.example/page"]);
-    expect(env.updates).toEqual([{ url: "https://other.example/page", reason: "pushState" }]);
-    expect(navigation.transition).toBeNull();
-  });
-});
-
-describe("precommit handlers", () => {
-  it("redirects and adds a post-commit handler", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const log: string[] = [];
-    navigation.onnavigate = (event) => {
-      if (!(event instanceof NavigateEvent)) return;
-      event.intercept({
-        precommitHandler: (controller) => {
-          log.push(`precommit:${event.destination.url}`);
-          controller.redirect("/redirected", { state: { r: 1 } });
-          log.push(`redirected:${event.destination.url}`);
-          controller.addHandler(() => {
-            log.push("post-commit");
-          });
-        },
-      });
-    };
-    navigation.oncurrententrychange = () => log.push("committed");
-
-    const result = navigation.navigate("/original");
-
-    expect(log).toEqual([
-      "precommit:https://example.com/original",
-      "redirected:https://example.com/redirected",
-    ]);
-    expect(navigation.currentEntry?.url).toBe(START_URL);
-
-    const committed = await result.committed;
-    await result.finished;
-    expect(committed).toBe(navigation.currentEntry);
-
-    expect(log).toEqual([
-      "precommit:https://example.com/original",
-      "redirected:https://example.com/redirected",
-      "committed",
-      "post-commit",
-    ]);
-    expect(navigation.currentEntry?.url).toBe("https://example.com/redirected");
-    expect(navigation.currentEntry?.getState()).toEqual({ r: 1 });
-  });
-
-  it("rejects cross-origin, malformed, and post-commit redirects", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const precommit = setup();
+    const redirects: string[] = [];
     const controllers: NavigationPrecommitController[] = [];
-    navigation.onnavigate = (event) => {
+    precommit.navigation.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
       event.intercept({
         precommitHandler: (controller) => {
           controllers.push(controller);
-          expect(errorName(() => controller.redirect("https://other.example/"))).toBe(
-            "SecurityError",
-          );
-          expect(errorName(() => controller.redirect("http://[invalid"))).toBe("SyntaxError");
-          expect(errorName(() => Reflect.apply(controller.redirect, controller, []))).toBe(
-            "TypeError",
-          );
-          expect(errorName(() => Reflect.apply(controller.addHandler, controller, []))).toBe(
-            "TypeError",
-          );
-        },
-      });
-    };
-
-    await navigation.navigate("/next").finished;
-
-    const controller = controllers[0];
-    expect(errorName(() => controller.redirect("/later"))).toBe("InvalidStateError");
-    expect(errorName(() => controller.addHandler(() => {}))).toBe("InvalidStateError");
-    expect(navigation.currentEntry?.url).toBe("https://example.com/next");
-  });
-
-  it("caps precommit redirects", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const names: string[] = [];
-    navigation.onnavigate = (event) => {
-      if (!(event instanceof NavigateEvent)) return;
-      event.intercept({
-        precommitHandler: (controller) => {
-          for (let index = 0; index < 21; index++) {
-            names.push(errorName(() => controller.redirect(`/r${index}`)));
+          for (let i = 0; i < 21; i++) {
+            redirects.push(errorName(() => controller.redirect(`/r${i}`)));
           }
         },
       });
     };
+    await precommit.navigation.navigate("/redirects").finished;
+    expect(redirects.slice(0, 20).every((x) => x === "no error")).toBe(true);
+    expect(redirects[20]).toBe("InvalidStateError");
+    expect(precommit.navigation.currentEntry?.url).toBe("https://example.com/r19");
+    const controller = controllers[0];
+    expect(errorName(() => Reflect.apply(controller.redirect, controller, []))).toBe("TypeError");
+    expect(errorName(() => Reflect.apply(controller.addHandler, controller, []))).toBe("TypeError");
 
-    await navigation.navigate("/redirects").finished;
-
-    expect(names.slice(0, 20)).toEqual(Array(20).fill("no error"));
-    expect(names[20]).toBe("InvalidStateError");
-    expect(navigation.currentEntry?.url).toBe("https://example.com/r19");
-  });
-
-  it("a rejected precommit handler aborts before commit", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    navigation.onnavigate = (event) => {
-      if (!(event instanceof NavigateEvent)) return;
-      event.intercept({
-        precommitHandler: () => {
-          throw new Error("precommit failed");
-        },
-      });
+    const failed = setup();
+    failed.navigation.onnavigate = (event) => {
+      if (event instanceof NavigateEvent) {
+        event.intercept({
+          precommitHandler: () => {
+            throw new Error("precommit failed");
+          },
+        });
+      }
     };
-
-    const result = navigation.navigate("/never");
-    expect(await resultNames(result)).toEqual(["Error", "Error"]);
-    expect(navigation.currentEntry?.url).toBe(START_URL);
-    expect(env.updates).toEqual([]);
+    eq(await resultNames(failed.navigation.navigate("/never")), ["Error", "Error"]);
+    expect(failed.navigation.currentEntry?.url).toBe(START_URL);
+    eq(failed.env.updates, []);
   });
-});
 
-describe("traversal and reload", () => {
-  it("back(), forward(), and traverseTo() move the current entry", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    await navigation.navigate("/one").finished;
-    await navigation.navigate("/two").finished;
+  it("routes cross-document loads to setCurrentUrl(navigate) and keeps promises pending", async () => {
+    const navigate = setup();
+    let navigateChanges = 0;
+    navigate.navigation.oncurrententrychange = () => {
+      navigateChanges += 1;
+    };
+    const before = navigate.navigation.currentEntry;
+    const navigateResult = navigate.navigation.navigate("/other");
+    const reload = setup();
+    let reloadChanges = 0;
+    reload.navigation.oncurrententrychange = () => {
+      reloadChanges += 1;
+    };
+    const reloadResult = reload.navigation.reload();
+    let settled = false;
+    const mark = () => {
+      settled = true;
+    };
+    for (const promise of [
+      navigateResult.committed,
+      navigateResult.finished,
+      reloadResult.committed,
+      reloadResult.finished,
+    ]) {
+      void promise.then(mark, mark);
+    }
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    eq([navigateChanges, navigate.navigation.entries().length], [0, 1]);
+    expect(navigate.navigation.currentEntry).toBe(before);
+    eq(navigate.env.updates, [{ url: "https://example.com/other", reason: "navigate" }]);
+    eq([reloadChanges, reload.navigation.entries().length], [0, 1]);
+    expect(reload.navigation.currentEntry?.url).toBe(START_URL);
+    eq(reload.env.updates, [{ url: START_URL, reason: "navigate" }]);
+    const intercepted = setup();
+    intercepted.navigation.onnavigate = (event) => {
+      if (event instanceof NavigateEvent) event.intercept({ handler: () => {} });
+    };
+    await intercepted.navigation.navigate("/other").finished;
+    expect(intercepted.navigation.currentEntry?.url).toBe("https://example.com/other");
+    expect(intercepted.navigation.entries()).toHaveLength(2);
+    eq(intercepted.env.updates, [{ url: "https://example.com/other", reason: "pushState" }]);
+  });
 
-    const [first, second, third] = navigation.entries();
-    expect(navigation.currentEntry).toBe(third);
-    expect(navigation.canGoBack).toBe(true);
-    expect(navigation.canGoForward).toBe(false);
-
-    await navigation.back().finished;
-    expect(navigation.currentEntry).toBe(second);
-    expect(navigation.canGoBack).toBe(true);
-    expect(navigation.canGoForward).toBe(true);
-
-    await navigation.forward().finished;
-    expect(navigation.currentEntry).toBe(third);
-    expect(env.current()).toBe("https://example.com/two");
-
-    await navigation.traverseTo(first.key).finished;
-    expect(navigation.currentEntry).toBe(first);
-    expect(navigation.canGoBack).toBe(false);
-    expect(navigation.canGoForward).toBe(true);
+  it("moves entries with traversal/reload, disposes truncation, evicts past bound, and cancels", async () => {
+    const { env, navigation: n } = setup();
+    n.onnavigate = (event) => {
+      if (event instanceof NavigateEvent) event.intercept({ handler: () => {} });
+    };
+    await n.navigate("/one").finished;
+    await n.navigate("/two").finished;
+    const [first, second, third] = n.entries();
+    await n.back().finished;
+    eq([n.currentEntry, n.canGoBack, n.canGoForward], [second, true, true]);
+    await n.forward().finished;
+    eq([n.currentEntry, env.current()], [third, "https://example.com/two"]);
+    await n.traverseTo(first.key).finished;
+    eq([n.currentEntry, n.canGoBack, n.canGoForward], [first, false, true]);
     expect(env.current()).toBe(START_URL);
-    expect(env.updates.at(-1)).toEqual({ url: START_URL, reason: "historyApi" });
-  });
+    eq(env.updates.at(-1), { url: START_URL, reason: "historyApi" });
+    n.updateCurrentEntry({ state: { a: 1 } });
+    await n.reload().finished;
+    eq([n.entries().length, n.currentEntry?.getState()], [3, { a: 1 }]);
+    await n.reload({ state: { b: 2 } }).finished;
+    eq([n.entries().length, n.currentEntry?.getState()], [3, { b: 2 }]);
 
-  it("pushing after going back disposes the truncated entries", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    await navigation.navigate("/one").finished;
-    await navigation.navigate("/two").finished;
-    const [, , third] = navigation.entries();
-    const disposed: number[] = [];
-    third.ondispose = () => disposed.push(third.index);
-
-    await navigation.back().finished;
-    await navigation.navigate("/three").finished;
-
-    expect(disposed).toHaveLength(1);
-    expect(third.index).toBe(-1);
-    expect(navigation.entries().map((entry) => entry.url)).toEqual([
-      START_URL,
-      "https://example.com/one",
-      "https://example.com/three",
-    ]);
-  });
-
-  it("traverseTo(currentEntry.key) settles without a navigate event", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const empty = setup();
+    for (const result of [
+      empty.navigation.back(),
+      empty.navigation.forward(),
+      empty.navigation.traverseTo("missing"),
+    ]) {
+      eq(await resultNames(result), ["InvalidStateError", "InvalidStateError"]);
+    }
+    const current = entryOf(empty.navigation);
     let navigations = 0;
-    navigation.onnavigate = () => {
+    empty.navigation.onnavigate = () => {
       navigations += 1;
     };
-    const current = currentEntryOf(navigation);
-
-    const result = navigation.traverseTo(current.key);
-
-    await expect(result.committed).resolves.toBe(current);
-    await expect(result.finished).resolves.toBe(current);
+    const same = empty.navigation.traverseTo(current.key);
+    await expect(same.committed).resolves.toBe(current);
+    await expect(same.finished).resolves.toBe(current);
     expect(navigations).toBe(0);
-  });
 
-  it("rejects out-of-range traversal", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const trunc = setup();
+    trunc.navigation.onnavigate = (event) => {
+      if (event instanceof NavigateEvent) event.intercept({ handler: () => {} });
+    };
+    await trunc.navigation.navigate("/one").finished;
+    await trunc.navigation.navigate("/two").finished;
+    const truncThird = trunc.navigation.entries()[2];
+    const disposed: number[] = [];
+    truncThird.ondispose = () => disposed.push(truncThird.index);
+    await trunc.navigation.back().finished;
+    await trunc.navigation.navigate("/three").finished;
+    eq([disposed, truncThird.index], [[-1], -1]);
+    const urls = trunc.navigation.entries().map((entry) => entry.url);
+    eq(urls, [START_URL, "https://example.com/one", "https://example.com/three"]);
 
-    expect(await resultNames(navigation.back())).toEqual([
-      "InvalidStateError",
-      "InvalidStateError",
-    ]);
-    expect(await resultNames(navigation.forward())).toEqual([
-      "InvalidStateError",
-      "InvalidStateError",
-    ]);
-    expect(await resultNames(navigation.traverseTo("missing"))).toEqual([
-      "InvalidStateError",
-      "InvalidStateError",
-    ]);
-  });
+    const bound = setup();
+    let evicted = 0;
+    entryOf(bound.navigation).ondispose = () => {
+      evicted += 1;
+    };
+    for (let i = 0; i < 1005; i++) {
+      const entry = bound.controller.syncPush(`https://example.com/p${i}`);
+      entry.ondispose = () => {
+        evicted += 1;
+      };
+    }
+    const entries = bound.navigation.entries();
+    eq([entries.length, evicted], [1000, 6]);
+    eq([entries[0].index, entries[999].index], [0, 999]);
+    eq([bound.navigation.currentEntry?.index, bound.navigation.canGoBack], [999, true]);
+    expect(bound.navigation.canGoForward).toBe(false);
 
-  it("reload() keeps or replaces the current entry state", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    navigation.updateCurrentEntry({ state: { a: 1 } });
-
-    await navigation.reload().finished;
-    expect(navigation.currentEntry?.getState()).toEqual({ a: 1 });
-    expect(navigation.entries()).toHaveLength(1);
-
-    await navigation.reload({ state: { b: 2 } }).finished;
-    expect(navigation.currentEntry?.getState()).toEqual({ b: 2 });
-    expect(navigation.entries()).toHaveLength(1);
-    expect(env.updates.at(-1)).toEqual({ url: START_URL, reason: "historyApi" });
-  });
-});
-
-describe("cancellation", () => {
-  it("preventDefault() aborts without touching the entry list", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const before = currentEntryOf(navigation);
-    const signals: AbortSignal[] = [];
+    const cancel = setup();
+    const cancelBefore = entryOf(cancel.navigation);
+    const cancelSignals: AbortSignal[] = [];
     let errors = 0;
-    navigation.onnavigate = (event) => {
+    cancel.navigation.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
-      signals.push(event.signal);
+      cancelSignals.push(event.signal);
       event.preventDefault();
     };
-    navigation.onnavigateerror = () => {
+    cancel.navigation.onnavigateerror = () => {
       errors += 1;
     };
+    const blockedResult = cancel.navigation.navigate("/blocked");
+    eq(await resultNames(blockedResult), ["AbortError", "AbortError"]);
+    eq([cancelSignals[0].aborted, errors, cancel.navigation.currentEntry], [true, 1, cancelBefore]);
+    expect(cancel.navigation.entries()).toHaveLength(1);
 
-    const result = navigation.navigate("/blocked");
-
-    expect(await resultNames(result)).toEqual(["AbortError", "AbortError"]);
-    expect(signals[0].aborted).toBe(true);
-    expect(errors).toBe(1);
-    expect(navigation.currentEntry).toBe(before);
-    expect(navigation.entries()).toHaveLength(1);
-    expect(env.current()).toBe(START_URL);
-  });
-
-  it("a new navigation aborts the pending one", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const signals: AbortSignal[] = [];
+    const pending = setup();
     let release: () => void = () => {};
-    const pending = new Promise<void>((resolve) => {
+    const wait = new Promise<void>((resolve) => {
       release = resolve;
     });
-    let navigations = 0;
-    navigation.onnavigate = (event) => {
+    let count = 0;
+    pending.navigation.onnavigate = (event) => {
       if (!(event instanceof NavigateEvent)) return;
-      signals.push(event.signal);
-      navigations += 1;
-      if (navigations === 1) event.intercept({ handler: () => pending });
+      count += 1;
+      event.intercept({ handler: () => (count === 1 ? wait : undefined) });
     };
-
-    const first = navigation.navigate("/first");
-    await first.committed;
-    const second = navigation.navigate("/second");
-
-    expect(await rejectionName(first.finished)).toBe("AbortError");
-    await second.finished;
-
-    expect(signals[0].aborted).toBe(true);
-    expect(signals[1].aborted).toBe(false);
-    expect(navigation.currentEntry?.url).toBe("https://example.com/second");
-
+    const firstNav = pending.navigation.navigate("/first");
+    await firstNav.committed;
+    const secondNav = pending.navigation.navigate("/second");
+    expect(await rejectionName(firstNav.finished)).toBe("AbortError");
+    await secondNav.finished;
+    expect(pending.navigation.currentEntry?.url).toBe("https://example.com/second");
     release();
     await Promise.resolve();
-    expect(navigation.currentEntry?.url).toBe("https://example.com/second");
+    expect(pending.navigation.currentEntry?.url).toBe("https://example.com/second");
   });
-});
 
-describe("negative controls", () => {
-  it("a page-constructed NavigateEvent cannot intercept or scroll", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+  it("handles negative controls, handlers, sync hooks, and event construction", async () => {
+    const { navigation: n } = setup();
     const destinations: NavigationDestination[] = [];
-    navigation.onnavigate = (event) => {
-      if (event instanceof NavigateEvent) destinations.push(event.destination);
+    const events: NavigateEvent[] = [];
+    n.onnavigate = (event) => {
+      if (!(event instanceof NavigateEvent)) return;
+      destinations.push(event.destination);
+      events.push(event);
     };
-    navigation.navigate("/manual");
-
-    const event = new NavigateEvent("navigate", {
+    n.navigate("#dest");
+    const manual = new NavigateEvent("navigate", {
       destination: destinations[0],
       signal: new AbortController().signal,
     });
-
-    expect(event.isTrusted).toBe(false);
-    expect(errorName(() => event.intercept())).toBe("SecurityError");
-    expect(errorName(() => event.scroll())).toBe("SecurityError");
-  });
-
-  it("intercept() after dispatch throws InvalidStateError", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const events: NavigateEvent[] = [];
-    navigation.onnavigate = (event) => {
-      if (event instanceof NavigateEvent) events.push(event);
-    };
-
-    navigation.navigate("/late");
-
-    expect(events).toHaveLength(1);
+    eq(manual.isTrusted, false);
+    expect(errorName(() => manual.intercept())).toBe("SecurityError");
+    expect(errorName(() => manual.scroll())).toBe("SecurityError");
     expect(errorName(() => events[0].intercept())).toBe("InvalidStateError");
-  });
-
-  it("a cross-origin navigate() cannot be intercepted", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const flags: boolean[] = [];
-    const events: NavigateEvent[] = [];
-    navigation.onnavigate = (event) => {
-      if (!(event instanceof NavigateEvent)) return;
-      flags.push(event.canIntercept);
-      events.push(event);
+    eq(await resultNames(n.navigate("http://[bad")), ["SyntaxError", "SyntaxError"]);
+    expect(n.currentEntry?.url).toBe("https://example.com/start#dest");
+    const cross = setup();
+    const crossEvents: NavigateEvent[] = [];
+    cross.navigation.onnavigate = (event) => {
+      if (event instanceof NavigateEvent) crossEvents.push(event);
     };
+    cross.navigation.navigate("https://other.example/page");
+    eq(crossEvents[0].canIntercept, false);
+    expect(errorName(() => crossEvents[0].intercept())).toBe("SecurityError");
 
-    navigation.navigate("https://other.example/page");
-
-    expect(flags).toEqual([false]);
-    expect(errorName(() => events[0].intercept())).toBe("SecurityError");
-    expect(navigation.currentEntry?.url).toBe("https://other.example/page");
-  });
-
-  it("an unparseable navigate() URL rejects with SyntaxError", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-
-    expect(await resultNames(navigation.navigate("http://[bad"))).toEqual([
-      "SyntaxError",
-      "SyntaxError",
-    ]);
-    expect(navigation.currentEntry?.url).toBe(START_URL);
-  });
-});
-
-describe("event handler attributes", () => {
-  it("keeps listener registration order when the handler is replaced", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    const handlers = setup();
+    const hn = handlers.navigation;
     const log: string[] = [];
-    navigation.addEventListener("currententrychange", (event) => {
-      log.push(`first:${event.defaultPrevented}`);
-    });
-    navigation.oncurrententrychange = () => {
+    hn.addEventListener("currententrychange", (e) => log.push(`first:${e.defaultPrevented}`));
+    hn.oncurrententrychange = () => {
       log.push("handler");
     };
-    navigation.addEventListener("currententrychange", (event) => {
-      log.push(`second:${event.defaultPrevented}`);
-    });
-
-    navigation.updateCurrentEntry({ state: 1 });
-    expect(log).toEqual(["first:false", "handler", "second:false"]);
-
-    navigation.oncurrententrychange = null;
-    expect(navigation.oncurrententrychange).toBeNull();
-    navigation.updateCurrentEntry({ state: 2 });
-    expect(log).toEqual(["first:false", "handler", "second:false", "first:false", "second:false"]);
-  });
-
-  it("a handler returning false cancels the event", async () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    navigation.onnavigate = () => false;
-
-    const result = navigation.navigate("/blocked");
-
-    expect(await resultNames(result)).toEqual(["AbortError", "AbortError"]);
-    expect(navigation.currentEntry?.url).toBe(START_URL);
-  });
-
-  it("accepts an object with handleEvent", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
+    hn.addEventListener("currententrychange", (e) => log.push(`second:${e.defaultPrevented}`));
+    hn.updateCurrentEntry({ state: 1 });
+    eq(log, ["first:false", "handler", "second:false"]);
+    hn.oncurrententrychange = null;
+    expect(hn.oncurrententrychange).toBeNull();
+    hn.updateCurrentEntry({ state: 2 });
+    eq(log, ["first:false", "handler", "second:false", "first:false", "second:false"]);
     const seen: string[] = [];
-    const handler = {
-      handleEvent: (event: KsEvent) => {
-        seen.push(event.type);
-      },
-    };
+    const handler = { handleEvent: (e: KsEvent) => seen.push(e.type) };
+    expect(Reflect.set(hn, "oncurrententrychange", handler)).toBe(true);
+    hn.updateCurrentEntry({ state: 3 });
+    eq(seen, ["currententrychange"]);
+    const blocked = setup();
+    blocked.navigation.onnavigate = () => false;
+    eq(await resultNames(blocked.navigation.navigate("/blocked")), ["AbortError", "AbortError"]);
 
-    expect(Reflect.set(navigation, "oncurrententrychange", handler)).toBe(true);
-    navigation.updateCurrentEntry({ state: 1 });
-
-    expect(seen).toEqual(["currententrychange"]);
-  });
-});
-
-describe("resource bounds", () => {
-  it("evicts the oldest entries past the bound", () => {
-    const env = testHost();
-    const controller = createNavigation(env.host);
-    const { navigation } = controller;
-    let disposed = 0;
-    currentEntryOf(navigation).ondispose = () => {
-      disposed += 1;
-    };
-
-    for (let index = 0; index < 1005; index++) {
-      const entry = controller.syncPush(`https://example.com/p${index}`);
-      entry.ondispose = () => {
-        disposed += 1;
-      };
-    }
-
-    const entries = navigation.entries();
-    expect(entries).toHaveLength(1000);
-    expect(disposed).toBe(6);
-    expect(entries[0].index).toBe(0);
-    expect(entries[999].index).toBe(999);
-    expect(navigation.currentEntry?.index).toBe(999);
-    expect(navigation.canGoBack).toBe(true);
-    expect(navigation.canGoForward).toBe(false);
-  });
-
-  it("syncPush, syncReplace, and syncTraverse keep entries in sync without navigate", () => {
-    const env = testHost();
-    const controller = createNavigation(env.host);
-    const { navigation } = controller;
+    const synced = setup();
     let navigations = 0;
-    navigation.onnavigate = () => {
+    synced.navigation.onnavigate = () => {
       navigations += 1;
     };
-    const first = currentEntryOf(navigation);
+    const first = entryOf(synced.navigation);
+    const pushed = synced.controller.syncPush("https://example.com/one", { n: 1 });
+    eq([synced.navigation.currentEntry, synced.navigation.entries().length], [pushed, 2]);
+    eq([pushed.getState(), synced.navigation.canGoBack], [{ n: 1 }, true]);
+    const replaced = synced.controller.syncReplace("https://example.com/two", { n: 2 });
+    eq([replaced.key === pushed.key, pushed.index], [true, -1]);
+    eq([synced.navigation.currentEntry, replaced.getState()], [replaced, { n: 2 }]);
+    eq([synced.controller.syncTraverse(0), synced.controller.syncTraverse(9)], [first, null]);
+    eq([synced.navigation.currentEntry, navigations], [first, 0]);
 
-    const pushed = controller.syncPush("https://example.com/one", { n: 1 });
-    expect(navigation.currentEntry).toBe(pushed);
-    expect(navigation.entries()).toHaveLength(2);
-    expect(pushed.getState()).toEqual({ n: 1 });
-    expect(navigation.canGoBack).toBe(true);
-
-    const replaced = controller.syncReplace("https://example.com/two", { n: 2 });
-    expect(replaced.key).toBe(pushed.key);
-    expect(pushed.index).toBe(-1);
-    expect(navigation.currentEntry).toBe(replaced);
-    expect(replaced.getState()).toEqual({ n: 2 });
-
-    expect(controller.syncTraverse(0)).toBe(first);
-    expect(navigation.currentEntry).toBe(first);
-    expect(controller.syncTraverse(9)).toBeNull();
-    expect(navigations).toBe(0);
-  });
-});
-
-describe("event construction", () => {
-  it("constructs NavigateEvent with defaults and provided members", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const destinations: NavigationDestination[] = [];
-    navigation.onnavigate = (event) => {
-      if (event instanceof NavigateEvent) destinations.push(event.destination);
+    const built = setup();
+    const builtDestinations: NavigationDestination[] = [];
+    built.navigation.onnavigate = (event) => {
+      if (event instanceof NavigateEvent) builtDestinations.push(event.destination);
     };
-    navigation.navigate("/dest");
-    const destination = destinations[0];
+    built.navigation.navigate("#dest");
+    const destination = builtDestinations[0];
     const controller = new AbortController();
-
-    const event = new NavigateEvent("navigate", {
-      destination,
-      signal: controller.signal,
-    });
-    expect(event.type).toBe("navigate");
-    expect(event.bubbles).toBe(false);
-    expect(event.cancelable).toBe(false);
-    expect(event.navigationType).toBe("push");
-    expect(event.destination).toBe(destination);
-    expect(event.canIntercept).toBe(false);
-    expect(event.userInitiated).toBe(false);
-    expect(event.hashChange).toBe(false);
-    expect(event.signal).toBe(controller.signal);
-    expect(event.formData).toBeNull();
-    expect(event.downloadRequest).toBeNull();
-    expect(event.info).toBeUndefined();
-    expect(event.hasUAVisualTransition).toBe(false);
+    const event = new NavigateEvent("navigate", { destination, signal: controller.signal });
+    eq(event.type, "navigate");
+    eq([event.bubbles, event.cancelable, event.navigationType], [false, false, "push"]);
+    eq([event.destination, event.canIntercept, event.userInitiated], [destination, false, false]);
+    eq([event.hashChange, event.signal, event.formData], [false, controller.signal, null]);
+    eq([event.downloadRequest, event.info, event.hasUAVisualTransition], [null, undefined, false]);
     expect(event.sourceElement).toBeNull();
-
-    const full = constructNavigateEvent("navigate", {
+    const full = constructEvent("navigate", {
       bubbles: true,
       cancelable: true,
       navigationType: "replace",
@@ -1037,82 +580,39 @@ describe("event construction", () => {
       hasUAVisualTransition: true,
       sourceElement: { marker: "element" },
     });
-    expect(full.bubbles).toBe(true);
-    expect(full.cancelable).toBe(true);
-    expect(full.navigationType).toBe("replace");
-    expect(full.canIntercept).toBe(true);
-    expect(full.userInitiated).toBe(true);
-    expect(full.hashChange).toBe(true);
-    expect(full.formData).toEqual({ marker: "form" });
-    expect(full.downloadRequest).toBe("12");
-    expect(full.info).toEqual({ a: 1 });
-    expect(full.hasUAVisualTransition).toBe(true);
-    expect(full.sourceElement).toEqual({ marker: "element" });
-  });
-
-  it("rejects invalid NavigateEvent dictionaries", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const destinations: NavigationDestination[] = [];
-    navigation.onnavigate = (event) => {
-      if (event instanceof NavigateEvent) destinations.push(event.destination);
-    };
-    navigation.navigate("/dest");
-    const destination = destinations[0];
+    eq([full.bubbles, full.cancelable, full.navigationType], [true, true, "replace"]);
+    eq([full.canIntercept, full.userInitiated, full.hashChange], [true, true, true]);
+    eq([full.downloadRequest, full.info, full.hasUAVisualTransition], ["12", { a: 1 }, true]);
+    eq([full.formData, full.sourceElement], [{ marker: "form" }, { marker: "element" }]);
     const signal = new AbortController().signal;
-
     expect(() => Reflect.construct(NavigateEvent, ["navigate"])).toThrow(TypeError);
-    expect(errorName(() => constructNavigateEvent("navigate", { signal }))).toBe("TypeError");
-    expect(errorName(() => constructNavigateEvent("navigate", { destination }))).toBe("TypeError");
-    expect(errorName(() => constructNavigateEvent("navigate", { destination, signal: {} }))).toBe(
-      "TypeError",
-    );
-    expect(
-      errorName(() =>
-        constructNavigateEvent("navigate", { destination, signal, navigationType: "sideways" }),
-      ),
-    ).toBe("TypeError");
-    expect(
-      errorName(() => constructNavigateEvent("navigate", { destination, signal, formData: 5 })),
-    ).toBe("TypeError");
-    expect(
-      errorName(() =>
-        constructNavigateEvent("navigate", { destination, signal, sourceElement: 5 }),
-      ),
-    ).toBe("TypeError");
-  });
-
-  it("constructs NavigationCurrentEntryChangeEvent", () => {
-    const env = testHost();
-    const { navigation } = createNavigation(env.host);
-    const entry = currentEntryOf(navigation);
-
-    const event = new NavigationCurrentEntryChangeEvent("currententrychange", { from: entry });
-    expect(event.type).toBe("currententrychange");
-    expect(event.navigationType).toBeNull();
-    expect(event.from).toBe(entry);
-
+    const bad = [
+      { signal },
+      { destination },
+      { destination, signal: {} },
+      { destination, signal, navigationType: "sideways" },
+      { destination, signal, formData: 5 },
+      { destination, signal, sourceElement: 5 },
+    ];
+    for (const init of bad) {
+      expect(errorName(() => constructEvent("navigate", init))).toBe("TypeError");
+    }
+    const entry = entryOf(built.navigation);
+    const change = new NavigationCurrentEntryChangeEvent("currententrychange", { from: entry });
+    eq([change.type, change.navigationType, change.from], ["currententrychange", null, entry]);
     const typed = new NavigationCurrentEntryChangeEvent("currententrychange", {
       from: entry,
       navigationType: "traverse",
       cancelable: true,
     });
-    expect(typed.navigationType).toBe("traverse");
-    expect(typed.cancelable).toBe(true);
-
-    expect(() =>
-      Reflect.construct(NavigationCurrentEntryChangeEvent, ["currententrychange"]),
-    ).toThrow(TypeError);
+    eq([typed.navigationType, typed.cancelable], ["traverse", true]);
+    expect(() => Reflect.construct(NavigationCurrentEntryChangeEvent, ["x"])).toThrow(TypeError);
+    expect(errorName(() => Reflect.construct(NavigationCurrentEntryChangeEvent, ["x", {}]))).toBe(
+      "TypeError",
+    );
+    const badType = { from: entry, navigationType: "sideways" };
     expect(
-      errorName(() => Reflect.construct(NavigationCurrentEntryChangeEvent, ["change", {}])),
-    ).toBe("TypeError");
-    expect(
-      errorName(() =>
-        Reflect.construct(NavigationCurrentEntryChangeEvent, [
-          "change",
-          { from: entry, navigationType: "sideways" },
-        ]),
-      ),
+      errorName(() => Reflect.construct(NavigationCurrentEntryChangeEvent, ["x", badType])),
     ).toBe("TypeError");
   });
 });

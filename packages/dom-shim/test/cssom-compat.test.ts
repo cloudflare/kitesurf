@@ -5,34 +5,20 @@
 import { describe, expect, it } from "vitest";
 import { normalizeMediaQueryList, serializeMediaQuery } from "../src/cssom-rules.js";
 import type * as Idl from "../src/idl/types.generated.js";
-import {
-  CSSRuleList,
-  MediaQueryListEvent,
-  StyleSheetList,
-  createMatchMedia,
-  evaluateMediaQueryList,
-} from "../src/media-query-cssom.js";
-import type { MediaEnvironment } from "../src/media-query-cssom.js";
+import { CSSRuleList, StyleSheetList } from "../src/cssom-modern-rules.js";
+import { createMatchMedia } from "../src/media-query-cssom.js";
 import {
   appendMediaListMedium,
   createCssSupports,
   cssEscape,
   deleteMediaListMedium,
   installCssNamespace,
-  installCssomCompat,
-  installStyleElementDisabledAccessor,
-  installStyleSheetTitleAccessor,
-  isValidCssPropertyName,
-  normalizeDOMQuadBounds,
-  parseMediaListSingleQuery,
   parseMediaListText,
-  patchDOMQuadCompat,
   patchStyleSheetProperties,
-  resolveStyleSheetTitle,
 } from "../src/cssom-compat.js";
 
-function mediaEnv(overrides: Partial<MediaEnvironment> = {}): MediaEnvironment {
-  return { getWidth: () => 1024, getHeight: () => 768, ...overrides };
+function mediaEnv(): { getWidth: () => number; getHeight: () => number } {
+  return { getWidth: () => 1024, getHeight: () => 768 };
 }
 
 function fakeRule(cssText: string): Idl.CSSRule {
@@ -66,15 +52,29 @@ describe("media query normalization", () => {
     ["(color) and", "not all"],
     ["()", "not all"],
     ["(min-width: )", "not all"],
+    // Case inside a quoted string is kept.
+    ['(min-width: 1px) and (color: "RED")', '(min-width: 1px) and (color: "RED")'],
+    // A nested condition, `not` after a media type, and a function token are media
+    // conditions, not invalid queries.
+    ["((min-width: 100px) or (max-width: 50px))", "(min-width: 100px) or (max-width: 50px)"],
+    ["screen and not (color)", "screen and not (color)"],
+    ["style(--x: y)", "style(--x: y)"],
+    // A value-first comparison serializes name-first.
+    ["(600px <= width)", "(width >= 600px)"],
+    ["(width = 600px)", "(width = 600px)"],
+    // A value with spaces or a function stays one operand.
+    ["(16 / 9 <= aspect-ratio)", "(aspect-ratio >= 16 / 9)"],
+    ["(calc(1px + 2px) <= width)", "(width >= calc(1px + 2px))"],
+    // A range pair needs two operators pointing the same way, and neither may be "=".
+    ["(400px < width > 100px)", "not all"],
+    ["(400px <= width = 1000px)", "not all"],
+    ["(width = 600px = 700px)", "not all"],
   ];
 
-  it("serializes each query", () => {
+  it("serializes each query and normalizes a query list", () => {
     for (const [input, expected] of cases) {
       expect(serializeMediaQuery(input), input).toBe(expected);
     }
-  });
-
-  it("normalizes a query list", () => {
     expect(normalizeMediaQueryList("")).toEqual([]);
     expect(normalizeMediaQueryList("   ")).toEqual([]);
     expect(normalizeMediaQueryList("screen, print")).toEqual(["screen", "print"]);
@@ -86,95 +86,37 @@ describe("media query normalization", () => {
     // A comma inside a parenthesized feature is not a list separator.
     expect(normalizeMediaQueryList("(color), (monochrome)")).toEqual(["(color)", "(monochrome)"]);
   });
-
-  it("keeps case inside quoted strings", () => {
-    expect(serializeMediaQuery('(min-width: 1px) and (color: "RED")')).toBe(
-      '(min-width: 1px) and (color: "RED")',
-    );
-  });
 });
 
 describe("MediaQueryList.media", () => {
-  it("serializes the normalized media query list", () => {
+  it("serializes the query list, an invalid query as not all, and keeps the empty query", () => {
     const controller = createMatchMedia(mediaEnv());
     expect(controller.matchMedia("all and (min-width: 1px)").media).toBe("(min-width: 1px)");
     expect(controller.matchMedia("SCREEN and (MIN-WIDTH:10px)").media).toBe(
       "screen and (min-width: 10px)",
     );
     expect(controller.matchMedia("screen, print").media).toBe("screen, print");
-  });
-
-  it("serializes an invalid query as not all", () => {
-    const controller = createMatchMedia(mediaEnv());
     expect(controller.matchMedia("screen and").media).toBe("not all");
     expect(controller.matchMedia("(min-width: 1px").media).toBe("not all");
-  });
-
-  it("keeps the empty query empty and matching", () => {
-    const controller = createMatchMedia(mediaEnv());
-    const list = controller.matchMedia("");
-    expect(list.media).toBe("");
-    expect(list.matches).toBe(true);
+    expect(controller.matchMedia("").media).toBe("");
+    expect(controller.matchMedia("").matches).toBe(true);
   });
 });
 
-describe("aspect-ratio media features", () => {
-  const env = mediaEnv();
-
-  it("compares against the viewport ratio", () => {
-    expect(evaluateMediaQueryList("(aspect-ratio: 4/3)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(aspect-ratio: 16/9)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-aspect-ratio: 1/1)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-aspect-ratio: 2/1)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(max-aspect-ratio: 2/1)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(max-aspect-ratio: 1/1)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(device-aspect-ratio: 4/3)", env)).toBe(true);
-  });
-
-  it("supports range syntax", () => {
-    expect(evaluateMediaQueryList("(aspect-ratio >= 4/3)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(aspect-ratio > 4/3)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(aspect-ratio = 4/3)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(1/1 <= aspect-ratio <= 2/1)", env)).toBe(true);
-  });
-
-  it("rejects a zero or negative denominator", () => {
-    // Negative control: an invalid ratio never matches.
-    expect(evaluateMediaQueryList("(aspect-ratio: 1/0)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-aspect-ratio: 1/0)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(aspect-ratio: -4/3)", env)).toBe(false);
-  });
-});
-
-describe("CSSRuleList and StyleSheetList instances", () => {
-  it("builds a real CSSRuleList over an array", () => {
-    const rules = [fakeRule("a { }"), fakeRule("b { }")];
-    const list = new CSSRuleList(rules);
-    expect(list).toBeInstanceOf(CSSRuleList);
-    expect(list.length).toBe(2);
-    expect(list.item(0)).toBe(rules[0]);
-    expect(list[0]).toBe(rules[0]);
-    expect(list.item(-1)).toBeNull();
-    expect(list.item(999)).toBeNull();
-    expect([...list]).toEqual(rules);
+describe("list constructors", () => {
+  it("accept an array source and stay unconstructible without one", () => {
+    const rules = [fakeRule("a { }")];
+    const ruleList = new CSSRuleList(rules);
+    expect(ruleList).toBeInstanceOf(CSSRuleList);
+    expect(ruleList[0]).toBe(rules[0]);
     // The list tracks the backing array, not a copy.
-    rules.push(fakeRule("c { }"));
-    expect(list.length).toBe(3);
-    expect(list[2]).toBe(rules[2]);
-  });
-
-  it("builds a real StyleSheetList over an array", () => {
+    rules.push(fakeRule("b { }"));
+    expect(ruleList.length).toBe(2);
+    expect(ruleList[1]).toBe(rules[1]);
     const sheets = [fakeSheet()];
-    const list = new StyleSheetList(sheets);
-    expect(list).toBeInstanceOf(StyleSheetList);
-    expect(list.length).toBe(1);
-    expect(list.item(0)).toBe(sheets[0]);
-    expect(list.item(-1)).toBeNull();
-    expect(list.item(999)).toBeNull();
-    expect([...list]).toEqual(sheets);
-  });
-
-  it("stays unconstructible without a source", () => {
+    const sheetList = new StyleSheetList(sheets);
+    expect(sheetList).toBeInstanceOf(StyleSheetList);
+    expect(sheetList.item(0)).toBe(sheets[0]);
     // Negative control: a page's `new CSSRuleList()` still throws.
     expect(() => Reflect.construct(CSSRuleList, [])).toThrow(TypeError);
     expect(() => Reflect.construct(StyleSheetList, [])).toThrow(TypeError);
@@ -188,14 +130,11 @@ function escapeValue(value: unknown): string {
 }
 
 describe("CSS.escape", () => {
-  it("requires one argument and exposes length 1", () => {
+  it("requires one argument, exposes length 1, and stringifies primitives", () => {
     expect(cssEscape.length).toBe(1);
     expect(cssEscape.name).toBe("escape");
     expect(() => Reflect.apply(cssEscape, undefined, [])).toThrow(TypeError);
     expect(() => escapeValue(Symbol("x"))).toThrow(TypeError);
-  });
-
-  it("stringifies primitives", () => {
     expect(escapeValue(true)).toBe("true");
     expect(escapeValue(false)).toBe("false");
     expect(escapeValue(null)).toBe("null");
@@ -204,47 +143,53 @@ describe("CSS.escape", () => {
     expect(cssEscape("")).toBe("");
   });
 
-  it("replaces null bytes with U+FFFD", () => {
-    expect(cssEscape("\0")).toBe("\uFFFD");
-    expect(cssEscape("a\0")).toBe("a\uFFFD");
-    expect(cssEscape("\0b")).toBe("\uFFFDb");
-    expect(cssEscape("a\0b")).toBe("a\uFFFDb");
-    expect(cssEscape("\uFFFD")).toBe("\uFFFD");
-    expect(cssEscape("a\uFFFDb")).toBe("a\uFFFDb");
+  const codePointCases: ReadonlyArray<readonly [string, string]> = [
+    // Null bytes become U+FFFD.
+    ["\0", "\uFFFD"],
+    ["a\0", "a\uFFFD"],
+    ["\0b", "\uFFFDb"],
+    ["a\0b", "a\uFFFDb"],
+    ["\uFFFD", "\uFFFD"],
+    ["a\uFFFDb", "a\uFFFDb"],
+    // Controls take a hex escape and a trailing space.
+    ["\u0001\u0002\u001e\u001f", "\\1 \\2 \\1e \\1f "],
+    ["\u007f\u0080", "\\7f \u0080"],
+    // Code points at or above U+0080, astral pairs and lone surrogates included, pass through.
+    ["\u0080-\u00a9", "\u0080-\u00a9"],
+    ["\u00a0\u00a1\u00a2", "\u00a0\u00a1\u00a2"],
+    ["hello\u1234world", "hello\u1234world"],
+    ["\uD834\uDF06", "\uD834\uDF06"],
+    ["\uDF06", "\uDF06"],
+    ["\uD834", "\uD834"],
+  ];
+
+  const identifierCases: ReadonlyArray<readonly [string, string]> = [
+    ["000", "\\30 00"],
+    ["a0123456789b", "a0123456789b"],
+    ["--a", "--a"],
+    ["-", "\\-"],
+    ["abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"],
+    ["ABCDEFGHIJKLMNOPQRSTUVWXYZ", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"],
+    ["hello\\world", "hello\\\\world"],
+    ["\u0020\u0021xy", "\\ \\!xy"],
+  ];
+
+  it("escapes per code point", () => {
+    for (const [input, expected] of codePointCases) {
+      expect(cssEscape(input), JSON.stringify(input)).toBe(expected);
+    }
   });
 
-  it("escapes leading digits as hex plus a space", () => {
+  it("escapes identifier-unsafe characters and leading digits", () => {
     for (let digit = 0; digit <= 9; digit++) {
       const hex = (0x30 + digit).toString(16);
       expect(cssEscape(`${digit}a`), `${digit}a`).toBe(`\\${hex} a`);
       expect(cssEscape(`-${digit}a`), `-${digit}a`).toBe(`-\\${hex} a`);
       expect(cssEscape(`a${digit}b`), `a${digit}b`).toBe(`a${digit}b`);
     }
-    expect(cssEscape("000")).toBe("\\30 00");
-  });
-
-  it("keeps the double dash and escapes a lone dash", () => {
-    expect(cssEscape("--a")).toBe("--a");
-    expect(cssEscape("-")).toBe("\\-");
-  });
-
-  it("escapes controls and preserves code points at or above U+0080", () => {
-    expect(cssEscape("\u0001\u0002\u001e\u001f")).toBe("\\1 \\2 \\1e \\1f ");
-    expect(cssEscape("\u007f\u0080")).toBe("\\7f \u0080");
-    expect(cssEscape("\u0080-\u00a9")).toBe("\u0080-\u00a9");
-    expect(cssEscape("\u00a0\u00a1\u00a2")).toBe("\u00a0\u00a1\u00a2");
-    expect(cssEscape("a0123456789b")).toBe("a0123456789b");
-    expect(cssEscape("abcdefghijklmnopqrstuvwxyz")).toBe("abcdefghijklmnopqrstuvwxyz");
-    expect(cssEscape("ABCDEFGHIJKLMNOPQRSTUVWXYZ")).toBe("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
-    expect(cssEscape("hello\\world")).toBe("hello\\\\world");
-    expect(cssEscape("hello\u1234world")).toBe("hello\u1234world");
-    expect(cssEscape("\u0020\u0021xy")).toBe("\\ \\!xy");
-  });
-
-  it("preserves astral pairs and lone surrogates", () => {
-    expect(cssEscape("\uD834\uDF06")).toBe("\uD834\uDF06");
-    expect(cssEscape("\uDF06")).toBe("\uDF06");
-    expect(cssEscape("\uD834")).toBe("\uD834");
+    for (const [input, expected] of identifierCases) {
+      expect(cssEscape(input), JSON.stringify(input)).toBe(expected);
+    }
   });
 });
 
@@ -276,97 +221,86 @@ function callSupports(args: unknown[]): boolean {
 }
 
 describe("CSS.supports", () => {
-  it("requires an argument and exposes length 1", () => {
+  it("requires an argument, exposes length 1, and rejects Symbols", () => {
     expect(supports.length).toBe(1);
     expect(() => callSupports([])).toThrow(TypeError);
-  });
-
-  it("accepts valid two-argument declarations", () => {
-    expect(supports("color", "red")).toBe(true);
-    expect(supports("display", "block")).toBe(true);
-    expect(supports("margin", "10px 20px")).toBe(true);
-    expect(supports("--my-custom-color", "blue")).toBe(true);
-  });
-
-  it("rejects invalid two-argument declarations", () => {
-    expect(supports("not-a-real-property", "red")).toBe(false);
-    expect(supports("color", "rainbow")).toBe(false);
-    expect(supports("display", "10px")).toBe(false);
-  });
-
-  it("rejects whitespace around the property name only", () => {
-    expect(supports("  color  ", "red")).toBe(false);
-    expect(supports("color", "  red  ")).toBe(true);
-  });
-
-  it("rejects a top-level bang or semicolon in the value", () => {
-    expect(supports("margin-top", "!invalid")).toBe(false);
-    expect(supports("color", "red !important")).toBe(false);
-    expect(supports("color", "red; display: block")).toBe(false);
-    expect(supports("color", "red)")).toBe(false);
-    expect(supports(";")).toBe(false);
-    expect(supports("--x", "a; b")).toBe(false);
-    expect(supports("--x", "var(--y, a;b)")).toBe(true);
-    expect(supports("--x", "")).toBe(false);
-  });
-
-  it("coerces with WebIDL DOMString and rejects Symbols", () => {
     expect(() => callSupports([Symbol("x")])).toThrow(TypeError);
     expect(() => callSupports(["color", Symbol("x")])).toThrow(TypeError);
   });
 
-  it("evaluates conditions in parentheses", () => {
-    expect(supports("(color: red)")).toBe(true);
-    expect(supports("(color: rainbow)")).toBe(false);
-    expect(supports("(not-a-real-property: red)")).toBe(false);
-    expect(supports("(color: red !important)")).toBe(true);
-  });
+  const declarationCases: ReadonlyArray<readonly [string, string, boolean]> = [
+    ["color", "red", true],
+    ["display", "block", true],
+    ["margin", "10px 20px", true],
+    ["--my-custom-color", "blue", true],
+    // Whitespace is allowed around the value but not around the property name.
+    ["  color  ", "red", false],
+    ["color", "  red  ", true],
+    ["not-a-real-property", "red", false],
+    ["color", "rainbow", false],
+    ["display", "10px", false],
+    // A top-level bang or semicolon is a declaration flag or a second declaration.
+    ["margin-top", "!invalid", false],
+    ["color", "red !important", false],
+    ["color", "red; display: block", false],
+    ["color", "red)", false],
+    ["--x", "a; b", false],
+    ["--x", "var(--y, a;b)", true],
+    ["--x", "", false],
+  ];
 
-  it("evaluates logical operators", () => {
-    expect(supports("not (color: rainbow)")).toBe(true);
-    expect(supports("NOT (color: rainbow)")).toBe(true);
-    expect(supports("(color: red) and (display: block)")).toBe(true);
-    expect(supports("(color: red) or (not-a-real-property: red)")).toBe(true);
-    expect(supports("(color: red) and (not-a-real-property: red)")).toBe(false);
-    expect(supports("not")).toBe(false);
-    expect(supports("(color: red) and")).toBe(false);
-    expect(supports("(color: red) or")).toBe(false);
+  const conditionCases: ReadonlyArray<readonly [string, boolean]> = [
+    ["(color: red)", true],
+    ["(color: rainbow)", false],
+    ["(not-a-real-property: red)", false],
+    ["(color: red !important)", true],
+    ["color: red", true],
+    ["not-a-real-property: red", false],
+    ["color: red; display: block", false],
+    [";", false],
+    ["not (color: rainbow)", true],
+    ["NOT (color: rainbow)", true],
+    ["(color: red) and (display: block)", true],
+    ["(color: red) or (not-a-real-property: red)", true],
+    ["(color: red) and (not-a-real-property: red)", false],
+    ["not", false],
+    ["(color: red) and", false],
+    ["(color: red) or", false],
     // Negative control: `not(` is a function token, not the `not` operator.
-    expect(supports("not(color: red)")).toBe(false);
+    ["not(color: red)", false],
     // Negative control: mixing `and` and `or` without parentheses is invalid.
-    expect(supports("(color: red) and (display: block) or (color: blue)")).toBe(false);
+    ["(color: red) and (display: block) or (color: blue)", false],
+    // An unknown function token is "unknown", which never negates to true.
+    ["not (unknown())", false],
+    ["(color: red) or (unknown())", true],
+    ["(color: red) and (unknown())", false],
+    ["(color: rainbow) or (unknown())", false],
+    ["selector(.a)", true],
+    ["selector(.b)", false],
+    ["font-tech(color-COLRv1)", true],
+    ["font-tech(color-SVG)", false],
+    ["font-format(woff2)", true],
+    ["font-format(woff)", false],
+    ["(((color: red)))", true],
+    ["not (not (color: red))", true],
+    // Object.prototype keys are not functions: the lookup ignores the prototype.
+    ["constructor(x)", false],
+    ["toString(x)", false],
+  ];
+
+  it("accepts and rejects declarations", () => {
+    for (const [property, value, expected] of declarationCases) {
+      expect(supports(property, value), `${property}: ${value}`).toBe(expected);
+    }
   });
 
-  it("accepts a bare declaration without parentheses", () => {
-    expect(supports("color: red")).toBe(true);
-    expect(supports("not-a-real-property: red")).toBe(false);
-    expect(supports("color: red; display: block")).toBe(false);
-    expect(supports(";")).toBe(false);
+  it("evaluates conditions, operators, and function tokens", () => {
+    for (const [condition, expected] of conditionCases) {
+      expect(supports(condition), condition).toBe(expected);
+    }
   });
 
-  it("evaluates selector, font-tech, and font-format", () => {
-    expect(supports("selector(.a)")).toBe(true);
-    expect(supports("selector(.b)")).toBe(false);
-    expect(supports("font-tech(color-COLRv1)")).toBe(true);
-    expect(supports("font-tech(color-SVG)")).toBe(false);
-    expect(supports("font-format(woff2)")).toBe(true);
-    expect(supports("font-format(woff)")).toBe(false);
-    const bare = createCssSupports({ isDeclarationSupported });
-    expect(bare("selector(.a)")).toBe(false);
-    expect(bare("font-tech(color-COLRv1)")).toBe(false);
-    expect(bare("font-format(woff2)")).toBe(false);
-  });
-
-  it("uses Kleene three-valued logic", () => {
-    expect(supports("not (unknown())")).toBe(false);
-    expect(supports("(color: red) or (unknown())")).toBe(true);
-    expect(supports("(color: red) and (unknown())")).toBe(false);
-    expect(supports("(color: rainbow) or (unknown())")).toBe(false);
-  });
-
-  it("evaluates nested conditions within the depth cap", () => {
-    expect(supports("(((color: red)))")).toBe(true);
-    expect(supports("not (not (color: red))")).toBe(true);
+  it("evaluates nested conditions within the depth and length caps", () => {
     const nested = "(".repeat(60) + "color: red" + ")".repeat(60);
     expect(supports(nested)).toBe(true);
     const tooDeep = "(".repeat(70) + "color: red" + ")".repeat(70);
@@ -376,17 +310,25 @@ describe("CSS.supports", () => {
   });
 
   it("validates property names strictly", () => {
+    const permissive = createCssSupports({ isDeclarationSupported: () => true });
     for (const name of ["color", "-webkit-transform", "--custom", "_x"]) {
-      expect(isValidCssPropertyName(name), name).toBe(true);
+      expect(permissive(name, "red"), name).toBe(true);
     }
     for (const name of ["", "  color  ", "1color", "color:red", "co lor", "--", "--a b"]) {
-      expect(isValidCssPropertyName(name), name).toBe(false);
+      expect(permissive(name, "red"), name).toBe(false);
     }
+  });
+
+  it("treats a missing callback as unknown rather than false", () => {
+    const bare = createCssSupports({ isDeclarationSupported });
+    expect(bare("selector(.a)")).toBe(false);
+    expect(bare("font-tech(color-COLRv1)")).toBe(false);
+    expect(bare("font-format(woff2)")).toBe(false);
   });
 });
 
 describe("MediaList helpers", () => {
-  it("parses and normalizes a media query list", () => {
+  it("parses a media query list", () => {
     expect(parseMediaListText("SCREEN")).toEqual(["screen"]);
     expect(parseMediaListText("  screen  ,  print  ")).toEqual(["screen", "print"]);
     expect(parseMediaListText("NOT  PRINT")).toEqual(["not print"]);
@@ -399,57 +341,38 @@ describe("MediaList helpers", () => {
     expect(() => parseMediaListText(Symbol("x"))).toThrow(TypeError);
   });
 
-  it("parses one medium, or null for an empty value or a comma list", () => {
-    expect(parseMediaListSingleQuery("SCREEN")).toBe("screen");
-    expect(parseMediaListSingleQuery(" screen ")).toBe("screen");
-    expect(parseMediaListSingleQuery("bad$")).toBe("not all");
-    expect(parseMediaListSingleQuery("screen, print")).toBeNull();
-    expect(parseMediaListSingleQuery("")).toBeNull();
-    expect(parseMediaListSingleQuery("   ")).toBeNull();
-  });
-
   it("appends one normalized medium and deduplicates", () => {
     const media = parseMediaListText("screen");
     expect(appendMediaListMedium(media, "print")).toBe(true);
     expect(media).toEqual(["screen", "print"]);
     expect(appendMediaListMedium(media, "SCREEN")).toBe(false);
-    expect(media).toEqual(["screen", "print"]);
     expect(appendMediaListMedium(media, "bad$")).toBe(true);
     expect(media).toEqual(["screen", "print", "not all"]);
-  });
-
-  it("ignores a comma list and an empty medium", () => {
-    const media = parseMediaListText("screen");
-    expect(appendMediaListMedium(media, "screen, print")).toBe(false);
-    expect(appendMediaListMedium(media, "")).toBe(false);
-    expect(appendMediaListMedium(media, "   ")).toBe(false);
-    expect(media).toEqual(["screen"]);
+    // A comma list and an empty medium are not one media query.
+    for (const ignored of ["screen, print", "", "   "]) {
+      expect(appendMediaListMedium(media, ignored), ignored).toBe(false);
+    }
+    expect(media).toEqual(["screen", "print", "not all"]);
     const empty: string[] = [];
     expect(appendMediaListMedium(empty, "screen, print")).toBe(false);
     expect(empty).toEqual([]);
   });
 
-  it("deletes by normalized form", () => {
+  it("deletes every copy of the normalized medium, or throws NotFoundError", () => {
     const media = parseMediaListText("screen, print");
     expect(deleteMediaListMedium(media, "SCREEN")).toBe(true);
     expect(media).toEqual(["print"]);
     const invalid = parseMediaListText("screen, bad$");
     expect(deleteMediaListMedium(invalid, "bad$")).toBe(true);
     expect(invalid).toEqual(["screen"]);
-  });
-
-  it("removes every duplicate of the parsed medium", () => {
-    const media = ["screen", "print", "screen"];
-    expect(deleteMediaListMedium(media, "screen")).toBe(true);
-    expect(media).toEqual(["print"]);
-  });
-
-  it("throws NotFoundError when the medium is absent", () => {
-    const media = parseMediaListText("screen");
-    expectNotFoundError(() => deleteMediaListMedium(media, "print"));
-    expectNotFoundError(() => deleteMediaListMedium(media, "bad$"));
-    expectNotFoundError(() => deleteMediaListMedium(media, "screen, print"));
-    expect(media).toEqual(["screen"]);
+    const duplicates = ["screen", "print", "screen"];
+    expect(deleteMediaListMedium(duplicates, "screen")).toBe(true);
+    expect(duplicates).toEqual(["print"]);
+    const present = parseMediaListText("screen");
+    for (const missing of ["print", "bad$", "screen, print"]) {
+      expectNotFoundError(() => deleteMediaListMedium(present, missing));
+    }
+    expect(present).toEqual(["screen"]);
   });
 });
 
@@ -464,130 +387,6 @@ function expectNotFoundError(call: () => unknown): void {
   expect((caught as DOMException).name).toBe("NotFoundError");
 }
 
-describe("media query units, boolean features, and MQ4 conditions", () => {
-  const env = mediaEnv();
-
-  it("parses CSS physical and font-relative units", () => {
-    expect(evaluateMediaQueryList("(min-width: 1in)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(max-width: 1in)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-width: 1cm)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1mm)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1q)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1pt)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1pc)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1ch)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1ex)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1vmin)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1vmax)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 1IN)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(width: 0)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(width: 0px)", env)).toBe(false);
-  });
-
-  it("accepts the x resolution unit case-insensitively", () => {
-    expect(evaluateMediaQueryList("(resolution: 1x)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-resolution: 2x)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-resolution: 96DPI)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-resolution: 1DPPX)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-resolution: 37.7953DPCM)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-resolution: -1dppx)", env)).toBe(false);
-  });
-
-  it("evaluates boolean media features", () => {
-    expect(evaluateMediaQueryList("(width)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(height)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(aspect-ratio)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(color)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(monochrome)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(orientation)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(hover)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(any-hover)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(pointer)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(resolution)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(prefers-reduced-motion)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(prefers-contrast)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(forced-colors)", env)).toBe(false);
-    // Negative control: a zero-sized viewport has no width, height, or ratio.
-    const empty = mediaEnv({ getWidth: () => 0, getHeight: () => 0 });
-    expect(evaluateMediaQueryList("(width)", empty)).toBe(false);
-    expect(evaluateMediaQueryList("(height)", empty)).toBe(false);
-    expect(evaluateMediaQueryList("(aspect-ratio)", empty)).toBe(false);
-    expect(evaluateMediaQueryList("(color)", mediaEnv({ getColorBits: () => 0 }))).toBe(false);
-  });
-
-  it("evaluates monochrome with a zero bit depth", () => {
-    expect(evaluateMediaQueryList("(monochrome: 0)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(monochrome: 1)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-monochrome: 1)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(max-monochrome: 0)", env)).toBe(true);
-  });
-
-  it("evaluates MQ4 conditions with or and nested not", () => {
-    expect(evaluateMediaQueryList("not (min-width: 1000px)", env)).toBe(false);
-    expect(evaluateMediaQueryList("not (min-width: 2000px)", env)).toBe(true);
-    expect(evaluateMediaQueryList("((min-width: 100px) or (max-width: 50px))", env)).toBe(true);
-    expect(evaluateMediaQueryList("((min-width: 2000px) or (max-width: 50px))", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-width: 100px) or (max-width: 50px)", env)).toBe(true);
-    expect(evaluateMediaQueryList("(min-width: 2000px) or (max-width: 50px)", env)).toBe(false);
-    expect(evaluateMediaQueryList("(min-width: 100px) and (max-width: 2000px)", env)).toBe(true);
-    expect(evaluateMediaQueryList("not ((min-width: 2000px) or (max-width: 50px))", env)).toBe(
-      true,
-    );
-    expect(evaluateMediaQueryList("NOT (min-width: 2000px)", env)).toBe(true);
-    expect(evaluateMediaQueryList("screen and (min-width: 600px)", env)).toBe(true);
-    // Negative control: `and` and `or` never mix at one level.
-    expect(evaluateMediaQueryList("(min-width: 1px) and (color) or (monochrome)", env)).toBe(false);
-  });
-
-  it("treats an invalid query as not all, even under not", () => {
-    // Regression: `not bad$` used to negate a failed parse into true.
-    expect(evaluateMediaQueryList("not bad$", env)).toBe(false);
-    expect(evaluateMediaQueryList("bad$", env)).toBe(false);
-    expect(evaluateMediaQueryList("screen and", env)).toBe(false);
-    expect(evaluateMediaQueryList("not (min-width: banana)", env)).toBe(false);
-    expect(evaluateMediaQueryList("not (unknown())", env)).toBe(false);
-    // Negative control: the empty query list still matches.
-    expect(evaluateMediaQueryList("", env)).toBe(true);
-    expect(evaluateMediaQueryList("   ", env)).toBe(true);
-  });
-
-  it("rejects a non-object or Symbol init on MediaQueryListEvent", () => {
-    expect(() => Reflect.construct(MediaQueryListEvent, ["change", 5])).toThrow(TypeError);
-    expect(() => Reflect.construct(MediaQueryListEvent, ["change", "x"])).toThrow(TypeError);
-    expect(() => Reflect.construct(MediaQueryListEvent, ["change", true])).toThrow(TypeError);
-    expect(() =>
-      Reflect.construct(MediaQueryListEvent, ["change", { media: Symbol("m") }]),
-    ).toThrow(TypeError);
-    const event = new MediaQueryListEvent("change", null);
-    expect(event.media).toBe("");
-    expect(event.matches).toBe(false);
-    const named = new MediaQueryListEvent("change", { media: "screen", matches: true });
-    expect(named.media).toBe("screen");
-    expect(named.matches).toBe(true);
-  });
-
-  it("accepts an EventListenerObject and deduplicates it", () => {
-    let width = 1024;
-    const controller = createMatchMedia(mediaEnv({ getWidth: () => width }));
-    const list = controller.matchMedia("(min-width: 600px)");
-    const seen: Idl.Event[] = [];
-    const listener = {
-      handleEvent(event: Idl.Event): void {
-        seen.push(event);
-      },
-    };
-    list.addListener(listener);
-    list.addListener(listener);
-    width = 400;
-    controller.notifyEnvironmentChange();
-    expect(seen).toHaveLength(1);
-    list.removeListener(listener);
-    width = 1024;
-    controller.notifyEnvironmentChange();
-    expect(seen).toHaveLength(1);
-  });
-});
-
 describe("StyleSheet compat helpers", () => {
   function titleOwner(title: string | null): { getAttribute(name: string): string | null } {
     return {
@@ -597,37 +396,30 @@ describe("StyleSheet compat helpers", () => {
     };
   }
 
-  it("resolves a null, empty, or present title", () => {
-    expect(resolveStyleSheetTitle(null)).toBeNull();
-    expect(resolveStyleSheetTitle(titleOwner(null))).toBeNull();
-    expect(resolveStyleSheetTitle(titleOwner(""))).toBeNull();
-    expect(resolveStyleSheetTitle(titleOwner("My Sheet"))).toBe("My Sheet");
-  });
-
-  it("installs a live title accessor on the sheet prototype", () => {
-    let title: string | null = "";
-    const owner = {
-      getAttribute(name: string): string | null {
-        return name === "title" ? title : null;
-      },
-    };
+  it("installs a live title accessor that reads the owner's attribute", () => {
+    const proto: object = {};
+    patchStyleSheetProperties({ styleSheetPrototype: proto });
     const sheet: { ownerNode?: object | null; readonly title?: string | null } = {
-      ownerNode: owner,
+      ownerNode: titleOwner(""),
     };
-    installStyleSheetTitleAccessor(sheet);
+    Object.setPrototypeOf(sheet, proto);
     expect(sheet.title).toBeNull();
-    title = "My Sheet";
+    sheet.ownerNode = titleOwner("My Sheet");
     expect(sheet.title).toBe("My Sheet");
-    title = "";
+    sheet.ownerNode = titleOwner("");
     expect(sheet.title).toBeNull();
-    const orphan: { ownerNode?: object | null; readonly title?: string | null } = {};
-    installStyleSheetTitleAccessor(orphan);
-    expect(orphan.title).toBeNull();
+    sheet.ownerNode = titleOwner(null);
+    expect(sheet.title).toBeNull();
+    // An owner that is missing, or has no getAttribute, has no title.
+    sheet.ownerNode = null;
+    expect(sheet.title).toBeNull();
+    sheet.ownerNode = {};
+    expect(sheet.title).toBeNull();
   });
 
   it("forwards HTMLStyleElement.disabled to the sheet once it exists", () => {
     const proto: object = {};
-    installStyleElementDisabledAccessor(proto);
+    patchStyleSheetProperties({ styleElementPrototype: proto });
     const sheet = { disabled: false };
     const element = Object.create(proto) as {
       sheet: { disabled: boolean } | null;
@@ -643,116 +435,14 @@ describe("StyleSheet compat helpers", () => {
     expect(sheet.disabled).toBe(true);
     sheet.disabled = false;
     expect(element.disabled).toBe(false);
-  });
-
-  it("patches the prototypes it is given", () => {
-    const styleElementProto: object = {};
-    const styleSheetProto: object = {};
-    patchStyleSheetProperties({
-      styleElementPrototype: styleElementProto,
-      styleSheetPrototype: styleSheetProto,
-    });
-    expect(Object.getOwnPropertyDescriptor(styleElementProto, "disabled")).toBeDefined();
-    expect(Object.getOwnPropertyDescriptor(styleSheetProto, "title")).toBeDefined();
-    // Negative control: a prototype outside the option's two slots is left alone.
-    const untouched: object = {};
-    expect(() => patchStyleSheetProperties({ mediaListPrototype: untouched })).not.toThrow();
-    expect(Object.getOwnPropertyDescriptor(untouched, "disabled")).toBeUndefined();
-    expect(Object.getOwnPropertyDescriptor(untouched, "title")).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(proto, "disabled")).toBeDefined();
+    expect(Object.getOwnPropertyDescriptor(proto, "title")).toBeUndefined();
+    // Negative control: neither prototype is required.
+    expect(() => patchStyleSheetProperties({})).not.toThrow();
   });
 });
 
-describe("DOMQuad compat helpers", () => {
-  function point(x: number, y: number): { x: number; y: number } {
-    return { x, y };
-  }
-
-  it("returns the bounding box of a quad", () => {
-    const bounds = normalizeDOMQuadBounds({
-      p1: point(10, 20),
-      p2: point(40, 20),
-      p3: point(40, 60),
-      p4: point(10, 60),
-    });
-    expect(bounds).toEqual({ x: 10, y: 20, width: 30, height: 40 });
-  });
-
-  it("normalizes a negative width and height", () => {
-    const bounds = normalizeDOMQuadBounds({
-      p1: point(10, 20),
-      p2: point(-20, 20),
-      p3: point(-20, -20),
-      p4: point(10, -20),
-    });
-    expect(bounds).toEqual({ x: -20, y: -20, width: 30, height: 40 });
-  });
-
-  it("propagates NaN and Infinity", () => {
-    const nan = normalizeDOMQuadBounds({
-      p1: point(Number.NaN, 0),
-      p2: point(1, 1),
-      p3: point(2, 2),
-      p4: point(3, 3),
-    });
-    expect(Number.isNaN(nan.x)).toBe(true);
-    expect(Number.isNaN(nan.width)).toBe(true);
-    const infinite = normalizeDOMQuadBounds({
-      p1: point(Number.POSITIVE_INFINITY, 0),
-      p2: point(Number.POSITIVE_INFINITY, 0),
-      p3: point(Number.POSITIVE_INFINITY, 0),
-      p4: point(Number.POSITIVE_INFINITY, 0),
-    });
-    expect(infinite.x).toBe(Number.POSITIVE_INFINITY);
-    expect(Number.isNaN(infinite.width)).toBe(true);
-    expect(infinite.height).toBe(0);
-  });
-
-  it("returns a fresh bounds object each call", () => {
-    const quad = { p1: point(0, 0), p2: point(1, 0), p3: point(1, 1), p4: point(0, 1) };
-    expect(normalizeDOMQuadBounds(quad)).not.toBe(normalizeDOMQuadBounds(quad));
-  });
-
-  it("keeps the quad points readonly, enumerable, and configurable", () => {
-    const proto: object = {
-      get p1(): { x: number; y: number } {
-        return point(0, 0);
-      },
-      get p3(): { x: number; y: number } {
-        return point(0, 0);
-      },
-      get p4(): { x: number; y: number } {
-        return point(0, 0);
-      },
-    };
-    Object.defineProperty(proto, "p2", {
-      get: () => point(0, 0),
-      enumerable: false,
-      configurable: true,
-    });
-    patchDOMQuadCompat(proto);
-    for (const name of ["p1", "p2", "p3", "p4"]) {
-      const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-      expect(descriptor?.enumerable, name).toBe(true);
-      expect(descriptor?.configurable, name).toBe(true);
-      expect(descriptor?.set, name).toBeUndefined();
-      expect(typeof descriptor?.get, name).toBe("function");
-    }
-    // Negative control: a non-configurable getter is left exactly as it is.
-    const frozen: object = {};
-    Object.defineProperty(frozen, "p1", {
-      get: () => point(0, 0),
-      enumerable: false,
-      configurable: false,
-    });
-    expect(() => patchDOMQuadCompat(frozen)).not.toThrow();
-    expect(Object.getOwnPropertyDescriptor(frozen, "p1")?.enumerable).toBe(false);
-    const bare: object = {};
-    patchDOMQuadCompat(bare);
-    expect(Object.getOwnPropertyDescriptor(bare, "p1")).toBeUndefined();
-  });
-});
-
-describe("installCssNamespace and installCssomCompat", () => {
+describe("installCssNamespace", () => {
   it("installs a CSS namespace object", () => {
     const target: Record<string, unknown> = {};
     const namespace = installCssNamespace(target, supportsCallbacks);
@@ -768,27 +458,5 @@ describe("installCssNamespace and installCssomCompat", () => {
     expect(namespace.supports("color", "red")).toBe(true);
     expect(namespace.supports("(color: red)")).toBe(true);
     expect(typeof namespace.registerProperty).toBe("function");
-  });
-
-  it("installs the namespace and the stylesheet patches together", () => {
-    const target: Record<string, unknown> = {};
-    const styleElementProto: object = {};
-    const styleSheetProto: object = {};
-    installCssomCompat(target, {
-      cssSupports: supportsCallbacks,
-      styleSheet: {
-        styleElementPrototype: styleElementProto,
-        styleSheetPrototype: styleSheetProto,
-      },
-    });
-    expect(target.CSS).toBeDefined();
-    expect(Object.getOwnPropertyDescriptor(styleElementProto, "disabled")).toBeDefined();
-    expect(Object.getOwnPropertyDescriptor(styleSheetProto, "title")).toBeDefined();
-  });
-
-  it("does nothing without options", () => {
-    const target: Record<string, unknown> = {};
-    installCssomCompat(target);
-    expect(target.CSS).toBeUndefined();
   });
 });

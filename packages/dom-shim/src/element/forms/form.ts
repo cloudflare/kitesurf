@@ -53,7 +53,7 @@ import {
   formStringEntries,
   submitButtonOf,
 } from "./submission.js";
-import { type Element, elementAttributes } from "../element.js";
+import { type Element, elementAttributes, reflectedTokenList } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLInputElement } from "./input.js";
 import { HTMLTextAreaElement } from "./textarea.js";
@@ -65,6 +65,19 @@ import type {
 
 const elementsCollections = new WeakMap<object, HTMLFormControlsCollection>();
 const formsFiringSubmit = new WeakSet<object>();
+const FORM_REL_SUPPORTED: ReadonlySet<string> = new Set([
+  "external",
+  "help",
+  "license",
+  "next",
+  "nofollow",
+  "noopener",
+  "noreferrer",
+  "opener",
+  "prev",
+  "search",
+]);
+const formRelListCache = new WeakMap<object, ReturnType<typeof reflectedTokenList>>();
 
 // A control the constraint validation API can check: it exposes willValidate and validity.
 type ValidatableControl = Idl.Element & {
@@ -242,6 +255,12 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
   }
   get length() {
     return formBehindProxy(this).elements.length;
+  }
+  get relList(): Idl.DOMTokenList {
+    return reflectedTokenList(formBehindProxy(this), formRelListCache, "rel", FORM_REL_SUPPORTED);
+  }
+  set relList(value: string) {
+    elementAttributes.set.call(formBehindProxy(this), "rel", String(value));
   }
   namedItem(name: string): Element | NodeListCls | null {
     if (!name) return null;

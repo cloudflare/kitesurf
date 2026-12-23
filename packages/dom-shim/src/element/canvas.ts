@@ -8,9 +8,8 @@ import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom } from "../state.js";
 import { canvas2dCache } from "../registries.js";
-import { makeCanvas2DContext } from "../canvas2d.js";
+import { makeCanvas2DContext, minimalPngBytes } from "../canvas2d.js";
 import {
-  createImageBitmapRenderingContext,
   hasTransferredControlToOffscreen,
   transferControlToOffscreen,
 } from "../offscreen-canvas.js";
@@ -42,8 +41,17 @@ const canvasSurfaceReaper = (() => {
 })();
 
 const NativeWeakRef: typeof WeakRef | undefined = ksGlobal.WeakRef;
+const NativeBlob = ksGlobal.Blob;
 const canvasRef = (canvas: HTMLCanvasElement): CanvasCacheEntry =>
   NativeWeakRef ? new NativeWeakRef(canvas) : { deref: () => canvas };
+
+// PNG is the shim's only encoder; converting the requested type still runs so
+// a Symbol or a throwing toString throws as WebIDL requires.
+function checkCanvasType(type: unknown): void {
+  if (type === undefined || type === null) return;
+  if (typeof type === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+  String(type);
+}
 
 function flushCanvasCtx(canvas: HTMLCanvasElement): void {
   const cached = canvas2dCache.get(canvas._id);
@@ -85,9 +93,8 @@ interface HTMLCanvasElement extends Pick<Idl.HTMLCanvasElement, "width" | "heigh
 
 // getContext() only knows "2d".
 class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
-  // The 2D or bitmaprenderer context, cached on the element by its first getContext().
+  // The 2D context, cached on the element by its first getContext("2d").
   declare __ks2dCtx?: ReturnType<typeof makeCanvas2DContext>;
-  declare __ksBitmapCtx?: ReturnType<typeof createImageBitmapRenderingContext>;
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLCanvasElement");
@@ -95,7 +102,7 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
   getContext(
     contextType?: string,
     attributes?: Idl.CanvasRenderingContext2DSettings,
-  ): Idl.RenderingContext | ReturnType<typeof createImageBitmapRenderingContext> | null {
+  ): Idl.RenderingContext | null {
     if (hasTransferredControlToOffscreen(this)) {
       throw new (ksGlobal.DOMException || Error)(
         "Cannot get context from a canvas that has transferred its control to offscreen.",
@@ -103,15 +110,7 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
       );
     }
     const kind = String(contextType ?? "").toLowerCase();
-    if (kind === "bitmaprenderer") {
-      if (this.__ks2dCtx) return null;
-      if (this.__ksBitmapCtx) return this.__ksBitmapCtx;
-      const ctx = createImageBitmapRenderingContext(this);
-      Object.defineProperty(this, "__ksBitmapCtx", { value: ctx, configurable: true });
-      return ctx;
-    }
     if (kind !== "2d") return null;
-    if (this.__ksBitmapCtx) return null;
     const id = this._id;
     const cached = canvas2dCache.get(id);
     const cachedWrapper = cached?.deref();
@@ -133,27 +132,38 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
   transferControlToOffscreen(): ReturnType<typeof transferControlToOffscreen> {
     return transferControlToOffscreen(this);
   }
-  toDataURL(_type?: string, _quality?: unknown): string {
+  toDataURL(type?: string, _quality?: unknown): string {
     flushCanvasCtx(this);
     ensureCanvasOriginClean(this);
-    const bytes = canvasPngBytes(this);
-    if (!bytes) {
-      return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
-    }
+    if (this.width === 0 || this.height === 0) return "data:,";
+    checkCanvasType(type);
+    const bytes = canvasPngBytes(this) ?? minimalPngBytes();
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) {
       bin += Reflect.apply(String.fromCharCode, null, bytes.subarray(i, i + 0x8000));
     }
     return "data:image/png;base64," + btoa(bin);
   }
-  toBlob(callback: Idl.BlobCallback, _type?: string, _quality?: unknown): void {
+  toBlob(callback: Idl.BlobCallback, type?: string, _quality?: unknown): void {
+    // eslint-disable-next-line prefer-rest-params -- arity decides the TypeError.
+    if (arguments.length < 1 || typeof callback !== "function") {
+      throw new TypeError(
+        "Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'BlobCallback'.",
+      );
+    }
+    // Encode synchronously so a SecurityError throws at call time and the
+    // snapshot predates any later draw, then deliver on a macrotask.
     flushCanvasCtx(this);
     ensureCanvasOriginClean(this);
-    const bytes = canvasPngBytes(this);
+    let bytes: Uint8Array | null = null;
+    if (this.width !== 0 && this.height !== 0) {
+      checkCanvasType(type);
+      bytes = canvasPngBytes(this) ?? minimalPngBytes();
+    }
     setTimeout(() => {
       try {
-        const BlobCtor = ksGlobal.Blob;
-        callback(bytes && BlobCtor ? new BlobCtor([bytes], { type: "image/png" }) : null);
+        const blob = bytes && NativeBlob ? new NativeBlob([bytes], { type: "image/png" }) : null;
+        Reflect.apply(callback, undefined, [blob]);
       } catch {}
     }, 0);
   }
@@ -162,4 +172,4 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
 defineReflectedUnsignedLong(HTMLCanvasElement.prototype, "width", "width", 300);
 defineReflectedUnsignedLong(HTMLCanvasElement.prototype, "height", "height", 150);
 
-export { HTMLCanvasElement, flushCanvasCtx, canvasPngBytes, ensureCanvasOriginClean };
+export { HTMLCanvasElement };

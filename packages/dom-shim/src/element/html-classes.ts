@@ -4,17 +4,111 @@
 
 // Defines HTML element interfaces whose members are installed by other element modules.
 
-import { defineHTMLClass } from "./html-element.js";
+import type { WrapperInfo } from "../node-base.js";
+import type * as Idl from "../idl/types.generated.js";
+import { HTML_NS } from "../constants.js";
+import { pageUrl } from "../state.js";
+import { parseUrlForNode } from "../text-encoding.js";
+import { elementAttributes, sameCollection, type Element } from "./element.js";
+import {
+  HTMLElement,
+  InternalElementCtorToken,
+  checkInternalConstruct,
+  customizedBuiltinElement,
+  defineHTMLClass,
+} from "./html-element.js";
 
-// LegacyExtras are members the shim reflects although the pinned IDL has
-// none: area's charset and rev.
-type LegacyExtras<K extends string> = Record<K, string>;
-const HTMLDataListElement = defineHTMLClass("HTMLDataListElement");
-const HTMLAnchorElement = defineHTMLClass("HTMLAnchorElement");
+const MAX_DESCENDANT_NODES = 100_000;
+
+function descendantsByTag(root: Element, tag: string): Element[] {
+  const out: Element[] = [];
+  const stack = Array.from(root.children)
+    .filter((el): el is Element => el !== null)
+    .reverse();
+  let visited = 0;
+  while (stack.length > 0 && visited < MAX_DESCENDANT_NODES) {
+    const el = stack.pop();
+    if (!el) continue;
+    visited += 1;
+    if (el.namespaceURI === HTML_NS && el.localName === tag) out.push(el);
+    for (let i = el.children.length - 1; i >= 0 && stack.length < MAX_DESCENDANT_NODES; i--) {
+      const child = el.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return out;
+}
+
+const optionsCollections = new WeakMap<object, Idl.HTMLCollection>();
+const areasCollections = new WeakMap<object, Idl.HTMLCollection>();
+
+function customizedElement(
+  cls: { readonly prototype: object },
+  newTarget: Function,
+  token: symbol | undefined,
+): HTMLElement | null {
+  if (token === InternalElementCtorToken || newTarget === cls) return null;
+  return customizedBuiltinElement(cls, newTarget);
+}
+
+class HTMLDataListElement extends HTMLElement implements Idl.HTMLDataListElement {
+  constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+    const element = customizedElement(HTMLDataListElement, new.target, token);
+    if (element) return element as HTMLDataListElement;
+    super(nodeId, info);
+    checkInternalConstruct(token, "HTMLDataListElement");
+  }
+  get options(): Idl.HTMLCollection {
+    return sameCollection(optionsCollections, this, () => descendantsByTag(this, "option"));
+  }
+}
+
+interface HTMLAnchorElement extends Pick<
+  Idl.HTMLAnchorElement,
+  Exclude<keyof Idl.HTMLAnchorElement, keyof HTMLElement>
+> {
+  get relList(): Idl.HTMLAnchorElement["relList"];
+}
+class HTMLAnchorElement extends HTMLElement implements Idl.HTMLAnchorElement {
+  constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+    const element = customizedElement(HTMLAnchorElement, new.target, token);
+    if (element) return element as HTMLAnchorElement;
+    super(nodeId, info);
+    checkInternalConstruct(token, "HTMLAnchorElement");
+  }
+  toString(): string {
+    return this.href;
+  }
+  get text(): string {
+    return this.textContent ?? "";
+  }
+  set text(value: string) {
+    this.textContent = String(value);
+  }
+}
+
 const HTMLUnknownElement = defineHTMLClass("HTMLUnknownElement");
-const HTMLAreaElement = defineHTMLClass<"HTMLAreaElement", LegacyExtras<"charset" | "rev">>(
-  "HTMLAreaElement",
-);
+
+interface HTMLAreaElement extends Pick<
+  Idl.HTMLAreaElement,
+  Exclude<keyof Idl.HTMLAreaElement, keyof HTMLElement>
+> {
+  charset: string;
+  rev: string;
+  get relList(): Idl.HTMLAreaElement["relList"];
+}
+class HTMLAreaElement extends HTMLElement implements Idl.HTMLAreaElement {
+  constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+    const element = customizedElement(HTMLAreaElement, new.target, token);
+    if (element) return element as HTMLAreaElement;
+    super(nodeId, info);
+    checkInternalConstruct(token, "HTMLAreaElement");
+  }
+  toString(): string {
+    return this.href;
+  }
+}
+
 const HTMLPictureElement = defineHTMLClass("HTMLPictureElement");
 const HTMLSourceElement = defineHTMLClass("HTMLSourceElement");
 const HTMLDivElement = defineHTMLClass("HTMLDivElement");
@@ -29,7 +123,30 @@ const HTMLScriptElement = defineHTMLClass("HTMLScriptElement");
 const HTMLLinkElement = defineHTMLClass("HTMLLinkElement");
 const HTMLMetaElement = defineHTMLClass("HTMLMetaElement");
 const HTMLStyleElement = defineHTMLClass("HTMLStyleElement");
-const HTMLBaseElement = defineHTMLClass("HTMLBaseElement");
+
+interface HTMLBaseElement extends Pick<Idl.HTMLBaseElement, "target"> {}
+class HTMLBaseElement extends HTMLElement implements Idl.HTMLBaseElement {
+  constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+    const element = customizedElement(HTMLBaseElement, new.target, token);
+    if (element) return element as HTMLBaseElement;
+    super(nodeId, info);
+    checkInternalConstruct(token, "HTMLBaseElement");
+  }
+  get href(): string {
+    const raw = elementAttributes.get.call(this, "href");
+    const docUrl = this.ownerDocument?.URL || pageUrl || "";
+    if (raw == null) return docUrl;
+    try {
+      return parseUrlForNode(this, raw, docUrl || undefined).toString();
+    } catch {
+      return raw;
+    }
+  }
+  set href(value: string) {
+    elementAttributes.set.call(this, "href", String(value));
+  }
+}
+
 const HTMLBRElement = defineHTMLClass("HTMLBRElement");
 const HTMLHRElement = defineHTMLClass("HTMLHRElement");
 const HTMLPreElement = defineHTMLClass("HTMLPreElement");
@@ -47,7 +164,20 @@ const HTMLDetailsElement = defineHTMLClass("HTMLDetailsElement");
 const HTMLDialogElement = defineHTMLClass("HTMLDialogElement");
 const HTMLModElement = defineHTMLClass("HTMLModElement"); // <ins>, <del>
 const HTMLDataElement = defineHTMLClass("HTMLDataElement");
-const HTMLMapElement = defineHTMLClass("HTMLMapElement");
+
+interface HTMLMapElement extends Pick<Idl.HTMLMapElement, "name"> {}
+class HTMLMapElement extends HTMLElement implements Idl.HTMLMapElement {
+  constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+    const element = customizedElement(HTMLMapElement, new.target, token);
+    if (element) return element as HTMLMapElement;
+    super(nodeId, info);
+    checkInternalConstruct(token, "HTMLMapElement");
+  }
+  get areas(): Idl.HTMLCollection {
+    return sameCollection(areasCollections, this, () => descendantsByTag(this, "area"));
+  }
+}
+
 const HTMLTrackElement = defineHTMLClass("HTMLTrackElement");
 const HTMLParamElement = defineHTMLClass("HTMLParamElement");
 const HTMLDirectoryElement = defineHTMLClass("HTMLDirectoryElement");

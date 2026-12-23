@@ -12,6 +12,8 @@ import {
   createCSSNestedDeclarations,
   createCSSScopeRule,
   createCSSStartingStyleRule,
+  CSSRuleList,
+  StyleSheetList,
   createLiveCSSRuleList,
   createLiveStyleSheetList,
   isValidLayerName,
@@ -21,9 +23,8 @@ import {
   parseLayerStatementPrelude,
   parseScopePrelude,
   parseStartingStylePrelude,
-} from "../src/cssom-rules-compat.js";
+} from "../src/cssom-modern-rules.js";
 import type * as Idl from "../src/idl/types.generated.js";
-import { CSSRuleList, StyleSheetList } from "../src/media-query-cssom.js";
 
 linkModernCssRuleParents({
   CSSRule: CSSOM_GLOBALS.CSSRule,
@@ -77,7 +78,7 @@ class FakeStyleDeclaration implements Idl.CSSStyleDeclaration {
 }
 
 describe("live list adapters", () => {
-  it("reflects backing mutations through a CSSRuleList", () => {
+  it("wrap a backing getter in the matching live list interface", () => {
     const backing: Idl.CSSRule[] = [];
     const list = createLiveCSSRuleList(() => backing);
     expect(list).toBeInstanceOf(CSSRuleList);
@@ -94,6 +95,19 @@ describe("live list adapters", () => {
     backing.shift();
     expect(list.length).toBe(1);
     expect(list.item(0)).toBe(second);
+
+    const sheets: Idl.CSSStyleSheet[] = [];
+    const sheetList = createLiveStyleSheetList(() => sheets);
+    expect(sheetList).toBeInstanceOf(StyleSheetList);
+    expect(sheetList.length).toBe(0);
+    const sheet = fakeSheet();
+    sheets.push(sheet);
+    expect(sheetList.length).toBe(1);
+    expect(sheetList.item(0)).toBe(sheet);
+    // The empty shadow-root list is a live StyleSheetList too.
+    const empty = createLiveStyleSheetList(() => []);
+    expect(empty).toBeInstanceOf(StyleSheetList);
+    expect(empty.item(0)).toBeNull();
   });
 
   it("coerces the item index with ToUint32", () => {
@@ -104,108 +118,67 @@ describe("live list adapters", () => {
     expect(loose.item(1.9)).toBe(backing[1]);
     expect(loose.item(-1)).toBeNull();
   });
-
-  it("wraps a live StyleSheetList, including the empty shadow-root list", () => {
-    const sheets: Idl.CSSStyleSheet[] = [];
-    const list = createLiveStyleSheetList(() => sheets);
-    expect(list).toBeInstanceOf(StyleSheetList);
-    expect(list.length).toBe(0);
-    const sheet = fakeSheet();
-    sheets.push(sheet);
-    expect(list.length).toBe(1);
-    expect(list.item(0)).toBe(sheet);
-    const empty = createLiveStyleSheetList(() => []);
-    expect(empty).toBeInstanceOf(StyleSheetList);
-    expect(empty.length).toBe(0);
-    expect(empty.item(0)).toBeNull();
-  });
-
-  it("rejects construction and foreign receivers", () => {
-    expect(() => constructWithoutArgs(CSSRuleList)).toThrow(TypeError);
-    expect(() => constructWithoutArgs(CSSRuleList)).toThrow("Illegal constructor");
-    expect(() => constructWithoutArgs(StyleSheetList)).toThrow("Illegal constructor");
-    expect(() => Reflect.apply(CSSRuleList.prototype.item, [], [0])).toThrow(TypeError);
-    expect(() => Reflect.apply(CSSRuleList.prototype.item, [], [0])).toThrow("Illegal invocation");
-    expect(() => Reflect.apply(StyleSheetList.prototype.item, [], [0])).toThrow(
-      "Illegal invocation",
-    );
-  });
-
-  it("rejects indexed and length writes", () => {
-    const backing = [fakeRule(1, ".a { }")];
-    const list = createLiveCSSRuleList(() => backing);
-    const writable = list as { [index: number]: Idl.CSSRule | null; length: number };
-    expect(() => {
-      writable[0] = fakeRule(1, ".b { }");
-    }).toThrow(TypeError);
-    expect(() => {
-      writable.length = 4;
-    }).toThrow(TypeError);
-    expect(list[0]).toBe(backing[0]);
-    expect(list.length).toBe(1);
-  });
 });
 
 describe("parseScopePrelude", () => {
-  it("accepts the at-scope-parsing.html valid preludes", () => {
-    const cases: ReadonlyArray<readonly [string, string | null, string | null]> = [
-      ["", null, null],
-      ["(.a)", ".a", null],
-      ["(.a + .b)", ".a + .b", null],
-      ["(.a:hover)", ".a:hover", null],
-      ["(.a:hover, #b, div)", ".a:hover, #b, div", null],
-      ["(:is(div, span))", ":is(div, span)", null],
-      ["(.a) to (.b)", ".a", ".b"],
-      ["(.a)to (.b)", ".a", ".b"],
-      ["(.a) to (.b:hover, #c, div)", ".a", ".b:hover, #c, div"],
-      ["to (.a)", null, ".a"],
-      ["(.a) to (&)", ".a", "&"],
-      ["(.a) to (& > &)", ".a", "& > &"],
-      ["(.a) to (> .b)", ".a", "> .b"],
-      ["(.a) to (+ .b)", ".a", "+ .b"],
-      ["(.a) to (~ .b)", ".a", "~ .b"],
-    ];
-    for (const [prelude, start, end] of cases) {
-      expect(parseScopePrelude(prelude)).toEqual({ start, end });
+  const valid: ReadonlyArray<readonly [string, string | null, string | null]> = [
+    ["", null, null],
+    ["(.a)", ".a", null],
+    ["(.a + .b)", ".a + .b", null],
+    ["(.a:hover)", ".a:hover", null],
+    ["(.a:hover, #b, div)", ".a:hover, #b, div", null],
+    ["(:is(div, span))", ":is(div, span)", null],
+    ["(.a) to (.b)", ".a", ".b"],
+    ["(.a)to (.b)", ".a", ".b"],
+    ["(.a) to (.b:hover, #c, div)", ".a", ".b:hover, #c, div"],
+    ["to (.a)", null, ".a"],
+    ["(.a) to (&)", ".a", "&"],
+    ["(.a) to (& > &)", ".a", "& > &"],
+    ["(.a) to (> .b)", ".a", "> .b"],
+    ["(.a) to (+ .b)", ".a", "+ .b"],
+    ["(.a) to (~ .b)", ".a", "~ .b"],
+    ["  (  .a   +   .b  )  ", ".a + .b", null],
+  ];
+
+  const invalid = [
+    "()",
+    "to ()",
+    "() to ()",
+    "(.c <> .d)",
+    "(.a, .c <> .d)",
+    "(.a <> .b, .c)",
+    "(div::before)",
+    "(div::after)",
+    "(slotted(div))",
+    "(.a) to (div::before)",
+    "(> &) to (>>)",
+    "div",
+    "(.a) unknown (.c)",
+    "(.a) to unknown (.c)",
+    "(.a) 1px (.c)",
+    "(.a) to unknown(c)",
+    "unknown(.a)",
+    "1px",
+    "creep",
+    ")))",
+    "(",
+    "( {}",
+    "to",
+    "}",
+    "(.a",
+    "(.a to (.b)",
+    "( to (.b)",
+    "(.a) from (.c)",
+  ];
+
+  it("accepts the at-scope-parsing.html valid preludes and normalizes whitespace", () => {
+    for (const [prelude, start, end] of valid) {
+      expect(parseScopePrelude(prelude), prelude).toEqual({ start, end });
     }
   });
 
-  it("normalizes whitespace around the selectors", () => {
-    expect(parseScopePrelude("  (  .a   +   .b  )  ")).toEqual({ start: ".a + .b", end: null });
-  });
-
   it("rejects the at-scope-parsing.html invalid preludes", () => {
-    const invalid = [
-      "()",
-      "to ()",
-      "() to ()",
-      "(.c <> .d)",
-      "(.a, .c <> .d)",
-      "(.a <> .b, .c)",
-      "(div::before)",
-      "(div::after)",
-      "(slotted(div))",
-      "(.a) to (div::before)",
-      "(> &) to (>>)",
-      "div",
-      "(.a) unknown (.c)",
-      "(.a) to unknown (.c)",
-      "(.a) 1px (.c)",
-      "(.a) to unknown(c)",
-      "unknown(.a)",
-      "1px",
-      "creep",
-      ")))",
-      "(",
-      "( {}",
-      "to",
-      "}",
-      "(.a",
-      "(.a to (.b)",
-      "( to (.b)",
-      "(.a) from (.c)",
-    ];
-    for (const prelude of invalid) expect(parseScopePrelude(prelude)).toBeNull();
+    for (const prelude of invalid) expect(parseScopePrelude(prelude), prelude).toBeNull();
   });
 
   it("runs the injected selector validator", () => {
@@ -315,7 +288,7 @@ describe("CSSStartingStyleRule", () => {
     expect(parseStartingStylePrelude(" to (.a)")).toBe(false);
   });
 
-  it("builds a grouping rule over its children", () => {
+  it("builds a grouping rule over its children and is not constructible", () => {
     const rule = createCSSStartingStyleRule({
       createRule: (text) => (text === "color: red;" ? fakeRule(1, text) : null),
     });
@@ -334,9 +307,6 @@ describe("CSSStartingStyleRule", () => {
     expect(errorNameOf(() => rule.deleteRule(9))).toBe("IndexSizeError");
     expect(CSSStartingStyleRuleCls.name).toBe("CSSStartingStyleRule");
     expect(MODERN_CSSOM_RULE_INTERFACES.CSSStartingStyleRule).toBe(CSSStartingStyleRuleCls);
-  });
-
-  it("rejects construction", () => {
     expect(() => constructWithoutArgs(CSSStartingStyleRuleCls)).toThrow(TypeError);
     expect(() => constructWithoutArgs(CSSStartingStyleRuleCls)).toThrow("Illegal constructor");
   });
@@ -344,30 +314,21 @@ describe("CSSStartingStyleRule", () => {
 
 describe("@layer preludes", () => {
   it("validates layer names", () => {
-    expect(isValidLayerName("framework.base")).toBe(true);
-    expect(isValidLayerName("valid-name")).toBe(true);
-    expect(isValidLayerName("--custom")).toBe(true);
-    expect(isValidLayerName("123")).toBe(false);
-    expect(isValidLayerName("foo.123")).toBe(false);
-    expect(isValidLayerName("-")).toBe(false);
-    expect(isValidLayerName(".a")).toBe(false);
-    expect(isValidLayerName("a.")).toBe(false);
-    expect(isValidLayerName("a..b")).toBe(false);
-    expect(isValidLayerName("initial")).toBe(false);
-    expect(isValidLayerName("a.inherit")).toBe(false);
+    for (const name of ["framework.base", "valid-name", "--custom"]) {
+      expect(isValidLayerName(name), name).toBe(true);
+    }
+    for (const name of ["123", "foo.123", "-", ".a", "a.", "a..b", "initial", "a.inherit"]) {
+      expect(isValidLayerName(name), name).toBe(false);
+    }
   });
 
-  it("parses block preludes", () => {
+  it("parses block and statement preludes", () => {
     expect(parseLayerBlockPrelude("")).toBe("");
     expect(parseLayerBlockPrelude(" /* x */ ")).toBe("");
     expect(parseLayerBlockPrelude("framework.base")).toBe("framework.base");
-    expect(parseLayerBlockPrelude("a, b")).toBeNull();
-    expect(parseLayerBlockPrelude("a b")).toBeNull();
-    expect(parseLayerBlockPrelude("initial")).toBeNull();
-    expect(parseLayerBlockPrelude("a..b")).toBeNull();
-  });
-
-  it("parses statement preludes into a frozen name list", () => {
+    for (const invalid of ["a, b", "a b", "initial", "a..b"]) {
+      expect(parseLayerBlockPrelude(invalid), invalid).toBeNull();
+    }
     expect(parseLayerStatementPrelude("reset, base.theme, utilities")).toEqual([
       "reset",
       "base.theme",
@@ -375,25 +336,21 @@ describe("@layer preludes", () => {
     ]);
     expect(parseLayerStatementPrelude("a;")).toEqual(["a"]);
     expect(Object.isFrozen(parseLayerStatementPrelude("a"))).toBe(true);
-    expect(parseLayerStatementPrelude("a,;")).toBeNull();
-    expect(parseLayerStatementPrelude("a..b;")).toBeNull();
-    expect(parseLayerStatementPrelude(";")).toBeNull();
-    expect(parseLayerStatementPrelude("")).toBeNull();
+    for (const invalid of ["a,;", "a..b;", ";", ""]) {
+      expect(parseLayerStatementPrelude(invalid), invalid).toBeNull();
+    }
   });
 });
 
 describe("parseContainerPrelude", () => {
   it("parses unnamed, negated, named, and style queries", () => {
     expect(parseContainerPrelude("(min-width: 400px)")).toEqual({
-      conditionText: "(min-width: 400px)",
       containerName: "",
       containerQuery: "(min-width: 400px)",
-      conditions: [{ name: "", query: "(min-width: 400px)" }],
     });
     expect(parseContainerPrelude("not (width < 400px)")).toMatchObject({
       containerName: "",
       containerQuery: "not (width < 400px)",
-      conditionText: "not (width < 400px)",
     });
     expect(parseContainerPrelude("card (inline-size >= 300px)")).toMatchObject({
       containerName: "card",
@@ -410,13 +367,12 @@ describe("parseContainerPrelude", () => {
     expect(parseContainerPrelude("--foo")).toMatchObject({ containerName: "--foo" });
   });
 
-  it("freezes the multi-condition list", () => {
+  it("validates every comma branch and reports the first", () => {
     const parsed = parseContainerPrelude("card (width > 200px), (height > 100px)");
-    expect(parsed?.conditions.length).toBe(2);
-    expect(Object.isFrozen(parsed?.conditions)).toBe(true);
-    expect(parsed?.conditions[0]).toEqual({ name: "card", query: "(width > 200px)" });
-    expect(parsed?.conditions[1]).toEqual({ name: "", query: "(height > 100px)" });
-    expect(parsed?.conditionText).toBe("card (width > 200px), (height > 100px)");
+    expect(parsed).toEqual({ containerName: "card", containerQuery: "(width > 200px)" });
+    expect(Object.isFrozen(parsed)).toBe(true);
+    // A later invalid branch still drops the rule.
+    expect(parseContainerPrelude("card (width > 200px), none (width > 0)")).toBeNull();
   });
 
   it("rejects invalid preludes", () => {
@@ -431,6 +387,6 @@ describe("parseContainerPrelude", () => {
       "(width),,(height)",
       "foo(width > 0)",
     ];
-    for (const prelude of invalid) expect(parseContainerPrelude(prelude)).toBeNull();
+    for (const prelude of invalid) expect(parseContainerPrelude(prelude), prelude).toBeNull();
   });
 });

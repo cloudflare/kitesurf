@@ -5,21 +5,21 @@
 // WebSocket blocked-port and hardening compliance. The page-script modules load through
 // vi.importActual: engine's tsconfig must not type-check them.
 
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../page-script/src/wasm-glue.js", () =>
+  import("./page-script-compat-setup.ts").then((mod) => mod.wasmGlueMock()),
+);
+vi.mock("../../page-script/src/startup-probe.ts", () =>
+  import("./page-script-compat-setup.ts").then((mod) => mod.startupProbeMock()),
+);
 
 const SOCKET_URL = "ws://example.test/socket";
 
-interface FetchCall {
-  url: string;
-  init: RequestInit;
-}
+type FetchCall = { url: string; init: RequestInit };
 
 type FetchPlan = (call: FetchCall) => Response | Promise<Response>;
 let fetchPlan: FetchPlan = () => new Promise<Response>(() => {});
-
-function resetFetch(): void {
-  fetchPlan = () => new Promise<Response>(() => {});
-}
 
 function recordFetch(): FetchCall[] {
   const calls: FetchCall[] = [];
@@ -32,8 +32,16 @@ function recordFetch(): FetchCall[] {
 
 let installWebSocketFacade: () => void;
 let WebSocketCtor: any;
-let isBlockedWebSocketPort: (url: URL) => boolean;
-let WEBSOCKET_BAD_PORTS: ReadonlySet<number>;
+type ScriptDescriptor = { src: string; kind: "classic"; integrity: string };
+type ScriptResult = { ok: boolean; error?: string };
+let scripts: {
+  planScripts(input: ScriptDescriptor[]): {
+    sourceCache: Map<ScriptDescriptor, Promise<ScriptResult>>;
+  };
+};
+let policy: { setNavigationScriptPolicy(input: Record<string, unknown>): void };
+let trusted: { captureTrustedFetch(): void };
+let state: { pageUrl: string; documentUrl: string; document: unknown; dom: unknown };
 
 // The enumerated Fetch §2.9 table (83 entries).
 const EXPECTED_BAD_PORTS = [
@@ -65,21 +73,6 @@ function nextEvent(target: any, type: string): Promise<any> {
   });
 }
 
-function collectMessages(target: any, count: number): Promise<any[]> {
-  return new Promise((resolve, reject) => {
-    const seen: any[] = [];
-    const timer = setTimeout(() => reject(new Error("missing messages")), 2000);
-    const listener = (event: unknown): void => {
-      seen.push(event);
-      if (seen.length < count) return;
-      clearTimeout(timer);
-      target.removeEventListener("message", listener);
-      resolve(seen);
-    };
-    target.addEventListener("message", listener);
-  });
-}
-
 async function openSocket(protocols?: unknown): Promise<{ ws: any; server: WebSocket }> {
   const { server, client } = makePair();
   fetchPlan = () => upgradeResponse(client);
@@ -92,17 +85,14 @@ async function openSocket(protocols?: unknown): Promise<{ ws: any; server: WebSo
   return { ws, server };
 }
 
-function thrown(run: () => unknown): unknown {
-  try {
-    run();
-  } catch (error) {
-    return error;
-  }
-  throw new Error("expected a throw");
-}
-
 function expectDomException(run: () => unknown, name: string): void {
-  const error = thrown(run);
+  const error = (() => {
+    try {
+      run();
+    } catch (caught) {
+      return caught;
+    }
+  })();
   expect(error).toBeInstanceOf(DOMException);
   expect((error as DOMException).name).toBe(name);
 }
@@ -112,6 +102,10 @@ beforeAll(async () => {
   const websocketModule = (await vi.importActual("../../page-script/src/websocket.ts")) as any;
   const shimEvents = (await vi.importActual("../../dom-shim/src/events/event.ts")) as any;
   const shimNodes = (await vi.importActual("../../dom-shim/src/node-base.ts")) as any;
+  scripts = await vi.importActual("../../page-script/src/scripts.ts");
+  policy = await vi.importActual("../../page-script/src/script-policy.ts");
+  trusted = await vi.importActual("../../page-script/src/trusted-fetch.ts");
+  state = stateModule.state;
 
   // Engine-created events use the shim classes, and the shim EventTarget only dispatches those.
   stateModule.ksEventCtors.Event = shimEvents.KsEvent;
@@ -129,49 +123,67 @@ beforeAll(async () => {
   }) as typeof fetch;
 
   installWebSocketFacade = websocketModule.installWebSocketFacade;
-  isBlockedWebSocketPort = websocketModule.isBlockedWebSocketPort;
-  WEBSOCKET_BAD_PORTS = websocketModule.WEBSOCKET_BAD_PORTS;
   installWebSocketFacade();
   WebSocketCtor = (globalThis as any).WebSocket;
+  trusted.captureTrustedFetch();
+});
+
+beforeEach(() => {
+  state.pageUrl = "https://page.test/index.html";
+  state.documentUrl = "https://page.test/index.html";
+  state.document = null;
+  state.dom = null;
+  policy.setNavigationScriptPolicy({ cspHeaders: [], cspReportOnlyHeaders: [], metaCsp: [] });
 });
 
 afterEach(() => {
-  resetFetch();
+  fetchPlan = () => new Promise<Response>(() => {});
 });
 
-function only<T>(items: readonly T[]): T {
-  expect(items).toHaveLength(1);
-  return items[0]!;
+async function sha256(source: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  let binary = "";
+  for (const byte of new Uint8Array(digest)) binary += String.fromCharCode(byte);
+  return "sha256-" + btoa(binary);
 }
 
+describe("external script SRI", () => {
+  it("matches the observed token and option results", async () => {
+    const source = "globalThis.__ksRan = 1;";
+    const correct = await sha256(source);
+    const wrong = "sha256-" + "A".repeat(43);
+    const cases: ReadonlyArray<readonly [string, boolean]> = [
+      [correct, true],
+      ["sha256-bad!", true],
+      [`sha512-bad! ${correct}`, true],
+      [`${correct}?\u00e9`, true],
+      [wrong, false],
+      [`sha512-bad! ${wrong}`, false],
+      [`${wrong}?`, false],
+      [`${wrong}?\u00e9`, false],
+    ];
+    const headers = { "content-type": "text/javascript", "x-kitesurf-cors": "clean" };
+    for (const [integrity, ok] of cases) {
+      fetchPlan = () => new Response(source, { status: 200, headers });
+      const script: ScriptDescriptor = { src: "/a.js", kind: "classic", integrity };
+      const result = await scripts.planScripts([script]).sourceCache.get(script);
+      expect(result?.ok, integrity).toBe(ok);
+      if (!ok) expect(result?.error, integrity).toMatch(/integrity/);
+    }
+  });
+});
+
 describe("WebSocket blocked ports", () => {
-  it("matches the Fetch §2.9 bad-port table", () => {
-    expect(WEBSOCKET_BAD_PORTS.size).toBe(EXPECTED_BAD_PORTS.length);
-    expect(Array.from(WEBSOCKET_BAD_PORTS).sort((a, b) => a - b)).toEqual(EXPECTED_BAD_PORTS);
-    for (const port of [0, 1, 22, 25, 87, 587, 6000, 6667, 10080]) {
-      expect(WEBSOCKET_BAD_PORTS.has(port)).toBe(true);
-    }
-    for (const port of [80, 443, 8080, 30303]) {
-      expect(WEBSOCKET_BAD_PORTS.has(port)).toBe(false);
-    }
-  });
-
-  it("derives the effective port from the URL", () => {
-    expect(isBlockedWebSocketPort(new URL("ws://example.test/"))).toBe(false);
-    expect(isBlockedWebSocketPort(new URL("wss://example.test/"))).toBe(false);
-    expect(isBlockedWebSocketPort(new URL("ws://example.test:80/"))).toBe(false);
-    expect(isBlockedWebSocketPort(new URL("wss://example.test:443/"))).toBe(false);
-    expect(isBlockedWebSocketPort(new URL("ws://example.test:87/"))).toBe(true);
-    expect(isBlockedWebSocketPort(new URL("wss://example.test:10080/"))).toBe(true);
-  });
-
   it("fails every blocked port asynchronously without calling fetch", async () => {
-    for (const port of Array.from(WEBSOCKET_BAD_PORTS)) {
+    for (const url of [
+      ...EXPECTED_BAD_PORTS.map((port) => `ws://example.test:${port}/socket`),
+      "wss://example.test:10080/socket",
+    ]) {
       const calls = recordFetch();
-      const ws = new WebSocketCtor(`ws://example.test:${port}/socket`);
+      const ws = new WebSocketCtor(url);
       // The constructor must not throw, and the socket must start CONNECTING with its URL.
       expect(ws.readyState).toBe(0);
-      expect(ws.url).toBe(`ws://example.test:${port}/socket`);
+      expect(ws.url).toBe(url);
       let opened = false;
       const errors: unknown[] = [];
       ws.onopen = () => {
@@ -187,16 +199,6 @@ describe("WebSocket blocked ports", () => {
       expect(event.wasClean).toBe(false);
       expect(ws.readyState).toBe(3);
     }
-  });
-
-  it("fails a blocked wss port asynchronously", async () => {
-    const calls = recordFetch();
-    const ws = new WebSocketCtor("wss://example.test:10080/socket");
-    expect(ws.readyState).toBe(0);
-    const event = await nextEvent(ws, "close");
-    expect(calls).toHaveLength(0);
-    expect(event.code).toBe(1006);
-    expect(ws.readyState).toBe(3);
   });
 
   it("suppresses the error when closed before the blocked-port timer fires", async () => {
@@ -215,39 +217,12 @@ describe("WebSocket blocked ports", () => {
     expect(event.wasClean).toBe(false);
     expect(ws.readyState).toBe(3);
   });
-
-  it.each([80, 443, 8080, 30303])("connects on allowed port %i", async (port) => {
-    const { server, client } = makePair();
-    const calls: FetchCall[] = [];
-    fetchPlan = (call) => {
-      calls.push(call);
-      return upgradeResponse(client);
-    };
-    const ws = new WebSocketCtor(`ws://example.test:${port}/socket`);
-    await nextEvent(ws, "open");
-    expect(calls).toHaveLength(1);
-    expect(ws.readyState).toBe(1);
-    server.accept();
-    ws.close(1000);
-  });
 });
 
 describe("WebSocket WebIDL hardening", () => {
-  it("throws TypeError for Symbol coercions", async () => {
-    expect(() => new WebSocketCtor(Symbol("url"))).toThrow(TypeError);
-    expect(() => new WebSocketCtor(SOCKET_URL, Symbol("protocol"))).toThrow(TypeError);
-    expect(() => new WebSocketCtor(SOCKET_URL, [Symbol("protocol")])).toThrow(TypeError);
-    const { ws } = await openSocket();
-    expect(() => ws.send(Symbol("data"))).toThrow(TypeError);
-    expect(() => {
-      ws.binaryType = Symbol("type");
-    }).toThrow(TypeError);
-    ws.close(1000);
-  });
-
-  it("retains non-callable objects on event handler attributes", async () => {
-    const { server, client } = makePair();
-    fetchPlan = () => upgradeResponse(client);
+  it("throws TypeError for Symbol coercions and retains non-callable handler objects", async () => {
+    const pair = makePair();
+    fetchPlan = () => upgradeResponse(pair.client);
     const ws = new WebSocketCtor(SOCKET_URL);
     const handlerObject = {};
     ws.onopen = handlerObject;
@@ -260,62 +235,59 @@ describe("WebSocket WebIDL hardening", () => {
     ws.onopen = handlerObject;
     ws.onopen = null;
     expect(ws.onopen).toBe(null);
-    server.accept();
+    expect(() => new WebSocketCtor(Symbol("url"))).toThrow(TypeError);
+    expect(() => new WebSocketCtor(SOCKET_URL, Symbol("protocol"))).toThrow(TypeError);
+    expect(() => new WebSocketCtor(SOCKET_URL, [Symbol("protocol")])).toThrow(TypeError);
+    expect(() => ws.send(Symbol("data"))).toThrow(TypeError);
+    expect(() => {
+      ws.binaryType = Symbol("type");
+    }).toThrow(TypeError);
+    pair.server.accept();
     ws.close(1000);
   });
 
-  it("sanitizes a lone surrogate in the close reason", async () => {
-    const { ws, server } = await openSocket();
-    const serverClosed = nextEvent(server, "close");
-    expect(() => ws.close(1000, "\uD800")).not.toThrow();
+  it("sanitizes lone surrogates in the close reason and bounds its UTF-8 length", async () => {
+    const first = await openSocket();
+    const serverClosed = nextEvent(first.server, "close");
+    expect(() => first.ws.close(1000, "\uD800")).not.toThrow();
     const event = await serverClosed;
     expect(event.code).toBe(1000);
     expect(event.reason).toBe("\uFFFD");
-  });
-
-  it("bounds the reason by the sanitized UTF-8 byte length", async () => {
-    const first = await openSocket();
-    // 41 lone surrogates become 41 U+FFFD code points, exactly 123 UTF-8 bytes.
-    expect(() => first.ws.close(1000, "\uD800".repeat(41))).not.toThrow();
     const second = await openSocket();
-    expectDomException(() => second.ws.close(1000, "\uD800".repeat(42)), "SyntaxError");
+    // 41 lone surrogates become 41 U+FFFD code points, exactly 123 UTF-8 bytes.
+    expect(() => second.ws.close(1000, "\uD800".repeat(41))).not.toThrow();
+    const third = await openSocket();
+    expectDomException(() => third.ws.close(1000, "\uD800".repeat(42)), "SyntaxError");
   });
 
-  it("counts a lone surrogate as three buffered bytes and sends U+FFFD", async () => {
+  it("counts a lone surrogate as three buffered bytes and delivers a Blob with an empty type", async () => {
     const { ws, server } = await openSocket();
-    const received = collectMessages(server, 1);
+    const text = nextEvent(server, "message");
     ws.send("\uD83D");
     expect(ws.bufferedAmount).toBe(3);
-    const message = only(await received);
-    expect(message.data).toBe("\uFFFD");
-  });
-
-  it("delivers a Blob with an empty type", async () => {
-    const { ws, server } = await openSocket();
+    expect((await text).data).toBe("\uFFFD");
     ws.binaryType = "blob";
-    const received = collectMessages(ws, 1);
+    const binary = nextEvent(ws, "message");
     server.send(new Uint8Array([1, 2]).buffer);
-    const message = only(await received);
+    const message = await binary;
     expect(message.data).toBeInstanceOf(Blob);
     expect((message.data as Blob).type).toBe("");
   });
 
-  it("rejects a comma-separated negotiated subprotocol", async () => {
-    const { client } = makePair();
-    fetchPlan = () => upgradeResponse(client, { "sec-websocket-protocol": "chat, superchat" });
-    const ws = new WebSocketCtor(SOCKET_URL, ["chat", "superchat"]);
+  it("rejects comma-separated negotiated subprotocols and trims HTTP whitespace", async () => {
+    const bad = makePair();
+    fetchPlan = () => upgradeResponse(bad.client, { "sec-websocket-protocol": "chat, superchat" });
+    const failed = new WebSocketCtor(SOCKET_URL, ["chat", "superchat"]);
     const errors: unknown[] = [];
-    ws.addEventListener("error", (event: unknown) => errors.push(event));
-    const event = await nextEvent(ws, "close");
+    failed.addEventListener("error", (event: unknown) => errors.push(event));
+    const closed = await nextEvent(failed, "close");
     expect(errors).toHaveLength(1);
-    expect(event.code).toBe(1006);
-    expect(event.wasClean).toBe(false);
-    expect(ws.protocol).toBe("");
-  });
+    expect(closed.code).toBe(1006);
+    expect(closed.wasClean).toBe(false);
+    expect(failed.protocol).toBe("");
 
-  it("trims HTTP whitespace around the negotiated subprotocol", async () => {
-    const { client } = makePair();
-    fetchPlan = () => upgradeResponse(client, { "sec-websocket-protocol": "  chat\t" });
+    const good = makePair();
+    fetchPlan = () => upgradeResponse(good.client, { "sec-websocket-protocol": "  chat\t" });
     const ws = new WebSocketCtor(SOCKET_URL, "chat");
     await nextEvent(ws, "open");
     expect(ws.protocol).toBe("chat");

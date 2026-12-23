@@ -6,7 +6,7 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import { Element } from "./element.js";
-import { HTMLElement } from "./html-element.js";
+import { HTMLElement, HTMLSelectedContentElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLTextAreaElement } from "./forms/textarea.js";
@@ -65,7 +65,6 @@ import {
   HTMLUnknownElement,
 } from "./html-classes.js";
 import { HTMLSlotElement } from "./shadow.js";
-import { HTMLSelectedContentElement } from "./html-idl-gaps.js";
 import { HTMLCanvasElement } from "./canvas.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
 import { HTMLAudioElement, HTMLVideoElement } from "./media.js";

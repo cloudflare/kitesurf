@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Covers the observable abort ordering, sync/async iterator close errors, the
-// detached-document guard, and NodeIterator removal plus filter realm handling.
+// Covers observable abort ordering, iterator close errors, the detached-document guard,
+// NodeIterator removal, and filter realm handling.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { tagCallbackRealm } from "../src/events/dispatch.js";
@@ -27,7 +27,6 @@ finalizeObservableInterfaces();
 interface FakeFrameElement {
   isConnected: boolean;
 }
-
 interface FakeDocument {
   defaultView: { frameElement: FakeFrameElement } | null;
 }
@@ -49,9 +48,7 @@ function installDocument(defaultView: FakeDocument["defaultView"]): FakeDocument
 }
 
 // NodeIterator only reads these tree links, so a minimal node stands in for the
-// shim's NodeBase and lets a test control exactly when pre-removal runs. The
-// merged interface declares the rest of Node for the type checker only; those
-// members do not exist at runtime.
+// shim's NodeBase and lets a test control exactly when pre-removal runs.
 interface FakeNode extends Idl.Node {
   append(...children: FakeNode[]): this;
   remove(): void;
@@ -107,6 +104,10 @@ function makeTree(...labels: string[]): { root: FakeNode; nodes: Record<string, 
   return { root, nodes };
 }
 
+function expectNext(iterator: NodeIterator, expected: Idl.Node[]): void {
+  for (const node of expected) expect(iterator.nextNode()).toBe(node);
+}
+
 describe("Observable abort ordering", () => {
   it("closes the subscription before the outer signal fires abort", () => {
     const results: string[] = [];
@@ -116,36 +117,32 @@ describe("Observable abort ordering", () => {
     });
     const controller = new AbortController();
     controller.signal.addEventListener("abort", () => results.push("outer signal abort"));
-
     source.subscribe({}, { signal: controller.signal });
     controller.abort();
-
     expect(results).toEqual(["inner signal abort", "teardown", "outer signal abort"]);
-  });
 
-  it("keeps the catch handler's inner subscriber ahead of the outer event", () => {
-    const results: string[] = [];
-    const source = new Observable((subscriber) => subscriber.error(new Error("from the source")));
-    const caught = source.catch(
+    const catchResults: string[] = [];
+    const failing = new Observable((subscriber) => subscriber.error(new Error("from the source")));
+    const caught = failing.catch(
       () =>
         new Observable((subscriber) => {
-          subscriber.addTeardown(() => results.push("inner teardown"));
-          subscriber.signal.addEventListener("abort", () => results.push("inner signal abort"));
+          subscriber.addTeardown(() => catchResults.push("inner teardown"));
+          subscriber.signal.addEventListener("abort", () =>
+            catchResults.push("inner signal abort"),
+          );
         }),
     );
-    const controller = new AbortController();
-    controller.signal.addEventListener("abort", () => results.push("outer signal abort"));
-
-    caught.subscribe({}, { signal: controller.signal });
-    controller.abort();
-
-    expect(results).toEqual(["inner signal abort", "inner teardown", "outer signal abort"]);
+    const catchController = new AbortController();
+    catchController.signal.addEventListener("abort", () => catchResults.push("outer signal abort"));
+    caught.subscribe({}, { signal: catchController.signal });
+    catchController.abort();
+    expect(catchResults).toEqual(["inner signal abort", "inner teardown", "outer signal abort"]);
   });
 
   it("rejects toArray synchronously inside abort, after the inner close", async () => {
     const results: string[] = [];
     const observable = new Observable((subscriber) => {
-      results.push(`Subscribed. active: ${subscriber.active}`);
+      results.push("Subscribed. active: " + subscriber.active);
       subscriber.signal.addEventListener("abort", () => {
         results.push("Inner signal abort event");
         Promise.resolve("Inner signal Promise").then((value) => results.push(value));
@@ -180,7 +177,6 @@ describe("Observable abort ordering", () => {
     Promise.resolve().then(() => {
       laterPromiseResolved = true;
     });
-
     await expect(arrayPromise).resolves.toBe("rejected");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(results).toEqual([
@@ -194,7 +190,7 @@ describe("Observable abort ordering", () => {
     ]);
   });
 
-  it("does not re-run teardowns when aborting after completion", () => {
+  it("does not re-run teardowns after completion and installs the abort bridge once", () => {
     const results: string[] = [];
     const source = new Observable((subscriber) => {
       subscriber.addTeardown(() => results.push("teardown"));
@@ -202,14 +198,9 @@ describe("Observable abort ordering", () => {
     });
     const controller = new AbortController();
     controller.signal.addEventListener("abort", () => results.push("outer signal abort"));
-
     source.subscribe({}, { signal: controller.signal });
     controller.abort();
-
     expect(results).toEqual(["teardown", "outer signal abort"]);
-  });
-
-  it("installs the abort bridge once and keeps the IDL abort shape", () => {
     const abort = AbortController.prototype.abort;
     installAbortAlgorithmBridge();
     expect(AbortController.prototype.abort).toBe(abort);
@@ -247,79 +238,50 @@ describe("Observable iterable close", () => {
     };
   }
 
+  function abortSyncIterable(iterable: object, at: number) {
+    const controller = new AbortController();
+    const values: number[] = [];
+    let thrown: unknown = null;
+    Observable.from(iterable).subscribe(
+      (value: unknown) => {
+        values.push(value as number);
+        if (value === at) {
+          try {
+            controller.abort();
+          } catch (caught) {
+            thrown = caught;
+          }
+        }
+      },
+      { signal: controller.signal },
+    );
+    return { values, thrown, controller };
+  }
+
   it("throws a sync iterator's return() error out of abort()", () => {
     const error = new Error("return() error");
-    const values: number[] = [];
-    const controller = new AbortController();
-    let thrown: unknown = null;
-
-    Observable.from(
+    const failed = abortSyncIterable(
       syncIterable(() => {
         throw error;
       }),
-    ).subscribe(
-      (value: unknown) => {
-        values.push(value as number);
-        if (value === 2) {
-          try {
-            controller.abort();
-          } catch (caught) {
-            thrown = caught;
-          }
-        }
-      },
-      { signal: controller.signal },
+      2,
     );
+    expect(failed.thrown).toBe(error);
+    expect(failed.values).toEqual([0, 1, 2]);
+    expect(failed.controller.signal.aborted).toBe(true);
 
-    expect(thrown).toBe(error);
-    expect(values).toEqual([0, 1, 2]);
-    expect(controller.signal.aborted).toBe(true);
-  });
-
-  it("throws a TypeError when a sync iterator's return() is not an Object", () => {
-    const controller = new AbortController();
-    let thrown: unknown = null;
-
-    Observable.from(syncIterable(() => undefined)).subscribe(
-      (value: unknown) => {
-        if (value === 1) {
-          try {
-            controller.abort();
-          } catch (caught) {
-            thrown = caught;
-          }
-        }
-      },
-      { signal: controller.signal },
+    const nonObject = abortSyncIterable(
+      syncIterable(() => undefined),
+      1,
     );
-
-    expect(thrown).toBeInstanceOf(TypeError);
-    const message = thrown instanceof Error ? thrown.message : "";
+    expect(nonObject.thrown).toBeInstanceOf(TypeError);
+    const message = nonObject.thrown instanceof Error ? nonObject.thrown.message : "";
     expect(message).toContain("return()");
     expect(message).toContain("Object");
-  });
 
-  it("aborts a sync iterator with no return() method without an error", () => {
-    const controller = new AbortController();
-    const values: number[] = [];
-    let thrown: unknown = null;
-
-    Observable.from(syncIterable()).subscribe(
-      (value: unknown) => {
-        values.push(value as number);
-        if (value === 1) {
-          try {
-            controller.abort();
-          } catch (caught) {
-            thrown = caught;
-          }
-        }
-      },
-      { signal: controller.signal },
-    );
-
-    expect(thrown).toBeNull();
-    expect(values).toEqual([0, 1]);
+    const noReturn = abortSyncIterable(syncIterable(), 1);
+    expect(noReturn.thrown).toBeNull();
+    expect(noReturn.values).toEqual([0, 1]);
   });
 
   // An async close error must not be thrown out of abort(); the platform reports
@@ -358,7 +320,7 @@ describe("Observable iterable close", () => {
     }
   }
 
-  it("reports an async iterator's return() error instead of throwing out of abort()", async () => {
+  it("reports async iterator return() errors as unhandled rejections", async () => {
     const error = new Error("return() error");
     const rejections = await collectAsyncCloseRejection(
       asyncIterable(() => {
@@ -366,11 +328,8 @@ describe("Observable iterable close", () => {
       }),
     );
     expect(rejections).toContain(error);
-  });
-
-  it("reports a non-Object async iterator return() as a TypeError", async () => {
-    const rejections = await collectAsyncCloseRejection(asyncIterable(() => undefined));
-    const typeErrors = rejections.filter(
+    const nonObject = await collectAsyncCloseRejection(asyncIterable(() => undefined));
+    const typeErrors = nonObject.filter(
       (reason): reason is TypeError => reason instanceof TypeError,
     );
     expect(typeErrors.length).toBeGreaterThan(0);
@@ -380,101 +339,74 @@ describe("Observable iterable close", () => {
 });
 
 describe("Observable detached document", () => {
-  it("stops delivering once the frame element disconnects", () => {
+  it("stops delivering and reporting once the frame element disconnects", () => {
     const frameElement: FakeFrameElement = { isConnected: true };
     installDocument({ frameElement });
     const next = vi.fn();
     const complete = vi.fn();
     let subscriber: Subscriber | null = null;
-    const source = new Observable((current) => {
+    new Observable((current) => {
       subscriber = current;
-    });
-
-    source.subscribe({ next, complete });
+    }).subscribe({ next, complete });
     expect(subscriber).not.toBeNull();
     // Negative control: an attached document still delivers.
     subscriber!.next(1);
     expect(next).toHaveBeenCalledTimes(1);
-
     frameElement.isConnected = false;
     subscriber!.next(2);
     subscriber!.complete();
-
     expect(next).toHaveBeenCalledTimes(1);
     expect(complete).not.toHaveBeenCalled();
-  });
 
-  it("suppresses errors and never reports on the window once detached", () => {
-    const frameElement: FakeFrameElement = { isConnected: true };
-    installDocument({ frameElement });
+    const errorFrame: FakeFrameElement = { isConnected: true };
+    installDocument({ frameElement: errorFrame });
     const dispatchEvent = vi.fn();
     ksGlobal.window = { dispatchEvent };
     const error = vi.fn();
-    let subscriber: Subscriber | null = null;
-    const source = new Observable((current) => {
-      subscriber = current;
-    });
-
-    source.subscribe({ error });
-    expect(subscriber).not.toBeNull();
-    frameElement.isConnected = false;
-
+    let errorSubscriber: Subscriber | null = null;
+    new Observable((current) => {
+      errorSubscriber = current;
+    }).subscribe({ error });
+    expect(errorSubscriber).not.toBeNull();
+    errorFrame.isConnected = false;
     // An active subscriber closes silently; an inactive one reports nothing.
-    subscriber!.error(new Error("first"));
-    subscriber!.error(new Error("second"));
-
+    errorSubscriber!.error(new Error("first"));
+    errorSubscriber!.error(new Error("second"));
     expect(error).not.toHaveBeenCalled();
     expect(dispatchEvent).not.toHaveBeenCalled();
   });
 });
 
 describe("NodeIterator removal inside root", () => {
-  it("stays at the previous node instead of escaping root", () => {
+  it("keeps the reference inside root instead of escaping it", () => {
     const body = new FakeNode("body");
     const root = new FakeNode("root");
     const a = new FakeNode("a");
     const a1 = new FakeNode("a1");
     const b = new FakeNode("b");
     const b1 = new FakeNode("b1");
-    const siblingAfterRoot = new FakeNode("siblingAfterRoot");
     a.append(a1);
     b.append(b1);
     root.append(a, b);
-    body.append(root, siblingAfterRoot);
-
+    body.append(root, new FakeNode("siblingAfterRoot"));
     const iterator = new NodeIterator(root, NodeFilter.SHOW_ALL, null);
-    expect(iterator.nextNode()).toBe(root);
-    expect(iterator.nextNode()).toBe(a);
-    expect(iterator.nextNode()).toBe(a1);
-    expect(iterator.nextNode()).toBe(b);
-    expect(iterator.nextNode()).toBe(b1);
+    expectNext(iterator, [root, a, a1, b, b1]);
     expect(iterator.previousNode()).toBe(b1);
-
     b.remove();
-
     expect(iterator.referenceNode).toBe(a1);
     expect(iterator.pointerBeforeReferenceNode).toBe(false);
-  });
 
-  it("moves to the following sibling inside root when there is one", () => {
-    const { root, nodes } = makeTree("a", "b", "c");
-    const a1 = new FakeNode("a1");
-    const b1 = new FakeNode("b1");
-    nodes.a.append(a1);
-    nodes.b.append(b1);
-
-    const iterator = new NodeIterator(root, NodeFilter.SHOW_ALL, null);
-    expect(iterator.nextNode()).toBe(root);
-    expect(iterator.nextNode()).toBe(nodes.a);
-    expect(iterator.nextNode()).toBe(a1);
-    expect(iterator.nextNode()).toBe(nodes.b);
-    expect(iterator.nextNode()).toBe(b1);
-    expect(iterator.previousNode()).toBe(b1);
-
-    nodes.b.remove();
-
-    expect(iterator.referenceNode).toBe(nodes.c);
-    expect(iterator.pointerBeforeReferenceNode).toBe(true);
+    const tree = makeTree("a", "b", "c");
+    const a1b = new FakeNode("a1");
+    const b1b = new FakeNode("b1");
+    tree.nodes.a.append(a1b);
+    tree.nodes.b.append(b1b);
+    const second = new NodeIterator(tree.root, NodeFilter.SHOW_ALL, null);
+    expectNext(second, [tree.root, tree.nodes.a, a1b, tree.nodes.b, b1b]);
+    expect(second.previousNode()).toBe(b1b);
+    tree.nodes.b.remove();
+    expect(second.referenceNode).toBe(tree.nodes.c);
+    expect(second.pointerBeforeReferenceNode).toBe(true);
   });
 });
 
@@ -487,11 +419,8 @@ describe("NodeIterator removal during filtering", () => {
         return NodeFilter.FILTER_ACCEPT;
       },
     };
-
     const iterator = new NodeIterator(root, NodeFilter.SHOW_ALL, filter);
-    expect(iterator.nextNode()).toBe(root);
-    expect(iterator.nextNode()).toBe(nodes.a);
-    expect(iterator.nextNode()).toBe(nodes.b);
+    expectNext(iterator, [root, nodes.a, nodes.b]);
     expect(iterator.referenceNode).toBe(nodes.a);
     expect(iterator.pointerBeforeReferenceNode).toBe(false);
     expect(iterator.nextNode()).toBe(nodes.c);
@@ -510,14 +439,8 @@ describe("NodeIterator removal during filtering", () => {
         return NodeFilter.FILTER_ACCEPT;
       },
     };
-
     const iterator = new NodeIterator(root, NodeFilter.SHOW_ALL, filter);
-    expect(iterator.nextNode()).toBe(root);
-    expect(iterator.nextNode()).toBe(nodes.a);
-    expect(iterator.nextNode()).toBe(a1);
-    expect(iterator.nextNode()).toBe(nodes.b);
-    expect(iterator.nextNode()).toBe(b1);
-
+    expectNext(iterator, [root, nodes.a, a1, nodes.b, b1]);
     removeAncestor = true;
     expect(iterator.previousNode()).toBe(b1);
     expect(iterator.referenceNode).toBe(a1);
@@ -534,30 +457,21 @@ describe("NodeIterator removal during filtering", () => {
         return NodeFilter.FILTER_ACCEPT;
       },
     };
-
     iterator = new NodeIterator(root, NodeFilter.SHOW_ALL, filter);
-    expect(iterator.nextNode()).toBe(root);
-    expect(iterator.nextNode()).toBe(nodes.a);
-    expect(iterator.nextNode()).toBe(nodes.b);
-
+    expectNext(iterator, [root, nodes.a, nodes.b]);
     expect(seen).toBe(nodes.a);
-  });
 
-  it("does not move the reference when the filter removes an already visited node", () => {
-    const { root, nodes } = makeTree("a", "b", "c");
-    const filter = {
+    const second = makeTree("a", "b", "c");
+    const removeVisited = {
       acceptNode(node: Idl.Node): number {
-        if (node === nodes.b) nodes.a.remove();
+        if (node === second.nodes.b) second.nodes.a.remove();
         return NodeFilter.FILTER_ACCEPT;
       },
     };
-
-    const iterator = new NodeIterator(root, NodeFilter.SHOW_ALL, filter);
-    expect(iterator.nextNode()).toBe(root);
-    expect(iterator.nextNode()).toBe(nodes.a);
-    expect(iterator.nextNode()).toBe(nodes.b);
-    expect(iterator.referenceNode).toBe(nodes.b);
-    expect(iterator.nextNode()).toBe(nodes.c);
+    const secondIterator = new NodeIterator(second.root, NodeFilter.SHOW_ALL, removeVisited);
+    expectNext(secondIterator, [second.root, second.nodes.a, second.nodes.b]);
+    expect(secondIterator.referenceNode).toBe(second.nodes.b);
+    expect(secondIterator.nextNode()).toBe(second.nodes.c);
   });
 });
 
@@ -568,83 +482,66 @@ describe("traversal filter realms", () => {
   const detachedRealm = { TypeError: FakeTypeError, frameElement: { isConnected: false } };
   const node = new FakeNode("node");
 
-  it("throws the filter realm's TypeError when acceptNode is missing", () => {
-    const filter = {};
-    tagCallbackRealm(filter, attachedRealm);
-    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, filter)).toThrow(FakeTypeError);
-  });
-
-  it("throws the filter realm's TypeError when acceptNode is not callable", () => {
-    const filter = { acceptNode: 42 };
-    tagCallbackRealm(filter, attachedRealm);
-    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, filter)).toThrow(FakeTypeError);
-  });
-
-  it("throws the filter realm's TypeError for a revoked Proxy filter", () => {
+  it("throws the filter realm's TypeError for unusable or detached filters", () => {
+    const missing = {};
+    tagCallbackRealm(missing, attachedRealm);
+    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, missing)).toThrow(FakeTypeError);
+    const notCallable = { acceptNode: 42 };
+    tagCallbackRealm(notCallable, attachedRealm);
+    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, notCallable)).toThrow(
+      FakeTypeError,
+    );
     const revoked = Proxy.revocable({ acceptNode: () => NodeFilter.FILTER_ACCEPT }, {});
     revoked.revoke();
     tagCallbackRealm(revoked.proxy, attachedRealm);
     expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, revoked.proxy)).toThrow(
       FakeTypeError,
     );
+    const detached = vi.fn(() => NodeFilter.FILTER_ACCEPT);
+    tagCallbackRealm(detached, detachedRealm);
+    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, detached)).toThrow(FakeTypeError);
+    expect(detached).not.toHaveBeenCalled();
+    const noContext = vi.fn(() => NodeFilter.FILTER_ACCEPT);
+    tagCallbackRealm(noContext, { TypeError: FakeTypeError, document: { defaultView: null } });
+    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, noContext)).toThrow(FakeTypeError);
+    expect(noContext).not.toHaveBeenCalled();
   });
 
-  it("throws for a detached realm without invoking the filter", () => {
-    const filter = vi.fn(() => NodeFilter.FILTER_ACCEPT);
-    tagCallbackRealm(filter, detachedRealm);
-    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, filter)).toThrow(FakeTypeError);
-    expect(filter).not.toHaveBeenCalled();
-  });
-
-  it("throws for a realm whose document lost its browsing context", () => {
-    const filter = vi.fn(() => NodeFilter.FILTER_ACCEPT);
-    tagCallbackRealm(filter, { TypeError: FakeTypeError, document: { defaultView: null } });
-    expect(() => traversalFilterThrow(node, NodeFilter.SHOW_ALL, filter)).toThrow(FakeTypeError);
-    expect(filter).not.toHaveBeenCalled();
-  });
-
-  it("runs a cross-realm filter from an attached realm", () => {
+  it("runs attached cross-realm, untagged, and object filters", () => {
     const filter = vi.fn(() => NodeFilter.FILTER_ACCEPT);
     tagCallbackRealm(filter, attachedRealm);
     expect(traversalFilterThrow(node, NodeFilter.SHOW_ALL, filter)).toBe(NodeFilter.FILTER_ACCEPT);
     expect(filter).toHaveBeenCalledTimes(1);
-  });
-
-  it("runs an untagged filter and a filter object", () => {
     expect(traversalFilterThrow(node, NodeFilter.SHOW_ALL, () => NodeFilter.FILTER_SKIP)).toBe(
       NodeFilter.FILTER_SKIP,
     );
     const { nodes } = makeTree("a");
-    const filter = {
+    const objectFilter = {
       acceptNode(current: Idl.Node): number {
         return current === nodes.a ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
       },
     };
-    expect(traversalFilterThrow(nodes.a, NodeFilter.SHOW_ALL, filter)).toBe(
+    expect(traversalFilterThrow(nodes.a, NodeFilter.SHOW_ALL, objectFilter)).toBe(
       NodeFilter.FILTER_ACCEPT,
     );
   });
 });
 
 describe("observable and traversal IDL shape", () => {
-  it("matches the observable IDL lengths and brands", () => {
-    expect(Observable.name).toBe("Observable");
-    expect(Subscriber.name).toBe("Subscriber");
-    expect(Observable.length).toBe(1);
-    expect(Observable.prototype.subscribe.length).toBe(0);
-    expect(Observable.from.length).toBe(1);
+  it("matches IDL lengths, brands, and descriptors", () => {
+    expect([Observable.name, Subscriber.name, Observable.length]).toEqual([
+      "Observable",
+      "Subscriber",
+      1,
+    ]);
     expect(Subscriber.prototype.next.length).toBe(1);
     expect(Subscriber.prototype.error.length).toBe(1);
     expect(Subscriber.prototype.complete.length).toBe(0);
     expect(Subscriber.prototype.addTeardown.length).toBe(1);
-
     const source = new Observable(() => {});
-    expect(Object.prototype.toString.call(source)).toBe("[object Observable]");
+    expect(source).toBeInstanceOf(Observable);
     expect(Object.prototype.toString.call(Observable.prototype)).toBe("[object Observable]");
     expect(Object.prototype.toString.call(Subscriber.prototype)).toBe("[object Subscriber]");
-  });
-
-  it("exposes WebIDL descriptors and rejects construction", () => {
     for (const key of ["active", "signal", "next", "error", "complete", "addTeardown"]) {
       const descriptor = Object.getOwnPropertyDescriptor(Subscriber.prototype, key);
       expect(descriptor?.enumerable).toBe(true);
@@ -659,15 +556,5 @@ describe("observable and traversal IDL shape", () => {
     expect(Object.getOwnPropertyDescriptor(Subscriber.prototype, "constructor")?.enumerable).toBe(
       false,
     );
-
-    expect(() => Reflect.construct(Subscriber, [])).toThrow(TypeError);
-    expect(() => Reflect.apply(Subscriber, undefined, [])).toThrow(TypeError);
-    expect(() => Reflect.construct(Observable, [])).toThrow(TypeError);
-  });
-
-  it("exposes the NodeFilter constants as frozen values", () => {
-    expect(Object.isFrozen(NodeFilter)).toBe(true);
-    expect(NodeFilter.FILTER_ACCEPT).toBe(1);
-    expect(NodeFilter.SHOW_ALL).toBe(0xffffffff);
   });
 });

@@ -6,14 +6,7 @@
 
 import type { KsScrollInfo } from "../../../core/pkg/kitesurf_core";
 import type { NodeBase } from "../node-base.js";
-import {
-  ksGlobal,
-  dom,
-  WINDOW_KEY,
-  opts,
-  nodeFor,
-  getComputedStyleValueForAuthId,
-} from "../state.js";
+import { ksGlobal, dom, WINDOW_KEY, opts, nodeFor } from "../state.js";
 import type { AuthScrollInfoSnapshot } from "../state.js";
 import {
   elementScrollendSeq,
@@ -111,7 +104,9 @@ function nodeScrollInfoSafe(nodeId: number): AuthScrollInfoSnapshot | null {
   return null;
 }
 
-function dispatchElementScrollEvent(el: NodeBase): void {
+function fireElementScroll(el: NodeBase): void {
+  const id: number = el._id;
+  if (id == null) return;
   try {
     const ev = new KsEvent("scroll", {
       bubbles: false,
@@ -119,281 +114,21 @@ function dispatchElementScrollEvent(el: NodeBase): void {
     });
     dispatchTrustedEvent(el, ev);
   } catch {}
-}
-
-function dispatchElementScrollendEvent(el: NodeBase): void {
-  try {
-    const ev = new KsEvent("scrollend", {
-      bubbles: false,
-      cancelable: false,
-    });
-    dispatchTrustedEvent(el, ev);
-  } catch {}
-}
-
-function fireElementScroll(el: NodeBase): void {
-  const id: number = el._id;
-  if (id == null) return;
-  dispatchElementScrollEvent(el);
   const cur = (elementScrollendSeq.get(id) ?? 0) + 1;
   elementScrollendSeq.set(id, cur);
   const fire = () => {
     if (elementScrollendSeq.get(id) !== cur) return;
-    dispatchElementScrollendEvent(el);
+    try {
+      const ev = new KsEvent("scrollend", {
+        bubbles: false,
+        cancelable: false,
+      });
+      dispatchTrustedEvent(el, ev);
+    } catch {}
   };
   const rAF = ksGlobal.requestAnimationFrame;
   if (typeof rAF === "function") rAF(fire);
   else Promise.resolve().then(() => setTimeout(fire, 0));
-}
-
-// Short enough that the scroll-behavior tests settle well within their timeout, long enough that
-// an observer sees at least two animation frames of motion rather than one instant jump.
-const SMOOTH_SCROLL_DURATION_MS = 120;
-const SMOOTH_SCROLL_FALLBACK_FRAME_MS = 16;
-
-export type SmoothScrollTarget = number | "viewport";
-
-interface ActiveSmoothScroll {
-  startX: number;
-  startY: number;
-  targetX: number;
-  targetY: number;
-  startMs: number;
-  durationMs: number;
-  generation: number;
-  step: () => void;
-}
-
-// At most one in-flight animation per scroll container; entries are removed on finish or cancel.
-const activeSmoothScrolls = new Map<SmoothScrollTarget, ActiveSmoothScroll>();
-let smoothScrollGeneration = 0;
-
-function smoothScrollNow(): number {
-  try {
-    const perf: unknown = Reflect.get(ksGlobal, "performance");
-    if (perf && typeof perf === "object") {
-      const now: unknown = Reflect.get(perf, "now");
-      if (typeof now === "function") {
-        const value: unknown = Reflect.apply(now, perf, []);
-        if (typeof value === "number" && Number.isFinite(value)) return value;
-      }
-    }
-  } catch {}
-  return Date.now();
-}
-
-function scheduleSmoothFrame(callback: (time: number) => void): void {
-  const rAF = ksGlobal.requestAnimationFrame;
-  if (typeof rAF === "function") {
-    try {
-      rAF(callback);
-      return;
-    } catch {}
-  }
-  setTimeout(() => callback(smoothScrollNow()), SMOOTH_SCROLL_FALLBACK_FRAME_MS);
-}
-
-export function cancelSmoothScroll(key: SmoothScrollTarget): void {
-  smoothScrollGeneration++;
-  activeSmoothScrolls.delete(key);
-}
-
-function startSmoothScroll(
-  key: SmoothScrollTarget,
-  startX: number,
-  startY: number,
-  targetX: number,
-  targetY: number,
-  apply: (x: number, y: number) => void,
-  onComplete: () => void,
-): void {
-  const generation = ++smoothScrollGeneration;
-  const entry: ActiveSmoothScroll = {
-    startX,
-    startY,
-    targetX,
-    targetY,
-    // The first frame's timestamp seeds the clock, so a fake rAF clock works without the
-    // wall clock agreeing with it.
-    startMs: Number.NaN,
-    durationMs: SMOOTH_SCROLL_DURATION_MS,
-    generation,
-    step: () => {},
-  };
-  activeSmoothScrolls.set(key, entry);
-  const isCurrent = (): boolean =>
-    activeSmoothScrolls.get(key) === entry && entry.generation === generation;
-  const frame = (time: number): void => {
-    if (!isCurrent()) return;
-    const now = Number.isFinite(time) ? time : smoothScrollNow();
-    if (!Number.isFinite(entry.startMs)) entry.startMs = now;
-    const elapsed = Math.max(0, now - entry.startMs);
-    const progress = entry.durationMs > 0 ? elapsed / entry.durationMs : 1;
-    const t = progress >= 1 ? 1 : progress;
-    if (t >= 1) {
-      activeSmoothScrolls.delete(key);
-      apply(targetX, targetY);
-      onComplete();
-      return;
-    }
-    const eased = t * t * (3 - 2 * t);
-    apply(startX + (targetX - startX) * eased, startY + (targetY - startY) * eased);
-    scheduleSmoothFrame(frame);
-  };
-  entry.step = () => scheduleSmoothFrame(frame);
-  scheduleSmoothFrame(frame);
-}
-
-function writeElementScrollOffset(nodeId: number, x: number, y: number): boolean {
-  try {
-    const offset = dom.setNodeScrollOffset(nodeId, x, y);
-    if (!offset) return false;
-  } catch {
-    return false;
-  }
-  markDamageNode(nodeId);
-  bumpMutationSeq("paint");
-  return true;
-}
-
-// Performs a programmatic element scroll, either immediately or through the smooth controller.
-export function performElementScroll(
-  el: NodeBase,
-  targetLeft: number | null,
-  targetTop: number | null,
-  behavior: "instant" | "smooth",
-): void {
-  const id = el._id;
-  if (typeof id !== "number" || id < 0) return;
-  const info = nodeScrollInfoSafe(id);
-  if (!info || info.hasBox === false) return;
-  const currentX = info.scrollLeft;
-  const currentY = info.scrollTop;
-  const maxX = Math.max(0, Number.isFinite(info.scrollWidth) ? info.scrollWidth : 0);
-  const maxY = Math.max(0, Number.isFinite(info.scrollHeight) ? info.scrollHeight : 0);
-  const clampedX = targetLeft == null ? currentX : Math.max(0, Math.min(targetLeft, maxX));
-  const clampedY = targetTop == null ? currentY : Math.max(0, Math.min(targetTop, maxY));
-
-  if (behavior === "instant") {
-    cancelSmoothScroll(id);
-    if (clampedX === currentX && clampedY === currentY) return;
-    if (!writeElementScrollOffset(id, clampedX, clampedY)) return;
-    fireElementScroll(el);
-    return;
-  }
-
-  // A zero-delta smooth request must not cancel an animation already in flight.
-  if (clampedX === currentX && clampedY === currentY) return;
-
-  cancelSmoothScroll(id);
-  let lastX = currentX;
-  let lastY = currentY;
-  startSmoothScroll(
-    id,
-    currentX,
-    currentY,
-    clampedX,
-    clampedY,
-    (x, y) => {
-      if (x === lastX && y === lastY) return;
-      lastX = x;
-      lastY = y;
-      if (writeElementScrollOffset(id, x, y)) dispatchElementScrollEvent(el);
-    },
-    () => dispatchElementScrollendEvent(el),
-  );
-}
-
-function finiteScrollMetric(value: number): number {
-  return Number.isFinite(value) ? value : 0;
-}
-
-// The CSSOM View scroll area never double-counts the client box.
-export function computeElementScrollDimensions(info: AuthScrollInfoSnapshot): {
-  scrollWidth: number;
-  scrollHeight: number;
-} {
-  if (!info.hasBox) return { scrollWidth: 0, scrollHeight: 0 };
-  return {
-    scrollWidth: Math.max(
-      0,
-      finiteScrollMetric(info.clientWidth),
-      finiteScrollMetric(info.scrollWidth),
-      finiteScrollMetric(info.contentWidth),
-    ),
-    scrollHeight: Math.max(
-      0,
-      finiteScrollMetric(info.clientHeight),
-      finiteScrollMetric(info.scrollHeight),
-      finiteScrollMetric(info.contentHeight),
-    ),
-  };
-}
-
-const MAX_ZOOM_ANCESTOR_HOPS = 256;
-
-export interface ElementLike {
-  readonly _id?: number;
-  readonly parentElement?: ElementLike | null;
-  readonly isConnected?: boolean;
-}
-
-function parseCssZoom(value: string | null): number {
-  if (value == null) return 1;
-  const text = value.trim().toLowerCase();
-  if (text === "" || text === "normal") return 1;
-  const percentage = text.endsWith("%");
-  const numeric = Number(percentage ? text.slice(0, -1) : text);
-  if (!Number.isFinite(numeric) || numeric <= 0) return 1;
-  return percentage ? numeric / 100 : numeric;
-}
-
-function readComputedZoom(el: ElementLike): string | null {
-  const id = el._id;
-  if (typeof id === "number") {
-    try {
-      const value = getComputedStyleValueForAuthId?.(id, "zoom");
-      if (typeof value === "string" && value !== "") return value;
-    } catch {}
-  }
-  try {
-    const getStyle = ksGlobal.getComputedStyle;
-    if (typeof getStyle === "function") {
-      const style = getStyle(el as object);
-      const getter = style && style.getPropertyValue;
-      if (typeof getter === "function") {
-        const value = getter.call(style, "zoom");
-        if (typeof value === "string" && value !== "") return value;
-      }
-    }
-  } catch {}
-  try {
-    const style: unknown = Reflect.get(el, "style");
-    if (style && typeof style === "object") {
-      const getter: unknown = Reflect.get(style, "getPropertyValue");
-      if (typeof getter === "function") {
-        const value: unknown = Reflect.apply(getter, style, ["zoom"]);
-        if (typeof value === "string" && value !== "") return value;
-      }
-    }
-  } catch {}
-  return null;
-}
-
-// currentCSSZoom multiplies the element's own zoom by every ancestor's, and is 1 while detached.
-export function computeEffectiveCssZoom(el: ElementLike | null): number {
-  if (!el) return 1;
-  if (el.isConnected === false) return 1;
-  let zoom = 1;
-  let current: ElementLike | null = el;
-  let hops = 0;
-  while (current && hops < MAX_ZOOM_ANCESTOR_HOPS) {
-    hops++;
-    zoom *= parseCssZoom(readComputedZoom(current));
-    if (!Number.isFinite(zoom) || zoom <= 0) return 1;
-    current = current.parentElement ?? null;
-  }
-  return Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
 }
 
 function wheelTarget(before: number, delta: number, maximum: number, cell: number): number {
@@ -445,9 +180,6 @@ function scrollNodeByWheel(
     stopWheelScrollChain(info, state);
     return false;
   }
-
-  // A user wheel gesture on the scroller interrupts any programmatic smooth scroll.
-  cancelSmoothScroll(nodeId);
 
   let offset: { x: number; y: number } | null = null;
   try {
@@ -518,13 +250,11 @@ function scrollByWheel(hitNodeId: number, dx: number, dy: number): boolean {
 }
 ksInternals.scrollByWheel = scrollByWheel;
 
-type ViewportScrollSetter = ((x: number, y: number) => { x: number; y: number } | null) | null;
-
-function writeViewportOffset(
+function setScrollOffset(
   x: unknown,
   y: unknown,
-  fireEvent: boolean,
-  setter: ViewportScrollSetter,
+  fireEvent = true,
+  setter = setScrollOffsetCb(),
 ): { x: number; y: number } {
   const before = scrollOffset();
   let after = { x: Math.max(0, Number(x) || 0), y: Math.max(0, Number(y) || 0) };
@@ -577,36 +307,6 @@ function writeViewportOffset(
     }
   }
   return after;
-}
-
-function setScrollOffset(
-  x: unknown,
-  y: unknown,
-  fireEvent = true,
-  setter: ViewportScrollSetter = setScrollOffsetCb(),
-  behavior: "instant" | "smooth" = "instant",
-): { x: number; y: number } {
-  if (behavior === "smooth") {
-    const targetX = Math.max(0, Number(x) || 0);
-    const targetY = Math.max(0, Number(y) || 0);
-    const before = scrollOffset();
-    if (targetX === before.x && targetY === before.y) return before;
-    cancelSmoothScroll("viewport");
-    startSmoothScroll(
-      "viewport",
-      before.x,
-      before.y,
-      targetX,
-      targetY,
-      (stepX, stepY) => {
-        writeViewportOffset(stepX, stepY, fireEvent, setter);
-      },
-      () => {},
-    );
-    return { x: targetX, y: targetY };
-  }
-  cancelSmoothScroll("viewport");
-  return writeViewportOffset(x, y, fireEvent, setter);
 }
 
 export { scrollOffset, setScrollOffset, scrollByWheel, fireElementScroll, nodeScrollInfoSafe };

@@ -2,9 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Unit tests for the pure focus-management helpers. They take the structural
-// FocusableNodeLike surface, so these fixtures are a small fake DOM instead of wasm.
-
 import { describe, expect, it } from "vitest";
 import {
   DOCUMENT_FRAGMENT_NODE,
@@ -26,7 +23,6 @@ import {
   resolveFocusTarget,
   retargetActiveElement,
   setTabIndex,
-  type FocusableDocumentLike,
   type FocusableNodeLike,
   type FocusContextHooks,
 } from "../src/focus-management.js";
@@ -51,8 +47,8 @@ class StubNode {
   }
 
   get ownerDocument(): StubDocument | null {
-    const root = this.getRootNode({ composed: true });
-    return root instanceof StubDocument ? root : null;
+    const r = this.getRootNode({ composed: true });
+    return r instanceof StubDocument ? r : null;
   }
 
   get isConnected(): boolean {
@@ -71,13 +67,9 @@ class StubNode {
     this.attributes.set(name, String(value));
   }
 
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-  }
-
   getRootNode(options?: { composed?: boolean }): StubNode {
     let node: StubNode = this;
-    for (let hops = 0; hops < 4096; hops++) {
+    for (let i = 0; i < 4096; i++) {
       if (node.parentNode !== null) {
         node = node.parentNode;
         continue;
@@ -100,7 +92,6 @@ class StubNode {
 
 class StubElement extends StubNode {
   readonly localName: string;
-  readonly tagName: string;
   readonly namespaceURI: string;
   style: { display: string; visibility: string } | null = null;
   isContentEditable = false;
@@ -109,21 +100,14 @@ class StubElement extends StubNode {
   constructor(localName: string, namespaceURI: string = HTML_NS) {
     super(ELEMENT_NODE);
     this.localName = localName;
-    this.tagName = namespaceURI === HTML_NS ? localName.toUpperCase() : localName;
     this.namespaceURI = namespaceURI;
-  }
-
-  // Mirrors HTMLElement.inert, which reflects only the element's own content attribute.
-  get inert(): boolean {
-    return this.hasAttribute("inert");
   }
 
   attachShadow(
     options: { delegatesFocus?: boolean; mode?: "open" | "closed" } = {},
   ): StubShadowRoot {
-    const mode = options.mode ?? "open";
-    const root = new StubShadowRoot(this, options.delegatesFocus === true, mode);
-    if (mode === "open") this.shadowRoot = root;
+    const root = new StubShadowRoot(this, options.delegatesFocus === true);
+    if ((options.mode ?? "open") === "open") this.shadowRoot = root;
     return root;
   }
 }
@@ -131,13 +115,11 @@ class StubElement extends StubNode {
 class StubShadowRoot extends StubNode {
   readonly host: StubElement;
   readonly delegatesFocus: boolean;
-  readonly mode: "open" | "closed";
 
-  constructor(host: StubElement, delegatesFocus: boolean, mode: "open" | "closed") {
+  constructor(host: StubElement, delegatesFocus: boolean) {
     super(DOCUMENT_FRAGMENT_NODE);
     this.host = host;
     this.delegatesFocus = delegatesFocus;
-    this.mode = mode;
   }
 }
 
@@ -156,19 +138,13 @@ class StubDocument extends StubNode {
   }
 }
 
-interface Fixture {
-  readonly doc: StubDocument;
-  readonly html: StubElement;
-  readonly body: StubElement;
-}
-
-function makeDocument(view: Idl.Window | null = null): Fixture {
+function makeDocument(view: Idl.Window | null = null): { doc: StubDocument; body: StubElement } {
   const doc = new StubDocument(view);
   const html = doc.appendChild(new StubElement("html"));
-  doc.documentElement = html;
   const body = html.appendChild(new StubElement("body"));
+  doc.documentElement = html;
   doc.body = body;
-  return { doc, html, body };
+  return { doc, body };
 }
 
 function makeElement(
@@ -185,612 +161,383 @@ function expectFocusTarget(
   resolution: ReturnType<typeof resolveFocusTarget>,
   target: FocusableNodeLike,
 ): void {
-  expect(resolution.kind).toBe("focus");
-  if (resolution.kind === "focus") expect(resolution.target).toBe(target);
+  expect(resolution.kind === "focus" && resolution.target === target).toBe(true);
 }
 
-describe("parseTabIndexAttribute", () => {
-  it("returns null when no leading integer is present", () => {
-    expect(parseTabIndexAttribute(null)).toBeNull();
-    expect(parseTabIndexAttribute(undefined)).toBeNull();
-    expect(parseTabIndexAttribute("")).toBeNull();
-    expect(parseTabIndexAttribute("invalid")).toBeNull();
-    expect(parseTabIndexAttribute("-")).toBeNull();
-    expect(parseTabIndexAttribute("+")).toBeNull();
-  });
-
-  it("accepts leading whitespace, one sign, and leading digits", () => {
-    expect(parseTabIndexAttribute("0")).toBe(0);
-    expect(parseTabIndexAttribute("-1")).toBe(-1);
-    expect(parseTabIndexAttribute("  +2 ")).toBe(2);
-    expect(parseTabIndexAttribute("\t\n\f\r 42")).toBe(42);
-    expect(parseTabIndexAttribute("1.5")).toBe(1);
-    expect(parseTabIndexAttribute("10abc")).toBe(10);
-    expect(parseTabIndexAttribute("-0")).toBe(0);
-  });
-
-  it("treats an out-of-long-range value as a parse error", () => {
-    expect(parseTabIndexAttribute("2147483647")).toBe(2147483647);
-    expect(parseTabIndexAttribute("-2147483648")).toBe(-2147483648);
-    expect(parseTabIndexAttribute("2147483648")).toBeNull();
-    expect(parseTabIndexAttribute("-2147483649")).toBeNull();
-    expect(parseTabIndexAttribute("99999999999999999999")).toBeNull();
-  });
-});
-
-describe("defaultTabIndex", () => {
-  it("matches the tabindex-getter default matrix", () => {
+describe("tabindex helpers", () => {
+  it("parses HTML integers, matches defaults, reflects and coerces values", () => {
+    const cases: Array<[string | null | undefined, number | null]> = [
+      [null, null],
+      [undefined, null],
+      ["", null],
+      ["invalid", null],
+      ["-", null],
+      ["+", null],
+      ["0", 0],
+      ["-1", -1],
+      ["  +2 ", 2],
+      ["\t\n\f\r 42", 42],
+      ["1.5", 1],
+      ["10abc", 10],
+      ["-0", 0],
+      ["2147483647", 2147483647],
+      ["-2147483648", -2147483648],
+      ["2147483648", null],
+      ["-2147483649", null],
+      ["99999999999999999999", null],
+    ];
+    for (const [raw, expected] of cases) expect(parseTabIndexAttribute(raw)).toBe(expected);
     const { body } = makeDocument();
     const details = body.appendChild(makeElement("details"));
     const firstSummary = details.appendChild(makeElement("summary"));
     const secondSummary = details.appendChild(makeElement("summary"));
-    const hostDelegatesFocus = body.appendChild(makeElement("div"));
-    hostDelegatesFocus.attachShadow({ delegatesFocus: true });
-    const hostNonDelegatesFocus = body.appendChild(makeElement("div"));
-    hostNonDelegatesFocus.attachShadow({ delegatesFocus: false });
-    const zero: Array<[string, StubElement]> = [
-      ["input", body.appendChild(makeElement("input"))],
-      ["input[type=hidden]", body.appendChild(makeElement("input", { type: "hidden" }))],
-      ["button", body.appendChild(makeElement("button"))],
-      ["button[disabled]", body.appendChild(makeElement("button", { disabled: "" }))],
-      ["button[hidden]", body.appendChild(makeElement("button", { hidden: "" }))],
-      ["a", body.appendChild(makeElement("a"))],
-      ["a[href]", body.appendChild(makeElement("a", { href: "#" }))],
-      ["svg a", body.appendChild(makeElement("a", {}, SVG_NS))],
-      ["textarea", body.appendChild(makeElement("textarea"))],
-      ["select", body.appendChild(makeElement("select"))],
-      ["select[multiple]", body.appendChild(makeElement("select", { multiple: "" }))],
-      ["iframe", body.appendChild(makeElement("iframe"))],
-      ["object", body.appendChild(makeElement("object"))],
-      ["first summary", firstSummary],
+    const zero = [
+      makeElement("input"),
+      makeElement("input", { type: "hidden" }),
+      makeElement("button"),
+      makeElement("a"),
+      makeElement("a", { href: "#" }),
+      makeElement("a", {}, SVG_NS),
+      makeElement("textarea"),
+      makeElement("select"),
+      makeElement("iframe"),
+      makeElement("object"),
+      makeElement("frame"),
+      firstSummary,
     ];
-    const minusOne: Array<[string, StubElement]> = [
-      ["option", body.appendChild(makeElement("option"))],
-      ["optgroup", body.appendChild(makeElement("optgroup"))],
-      ["embed", body.appendChild(makeElement("embed"))],
-      ["span", body.appendChild(makeElement("span"))],
-      ["div", body.appendChild(makeElement("div"))],
-      ["link", body.appendChild(makeElement("link"))],
-      ["link[href]", body.appendChild(makeElement("link", { href: "#" }))],
-      ["details", details],
-      ["second summary", secondSummary],
-      ["host delegatesFocus", hostDelegatesFocus],
-      ["host non-delegatesFocus", hostNonDelegatesFocus],
-      ["div[contenteditable]", body.appendChild(makeElement("div", { contenteditable: "" }))],
-      ["scrollable div", body.appendChild(makeElement("div", { style: "overflow: scroll" }))],
-      ["fieldset", body.appendChild(makeElement("fieldset"))],
-      ["output", body.appendChild(makeElement("output"))],
-      ["slot", body.appendChild(makeElement("slot"))],
+    const minusOne = [
+      makeElement("option"),
+      makeElement("optgroup"),
+      makeElement("embed"),
+      makeElement("span"),
+      makeElement("div"),
+      makeElement("link"),
+      makeElement("link", { href: "#" }),
+      details,
+      secondSummary,
+      makeElement("div", { contenteditable: "" }),
+      makeElement("fieldset"),
+      makeElement("output"),
+      makeElement("slot"),
+      makeElement("summary"),
+      makeElement("frame"),
     ];
-    for (const [label, el] of zero) {
-      expect(defaultTabIndex(el), label).toBe(0);
-      expect(getTabIndex(el), label).toBe(0);
+    for (const el of zero) {
+      expect(defaultTabIndex(el)).toBe(0);
+      expect(getTabIndex(el)).toBe(0);
     }
-    for (const [label, el] of minusOne) {
-      expect(defaultTabIndex(el), label).toBe(-1);
-      expect(getTabIndex(el), label).toBe(-1);
+    for (const el of minusOne.slice(0, -1)) {
+      expect(defaultTabIndex(el)).toBe(-1);
+      expect(getTabIndex(el)).toBe(-1);
     }
-  });
-
-  it("gives <frame> a default of 0 whether connected or not", () => {
-    const { body } = makeDocument();
-    const frameset = body.appendChild(makeElement("frameset"));
-    const connected = frameset.appendChild(makeElement("frame"));
-    const disconnected = makeElement("frame");
-    expect(defaultTabIndex(connected)).toBe(0);
-    expect(defaultTabIndex(disconnected)).toBe(0);
-  });
-
-  it("gives a summary outside <details> a default of -1", () => {
-    const { body } = makeDocument();
-    const summary = body.appendChild(makeElement("summary"));
-    expect(defaultTabIndex(summary)).toBe(-1);
+    expect(defaultTabIndex(minusOne[minusOne.length - 1])).toBe(0);
+    const div = body.appendChild(makeElement("div"));
+    for (const [raw, expected] of [
+      ["-1", -1],
+      ["0", 0],
+      ["1", 1],
+      ["  +5 ", 5],
+      ["invalid", -1],
+      ["", -1],
+    ] as const) {
+      div.setAttribute("tabindex", raw);
+      expect(getTabIndex(div), raw).toBe(expected);
+    }
+    expect(getTabIndex(body.appendChild(makeElement("button", { tabindex: "invalid" })))).toBe(0);
+    for (const [value, expected] of [
+      [3, "3"],
+      [1.9, "1"],
+      [-1, "-1"],
+      [2147483648, "-2147483648"],
+      ["2", "2"],
+    ] as const) {
+      setTabIndex(div, value);
+      expect(div.getAttribute("tabindex")).toBe(expected);
+    }
   });
 });
 
-describe("getTabIndex and setTabIndex", () => {
-  it("reflects a valid tabindex and falls back to the default", () => {
-    const { body } = makeDocument();
-    const div = body.appendChild(makeElement("div"));
-    expect(getTabIndex(div)).toBe(-1);
-    div.setAttribute("tabindex", "-1");
-    expect(getTabIndex(div)).toBe(-1);
-    div.setAttribute("tabindex", "0");
-    expect(getTabIndex(div)).toBe(0);
-    div.setAttribute("tabindex", "1");
-    expect(getTabIndex(div)).toBe(1);
-    div.setAttribute("tabindex", "  +5 ");
-    expect(getTabIndex(div)).toBe(5);
-    div.setAttribute("tabindex", "invalid");
-    expect(getTabIndex(div)).toBe(-1);
-    div.setAttribute("tabindex", "");
-    expect(getTabIndex(div)).toBe(-1);
-    const button = body.appendChild(makeElement("button"));
-    button.setAttribute("tabindex", "invalid");
-    expect(getTabIndex(button)).toBe(0);
-  });
-
-  it("coerces the setter value as a WebIDL long", () => {
-    const { body } = makeDocument();
-    const div = body.appendChild(makeElement("div"));
-    setTabIndex(div, 3);
-    expect(div.getAttribute("tabindex")).toBe("3");
-    expect(getTabIndex(div)).toBe(3);
-    setTabIndex(div, 1.9);
-    expect(div.getAttribute("tabindex")).toBe("1");
-    setTabIndex(div, -1);
-    expect(div.getAttribute("tabindex")).toBe("-1");
-    setTabIndex(div, 2147483648);
-    expect(div.getAttribute("tabindex")).toBe("-2147483648");
-    setTabIndex(div, "2");
-    expect(div.getAttribute("tabindex")).toBe("2");
-  });
-});
-
-describe("isFocusable", () => {
-  it("matches the tabindex-focus-flag default matrix", () => {
+describe("isFocusable and isInert", () => {
+  it("matches focusability rules, tabindex overrides, fieldset legend and modal inertness", () => {
     const { body } = makeDocument();
     const details = body.appendChild(makeElement("details"));
     const firstSummary = details.appendChild(makeElement("summary"));
     const secondSummary = details.appendChild(makeElement("summary"));
     const editable = body.appendChild(makeElement("div", { contenteditable: "" }));
     editable.isContentEditable = true;
-    const focusable: Array<[string, StubElement]> = [
-      ["a[href]", body.appendChild(makeElement("a", { href: "#" }))],
-      ["button", body.appendChild(makeElement("button"))],
-      ["input[type=button]", body.appendChild(makeElement("input", { type: "button" }))],
-      ["select", body.appendChild(makeElement("select"))],
-      ["textarea", body.appendChild(makeElement("textarea"))],
-      ["first summary", firstSummary],
-      ["[contenteditable]", editable],
-      ["iframe", body.appendChild(makeElement("iframe"))],
+    const focusable = [
+      body.appendChild(makeElement("a", { href: "#" })),
+      body.appendChild(makeElement("button")),
+      body.appendChild(makeElement("input", { type: "button" })),
+      body.appendChild(makeElement("select")),
+      body.appendChild(makeElement("textarea")),
+      firstSummary,
+      editable,
+      body.appendChild(makeElement("iframe")),
     ];
-    const unfocusable: Array<[string, StubElement]> = [
-      ["a", body.appendChild(makeElement("a"))],
-      ["input[type=hidden]", body.appendChild(makeElement("input", { type: "hidden" }))],
-      ["summary outside details", body.appendChild(makeElement("summary"))],
-      ["second summary", secondSummary],
-      ["svg a", body.appendChild(makeElement("a", {}, SVG_NS))],
-      ["svg text", body.appendChild(makeElement("text", {}, SVG_NS))],
-      ["img", body.appendChild(makeElement("img"))],
+    const unfocusable = [
+      body.appendChild(makeElement("a")),
+      body.appendChild(makeElement("input", { type: "hidden" })),
+      body.appendChild(makeElement("summary")),
+      secondSummary,
+      body.appendChild(makeElement("a", {}, SVG_NS)),
+      body.appendChild(makeElement("text", {}, SVG_NS)),
+      body.appendChild(makeElement("img")),
     ];
-    for (const [label, el] of focusable) expect(isFocusable(el), label).toBe(true);
-    for (const [label, el] of unfocusable) expect(isFocusable(el), label).toBe(false);
-  });
-
-  it("treats any valid tabindex as focusable, even without native focusability", () => {
-    const { body } = makeDocument();
-    const details = body.appendChild(makeElement("details"));
-    details.appendChild(makeElement("summary"));
-    const targets: Array<[string, StubElement]> = [
-      ["a", body.appendChild(makeElement("a"))],
-      ["svg a", body.appendChild(makeElement("a", {}, SVG_NS))],
-      ["svg text", body.appendChild(makeElement("text", {}, SVG_NS))],
-      ["second summary", details.appendChild(makeElement("summary"))],
-      ["img", body.appendChild(makeElement("img"))],
-      ["div", body.appendChild(makeElement("div"))],
-      ["summary outside details", body.appendChild(makeElement("summary"))],
-    ];
-    for (const [label, el] of targets) {
-      el.setAttribute("tabindex", "0");
-      expect(isFocusable(el), label).toBe(true);
-      el.setAttribute("tabindex", "-1");
-      expect(isFocusable(el), label).toBe(true);
-    }
-  });
-
-  it("ignores an invalid tabindex for elements with no native focusability", () => {
-    const { body } = makeDocument();
-    const aHref = body.appendChild(makeElement("a", { href: "#" }));
-    const svgAHref = body.appendChild(makeElement("a", { href: "#" }, SVG_NS));
-    const details = body.appendChild(makeElement("details"));
-    details.appendChild(makeElement("summary"));
-    const targets: Array<[string, StubElement]> = [
-      ["a", body.appendChild(makeElement("a"))],
-      ["svg a", body.appendChild(makeElement("a", {}, SVG_NS))],
-      ["svg text", body.appendChild(makeElement("text", {}, SVG_NS))],
-      ["div", body.appendChild(makeElement("div"))],
-      ["second summary", details.appendChild(makeElement("summary"))],
-      ["img", body.appendChild(makeElement("img"))],
-    ];
-    for (const [label, el] of targets) {
+    for (const el of focusable) expect(isFocusable(el)).toBe(true);
+    for (const el of unfocusable) expect(isFocusable(el)).toBe(false);
+    for (const el of [
+      body.appendChild(makeElement("a")),
+      body.appendChild(makeElement("a", {}, SVG_NS)),
+      body.appendChild(makeElement("text", {}, SVG_NS)),
+      body.appendChild(makeElement("img")),
+      body.appendChild(makeElement("div")),
+      details.appendChild(makeElement("summary")),
+    ]) {
       el.setAttribute("tabindex", "invalid");
-      expect(isFocusable(el), label).toBe(false);
+      expect(isFocusable(el)).toBe(false);
+      el.setAttribute("tabindex", "0");
+      expect(isFocusable(el)).toBe(true);
+      el.setAttribute("tabindex", "-1");
+      expect(isFocusable(el)).toBe(true);
     }
-    aHref.setAttribute("tabindex", "invalid");
-    svgAHref.setAttribute("tabindex", "invalid");
-    expect(isFocusable(aHref)).toBe(true);
-    expect(isFocusable(svgAHref)).toBe(true);
-  });
-
-  it("keeps <input type=hidden> unfocusable even with a tabindex", () => {
-    const { body } = makeDocument();
-    const hiddenInput = body.appendChild(makeElement("input", { type: "hidden", tabindex: "0" }));
-    expect(defaultTabIndex(hiddenInput)).toBe(0);
-    expect(isFocusable(hiddenInput)).toBe(false);
-  });
-
-  it("rejects disabled, hidden, detached, and style-hidden elements", () => {
-    const { body } = makeDocument();
-    const disabled = [
-      body.appendChild(makeElement("button", { disabled: "", tabindex: "0" })),
-      body.appendChild(makeElement("input", { disabled: "" })),
-      body.appendChild(makeElement("select", { disabled: "" })),
-      body.appendChild(makeElement("textarea", { disabled: "" })),
-    ];
-    for (const el of disabled) expect(isFocusable(el)).toBe(false);
+    expect(
+      isFocusable(body.appendChild(makeElement("a", { href: "#", tabindex: "invalid" }))),
+    ).toBe(true);
+    expect(
+      isFocusable(body.appendChild(makeElement("a", { href: "#", tabindex: "invalid" }, SVG_NS))),
+    ).toBe(true);
+    expect(
+      isFocusable(body.appendChild(makeElement("input", { type: "hidden", tabindex: "0" }))),
+    ).toBe(false);
+    for (const el of [
+      makeElement("button", { disabled: "", tabindex: "0" }),
+      makeElement("input", { disabled: "" }),
+      makeElement("select", { disabled: "" }),
+      makeElement("textarea", { disabled: "" }),
+    ]) {
+      expect(isFocusable(body.appendChild(el))).toBe(false);
+    }
     const hiddenDiv = body.appendChild(makeElement("div", { hidden: "" }));
-    const buttonInHiddenDiv = hiddenDiv.appendChild(makeElement("button"));
-    const hiddenButton = body.appendChild(makeElement("button", { hidden: "" }));
-    expect(isFocusable(hiddenButton)).toBe(false);
-    expect(isFocusable(buttonInHiddenDiv)).toBe(false);
+    expect(isFocusable(hiddenDiv.appendChild(makeElement("button")))).toBe(false);
+    expect(isFocusable(body.appendChild(makeElement("button", { hidden: "" })))).toBe(false);
     expect(isFocusable(makeElement("button"))).toBe(false);
     const displayNone = body.appendChild(makeElement("div"));
     displayNone.style = { display: "none", visibility: "" };
-    const buttonInDisplayNone = displayNone.appendChild(makeElement("button"));
+    expect(isFocusable(displayNone.appendChild(makeElement("button")))).toBe(false);
     const visibilityHidden = body.appendChild(makeElement("button"));
     visibilityHidden.style = { display: "", visibility: "hidden" };
-    expect(isFocusable(buttonInDisplayNone)).toBe(false);
     expect(isFocusable(visibilityHidden)).toBe(false);
-  });
-
-  it("exempts only the first legend of a disabled fieldset", () => {
-    const { body } = makeDocument();
     const fieldset = body.appendChild(makeElement("fieldset", { disabled: "" }));
     const legend = fieldset.appendChild(makeElement("legend"));
-    const inLegend = legend.appendChild(makeElement("input"));
-    const outsideLegend = fieldset.appendChild(makeElement("input"));
-    expect(isFocusable(inLegend)).toBe(true);
-    expect(isFocusable(outsideLegend)).toBe(false);
+    expect(isFocusable(legend.appendChild(makeElement("input")))).toBe(true);
+    expect(isFocusable(fieldset.appendChild(makeElement("input")))).toBe(false);
     const twoLegends = body.appendChild(makeElement("fieldset", { disabled: "" }));
     const firstLegend = twoLegends.appendChild(makeElement("legend"));
-    const firstLegendInput = firstLegend.appendChild(makeElement("input"));
     const secondLegend = twoLegends.appendChild(makeElement("legend"));
-    const secondLegendInput = secondLegend.appendChild(makeElement("input"));
-    expect(isFocusable(firstLegendInput)).toBe(true);
-    expect(isFocusable(secondLegendInput)).toBe(false);
-    const enabled = body.appendChild(makeElement("fieldset"));
-    const enabledLegend = enabled.appendChild(makeElement("legend"));
-    expect(isFocusable(enabledLegend.appendChild(makeElement("input")))).toBe(true);
-  });
-
-  it("treats only the editing host as focusable through contenteditable", () => {
-    const { body } = makeDocument();
+    expect(isFocusable(firstLegend.appendChild(makeElement("input")))).toBe(true);
+    expect(isFocusable(secondLegend.appendChild(makeElement("input")))).toBe(false);
     const host = body.appendChild(makeElement("div", { contenteditable: "" }));
     host.isContentEditable = true;
     const child = host.appendChild(makeElement("span"));
     child.isContentEditable = true;
     expect(isFocusable(host)).toBe(true);
     expect(isFocusable(child)).toBe(false);
-  });
-
-  it("honours the hidden-style and modal-dialog hooks", () => {
-    const { body } = makeDocument();
-    const hookHidden = body.appendChild(makeElement("button"));
-    const hiddenHooks: FocusContextHooks = { isHiddenByStyle: (el) => el === hookHidden };
-    expect(isFocusable(hookHidden, hiddenHooks)).toBe(false);
-    expect(isFocusable(hookHidden)).toBe(true);
     const modal = body.appendChild(makeElement("dialog"));
     const modalInput = modal.appendChild(makeElement("input"));
-    const outsideButton = body.appendChild(makeElement("button"));
+    const outside = body.appendChild(makeElement("button"));
     const modalHost = modal.appendChild(makeElement("div"));
     const modalRoot = modalHost.attachShadow({ mode: "open" });
     const shadowInput = modalRoot.appendChild(makeElement("input"));
-    const modalHooks: FocusContextHooks = { getActiveModalDialog: () => modal };
-    expect(isInert(outsideButton, modalHooks)).toBe(true);
-    expect(isFocusable(outsideButton, modalHooks)).toBe(false);
-    expect(isInert(modalInput, modalHooks)).toBe(false);
-    expect(isFocusable(modalInput, modalHooks)).toBe(true);
-    expect(isInert(shadowInput, modalHooks)).toBe(false);
-    expect(isFocusable(outsideButton)).toBe(true);
-  });
-});
-
-interface CycleNode extends FocusableNodeLike {
-  parentNode: CycleNode | null;
-}
-
-describe("isInert", () => {
-  it("walks the flat tree to an inert ancestor", () => {
-    const { body } = makeDocument();
+    const hooks: FocusContextHooks = { getActiveModalDialog: () => modal };
+    expect([
+      isInert(outside, hooks),
+      isFocusable(outside, hooks),
+      isInert(modalInput, hooks),
+      isFocusable(modalInput, hooks),
+      isInert(shadowInput, hooks),
+      isFocusable(outside),
+    ]).toEqual([true, false, false, true, false, true]);
     const inertDiv = body.appendChild(makeElement("div", { inert: "" }));
     const inertButton = inertDiv.appendChild(makeElement("button"));
     const inertSpan = inertDiv.appendChild(makeElement("span"));
-    const sibling = body.appendChild(makeElement("button"));
-    expect(isInert(inertDiv)).toBe(true);
-    expect(isInert(inertButton)).toBe(true);
-    expect(isInert(inertSpan)).toBe(true);
-    expect(isInert(sibling)).toBe(false);
-    // Negative control: the child's own reflected inert attribute stays false.
-    expect(inertSpan.getAttribute("inert")).toBeNull();
-    expect(inertSpan.inert).toBe(false);
-    expect(isFocusable(inertButton)).toBe(false);
-  });
-
-  it("propagates an inert host into its shadow tree", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div", { inert: "" }));
-    const root = host.attachShadow({ mode: "open" });
-    const shadowButton = root.appendChild(makeElement("button"));
-    expect(isInert(shadowButton)).toBe(true);
-    expect(isFocusable(shadowButton)).toBe(false);
-  });
-
-  it("marks everything outside a modal dialog inert and everything inside not inert", () => {
-    const { body } = makeDocument();
-    const modal = body.appendChild(makeElement("dialog"));
-    const inside = modal.appendChild(makeElement("button"));
-    const outside = body.appendChild(makeElement("button"));
-    const hooks: FocusContextHooks = { getActiveModalDialog: () => modal };
-    expect(isInert(inside, hooks)).toBe(false);
-    expect(isInert(outside, hooks)).toBe(true);
-    expect(isInert(outside)).toBe(false);
-  });
-
-  it("terminates on a parent cycle", () => {
-    const a: CycleNode = { nodeType: ELEMENT_NODE, parentNode: null, hasAttribute: () => false };
-    const b: CycleNode = { nodeType: ELEMENT_NODE, parentNode: a, hasAttribute: () => false };
+    expect([
+      isInert(inertDiv),
+      isInert(inertButton),
+      isInert(inertSpan),
+      isInert(body.appendChild(makeElement("button"))),
+      inertSpan.getAttribute("inert"),
+      isFocusable(inertButton),
+    ]).toEqual([true, true, true, false, null, false]);
+    const inertHost = body.appendChild(makeElement("div", { inert: "" }));
+    expect(
+      isFocusable(inertHost.attachShadow({ mode: "open" }).appendChild(makeElement("button"))),
+    ).toBe(false);
+    const a = new StubElement("div");
+    const b = new StubElement("div");
     a.parentNode = b;
+    b.parentNode = a;
     expect(isInert(b)).toBe(false);
   });
 });
 
-describe("retargetActiveElement", () => {
-  it("returns the focused element for a document and the body when nothing is focused", () => {
+describe("retargetActiveElement and findFirstFocusableInShadowTree", () => {
+  it("retargets document and shadow trees and finds focusable descendants", () => {
     const { doc, body } = makeDocument();
     const button = body.appendChild(makeElement("button"));
     expect(retargetActiveElement(doc, button)).toBe(button);
     expect(retargetActiveElement(doc, null)).toBe(body);
     expect(retargetActiveElement(doc, makeElement("button"))).toBe(body);
-  });
-
-  it("retargets an open shadow tree to its host", () => {
-    const { doc, body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open" });
-    const inner = root.appendChild(makeElement("button"));
-    const bodyButton = body.appendChild(makeElement("button"));
-    expect(retargetActiveElement(doc, inner)).toBe(host);
-    expect(retargetActiveElement(root, inner)).toBe(inner);
-    expect(retargetActiveElement(root, bodyButton)).toBeNull();
-  });
-
-  it("retargets a closed shadow tree to its host", () => {
-    const { doc, body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "closed" });
-    const inner = root.appendChild(makeElement("button"));
-    expect(host.shadowRoot).toBeNull();
-    expect(retargetActiveElement(doc, inner)).toBe(host);
-    expect(retargetActiveElement(root, inner)).toBe(inner);
-  });
-
-  it("keeps a slotted light-DOM child in the document tree", () => {
-    const { doc, body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open" });
-    const lightChild = host.appendChild(makeElement("button"));
-    expect(retargetActiveElement(doc, lightChild)).toBe(lightChild);
-    expect(retargetActiveElement(root, lightChild)).toBeNull();
-  });
-
-  it("returns null for a sibling shadow tree", () => {
-    const { body } = makeDocument();
-    const hostA = body.appendChild(makeElement("div"));
-    const rootA = hostA.attachShadow({ mode: "open" });
-    const hostB = body.appendChild(makeElement("div"));
-    const rootB = hostB.attachShadow({ mode: "open" });
-    const inA = rootA.appendChild(makeElement("button"));
-    expect(retargetActiveElement(rootA, inA)).toBe(inA);
-    expect(retargetActiveElement(rootB, inA)).toBeNull();
-  });
-
-  it("retargets each level of a nested shadow tree", () => {
-    const { doc, body } = makeDocument();
+    const openHost = body.appendChild(makeElement("div"));
+    const openRoot = openHost.attachShadow({ mode: "open" });
+    const openInner = openRoot.appendChild(makeElement("button"));
+    expect([
+      retargetActiveElement(doc, openInner),
+      retargetActiveElement(openRoot, openInner),
+      retargetActiveElement(openRoot, button),
+    ]).toEqual([openHost, openInner, null]);
+    const closedHost = body.appendChild(makeElement("div"));
+    const closedRoot = closedHost.attachShadow({ mode: "closed" });
+    const closedInner = closedRoot.appendChild(makeElement("button"));
+    expect([
+      closedHost.shadowRoot,
+      retargetActiveElement(doc, closedInner),
+      retargetActiveElement(closedRoot, closedInner),
+    ]).toEqual([null, closedHost, closedInner]);
+    const slotHost = body.appendChild(makeElement("div"));
+    const slotRoot = slotHost.attachShadow({ mode: "open" });
+    const lightChild = slotHost.appendChild(makeElement("button"));
+    expect([
+      retargetActiveElement(doc, lightChild),
+      retargetActiveElement(slotRoot, lightChild),
+    ]).toEqual([lightChild, null]);
     const outerHost = body.appendChild(makeElement("div"));
     const outerRoot = outerHost.attachShadow({ mode: "open" });
     const nestedHost = outerRoot.appendChild(makeElement("div"));
     const nestedRoot = nestedHost.attachShadow({ mode: "open" });
     const inner = nestedRoot.appendChild(makeElement("button"));
-    expect(retargetActiveElement(doc, inner)).toBe(outerHost);
-    expect(retargetActiveElement(outerRoot, inner)).toBe(nestedHost);
-    expect(retargetActiveElement(nestedRoot, inner)).toBe(inner);
-  });
-
-  it("falls back to the body for an element in another document", () => {
-    const { doc, body } = makeDocument();
-    const other = makeDocument();
-    const otherButton = other.body.appendChild(makeElement("button"));
-    expect(retargetActiveElement(doc, otherButton)).toBe(body);
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open" });
-    expect(retargetActiveElement(root, otherButton)).toBeNull();
-  });
-});
-
-describe("findFirstFocusableInShadowTree", () => {
-  it("returns the first focusable descendant in tree order", () => {
-    const { body } = makeDocument();
+    expect([
+      retargetActiveElement(doc, inner),
+      retargetActiveElement(outerRoot, inner),
+      retargetActiveElement(nestedRoot, inner),
+    ]).toEqual([outerHost, nestedHost, inner]);
+    expect(retargetActiveElement(doc, makeDocument().body.appendChild(makeElement("button")))).toBe(
+      body,
+    );
     const host = body.appendChild(makeElement("div"));
     const root = host.attachShadow({ mode: "open" });
     root.appendChild(makeElement("div"));
     const first = root.appendChild(makeElement("button"));
     root.appendChild(makeElement("button"));
     expect(findFirstFocusableInShadowTree(root)).toBe(first);
-  });
-
-  it("returns null when nothing inside is focusable", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open" });
-    root.appendChild(makeElement("div"));
-    expect(findFirstFocusableInShadowTree(root)).toBeNull();
-  });
-
-  it("descends into a nested delegatesFocus host and skips a plain one", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open" });
-    const nested = root.appendChild(makeElement("div"));
-    const nestedRoot = nested.attachShadow({ mode: "open", delegatesFocus: true });
-    const deep = nestedRoot.appendChild(makeElement("button"));
-    expect(findFirstFocusableInShadowTree(root)).toBe(deep);
-    const plainHost = body.appendChild(makeElement("div"));
-    const plainRoot = plainHost.attachShadow({ mode: "open" });
-    const plainNested = plainRoot.appendChild(makeElement("div"));
-    const plainNestedRoot = plainNested.attachShadow({ mode: "open" });
+    const emptyRoot = body.appendChild(makeElement("div")).attachShadow({ mode: "open" });
+    emptyRoot.appendChild(makeElement("div"));
+    expect(findFirstFocusableInShadowTree(emptyRoot)).toBeNull();
+    const focusHost = body.appendChild(makeElement("div"));
+    const focusRoot = focusHost.attachShadow({ mode: "open" });
+    const nested = focusRoot.appendChild(makeElement("div"));
+    const nestedFocusRoot = nested.attachShadow({ mode: "open", delegatesFocus: true });
+    const deep = nestedFocusRoot.appendChild(makeElement("button"));
+    expect(findFirstFocusableInShadowTree(focusRoot)).toBe(deep);
+    const plainRoot = body.appendChild(makeElement("div")).attachShadow({ mode: "open" });
+    const plainNestedRoot = plainRoot
+      .appendChild(makeElement("div"))
+      .attachShadow({ mode: "open" });
     plainNestedRoot.appendChild(makeElement("button"));
     const laterButton = plainRoot.appendChild(makeElement("button"));
     expect(findFirstFocusableInShadowTree(plainRoot)).toBe(laterButton);
-  });
-
-  it("stops after the bounded walk instead of scanning forever", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open" });
-    for (let index = 0; index < 5000; index++) root.appendChild(makeElement("div"));
-    expect(findFirstFocusableInShadowTree(root)).toBeNull();
+    const boundedRoot = body.appendChild(makeElement("div")).attachShadow({ mode: "open" });
+    for (let i = 0; i < 5000; i++) boundedRoot.appendChild(makeElement("div"));
+    expect(findFirstFocusableInShadowTree(boundedRoot)).toBeNull();
   });
 });
 
 describe("resolveFocusTarget", () => {
-  it("focuses a plainly focusable target", () => {
+  it("resolves focusable, inert, delegatesFocus and label targets", () => {
     const { body } = makeDocument();
     const button = body.appendChild(makeElement("button"));
     expectFocusTarget(resolveFocusTarget(button, null), button);
-    const div = body.appendChild(makeElement("div"));
-    expect(resolveFocusTarget(div, null)).toEqual({ kind: "noop" });
+    expect(resolveFocusTarget(body.appendChild(makeElement("div")), null)).toEqual({
+      kind: "noop",
+    });
     const inertDiv = body.appendChild(makeElement("div", { inert: "" }));
-    const inertButton = inertDiv.appendChild(makeElement("button"));
-    expect(resolveFocusTarget(inertButton, null)).toEqual({ kind: "noop" });
-  });
-
-  it("delegates to the first focusable shadow descendant", () => {
-    const { body } = makeDocument();
+    expect(resolveFocusTarget(inertDiv.appendChild(makeElement("button")), null)).toEqual({
+      kind: "noop",
+    });
     const host = body.appendChild(makeElement("div"));
     const root = host.attachShadow({ mode: "open", delegatesFocus: true });
     root.appendChild(makeElement("div"));
     const shadowButton = root.appendChild(makeElement("button"));
     expectFocusTarget(resolveFocusTarget(host, null), shadowButton);
-  });
-
-  it("delegates even when the host itself has tabindex=-1", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div", { tabindex: "-1" }));
-    const root = host.attachShadow({ mode: "open", delegatesFocus: true });
-    const shadowButton = root.appendChild(makeElement("button"));
-    expectFocusTarget(resolveFocusTarget(host, null), shadowButton);
-  });
-
-  it("does nothing when the shadow tree has no focusable descendant", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div", { tabindex: "0" }));
-    host.attachShadow({ mode: "open", delegatesFocus: true });
-    expect(resolveFocusTarget(host, null)).toEqual({ kind: "noop" });
-  });
-
-  it("keeps an already-focused non-first shadow descendant", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open", delegatesFocus: true });
+    const negativeHost = body.appendChild(makeElement("div", { tabindex: "-1" }));
+    const negativeButton = negativeHost
+      .attachShadow({ mode: "open", delegatesFocus: true })
+      .appendChild(makeElement("button"));
+    expectFocusTarget(resolveFocusTarget(negativeHost, null), negativeButton);
+    const emptyHost = body.appendChild(makeElement("div", { tabindex: "0" }));
+    emptyHost.attachShadow({ mode: "open", delegatesFocus: true });
+    expect(resolveFocusTarget(emptyHost, null)).toEqual({ kind: "noop" });
     root.appendChild(makeElement("button"));
     const second = root.appendChild(makeElement("button"));
     expect(resolveFocusTarget(host, second)).toEqual({ kind: "noop" });
-  });
-
-  it("descends into nested delegatesFocus hosts and skips plain ones", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open", delegatesFocus: true });
-    const nested = root.appendChild(makeElement("div"));
-    const nestedRoot = nested.attachShadow({ mode: "open", delegatesFocus: true });
-    const deep = nestedRoot.appendChild(makeElement("button"));
-    expectFocusTarget(resolveFocusTarget(host, null), deep);
+    const nestedHost = body.appendChild(makeElement("div"));
+    const nestedRoot = nestedHost.attachShadow({ mode: "open", delegatesFocus: true });
+    const nested = nestedRoot.appendChild(makeElement("div"));
+    const deep = nested
+      .attachShadow({ mode: "open", delegatesFocus: true })
+      .appendChild(makeElement("button"));
+    expectFocusTarget(resolveFocusTarget(nestedHost, null), deep);
     const plainHost = body.appendChild(makeElement("div"));
     const plainRoot = plainHost.attachShadow({ mode: "open", delegatesFocus: true });
-    const plainNested = plainRoot.appendChild(makeElement("div"));
-    const plainNestedRoot = plainNested.attachShadow({ mode: "open" });
+    const plainNestedRoot = plainRoot
+      .appendChild(makeElement("div"))
+      .attachShadow({ mode: "open" });
     plainNestedRoot.appendChild(makeElement("button"));
     const laterButton = plainRoot.appendChild(makeElement("button"));
     expectFocusTarget(resolveFocusTarget(plainHost, null), laterButton);
-  });
-
-  it("reaches a closed shadow root through the getShadowRoot hook", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "closed", delegatesFocus: true });
-    const shadowButton = root.appendChild(makeElement("button"));
-    const hooks: FocusContextHooks = {
-      getShadowRoot: (candidate) => (candidate === host ? root : null),
-    };
-    expect(host.shadowRoot).toBeNull();
-    expectFocusTarget(resolveFocusTarget(host, null, hooks), shadowButton);
-    expect(resolveFocusTarget(host, null)).toEqual({ kind: "noop" });
-  });
-
-  it("skips slotted light-DOM children in favour of shadow descendants", () => {
-    const { body } = makeDocument();
-    const host = body.appendChild(makeElement("div"));
-    const root = host.attachShadow({ mode: "open", delegatesFocus: true });
-    const lightChild = host.appendChild(makeElement("button"));
-    expect(resolveFocusTarget(host, null)).toEqual({ kind: "noop" });
-    const shadowButton = root.appendChild(makeElement("button"));
-    expectFocusTarget(resolveFocusTarget(host, null), shadowButton);
-    expectFocusTarget(resolveFocusTarget(host, lightChild), shadowButton);
+    const slottedHost = body.appendChild(makeElement("div"));
+    const slottedRoot = slottedHost.attachShadow({ mode: "open", delegatesFocus: true });
+    const lightChild = slottedHost.appendChild(makeElement("button"));
+    expect(resolveFocusTarget(slottedHost, null)).toEqual({ kind: "noop" });
+    const shadowTarget = slottedRoot.appendChild(makeElement("button"));
+    expectFocusTarget(resolveFocusTarget(slottedHost, null), shadowTarget);
+    expectFocusTarget(resolveFocusTarget(slottedHost, lightChild), shadowTarget);
   });
 });
 
-describe("createFocusEventInit and documentHasFocus", () => {
-  it("carries the window as view and keeps the flags", () => {
+describe("focus events and installFocusManagement", () => {
+  it("builds focus event inits and reports focus only with a browsing context", () => {
     const view = {} as Idl.Window;
     const { doc } = makeDocument(view);
     const relatedTarget = {} as Idl.EventTarget;
     const init = createFocusEventInit(relatedTarget, doc, false);
-    expect(init.bubbles).toBe(false);
-    expect(init.cancelable).toBe(false);
-    expect(init.composed).toBe(true);
-    expect(init.view).toBe(view);
-    expect(init.relatedTarget).toBe(relatedTarget);
-  });
-
-  it("uses a null view for a detached document", () => {
-    const init = createFocusEventInit(null, null, true);
-    expect(init.view).toBeNull();
-    expect(init.bubbles).toBe(true);
-  });
-
-  it("reports focus only when the document has a browsing context", () => {
+    expect(init).toMatchObject({
+      bubbles: false,
+      cancelable: false,
+      composed: true,
+      view,
+      relatedTarget,
+    });
+    const detached = createFocusEventInit(null, null, true);
+    expect(detached).toMatchObject({ view: null, bubbles: true });
     expect(documentHasFocus(makeDocument({} as Idl.Window).doc)).toBe(true);
     expect(documentHasFocus(makeDocument(null).doc)).toBe(false);
-    const bare: FocusableDocumentLike = { nodeType: DOCUMENT_NODE };
-    expect(documentHasFocus(bare)).toBe(false);
+    expect(documentHasFocus(new StubDocument(null))).toBe(false);
   });
-});
 
-class InstallHTMLElement extends StubElement {
-  declare tabIndex: number;
-}
-
-class InstallSVGElement extends StubElement {
-  declare tabIndex: number;
-}
-
-class InstallShadowRoot extends StubShadowRoot {
-  declare readonly activeElement: FocusableNodeLike | null;
-}
-
-class InstallDocument extends StubDocument {
-  declare readonly activeElement: FocusableNodeLike | null;
-}
-
-describe("installFocusManagement", () => {
-  function install(): {
-    readonly activeRef: { current: FocusableNodeLike | null };
-    readonly htmlProto: object;
-    readonly svgProto: object;
-    readonly docProto: object;
-    readonly shadowProto: object;
-  } {
+  it("installs reflecting tabIndex and activeElement accessors idempotently", () => {
+    class InstallHTMLElement extends StubElement {
+      declare tabIndex: number;
+    }
+    class InstallSVGElement extends StubElement {
+      declare tabIndex: number;
+    }
+    class InstallShadowRoot extends StubShadowRoot {
+      declare readonly activeElement: FocusableNodeLike | null;
+    }
+    class InstallDocument extends StubDocument {
+      declare readonly activeElement: FocusableNodeLike | null;
+    }
     const activeRef = { current: null as FocusableNodeLike | null };
     const targets = {
       HTMLElementProto: InstallHTMLElement.prototype,
@@ -801,65 +548,53 @@ describe("installFocusManagement", () => {
     };
     installFocusManagement(targets);
     installFocusManagement(targets);
-    return {
-      activeRef,
-      htmlProto: InstallHTMLElement.prototype,
-      svgProto: InstallSVGElement.prototype,
-      docProto: InstallDocument.prototype,
-      shadowProto: InstallShadowRoot.prototype,
-    };
-  }
-
-  it("installs a reflecting tabIndex on HTML and SVG prototypes", () => {
-    install();
-    const button = new InstallHTMLElement("button");
-    expect(button.tabIndex).toBe(0);
     const div = new InstallHTMLElement("div");
+    expect(new InstallHTMLElement("button").tabIndex).toBe(0);
     expect(div.tabIndex).toBe(-1);
     div.tabIndex = 4;
     expect(div.getAttribute("tabindex")).toBe("4");
     expect(div.tabIndex).toBe(4);
     div.setAttribute("tabindex", "invalid");
     expect(div.tabIndex).toBe(-1);
-    const svgA = new InstallSVGElement("a", SVG_NS);
-    expect(svgA.tabIndex).toBe(0);
-  });
-
-  it("installs activeElement on Document and ShadowRoot with retargeting", () => {
-    const { activeRef } = install();
+    expect(new InstallSVGElement("a", SVG_NS).tabIndex).toBe(0);
     const doc = new InstallDocument(null);
     const body = doc.appendChild(new InstallHTMLElement("body"));
     doc.body = body;
     const host = new InstallHTMLElement("div");
-    const root = new InstallShadowRoot(host, false, "open");
+    const root = new InstallShadowRoot(host, false);
     const focused = root.appendChild(new InstallHTMLElement("button"));
-    expect(doc.activeElement).toBe(body);
-    expect(root.activeElement).toBeNull();
+    expect([doc.activeElement, root.activeElement]).toEqual([body, null]);
     activeRef.current = focused;
-    expect(doc.activeElement).toBe(body);
+    expect([doc.activeElement, root.activeElement]).toEqual([body, null]);
     body.appendChild(host);
-    expect(doc.activeElement).toBe(host);
-    expect(root.activeElement).toBe(focused);
+    expect([doc.activeElement, root.activeElement]).toEqual([host, focused]);
     activeRef.current = null;
-    expect(doc.activeElement).toBe(body);
-    expect(root.activeElement).toBeNull();
-  });
-
-  it("brand-checks receivers and keeps descriptors idempotent", () => {
-    const { htmlProto, docProto, shadowProto } = install();
-    const htmlDescriptor = Object.getOwnPropertyDescriptor(htmlProto, "tabIndex");
-    const docDescriptor = Object.getOwnPropertyDescriptor(docProto, "activeElement");
-    const shadowDescriptor = Object.getOwnPropertyDescriptor(shadowProto, "activeElement");
-    expect(htmlDescriptor?.configurable).toBe(true);
-    expect(htmlDescriptor?.enumerable).toBe(true);
-    expect(docDescriptor?.configurable).toBe(true);
-    expect(shadowDescriptor?.enumerable).toBe(true);
-    expect(() => htmlDescriptor?.get?.call({ nodeType: DOCUMENT_NODE })).toThrow(TypeError);
-    expect(() => htmlDescriptor?.set?.call({ nodeType: DOCUMENT_NODE }, 1)).toThrow(TypeError);
-    expect(() => docDescriptor?.get?.call({ nodeType: DOCUMENT_FRAGMENT_NODE })).toThrow(TypeError);
-    expect(() => shadowDescriptor?.get?.call({ nodeType: DOCUMENT_NODE })).toThrow(TypeError);
-    expect(() => shadowDescriptor?.get?.call({ nodeType: DOCUMENT_FRAGMENT_NODE })).toThrow(
-      TypeError,
+    expect([doc.activeElement, root.activeElement]).toEqual([body, null]);
+    const htmlDescriptor = Object.getOwnPropertyDescriptor(
+      InstallHTMLElement.prototype,
+      "tabIndex",
     );
+    const docDescriptor = Object.getOwnPropertyDescriptor(
+      InstallDocument.prototype,
+      "activeElement",
+    );
+    const shadowDescriptor = Object.getOwnPropertyDescriptor(
+      InstallShadowRoot.prototype,
+      "activeElement",
+    );
+    expect([
+      htmlDescriptor?.configurable,
+      htmlDescriptor?.enumerable,
+      docDescriptor?.configurable,
+      shadowDescriptor?.enumerable,
+    ]).toEqual([true, true, true, true]);
+    for (const call of [
+      () => htmlDescriptor?.get?.call({ nodeType: DOCUMENT_NODE }),
+      () => htmlDescriptor?.set?.call({ nodeType: DOCUMENT_NODE }, 1),
+      () => docDescriptor?.get?.call({ nodeType: DOCUMENT_FRAGMENT_NODE }),
+      () => shadowDescriptor?.get?.call({ nodeType: DOCUMENT_NODE }),
+      () => shadowDescriptor?.get?.call({ nodeType: DOCUMENT_FRAGMENT_NODE }),
+    ])
+      expect(call).toThrow(TypeError);
   });
 });

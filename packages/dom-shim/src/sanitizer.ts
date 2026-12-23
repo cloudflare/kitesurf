@@ -17,12 +17,11 @@ import {
   SVG_NS,
   TEXT_NODE,
 } from "./constants.js";
+import type { DetachedDocument } from "./document.js";
+import type { Element } from "./element/element.js";
+import { ALL_EVENT_HANDLERS } from "./event-handler-names.js";
 import type * as Idl from "./idl/types.generated.js";
-import {
-  EXTRA_EVENT_HANDLERS,
-  GLOBAL_EVENT_HANDLERS,
-  WINDOW_EVENT_HANDLERS,
-} from "./event-handler-names.js";
+import type { NodeBase } from "./node-base.js";
 import { asciiLowercase } from "./util/strings.js";
 import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 
@@ -31,354 +30,186 @@ const MAX_SANITIZE_NODES = 1_000_000;
 /** The streaming buffer bound, in UTF-8 bytes, for one `stream*HTML` insertion. */
 export const MAX_STREAM_HTML_BYTES = 16 * 1024 * 1024;
 
-// Duck-typed node surface: the shim's wrappers and the test fixture both satisfy it structurally.
-// Every member is optional; the entry points brand-check `nodeType` before touching the rest.
+// --- Names, keys, and the built-in lists ------------------------------------
 
-export interface SanitizerAttributeLike {
-  readonly name?: string;
-  readonly localName?: string;
-  readonly namespaceURI?: string | null;
-  readonly value?: string;
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+interface Name {
+  readonly namespace: string | null;
+  readonly name: string;
 }
 
-export interface SanitizerNodeLike {
-  readonly nodeType: number;
-  readonly localName?: string | null;
-  readonly namespaceURI?: string | null;
-  readonly nodeName?: string | null;
-  readonly target?: string | null;
-  readonly childNodes?: ArrayLike<SanitizerNodeLike> | null;
-  readonly parentNode?: SanitizerNodeLike | null;
-  readonly nextSibling?: SanitizerNodeLike | null;
-  readonly content?: SanitizerNodeLike | null;
-  readonly attributes?: ArrayLike<SanitizerAttributeLike> | null;
-  getAttributeNames?(): string[];
-  getAttribute?(name: string): string | null;
-  removeAttribute?(name: string): void;
-  remove?(): void;
-  removeChild?(node: SanitizerNodeLike): unknown;
-  insertBefore?(node: SanitizerNodeLike, child: SanitizerNodeLike | null): unknown;
-  replaceChildren?(...nodes: unknown[]): void;
-  append?(...nodes: unknown[]): void;
-  prepend?(...nodes: unknown[]): void;
+/** An element entry with its per-element attribute allowlist and blocklist. */
+interface ElementEntry extends Name {
+  attributes: Map<string, Name> | null;
+  removeAttributes: Map<string, Name> | null;
 }
 
-// --- Names, limits, and the baseline-unsafe set -----------------------------
+/** The element-level values every attribute check on one element shares. */
+interface AttributeContext {
+  readonly state: ConfigState;
+  readonly safe: boolean;
+  readonly elementNamespace: string;
+  readonly elementKey: string;
+  readonly rule: ElementEntry | undefined;
+}
+
+/** `createProcessingInstruction` stamps the target on the wrapper. */
+interface ProcessingInstructionNode extends NodeBase {
+  readonly target: string;
+}
 
 function nodeKey(namespace: string | null, localName: string): string {
   return `${namespace ?? ""}\u0000${localName}`;
 }
 
-const XLINK_NS = "http://www.w3.org/1999/xlink";
-
-// Canonical ordering for `get()`: a null namespace sorts first, then namespaces and names compare
-// by code unit. https://html.spec.whatwg.org/#compare-sanitizer-items
-function compareNamespaceName(
-  a: { readonly namespace: string | null; readonly name: string },
-  b: { readonly namespace: string | null; readonly name: string },
-): number {
-  if (a.namespace !== b.namespace) {
-    if (a.namespace === null) return -1;
-    if (b.namespace === null) return 1;
-    return a.namespace < b.namespace ? -1 : 1;
-  }
-  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+function nameKey(entry: Name): string {
+  return nodeKey(entry.namespace, entry.name);
 }
 
-function compareTargets(a: string, b: string): number {
+function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-interface SanitizerAttributeName {
-  namespace: string | null;
-  name: string;
-}
-
-interface SanitizerElementEntry {
-  namespace: string | null;
-  name: string;
-  attributes: SanitizerAttributeName[] | null;
-  removeAttributes: SanitizerAttributeName[] | null;
-}
-
-function elementEntry(
-  namespace: string | null,
-  name: string,
-  attributes: readonly string[] | null = null,
-): SanitizerElementEntry {
-  return {
-    namespace,
-    name,
-    attributes:
-      attributes === null
-        ? null
-        : attributes.map((attribute) => ({ namespace: null, name: attribute })),
-    removeAttributes: null,
-  };
+// Canonical ordering for `get()`: a null namespace sorts first, then namespaces and names compare
+// by code unit. https://html.spec.whatwg.org/#compare-sanitizer-items
+function compareNamespaceName(a: Name, b: Name): number {
+  if (a.namespace !== b.namespace) {
+    if (a.namespace === null) return -1;
+    if (b.namespace === null) return 1;
+    return compareStrings(a.namespace, b.namespace);
+  }
+  return compareStrings(a.name, b.name);
 }
 
 // The built-in safe baseline: the HTML elements marked unsafe by HTML, the obsolete `frame`
 // element, and the SVG `script` and `use` elements. MathML has none, so an explicit MathML
 // allowlist keeps `<math><script>`.
 // https://html.spec.whatwg.org/#built-in-safe-baseline-configuration
-const BASELINE_UNSAFE_ELEMENTS: readonly SanitizerElementEntry[] = [
-  elementEntry(HTML_NS, "base"),
-  elementEntry(HTML_NS, "embed"),
-  elementEntry(HTML_NS, "frame"),
-  elementEntry(HTML_NS, "iframe"),
-  elementEntry(HTML_NS, "object"),
-  elementEntry(HTML_NS, "script"),
-  elementEntry(SVG_NS, "script"),
-  elementEntry(SVG_NS, "use"),
-];
+const BASELINE_UNSAFE: readonly Name[] = [
+  [HTML_NS, "base"],
+  [HTML_NS, "embed"],
+  [HTML_NS, "frame"],
+  [HTML_NS, "iframe"],
+  [HTML_NS, "object"],
+  [HTML_NS, "script"],
+  [SVG_NS, "script"],
+  [SVG_NS, "use"],
+].map(([namespace, name]) => ({ namespace, name }));
+const BASELINE_UNSAFE_KEYS: ReadonlySet<string> = new Set(BASELINE_UNSAFE.map(nameKey));
 
-const BASELINE_UNSAFE_KEYS = new Set(
-  BASELINE_UNSAFE_ELEMENTS.map((entry) => nodeKey(entry.namespace, entry.name)),
+// Every event handler content attribute the DOM knows about, from the shim's own handler surface so
+// `removeUnsafe()` cannot drift from it. Safe mode strips exactly these names, as the
+// specification's removeUnsafe() removes the event handler content attributes rather than every
+// `on*` attribute, so a custom configuration that allows an unknown `onfoo` keeps it.
+const EVENT_HANDLER_KEYS: ReadonlySet<string> = new Set(
+  ALL_EVENT_HANDLERS.map((name) => nodeKey(null, name)),
 );
-
-// Every event handler content attribute the DOM knows about, in one deduplicated list so
-// `removeUnsafe()` cannot drift from the shim's own event handler surface.
-const EVENT_HANDLER_ATTRIBUTES: readonly string[] = [
-  ...new Set<string>([...GLOBAL_EVENT_HANDLERS, ...WINDOW_EVENT_HANDLERS, ...EXTRA_EVENT_HANDLERS]),
-].sort();
-
-const EVENT_HANDLER_SET: ReadonlySet<string> = new Set(EVENT_HANDLER_ATTRIBUTES);
 
 // The built-in navigating URL attributes list: element-and-namespace specific pairs whose value is
 // a URL the browser navigates to.
 // https://html.spec.whatwg.org/#built-in-navigating-url-attributes-list
-const NAVIGATING_URL_ATTRIBUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  [nodeKey(HTML_NS, "a"), new Set([nodeKey(null, "href")])],
-  [nodeKey(HTML_NS, "area"), new Set([nodeKey(null, "href")])],
-  [nodeKey(HTML_NS, "button"), new Set([nodeKey(null, "formaction")])],
-  [nodeKey(HTML_NS, "form"), new Set([nodeKey(null, "action")])],
-  [nodeKey(HTML_NS, "input"), new Set([nodeKey(null, "formaction")])],
-  [nodeKey(SVG_NS, "a"), new Set([nodeKey(null, "href"), nodeKey(XLINK_NS, "href")])],
-  [nodeKey(MATHML_NS, "a"), new Set([nodeKey(null, "href")])],
+const NAVIGATING_URL_ATTRIBUTES: ReadonlySet<string> = new Set([
+  nodeKey(nodeKey(HTML_NS, "a"), nodeKey(null, "href")),
+  nodeKey(nodeKey(HTML_NS, "area"), nodeKey(null, "href")),
+  nodeKey(nodeKey(HTML_NS, "button"), nodeKey(null, "formaction")),
+  nodeKey(nodeKey(HTML_NS, "form"), nodeKey(null, "action")),
+  nodeKey(nodeKey(HTML_NS, "input"), nodeKey(null, "formaction")),
+  nodeKey(nodeKey(SVG_NS, "a"), nodeKey(null, "href")),
+  nodeKey(nodeKey(SVG_NS, "a"), nodeKey(XLINK_NS, "href")),
+  nodeKey(nodeKey(MATHML_NS, "a"), nodeKey(null, "href")),
 ]);
 
 // SVG animation elements that can turn `attributeName` into an href for a later frame.
-const ANIMATING_URL_ATTRIBUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  [nodeKey(SVG_NS, "animate"), new Set([nodeKey(null, "attributeName")])],
-  [nodeKey(SVG_NS, "animateTransform"), new Set([nodeKey(null, "attributeName")])],
-  [nodeKey(SVG_NS, "set"), new Set([nodeKey(null, "attributeName")])],
-]);
+const ANIMATING_URL_ATTRIBUTES: ReadonlySet<string> = new Set(
+  ["animate", "animateTransform", "set"].map((name) =>
+    nodeKey(nodeKey(SVG_NS, name), nodeKey(null, "attributeName")),
+  ),
+);
 
 // Reads a URL scheme in linear time. The URL Standard strips leading C0 controls and spaces and
 // removes tab/LF/CR, so `"  JaVaScRiPt:"` and `"java\tscript:"` both reach "javascript". Returns
 // null when no scheme ends before a character a scheme cannot contain.
 function urlScheme(value: string): string | null {
   let index = 0;
-  while (index < value.length) {
-    const code = value.charCodeAt(index);
-    if (code > 0x20) break;
-    index++;
-  }
+  while (index < value.length && value.charCodeAt(index) <= 0x20) index++;
   let scheme = "";
-  while (index < value.length) {
+  for (; index < value.length; index++) {
     const code = value.charCodeAt(index);
-    if (code === 0x09 || code === 0x0a || code === 0x0d) {
-      index++;
-      continue;
-    }
+    if (code === 0x09 || code === 0x0a || code === 0x0d) continue;
     if (code === 0x3a) return scheme.length === 0 ? null : asciiLowercase(scheme);
-    const isLetter = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-    const isDigit = code >= 0x30 && code <= 0x39;
-    const isSchemePunctuation = code === 0x2b || code === 0x2d || code === 0x2e;
-    if (!isLetter && !isDigit && !isSchemePunctuation) return null;
+    const letter = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+    const digit = code >= 0x30 && code <= 0x39;
+    if (!letter && !digit && code !== 0x2b && code !== 0x2d && code !== 0x2e) return null;
     scheme += String.fromCharCode(code);
-    index++;
   }
   return null;
 }
 
-function isEventAttributeName(name: string): boolean {
-  return name.length > 2 && name.charCodeAt(0) === 0x6f && name.charCodeAt(1) === 0x6e;
-}
+// --- Attribute filtering ----------------------------------------------------
 
-/** Counts the UTF-8 bytes of a chunk without materializing the encoding. */
-function utf8Length(text: string): number {
-  let bytes = 0;
-  for (let index = 0; index < text.length; index++) {
-    const code = text.charCodeAt(index);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
-      const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        index++;
-      } else {
-        bytes += 3;
-      }
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
-// --- Attribute records ------------------------------------------------------
-
-interface AttributeRecord {
-  readonly name: string;
+interface AttributeRecord extends Name {
   readonly localName: string;
-  readonly namespace: string | null;
   readonly value: string;
-}
-
-function attributeRecord(attribute: SanitizerAttributeLike): AttributeRecord {
-  const name = typeof attribute.name === "string" ? attribute.name : "";
-  const localName =
-    typeof attribute.localName === "string" && attribute.localName.length > 0
-      ? attribute.localName
-      : name;
-  const namespaceURI = attribute.namespaceURI;
-  return {
-    name,
-    localName,
-    namespace: typeof namespaceURI === "string" && namespaceURI.length > 0 ? namespaceURI : null,
-    value: typeof attribute.value === "string" ? attribute.value : "",
-  };
 }
 
 // Snapshots an element's attributes before filtering removes any: the live NamedNodeMap must not
 // be mutated while it is being read.
-function collectAttributes(element: SanitizerNodeLike): AttributeRecord[] {
+function collectAttributes(element: Element): AttributeRecord[] {
   const records: AttributeRecord[] = [];
   const list = element.attributes;
-  if (list) {
-    const length = list.length;
-    for (let index = 0; index < length; index++) {
-      const attribute = list[index];
-      if (attribute) records.push(attributeRecord(attribute));
-    }
-    if (records.length > 0) return records;
-  }
-  const names = typeof element.getAttributeNames === "function" ? element.getAttributeNames() : [];
-  for (const name of names) {
-    const value =
-      typeof element.getAttribute === "function" ? (element.getAttribute(name) ?? "") : "";
-    records.push({ name, localName: name, namespace: null, value });
+  for (let index = 0; index < list.length; index++) {
+    const attribute = list[index];
+    if (!attribute) continue;
+    records.push({
+      name: attribute.name,
+      localName: attribute.localName || attribute.name,
+      namespace: attribute.namespaceURI || null,
+      value: attribute.value,
+    });
   }
   return records;
 }
 
-function removeAttributeFrom(element: SanitizerNodeLike, attribute: AttributeRecord): void {
-  if (typeof element.removeAttribute === "function") element.removeAttribute(attribute.name);
-}
-
-// --- Compiled configuration: every allow/deny check is one Set or Map lookup ---
-
-interface CompiledElementRule {
-  readonly attributes: Set<string> | null;
-  readonly removeAttributes: Set<string>;
-}
-
-interface CompiledSanitizer {
-  readonly elementRules: Map<string, CompiledElementRule> | null;
-  readonly removeElements: Set<string>;
-  readonly replaceElements: Set<string>;
-  readonly processingInstructions: Set<string>;
-  readonly removeProcessingInstructions: Set<string>;
-  readonly attributes: Set<string> | null;
-  readonly removeAttributes: Set<string>;
-  readonly comments: boolean;
-  readonly dataAttributes: boolean;
-  readonly javascriptURLs: boolean;
-}
-
-function compileElementRule(entry: SanitizerElementEntry): CompiledElementRule {
-  return {
-    attributes:
-      entry.attributes === null
-        ? null
-        : new Set(
-            entry.attributes.map((attribute) => nodeKey(attribute.namespace, attribute.name)),
-          ),
-    removeAttributes: new Set(
-      (entry.removeAttributes ?? []).map((attribute) =>
-        nodeKey(attribute.namespace, attribute.name),
-      ),
-    ),
-  };
-}
-
-function attributeKeySet(entries: SanitizerAttributeName[] | null): Set<string> | null {
-  return entries === null
-    ? null
-    : new Set(entries.map((entry) => nodeKey(entry.namespace, entry.name)));
-}
-
-function elementKeySet(entries: SanitizerElementEntry[] | null): Set<string> {
-  const keys = new Set<string>();
-  for (const entry of entries ?? []) keys.add(nodeKey(entry.namespace, entry.name));
-  return keys;
-}
-
-// --- Attribute filtering ----------------------------------------------------
-
-function isDangerousUrl(
-  elementNamespace: string,
-  elementKey: string,
-  attribute: AttributeRecord,
-  config: CompiledSanitizer,
-): boolean {
+function isDangerousUrl(context: AttributeContext, attribute: AttributeRecord): boolean {
   // An explicitly unsafe configuration keeps `javascript:` URLs, as the API allows.
-  if (config.javascriptURLs) return false;
-  const attributeKey = nodeKey(attribute.namespace, attribute.localName);
+  if (context.state.javascriptURLs) return false;
+  const pair = nodeKey(context.elementKey, nodeKey(attribute.namespace, attribute.localName));
   // An animation attribute that names an href is stripped even without a `javascript:` value.
-  if (ANIMATING_URL_ATTRIBUTES.get(elementKey)?.has(attributeKey)) {
+  if (ANIMATING_URL_ATTRIBUTES.has(pair)) {
     return attribute.value === "href" || attribute.value === "xlink:href";
   }
   if (urlScheme(attribute.value) !== "javascript") return false;
-  if (NAVIGATING_URL_ATTRIBUTES.get(elementKey)?.has(attributeKey)) return true;
+  if (NAVIGATING_URL_ATTRIBUTES.has(pair)) return true;
   // MathML allows `href` (in no namespace or XLink) on any of its elements.
   return (
-    elementNamespace === MATHML_NS &&
+    context.elementNamespace === MATHML_NS &&
     attribute.localName === "href" &&
     (attribute.namespace === null || attribute.namespace === XLINK_NS)
   );
 }
 
-function attributeAllowed(
-  elementNamespace: string,
-  elementKey: string,
-  rule: CompiledElementRule | undefined,
-  attribute: AttributeRecord,
-  config: CompiledSanitizer,
-  safe: boolean,
-): boolean {
-  const namespace = attribute.namespace;
-  const name = attribute.localName;
-  const key = nodeKey(namespace, name);
-
-  // `on*` is the primary script-execution vector in inserted markup, so safe mode strips it even
-  // when a custom configuration lists it. `removeUnsafe()` removes the same names from the config.
-  if (safe && namespace === null && isEventAttributeName(name)) return false;
+function attributeAllowed(context: AttributeContext, attribute: AttributeRecord): boolean {
+  const { localName, namespace } = attribute;
+  const key = nodeKey(namespace, localName);
+  // Safe mode strips the event handler content attributes even when a custom configuration lists
+  // them; `removeUnsafe()` removes the same names from the configuration.
+  if (context.safe && EVENT_HANDLER_KEYS.has(key)) return false;
   // `srcdoc` carries a whole document, scripts included.
-  if (safe && namespace === null && name === "srcdoc") return false;
-
-  if (rule !== undefined && rule.removeAttributes.has(key)) return false;
-
-  const globalList = config.attributes;
-  const elementList = rule === undefined ? null : rule.attributes;
-  if (globalList !== null) {
-    const allowedGlobally = globalList.has(key);
-    const allowedOnElement = elementList !== null && elementList.has(key);
-    if (!allowedGlobally && !allowedOnElement) {
-      // `data-*` is its own namespace in allowlist mode: the flag decides it.
-      const isDataAttribute = namespace === null && name.startsWith("data-");
-      if (!isDataAttribute || config.dataAttributes !== true) return false;
-    }
+  if (context.safe && namespace === null && localName === "srcdoc") return false;
+  if (context.rule?.removeAttributes?.has(key)) return false;
+  const elementList = context.rule?.attributes ?? null;
+  const state = context.state;
+  if (state.attributes !== null) {
+    // `data-*` is its own namespace in allowlist mode: the flag decides it.
+    const listed = state.attributes.has(key) || (elementList?.has(key) ?? false);
+    const dataAttribute = namespace === null && localName.startsWith("data-");
+    if (!listed && !(dataAttribute && state.dataAttributes)) return false;
   } else {
     if (elementList !== null && !elementList.has(key)) return false;
-    if (config.removeAttributes.has(key)) return false;
+    if (state.removeAttributes?.has(key)) return false;
   }
-
-  return !isDangerousUrl(elementNamespace, elementKey, attribute, config);
+  return !isDangerousUrl(context, attribute);
 }
 
 // --- Configuration normalization --------------------------------------------
@@ -404,102 +235,82 @@ function normalizeNamespace(
   throw fail("a namespace must be a string or null");
 }
 
-type DuplicatePolicy = "throw" | "dedupe";
+/** Reads a configuration dictionary entry's required non-empty string field. */
+function readDictionaryEntry(
+  raw: unknown,
+  label: string,
+  field: "name" | "target",
+  fail: ConfigError,
+): { dictionary: object; value: string } {
+  if (typeof raw !== "object" || raw === null) throw fail(`${label} must be a string or an object`);
+  const value: unknown = Reflect.get(raw, field);
+  if (typeof value !== "string" || value.length === 0) throw fail(`${label} needs a ${field}`);
+  return { dictionary: raw, value };
+}
 
-function normalizeAttributeEntry(raw: unknown, fail: ConfigError): SanitizerAttributeName {
+function normalizeAttribute(raw: unknown, fail: ConfigError): Name {
   if (typeof raw === "string") {
     if (raw.length === 0) throw fail("an attribute name must not be empty");
     return { namespace: null, name: raw };
   }
-  if (typeof raw !== "object" || raw === null) {
-    throw fail("an attribute must be a string or an object");
-  }
-  const rawName: unknown = Reflect.get(raw, "name");
-  if (typeof rawName !== "string" || rawName.length === 0) {
-    throw fail("an attribute needs a name");
-  }
-  const namespace = normalizeNamespace(Reflect.get(raw, "namespace"), null, fail);
-  return { namespace, name: rawName };
+  const { dictionary, value: name } = readDictionaryEntry(raw, "an attribute", "name", fail);
+  return { name, namespace: normalizeNamespace(Reflect.get(dictionary, "namespace"), null, fail) };
 }
 
-function attributeListHas(
-  entries: readonly SanitizerAttributeName[],
-  entry: SanitizerAttributeName,
-): boolean {
-  const key = nodeKey(entry.namespace, entry.name);
-  return entries.some((candidate) => nodeKey(candidate.namespace, candidate.name) === key);
+/** Reads a sequence of entries into a map keyed by `keyOf`, throwing or skipping duplicates. */
+function normalizeList<T>(
+  raw: unknown,
+  label: string,
+  fail: ConfigError,
+  duplicates: boolean,
+  normalize: (value: unknown, fail: ConfigError) => T,
+  keyOf: (entry: T) => string,
+): Map<string, T> {
+  if (!Array.isArray(raw)) throw fail(`${label} list must be a sequence`);
+  const entries = new Map<string, T>();
+  for (const value of raw as unknown[]) {
+    const entry = normalize(value, fail);
+    const key = keyOf(entry);
+    if (entries.has(key)) {
+      if (duplicates) throw fail(`${label} list cannot contain duplicates`);
+      continue;
+    }
+    entries.set(key, entry);
+  }
+  return entries;
 }
 
 function normalizeAttributeList(
   raw: unknown,
   fail: ConfigError,
-  duplicates: DuplicatePolicy,
-): SanitizerAttributeName[] {
-  if (!Array.isArray(raw)) throw fail("an attribute list must be a sequence");
-  const entries: SanitizerAttributeName[] = [];
-  for (const value of raw as unknown[]) {
-    const entry = normalizeAttributeEntry(value, fail);
-    if (attributeListHas(entries, entry)) {
-      if (duplicates === "throw") throw fail("an attribute list cannot contain duplicates");
-      continue;
-    }
-    entries.push(entry);
-  }
-  return entries;
+  duplicates = true,
+): Map<string, Name> {
+  return normalizeList(raw, "an attribute", fail, duplicates, normalizeAttribute, nameKey);
 }
 
-function normalizeElementEntry(
-  raw: unknown,
-  fail: ConfigError,
-  duplicates: DuplicatePolicy,
-): SanitizerElementEntry {
+function normalizeElement(raw: unknown, fail: ConfigError, duplicates: boolean): ElementEntry {
   if (typeof raw === "string") {
     if (raw.length === 0) throw fail("an element name must not be empty");
     return { namespace: HTML_NS, name: raw, attributes: null, removeAttributes: null };
   }
-  if (typeof raw !== "object" || raw === null) {
-    throw fail("an element must be a string or an object");
-  }
-  const rawName: unknown = Reflect.get(raw, "name");
-  if (typeof rawName !== "string" || rawName.length === 0) {
-    throw fail("an element needs a name");
-  }
-  const namespace = normalizeNamespace(Reflect.get(raw, "namespace"), HTML_NS, fail);
-  const rawAttributes: unknown = Reflect.get(raw, "attributes");
-  const rawRemoveAttributes: unknown = Reflect.get(raw, "removeAttributes");
+  const { dictionary, value: name } = readDictionaryEntry(raw, "an element", "name", fail);
+  const namespace = normalizeNamespace(Reflect.get(dictionary, "namespace"), HTML_NS, fail);
+  const attributes: unknown = Reflect.get(dictionary, "attributes");
+  const removeAttributes: unknown = Reflect.get(dictionary, "removeAttributes");
+  const list = (value: unknown): Map<string, Name> | null =>
+    value === undefined ? null : normalizeAttributeList(value, fail, duplicates);
   return {
     namespace,
-    name: rawName,
-    attributes:
-      rawAttributes === undefined ? null : normalizeAttributeList(rawAttributes, fail, duplicates),
-    removeAttributes:
-      rawRemoveAttributes === undefined
-        ? null
-        : normalizeAttributeList(rawRemoveAttributes, fail, duplicates),
+    name,
+    attributes: list(attributes),
+    removeAttributes: list(removeAttributes),
   };
 }
 
-function normalizeElementList(
-  raw: unknown,
-  fail: ConfigError,
-  duplicates: DuplicatePolicy,
-): SanitizerElementEntry[] {
-  if (!Array.isArray(raw)) throw fail("an element list must be a sequence");
-  const entries: SanitizerElementEntry[] = [];
-  for (const value of raw as unknown[]) {
-    const entry = normalizeElementEntry(value, fail, duplicates);
-    if (findElementIndex(entries, entry) >= 0) {
-      if (duplicates === "throw") throw fail("an element list cannot contain duplicates");
-      continue;
-    }
-    entries.push(entry);
-  }
-  return entries;
-}
-
-function findElementIndex(entries: SanitizerElementEntry[], entry: SanitizerElementEntry): number {
-  const key = nodeKey(entry.namespace, entry.name);
-  return entries.findIndex((candidate) => nodeKey(candidate.namespace, candidate.name) === key);
+function normalizeElementList(raw: unknown, fail: ConfigError): Map<string, ElementEntry> {
+  const normalize = (value: unknown, failure: ConfigError): ElementEntry =>
+    normalizeElement(value, failure, true);
+  return normalizeList(raw, "an element", fail, true, normalize, nameKey);
 }
 
 function normalizeProcessingInstruction(raw: unknown, fail: ConfigError): string {
@@ -507,252 +318,174 @@ function normalizeProcessingInstruction(raw: unknown, fail: ConfigError): string
     if (raw.length === 0) throw fail("a processing instruction target must not be empty");
     return raw;
   }
-  if (typeof raw !== "object" || raw === null) {
-    throw fail("a processing instruction must be a string or an object");
-  }
-  const target: unknown = Reflect.get(raw, "target");
-  if (typeof target !== "string" || target.length === 0) {
-    throw fail("a processing instruction needs a target");
-  }
-  return target;
+  return readDictionaryEntry(raw, "a processing instruction", "target", fail).value;
 }
 
-function normalizeProcessingInstructionList(
-  raw: unknown,
-  fail: ConfigError,
-  duplicates: DuplicatePolicy,
-): string[] {
-  if (!Array.isArray(raw)) throw fail("a processing instruction list must be a sequence");
-  const targets: string[] = [];
-  for (const value of raw as unknown[]) {
-    const target = normalizeProcessingInstruction(value, fail);
-    if (targets.includes(target)) {
-      if (duplicates === "throw")
-        throw fail("a processing instruction list cannot contain duplicates");
-      continue;
-    }
-    targets.push(target);
-  }
-  return targets;
-}
-
-function readSequence(value: unknown, key: string): unknown[] | null {
+function readSequence(raw: object, key: string): unknown[] | null {
+  const value: unknown = Reflect.get(raw, key);
   if (value === undefined || value === null) return null;
   if (!Array.isArray(value)) throw constructorError(`${key} must be a sequence`);
-  const sequence: unknown[] = value;
-  return sequence;
+  return value;
+}
+
+function assertExclusive(left: unknown[] | null, right: unknown[] | null, label: string): void {
+  if (left !== null && right !== null) {
+    throw constructorError(`${label} cannot both be specified`);
+  }
+}
+
+function booleanOption(value: unknown, fallback: boolean): boolean {
+  return value === undefined ? fallback : Boolean(value);
 }
 
 /**
  * Reads a `SanitizerConfig`. `permissiveDefaults` selects the omitted-boolean defaults: the
  * constructor keeps them true, while safe insertion starts false and then calls `removeUnsafe()`.
  */
-function readConfiguration(raw: object, permissiveDefaults: boolean): SanitizerState {
-  const elements = readSequence(Reflect.get(raw, "elements"), "elements");
-  const removeElements = readSequence(Reflect.get(raw, "removeElements"), "removeElements");
-  const replaceElements = readSequence(
-    Reflect.get(raw, "replaceWithChildrenElements"),
-    "replaceWithChildrenElements",
+function readConfiguration(raw: object, permissiveDefaults: boolean): ConfigState {
+  const elements = readSequence(raw, "elements");
+  const removeElements = readSequence(raw, "removeElements");
+  const replaceElements = readSequence(raw, "replaceWithChildrenElements");
+  const processingInstructions = readSequence(raw, "processingInstructions");
+  const removeProcessingInstructions = readSequence(raw, "removeProcessingInstructions");
+  const attributes = readSequence(raw, "attributes");
+  const removeAttributes = readSequence(raw, "removeAttributes");
+  assertExclusive(elements, removeElements, "elements and removeElements");
+  assertExclusive(attributes, removeAttributes, "attributes and removeAttributes");
+  assertExclusive(
+    processingInstructions,
+    removeProcessingInstructions,
+    "processingInstructions and removeProcessingInstructions",
   );
-  const processingInstructions = readSequence(
-    Reflect.get(raw, "processingInstructions"),
-    "processingInstructions",
-  );
-  const removeProcessingInstructions = readSequence(
-    Reflect.get(raw, "removeProcessingInstructions"),
-    "removeProcessingInstructions",
-  );
-  const attributes = readSequence(Reflect.get(raw, "attributes"), "attributes");
-  const removeAttributes = readSequence(Reflect.get(raw, "removeAttributes"), "removeAttributes");
-
-  if (elements !== null && removeElements !== null) {
-    throw constructorError("elements and removeElements cannot both be specified");
-  }
-  if (attributes !== null && removeAttributes !== null) {
-    throw constructorError("attributes and removeAttributes cannot both be specified");
-  }
-  if (processingInstructions !== null && removeProcessingInstructions !== null) {
-    throw constructorError(
-      "processingInstructions and removeProcessingInstructions cannot both be specified",
-    );
-  }
-
   const rawComments: unknown = Reflect.get(raw, "comments");
   const rawDataAttributes: unknown = Reflect.get(raw, "dataAttributes");
   const rawJavascriptUrls: unknown = Reflect.get(raw, "javascriptURLs");
 
-  const state = new SanitizerState();
-  state.elements =
-    elements === null ? null : normalizeElementList(elements, constructorError, "throw");
-  if (state.elements !== null) canonicalizeElementEntries(state.elements);
+  const state = new ConfigState();
+  state.elements = elements === null ? null : normalizeElementList(elements, constructorError);
+  for (const entry of state.elements?.values() ?? []) {
+    // The canonical form of an allowed element always carries a `removeAttributes` list.
+    if (entry.attributes === null && entry.removeAttributes === null) {
+      entry.removeAttributes = new Map();
+    }
+  }
   state.removeElements =
     removeElements !== null
-      ? normalizeElementList(removeElements, constructorError, "throw")
+      ? normalizeElementList(removeElements, constructorError)
       : elements === null
-        ? []
+        ? new Map()
         : null;
   state.replaceElements =
-    replaceElements === null
-      ? null
-      : normalizeElementList(replaceElements, constructorError, "throw");
-  if (state.replaceElements !== null) assertReplaceableElements(state.replaceElements);
-
-  if (processingInstructions !== null) {
-    state.processingInstructions = normalizeProcessingInstructionList(
-      processingInstructions,
-      constructorError,
-      "throw",
-    );
-  } else if (removeProcessingInstructions !== null) {
-    state.removeProcessingInstructions = normalizeProcessingInstructionList(
-      removeProcessingInstructions,
-      constructorError,
-      "throw",
-    );
-  } else if (permissiveDefaults) {
-    state.removeProcessingInstructions = [];
-  } else {
-    state.processingInstructions = [];
+    replaceElements === null ? null : normalizeElementList(replaceElements, constructorError);
+  for (const entry of state.replaceElements?.values() ?? []) {
+    if (NON_REPLACEABLE_KEYS.has(nameKey(entry))) {
+      throw constructorError(`${entry.name} cannot be replaced with its children`);
+    }
   }
-
+  const instructionList = processingInstructions ?? removeProcessingInstructions;
+  if (instructionList !== null) {
+    const targets = new Set(
+      normalizeList(
+        instructionList,
+        "a processing instruction",
+        constructorError,
+        true,
+        normalizeProcessingInstruction,
+        (target) => target,
+      ).keys(),
+    );
+    if (processingInstructions !== null) state.processingInstructions = targets;
+    else state.removeProcessingInstructions = targets;
+  } else if (permissiveDefaults) state.removeProcessingInstructions = new Set();
+  else state.processingInstructions = new Set();
   state.attributes =
-    attributes === null ? null : normalizeAttributeList(attributes, constructorError, "throw");
+    attributes === null ? null : normalizeAttributeList(attributes, constructorError);
   state.removeAttributes =
     removeAttributes !== null
-      ? normalizeAttributeList(removeAttributes, constructorError, "throw")
+      ? normalizeAttributeList(removeAttributes, constructorError)
       : attributes === null
-        ? []
+        ? new Map()
         : null;
-
   // `dataAttributes` only has meaning in allowlist mode; the canonicalization that adds an empty
   // `removeAttributes` must not silently drop an explicitly specified flag.
   if (state.attributes === null && rawDataAttributes !== undefined) {
     throw constructorError("dataAttributes cannot be combined with removeAttributes");
   }
-
-  state.comments = rawComments === undefined ? permissiveDefaults : Boolean(rawComments);
-  state.dataAttributes =
-    rawDataAttributes === undefined
-      ? state.attributes !== null && permissiveDefaults
-      : Boolean(rawDataAttributes);
-  state.javascriptURLs =
-    rawJavascriptUrls === undefined ? permissiveDefaults : Boolean(rawJavascriptUrls);
-
+  state.comments = booleanOption(rawComments, permissiveDefaults);
+  state.dataAttributes = booleanOption(
+    rawDataAttributes,
+    state.attributes !== null && permissiveDefaults,
+  );
+  state.javascriptURLs = booleanOption(rawJavascriptUrls, permissiveDefaults);
   assertValidConfiguration(state);
   return state;
 }
 
-/** The canonical form of an allowed element always carries a `removeAttributes` list. */
-function canonicalizeElementEntry(entry: SanitizerElementEntry): SanitizerElementEntry {
-  if (entry.attributes === null && entry.removeAttributes === null) entry.removeAttributes = [];
-  return entry;
+function intersects(left: Map<string, Name>, right: Map<string, Name>): boolean {
+  for (const key of left.keys()) if (right.has(key)) return true;
+  return false;
 }
 
-function canonicalizeElementEntries(entries: SanitizerElementEntry[]): void {
-  for (const entry of entries) canonicalizeElementEntry(entry);
+function isDataAttribute(entry: Name): boolean {
+  return entry.namespace === null && entry.name.startsWith("data-");
 }
 
-const NON_REPLACEABLE_ELEMENTS: readonly SanitizerElementEntry[] = [
-  elementEntry(HTML_NS, "html"),
-  elementEntry(SVG_NS, "svg"),
-  elementEntry(MATHML_NS, "math"),
-];
+function hasDataAttribute(entries: Map<string, Name> | null): boolean {
+  for (const entry of entries?.values() ?? []) if (isDataAttribute(entry)) return true;
+  return false;
+}
 
-function assertReplaceableElements(entries: readonly SanitizerElementEntry[]): void {
-  for (const entry of entries) {
-    const key = nodeKey(entry.namespace, entry.name);
-    if (
-      NON_REPLACEABLE_ELEMENTS.some(
-        (candidate) => nodeKey(candidate.namespace, candidate.name) === key,
-      )
-    ) {
-      throw constructorError(`${entry.name} cannot be replaced with its children`);
-    }
+function assertValidConfiguration(state: ConfigState): void {
+  const elements = state.elements;
+  const global = state.attributes;
+  const removed = state.removeAttributes;
+  // The three element lists are pairwise disjoint: an entry in two of them has no defined meaning.
+  const union = new Set([
+    ...(elements?.keys() ?? []),
+    ...(state.removeElements?.keys() ?? []),
+    ...(state.replaceElements?.keys() ?? []),
+  ]);
+  const total =
+    (elements?.size ?? 0) + (state.removeElements?.size ?? 0) + (state.replaceElements?.size ?? 0);
+  if (union.size !== total) {
+    throw constructorError(
+      "elements, removeElements, and replaceWithChildrenElements must be disjoint",
+    );
   }
-}
-
-function isCustomDataAttribute(attribute: SanitizerAttributeName): boolean {
-  return attribute.namespace === null && attribute.name.startsWith("data-");
-}
-
-function intersectsAttributes(
-  left: readonly SanitizerAttributeName[],
-  right: readonly SanitizerAttributeName[],
-): boolean {
-  return left.some((entry) => attributeListHas(right, entry));
-}
-
-function isSubsetOf(
-  subset: readonly SanitizerAttributeName[],
-  superset: readonly SanitizerAttributeName[],
-): boolean {
-  return subset.every((entry) => attributeListHas(superset, entry));
-}
-
-function assertValidConfiguration(state: SanitizerState): void {
-  assertDisjointElements(state);
-  const allowed = state.attributes;
-  if (allowed !== null) {
-    if (state.elements !== null) {
-      for (const entry of state.elements) {
-        if (entry.attributes !== null && intersectsAttributes(allowed, entry.attributes)) {
-          throw constructorError("a global attribute cannot also be allowed on an element");
-        }
-        if (entry.removeAttributes !== null && !isSubsetOf(entry.removeAttributes, allowed)) {
-          throw constructorError(
-            "an element's removeAttributes must be a subset of the global attributes",
-          );
-        }
-        if (
-          state.dataAttributes &&
-          entry.attributes !== null &&
-          entry.attributes.some(isCustomDataAttribute)
-        ) {
-          throw constructorError(
-            "a data attribute cannot be allowed on an element while dataAttributes is true",
-          );
-        }
+  for (const entry of elements?.values() ?? []) {
+    const attributes = entry.attributes;
+    const perElementRemoved = entry.removeAttributes;
+    if (global !== null) {
+      if (attributes !== null && intersects(global, attributes)) {
+        throw constructorError("a global attribute cannot also be allowed on an element");
+      }
+      if (
+        perElementRemoved !== null &&
+        [...perElementRemoved.keys()].some((key) => !global.has(key))
+      ) {
+        throw constructorError(
+          "an element's removeAttributes must be a subset of the global attributes",
+        );
+      }
+      if (state.dataAttributes && hasDataAttribute(attributes)) {
+        throw constructorError(
+          "a data attribute cannot be allowed on an element while dataAttributes is true",
+        );
+      }
+    } else if (removed !== null) {
+      if (attributes !== null && perElementRemoved !== null) {
+        throw constructorError("an element entry cannot have both attributes and removeAttributes");
+      }
+      if (attributes !== null && intersects(removed, attributes)) {
+        throw constructorError("a removed attribute cannot also be allowed on an element");
+      }
+      if (perElementRemoved !== null && intersects(removed, perElementRemoved)) {
+        throw constructorError("a removed attribute cannot also be removed per element");
       }
     }
-    if (state.dataAttributes && allowed.some(isCustomDataAttribute)) {
-      throw constructorError("a data attribute cannot be allowed while dataAttributes is true");
-    }
-    return;
   }
-
-  const removed = state.removeAttributes;
-  if (removed === null || state.elements === null) return;
-  for (const entry of state.elements) {
-    if (entry.attributes !== null && entry.removeAttributes !== null) {
-      throw constructorError("an element entry cannot have both attributes and removeAttributes");
-    }
-    if (entry.attributes !== null && intersectsAttributes(removed, entry.attributes)) {
-      throw constructorError("a removed attribute cannot also be allowed on an element");
-    }
-    if (entry.removeAttributes !== null && intersectsAttributes(removed, entry.removeAttributes)) {
-      throw constructorError("a removed attribute cannot also be removed per element");
-    }
-  }
-}
-
-// The three element lists are pairwise disjoint: an entry in two of them has no defined meaning.
-function assertDisjointElements(state: SanitizerState): void {
-  const allowed = elementKeySet(state.elements);
-  const removed = elementKeySet(state.removeElements);
-  const replaced = elementKeySet(state.replaceElements);
-  for (const key of allowed) {
-    if (removed.has(key) || replaced.has(key)) {
-      throw constructorError(
-        "elements, removeElements, and replaceWithChildrenElements must be disjoint",
-      );
-    }
-  }
-  for (const key of removed) {
-    if (replaced.has(key)) {
-      throw constructorError(
-        "elements, removeElements, and replaceWithChildrenElements must be disjoint",
-      );
-    }
+  if (global !== null && state.dataAttributes && hasDataAttribute(global)) {
+    throw constructorError("a data attribute cannot be allowed while dataAttributes is true");
   }
 }
 
@@ -822,27 +555,20 @@ const DEFAULT_ATTRIBUTES: readonly string[] = [
   "writing-mode",
 ];
 
-interface DefaultElement {
-  readonly namespace: string;
-  readonly name: string;
-  readonly attributes: readonly string[];
-}
-
-// Every element the built-in safe default configuration allows, with the per-element attributes it
-// grants on top of the global list. Elements with no extra attributes carry an empty allowlist so
-// `get()` emits the canonical `attributes: []` form.
-const DEFAULT_ELEMENTS: readonly DefaultElement[] = [
-  { namespace: MATHML_NS, name: "a", attributes: ["href", "hreflang", "type"] },
-  { namespace: MATHML_NS, name: "math", attributes: [] },
-  { namespace: MATHML_NS, name: "merror", attributes: [] },
-  { namespace: MATHML_NS, name: "mfrac", attributes: [] },
-  { namespace: MATHML_NS, name: "mi", attributes: [] },
-  { namespace: MATHML_NS, name: "mmultiscripts", attributes: [] },
-  { namespace: MATHML_NS, name: "mn", attributes: [] },
-  {
-    namespace: MATHML_NS,
-    name: "mo",
-    attributes: [
+// Every element the built-in safe default configuration allows, per namespace, with the per-element
+// attributes it grants on top of the global list. Elements with no extra attributes carry an empty
+// allowlist so `get()` emits the canonical `attributes: []` form.
+// https://html.spec.whatwg.org/#built-in-safe-default-configuration
+const DEFAULT_ELEMENTS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  [MATHML_NS]: {
+    a: ["href", "hreflang", "type"],
+    math: [],
+    merror: [],
+    mfrac: [],
+    mi: [],
+    mmultiscripts: [],
+    mn: [],
+    mo: [
       "fence",
       "form",
       "largeop",
@@ -855,122 +581,114 @@ const DEFAULT_ELEMENTS: readonly DefaultElement[] = [
       "stretchy",
       "symmetric",
     ],
+    mover: ["accent"],
+    mpadded: ["depth", "height", "lspace", "voffset", "width"],
+    mphantom: [],
+    mprescripts: [],
+    mroot: [],
+    mrow: [],
+    ms: [],
+    mspace: ["depth", "height", "width"],
+    msqrt: [],
+    mstyle: [],
+    msub: [],
+    msubsup: [],
+    msup: [],
+    mtable: [],
+    mtd: ["columnspan", "rowspan"],
+    mtext: [],
+    mtr: [],
+    munder: ["accentunder"],
+    munderover: ["accent", "accentunder"],
+    semantics: [],
   },
-  { namespace: MATHML_NS, name: "mover", attributes: ["accent"] },
-  {
-    namespace: MATHML_NS,
-    name: "mpadded",
-    attributes: ["depth", "height", "lspace", "voffset", "width"],
+  [HTML_NS]: {
+    a: ["href", "hreflang", "type"],
+    abbr: [],
+    address: [],
+    article: [],
+    aside: [],
+    b: [],
+    bdi: [],
+    bdo: [],
+    blockquote: ["cite"],
+    body: [],
+    br: [],
+    caption: [],
+    cite: [],
+    code: [],
+    col: ["span"],
+    colgroup: ["span"],
+    data: ["value"],
+    dd: [],
+    del: ["cite", "datetime"],
+    dfn: [],
+    div: [],
+    dl: [],
+    dt: [],
+    em: [],
+    figcaption: [],
+    figure: [],
+    footer: [],
+    h1: [],
+    h2: [],
+    h3: [],
+    h4: [],
+    h5: [],
+    h6: [],
+    head: [],
+    header: [],
+    hgroup: [],
+    hr: [],
+    html: [],
+    i: [],
+    ins: ["cite", "datetime"],
+    kbd: [],
+    li: ["value"],
+    main: [],
+    mark: [],
+    menu: [],
+    nav: [],
+    ol: ["reversed", "start", "type"],
+    p: [],
+    pre: [],
+    q: [],
+    rp: [],
+    rt: [],
+    ruby: [],
+    s: [],
+    samp: [],
+    search: [],
+    section: [],
+    small: [],
+    span: [],
+    strong: [],
+    sub: [],
+    sup: [],
+    table: [],
+    tbody: [],
+    td: ["colspan", "headers", "rowspan"],
+    tfoot: [],
+    th: ["abbr", "colspan", "headers", "rowspan", "scope"],
+    thead: [],
+    time: ["datetime"],
+    title: [],
+    tr: [],
+    u: [],
+    ul: [],
+    var: [],
+    wbr: [],
   },
-  { namespace: MATHML_NS, name: "mphantom", attributes: [] },
-  { namespace: MATHML_NS, name: "mprescripts", attributes: [] },
-  { namespace: MATHML_NS, name: "mroot", attributes: [] },
-  { namespace: MATHML_NS, name: "mrow", attributes: [] },
-  { namespace: MATHML_NS, name: "ms", attributes: [] },
-  { namespace: MATHML_NS, name: "mspace", attributes: ["depth", "height", "width"] },
-  { namespace: MATHML_NS, name: "msqrt", attributes: [] },
-  { namespace: MATHML_NS, name: "mstyle", attributes: [] },
-  { namespace: MATHML_NS, name: "msub", attributes: [] },
-  { namespace: MATHML_NS, name: "msubsup", attributes: [] },
-  { namespace: MATHML_NS, name: "msup", attributes: [] },
-  { namespace: MATHML_NS, name: "mtable", attributes: [] },
-  { namespace: MATHML_NS, name: "mtd", attributes: ["columnspan", "rowspan"] },
-  { namespace: MATHML_NS, name: "mtext", attributes: [] },
-  { namespace: MATHML_NS, name: "mtr", attributes: [] },
-  { namespace: MATHML_NS, name: "munder", attributes: ["accentunder"] },
-  { namespace: MATHML_NS, name: "munderover", attributes: ["accent", "accentunder"] },
-  { namespace: MATHML_NS, name: "semantics", attributes: [] },
-  { namespace: HTML_NS, name: "a", attributes: ["href", "hreflang", "type"] },
-  { namespace: HTML_NS, name: "abbr", attributes: [] },
-  { namespace: HTML_NS, name: "address", attributes: [] },
-  { namespace: HTML_NS, name: "article", attributes: [] },
-  { namespace: HTML_NS, name: "aside", attributes: [] },
-  { namespace: HTML_NS, name: "b", attributes: [] },
-  { namespace: HTML_NS, name: "bdi", attributes: [] },
-  { namespace: HTML_NS, name: "bdo", attributes: [] },
-  { namespace: HTML_NS, name: "blockquote", attributes: ["cite"] },
-  { namespace: HTML_NS, name: "body", attributes: [] },
-  { namespace: HTML_NS, name: "br", attributes: [] },
-  { namespace: HTML_NS, name: "caption", attributes: [] },
-  { namespace: HTML_NS, name: "cite", attributes: [] },
-  { namespace: HTML_NS, name: "code", attributes: [] },
-  { namespace: HTML_NS, name: "col", attributes: ["span"] },
-  { namespace: HTML_NS, name: "colgroup", attributes: ["span"] },
-  { namespace: HTML_NS, name: "data", attributes: ["value"] },
-  { namespace: HTML_NS, name: "dd", attributes: [] },
-  { namespace: HTML_NS, name: "del", attributes: ["cite", "datetime"] },
-  { namespace: HTML_NS, name: "dfn", attributes: [] },
-  { namespace: HTML_NS, name: "div", attributes: [] },
-  { namespace: HTML_NS, name: "dl", attributes: [] },
-  { namespace: HTML_NS, name: "dt", attributes: [] },
-  { namespace: HTML_NS, name: "em", attributes: [] },
-  { namespace: HTML_NS, name: "figcaption", attributes: [] },
-  { namespace: HTML_NS, name: "figure", attributes: [] },
-  { namespace: HTML_NS, name: "footer", attributes: [] },
-  { namespace: HTML_NS, name: "h1", attributes: [] },
-  { namespace: HTML_NS, name: "h2", attributes: [] },
-  { namespace: HTML_NS, name: "h3", attributes: [] },
-  { namespace: HTML_NS, name: "h4", attributes: [] },
-  { namespace: HTML_NS, name: "h5", attributes: [] },
-  { namespace: HTML_NS, name: "h6", attributes: [] },
-  { namespace: HTML_NS, name: "head", attributes: [] },
-  { namespace: HTML_NS, name: "header", attributes: [] },
-  { namespace: HTML_NS, name: "hgroup", attributes: [] },
-  { namespace: HTML_NS, name: "hr", attributes: [] },
-  { namespace: HTML_NS, name: "html", attributes: [] },
-  { namespace: HTML_NS, name: "i", attributes: [] },
-  { namespace: HTML_NS, name: "ins", attributes: ["cite", "datetime"] },
-  { namespace: HTML_NS, name: "kbd", attributes: [] },
-  { namespace: HTML_NS, name: "li", attributes: ["value"] },
-  { namespace: HTML_NS, name: "main", attributes: [] },
-  { namespace: HTML_NS, name: "mark", attributes: [] },
-  { namespace: HTML_NS, name: "menu", attributes: [] },
-  { namespace: HTML_NS, name: "nav", attributes: [] },
-  { namespace: HTML_NS, name: "ol", attributes: ["reversed", "start", "type"] },
-  { namespace: HTML_NS, name: "p", attributes: [] },
-  { namespace: HTML_NS, name: "pre", attributes: [] },
-  { namespace: HTML_NS, name: "q", attributes: [] },
-  { namespace: HTML_NS, name: "rp", attributes: [] },
-  { namespace: HTML_NS, name: "rt", attributes: [] },
-  { namespace: HTML_NS, name: "ruby", attributes: [] },
-  { namespace: HTML_NS, name: "s", attributes: [] },
-  { namespace: HTML_NS, name: "samp", attributes: [] },
-  { namespace: HTML_NS, name: "search", attributes: [] },
-  { namespace: HTML_NS, name: "section", attributes: [] },
-  { namespace: HTML_NS, name: "small", attributes: [] },
-  { namespace: HTML_NS, name: "span", attributes: [] },
-  { namespace: HTML_NS, name: "strong", attributes: [] },
-  { namespace: HTML_NS, name: "sub", attributes: [] },
-  { namespace: HTML_NS, name: "sup", attributes: [] },
-  { namespace: HTML_NS, name: "table", attributes: [] },
-  { namespace: HTML_NS, name: "tbody", attributes: [] },
-  { namespace: HTML_NS, name: "td", attributes: ["colspan", "headers", "rowspan"] },
-  { namespace: HTML_NS, name: "tfoot", attributes: [] },
-  {
-    namespace: HTML_NS,
-    name: "th",
-    attributes: ["abbr", "colspan", "headers", "rowspan", "scope"],
-  },
-  { namespace: HTML_NS, name: "thead", attributes: [] },
-  { namespace: HTML_NS, name: "time", attributes: ["datetime"] },
-  { namespace: HTML_NS, name: "title", attributes: [] },
-  { namespace: HTML_NS, name: "tr", attributes: [] },
-  { namespace: HTML_NS, name: "u", attributes: [] },
-  { namespace: HTML_NS, name: "ul", attributes: [] },
-  { namespace: HTML_NS, name: "var", attributes: [] },
-  { namespace: HTML_NS, name: "wbr", attributes: [] },
-  { namespace: SVG_NS, name: "a", attributes: ["href", "hreflang", "type"] },
-  { namespace: SVG_NS, name: "circle", attributes: ["cx", "cy", "pathLength", "r"] },
-  { namespace: SVG_NS, name: "defs", attributes: [] },
-  { namespace: SVG_NS, name: "desc", attributes: [] },
-  { namespace: SVG_NS, name: "ellipse", attributes: ["cx", "cy", "pathLength", "rx", "ry"] },
-  { namespace: SVG_NS, name: "foreignObject", attributes: ["height", "width", "x", "y"] },
-  { namespace: SVG_NS, name: "g", attributes: [] },
-  { namespace: SVG_NS, name: "line", attributes: ["pathLength", "x1", "x2", "y1", "y2"] },
-  {
-    namespace: SVG_NS,
-    name: "marker",
-    attributes: [
+  [SVG_NS]: {
+    a: ["href", "hreflang", "type"],
+    circle: ["cx", "cy", "pathLength", "r"],
+    defs: [],
+    desc: [],
+    ellipse: ["cx", "cy", "pathLength", "rx", "ry"],
+    foreignObject: ["height", "width", "x", "y"],
+    g: [],
+    line: ["pathLength", "x1", "x2", "y1", "y2"],
+    marker: [
       "markerHeight",
       "markerUnits",
       "markerWidth",
@@ -980,216 +698,113 @@ const DEFAULT_ELEMENTS: readonly DefaultElement[] = [
       "refY",
       "viewBox",
     ],
+    metadata: [],
+    path: ["d", "pathLength"],
+    polygon: ["pathLength", "points"],
+    polyline: ["pathLength", "points"],
+    rect: ["height", "pathLength", "rx", "ry", "width", "x", "y"],
+    svg: ["height", "preserveAspectRatio", "viewBox", "width", "x", "y"],
+    text: ["dx", "dy", "lengthAdjust", "rotate", "textLength", "x", "y"],
+    textPath: ["lengthAdjust", "method", "path", "side", "spacing", "startOffset", "textLength"],
+    title: [],
+    tspan: ["dx", "dy", "lengthAdjust", "rotate", "textLength", "x", "y"],
   },
-  { namespace: SVG_NS, name: "metadata", attributes: [] },
-  { namespace: SVG_NS, name: "path", attributes: ["d", "pathLength"] },
-  { namespace: SVG_NS, name: "polygon", attributes: ["pathLength", "points"] },
-  { namespace: SVG_NS, name: "polyline", attributes: ["pathLength", "points"] },
-  {
-    namespace: SVG_NS,
-    name: "rect",
-    attributes: ["height", "pathLength", "rx", "ry", "width", "x", "y"],
-  },
-  {
-    namespace: SVG_NS,
-    name: "svg",
-    attributes: ["height", "preserveAspectRatio", "viewBox", "width", "x", "y"],
-  },
-  {
-    namespace: SVG_NS,
-    name: "text",
-    attributes: ["dx", "dy", "lengthAdjust", "rotate", "textLength", "x", "y"],
-  },
-  {
-    namespace: SVG_NS,
-    name: "textPath",
-    attributes: ["lengthAdjust", "method", "path", "side", "spacing", "startOffset", "textLength"],
-  },
-  { namespace: SVG_NS, name: "title", attributes: [] },
-  {
-    namespace: SVG_NS,
-    name: "tspan",
-    attributes: ["dx", "dy", "lengthAdjust", "rotate", "textLength", "x", "y"],
-  },
-];
+};
 
-function defaultElementEntries(): SanitizerElementEntry[] {
-  return DEFAULT_ELEMENTS.map((entry) =>
-    elementEntry(entry.namespace, entry.name, entry.attributes),
-  );
+function attributeMap(names: readonly string[]): Map<string, Name> {
+  return new Map(names.map((name) => [nodeKey(null, name), { namespace: null, name }]));
 }
 
-function defaultAttributeEntries(): SanitizerAttributeName[] {
-  return DEFAULT_ATTRIBUTES.map((name) => ({ namespace: null, name }));
-}
-
-function defaultSafeState(): SanitizerState {
-  const state = new SanitizerState();
-  state.elements = defaultElementEntries();
-  state.attributes = defaultAttributeEntries();
-  state.processingInstructions = [];
-  state.comments = false;
-  state.dataAttributes = false;
-  state.javascriptURLs = false;
+function defaultSafeState(): ConfigState {
+  const state = new ConfigState();
+  state.elements = new Map<string, ElementEntry>();
+  for (const [namespace, elements] of Object.entries(DEFAULT_ELEMENTS)) {
+    for (const [name, attributes] of Object.entries(elements)) {
+      const entry: ElementEntry = {
+        namespace,
+        name,
+        attributes: attributeMap(attributes),
+        removeAttributes: null,
+      };
+      state.elements.set(nameKey(entry), entry);
+    }
+  }
+  state.attributes = attributeMap(DEFAULT_ATTRIBUTES);
+  state.processingInstructions = new Set();
   return state;
 }
 
 // --- Sanitizer state and the tree walk --------------------------------------
 
-class SanitizerState {
-  elements: SanitizerElementEntry[] | null = null;
-  removeElements: SanitizerElementEntry[] | null = null;
-  replaceElements: SanitizerElementEntry[] | null = null;
-  processingInstructions: string[] | null = null;
-  removeProcessingInstructions: string[] | null = null;
-  attributes: SanitizerAttributeName[] | null = null;
-  removeAttributes: SanitizerAttributeName[] | null = null;
+/**
+ * The canonical configuration. Every list is a Map keyed by `nodeKey`, so allow/deny checks are one
+ * lookup and `get()` only has to sort the values.
+ */
+class ConfigState {
+  elements: Map<string, ElementEntry> | null = null;
+  removeElements: Map<string, Name> | null = null;
+  replaceElements: Map<string, Name> | null = null;
+  processingInstructions: Set<string> | null = null;
+  removeProcessingInstructions: Set<string> | null = null;
+  attributes: Map<string, Name> | null = null;
+  removeAttributes: Map<string, Name> | null = null;
   comments = false;
   dataAttributes = false;
   javascriptURLs = false;
-  compiled: CompiledSanitizer | null = null;
 }
 
-function compileState(state: SanitizerState): CompiledSanitizer {
-  if (state.compiled !== null) return state.compiled;
-  let elementRules: Map<string, CompiledElementRule> | null = null;
-  if (state.elements !== null) {
-    elementRules = new Map<string, CompiledElementRule>();
-    for (const entry of state.elements) {
-      elementRules.set(nodeKey(entry.namespace, entry.name), compileElementRule(entry));
-    }
-  }
-  const compiled: CompiledSanitizer = {
-    elementRules,
-    removeElements: elementKeySet(state.removeElements),
-    replaceElements: elementKeySet(state.replaceElements),
-    processingInstructions: new Set(state.processingInstructions ?? []),
-    removeProcessingInstructions: new Set(state.removeProcessingInstructions ?? []),
-    attributes: attributeKeySet(state.attributes),
-    removeAttributes: attributeKeySet(state.removeAttributes) ?? new Set<string>(),
-    comments: state.comments,
-    dataAttributes: state.dataAttributes,
-    javascriptURLs: state.javascriptURLs,
-  };
-  state.compiled = compiled;
-  return compiled;
-}
-
-function elementNamespace(node: SanitizerNodeLike): string {
-  const namespace = node.namespaceURI;
-  return typeof namespace === "string" && namespace.length > 0 ? namespace : HTML_NS;
-}
-
-function elementLocalName(node: SanitizerNodeLike): string {
-  const localName = node.localName;
-  if (typeof localName === "string" && localName.length > 0) return localName;
-  const name = typeof node.nodeName === "string" ? node.nodeName : "";
-  const colon = name.indexOf(":");
-  return colon >= 0 ? name.slice(colon + 1) : name;
-}
-
-function childNodesOf(node: SanitizerNodeLike): SanitizerNodeLike[] {
+function pushChildren(stack: NodeBase[], node: NodeBase): void {
   const children = node.childNodes;
-  const out: SanitizerNodeLike[] = [];
-  if (!children) return out;
-  for (let index = 0; index < children.length; index++) {
-    const child = children[index];
-    if (child) out.push(child);
-  }
-  return out;
-}
-
-function pushChildren(stack: SanitizerNodeLike[], node: SanitizerNodeLike): void {
-  const children = node.childNodes;
-  if (!children) return;
   for (let index = children.length - 1; index >= 0; index--) {
     const child = children[index];
     if (child) stack.push(child);
   }
 }
 
-function removeFromTree(node: SanitizerNodeLike): void {
-  if (typeof node.remove === "function") {
-    node.remove();
-    return;
-  }
-  const parent = node.parentNode ?? null;
-  if (parent !== null && typeof parent.removeChild === "function") parent.removeChild(node);
-}
-
-function processingInstructionTarget(node: SanitizerNodeLike): string {
-  const target = node.target;
-  if (typeof target === "string" && target.length > 0) return target;
-  let name = typeof node.nodeName === "string" ? node.nodeName : "";
-  if (name.startsWith("?")) name = name.slice(1);
-  const space = name.indexOf(" ");
-  return space >= 0 ? name.slice(0, space) : name;
-}
-
-function processingInstructionAllowed(node: SanitizerNodeLike, config: CompiledSanitizer): boolean {
-  const target = processingInstructionTarget(node);
-  if (config.removeProcessingInstructions.has(target)) return false;
-  return config.processingInstructions.has(target);
-}
-
 /** The `.content` fragment of a `<template>`, which innerHTML-style parsing leaves unsanitized. */
 function templateContent(
-  node: SanitizerNodeLike,
-  namespace: string,
-  localName: string,
-): SanitizerNodeLike | null {
+  node: Element,
+  namespace: string | null,
+  localName: string | null,
+): NodeBase | null {
   if (namespace !== HTML_NS || localName !== "template") return null;
-  const content = node.content;
-  if (!content || typeof content.nodeType !== "number") return null;
-  return content;
+  return node.content ?? null;
 }
 
 /** Replaces an element with its children, then queues the children for sanitizing. */
-function replaceElementWithChildren(node: SanitizerNodeLike, stack: SanitizerNodeLike[]): void {
-  const children = childNodesOf(node);
-  const parent = node.parentNode ?? null;
-  if (parent !== null && typeof parent.insertBefore === "function") {
-    for (const child of children) parent.insertBefore(child, node);
-  }
-  removeFromTree(node);
+function replaceElementWithChildren(node: Element, stack: NodeBase[]): void {
+  const children = Array.from(node.childNodes);
+  const parent: NodeBase | DetachedDocument | null = node.parentNode;
+  for (const child of children) parent?.insertBefore(child, node);
+  node.remove();
   for (let index = children.length - 1; index >= 0; index--) stack.push(children[index]);
 }
 
 function sanitizeElement(
-  node: SanitizerNodeLike,
-  config: CompiledSanitizer,
+  node: Element,
+  state: ConfigState,
   safe: boolean,
-  stack: SanitizerNodeLike[],
+  stack: NodeBase[],
 ): void {
-  const namespace = elementNamespace(node);
-  const localName = elementLocalName(node);
+  const namespace = node.namespaceURI || HTML_NS;
+  const localName = node.localName || "";
   const key = nodeKey(namespace, localName);
-
-  if (safe && BASELINE_UNSAFE_KEYS.has(key)) {
-    removeFromTree(node);
-    return;
-  }
-
+  if (safe && BASELINE_UNSAFE_KEYS.has(key)) return node.remove();
   // Replacing runs before the allowlist check: a page can unwrap an element it does not allow.
-  if (config.replaceElements.has(key)) {
-    replaceElementWithChildren(node, stack);
-    return;
-  }
-
-  const rule = config.elementRules === null ? undefined : config.elementRules.get(key);
-  const allowed =
-    config.elementRules === null ? !config.removeElements.has(key) : rule !== undefined;
-  if (!allowed) {
-    removeFromTree(node);
-    return;
-  }
-
+  if (state.replaceElements?.has(key)) return replaceElementWithChildren(node, stack);
+  const rule = state.elements === null ? undefined : state.elements.get(key);
+  const allowed = state.elements === null ? !state.removeElements?.has(key) : rule !== undefined;
+  if (!allowed) return node.remove();
+  const context: AttributeContext = {
+    state,
+    safe,
+    elementNamespace: namespace,
+    elementKey: key,
+    rule,
+  };
   for (const attribute of collectAttributes(node)) {
-    if (!attributeAllowed(namespace, key, rule, attribute, config, safe)) {
-      removeAttributeFrom(node, attribute);
-    }
+    if (!attributeAllowed(context, attribute)) node.removeAttribute(attribute.name);
   }
-
   const content = templateContent(node, namespace, localName);
   if (content !== null) pushChildren(stack, content);
   pushChildren(stack, node);
@@ -1199,162 +814,223 @@ function sanitizeElement(
  * Sanitizes every node under `root` in one iterative pass: O(N) node visits, O(A) attribute
  * visits, and no recursion, so a 5,000-level tree cannot overflow the call stack.
  */
-function sanitizeSubtree(root: SanitizerNodeLike, config: CompiledSanitizer, safe: boolean): void {
-  const stack: SanitizerNodeLike[] = [];
+function sanitizeSubtree(root: NodeBase, state: ConfigState, safe: boolean): void {
+  const stack: NodeBase[] = [];
   pushChildren(stack, root);
   let visited = 0;
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (node === undefined) break;
-    visited++;
-    if (visited > MAX_SANITIZE_NODES) {
+  for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+    if (++visited > MAX_SANITIZE_NODES) {
       throw new RangeError(`Sanitizer: the subtree exceeds the ${MAX_SANITIZE_NODES} node limit.`);
     }
-    switch (node.nodeType) {
-      case COMMENT_NODE:
-        if (!config.comments) removeFromTree(node);
-        break;
-      case PROCESSING_INSTRUCTION_NODE:
-        if (!processingInstructionAllowed(node, config)) removeFromTree(node);
-        break;
-      case TEXT_NODE:
-      case CDATA_SECTION_NODE:
-        break;
-      case ELEMENT_NODE:
-        sanitizeElement(node, config, safe, stack);
-        break;
-      default:
-        // Documents, fragments, and doctypes: keep the node and sanitize its children.
-        pushChildren(stack, node);
-        break;
+    if (node.nodeType === ELEMENT_NODE) {
+      sanitizeElement(node as Element, state, safe, stack);
+    } else if (node.nodeType === COMMENT_NODE) {
+      if (!state.comments) node.remove();
+    } else if (node.nodeType === PROCESSING_INSTRUCTION_NODE) {
+      // Like elements: an allowlist keeps only listed targets, a blocklist keeps the rest.
+      const target = (node as ProcessingInstructionNode).target;
+      const allowList = state.processingInstructions;
+      const allowed =
+        allowList !== null
+          ? allowList.has(target)
+          : !(state.removeProcessingInstructions?.has(target) ?? false);
+      if (!allowed) node.remove();
+    } else if (node.nodeType !== TEXT_NODE && node.nodeType !== CDATA_SECTION_NODE) {
+      // Documents, fragments, and doctypes: keep the node and sanitize its children.
+      pushChildren(stack, node);
     }
   }
 }
 
-// --- Sanitizer --------------------------------------------------------------
+// --- Configuration mutation helpers -----------------------------------------
 
-function touchState(state: SanitizerState): void {
-  state.compiled = null;
+function mapDifference(entries: Map<string, Name>, removed: Map<string, Name>): Map<string, Name> {
+  return new Map([...entries].filter(([key]) => !removed.has(key)));
 }
 
-function addElementEntry(entries: SanitizerElementEntry[], entry: SanitizerElementEntry): boolean {
-  if (findElementIndex(entries, entry) >= 0) return false;
-  entries.push(entry);
-  return true;
-}
-
-function removeElementEntry(
-  entries: SanitizerElementEntry[],
-  entry: SanitizerElementEntry,
-): boolean {
-  const index = findElementIndex(entries, entry);
-  if (index < 0) return false;
-  entries.splice(index, 1);
-  return true;
-}
-
-function copyAttributeEntry(entry: SanitizerAttributeName): SanitizerAttributeName {
-  return { namespace: entry.namespace, name: entry.name };
-}
-
-function copyElementEntry(entry: SanitizerElementEntry): SanitizerElementEntry {
-  return {
-    namespace: entry.namespace,
-    name: entry.name,
-    attributes: entry.attributes === null ? null : entry.attributes.map(copyAttributeEntry),
-    removeAttributes:
-      entry.removeAttributes === null ? null : entry.removeAttributes.map(copyAttributeEntry),
-  };
-}
-
-function attributeListDifference(
-  entries: readonly SanitizerAttributeName[],
-  removed: readonly SanitizerAttributeName[],
-): SanitizerAttributeName[] {
-  return entries.filter((entry) => !attributeListHas(removed, entry)).map(copyAttributeEntry);
-}
-
-function attributeListIntersection(
-  entries: readonly SanitizerAttributeName[],
-  keep: readonly SanitizerAttributeName[],
-): SanitizerAttributeName[] {
-  return entries.filter((entry) => attributeListHas(keep, entry)).map(copyAttributeEntry);
-}
-
-function attributeListsEqual(
-  left: readonly SanitizerAttributeName[] | null,
-  right: readonly SanitizerAttributeName[] | null,
-): boolean {
+function mapEquals(left: Map<string, Name> | null, right: Map<string, Name> | null): boolean {
   if (left === null || right === null) return left === right;
-  if (left.length !== right.length) return false;
-  return left.every((entry) => attributeListHas(right, entry));
+  if (left.size !== right.size) return false;
+  for (const key of left.keys()) if (!right.has(key)) return false;
+  return true;
 }
 
-function elementEntriesEqual(left: SanitizerElementEntry, right: SanitizerElementEntry): boolean {
-  return (
-    left.name === right.name &&
-    left.namespace === right.namespace &&
-    attributeListsEqual(left.attributes, right.attributes) &&
-    attributeListsEqual(left.removeAttributes, right.removeAttributes)
-  );
+/** Rewrites an allowed entry's attribute lists against the global lists in force. */
+function canonicalizeAllowedAttributes(entry: ElementEntry, state: ConfigState): void {
+  const global = state.attributes;
+  if (global !== null) {
+    if (entry.attributes !== null) {
+      const kept = mapDifference(entry.attributes, global);
+      entry.attributes = state.dataAttributes
+        ? new Map([...kept].filter(([, attribute]) => !isDataAttribute(attribute)))
+        : kept;
+    }
+    if (entry.removeAttributes !== null) {
+      entry.removeAttributes = new Map(
+        [...entry.removeAttributes].filter(([key]) => global.has(key)),
+      );
+    }
+    return;
+  }
+  const blocked = state.removeAttributes ?? new Map<string, Name>();
+  if (entry.attributes !== null) {
+    entry.attributes = mapDifference(
+      entry.attributes,
+      new Map([...blocked, ...(entry.removeAttributes ?? [])]),
+    );
+    entry.removeAttributes = null;
+  }
+  if (entry.removeAttributes !== null) {
+    entry.removeAttributes = mapDifference(entry.removeAttributes, blocked);
+  }
 }
 
-function cloneSanitizerState(state: SanitizerState): SanitizerState {
-  const copy = new SanitizerState();
-  copy.elements = state.elements === null ? null : state.elements.map(copyElementEntry);
-  copy.removeElements =
-    state.removeElements === null ? null : state.removeElements.map(copyElementEntry);
-  copy.replaceElements =
-    state.replaceElements === null ? null : state.replaceElements.map(copyElementEntry);
-  copy.processingInstructions =
-    state.processingInstructions === null ? null : state.processingInstructions.slice();
-  copy.removeProcessingInstructions =
-    state.removeProcessingInstructions === null ? null : state.removeProcessingInstructions.slice();
-  copy.attributes = state.attributes === null ? null : state.attributes.map(copyAttributeEntry);
-  copy.removeAttributes =
-    state.removeAttributes === null ? null : state.removeAttributes.map(copyAttributeEntry);
-  copy.comments = state.comments;
-  copy.dataAttributes = state.dataAttributes;
-  copy.javascriptURLs = state.javascriptURLs;
-  return copy;
+/** Adds a processing instruction target to one list and drops it from the other. */
+function toggleProcessingInstruction(
+  state: ConfigState,
+  pi: Idl.SanitizerPI,
+  allow: boolean,
+  operation: string,
+): boolean {
+  const target = normalizeProcessingInstruction(pi, memberError(operation));
+  const removeFrom = allow ? state.removeProcessingInstructions : state.processingInstructions;
+  const addTo = allow ? state.processingInstructions : state.removeProcessingInstructions;
+  const removed = removeFrom?.delete(target) ?? false;
+  if (addTo === null) {
+    // A blocklist that was never set stays unset.
+    if (!allow) return removed;
+    state.processingInstructions = new Set([target]);
+    return true;
+  }
+  if (addTo.has(target)) return removed;
+  addTo.add(target);
+  return true;
 }
 
-function exportElement(entry: SanitizerElementEntry): Idl.SanitizerElementNamespaceWithAttributes {
+function setFlag(
+  state: ConfigState,
+  flag: "comments" | "dataAttributes" | "javascriptURLs",
+  allow: boolean,
+): boolean {
+  const next = Boolean(allow);
+  if (state[flag] === next) return false;
+  state[flag] = next;
+  return true;
+}
+
+/** Removes an attribute from every per-element allowlist and blocklist. */
+function removeAttributeFromElementLists(state: ConfigState, key: string): boolean {
+  let changed = false;
+  for (const entry of state.elements?.values() ?? []) {
+    if (entry.attributes?.delete(key)) changed = true;
+    if (entry.removeAttributes?.delete(key)) changed = true;
+  }
+  return changed;
+}
+
+// One pass over every attribute list, then one pass over the event handler names, so the cost is
+// O(N + E) rather than a linear scan per handler name.
+function removeEventHandlersFromConfig(state: ConfigState): boolean {
+  let changed = false;
+  const strip = (entries: Map<string, Name> | null): void => {
+    for (const key of [...(entries?.keys() ?? [])]) {
+      if (!EVENT_HANDLER_KEYS.has(key)) continue;
+      entries?.delete(key);
+      changed = true;
+    }
+  };
+  for (const entry of state.elements?.values() ?? []) {
+    strip(entry.attributes);
+    strip(entry.removeAttributes);
+  }
+  if (state.attributes !== null) {
+    strip(state.attributes);
+    return changed;
+  }
+  for (const name of ALL_EVENT_HANDLERS) {
+    const key = nodeKey(null, name);
+    if (state.removeAttributes === null || state.removeAttributes.has(key)) continue;
+    state.removeAttributes.set(key, { namespace: null, name });
+    changed = true;
+  }
+  return changed;
+}
+
+function removeElementFromConfig(state: ConfigState, entry: Name): boolean {
+  const key = nameKey(entry);
+  const fromReplace = state.replaceElements?.delete(key) ?? false;
+  if (state.elements !== null) return state.elements.delete(key) || fromReplace;
+  if (state.removeElements === null || state.removeElements.has(key)) return fromReplace;
+  state.removeElements.set(key, { namespace: entry.namespace, name: entry.name });
+  return true;
+}
+
+function sortedNames<T extends Name>(entries: Map<string, T>): T[] {
+  return [...entries.values()].sort(compareNamespaceName);
+}
+
+function exportName(entry: Name): Idl.SanitizerAttributeNamespace {
+  return { name: entry.name, namespace: entry.namespace };
+}
+
+function exportElement(entry: ElementEntry): Idl.SanitizerElementNamespaceWithAttributes {
   const exported: Idl.SanitizerElementNamespaceWithAttributes = {
     name: entry.name,
     namespace: entry.namespace,
   };
   if (entry.attributes !== null) {
-    exported.attributes = sortedAttributes(entry.attributes).map(exportAttribute);
+    exported.attributes = sortedNames(entry.attributes).map(exportName);
   }
   if (entry.removeAttributes !== null) {
-    exported.removeAttributes = sortedAttributes(entry.removeAttributes).map(exportAttribute);
+    exported.removeAttributes = sortedNames(entry.removeAttributes).map(exportName);
   }
   return exported;
 }
 
-function exportElementName(entry: SanitizerElementEntry): Idl.SanitizerElementNamespace {
-  return { name: entry.name, namespace: entry.namespace };
+function exportTargets(targets: Set<string>): Idl.SanitizerProcessingInstruction[] {
+  return [...targets].sort(compareStrings).map((target) => ({ target }));
 }
 
-function exportAttribute(entry: SanitizerAttributeName): Idl.SanitizerAttributeNamespace {
-  return { name: entry.name, namespace: entry.namespace };
+/** Returns a deep copy of the configuration: mutating it must not change the sanitizer. */
+function exportConfig(state: ConfigState): Idl.SanitizerConfig {
+  const config: Idl.SanitizerConfig = {};
+  if (state.elements !== null) {
+    config.elements = sortedNames(state.elements).map(exportElement);
+  } else if (state.removeElements !== null) {
+    config.removeElements = sortedNames(state.removeElements).map(exportName);
+  }
+  if (state.replaceElements !== null) {
+    config.replaceWithChildrenElements = sortedNames(state.replaceElements).map(exportName);
+  }
+  if (state.processingInstructions !== null) {
+    config.processingInstructions = exportTargets(state.processingInstructions);
+  }
+  if (state.removeProcessingInstructions !== null) {
+    config.removeProcessingInstructions = exportTargets(state.removeProcessingInstructions);
+  }
+  if (state.attributes !== null) {
+    config.attributes = sortedNames(state.attributes).map(exportName);
+  }
+  if (state.removeAttributes !== null) {
+    config.removeAttributes = sortedNames(state.removeAttributes).map(exportName);
+  }
+  config.comments = state.comments;
+  // `dataAttributes` only exists alongside an allowlist; a blocklist configuration omits it.
+  if (state.attributes !== null) config.dataAttributes = state.dataAttributes;
+  config.javascriptURLs = state.javascriptURLs;
+  return config;
 }
 
-function sortedElements(entries: readonly SanitizerElementEntry[]): SanitizerElementEntry[] {
-  return entries.slice().sort(compareNamespaceName);
-}
+// --- Sanitizer --------------------------------------------------------------
 
-function sortedAttributes(entries: readonly SanitizerAttributeName[]): SanitizerAttributeName[] {
-  return entries.slice().sort(compareNamespaceName);
-}
-
-function sortedTargets(targets: readonly string[]): string[] {
-  return targets.slice().sort(compareTargets);
-}
+const NON_REPLACEABLE_KEYS: ReadonlySet<string> = new Set([
+  nodeKey(HTML_NS, "html"),
+  nodeKey(SVG_NS, "svg"),
+  nodeKey(MATHML_NS, "math"),
+]);
 
 class SanitizerImpl {
-  readonly _state: SanitizerState;
+  readonly _state: ConfigState;
 
   /**
    * `state` is the internal fast path used by `resolveSanitizer` to install an already-built state
@@ -1362,7 +1038,7 @@ class SanitizerImpl {
    */
   constructor(
     configuration?: Idl.SanitizerConfig | Idl.SanitizerPresets | null,
-    state?: SanitizerState,
+    state?: ConfigState,
   ) {
     if (state !== undefined) {
       this._state = state;
@@ -1381,250 +1057,104 @@ class SanitizerImpl {
     this._state = readConfiguration(configuration, true);
   }
 
-  /** Returns a deep copy: mutating it must not change this sanitizer. */
   get(): Idl.SanitizerConfig {
-    const state = this._state;
-    const config: Idl.SanitizerConfig = {};
-    if (state.elements !== null) {
-      config.elements = sortedElements(state.elements).map(exportElement);
-    } else if (state.removeElements !== null) {
-      config.removeElements = sortedElements(state.removeElements).map(exportElementName);
-    }
-    if (state.replaceElements !== null) {
-      config.replaceWithChildrenElements = sortedElements(state.replaceElements).map(
-        exportElementName,
-      );
-    }
-    if (state.processingInstructions !== null) {
-      config.processingInstructions = sortedTargets(state.processingInstructions).map((target) => ({
-        target,
-      }));
-    }
-    if (state.removeProcessingInstructions !== null) {
-      config.removeProcessingInstructions = sortedTargets(state.removeProcessingInstructions).map(
-        (target) => ({ target }),
-      );
-    }
-    if (state.attributes !== null) {
-      config.attributes = sortedAttributes(state.attributes).map(exportAttribute);
-    }
-    if (state.removeAttributes !== null) {
-      config.removeAttributes = sortedAttributes(state.removeAttributes).map(exportAttribute);
-    }
-    config.comments = state.comments;
-    // `dataAttributes` only exists alongside an allowlist; a blocklist configuration omits it.
-    if (state.attributes !== null) config.dataAttributes = state.dataAttributes;
-    config.javascriptURLs = state.javascriptURLs;
-    return config;
+    return exportConfig(this._state);
   }
 
   allowElement(element: Idl.SanitizerElementWithAttributes): boolean {
-    const entry = canonicalizeElementEntry(
-      normalizeElementEntry(element, memberError("allowElement"), "dedupe"),
-    );
-    const state = this._state;
-    let changed = false;
-    if (state.elements !== null) {
-      let modified = false;
-      if (state.replaceElements !== null) {
-        modified = removeElementEntry(state.replaceElements, entry);
-      }
-      // The entry replaces whatever per-element lists it had before; nothing is merged.
-      if (state.attributes !== null) {
-        if (entry.attributes !== null) {
-          let attributes = attributeListDifference(entry.attributes, state.attributes);
-          if (state.dataAttributes) {
-            attributes = attributes.filter((attribute) => !isCustomDataAttribute(attribute));
-          }
-          entry.attributes = attributes;
-        }
-        if (entry.removeAttributes !== null) {
-          entry.removeAttributes = attributeListIntersection(
-            entry.removeAttributes,
-            state.attributes,
-          );
-        }
-      } else {
-        if (entry.attributes !== null) {
-          const removeAttributes = entry.removeAttributes ?? [];
-          entry.attributes = attributeListDifference(entry.attributes, removeAttributes);
-          entry.removeAttributes = null;
-          if (state.removeAttributes !== null) {
-            entry.attributes = attributeListDifference(entry.attributes, state.removeAttributes);
-          }
-        }
-        if (entry.removeAttributes !== null && state.removeAttributes !== null) {
-          entry.removeAttributes = attributeListDifference(
-            entry.removeAttributes,
-            state.removeAttributes,
-          );
-        }
-      }
-      const index = findElementIndex(state.elements, entry);
-      if (index < 0) {
-        state.elements.push(entry);
-        changed = true;
-      } else if (!elementEntriesEqual(state.elements[index], entry)) {
-        state.elements[index] = entry;
-        changed = true;
-      }
-      changed = changed || modified;
-    } else {
-      // A blocklist cannot express per-element attribute lists; report no change instead.
-      if (entry.attributes !== null || (entry.removeAttributes ?? []).length > 0) return false;
-      if (state.replaceElements !== null && removeElementEntry(state.replaceElements, entry)) {
-        changed = true;
-      }
-      if (state.removeElements !== null && removeElementEntry(state.removeElements, entry)) {
-        changed = true;
-      }
+    const entry = normalizeElement(element, memberError("allowElement"), false);
+    if (entry.attributes === null && entry.removeAttributes === null) {
+      entry.removeAttributes = new Map();
     }
-    if (changed) touchState(state);
-    return changed;
+    const state = this._state;
+    const key = nameKey(entry);
+    if (state.elements === null) {
+      // A blocklist cannot express per-element attribute lists; report no change instead.
+      if (entry.attributes !== null || (entry.removeAttributes?.size ?? 0) > 0) return false;
+      const replaced = state.replaceElements?.delete(key) ?? false;
+      const removed = state.removeElements?.delete(key) ?? false;
+      return replaced || removed;
+    }
+    const fromReplace = state.replaceElements?.delete(key) ?? false;
+    // The entry replaces whatever per-element lists it had before; nothing is merged.
+    canonicalizeAllowedAttributes(entry, state);
+    const existing = state.elements.get(key);
+    if (existing === undefined) {
+      state.elements.set(key, entry);
+      return true;
+    }
+    const unchanged =
+      mapEquals(existing.attributes, entry.attributes) &&
+      mapEquals(existing.removeAttributes, entry.removeAttributes);
+    if (unchanged) return fromReplace;
+    state.elements.set(key, entry);
+    return true;
   }
 
   removeElement(element: Idl.SanitizerElement): boolean {
-    const entry = normalizeElementEntry(element, memberError("removeElement"), "dedupe");
-    const state = this._state;
-    let changed = false;
-    if (state.replaceElements !== null && removeElementEntry(state.replaceElements, entry)) {
-      changed = true;
-    }
-    if (state.elements !== null) {
-      if (removeElementEntry(state.elements, entry)) changed = true;
-    } else if (state.removeElements !== null && addElementEntry(state.removeElements, entry)) {
-      changed = true;
-    }
-    if (changed) touchState(state);
-    return changed;
+    return removeElementFromConfig(
+      this._state,
+      normalizeElement(element, memberError("removeElement"), false),
+    );
   }
 
   replaceElementWithChildren(element: Idl.SanitizerElement): boolean {
-    const entry = normalizeElementEntry(
-      element,
-      memberError("replaceElementWithChildren"),
-      "dedupe",
-    );
-    if (
-      NON_REPLACEABLE_ELEMENTS.some(
-        (candidate) =>
-          nodeKey(candidate.namespace, candidate.name) === nodeKey(entry.namespace, entry.name),
-      )
-    ) {
-      return false;
-    }
+    const entry = normalizeElement(element, memberError("replaceElementWithChildren"), false);
+    const key = nameKey(entry);
+    if (NON_REPLACEABLE_KEYS.has(key)) return false;
     const state = this._state;
-    let changed = false;
-    if (state.elements !== null && removeElementEntry(state.elements, entry)) changed = true;
-    if (state.removeElements !== null && removeElementEntry(state.removeElements, entry)) {
-      changed = true;
-    }
-    if (state.replaceElements === null) state.replaceElements = [];
-    if (addElementEntry(state.replaceElements, entry)) changed = true;
-    if (changed) touchState(state);
-    return changed;
+    const fromAllowed = state.elements?.delete(key) ?? false;
+    const fromBlocked = state.removeElements?.delete(key) ?? false;
+    state.replaceElements ??= new Map();
+    if (state.replaceElements.has(key)) return fromAllowed || fromBlocked;
+    state.replaceElements.set(key, entry);
+    return true;
   }
 
   allowProcessingInstruction(pi: Idl.SanitizerPI): boolean {
-    const target = normalizeProcessingInstruction(pi, memberError("allowProcessingInstruction"));
-    const state = this._state;
-    let changed = false;
-    if (state.processingInstructions === null) state.processingInstructions = [];
-    if (!state.processingInstructions.includes(target)) {
-      state.processingInstructions.push(target);
-      changed = true;
-    }
-    if (state.removeProcessingInstructions !== null) {
-      const index = state.removeProcessingInstructions.indexOf(target);
-      if (index >= 0) {
-        state.removeProcessingInstructions.splice(index, 1);
-        changed = true;
-      }
-    }
-    if (changed) touchState(state);
-    return changed;
+    return toggleProcessingInstruction(this._state, pi, true, "allowProcessingInstruction");
   }
 
   removeProcessingInstruction(pi: Idl.SanitizerPI): boolean {
-    const target = normalizeProcessingInstruction(pi, memberError("removeProcessingInstruction"));
-    const state = this._state;
-    let changed = false;
-    if (state.processingInstructions !== null) {
-      const index = state.processingInstructions.indexOf(target);
-      if (index >= 0) {
-        state.processingInstructions.splice(index, 1);
-        changed = true;
-      }
-    }
-    if (state.removeProcessingInstructions !== null) {
-      if (!state.removeProcessingInstructions.includes(target)) {
-        state.removeProcessingInstructions.push(target);
-        changed = true;
-      }
-    }
-    if (changed) touchState(state);
-    return changed;
+    return toggleProcessingInstruction(this._state, pi, false, "removeProcessingInstruction");
   }
 
   allowAttribute(attribute: Idl.SanitizerAttribute): boolean {
-    const entry = normalizeAttributeEntry(attribute, memberError("allowAttribute"));
+    const entry = normalizeAttribute(attribute, memberError("allowAttribute"));
     const state = this._state;
-    if (state.attributes !== null) {
-      if (state.dataAttributes && isCustomDataAttribute(entry)) return false;
-      if (attributeListHas(state.attributes, entry)) return false;
-      removeAttributeFromElementLists(state, entry);
-      state.attributes.push(entry);
-      touchState(state);
-      return true;
-    }
-    if (state.removeAttributes === null) return false;
-    if (!removeAttributeEntry(state.removeAttributes, entry)) return false;
-    touchState(state);
+    const key = nameKey(entry);
+    if (state.attributes === null) return state.removeAttributes?.delete(key) ?? false;
+    if (state.dataAttributes && isDataAttribute(entry)) return false;
+    if (state.attributes.has(key)) return false;
+    removeAttributeFromElementLists(state, key);
+    state.attributes.set(key, entry);
     return true;
   }
 
   removeAttribute(attribute: Idl.SanitizerAttribute): boolean {
-    const entry = normalizeAttributeEntry(attribute, memberError("removeAttribute"));
+    const entry = normalizeAttribute(attribute, memberError("removeAttribute"));
     const state = this._state;
+    const key = nameKey(entry);
     if (state.attributes !== null) {
-      let changed = removeAttributeEntry(state.attributes, entry);
-      if (removeAttributeFromElementLists(state, entry)) changed = true;
-      if (changed) touchState(state);
-      return changed;
+      const removed = state.attributes.delete(key);
+      return removeAttributeFromElementLists(state, key) || removed;
     }
-    if (state.removeAttributes === null) return false;
-    if (attributeListHas(state.removeAttributes, entry)) return false;
-    removeAttributeFromElementLists(state, entry);
-    state.removeAttributes.push(entry);
-    touchState(state);
+    if (state.removeAttributes === null || state.removeAttributes.has(key)) return false;
+    removeAttributeFromElementLists(state, key);
+    state.removeAttributes.set(key, entry);
     return true;
   }
 
   setComments(allow: boolean): boolean {
-    const state = this._state;
-    const next = Boolean(allow);
-    if (state.comments === next) return false;
-    state.comments = next;
-    touchState(state);
-    return true;
+    return setFlag(this._state, "comments", allow);
   }
 
   setDataAttributes(allow: boolean): boolean {
-    const state = this._state;
-    const next = Boolean(allow);
-    if (state.dataAttributes === next) return false;
-    state.dataAttributes = next;
-    touchState(state);
-    return true;
+    return setFlag(this._state, "dataAttributes", allow);
   }
 
   setJavascriptURLs(allow: boolean): boolean {
-    const state = this._state;
-    const next = Boolean(allow);
-    if (state.javascriptURLs === next) return false;
-    state.javascriptURLs = next;
-    touchState(state);
-    return true;
+    return setFlag(this._state, "javascriptURLs", allow);
   }
 
   /** Applies the built-in safe baseline: unsafe elements, event handler attributes, and
@@ -1633,109 +1163,13 @@ class SanitizerImpl {
    */
   removeUnsafe(): boolean {
     const state = this._state;
-    let changed = false;
-    for (const element of BASELINE_UNSAFE_ELEMENTS) {
-      if (removeElementFromConfig(state, element)) changed = true;
+    let changed = state.javascriptURLs;
+    state.javascriptURLs = false;
+    for (const entry of BASELINE_UNSAFE) {
+      changed = removeElementFromConfig(state, entry) || changed;
     }
-    if (removeEventHandlersFromConfig(state)) changed = true;
-    if (state.javascriptURLs) {
-      state.javascriptURLs = false;
-      changed = true;
-    }
-    if (changed) touchState(state);
-    return changed;
+    return removeEventHandlersFromConfig(state) || changed;
   }
-}
-
-function removeElementFromConfig(state: SanitizerState, entry: SanitizerElementEntry): boolean {
-  let modified = false;
-  if (state.replaceElements !== null && removeElementEntry(state.replaceElements, entry)) {
-    modified = true;
-  }
-  if (state.elements !== null) {
-    return removeElementEntry(state.elements, entry) || modified;
-  }
-  if (state.removeElements === null) return modified;
-  if (findElementIndex(state.removeElements, entry) >= 0) return modified;
-  state.removeElements.push({
-    namespace: entry.namespace,
-    name: entry.name,
-    attributes: null,
-    removeAttributes: null,
-  });
-  return true;
-}
-
-function isEventHandlerAttribute(attribute: SanitizerAttributeName): boolean {
-  return attribute.namespace === null && EVENT_HANDLER_SET.has(attribute.name);
-}
-
-function removeAttributeEntry(
-  entries: SanitizerAttributeName[],
-  entry: SanitizerAttributeName,
-): boolean {
-  const key = nodeKey(entry.namespace, entry.name);
-  const index = entries.findIndex(
-    (candidate) => nodeKey(candidate.namespace, candidate.name) === key,
-  );
-  if (index < 0) return false;
-  entries.splice(index, 1);
-  return true;
-}
-
-/** Removes an attribute from every per-element allowlist and blocklist. */
-function removeAttributeFromElementLists(
-  state: SanitizerState,
-  entry: SanitizerAttributeName,
-): boolean {
-  let changed = false;
-  for (const element of state.elements ?? []) {
-    if (element.attributes !== null && removeAttributeEntry(element.attributes, entry)) {
-      changed = true;
-    }
-    if (
-      element.removeAttributes !== null &&
-      removeAttributeEntry(element.removeAttributes, entry)
-    ) {
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-// One pass over every attribute list, then one pass over the event handler names, so the cost is
-// O(N + E) rather than a linear scan per handler name.
-function removeEventHandlersFromConfig(state: SanitizerState): boolean {
-  let changed = false;
-  const stripList = (entries: SanitizerAttributeName[] | null): SanitizerAttributeName[] | null => {
-    if (entries === null) return null;
-    const kept = entries.filter((entry) => !isEventHandlerAttribute(entry));
-    if (kept.length === entries.length) return entries;
-    changed = true;
-    return kept;
-  };
-  for (const element of state.elements ?? []) {
-    element.attributes = stripList(element.attributes);
-    element.removeAttributes = stripList(element.removeAttributes);
-  }
-  if (state.attributes !== null) {
-    state.attributes = stripList(state.attributes);
-    return changed;
-  }
-  if (state.removeAttributes === null) return changed;
-  const keys = new Set(state.removeAttributes.map((entry) => nodeKey(entry.namespace, entry.name)));
-  for (const name of EVENT_HANDLER_ATTRIBUTES) {
-    const key = nodeKey(null, name);
-    if (keys.has(key)) continue;
-    keys.add(key);
-    state.removeAttributes.push({ namespace: null, name });
-    changed = true;
-  }
-  return changed;
-}
-
-function compiledStateOf(sanitizer: SanitizerImpl): CompiledSanitizer {
-  return compileState(sanitizer._state);
 }
 
 finalizeInterface(SanitizerImpl, idlInterfaceMeta("Sanitizer", { brandOps: true }));
@@ -1766,72 +1200,38 @@ export interface SanitizerInstallTargets {
 
 let activeHooks: SanitizerRuntimeHooks | null = null;
 
+function illegalInvocation(operation: string): TypeError {
+  return new TypeError(`Failed to execute '${operation}': Illegal invocation.`);
+}
+
 function requireHooks(operation: string): SanitizerRuntimeHooks {
   if (activeHooks === null) throw illegalInvocation(operation);
   return activeHooks;
 }
 
-function illegalInvocation(operation: string): TypeError {
-  return new TypeError(`Failed to execute '${operation}': Illegal invocation.`);
-}
-
-function asNode(value: unknown, operation: string): SanitizerNodeLike {
+function asNode(value: unknown, operation: string): NodeBase {
   if (typeof value !== "object" || value === null) throw illegalInvocation(operation);
   const nodeType: unknown = Reflect.get(value, "nodeType");
   if (typeof nodeType !== "number") throw illegalInvocation(operation);
-  return value as SanitizerNodeLike;
+  return value as NodeBase;
 }
 
-function insertionTarget(node: SanitizerNodeLike): SanitizerNodeLike {
+/** Calls `replaceChildren`, `append`, or `prepend` on the insertion target of `node`. */
+function callOnTarget(
+  node: NodeBase,
+  method: "replaceChildren" | "append" | "prepend",
+  fragment: NodeBase,
+): void {
   // HTML §8.5.2: setHTML/setHTMLUnsafe on a <template> replaces its content DocumentFragment.
-  const ns = typeof node.namespaceURI === "string" ? node.namespaceURI : "";
-  const local = typeof node.localName === "string" ? node.localName : "";
-  return templateContent(node, ns, local) ?? node;
+  const element = node as Element;
+  const target = templateContent(element, element.namespaceURI, element.localName) ?? node;
+  target[method](fragment);
 }
-
-function replaceChildrenOf(
-  node: SanitizerNodeLike,
-  fragment: SanitizerNodeLike,
-  operation: string,
-): void {
-  const target = insertionTarget(node);
-  const replaceChildren = target.replaceChildren;
-  if (typeof replaceChildren !== "function") throw illegalInvocation(operation);
-  replaceChildren.call(target, fragment);
-}
-
-function appendTo(node: SanitizerNodeLike, fragment: SanitizerNodeLike, operation: string): void {
-  const target = insertionTarget(node);
-  const append = target.append;
-  if (typeof append !== "function") throw illegalInvocation(operation);
-  append.call(target, fragment);
-}
-
-function prependTo(node: SanitizerNodeLike, fragment: SanitizerNodeLike, operation: string): void {
-  const target = insertionTarget(node);
-  const prepend = target.prepend;
-  if (typeof prepend !== "function") throw illegalInvocation(operation);
-  prepend.call(target, fragment);
-}
-
-function insertBeforeNode(
-  parent: SanitizerNodeLike,
-  fragment: SanitizerNodeLike,
-  child: SanitizerNodeLike,
-  operation: string,
-): void {
-  const insertBefore = parent.insertBefore;
-  if (typeof insertBefore !== "function") throw illegalInvocation(operation);
-  insertBefore.call(parent, fragment, child);
-}
-
-// --- Option resolution ------------------------------------------------------
 
 let defaultSanitizerInstance: SanitizerImpl | null = null;
 
 function defaultSanitizer(): SanitizerImpl {
-  if (defaultSanitizerInstance === null) defaultSanitizerInstance = new SanitizerImpl();
-  return defaultSanitizerInstance;
+  return (defaultSanitizerInstance ??= new SanitizerImpl());
 }
 
 function readOptions(options: unknown, operation: string): object | null {
@@ -1844,10 +1244,6 @@ function readOptions(options: unknown, operation: string): object | null {
   return options;
 }
 
-function createSanitizer(raw: object, permissiveDefaults: boolean): SanitizerImpl {
-  return new SanitizerImpl(undefined, readConfiguration(raw, permissiveDefaults));
-}
-
 // Resolves `options.sanitizer`. Safe operations always get a sanitizer (the default baseline when
 // none was supplied) and never mutate a caller-supplied one; unsafe ones get null when none was
 // supplied, meaning "insert as parsed".
@@ -1857,8 +1253,7 @@ function resolveSanitizer(
   operation: string,
 ): SanitizerImpl | null {
   const parsed = readOptions(options, operation);
-  if (parsed === null) return safe ? defaultSanitizer() : null;
-  const raw: unknown = Reflect.get(parsed, "sanitizer");
+  const raw: unknown = parsed === null ? undefined : Reflect.get(parsed, "sanitizer");
   if (raw === undefined) return safe ? defaultSanitizer() : null;
   if (raw === "default") return defaultSanitizer();
   if (typeof raw === "string") {
@@ -1867,32 +1262,16 @@ function resolveSanitizer(
   if (raw instanceof SanitizerImpl) {
     if (!safe) return raw;
     // Safe insertion applies removeUnsafe() to a copy: the caller's Sanitizer stays untouched.
-    const clone = new SanitizerImpl(undefined, cloneSanitizerState(raw._state));
+    const clone = new SanitizerImpl(undefined, readConfiguration(exportConfig(raw._state), false));
     clone.removeUnsafe();
     return clone;
   }
   if (typeof raw === "object" && raw !== null) {
-    const instance = createSanitizer(raw, !safe);
+    const instance = new SanitizerImpl(undefined, readConfiguration(raw, !safe));
     if (safe) instance.removeUnsafe();
     return instance;
   }
   throw new TypeError(`Failed to execute '${operation}': invalid sanitizer.`);
-}
-
-function parseFragment(
-  context: SanitizerNodeLike,
-  html: string,
-  sanitizer: SanitizerImpl | null,
-  safe: boolean,
-  operation: string,
-): SanitizerNodeLike {
-  const hooks = requireHooks(operation);
-  // Never materialize declarative shadow roots before sanitizeSubtree runs: moving
-  // template.content into a shadow root hides those nodes from childNodes traversal.
-  const fragment = asNode(hooks.parseFragment(context, html, true, false), operation);
-  if (sanitizer !== null) sanitizeSubtree(fragment, compiledStateOf(sanitizer), safe);
-  if (!safe) hooks.applyDeclarativeShadowRoots?.(fragment);
-  return fragment;
 }
 
 // --- HTML insertion operations ----------------------------------------------
@@ -1900,78 +1279,40 @@ function parseFragment(
 type InsertionMode = "set" | "append" | "prepend" | "before" | "after" | "replace";
 
 /** Sibling insertions parse in the parent's context; child insertions parse in the receiver's. */
-function insertionContext(node: SanitizerNodeLike, mode: InsertionMode): SanitizerNodeLike | null {
-  return mode === "set" || mode === "append" || mode === "prepend"
-    ? node
-    : (node.parentNode ?? null);
+function insertionContext(node: NodeBase, mode: InsertionMode): NodeBase | DetachedDocument | null {
+  return mode === "set" || mode === "append" || mode === "prepend" ? node : node.parentNode;
 }
 
-function insertFragment(
-  node: SanitizerNodeLike,
-  fragment: SanitizerNodeLike,
+function insertFragment(node: NodeBase, fragment: NodeBase, mode: InsertionMode): void {
+  if (mode === "set" || mode === "append" || mode === "prepend") {
+    callOnTarget(node, mode === "set" ? "replaceChildren" : mode, fragment);
+    return;
+  }
+  const parent: NodeBase | DetachedDocument | null = node.parentNode;
+  if (parent === null) return;
+  const reference = mode === "after" ? node.nextSibling : node;
+  parent.insertBefore(fragment, reference);
+  if (mode === "replace") node.remove();
+}
+
+/** Parses in the insertion context, sanitizes, and inserts the fragment. */
+function insertHTML(
+  node: NodeBase,
+  html: string,
+  sanitizer: SanitizerImpl | null,
+  safe: boolean,
   mode: InsertionMode,
   operation: string,
 ): void {
-  switch (mode) {
-    case "set":
-      replaceChildrenOf(node, fragment, operation);
-      return;
-    case "append":
-      appendTo(node, fragment, operation);
-      return;
-    case "prepend":
-      prependTo(node, fragment, operation);
-      return;
-    case "before": {
-      const parent = node.parentNode ?? null;
-      if (parent !== null) insertBeforeNode(parent, fragment, node, operation);
-      return;
-    }
-    case "after":
-      insertAfterNode(node, fragment, operation);
-      return;
-    case "replace":
-      replaceNodeWithFragment(node, fragment, operation);
-      return;
-  }
-}
-
-function nameOperation(operation: Function, name: string): void {
-  Object.defineProperty(operation, "name", {
-    value: name,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-}
-
-/** Builds one sync insertion operation; `safe` selects the default-baseline sanitizing. */
-function createInsertionOperation(name: string, safe: boolean, mode: InsertionMode): HtmlOperation {
-  const operation = function (this: unknown, input: unknown, options: unknown = undefined): void {
-    const node = asNode(this, name);
-    const html = String(input);
-    const sanitizer = resolveSanitizer(options, safe, name);
-    const context = insertionContext(node, mode);
-    if (context === null) return;
-    insertFragment(node, parseFragment(context, html, sanitizer, safe, name), mode, name);
-  };
-  nameOperation(operation, name);
-  return operation;
-}
-
-/** Builds one `stream*HTML` operation, which buffers chunks and inserts once on close. */
-function createStreamOperation(name: string, safe: boolean, mode: InsertionMode): HtmlOperation {
-  const operation = function (this: unknown, options: unknown = undefined): WritableStream<string> {
-    const node = asNode(this, name);
-    const sanitizer = resolveSanitizer(options, safe, name);
-    return createHtmlStream((html) => {
-      const context = insertionContext(node, mode);
-      if (context === null) return;
-      insertFragment(node, parseFragment(context, html, sanitizer, safe, name), mode, name);
-    });
-  };
-  nameOperation(operation, name);
-  return operation;
+  const context = insertionContext(node, mode);
+  if (context === null) return;
+  const hooks = requireHooks(operation);
+  // Never materialize declarative shadow roots before sanitizeSubtree runs: moving
+  // template.content into a shadow root hides those nodes from childNodes traversal.
+  const fragment = asNode(hooks.parseFragment(context, html, true, false), operation);
+  if (sanitizer !== null) sanitizeSubtree(fragment, sanitizer._state, safe);
+  if (!safe) hooks.applyDeclarativeShadowRoots?.(fragment);
+  insertFragment(node, fragment, mode);
 }
 
 // --- Streaming insertion ----------------------------------------------------
@@ -1984,100 +1325,7 @@ interface HtmlStreamSink {
 
 type WritableStreamConstructor = new (sink: HtmlStreamSink) => WritableStream<string>;
 
-class FallbackWriter implements WritableStreamDefaultWriter<string> {
-  readonly closed: Promise<void> = Promise.resolve();
-  readonly ready: Promise<void> = Promise.resolve();
-  _stream: FallbackWritableStream;
-
-  constructor(stream: FallbackWritableStream) {
-    this._stream = stream;
-  }
-
-  get desiredSize(): number | null {
-    return this._stream.locked ? 0 : null;
-  }
-
-  write(chunk?: string): Promise<void> {
-    return this._stream.writeChunk(chunk === undefined ? "" : String(chunk));
-  }
-
-  close(): Promise<void> {
-    return this._stream.closeStream();
-  }
-
-  abort(reason?: unknown): Promise<void> {
-    return this._stream.abortStream(reason);
-  }
-
-  releaseLock(): void {
-    this._stream.releaseWriter();
-  }
-}
-
-/** The fallback used only where the host has no `WritableStream` global. */
-class FallbackWritableStream implements WritableStream<string> {
-  _writer: FallbackWriter | null = null;
-  _sink: HtmlStreamSink;
-  _closed = false;
-  _error: unknown = null;
-
-  constructor(sink: HtmlStreamSink) {
-    this._sink = sink;
-  }
-
-  get locked(): boolean {
-    return this._writer !== null;
-  }
-
-  getWriter(): WritableStreamDefaultWriter<string> {
-    if (this._writer !== null) throw new TypeError("Invalid state: WritableStream is locked");
-    const writer = new FallbackWriter(this);
-    this._writer = writer;
-    return writer;
-  }
-
-  abort(reason?: unknown): Promise<void> {
-    return this.abortStream(reason);
-  }
-
-  close(): Promise<void> {
-    return this.closeStream();
-  }
-
-  writeChunk(chunk: string): Promise<void> {
-    if (this._error !== null) return Promise.reject(this._error);
-    if (this._closed)
-      return Promise.reject(new TypeError("Invalid state: WritableStream is closed"));
-    const result = this._sink.write(chunk);
-    if (result instanceof Promise) {
-      return result.catch((error: unknown) => {
-        this._error = error;
-        throw error;
-      });
-    }
-    return Promise.resolve();
-  }
-
-  closeStream(): Promise<void> {
-    if (this._error !== null) return Promise.reject(this._error);
-    if (this._closed)
-      return Promise.reject(new TypeError("Invalid state: WritableStream is closed"));
-    this._closed = true;
-    const result = this._sink.close();
-    return result instanceof Promise ? result : Promise.resolve();
-  }
-
-  abortStream(reason: unknown): Promise<void> {
-    this._closed = true;
-    this._error = reason;
-    const result = this._sink.abort(reason);
-    return result instanceof Promise ? result : Promise.resolve();
-  }
-
-  releaseWriter(): void {
-    this._writer = null;
-  }
-}
+const utf8Encoder = new TextEncoder();
 
 /**
  * Creates the writable stream behind a `stream*HTML` method. Chunks are buffered up to
@@ -2088,7 +1336,7 @@ function createHtmlStream(apply: (html: string) => void): WritableStream<string>
   let bytes = 0;
   const sink: HtmlStreamSink = {
     write(chunk) {
-      bytes += utf8Length(chunk);
+      bytes += utf8Encoder.encode(chunk).length;
       if (bytes > MAX_STREAM_HTML_BYTES) {
         chunks.length = 0;
         return Promise.reject(
@@ -2100,152 +1348,111 @@ function createHtmlStream(apply: (html: string) => void): WritableStream<string>
       chunks.push(chunk);
     },
     close() {
-      const html = chunks.join("");
+      apply(chunks.join(""));
       chunks.length = 0;
-      apply(html);
     },
     abort() {
       chunks.length = 0;
     },
   };
   const constructor: unknown = Reflect.get(globalThis, "WritableStream");
-  if (typeof constructor === "function") {
-    const Stream = constructor as WritableStreamConstructor;
-    return new Stream(sink);
-  }
-  return new FallbackWritableStream(sink);
-}
-
-function insertAfterNode(
-  node: SanitizerNodeLike,
-  fragment: SanitizerNodeLike,
-  operation: string,
-): void {
-  const parent = node.parentNode ?? null;
-  if (parent === null) return;
-  const next = node.nextSibling ?? null;
-  if (next === null) appendTo(parent, fragment, operation);
-  else insertBeforeNode(parent, fragment, next, operation);
-}
-
-function replaceNodeWithFragment(
-  node: SanitizerNodeLike,
-  fragment: SanitizerNodeLike,
-  operation: string,
-): void {
-  const parent = node.parentNode ?? null;
-  if (parent === null) return;
-  insertBeforeNode(parent, fragment, node, operation);
-  removeFromTree(node);
-}
-
-// --- Document parsing -------------------------------------------------------
-
-function parseHTMLOperation(html: unknown, options: unknown = undefined): unknown {
-  const hooks = requireHooks("parseHTML");
-  const markup = String(html);
-  const sanitizer = resolveSanitizer(options, true, "parseHTML");
-  const document = asNode(hooks.parseDocument(markup, true), "parseHTML");
-  if (sanitizer !== null) sanitizeSubtree(document, compiledStateOf(sanitizer), true);
-  return document;
-}
-
-function parseHTMLUnsafeOperation(html: unknown, options: unknown = undefined): unknown {
-  const hooks = requireHooks("parseHTMLUnsafe");
-  const markup = String(html);
-  const sanitizer = resolveSanitizer(options, false, "parseHTMLUnsafe");
-  const document = asNode(hooks.parseDocument(markup, true), "parseHTMLUnsafe");
-  if (sanitizer !== null) sanitizeSubtree(document, compiledStateOf(sanitizer), false);
-  return document;
+  const Stream = constructor as WritableStreamConstructor;
+  return new Stream(sink);
 }
 
 // --- Installation -----------------------------------------------------------
 
 type HtmlOperation = (this: unknown, ...args: unknown[]) => unknown;
 
-const ELEMENT_HTML_OPERATIONS: Readonly<Record<string, HtmlOperation>> = {
-  setHTML: createInsertionOperation("setHTML", true, "set"),
-  setHTMLUnsafe: createInsertionOperation("setHTMLUnsafe", false, "set"),
-  appendHTML: createInsertionOperation("appendHTML", true, "append"),
-  prependHTML: createInsertionOperation("prependHTML", true, "prepend"),
-  beforeHTML: createInsertionOperation("beforeHTML", true, "before"),
-  afterHTML: createInsertionOperation("afterHTML", true, "after"),
-  replaceWithHTML: createInsertionOperation("replaceWithHTML", true, "replace"),
-  appendHTMLUnsafe: createInsertionOperation("appendHTMLUnsafe", false, "append"),
-  prependHTMLUnsafe: createInsertionOperation("prependHTMLUnsafe", false, "prepend"),
-  beforeHTMLUnsafe: createInsertionOperation("beforeHTMLUnsafe", false, "before"),
-  afterHTMLUnsafe: createInsertionOperation("afterHTMLUnsafe", false, "after"),
-  replaceWithHTMLUnsafe: createInsertionOperation("replaceWithHTMLUnsafe", false, "replace"),
-  streamHTML: createStreamOperation("streamHTML", true, "set"),
-  streamAppendHTML: createStreamOperation("streamAppendHTML", true, "append"),
-  streamPrependHTML: createStreamOperation("streamPrependHTML", true, "prepend"),
-  streamBeforeHTML: createStreamOperation("streamBeforeHTML", true, "before"),
-  streamAfterHTML: createStreamOperation("streamAfterHTML", true, "after"),
-  streamReplaceWithHTML: createStreamOperation("streamReplaceWithHTML", true, "replace"),
-  streamHTMLUnsafe: createStreamOperation("streamHTMLUnsafe", false, "set"),
-  streamAppendHTMLUnsafe: createStreamOperation("streamAppendHTMLUnsafe", false, "append"),
-  streamPrependHTMLUnsafe: createStreamOperation("streamPrependHTMLUnsafe", false, "prepend"),
-  streamBeforeHTMLUnsafe: createStreamOperation("streamBeforeHTMLUnsafe", false, "before"),
-  streamAfterHTMLUnsafe: createStreamOperation("streamAfterHTMLUnsafe", false, "after"),
-  streamReplaceWithHTMLUnsafe: createStreamOperation(
-    "streamReplaceWithHTMLUnsafe",
-    false,
-    "replace",
-  ),
-};
-
-const SHADOW_ROOT_HTML_OPERATIONS: Readonly<Record<string, HtmlOperation>> = {
-  setHTML: ELEMENT_HTML_OPERATIONS.setHTML,
-  setHTMLUnsafe: ELEMENT_HTML_OPERATIONS.setHTMLUnsafe,
-  appendHTML: ELEMENT_HTML_OPERATIONS.appendHTML,
-  prependHTML: ELEMENT_HTML_OPERATIONS.prependHTML,
-  appendHTMLUnsafe: ELEMENT_HTML_OPERATIONS.appendHTMLUnsafe,
-  prependHTMLUnsafe: ELEMENT_HTML_OPERATIONS.prependHTMLUnsafe,
-  streamHTML: ELEMENT_HTML_OPERATIONS.streamHTML,
-  streamAppendHTML: ELEMENT_HTML_OPERATIONS.streamAppendHTML,
-  streamPrependHTML: ELEMENT_HTML_OPERATIONS.streamPrependHTML,
-  streamHTMLUnsafe: ELEMENT_HTML_OPERATIONS.streamHTMLUnsafe,
-  streamAppendHTMLUnsafe: ELEMENT_HTML_OPERATIONS.streamAppendHTMLUnsafe,
-  streamPrependHTMLUnsafe: ELEMENT_HTML_OPERATIONS.streamPrependHTMLUnsafe,
-};
-
-const CHARACTER_DATA_HTML_OPERATIONS: Readonly<Record<string, HtmlOperation>> = {
-  beforeHTML: ELEMENT_HTML_OPERATIONS.beforeHTML,
-  afterHTML: ELEMENT_HTML_OPERATIONS.afterHTML,
-  replaceWithHTML: ELEMENT_HTML_OPERATIONS.replaceWithHTML,
-  beforeHTMLUnsafe: ELEMENT_HTML_OPERATIONS.beforeHTMLUnsafe,
-  afterHTMLUnsafe: ELEMENT_HTML_OPERATIONS.afterHTMLUnsafe,
-  replaceWithHTMLUnsafe: ELEMENT_HTML_OPERATIONS.replaceWithHTMLUnsafe,
-  streamBeforeHTML: ELEMENT_HTML_OPERATIONS.streamBeforeHTML,
-  streamAfterHTML: ELEMENT_HTML_OPERATIONS.streamAfterHTML,
-  streamReplaceWithHTML: ELEMENT_HTML_OPERATIONS.streamReplaceWithHTML,
-  streamBeforeHTMLUnsafe: ELEMENT_HTML_OPERATIONS.streamBeforeHTMLUnsafe,
-  streamAfterHTMLUnsafe: ELEMENT_HTML_OPERATIONS.streamAfterHTMLUnsafe,
-  streamReplaceWithHTMLUnsafe: ELEMENT_HTML_OPERATIONS.streamReplaceWithHTMLUnsafe,
-};
-
-function installOperation(proto: object, name: string, operation: HtmlOperation): void {
-  const existing = Object.getOwnPropertyDescriptor(proto, name);
-  if (existing !== undefined) {
-    // Never replace a member another module owns, and never touch a non-configurable one.
-    if (typeof existing.value === "function" || !existing.configurable) return;
-  }
-  Object.defineProperty(proto, name, {
-    value: operation,
-    writable: true,
-    enumerable: true,
+/** Names one operation and sets its IDL length. */
+function nameOperation(operation: Function, name: string, length: number): void {
+  const descriptor = (value: unknown): PropertyDescriptor => ({
+    value,
+    writable: false,
+    enumerable: false,
     configurable: true,
   });
+  Object.defineProperty(operation, "name", descriptor(name));
+  Object.defineProperty(operation, "length", descriptor(length));
 }
 
-function installStaticOperation(
-  target: Function & { readonly prototype: object },
+/**
+ * Builds one insertion operation: sync and streaming, safe and unsafe all parse, sanitize and
+ * insert through `insertHTML`. Streaming validates its options eagerly and inserts once on close.
+ */
+function createInsertionOperation(
   name: string,
-  operation: HtmlOperation,
-): void {
+  safe: boolean,
+  mode: InsertionMode,
+  stream: boolean,
+): HtmlOperation {
+  const operation = function (
+    this: unknown,
+    input: unknown,
+    options: unknown = undefined,
+  ): unknown {
+    const node = asNode(this, name);
+    if (stream) {
+      const sanitizer = resolveSanitizer(input, safe, name);
+      return createHtmlStream((html) => insertHTML(node, html, sanitizer, safe, mode, name));
+    }
+    const html = String(input);
+    const sanitizer = resolveSanitizer(options, safe, name);
+    insertHTML(node, html, sanitizer, safe, mode, name);
+    return undefined;
+  };
+  nameOperation(operation, name, stream ? 0 : 1);
+  return operation;
+}
+
+/** Builds `Document.parseHTML` or `Document.parseHTMLUnsafe`: parse, then sanitize if asked. */
+function createParseOperation(name: string, safe: boolean): HtmlOperation {
+  const operation = function (html: unknown, options: unknown = undefined): unknown {
+    const hooks = requireHooks(name);
+    const markup = String(html);
+    const sanitizer = resolveSanitizer(options, safe, name);
+    const document = asNode(hooks.parseDocument(markup, true), name);
+    if (sanitizer !== null) sanitizeSubtree(document, sanitizer._state, safe);
+    return document;
+  };
+  nameOperation(operation, name, 1);
+  return operation;
+}
+
+// Every insertion operation: [mode, sync name, stream name].
+const INSERTION_TABLE: readonly (readonly [InsertionMode, string, string])[] = [
+  ["set", "setHTML", "streamHTML"],
+  ["append", "appendHTML", "streamAppendHTML"],
+  ["prepend", "prependHTML", "streamPrependHTML"],
+  ["before", "beforeHTML", "streamBeforeHTML"],
+  ["after", "afterHTML", "streamAfterHTML"],
+  ["replace", "replaceWithHTML", "streamReplaceWithHTML"],
+];
+
+/** Builds the sync and streaming operations for the given modes, safe and unsafe variants. */
+function insertionOperationsFor(modes: readonly InsertionMode[]): Record<string, HtmlOperation> {
+  const operations: Record<string, HtmlOperation> = {};
+  for (const [mode, sync, stream] of INSERTION_TABLE) {
+    if (!modes.includes(mode)) continue;
+    for (const safe of [true, false]) {
+      const suffix = safe ? "" : "Unsafe";
+      operations[sync + suffix] = createInsertionOperation(sync + suffix, safe, mode, false);
+      operations[stream + suffix] = createInsertionOperation(stream + suffix, safe, mode, true);
+    }
+  }
+  return operations;
+}
+
+const ELEMENT_HTML_OPERATIONS = insertionOperationsFor(INSERTION_TABLE.map(([mode]) => mode));
+const SHADOW_ROOT_HTML_OPERATIONS = insertionOperationsFor(["set", "append", "prepend"]);
+const CHARACTER_DATA_HTML_OPERATIONS = insertionOperationsFor(["before", "after", "replace"]);
+
+/** Defines one operation without replacing a member another module owns. */
+function defineOperation(target: object, name: string, operation: HtmlOperation): void {
   const existing = Object.getOwnPropertyDescriptor(target, name);
-  if (existing !== undefined) {
-    if (typeof existing.value === "function" || !existing.configurable) return;
+  // Never touch a member another module owns or a non-configurable one.
+  if (existing !== undefined && (typeof existing.value === "function" || !existing.configurable)) {
+    return;
   }
   Object.defineProperty(target, name, {
     value: operation,
@@ -2255,27 +1462,28 @@ function installStaticOperation(
   });
 }
 
-function installOperations(
-  proto: object,
-  operations: Readonly<Record<string, HtmlOperation>>,
-): void {
-  for (const name of Object.keys(operations)) installOperation(proto, name, operations[name]);
-}
-
 /** Installs the Sanitizer interface, the document parsers, and the insertion operations. */
 export function installSanitizerApi(targets: SanitizerInstallTargets): {
   Sanitizer: typeof SanitizerImpl;
 } {
   activeHooks = targets.hooks;
-  installStaticOperation(targets.Document, "parseHTML", parseHTMLOperation);
-  installStaticOperation(targets.Document, "parseHTMLUnsafe", parseHTMLUnsafeOperation);
-  if (targets.DocumentImpl !== undefined) {
-    installStaticOperation(targets.DocumentImpl, "parseHTML", parseHTMLOperation);
-    installStaticOperation(targets.DocumentImpl, "parseHTMLUnsafe", parseHTMLUnsafeOperation);
+  const parseHTML = createParseOperation("parseHTML", true);
+  const parseHTMLUnsafe = createParseOperation("parseHTMLUnsafe", false);
+  for (const target of [targets.Document, targets.DocumentImpl]) {
+    if (target === undefined) continue;
+    defineOperation(target, "parseHTML", parseHTML);
+    defineOperation(target, "parseHTMLUnsafe", parseHTMLUnsafe);
   }
-  installOperations(targets.Element.prototype, ELEMENT_HTML_OPERATIONS);
-  installOperations(targets.ShadowRoot.prototype, SHADOW_ROOT_HTML_OPERATIONS);
-  installOperations(targets.CharacterData.prototype, CHARACTER_DATA_HTML_OPERATIONS);
+  const prototypes: readonly (readonly [object, Record<string, HtmlOperation>])[] = [
+    [targets.Element.prototype, ELEMENT_HTML_OPERATIONS],
+    [targets.ShadowRoot.prototype, SHADOW_ROOT_HTML_OPERATIONS],
+    [targets.CharacterData.prototype, CHARACTER_DATA_HTML_OPERATIONS],
+  ];
+  for (const [proto, operations] of prototypes) {
+    for (const [name, operation] of Object.entries(operations)) {
+      defineOperation(proto, name, operation);
+    }
+  }
   return { Sanitizer: SanitizerImpl };
 }
 
@@ -2288,6 +1496,5 @@ export function sanitizeTree(
 ): void {
   const node = asNode(root, "sanitizeTree");
   const sanitizer = resolveSanitizer(options, safe, "sanitizeTree");
-  if (sanitizer === null) return;
-  sanitizeSubtree(node, compiledStateOf(sanitizer), safe);
+  if (sanitizer !== null) sanitizeSubtree(node, sanitizer._state, safe);
 }

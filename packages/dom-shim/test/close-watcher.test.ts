@@ -19,156 +19,124 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("is an EventTarget and constructs without options", () => {
+function track(watcher: CloseWatcher): string[] {
+  const events: string[] = [];
+  watcher.addEventListener("cancel", (event) => events.push(`cancel:${event.cancelable}`));
+  watcher.addEventListener("close", () => events.push("close"));
+  return events;
+}
+
+it("is an EventTarget with the pinned CloseWatcher shape", () => {
   const watcher = new CloseWatcher();
   vi.stubGlobal("EventTarget", KsEventTarget);
-  expect(watcher).toBeInstanceOf(EventTarget);
-  expect(Object.getPrototypeOf(CloseWatcher)).toBe(KsEventTarget);
-  expect(Object.getPrototypeOf(CloseWatcher.prototype)).toBe(KsEventTarget.prototype);
-});
-
-it("exposes the pinned CloseWatcher interface shape", () => {
-  expect(CloseWatcher.name).toBe("CloseWatcher");
-  expect(CloseWatcher.length).toBe(0);
-  expect(Object.prototype.toString.call(CloseWatcher.prototype)).toBe("[object CloseWatcher]");
+  expect([
+    watcher instanceof EventTarget,
+    Object.getPrototypeOf(CloseWatcher),
+    Object.getPrototypeOf(CloseWatcher.prototype),
+  ]).toEqual([true, KsEventTarget, KsEventTarget.prototype]);
+  expect([
+    CloseWatcher.name,
+    CloseWatcher.length,
+    Object.prototype.toString.call(CloseWatcher.prototype),
+  ]).toEqual(["CloseWatcher", 0, "[object CloseWatcher]"]);
   for (const name of ["requestClose", "close", "destroy"]) {
     const descriptor = Object.getOwnPropertyDescriptor(CloseWatcher.prototype, name);
-    expect(descriptor?.enumerable).toBe(true);
-    expect(descriptor?.value.length).toBe(0);
+    expect([descriptor?.enumerable, descriptor?.value.length]).toEqual([true, 0]);
   }
   for (const name of ["oncancel", "onclose"]) {
     const descriptor = Object.getOwnPropertyDescriptor(CloseWatcher.prototype, name);
-    expect(descriptor?.enumerable).toBe(true);
-    expect(typeof descriptor?.get).toBe("function");
-    expect(typeof descriptor?.set).toBe("function");
+    expect([descriptor?.enumerable, typeof descriptor?.get, typeof descriptor?.set]).toEqual([
+      true,
+      "function",
+      "function",
+    ]);
   }
 });
 
-it("requestClose() fires cancel then close", () => {
-  const events: string[] = [];
-  const watcher = new CloseWatcher();
-  watcher.addEventListener("cancel", (event) => events.push(`cancel:${event.cancelable}`));
-  watcher.addEventListener("close", () => events.push("close"));
-
-  watcher.requestClose();
-
-  expect(events).toEqual(["cancel:true", "close"]);
+it("requestClose fires cancel then close and preventDefault suppresses close", () => {
+  const first = new CloseWatcher();
+  const firstEvents = track(first);
+  first.requestClose();
+  expect(firstEvents).toEqual(["cancel:true", "close"]);
+  const second = new CloseWatcher();
+  const secondEvents = track(second);
+  second.addEventListener("cancel", (event) => event.preventDefault());
+  second.requestClose();
+  expect([secondEvents, second._isActive()]).toEqual([["cancel:true"], true]);
 });
 
-it("preventDefault() on cancel suppresses close", () => {
+it("guards reentrant requestClose and marks inactive before close dispatch", () => {
+  const first = new CloseWatcher();
   const events: string[] = [];
-  const watcher = new CloseWatcher();
-  watcher.addEventListener("cancel", (event) => {
-    events.push(`cancel:${event.cancelable}`);
-    event.preventDefault();
-  });
-  watcher.addEventListener("close", () => events.push("close"));
-
-  watcher.requestClose();
-
-  expect(events).toEqual(["cancel:true"]);
-  expect(watcher._isActive()).toBe(true);
-});
-
-it("does not recurse when requestClose() runs inside oncancel", () => {
-  const events: string[] = [];
-  const watcher = new CloseWatcher();
-  watcher.oncancel = () => {
+  first.oncancel = () => {
     events.push("cancel");
-    watcher.requestClose();
+    first.requestClose();
   };
-  watcher.onclose = () => events.push("close");
-
-  watcher.requestClose();
-
-  expect(events).toEqual(["cancel", "close"]);
-});
-
-it("dispatches close after the watcher is inactive", () => {
-  const events: string[] = [];
-  const watcher = new CloseWatcher();
+  first.onclose = () => events.push("close");
+  first.requestClose();
+  const second = new CloseWatcher();
+  const secondEvents: string[] = [];
   let activeDuringClose: boolean | null = null;
-  watcher.oncancel = () => events.push("cancel");
-  watcher.onclose = () => {
-    events.push("close");
-    activeDuringClose = watcher._isActive();
-    watcher.requestClose();
-    events.push("after-request");
+  second.oncancel = () => secondEvents.push("cancel");
+  second.onclose = () => {
+    secondEvents.push("close");
+    activeDuringClose = second._isActive();
+    second.requestClose();
+    secondEvents.push("after-request");
   };
-
-  watcher.requestClose();
-
-  expect(activeDuringClose).toBe(false);
-  expect(events).toEqual(["cancel", "close", "after-request"]);
+  second.requestClose();
+  expect([events, activeDuringClose, secondEvents]).toEqual([
+    ["cancel", "close"],
+    false,
+    ["cancel", "close", "after-request"],
+  ]);
 });
 
-it("destroy() prevents both events", () => {
-  const events: string[] = [];
-  const watcher = new CloseWatcher();
-  watcher.addEventListener("cancel", () => events.push("cancel"));
-  watcher.addEventListener("close", () => events.push("close"));
-
-  watcher.destroy();
-  watcher.requestClose();
+it("destroy prevents both events", () => {
+  const destroyed = new CloseWatcher();
+  const destroyedEvents = track(destroyed);
+  destroyed.destroy();
+  destroyed.requestClose();
   processCloseWatcherCloseRequest();
-
-  expect(events).toEqual([]);
-  expect(watcher._isActive()).toBe(false);
+  expect([destroyedEvents, destroyed._isActive()]).toEqual([[], false]);
 });
 
 it("constructs inactive for an already-aborted signal", () => {
-  const events: string[] = [];
   const watcher = new CloseWatcher({ signal: AbortSignal.abort() });
-  watcher.oncancel = () => events.push("cancel");
-  watcher.onclose = () => events.push("close");
-
+  const events = track(watcher);
   watcher.requestClose();
   processCloseWatcherCloseRequest();
-
-  expect(events).toEqual([]);
-  expect(watcher._isActive()).toBe(false);
+  expect([events, watcher._isActive()]).toEqual([[], false]);
 });
 
 it("destroys when the signal aborts later", () => {
   const controller = new AbortController();
-  const events: string[] = [];
   const watcher = new CloseWatcher({ signal: controller.signal });
-  watcher.oncancel = () => events.push("cancel");
-  watcher.onclose = () => events.push("close");
-
+  const events = track(watcher);
   controller.abort();
   watcher.requestClose();
   processCloseWatcherCloseRequest();
-
-  expect(events).toEqual([]);
-  expect(watcher._isActive()).toBe(false);
+  expect([events, watcher._isActive()]).toEqual([[], false]);
 });
 
 it("fires close only once when the signal aborts after a close", () => {
   const controller = new AbortController();
-  const events: string[] = [];
   const watcher = new CloseWatcher({ signal: controller.signal });
-  watcher.oncancel = () => events.push("cancel");
-  watcher.onclose = () => events.push("close");
-
+  const events = track(watcher);
   watcher.requestClose();
   controller.abort();
-
-  expect(events).toEqual(["cancel", "close"]);
+  expect(events).toEqual(["cancel:true", "close"]);
 });
 
 it("lets a new watcher open a fresh group after the signal aborts", () => {
   const controller = new AbortController();
   new CloseWatcher({ signal: controller.signal });
   controller.abort();
-
+  const fresh = new CloseWatcher();
   const events: string[] = [];
-  const watcher = new CloseWatcher();
-  watcher.oncancel = () => events.push("cancel");
-  watcher.onclose = () => events.push("close");
-
+  fresh.oncancel = () => events.push("cancel");
+  fresh.onclose = () => events.push("close");
   processCloseWatcherCloseRequest();
-
   expect(events).toEqual(["cancel", "close"]);
 });
 
@@ -176,7 +144,7 @@ it("rejects a signal that is not an AbortSignal", () => {
   expect(() => new CloseWatcher({ signal: {} as AbortSignal })).toThrow(TypeError);
 });
 
-it("runs oncancel and onclose in registration order with addEventListener", () => {
+it("runs handlers in registration order and removes cleared handlers", () => {
   const events: string[] = [];
   const watcher = new CloseWatcher();
   watcher.addEventListener("cancel", () => events.push("listener-1"));
@@ -184,9 +152,7 @@ it("runs oncancel and onclose in registration order with addEventListener", () =
   watcher.addEventListener("cancel", () => events.push("listener-2"));
   watcher.onclose = () => events.push("close-handler");
   watcher.addEventListener("close", () => events.push("close-listener"));
-
   watcher.requestClose();
-
   expect(events).toEqual([
     "listener-1",
     "handler",
@@ -194,24 +160,17 @@ it("runs oncancel and onclose in registration order with addEventListener", () =
     "close-handler",
     "close-listener",
   ]);
-  expect(watcher.oncancel).toBeTypeOf("function");
-  expect(watcher.onclose).toBeTypeOf("function");
+  expect([typeof watcher.oncancel, typeof watcher.onclose]).toEqual(["function", "function"]);
+  const cleared = new CloseWatcher();
+  const clearedEvents: string[] = [];
+  cleared.oncancel = () => clearedEvents.push("handler");
+  cleared.oncancel = null;
+  cleared.addEventListener("close", () => clearedEvents.push("close"));
+  cleared.requestClose();
+  expect([clearedEvents, cleared.oncancel]).toEqual([["close"], null]);
 });
 
-it("removes a cleared handler attribute", () => {
-  const events: string[] = [];
-  const watcher = new CloseWatcher();
-  watcher.oncancel = () => events.push("handler");
-  watcher.oncancel = null;
-  watcher.addEventListener("close", () => events.push("close"));
-
-  watcher.requestClose();
-
-  expect(events).toEqual(["close"]);
-  expect(watcher.oncancel).toBe(null);
-});
-
-it("consumes activation only when a cancel is prevented", () => {
+it("consumes activation only when a cancel is prevented and shares permission across a group", () => {
   const events: Array<{ cancelable: boolean; prevented: boolean }> = [];
   notifyCloseWatcherUserActivation();
   const watcher = new CloseWatcher();
@@ -220,44 +179,32 @@ it("consumes activation only when a cancel is prevented", () => {
     events.push({ cancelable: event.cancelable, prevented: prevent });
     if (prevent) event.preventDefault();
   });
-
   processCloseWatcherCloseRequest();
-  expect(events).toEqual([{ cancelable: true, prevented: true }]);
-  expect(watcher._isActive()).toBe(true);
-
+  expect([events, watcher._isActive()]).toEqual([[{ cancelable: true, prevented: true }], true]);
   processCloseWatcherCloseRequest();
-  expect(events).toEqual([
-    { cancelable: true, prevented: true },
-    { cancelable: false, prevented: false },
+  expect([events, watcher._isActive()]).toEqual([
+    [
+      { cancelable: true, prevented: true },
+      { cancelable: false, prevented: false },
+    ],
+    false,
   ]);
-  expect(watcher._isActive()).toBe(false);
-});
-
-it("shares one prevent-close permission across a group opened before the activation", () => {
-  const events: Array<{ name: string; cancelable: boolean }> = [];
+  const groupEvents: Array<{ name: string; cancelable: boolean }> = [];
   for (const name of ["watcher1", "watcher2"]) {
-    const watcher = new CloseWatcher();
-    watcher.addEventListener("cancel", (event) =>
-      events.push({ name, cancelable: event.cancelable }),
+    const member = new CloseWatcher();
+    member.addEventListener("cancel", (event) =>
+      groupEvents.push({ name, cancelable: event.cancelable }),
     );
   }
   notifyCloseWatcherUserActivation();
-
   processCloseWatcherCloseRequest();
-
-  expect(events).toEqual([
+  expect(groupEvents).toEqual([
     { name: "watcher2", cancelable: true },
     { name: "watcher1", cancelable: true },
   ]);
 });
 
-// The y/n sequences are the WPT user-activation cases: 'y' means a user interaction preceded that
-// watcher's construction, so its cancel may be prevented only while the manager still has room.
-const GROUPING_CASES: Array<{
-  sequence: string;
-  names: string[];
-  cancelable: boolean[];
-}> = [
+const GROUPING_CASES: Array<{ sequence: string; names: string[]; cancelable: boolean[] }> = [
   { sequence: "n", names: ["watcher1"], cancelable: [false] },
   { sequence: "nn", names: ["watcher2", "watcher1"], cancelable: [false, false] },
   {
@@ -281,8 +228,9 @@ const GROUPING_CASES: Array<{
   },
 ];
 
-for (const { sequence, names, cancelable } of GROUPING_CASES) {
-  it(`groups watchers for the sequence ${sequence}`, () => {
+it("groups watchers for every y/n activation sequence", () => {
+  for (const { sequence, names, cancelable } of GROUPING_CASES) {
+    resetCloseWatcherManager();
     const events: Array<{ name: string; cancelable: boolean }> = [];
     for (let index = 0; index < sequence.length; index++) {
       if (sequence[index] === "y") notifyCloseWatcherUserActivation();
@@ -292,20 +240,13 @@ for (const { sequence, names, cancelable } of GROUPING_CASES) {
         events.push({ name, cancelable: event.cancelable }),
       );
     }
-
-    for (let request = 0; request <= sequence.length; request++) {
-      processCloseWatcherCloseRequest();
-    }
-
+    for (let request = 0; request <= sequence.length; request++) processCloseWatcherCloseRequest();
     expect(events.map((event) => event.name)).toEqual(names);
     expect(events.map((event) => event.cancelable)).toEqual(cancelable);
-  });
-}
+  }
+});
 
-it("prunes an empty group that is not the last one", () => {
-  // One activation allows two groups. Destroying the first leaves a hole in the
-  // middle; if it is not pruned, groups.length stays 2 and the second watcher's
-  // cancel becomes non-cancelable when the spec makes it cancelable.
+it("prunes middle empty groups and decrements allowed groups once per request", () => {
   notifyCloseWatcherUserActivation();
   const first = new CloseWatcher();
   const second = new CloseWatcher();
@@ -314,31 +255,25 @@ it("prunes an empty group that is not the last one", () => {
   first.destroy();
   processCloseWatcherCloseRequest();
   expect(seen).toEqual([true]);
-});
-
-it("decrements the allowed group count once per close request", () => {
-  // Two watchers in one group must not each consume a group slot.
+  resetCloseWatcherManager();
   notifyCloseWatcherUserActivation();
   const watchers = ["a", "b", "c"].map(() => new CloseWatcher());
-  const seen: Array<[string, boolean]> = [];
-  for (const [index, watcher] of watchers.entries()) {
-    watcher.addEventListener("cancel", (event) => seen.push([String(index), event.cancelable]));
-  }
+  const seenOnce: Array<[string, boolean]> = [];
+  for (const [index, watcher] of watchers.entries())
+    watcher.addEventListener("cancel", (event) => seenOnce.push([String(index), event.cancelable]));
   notifyCloseWatcherUserActivation();
   processCloseWatcherCloseRequest();
   processCloseWatcherCloseRequest();
-  expect(seen.every(([, cancelable]) => cancelable)).toBe(true);
-});
-
-it("still decrements the allowed group count when a cancel is prevented", () => {
+  expect(seenOnce.every(([, cancelable]) => cancelable)).toBe(true);
+  resetCloseWatcherManager();
   notifyCloseWatcherUserActivation();
-  const first = new CloseWatcher();
-  first.addEventListener("cancel", (event) => event.preventDefault());
+  const prevented = new CloseWatcher();
+  prevented.addEventListener("cancel", (event) => event.preventDefault());
   processCloseWatcherCloseRequest();
   notifyCloseWatcherUserActivation();
-  const second = new CloseWatcher();
-  const seen: boolean[] = [];
-  second.addEventListener("cancel", (event) => seen.push(event.cancelable));
+  const after = new CloseWatcher();
+  const afterSeen: boolean[] = [];
+  after.addEventListener("cancel", (event) => afterSeen.push(event.cancelable));
   processCloseWatcherCloseRequest();
-  expect(seen).toEqual([false]);
+  expect(afterSeen).toEqual([false]);
 });

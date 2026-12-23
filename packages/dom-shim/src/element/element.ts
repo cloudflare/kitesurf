@@ -60,6 +60,7 @@ import { hasLayoutBox, getRect } from "../layout/cheap.js";
 import { isToolFormActive, isToolSubmitActive } from "../model-context.js";
 import { maybeScheduleSlotchange } from "../events/slotchange.js";
 import { dispatchTrustedEvent } from "../events/dispatch.js";
+import * as pointerCapture from "../events/pointer-capture-live.js";
 import {
   installConnectedNamedGlobals,
   namedGlobalIdOf,
@@ -111,6 +112,7 @@ import {
   camelToDash,
 } from "../util/strings.js";
 import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
+import { toDOMString } from "../webidl-binding.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
 import {
@@ -158,6 +160,104 @@ const attributeStyleMaps = new WeakMap<object, StylePropertyMap>();
 const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyleMap>>();
 const inlineStyleResync = new WeakMap<object, (text: string | null) => void>();
 const inlineStyleProxies = new WeakMap<object, ReturnType<typeof makeStyleDeclaration>>();
+const DATASET_CACHE = new WeakMap<object, Record<string, string>>();
+
+// XML Name production (https://www.w3.org/TR/xml/#NT-Name), the code-point ranges a
+// dataset attribute name may use.
+const XML_NAME_RE =
+  /^[:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u1FFF\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][:A-Z_a-z0-9.\-\u00B7\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0300-\u036F\u0370-\u1FFF\u200C-\u200D\u203F-\u2040\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}]*$/u;
+
+const datasetAttr = (property: string): string => "data-" + camelToDash(property);
+
+const isInvalidDatasetProperty = (name: string): boolean => /-[a-z]/.test(name);
+
+const datasetSuffixToCamel = (suffix: string): string | null =>
+  /[A-Z]/.test(suffix)
+    ? null
+    : suffix.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
+
+function listDataAttrs(element: Element): string[] {
+  const seen = new Set<string>();
+  for (const attribute of element.attributes) {
+    if (!attribute || attribute.namespaceURI != null) continue;
+    const localName = attribute.localName ?? attribute.name ?? attribute.nodeName;
+    if (typeof localName !== "string" || !localName.startsWith("data-")) continue;
+    const camel = datasetSuffixToCamel(localName.slice(5));
+    if (camel !== null) seen.add(camel);
+  }
+  return [...seen];
+}
+
+/** The cached DOMStringMap for an HTML, SVG or MathML element, else undefined. */
+export function getCachedDataset(element: Element): Record<string, string> | undefined {
+  const cached = DATASET_CACHE.get(element);
+  if (cached) return cached;
+  const ns = element.namespaceURI;
+  if (ns !== HTML_NS && ns !== SVG_NS && ns !== MATHML_NS) return undefined;
+  const backing: Record<string, string> = Object.create(
+    ksGlobal.DOMStringMap?.prototype ?? Object.prototype,
+  );
+  const proxy = new Proxy(backing, {
+    get(target, property, receiver): unknown {
+      if (typeof property === "string" && !isInvalidDatasetProperty(property)) {
+        const value = element.getAttributeNS(null, datasetAttr(property));
+        if (value !== null) return value;
+      }
+      return Reflect.get(target, property, receiver);
+    },
+    set(_target, property, value): boolean {
+      if (typeof property !== "string") return false;
+      if (isInvalidDatasetProperty(property)) {
+        throw new DOMException(
+          "Failed to set a named property on 'DOMStringMap': 'data-' followed by a lowercase letter is invalid.",
+          "SyntaxError",
+        );
+      }
+      const attributeName = datasetAttr(property);
+      if (!XML_NAME_RE.test(attributeName)) {
+        throw new DOMException(
+          `Failed to execute 'DOMStringMap': '${attributeName}' is not a valid attribute name.`,
+          "InvalidCharacterError",
+        );
+      }
+      element.setAttributeNS(null, attributeName, toDOMString(value));
+      return true;
+    },
+    has(target, property): boolean {
+      if (
+        typeof property === "string" &&
+        !isInvalidDatasetProperty(property) &&
+        element.hasAttributeNS(null, datasetAttr(property))
+      ) {
+        return true;
+      }
+      return Reflect.has(target, property);
+    },
+    deleteProperty(_target, property): boolean {
+      if (typeof property !== "string") return false;
+      if (!isInvalidDatasetProperty(property)) {
+        element.removeAttributeNS(null, datasetAttr(property));
+      }
+      return true;
+    },
+    ownKeys(): string[] {
+      return listDataAttrs(element);
+    },
+    getOwnPropertyDescriptor(_target, property): PropertyDescriptor | undefined {
+      if (typeof property !== "string" || isInvalidDatasetProperty(property)) return undefined;
+      const attributeName = datasetAttr(property);
+      if (!element.hasAttributeNS(null, attributeName)) return undefined;
+      return {
+        value: element.getAttributeNS(null, attributeName),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      };
+    },
+  });
+  DATASET_CACHE.set(element, proxy);
+  return proxy;
+}
 const longhandKeysCache = new Map<string, string[]>();
 // Cap non-empty `_attrFlatCache` retention across large DOMs without pinning detached wrappers.
 const ATTR_FLAT_CACHE_LIMIT = 512;
@@ -303,7 +403,7 @@ function reflectedTokenList(
   cache: WeakMap<object, DOMTokenListCls>,
   attrName: string,
   supportedTokens?: ReadonlySet<string>,
-) {
+): DOMTokenListCls {
   const cached = cache.get(el);
   if (cached) return cached;
   const list = makeDOMTokenList(el, attrName, supportedTokens);
@@ -1111,6 +1211,12 @@ class Element extends NodeBase implements Idl.Element {
   }
   set className(value) {
     this.setAttribute("class", String(value));
+  }
+  get slot(): string {
+    return this.getAttribute("slot") ?? "";
+  }
+  set slot(value: string) {
+    this.setAttribute("slot", String(value));
   }
   get sheet(): Idl.CSSStyleSheet | null {
     const tag = this.tagName;
@@ -2232,6 +2338,14 @@ class Element extends NodeBase implements Idl.Element {
   animate(keyframes: object | null, options?: number | Idl.KeyframeAnimationOptions): KsAnimation {
     return animateElement(this, keyframes, options);
   }
+  requestFullscreen(_options?: Idl.FullscreenOptions): Promise<void> {
+    queueMicrotask(() => {
+      dispatchTrustedEvent(this, new KsEvent("fullscreenerror", { bubbles: true, composed: true }));
+    });
+    // Headless: fullscreen has no backing window, and the Fullscreen API rejects
+    // with TypeError when the environment cannot grant it.
+    return Promise.reject(new TypeError("Fullscreen is not supported in this environment"));
+  }
   // Limitation: script animations only. CSS animations and transitions run in stylo and
   // never become Animation objects, so they are not listed here.
   getAnimations(options?: Idl.GetAnimationsOptions): KsAnimation[] {
@@ -3054,92 +3168,6 @@ class Element extends NodeBase implements Idl.Element {
   select(): void {}
   setSelectionRange(_start: number, _end: number, _dir?: string): void {}
 
-  // HTML, SVG and MathML elements expose dataset. Names with an ASCII uppercase
-  // letter after data- are not exposed.
-  // https://html.spec.whatwg.org/#concept-domstringmap-pairs
-  get dataset(): Idl.DOMStringMap | undefined {
-    const ns = this.namespaceURI;
-    if (ns !== HTML_NS && ns !== SVG_NS && ns !== MATHML_NS) {
-      // Other namespaces share this wrapper but have no dataset property.
-      return undefined;
-    }
-    const target = this;
-    function dashToCamel(suffix: string) {
-      if (/[A-Z]/.test(suffix)) return null;
-      return suffix.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    }
-    function listDataAttrs() {
-      const out: string[] = [];
-      const seen = new Set();
-      try {
-        for (const a of target.attributes || []) {
-          if (!a) continue;
-          const nm = a.name || a.nodeName;
-          if (typeof nm !== "string" || !nm.startsWith("data-")) continue;
-          const camel = dashToCamel(nm.slice(5));
-          if (camel === null) continue;
-          if (seen.has(camel)) continue;
-          seen.add(camel);
-          out.push(camel);
-        }
-      } catch {}
-      return out;
-    }
-    // A hyphen before an ASCII lowercase letter cannot be converted back, so set throws.
-    // https://html.spec.whatwg.org/#dom-domstringmap-setitem
-    function isInvalidDatasetName(name: string) {
-      return /-[a-z]/.test(name);
-    }
-    const DSM = ksGlobal.DOMStringMap;
-    const backing: Record<string, string> = Object.create(
-      DSM && DSM.prototype ? DSM.prototype : Object.prototype,
-    );
-    return new Proxy(backing, {
-      get(t, prop, receiver) {
-        if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          const v = target.getAttribute("data-" + camelToDash(prop));
-          if (v !== null) return v;
-        }
-        return Reflect.get(t, prop, receiver);
-      },
-      set(_t, prop, value) {
-        if (typeof prop !== "string") return false;
-        if (isInvalidDatasetName(prop)) {
-          throw new DOMException(
-            "dataset name contains '-' followed by a lowercase ASCII letter",
-            "SyntaxError",
-          );
-        }
-        target.setAttribute("data-" + camelToDash(prop), String(value));
-        return true;
-      },
-      has(t, prop) {
-        if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          if (target.hasAttribute("data-" + camelToDash(prop))) return true;
-        }
-        return Reflect.has(t, prop);
-      },
-      deleteProperty(_t, prop) {
-        if (typeof prop !== "string") return false;
-        if (isInvalidDatasetName(prop)) return true;
-        target.removeAttribute("data-" + camelToDash(prop));
-        return true;
-      },
-      ownKeys() {
-        return listDataAttrs();
-      },
-      getOwnPropertyDescriptor(_t, prop) {
-        if (typeof prop !== "string") return undefined;
-        if (!listDataAttrs().includes(prop)) return undefined;
-        return {
-          value: target.getAttribute("data-" + camelToDash(prop)),
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        };
-      },
-    });
-  }
   // Fires blur, focusout, focus, then focusin after checking focusability, inertness,
   // and shadow delegatesFocus resolution.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
@@ -3193,12 +3221,15 @@ class Element extends NodeBase implements Idl.Element {
       );
     } catch {}
   }
-  // Limitation: pointer capture does not persist between input events.
-  hasPointerCapture(_pointerId: number) {
-    return false;
+  hasPointerCapture(pointerId: number) {
+    return pointerCapture.hasPointerCapture(this, pointerId);
   }
-  setPointerCapture(_pointerId: number) {}
-  releasePointerCapture(_pointerId: number) {}
+  setPointerCapture(pointerId: number) {
+    pointerCapture.setPointerCapture(this, pointerId);
+  }
+  releasePointerCapture(pointerId: number) {
+    pointerCapture.releasePointerCapture(this, pointerId);
+  }
 }
 
 // DOM marks these members [Unscopable], so `with` blocks cannot resolve them.
@@ -3302,6 +3333,20 @@ function focusElementDirect(target: Element): void {
   } catch {}
 }
 
+// [SameObject] live collections: rows, cells, options and areas share one instance per owner.
+function sameCollection(
+  cache: WeakMap<object, Idl.HTMLCollection>,
+  owner: object,
+  getList: () => Element[],
+): Idl.HTMLCollection {
+  let coll = cache.get(owner);
+  if (!coll) {
+    coll = makeHtmlCollection(getList);
+    cache.set(owner, coll);
+  }
+  return coll;
+}
+
 export {
   Element,
   assertXmlFragment,
@@ -3309,6 +3354,8 @@ export {
   focusElementDirect,
   inlineStyleOf,
   isXmlDocument,
+  reflectedTokenList,
   renderedTextFragmentNodes,
   resolveXmlFragmentNamespaces,
+  sameCollection,
 };

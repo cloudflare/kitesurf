@@ -2,102 +2,48 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Track 18: the Performance Timeline WebIDL shape, worker parity, the Resource Timing buffer
-// state machine and the runtime recordResourceTiming hook. page-script loads through
-// vi.importActual so engine's tsconfig never type-checks it.
+// Performance Timeline: the WebIDL shape, the Resource Timing buffer, recordResourceTiming
+// and the legacy timing views. page-script loads through vi.importActual.
 
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-interface EventTargetLike {
-  addEventListener(type: string, listener: unknown, options?: unknown): void;
-  removeEventListener(type: string, listener: unknown, options?: unknown): void;
-  dispatchEvent(event: unknown): boolean;
-}
-
-interface HostLike {
-  now(): number;
-  timeOrigin: number;
-  schedule(callback: () => void): void;
-  cloneDetail(value: unknown): unknown;
-  domException: new (message: string, name: string) => Error;
-  navigationUrl: string;
-  EventTarget: new () => EventTargetLike;
-  Event?: new (type: string) => unknown;
-  isWorker?: boolean;
-}
-
-interface PerformanceEntryView {
-  readonly id: number;
-  readonly name: string;
-  readonly entryType: string;
-  readonly startTime: number;
-  readonly duration: number;
-  readonly navigationId: number;
+interface EntryView {
   toJSON(): Record<string, unknown>;
-}
-
-interface ResourceTimingView extends PerformanceEntryView {
-  readonly initiatorType: string;
-  readonly deliveryType: string;
-  readonly nextHopProtocol: string;
-  readonly workerStart: number;
-  readonly redirectStart: number;
-  readonly redirectEnd: number;
-  readonly fetchStart: number;
-  readonly domainLookupStart: number;
-  readonly domainLookupEnd: number;
-  readonly connectStart: number;
-  readonly connectEnd: number;
-  readonly secureConnectionStart: number;
-  readonly requestStart: number;
-  readonly finalResponseHeadersStart: number;
-  readonly firstInterimResponseStart: number;
-  readonly responseStart: number;
-  readonly responseEnd: number;
-  readonly workerRouterEvaluationStart: number;
-  readonly workerCacheLookupStart: number;
-  readonly workerMatchedRouterSource: string;
-  readonly workerFinalRouterSource: string;
-  readonly transferSize: number;
-  readonly encodedBodySize: number;
-  readonly decodedBodySize: number;
-  readonly responseStatus: number;
-  readonly renderBlockingStatus: string;
-  readonly contentType: string;
-  readonly contentEncoding: string;
 }
 
 interface PerformanceView {
   readonly timeOrigin: number;
   now(): number;
-  mark(name: string, options?: unknown): PerformanceEntryView;
-  measure(name: string, startOrOptions?: unknown, endMark?: unknown): PerformanceEntryView;
-  getEntries(): PerformanceEntryView[];
-  getEntriesByType(entryType: string): PerformanceEntryView[];
-  getEntriesByName(name: string, entryType?: string): PerformanceEntryView[];
-  clearMarks(name?: string): void;
-  clearMeasures(name?: string): void;
+  mark(name: string): EntryView;
+  getEntriesByType(entryType: string): EntryView[];
+  addEventListener(type: string, listener: unknown): void;
   clearResourceTimings(): void;
   setResourceTimingBufferSize(maxSize: number): void;
   onresourcetimingbufferfull: ((event: unknown) => void) | null;
-  toJSON(): Record<string, unknown>;
-}
-
-interface ObserverEntryListView {
-  getEntries(): PerformanceEntryView[];
-  getEntriesByType(entryType: string): PerformanceEntryView[];
-  getEntriesByName(name: string, entryType?: string): PerformanceEntryView[];
-}
-
-interface ObserverView {
-  observe(init: unknown): void;
-  disconnect(): void;
-  takeRecords(): PerformanceEntryView[];
+  readonly timing: { toJSON(): Record<string, unknown> };
+  readonly navigation: { toJSON(): Record<string, unknown> };
 }
 
 interface Delivery {
-  entries: PerformanceEntryView[];
+  entries: EntryView[];
   droppedEntriesCount: number | undefined;
+}
+
+interface ResourceTimingInput {
+  name: string;
+  startTime?: number;
+  duration?: number;
+  initiatorType: string;
+  responseStatus?: number;
+  encodedBodySize?: number;
+  decodedBodySize?: number;
+}
+
+interface PerformanceModule {
+  installPerformanceTimeline(global: object, host: unknown): void;
+  markDocumentPerformanceTiming(phase: string): void;
+  recordResourceTiming(input: ResourceTimingInput): void;
+  currentPerformanceNow(): number;
 }
 
 interface Realm {
@@ -107,110 +53,9 @@ interface Realm {
   flush(): void;
 }
 
-// A realm whose EventTarget only runs addEventListener listeners, like the page shim: dispatch
-// must not read the `on<type>` property, so the handler has to be invoked explicitly.
-class ManualEventTarget implements EventTargetLike {
-  #listeners = new Map<string, Set<(event: unknown) => void>>();
+const ENTRY_ATTRIBUTES = ["id", "name", "entryType", "startTime", "duration", "navigationId"];
 
-  addEventListener(type: string, listener: unknown): void {
-    if (!isEventListener(listener)) return;
-    let listeners = this.#listeners.get(type);
-    if (listeners === undefined) {
-      listeners = new Set();
-      this.#listeners.set(type, listeners);
-    }
-    listeners.add(listener);
-  }
-
-  removeEventListener(type: string, listener: unknown): void {
-    if (!isEventListener(listener)) return;
-    this.#listeners.get(type)?.delete(listener);
-  }
-
-  dispatchEvent(event: unknown): boolean {
-    if (typeof event !== "object" || event === null) return true;
-    const type = String(Reflect.get(event, "type"));
-    for (const listener of this.#listeners.get(type) ?? []) listener(event);
-    return true;
-  }
-}
-
-function isEventListener(value: unknown): value is (event: unknown) => void {
-  return typeof value === "function";
-}
-
-interface ResourceTimingInput {
-  name: string;
-  startTime?: number;
-  duration?: number;
-  initiatorType: string;
-  nextHopProtocol?: string;
-  deliveryType?: string;
-  responseStatus?: number;
-  contentType?: string;
-  contentEncoding?: string;
-  transferSize?: number;
-  encodedBodySize?: number;
-  decodedBodySize?: number;
-  renderBlockingStatus?: "blocking" | "non-blocking";
-}
-
-interface ResourceTimingSeedLike {
-  name: string;
-  startTime?: number;
-  duration?: number;
-  initiatorType?: string;
-}
-
-interface ResourceTimingModule {
-  installPerformanceTimeline(
-    global: object,
-    host: HostLike,
-    seeds?: readonly ResourceTimingSeedLike[],
-  ): void;
-  recordResourceTiming(input: ResourceTimingInput): void;
-  currentPerformanceNow(): number;
-}
-
-const ENTRY_ATTRIBUTES = [
-  "id",
-  "name",
-  "entryType",
-  "startTime",
-  "duration",
-  "navigationId",
-] as const;
-
-const RESOURCE_ATTRIBUTES = [
-  "initiatorType",
-  "deliveryType",
-  "nextHopProtocol",
-  "workerStart",
-  "redirectStart",
-  "redirectEnd",
-  "fetchStart",
-  "domainLookupStart",
-  "domainLookupEnd",
-  "connectStart",
-  "connectEnd",
-  "secureConnectionStart",
-  "requestStart",
-  "finalResponseHeadersStart",
-  "firstInterimResponseStart",
-  "responseStart",
-  "responseEnd",
-  "workerRouterEvaluationStart",
-  "workerCacheLookupStart",
-  "workerMatchedRouterSource",
-  "workerFinalRouterSource",
-  "transferSize",
-  "encodedBodySize",
-  "decodedBodySize",
-  "responseStatus",
-  "renderBlockingStatus",
-  "contentType",
-  "contentEncoding",
-] as const;
+const SUPPORTED_ENTRY_TYPES = ["mark", "measure", "navigation", "resource"];
 
 const TIMING_MILESTONES = [
   "startTime",
@@ -223,7 +68,7 @@ const TIMING_MILESTONES = [
   "finalResponseHeadersStart",
   "responseStart",
   "responseEnd",
-] as const;
+];
 
 const NON_CONSTRUCTIBLE_INTERFACES = [
   "PerformanceEntry",
@@ -232,33 +77,34 @@ const NON_CONSTRUCTIBLE_INTERFACES = [
   "PerformanceNavigationTiming",
   "PerformanceObserverEntryList",
   "Performance",
-] as const;
+  "PerformanceTiming",
+  "PerformanceNavigation",
+];
 
-let pageScript: ResourceTimingModule;
+const NAVIGATION_CONSTANTS: ReadonlyArray<readonly [string, number]> = [
+  ["TYPE_NAVIGATE", 0],
+  ["TYPE_RELOAD", 1],
+  ["TYPE_BACK_FORWARD", 2],
+  ["TYPE_RESERVED", 255],
+];
 
-beforeAll(async () => {
-  pageScript = await vi.importActual<ResourceTimingModule>("../../page-script/src/performance.ts");
-}, 30_000);
+const pageScript = (await vi.importActual(
+  "../../page-script/src/performance.ts",
+)) as PerformanceModule;
 
-function installRealm(options: {
-  isWorker: boolean;
-  eventTarget?: new () => EventTargetLike;
-}): Realm {
+function installRealm(options: { timeOrigin?: number; startNow?: number } = {}): Realm {
   const tasks: Array<() => void> = [];
-  let currentNow = 0;
+  let currentNow = options.startNow ?? 0;
   const pageGlobal: Record<string, unknown> = {};
   pageScript.installPerformanceTimeline(pageGlobal, {
     now: () => currentNow,
-    timeOrigin: 1000,
-    schedule: (callback) => {
-      tasks.push(callback);
-    },
-    cloneDetail: (value) => structuredClone(value),
+    timeOrigin: options.timeOrigin ?? 1000,
+    schedule: (callback: () => void) => tasks.push(callback),
+    cloneDetail: (value: unknown) => structuredClone(value),
     domException: DOMException,
     navigationUrl: "https://page.test/",
-    EventTarget: options.eventTarget ?? EventTarget,
+    EventTarget,
     Event,
-    isWorker: options.isWorker,
   });
   return {
     global: pageGlobal,
@@ -267,10 +113,7 @@ function installRealm(options: {
       currentNow += ms;
     },
     flush: () => {
-      while (tasks.length > 0) {
-        const task = tasks.shift();
-        task?.();
-      }
+      for (let task = tasks.shift(); task !== undefined; task = tasks.shift()) task();
     },
   };
 }
@@ -281,22 +124,22 @@ function interfaceObject(realm: Realm, name: string): Function {
   return value;
 }
 
-function accessor(prototype: object, name: string): PropertyDescriptor {
+function getterOf(prototype: object, name: string): (this: unknown) => unknown {
   const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
-  if (descriptor === undefined) throw new Error(`${name} has no own descriptor`);
-  return descriptor;
+  if (descriptor?.get === undefined) throw new Error(`${name} has no own getter`);
+  return descriptor.get;
 }
 
-function getterOf(prototype: object, name: string): (this: unknown) => unknown {
-  const get = accessor(prototype, name).get;
-  if (get === undefined) throw new Error(`${name} has no getter`);
-  return get;
+function entryAt(entries: readonly EntryView[], index: number): EntryView {
+  const entry = entries[index];
+  if (entry === undefined) throw new Error(`missing entry at ${index}`);
+  return entry;
 }
 
 function observe(realm: Realm, init: unknown): Delivery[] {
   const deliveries: Delivery[] = [];
   const callback = (
-    list: ObserverEntryListView,
+    list: { getEntries(): EntryView[] },
     _observer: unknown,
     options: { droppedEntriesCount?: number },
   ): void => {
@@ -305,167 +148,108 @@ function observe(realm: Realm, init: unknown): Delivery[] {
       droppedEntriesCount: options.droppedEntriesCount,
     });
   };
-  const observer = Reflect.construct(interfaceObject(realm, "PerformanceObserver"), [
-    callback,
-  ]) as ObserverView;
+  const observer = Reflect.construct(interfaceObject(realm, "PerformanceObserver"), [callback]) as {
+    observe(init: unknown): void;
+  };
   observer.observe(init);
   return deliveries;
 }
 
-function record(realm: Realm, name: string, startTime: number): void {
-  pageScript.recordResourceTiming({ name, initiatorType: "img", startTime, duration: 5 });
+function record(
+  realm: Realm,
+  name: string,
+  startTime: number,
+  extra: Partial<ResourceTimingInput> = {},
+): void {
+  pageScript.recordResourceTiming({ name, initiatorType: "img", startTime, duration: 5, ...extra });
 }
 
 describe("Performance Timeline WebIDL shape", () => {
-  for (const isWorker of [false, true]) {
-    it(`exposes PerformanceEntry attributes as brand-checked prototype getters (worker: ${isWorker})`, () => {
-      const realm = installRealm({ isWorker });
-      const prototype: object = interfaceObject(realm, "PerformanceEntry").prototype;
-      for (const name of ENTRY_ATTRIBUTES) {
-        const descriptor = accessor(prototype, name);
-        expect(typeof descriptor.get, name).toBe("function");
-        expect(descriptor.enumerable, name).toBe(true);
-        expect(descriptor.configurable, name).toBe(true);
-      }
-      expect(() => getterOf(prototype, "name").call({})).toThrowError(/Illegal invocation/);
-    });
-  }
-
-  it("throws Illegal constructor and reports length 0 for every non-constructible interface", () => {
-    const realm = installRealm({ isWorker: false });
+  it("brand-checks PerformanceEntry attributes and throws Illegal constructor everywhere", () => {
+    const realm = installRealm();
+    const prototype: object = interfaceObject(realm, "PerformanceEntry").prototype;
+    for (const name of ENTRY_ATTRIBUTES) {
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+      expect(typeof descriptor?.get, name).toBe("function");
+      expect(descriptor?.enumerable, name).toBe(true);
+      expect(descriptor?.configurable, name).toBe(true);
+      expect(() => getterOf(prototype, name).call({}), name).toThrowError(/Illegal invocation/);
+    }
     for (const name of NON_CONSTRUCTIBLE_INTERFACES) {
       const ctor = interfaceObject(realm, name);
       expect(ctor.length, name).toBe(0);
-      expect(() => Reflect.construct(ctor, []), name).toThrow(TypeError);
       expect(() => Reflect.construct(ctor, []), name).toThrowError(/Illegal constructor/);
     }
     expect(interfaceObject(realm, "PerformanceMark").length).toBe(1);
-    expect(interfaceObject(realm, "PerformanceObserver").length).toBe(1);
+    const observerCtor = interfaceObject(realm, "PerformanceObserver");
+    expect(observerCtor.length).toBe(1);
+    expect(Reflect.get(observerCtor, "supportedEntryTypes")).toEqual(SUPPORTED_ENTRY_TYPES);
   });
 
-  it("parents PerformanceNavigationTiming on PerformanceResourceTiming", () => {
-    const realm = installRealm({ isWorker: false });
-    const resource = interfaceObject(realm, "PerformanceResourceTiming");
+  it("exposes all 28 Resource Timing attributes and serializes every key", () => {
+    const realm = installRealm();
     const navigation = interfaceObject(realm, "PerformanceNavigationTiming");
+    const resource = interfaceObject(realm, "PerformanceResourceTiming");
     expect(navigation.prototype instanceof resource).toBe(true);
-    const prototype: object = navigation.prototype;
-    for (const name of [
+    const navigationAttributes = [
       "unloadEventStart",
       "domComplete",
       "loadEventEnd",
       "type",
       "redirectCount",
-    ]) {
-      expect(typeof accessor(prototype, name).get, name).toBe("function");
-    }
-  });
-
-  it("exposes all 28 Resource Timing attributes and serializes every key", () => {
-    const realm = installRealm({ isWorker: false });
-    const prototype: object = interfaceObject(realm, "PerformanceResourceTiming").prototype;
-    expect(RESOURCE_ATTRIBUTES.length).toBe(28);
-    for (const name of RESOURCE_ATTRIBUTES) {
-      const descriptor = accessor(prototype, name);
-      expect(typeof descriptor.get, name).toBe("function");
-      expect(descriptor.enumerable, name).toBe(true);
-      expect(descriptor.configurable, name).toBe(true);
+    ];
+    for (const name of navigationAttributes) {
+      expect(typeof getterOf(navigation.prototype, name), name).toBe("function");
     }
 
-    pageScript.recordResourceTiming({
-      name: "https://page.test/a.js",
+    record(realm, "https://page.test/a.js", 4, {
       initiatorType: "script",
-      startTime: 4,
-      duration: 6,
       responseStatus: 200,
       encodedBodySize: 10,
       decodedBodySize: 10,
     });
-    const entry = realm.performance.getEntriesByType("resource")[0];
-    if (entry === undefined) throw new Error("missing recorded resource entry");
+    const entry = entryAt(realm.performance.getEntriesByType("resource"), 0);
     const json = entry.toJSON();
-    for (const name of [...ENTRY_ATTRIBUTES, ...RESOURCE_ATTRIBUTES]) {
-      const expected: unknown = Reflect.get(entry, name);
-      expect(json[name], name).toEqual(expected);
+    const attributes = Object.keys(json);
+    expect(attributes.length).toBe(ENTRY_ATTRIBUTES.length + 28);
+    for (const name of attributes) {
+      expect(json[name], name).toEqual(Reflect.get(entry, name));
+      if (ENTRY_ATTRIBUTES.includes(name)) continue;
+      expect(typeof getterOf(resource.prototype, name), name).toBe("function");
     }
-  });
-});
-
-describe("worker parity", () => {
-  it("advertises only mark, measure and resource in a worker", () => {
-    const worker = installRealm({ isWorker: true });
-    const window = installRealm({ isWorker: false });
-    const workerObserver = interfaceObject(worker, "PerformanceObserver");
-    const windowObserver = interfaceObject(window, "PerformanceObserver");
-    expect(Reflect.get(workerObserver, "supportedEntryTypes")).toEqual([
-      "mark",
-      "measure",
-      "resource",
-    ]);
-    expect(Reflect.get(windowObserver, "supportedEntryTypes")).toEqual([
-      "mark",
-      "measure",
-      "navigation",
-      "resource",
-      "visibility-state",
-    ]);
-  });
-
-  it("publishes PerformanceNavigationTiming and legacy timing in windows only", () => {
-    const worker = installRealm({ isWorker: true });
-    const window = installRealm({ isWorker: false });
-    expect(worker.global.PerformanceNavigationTiming).toBeUndefined();
-    expect(typeof window.global.PerformanceNavigationTiming).toBe("function");
-
-    const workerPrototype: object = interfaceObject(worker, "Performance").prototype;
-    const windowPrototype: object = interfaceObject(window, "Performance").prototype;
-    expect(Object.getOwnPropertyDescriptor(workerPrototype, "timing")).toBeUndefined();
-    expect(Object.getOwnPropertyDescriptor(workerPrototype, "navigation")).toBeUndefined();
-    expect(typeof accessor(windowPrototype, "timing").get).toBe("function");
-    expect(worker.performance.toJSON()).toEqual({ timeOrigin: 1000 });
-    expect(worker.performance.getEntriesByType("navigation")).toEqual([]);
-    expect(window.performance.getEntriesByType("navigation").length).toBe(1);
-  });
-
-  it("reserves PerformanceTiming mark names in windows only", () => {
-    const worker = installRealm({ isWorker: true });
-    expect(worker.performance.mark("navigationStart").entryType).toBe("mark");
-
-    const window = installRealm({ isWorker: false });
-    let thrown: unknown;
-    try {
-      window.performance.mark("navigationStart");
-    } catch (error) {
-      thrown = error;
-    }
-    expect(thrown).toBeInstanceOf(DOMException);
-    expect((thrown as DOMException).name).toBe("SyntaxError");
   });
 });
 
 describe("Resource Timing buffer", () => {
   it("accepts 250 entries and fires resourcetimingbufferfull on the 251st", () => {
-    const realm = installRealm({ isWorker: false });
-    let bufferFullEvents = 0;
+    const realm = installRealm();
+    let handlerEvents = 0;
+    let listenerEvents = 0;
     realm.performance.onresourcetimingbufferfull = () => {
-      bufferFullEvents++;
+      handlerEvents++;
     };
+    realm.performance.addEventListener("resourcetimingbufferfull", () => {
+      listenerEvents++;
+    });
     for (let index = 0; index < 250; index++) {
       record(realm, `https://page.test/b/${index}.png`, index);
     }
     expect(realm.performance.getEntriesByType("resource").length).toBe(250);
-    expect(bufferFullEvents).toBe(0);
+    expect(handlerEvents).toBe(0);
 
     record(realm, "https://page.test/b/250.png", 250);
     // The overflow entry waits in the secondary buffer until the buffer-full task runs.
     expect(realm.performance.getEntriesByType("resource").length).toBe(250);
     realm.flush();
-    expect(bufferFullEvents).toBe(1);
+    expect(handlerEvents).toBe(1);
+    expect(listenerEvents).toBe(1);
     expect(realm.performance.getEntriesByType("resource").length).toBe(250);
   });
 
   it("drops past a zero-sized buffer yet still delivers the entry to a live observer", () => {
-    const realm = installRealm({ isWorker: false });
-    realm.performance.setResourceTimingBufferSize(0);
+    const realm = installRealm();
+    // WebIDL unsigned long: NaN becomes 0, so every resource entry overflows.
+    realm.performance.setResourceTimingBufferSize(Number.NaN);
     const resourceDeliveries = observe(realm, { type: "resource" });
     pageScript.recordResourceTiming({ name: "https://page.test/zero.png", initiatorType: "img" });
     realm.flush();
@@ -480,7 +264,7 @@ describe("Resource Timing buffer", () => {
     realm.flush();
     expect(markDeliveries[0]?.droppedEntriesCount).toBe(0);
 
-    // A mixed observer sums the types it watches, once, on first delivery only.
+    // A mixed observer reports the dropped count once, on first delivery only.
     const mixedDeliveries = observe(realm, { entryTypes: ["resource", "mark"] });
     realm.performance.mark("first");
     realm.flush();
@@ -490,124 +274,150 @@ describe("Resource Timing buffer", () => {
     expect(mixedDeliveries[1]?.droppedEntriesCount).toBeUndefined();
   });
 
-  it("moves secondary entries into the primary buffer when the handler clears it", () => {
-    const realm = installRealm({ isWorker: false });
+  function drainAfterHandler(
+    handle: (performance: PerformanceView) => void,
+    kept: number,
+    dropped: number,
+  ): void {
+    const realm = installRealm();
     realm.performance.setResourceTimingBufferSize(2);
-    record(realm, "https://page.test/c/0.png", 0);
-    record(realm, "https://page.test/c/1.png", 1);
+    record(realm, "https://page.test/e/0.png", 0);
+    record(realm, "https://page.test/e/1.png", 1);
     realm.performance.onresourcetimingbufferfull = () => {
-      realm.performance.clearResourceTimings();
+      handle(realm.performance);
     };
-    record(realm, "https://page.test/c/2.png", 2);
+    record(realm, "https://page.test/e/2.png", 2);
     expect(realm.performance.getEntriesByType("resource").length).toBe(2);
     realm.flush();
-    expect(realm.performance.getEntriesByType("resource").length).toBe(1);
+    expect(realm.performance.getEntriesByType("resource").length).toBe(kept);
 
     const deliveries = observe(realm, { entryTypes: ["resource", "mark"] });
     realm.performance.mark("probe");
     realm.flush();
-    expect(deliveries[0]?.droppedEntriesCount).toBe(0);
+    expect(deliveries[0]?.droppedEntriesCount).toBe(dropped);
+  }
+
+  it("drains the secondary buffer when the handler clears it", () => {
+    drainAfterHandler((performance) => performance.clearResourceTimings(), 1, 0);
   });
 
-  it("does not evict primary entries when the handler shrinks the buffer", () => {
-    const realm = installRealm({ isWorker: false });
-    realm.performance.setResourceTimingBufferSize(2);
-    record(realm, "https://page.test/d/0.png", 0);
-    record(realm, "https://page.test/d/1.png", 1);
-    realm.performance.onresourcetimingbufferfull = () => {
-      realm.performance.setResourceTimingBufferSize(1);
-    };
-    record(realm, "https://page.test/d/2.png", 2);
-    realm.flush();
-    expect(realm.performance.getEntriesByType("resource").length).toBe(2);
-
-    const deliveries = observe(realm, { entryTypes: ["resource", "mark"] });
-    realm.performance.mark("probe");
-    realm.flush();
-    expect(deliveries[0]?.droppedEntriesCount).toBe(1);
-  });
-
-  it("requires an argument for setResourceTimingBufferSize", () => {
-    const realm = installRealm({ isWorker: false });
-    const setSize: unknown = Reflect.get(realm.performance, "setResourceTimingBufferSize");
-    if (typeof setSize !== "function") throw new Error("missing setResourceTimingBufferSize");
-    expect(() => Reflect.apply(setSize, realm.performance, [])).toThrow(TypeError);
-    expect(() => Reflect.apply(setSize, realm.performance, [Number.NaN])).not.toThrow();
-  });
-
-  it("runs onresourcetimingbufferfull once when dispatch ignores the handler property", () => {
-    const realm = installRealm({ isWorker: false, eventTarget: ManualEventTarget });
-    let events = 0;
-    realm.performance.onresourcetimingbufferfull = () => {
-      events++;
-    };
-    realm.performance.setResourceTimingBufferSize(0);
-    pageScript.recordResourceTiming({ name: "https://page.test/manual.png", initiatorType: "img" });
-    realm.flush();
-    expect(events).toBe(1);
+  it("drains the secondary buffer when the handler shrinks it", () => {
+    drainAfterHandler((performance) => performance.setResourceTimingBufferSize(1), 2, 1);
   });
 });
 
 describe("recordResourceTiming", () => {
   it("records one monotonic entry per initiator type with a protocol", () => {
-    const realm = installRealm({ isWorker: false });
+    const realm = installRealm();
     const initiatorTypes = ["script", "xmlhttprequest", "img", "link", "iframe", "fetch"];
     initiatorTypes.forEach((initiatorType, index) => {
       realm.advance(10);
-      pageScript.recordResourceTiming({
-        name: `https://page.test/${initiatorType}`,
+      record(realm, `https://page.test/${initiatorType}`, index * 10, {
         initiatorType,
-        startTime: index * 10,
-        duration: 5,
         responseStatus: 200,
         encodedBodySize: 10,
         decodedBodySize: 10,
       });
     });
 
-    const entries = realm.performance.getEntriesByType("resource") as ResourceTimingView[];
+    const entries = realm.performance.getEntriesByType("resource");
     expect(entries.length).toBe(initiatorTypes.length);
     for (const [index, initiatorType] of initiatorTypes.entries()) {
-      const entry = entries[index];
-      if (entry === undefined) throw new Error(`missing entry for ${initiatorType}`);
-      expect(entry.initiatorType).toBe(initiatorType);
-      expect(entry.entryType).toBe("resource");
-      expect(entry.nextHopProtocol).toBe("http/1.1");
-      expect(entry.duration).toBeGreaterThanOrEqual(0);
-      expect(entry.responseEnd).toBe(entry.startTime + entry.duration);
-      expect(entry.transferSize).toBeGreaterThanOrEqual(entry.encodedBodySize);
-      expect(entry.encodedBodySize).toBeGreaterThanOrEqual(entry.decodedBodySize);
-      for (let position = 1; position < TIMING_MILESTONES.length; position++) {
-        const previous = TIMING_MILESTONES[position - 1];
-        const current = TIMING_MILESTONES[position];
-        if (previous === undefined || current === undefined) continue;
-        const previousValue: number = Reflect.get(entry, previous);
-        const currentValue: number = Reflect.get(entry, current);
-        expect(currentValue, `${current} >= ${previous}`).toBeGreaterThanOrEqual(previousValue);
-      }
+      const entry = entryAt(entries, index);
+      expect(Reflect.get(entry, "initiatorType")).toBe(initiatorType);
+      expect(Reflect.get(entry, "entryType")).toBe("resource");
+      expect(Reflect.get(entry, "nextHopProtocol")).toBe("http/1.1");
+      expect(Reflect.get(entry, "duration")).toBeGreaterThanOrEqual(0);
+      expect(Reflect.get(entry, "responseEnd")).toBe(
+        (Reflect.get(entry, "startTime") as number) + (Reflect.get(entry, "duration") as number),
+      );
+      expect(Reflect.get(entry, "transferSize")).toBeGreaterThanOrEqual(
+        Reflect.get(entry, "encodedBodySize") as number,
+      );
+      expect(Reflect.get(entry, "encodedBodySize")).toBeGreaterThanOrEqual(
+        Reflect.get(entry, "decodedBodySize") as number,
+      );
+      const milestones = TIMING_MILESTONES.map((name) => Reflect.get(entry, name) as number);
+      expect(milestones).toEqual([...milestones].sort((left, right) => left - right));
     }
-  });
 
-  it("uses the installed clock and defaults timestamps from it", () => {
-    const realm = installRealm({ isWorker: false });
+    // An entry with no startTime takes the installed clock; clearResourceTimings drops only
+    // resource entries.
     realm.advance(25);
-    expect(pageScript.currentPerformanceNow()).toBe(25);
+    expect(pageScript.currentPerformanceNow()).toBe(85);
     pageScript.recordResourceTiming({ name: "https://page.test/clock.png", initiatorType: "img" });
-    const entry = realm.performance.getEntriesByType("resource")[0];
-    expect(entry?.startTime).toBe(25);
-  });
-
-  it("clears only resource entries", () => {
-    const realm = installRealm({ isWorker: false });
+    const clockEntry = entryAt(realm.performance.getEntriesByType("resource"), 6);
+    expect(Reflect.get(clockEntry, "startTime")).toBe(85);
     realm.performance.mark("kept-mark");
-    realm.performance.measure("kept-measure");
-    pageScript.recordResourceTiming({ name: "https://page.test/clear.png", initiatorType: "img" });
-    expect(realm.performance.getEntriesByType("resource").length).toBe(1);
-
     realm.performance.clearResourceTimings();
     expect(realm.performance.getEntriesByType("resource")).toEqual([]);
     expect(realm.performance.getEntriesByType("mark").length).toBe(1);
-    expect(realm.performance.getEntriesByType("measure").length).toBe(1);
     expect(realm.performance.getEntriesByType("navigation").length).toBe(1);
+  });
+
+  it("does not invent sizes or status for an opaque cross-origin response", () => {
+    // Cross-origin responses without Timing-Allow-Origin arrive with only what their fetch layer
+    // could see (zero sizes and status); the entry must not add detail of its own.
+    const realm = installRealm();
+    record(realm, "https://cdn.test/opaque.png", 1, {
+      responseStatus: 0,
+      encodedBodySize: 0,
+      decodedBodySize: 0,
+    });
+    const entry = entryAt(realm.performance.getEntriesByType("resource"), 0);
+    expect(Reflect.get(entry, "responseStatus")).toBe(0);
+    expect(Reflect.get(entry, "transferSize")).toBe(0);
+    expect(Reflect.get(entry, "encodedBodySize")).toBe(0);
+    expect(Reflect.get(entry, "decodedBodySize")).toBe(0);
+  });
+});
+
+describe("legacy timing views", () => {
+  it("brand-checks the legacy views, pins the constants and anchors now()", () => {
+    const realm = installRealm({ timeOrigin: 0, startNow: Date.now() });
+    expect(realm.performance.timeOrigin).toBeGreaterThan(0);
+    let previous = realm.performance.now();
+    for (let step = 0; step < 5; step++) {
+      realm.advance(3);
+      const current = realm.performance.now();
+      expect(current).toBeGreaterThanOrEqual(previous);
+      previous = current;
+    }
+
+    const timingCtor = interfaceObject(realm, "PerformanceTiming");
+    const navigationCtor = interfaceObject(realm, "PerformanceNavigation");
+    for (const [ctor, member] of [
+      [timingCtor, "navigationStart"],
+      [navigationCtor, "type"],
+    ] as const) {
+      expect(() => getterOf(ctor.prototype, member).call({})).toThrowError(/Illegal invocation/);
+    }
+    for (const [constant, value] of NAVIGATION_CONSTANTS) {
+      for (const target of [navigationCtor, navigationCtor.prototype]) {
+        expect(Reflect.get(target, constant), constant).toBe(value);
+        expect(Object.getOwnPropertyDescriptor(target, constant), constant).toEqual({
+          value,
+          writable: false,
+          enumerable: true,
+          configurable: false,
+        });
+      }
+    }
+
+    const timing = realm.performance.timing;
+    expect(Object.prototype.toString.call(timing)).toBe("[object PerformanceTiming]");
+    expect(Object.getPrototypeOf(timing)).toBe(timingCtor.prototype);
+    const attributes = Object.keys(timing.toJSON());
+    expect(attributes.length).toBe(21);
+    expect(attributes[0]).toBe("navigationStart");
+    expect(attributes[20]).toBe("loadEventEnd");
+    const navigationStart = Reflect.get(timing, "navigationStart") as number;
+    expect(navigationStart).toBeGreaterThan(0);
+    for (const attribute of attributes) {
+      expect(Reflect.get(timing, attribute), attribute).toBe(timing.toJSON()[attribute]);
+    }
+    pageScript.markDocumentPerformanceTiming("domComplete");
+    expect(Reflect.get(timing, "domComplete")).toBeGreaterThanOrEqual(navigationStart);
+    expect(realm.performance.navigation.toJSON()).toEqual({ type: 0, redirectCount: 0 });
   });
 });

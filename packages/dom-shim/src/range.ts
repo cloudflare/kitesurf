@@ -19,6 +19,7 @@ import {
   isElementNode,
   nodeFor,
   activeElement,
+  registerDocumentResetHook,
 } from "./state.js";
 import { KsEvent } from "./events/event.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
@@ -52,6 +53,7 @@ import type { ParsedDocument } from "./parser.js";
 import type { DocumentFragmentImpl, ShadowRootImpl } from "./collections.js";
 import type { Element } from "./element/element.js";
 import { parseDeclarationText, splitDeclarations } from "./util/strings.js";
+import { paragraphRtl, stepText, type ModifyDirection } from "./selection-modify.js";
 type LiveRangeEntry = RangeBounds<BoundaryNode | null> & {
   composedSel?: boolean;
   // A selection range whose endpoint was removed from a shadow tree no longer
@@ -1779,13 +1781,13 @@ function selRunSentenceBoundary(run: TextRun, p: number, forward: boolean) {
   return 0;
 }
 
-function selDirectionAt(node: BoundaryNode | null) {
+function selDirectionAt(node: BoundaryNode | null): "ltr" | "rtl" | "auto" {
   let cur = node;
   let hops = 0;
   while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
     if (isElementNode(cur) && typeof cur.getAttribute === "function") {
       const d = cur.getAttribute("dir");
-      if (d === "rtl" || d === "ltr") return d;
+      if (d === "rtl" || d === "ltr" || d === "auto") return d;
     }
     cur = cur.parentNode;
   }
@@ -1931,11 +1933,98 @@ function selTextControlSelectionText(): string {
   return value.slice(state.start, state.end);
 }
 
-let selectionchangeScheduled = false;
+type ModifyAlter = "move" | "extend";
+
+type ModifyGranularity =
+  | "character"
+  | "word"
+  | "line"
+  | "lineboundary"
+  | "sentence"
+  | "sentenceboundary"
+  | "paragraph"
+  | "paragraphboundary"
+  | "documentboundary";
+
+const DIRECTIONS = new Set("forward backward left right".split(" "));
+
+const GRANULARITIES = new Set(
+  "character word line lineboundary sentence sentenceboundary paragraph paragraphboundary documentboundary".split(
+    " ",
+  ),
+);
+
+function isModifyAlter(value: string): value is ModifyAlter {
+  return value === "move" || value === "extend";
+}
+
+function isModifyDirection(value: string): value is ModifyDirection {
+  return DIRECTIONS.has(value);
+}
+
+function isModifyGranularity(value: string): value is ModifyGranularity {
+  return GRANULARITIES.has(value);
+}
+
+let selectionImpl: SelectionImpl | null = null;
+
+const pendingSelectionChange = new Map<object, ReturnType<typeof setTimeout>>();
+
+function scheduleSelectionChange(doc: object): void {
+  if (pendingSelectionChange.has(doc)) return;
+
+  const handle = setTimeout(() => {
+    pendingSelectionChange.delete(doc);
+    try {
+      dispatchTrustedEvent(doc, new KsEvent("selectionchange"));
+    } catch {}
+  }, 0);
+
+  pendingSelectionChange.set(doc, handle);
+}
+
+export function resetSelectionCompatState(): void {
+  for (const handle of pendingSelectionChange.values()) clearTimeout(handle);
+  pendingSelectionChange.clear();
+
+  selectionImpl?._resetCompatState();
+}
+
+registerDocumentResetHook(resetSelectionCompatState);
+
+export function handleDocumentOpenForSelection(
+  selection: SelectionImpl,
+  doc: Idl.Node,
+  clearRanges = false,
+): void {
+  const hadLiveRange = selection.rangeCount > 0;
+  if (clearRanges) {
+    selection.removeAllRanges();
+    // An empty selection has nothing to clear, so nothing else reports the reset.
+    if (!hadLiveRange) {
+      scheduleSelectionChange(doc);
+    }
+  } else if (hadLiveRange) {
+    const range = selection.getRangeAt(0);
+    const rooted =
+      range.startContainer.getRootNode() === doc && range.endContainer.getRootNode() === doc;
+    if (rooted) {
+      selection.collapse(doc, 0);
+    } else {
+      selection.removeAllRanges();
+    }
+  }
+
+  selection._resetCompatState();
+}
 
 class SelectionImpl implements Idl.Selection {
   #range: RangeImpl | null = null;
   #backward = false;
+  #direction: "none" | "forward" | "backward" = "none";
+
+  // The caret's visual slot is only meaningful for the text it was measured in.
+  #visualHint: { node: NodeBase; text: string; offset: number; index: number } | null = null;
   #composed: LiveRangeEntry;
 
   static {
@@ -2018,6 +2107,15 @@ class SelectionImpl implements Idl.Selection {
     } catch {}
   }
 
+  #clearVisualHint(): void {
+    this.#visualHint = null;
+  }
+
+  _resetCompatState(): void {
+    this.#direction = "none";
+    this.#clearVisualHint();
+  }
+
   get rangeCount() {
     return this.#live() ? 1 : 0;
   }
@@ -2031,8 +2129,15 @@ class SelectionImpl implements Idl.Selection {
     return range.collapsed ? "Caret" : "Range";
   }
   get direction() {
-    if (!this.#live()) return "none";
-    return this.#backward ? "backward" : "forward";
+    if (!this.#live() || this.isCollapsed) {
+      this.#direction = "none";
+      return "none";
+    }
+
+    if (this.#direction === "none") {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    return this.#direction;
   }
   get anchorNode() {
     const range = this.#live();
@@ -2058,14 +2163,7 @@ class SelectionImpl implements Idl.Selection {
   }
 
   #changed() {
-    if (selectionchangeScheduled) return;
-    selectionchangeScheduled = true;
-    setTimeout(() => {
-      selectionchangeScheduled = false;
-      try {
-        dispatchTrustedEvent(document, new KsEvent("selectionchange"));
-      } catch {}
-    }, 0);
+    if (document !== null) scheduleSelectionChange(document);
   }
 
   #apply(
@@ -2168,7 +2266,11 @@ class SelectionImpl implements Idl.Selection {
       }
       const sr = options.shadowRoots;
       if (sr !== undefined && sr !== null) {
-        // for-of throws the page's TypeError for a non-iterable, as before.
+        if (typeof sr !== "object" || typeof Reflect.get(sr, Symbol.iterator) !== "function") {
+          throw new TypeError(
+            "Failed to execute 'getComposedRanges' on 'Selection': shadowRoots is not iterable.",
+          );
+        }
         for (const root of sr as Iterable<BoundaryNode | null>) {
           if (!isHostedShadowRoot(root)) {
             throw new TypeError(
@@ -2248,19 +2350,33 @@ class SelectionImpl implements Idl.Selection {
   }
 
   addRange(range: Idl.Range) {
+    const beforeCount = this.rangeCount;
     selAssertArgs(1, arguments.length, "addRange");
     if (!(range instanceof RangeImpl)) {
       throw new TypeError(
         "Failed to execute 'addRange' on 'Selection': parameter is not of type 'Range'.",
       );
     }
-    if (!selComposedRootIsDocument(rangeBounds(range).startContainer)) return;
-    if (this.#live()) return;
-    this.#apply(range, false);
+
+    if (selComposedRootIsDocument(rangeBounds(range).startContainer) && !this.#live()) {
+      this.#apply(range, false);
+    }
+    if (beforeCount === 0 && this.rangeCount === 1) {
+      this.#direction = this.isCollapsed ? "none" : "forward";
+    }
+
+    this.#clearVisualHint();
   }
+
   removeAllRanges() {
+    this.#direction = "none";
+    this.#clearVisualHint();
+    // An already empty selection must not schedule a spurious selectionchange.
+    if (this.rangeCount === 0) return;
+
     this.#apply(null, false);
   }
+
   empty() {
     this.removeAllRanges();
   }
@@ -2325,45 +2441,76 @@ class SelectionImpl implements Idl.Selection {
     if (o > nodeLength(node)) {
       throw new DOMException("collapse: offset out of bounds", "IndexSizeError");
     }
-    if (!selComposedRootIsDocument(node)) return;
-    const range = new RangeImpl(document);
-    range._setStartInternal(node, o);
-    range._setEndInternal(node, o);
-    this.#apply(range, false, [node, o, node, o]);
-    this.#focusEditingHost(node);
+    if (selComposedRootIsDocument(node)) {
+      const range = new RangeImpl(document);
+      range._setStartInternal(node, o);
+      range._setEndInternal(node, o);
+      this.#apply(range, false, [node, o, node, o]);
+      this.#focusEditingHost(node);
+    }
+
+    if (this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    this.#clearVisualHint();
   }
+
   setPosition(node: Idl.Node | null, offset?: number) {
-    selAssertArgs(1, arguments.length, "setPosition");
-    return this.collapse(node, offset);
+    this.collapse(node, offset);
   }
+
   collapseToStart() {
     const live = this.#live();
     if (!live) {
       throw new DOMException("collapseToStart: there is no selection", "InvalidStateError");
     }
+
     const { startContainer: node, startOffset: offset } = rangeBounds(live);
     const range = new RangeImpl(document);
     range._setStartInternal(node, offset);
     range._setEndInternal(node, offset);
     this.#apply(range, false);
+
+    this.#direction = "none";
+    this.#clearVisualHint();
   }
+
   collapseToEnd() {
     const live = this.#live();
     if (!live) {
       throw new DOMException("collapseToEnd: there is no selection", "InvalidStateError");
     }
+
     const { endContainer: node, endOffset: offset } = rangeBounds(live);
     const range = new RangeImpl(document);
     range._setStartInternal(node, offset);
     range._setEndInternal(node, offset);
     this.#apply(range, false);
+
+    this.#direction = "none";
+    this.#clearVisualHint();
   }
 
   extend(node: Idl.Node, offset?: number) {
     selAssertArgs(1, arguments.length, "extend");
     selAssertNode(node, "extend");
     const o = (offset ?? 0) >>> 0;
-    if (!selComposedRootIsDocument(node)) return;
+
+    if (selComposedRootIsDocument(node)) {
+      this.#extendRaw(node, o);
+    }
+
+    if (this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    this.#clearVisualHint();
+  }
+
+  #extendRaw(node: BoundaryNode, o: number): void {
     if (!this.#live()) {
       throw new DOMException("extend: there is no selection", "InvalidStateError");
     }
@@ -2376,6 +2523,7 @@ class SelectionImpl implements Idl.Selection {
     if (o > nodeLength(node)) {
       throw new DOMException("extend: offset out of bounds", "IndexSizeError");
     }
+
     const composedRange = this.#composed;
     const isBackward = this.#backward;
     const anchorNode = this.#hasComposed()
@@ -2392,6 +2540,7 @@ class SelectionImpl implements Idl.Selection {
       this.#applyAnchorFocus(node, o, node, o);
       return;
     }
+
     // #live() above found a range, so there is an anchor.
     if (!anchorNode) return;
     this.#applyAnchorFocus(anchorNode, anchorOffset, node, o);
@@ -2414,11 +2563,17 @@ class SelectionImpl implements Idl.Selection {
     ) {
       throw new DOMException("setBaseAndExtent: offset out of bounds", "IndexSizeError");
     }
-    if (!selComposedRootIsDocument(anchorNode) || !selComposedRootIsDocument(focusNode)) {
-      return;
+    if (selComposedRootIsDocument(anchorNode) && selComposedRootIsDocument(focusNode)) {
+      this.#applyAnchorFocus(anchorNode, normalizedAnchorOffset, focusNode, normalizedFocusOffset);
+      this.#focusEditingHost(focusNode);
     }
-    this.#applyAnchorFocus(anchorNode, normalizedAnchorOffset, focusNode, normalizedFocusOffset);
-    this.#focusEditingHost(focusNode);
+
+    this.#clearVisualHint();
+    if (this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
   }
 
   selectAllChildren(node: Idl.Node) {
@@ -2430,13 +2585,17 @@ class SelectionImpl implements Idl.Selection {
         "InvalidNodeTypeError",
       );
     }
-    if (!selComposedRootIsDocument(node)) return;
-    const kids = node.childNodes;
-    const childCount = kids ? kids.length : 0;
-    const range = new RangeImpl(document);
-    range._setStartInternal(node, 0);
-    range._setEndInternal(node, childCount);
-    this.#apply(range, false, [node, 0, node, childCount]);
+    if (selComposedRootIsDocument(node)) {
+      const kids = node.childNodes;
+      const childCount = kids ? kids.length : 0;
+      const range = new RangeImpl(document);
+      range._setStartInternal(node, 0);
+      range._setEndInternal(node, childCount);
+      this.#apply(range, false, [node, 0, node, childCount]);
+    }
+
+    this.#direction = this.isCollapsed ? "none" : "forward";
+    this.#clearVisualHint();
   }
 
   containsNode(node: Idl.Node, allowPartialContainment?: boolean) {
@@ -2479,36 +2638,61 @@ class SelectionImpl implements Idl.Selection {
     return startsBeforeNode <= 0 && endsAfterNode <= 0;
   }
 
-  modify(alter?: string, direction?: string, granularity?: string) {
-    const alt = String(alter == null ? "" : alter).toLowerCase();
-    const dir = String(direction == null ? "" : direction).toLowerCase();
-    const gran = String(granularity == null ? "" : granularity).toLowerCase();
-    if (alt !== "extend" && alt !== "move") return;
-    if (dir !== "forward" && dir !== "backward" && dir !== "left" && dir !== "right") {
-      return;
+  #applyTextStep(
+    alter: ModifyAlter,
+    direction: ModifyDirection,
+    granularity: ModifyGranularity,
+  ): boolean {
+    const focus = this.focusNode;
+    if (!isTextNode(focus) || focus.nodeType !== TEXT_NODE) return false;
+    if (granularity !== "character" && granularity !== "word") return false;
+
+    const text = typeof focus.data === "string" ? focus.data : "";
+    const offset = this.focusOffset;
+    const hint = this.#visualHint;
+    const visualHint =
+      hint !== null && hint.node === focus && hint.text === text && hint.offset === offset
+        ? hint.index
+        : -1;
+
+    const step = stepText(text, offset, direction, granularity, selDirectionAt(focus), visualHint);
+    if (step.offset === offset || step.offset < 0 || step.offset > nodeLength(focus)) return false;
+
+    if (alter === "move") {
+      this.collapse(focus, step.offset);
+    } else {
+      const anchor = this.anchorNode;
+      if (anchor !== null) {
+        this.setBaseAndExtent(anchor, this.anchorOffset, focus, step.offset);
+      }
     }
-    if (
-      gran !== "character" &&
-      gran !== "word" &&
-      gran !== "lineboundary" &&
-      gran !== "documentboundary" &&
-      gran !== "line" &&
-      gran !== "sentence" &&
-      gran !== "paragraph" &&
-      gran !== "sentenceboundary" &&
-      gran !== "paragraphboundary"
-    ) {
-      return;
+
+    if (alter === "move" || this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
     }
+    if (step.visualIndex < 0) {
+      this.#clearVisualHint();
+    } else {
+      this.#visualHint = { node: focus, text, offset: step.offset, index: step.visualIndex };
+    }
+    return true;
+  }
+
+  #modifyRaw(alt: ModifyAlter, dir: ModifyDirection, gran: ModifyGranularity): void {
     if (!this.#live()) return;
+
     const rtl = (dir === "left" || dir === "right") && selDirectionAt(this.focusNode) === "rtl";
     const forward = dir === "forward" || (dir === "right" && !rtl) || (dir === "left" && rtl);
     const run = selWithStyleCache(selBuildTextRun);
     if (!run) return;
+
     const fN = this.focusNode,
       fO = this.focusOffset;
     let p = selRunPositionOf(run, fN, fO);
     if (p < 0) return;
+
     if (gran === "documentboundary") {
       p = forward ? run.text.length : 0;
     } else if (gran === "lineboundary") {
@@ -2526,13 +2710,16 @@ class SelectionImpl implements Idl.Selection {
     } else {
       p = selRunWordBoundary(run, p, forward);
     }
+
     const host = selEditingHostOf(fN);
     const extent = host && run.extents.get(host);
     if (extent) p = Math.min(Math.max(p, extent[0]), extent[1]);
+
     // Paragraph movement lands at the previous block's end, so resolve at the
     // boundary toward the preceding text.
     const point = selRunResolve(run, p, forward || gran === "paragraph");
     if (!point) return;
+
     if (alt === "move") {
       this.#applyAnchorFocus(point[0], point[1], point[0], point[1]);
     } else {
@@ -2542,13 +2729,61 @@ class SelectionImpl implements Idl.Selection {
     }
   }
 
+  modify(alter?: string, direction?: string, granularity?: string) {
+    if (
+      typeof alter === "symbol" ||
+      typeof direction === "symbol" ||
+      typeof granularity === "symbol"
+    ) {
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    }
+    const alt = String(alter == null ? "" : alter).toLowerCase();
+    const dir = String(direction == null ? "" : direction).toLowerCase();
+    const gran = String(granularity == null ? "" : granularity).toLowerCase();
+    if (!isModifyAlter(alt) || !isModifyDirection(dir) || !isModifyGranularity(gran)) return;
+    if (this.rangeCount === 0) return;
+
+    if (alt === "move" && gran === "character" && !this.isCollapsed) {
+      const focus = this.focusNode;
+      const data: unknown = focus === null ? null : Reflect.get(focus, "data");
+      const rtl = paragraphRtl(typeof data === "string" ? data : "", selDirectionAt(focus));
+      const toEnd = dir === "forward" || (dir === "right" && !rtl) || (dir === "left" && rtl);
+      if (toEnd) {
+        this.collapseToEnd();
+      } else {
+        this.collapseToStart();
+      }
+      this.#direction = "none";
+      this.#clearVisualHint();
+      return;
+    }
+
+    if (this.#applyTextStep(alt, dir, gran)) return;
+    this.#modifyRaw(alt, dir, gran);
+
+    if (alt === "move" || this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    this.#clearVisualHint();
+  }
+
   deleteFromDocument() {
+    // Deleting an empty or collapsed selection moves no boundary and removes no
+    // content, so it must not report a change.
+    if (this.rangeCount === 0 || this.isCollapsed) return;
+
     const range = this.#live();
-    if (!range) return;
-    range.deleteContents();
-    this.#syncComposedFromRange();
-    this.#changed();
-    this.#pushToWasm();
+    if (range) {
+      range.deleteContents();
+      this.#syncComposedFromRange();
+      this.#changed();
+      this.#pushToWasm();
+    }
+
+    this.#direction = "none";
+    this.#clearVisualHint();
   }
 
   toString() {
@@ -2561,7 +2796,6 @@ class SelectionImpl implements Idl.Selection {
     }
   }
 }
-let selectionImpl: SelectionImpl | null = null;
 let selConstructing = false;
 function getSelection(): SelectionImpl {
   if (!selectionImpl) {

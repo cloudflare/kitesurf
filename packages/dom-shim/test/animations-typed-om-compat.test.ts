@@ -23,7 +23,14 @@ import {
   StylePropertyMap,
   createComputedStylePropertyMap,
 } from "../src/css-typed-om.js";
-import { KsAnimation, KsKeyframeEffect } from "../src/animations.js";
+import {
+  KsAnimation,
+  KsCSSAnimation,
+  KsCSSTransition,
+  KsKeyframeEffect,
+  animationsFor,
+} from "../src/animations.js";
+import type * as Idl from "../src/idl/types.generated.js";
 import { initState } from "../src/state.js";
 
 // The shim reads the canonicalizer and the animation timing model from the host. Unit tests
@@ -83,6 +90,39 @@ function errorName(run: () => unknown): string | undefined {
 
 function animationWith(duration: number): KsAnimation {
   return new KsAnimation(new KsKeyframeEffect(null, null, duration));
+}
+
+function getterOf(prototype: object, name: string): (this: unknown) => unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+  if (descriptor === undefined || typeof descriptor.get !== "function") {
+    throw new Error(`missing getter ${name}`);
+  }
+  return descriptor.get;
+}
+
+function animationIds(animations: readonly KsAnimation[]): number[] {
+  return animations.map((animation) => animation._ksId);
+}
+
+// getAnimations() reads a shim element's node id and tree links.
+class FakeElement {
+  readonly _id: number;
+  readonly children: FakeElement[] = [];
+
+  constructor(id: number) {
+    this._id = id;
+  }
+  append(child: FakeElement): FakeElement {
+    this.children.push(child);
+    return child;
+  }
+  contains(node: object): boolean {
+    return node === this || this.children.some((child) => child.contains(node));
+  }
+}
+
+function asElement(value: object): Idl.Element {
+  return value as Idl.Element;
 }
 
 const MARGIN_LONGHANDS = ["margin-top", "margin-right", "margin-bottom", "margin-left"] as const;
@@ -277,6 +317,75 @@ describe("Web Animations playback model", () => {
     );
     expect(errorName(() => (effect.pseudoElement = "before"))).toBe("SyntaxError");
     expect(errorName(() => (effect.pseudoElement = "::abc"))).toBe("SyntaxError");
+  });
+});
+
+describe("CSSAnimation and CSSTransition interfaces", () => {
+  it("chain to Animation and brand their interface names", () => {
+    expect(Object.getPrototypeOf(KsCSSAnimation.prototype)).toBe(KsAnimation.prototype);
+    expect(Object.getPrototypeOf(KsCSSTransition.prototype)).toBe(KsAnimation.prototype);
+    expect(KsCSSAnimation.name).toBe("CSSAnimation");
+    expect(KsCSSTransition.name).toBe("CSSTransition");
+    expect(KsCSSAnimation.length).toBe(0);
+    expect(KsCSSTransition.length).toBe(0);
+    expect(Object.prototype.toString.call(KsCSSAnimation.prototype)).toBe("[object CSSAnimation]");
+    expect(Object.prototype.toString.call(KsCSSTransition.prototype)).toBe(
+      "[object CSSTransition]",
+    );
+    // animationName is a getter-only accessor.
+    expect(Object.getOwnPropertyDescriptor(KsCSSAnimation.prototype, "animationName")?.set).toBe(
+      undefined,
+    );
+  });
+
+  it("reject construction and foreign receivers", () => {
+    expect(() => new KsCSSAnimation()).toThrow(new TypeError("Illegal constructor"));
+    expect(() => new KsCSSTransition()).toThrow(new TypeError("Illegal constructor"));
+
+    const nameGetter = getterOf(KsCSSAnimation.prototype, "animationName");
+    const propertyGetter = getterOf(KsCSSTransition.prototype, "transitionProperty");
+    const plainAnimation = new KsAnimation(null);
+    expect(() => Reflect.apply(nameGetter, plainAnimation, [])).toThrow(
+      new TypeError("Illegal invocation"),
+    );
+    expect(() => Reflect.apply(propertyGetter, plainAnimation, [])).toThrow(
+      new TypeError("Illegal invocation"),
+    );
+    // Negative control: a CSSAnimation receiver is still not a CSSTransition receiver.
+    expect(() => Reflect.apply(propertyGetter, KsCSSAnimation.prototype, [])).toThrow(TypeError);
+  });
+});
+
+describe("getAnimations() over script animations", () => {
+  it("lists relevant script animations in creation order, scoped by element and subtree", () => {
+    const root = new FakeElement(1);
+    const middle = root.append(new FakeElement(2));
+    const leaf = middle.append(new FakeElement(3));
+    const onRoot = new KsAnimation(new KsKeyframeEffect(asElement(root), null, 100));
+    const onLeaf = new KsAnimation(new KsKeyframeEffect(asElement(leaf), null, 100));
+    onRoot.play();
+    onLeaf.play();
+    const idle = new KsAnimation(new KsKeyframeEffect(asElement(leaf), null, 100));
+
+    expect(animationIds(animationsFor(asElement(root), false))).toEqual([onRoot._ksId]);
+    expect(animationIds(animationsFor(asElement(middle), true))).toEqual([onLeaf._ksId]);
+    expect(animationIds(animationsFor(asElement(root), true))).toEqual([
+      onRoot._ksId,
+      onLeaf._ksId,
+    ]);
+    expect(animationIds(animationsFor(asElement(root), true))).not.toContain(idle._ksId);
+
+    // A reversed animation that finished at its start draws nothing, even though the
+    // playback model keeps it listed as live.
+    const reversed = new KsAnimation(new KsKeyframeEffect(asElement(leaf), null, 100));
+    reversed.playbackRate = -1;
+    reversed.play();
+    reversed.finish();
+    expect(reversed.playState).toBe("finished");
+    expect(animationIds(animationsFor(asElement(root), true))).toEqual([
+      onRoot._ksId,
+      onLeaf._ksId,
+    ]);
   });
 });
 

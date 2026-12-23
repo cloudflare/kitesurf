@@ -6,7 +6,8 @@
 
 const NativeTextDecoder = TextDecoder;
 const META_CHARSET_SNIFF_BYTES = 1024;
-const REPLACEMENT_LABELS = new Set([
+// WHATWG Encoding §4.2: these labels all select the replacement encoding.
+export const REPLACEMENT_LABELS = new Set([
   "csiso2022kr",
   "hz-gb-2312",
   "iso-2022-cn",
@@ -22,43 +23,11 @@ export interface DecodedHtmlBytes {
   utf8Bytes?: Uint8Array;
 }
 
-const CANONICAL_ENCODING_NAMES: Readonly<Record<string, string>> = {
-  "utf-8": "UTF-8",
-  "utf-16le": "UTF-16LE",
-  "utf-16be": "UTF-16BE",
-  ibm866: "IBM866",
-  "iso-8859-2": "ISO-8859-2",
-  "iso-8859-3": "ISO-8859-3",
-  "iso-8859-4": "ISO-8859-4",
-  "iso-8859-5": "ISO-8859-5",
-  "iso-8859-6": "ISO-8859-6",
-  "iso-8859-7": "ISO-8859-7",
-  "iso-8859-8": "ISO-8859-8",
-  "iso-8859-8-i": "ISO-8859-8-I",
-  "iso-8859-10": "ISO-8859-10",
-  "iso-8859-13": "ISO-8859-13",
-  "iso-8859-14": "ISO-8859-14",
-  "iso-8859-15": "ISO-8859-15",
-  "iso-8859-16": "ISO-8859-16",
-  "koi8-r": "KOI8-R",
-  "koi8-u": "KOI8-U",
-  gbk: "GBK",
-  big5: "Big5",
-  "euc-jp": "EUC-JP",
-  "iso-2022-jp": "ISO-2022-JP",
-  shift_jis: "Shift_JIS",
-  "euc-kr": "EUC-KR",
-};
-
-function canonicalEncodingName(name: string): string {
-  return CANONICAL_ENCODING_NAMES[name.toLowerCase()] ?? name;
-}
-
 /** Uses a BOM, valid response charset, then a meta declaration; defaults to UTF-8. */
 export function decodeHtmlBytes(bytes: Uint8Array, contentType: string): DecodedHtmlBytes {
   const decode = (label: string, body: Uint8Array) => {
     const decoder = new NativeTextDecoder(label);
-    return { html: decoder.decode(body), charset: canonicalEncodingName(decoder.encoding) };
+    return { html: decoder.decode(body), charset: decoder.encoding };
   };
 
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
@@ -113,102 +82,92 @@ export function encodingFromContentType(contentType: string): string | null {
 }
 
 const SKIP_RAW_ELEMENTS = new Set(["script", "style", "title"]);
-const SKIP_LATE_ELEMENTS = new Set(["template", "svg", "noscript"]);
-const HEAD_ONLY_ELEMENTS = new Set([
+
+// Past META_CHARSET_SNIFF_BYTES the scan continues only while every tag so far belongs in
+// the head, so a long inline script before the declaration does not hide it.
+const HEAD_ELEMENTS = new Set([
   "html",
   "head",
-  "base",
-  "basefont",
-  "bgsound",
-  "link",
   "meta",
-  "title",
-  "noscript",
-  "noframes",
-  "style",
+  "link",
   "script",
-  "template",
+  "noscript",
+  "style",
+  "title",
+  "base",
+  "object",
 ]);
+const MAX_HEAD_SNIFF_BYTES = 64 * 1024;
+
+function findClosingTag(text: string, tag: string, from: number): number {
+  let index = from;
+  while (index < text.length) {
+    const lt = text.indexOf("</", index);
+    if (lt < 0) return -1;
+    const after = lt + 2 + tag.length;
+    const name = text.slice(lt + 2, after).toLowerCase();
+    if (name === tag && (after >= text.length || !/[A-Za-z0-9_]/.test(text.charAt(after)))) {
+      const gt = text.indexOf(">", after);
+      return gt < 0 ? -1 : gt + 1;
+    }
+    index = lt + 2;
+  }
+  return -1;
+}
 
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
-  // Scan up to 256 KiB while still inside `<head>` so a late `<meta charset>` after a large
-  // inline script or comment is honored, stopping past 1 KiB once outside `<head>` or inside
-  // `<template>`/`<svg>`/`<noscript>`.
-  const limit = Math.min(bytes.length, 262_144);
-  const text = new NativeTextDecoder("latin1").decode(bytes.subarray(0, limit));
-  let i = 0;
-  let headClosed = false;
-  let lateSkipDepth = 0;
-  while (i < text.length) {
-    const lt = text.indexOf("<", i);
+  const text = new NativeTextDecoder("latin1").decode(bytes.subarray(0, MAX_HEAD_SNIFF_BYTES));
+  let index = 0;
+  let inHead = true;
+  while (index < text.length) {
+    const lt = text.indexOf("<", index);
     if (lt < 0) break;
-    if (lt >= META_CHARSET_SNIFF_BYTES && headClosed) break;
+    if (!inHead && lt >= META_CHARSET_SNIFF_BYTES) break;
     if (text.startsWith("<!--", lt)) {
       const end = text.indexOf("-->", lt + 4);
-      i = end < 0 ? text.length : end + 3;
+      if (end < 0) break;
+      index = end + 3;
       continue;
     }
     if (text.startsWith("<!", lt) || text.startsWith("<?", lt)) {
       const gt = text.indexOf(">", lt + 2);
-      i = gt < 0 ? text.length : gt + 1;
+      if (gt < 0) break;
+      index = gt + 1;
       continue;
     }
     const closing = text[lt + 1] === "/";
     const nameStart = closing ? lt + 2 : lt + 1;
     let nameEnd = nameStart;
     while (nameEnd < text.length && /[A-Za-z0-9-]/.test(text.charAt(nameEnd))) nameEnd++;
-    const tag = text.slice(nameStart, nameEnd).toLowerCase();
     const gt = text.indexOf(">", nameEnd);
     if (gt < 0) break;
+    const tag = text.slice(nameStart, nameEnd).toLowerCase();
+    const closesHead = closing && (tag === "head" || tag === "html");
+    if (closesHead || !HEAD_ELEMENTS.has(tag)) inHead = false;
     if (closing) {
-      if (tag === "head") headClosed = true;
-      if (SKIP_LATE_ELEMENTS.has(tag) && lateSkipDepth > 0) lateSkipDepth--;
-      i = gt + 1;
+      index = gt + 1;
       continue;
     }
     if (tag === "meta" && (nameEnd === gt || /[\s/]/.test(text.charAt(nameEnd)))) {
-      const label =
-        lt < META_CHARSET_SNIFF_BYTES || lateSkipDepth === 0
-          ? metaCharsetLabel(text.slice(nameEnd, gt))
-          : null;
+      const label = metaCharsetLabel(text.slice(nameEnd, gt));
       const encoding = label === null ? null : getEncoding(label);
       if (encoding !== null) {
         if (encoding === "utf-16le" || encoding === "utf-16be") return "utf-8";
         if (encoding === "x-user-defined") return "windows-1252";
         return encoding;
       }
-      i = gt + 1;
+      index = gt + 1;
       continue;
     }
     if (SKIP_RAW_ELEMENTS.has(tag)) {
-      const closeRe = new RegExp(`</${tag}\\b[^>]*>`, "i");
-      closeRe.lastIndex = 0;
-      const rest = text.slice(gt + 1);
-      const m = closeRe.exec(rest);
-      i = m ? gt + 1 + m.index + m[0].length : text.length;
+      const close = findClosingTag(text, tag, gt + 1);
+      if (close < 0) break;
+      index = close;
       continue;
     }
-    if (SKIP_LATE_ELEMENTS.has(tag)) {
-      const selfClosing = text[gt - 1] === "/";
-      if (!selfClosing) lateSkipDepth++;
-      i = gt + 1;
-      continue;
-    }
-    if (tag !== "" && !HEAD_ONLY_ELEMENTS.has(tag)) {
-      headClosed = true;
-    }
-    i = gt + 1;
+    index = gt + 1;
   }
   return null;
-}
-
-function decodeNumericCharRefs(value: string): string {
-  if (!value.includes("&#")) return value;
-  return value.replace(/&#(?:x([0-9a-f]+)|(\d+));?/gi, (full, hex?: string, dec?: string) => {
-    const code = hex !== undefined ? parseInt(hex, 16) : parseInt(dec ?? "", 10);
-    if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return full;
-    return String.fromCodePoint(code);
-  });
 }
 
 function metaCharsetLabel(attributes: string): string | null {
@@ -217,7 +176,7 @@ function metaCharsetLabel(attributes: string): string | null {
     /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g,
   )) {
     const name = (m[1] ?? "").toLowerCase();
-    if (!attrs.has(name)) attrs.set(name, decodeNumericCharRefs(m[2] ?? m[3] ?? m[4] ?? ""));
+    if (!attrs.has(name)) attrs.set(name, m[2] ?? m[3] ?? m[4] ?? "");
   }
   const charset = attrs.get("charset");
   if (charset !== undefined) return charset;

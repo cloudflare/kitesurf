@@ -5,10 +5,10 @@
 // Defines SVG value and animated-value types over an element's content attributes.
 // The attribute is the only storage: reads parse it and writes serialise back.
 
-import { DOMRect } from "./rect.js";
+import { DOMMatrix, DOMPoint } from "../geometry.js";
+import { isCssWhitespaceCode, trimCssWhitespace } from "../cssom-rules.js";
 import { defineWebidlConstants } from "../webidl.js";
 
-// Any constructible class the constants installer can write to.
 interface SvgInterfaceCtor {
   prototype: object;
 }
@@ -16,6 +16,7 @@ interface SvgInterfaceCtor {
 export interface SvgAttributeHost {
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
+  readonly parentNode?: unknown;
 }
 
 export interface SvgMatrixInit {
@@ -37,9 +38,11 @@ export interface SvgLengthValue {
   readonly unit: number;
 }
 
-export interface SvgAngleValue {
-  readonly value: number;
-  readonly unit: number;
+export type SvgAngleValue = SvgLengthValue;
+
+export interface SvgPointValue {
+  readonly x: number;
+  readonly y: number;
 }
 
 interface Slot<T> {
@@ -51,11 +54,6 @@ interface Slot<T> {
 interface Pair<B, A> {
   readonly base: B;
   readonly anim: A;
-}
-
-interface PointValue {
-  readonly x: number;
-  readonly y: number;
 }
 
 interface RectValue {
@@ -78,7 +76,7 @@ interface TransformValue {
   readonly type: number;
   readonly matrix: Matrix;
   readonly angle: number;
-  readonly center: PointValue | null;
+  readonly center: SvgPointValue | null;
 }
 
 interface PreserveAspectRatioValue {
@@ -89,20 +87,13 @@ interface PreserveAspectRatioValue {
 const INTERNAL_TOKEN: unique symbol = Symbol("kitesurfSvgTypeToken");
 
 const illegalConstructor = (): TypeError => new TypeError("Illegal constructor");
-
 const illegalInvocation = (): TypeError => new TypeError("Illegal invocation");
-
-// animVal and everything reachable from it is read-only; any mutator throws this
-// (SVGLength-convertToSpecifiedUnits-readonly.html).
 const readOnlyError = (): DOMException =>
   new DOMException("The object is read-only.", "NoModificationAllowedError");
-
 const indexSizeError = (): DOMException =>
   new DOMException("The index is out of range.", "IndexSizeError");
-
 const notSupportedError = (): DOMException =>
   new DOMException("The unit type is not supported.", "NotSupportedError");
-
 const syntaxError = (): DOMException =>
   new DOMException("The value is not a valid SVG value.", "SyntaxError");
 
@@ -111,6 +102,16 @@ const slotOf = <T>(slots: WeakMap<object, Slot<T>>, receiver: unknown): Slot<T> 
   const slot = slots.get(receiver);
   if (slot === undefined) throw illegalInvocation();
   return slot;
+};
+
+const bindSlot = <T>(
+  slots: WeakMap<object, Slot<T>>,
+  receiver: object,
+  token: symbol | undefined,
+  slot: Slot<T> | undefined,
+): void => {
+  if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
+  slots.set(receiver, slot);
 };
 
 const pairOf = <B, A>(pairs: WeakMap<object, Pair<B, A>>, receiver: unknown): Pair<B, A> => {
@@ -128,11 +129,7 @@ const requireArguments = (actual: number, required: number): void => {
   }
 };
 
-const trimCssWhitespace = (value: string): string =>
-  value.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/gu, "");
-
 const NUMBER_TEXT = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/u;
-const INTEGER_TEXT = /^[+-]?\d+$/u;
 
 const toFloat = (value: unknown): number => {
   const converted = Math.fround(Number(value));
@@ -140,7 +137,6 @@ const toFloat = (value: unknown): number => {
   return converted;
 };
 
-const toInt32 = (value: unknown): number => Number(value) | 0;
 const toUint16 = (value: unknown): number => Number(value) & 0xffff;
 const toUint32 = (value: unknown): number => Number(value) >>> 0;
 
@@ -150,21 +146,6 @@ const parseNumberText = (raw: string | null): number | null => {
   if (!NUMBER_TEXT.test(text)) return null;
   const value = Number(text);
   return Number.isFinite(value) ? Math.fround(value) : null;
-};
-
-const parseIntegerText = (raw: string | null): number | null => {
-  if (raw === null) return null;
-  const text = trimCssWhitespace(raw);
-  if (!INTEGER_TEXT.test(text)) return null;
-  const value = Number(text);
-  if (!Number.isFinite(value)) return null;
-  return Math.min(Math.max(Math.trunc(value), -2147483648), 2147483647);
-};
-
-const parseBooleanText = (raw: string | null): boolean | null => {
-  if (raw === "true") return true;
-  if (raw === "false") return false;
-  return null;
 };
 
 // Shortest decimal that round-trips through the float32 the attribute stores, so a
@@ -188,27 +169,22 @@ const attributeSlot = <T>(
   serialize: (value: T) => string,
   readOnly: boolean,
 ): Slot<T> => {
-  // Re-parsing on every read made list iteration quadratic: one pass over an
-  // N-item list read the attribute 4N+1 times. Element.getAttribute serves a
-  // cached array, so comparing the raw string is a pointer compare in practice.
-  let cachedRaw: string | null = null;
-  let cachedValue: T | undefined;
-  let hasCached = false;
+  // Element.getAttribute serves a cached string, so comparing the raw text avoids
+  // reparsing on every property read when the attribute has not changed.
+  let cached: { raw: string | null; value: T } | null = null;
   return {
     readOnly,
     read: () => {
       const raw = host.getAttribute(attribute);
-      if (hasCached && raw === cachedRaw) return cachedValue as T;
+      if (cached !== null && raw === cached.raw) return cached.value;
       const value = parse(raw);
-      cachedRaw = raw;
-      cachedValue = value;
-      hasCached = true;
+      cached = { raw, value };
       return value;
     },
     write(value) {
       if (readOnly) throw readOnlyError();
       host.setAttribute(attribute, serialize(value));
-      hasCached = false;
+      cached = null;
     },
   };
 };
@@ -243,111 +219,118 @@ const defineConstants = (
   constants: Readonly<Record<string, number>>,
 ): void => defineWebidlConstants(target, target.prototype, constants);
 
+const defineSlotProperties = <T extends object, K extends keyof T & string>(
+  slots: WeakMap<object, Slot<T>>,
+  proto: object,
+  keys: readonly K[],
+): void => {
+  for (const key of keys) {
+    Object.defineProperty(proto, key, {
+      configurable: true,
+      enumerable: false,
+      get(this: object) {
+        return slotOf(slots, this).read()[key];
+      },
+      set(this: object, value: unknown) {
+        const slot = slotOf(slots, this);
+        const next = { ...slot.read() };
+        Reflect.set(next, key, toFloat(value));
+        slot.write(next);
+      },
+    });
+  }
+};
+
 export const SVGUnitTypes = Object.freeze({
   SVG_UNIT_TYPE_UNKNOWN: 0,
   SVG_UNIT_TYPE_USERSPACEONUSE: 1,
   SVG_UNIT_TYPE_OBJECTBOUNDINGBOX: 2,
 });
 
-const LENGTH_UNIT_SUFFIX: readonly (string | undefined)[] = [
-  "",
-  "",
-  "%",
-  "em",
-  "ex",
-  "px",
-  "cm",
-  "mm",
-  "in",
-  "pt",
-  "pc",
+const LENGTH_UNITS: ReadonlyArray<readonly [string, number, number | null]> = [
+  ["", 1, 1],
+  ["%", 2, null],
+  ["em", 3, null],
+  ["ex", 4, null],
+  ["px", 5, 1],
+  ["cm", 6, 96 / 2.54],
+  ["mm", 7, 96 / 25.4],
+  ["in", 8, 96],
+  ["pt", 9, 96 / 72],
+  ["pc", 10, 16],
 ];
 
-const LENGTH_UNIT_BY_SUFFIX = new Map<string, number>([
-  ["", 1],
-  ["%", 2],
-  ["em", 3],
-  ["ex", 4],
-  ["px", 5],
-  ["cm", 6],
-  ["mm", 7],
-  ["in", 8],
-  ["pt", 9],
-  ["pc", 10],
-]);
+const ANGLE_UNITS: ReadonlyArray<readonly [string, number, number]> = [
+  ["", 1, 1],
+  ["deg", 2, 1],
+  ["rad", 3, 180 / Math.PI],
+  ["grad", 4, 0.9],
+];
 
-const LENGTH_UNIT_PX = new Map<number, number>([
-  [1, 1],
-  [5, 1],
-  [6, 96 / 2.54],
-  [7, 96 / 25.4],
-  [8, 96],
-  [9, 96 / 72],
-  [10, 16],
-]);
+const unitSuffixes = (
+  units: ReadonlyArray<readonly [string, number, unknown]>,
+): readonly (string | undefined)[] => {
+  const suffixes: (string | undefined)[] = [];
+  for (const [suffix, unit] of units) suffixes[unit] = suffix;
+  return suffixes;
+};
 
-const LENGTH_TEXT = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]*)$/u;
+const LENGTH_UNIT_SUFFIX = unitSuffixes(LENGTH_UNITS);
+const LENGTH_UNIT_BY_SUFFIX = new Map(LENGTH_UNITS.map(([suffix, unit]) => [suffix, unit]));
+const LENGTH_UNIT_PX = new Map<number, number>();
+for (const [, unit, px] of LENGTH_UNITS) {
+  if (px !== null) LENGTH_UNIT_PX.set(unit, px);
+}
 
-const parseLengthText = (raw: string | null): SvgLengthValue | null => {
+const ANGLE_UNIT_SUFFIX = unitSuffixes(ANGLE_UNITS);
+const ANGLE_UNIT_BY_SUFFIX = new Map(ANGLE_UNITS.map(([suffix, unit]) => [suffix, unit]));
+const ANGLE_UNIT_DEGREES = new Map(ANGLE_UNITS.map(([, unit, degrees]) => [unit, degrees]));
+
+const UNIT_TEXT = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]*)$/u;
+
+const parseUnitText = (
+  raw: string | null,
+  units: ReadonlyMap<string, number>,
+): SvgLengthValue | null => {
   if (raw === null) return null;
-  const match = LENGTH_TEXT.exec(trimCssWhitespace(raw));
+  const match = UNIT_TEXT.exec(trimCssWhitespace(raw));
   if (match === null) return null;
   const value = Number(match[1]);
-  const unit = LENGTH_UNIT_BY_SUFFIX.get(match[2].toLowerCase());
+  const unit = units.get(match[2].toLowerCase());
   if (!Number.isFinite(value) || unit === undefined) return null;
   return { value: Math.fround(value), unit };
 };
 
+const parseLengthText = (raw: string | null): SvgLengthValue | null =>
+  parseUnitText(raw, LENGTH_UNIT_BY_SUFFIX);
+const parseAngleText = (raw: string | null): SvgAngleValue | null =>
+  parseUnitText(raw, ANGLE_UNIT_BY_SUFFIX);
+
+const serializeUnitValue = (
+  value: SvgLengthValue,
+  suffixes: readonly (string | undefined)[],
+): string => `${formatNumber(value.value)}${suffixes[value.unit] ?? ""}`;
+
 const serializeLength = (value: SvgLengthValue): string =>
-  `${formatNumber(value.value)}${LENGTH_UNIT_SUFFIX[value.unit] ?? ""}`;
+  serializeUnitValue(value, LENGTH_UNIT_SUFFIX);
+const serializeAngle = (value: SvgAngleValue): string =>
+  serializeUnitValue(value, ANGLE_UNIT_SUFFIX);
 
 const lengthUnitToPx = (unit: number): number | null => LENGTH_UNIT_PX.get(unit) ?? null;
-
-export type SvgLengthDirection = "x" | "y" | "xy";
+const angleUnitToDegrees = (unit: number): number => ANGLE_UNIT_DEGREES.get(unit) ?? 1;
 
 const SVG_LENGTHTYPE_PERCENTAGE = 2;
 
-// The percentage basis of a length whose attribute is not on a viewport element is the
-// nearest <svg> viewport, so x/width resolve against its width and y/height against its
-// height (SVGLength-convertToSpecifiedUnits-percentage-directionality.html).
-const parentNodeOf = (node: unknown): unknown => {
-  if (typeof node !== "object" || node === null) return null;
-  return Reflect.get(node, "parentNode");
-};
+interface SvgAncestor {
+  readonly localName: string;
+  readonly parentNode: unknown;
+  getAttribute(name: string): string | null;
+}
 
-const localNameOf = (node: unknown): string => {
-  if (typeof node !== "object" || node === null) return "";
-  const name: unknown = Reflect.get(node, "localName");
-  return typeof name === "string" ? name : "";
-};
-
-const readAttributeOf = (node: unknown, name: string): string | null => {
-  if (typeof node !== "object" || node === null) return null;
-  const read: unknown = Reflect.get(node, "getAttribute");
-  if (typeof read !== "function") return null;
-  const value: unknown = Reflect.apply(read, node, [name]);
-  return typeof value === "string" ? value : null;
-};
-
-const nearestSvgAncestor = (host: SvgAttributeHost): unknown => {
-  let node = parentNodeOf(host);
-  while (node !== null && node !== undefined) {
-    if (localNameOf(node).toLowerCase() === "svg") return node;
-    node = parentNodeOf(node);
-  }
-  return null;
-};
-
-const svgViewportSize = (svg: unknown): { readonly width: number; readonly height: number } => {
-  const viewBox = readAttributeOf(svg, "viewBox");
-  const box = viewBox === null ? null : parseRectText(viewBox);
-  if (box !== null && box.width > 0 && box.height > 0) {
-    return { width: box.width, height: box.height };
-  }
-  return {
-    width: lengthAttributePx(readAttributeOf(svg, "width")) ?? 300,
-    height: lengthAttributePx(readAttributeOf(svg, "height")) ?? 150,
-  };
+const isSvgAncestor = (value: unknown): value is SvgAncestor => {
+  if (typeof value !== "object" || value === null) return false;
+  if (!("localName" in value) || typeof value.localName !== "string") return false;
+  return "getAttribute" in value && typeof value.getAttribute === "function";
 };
 
 const lengthAttributePx = (raw: string | null): number | null => {
@@ -357,19 +340,39 @@ const lengthAttributePx = (raw: string | null): number | null => {
   return factor === null ? null : value.value * factor;
 };
 
-const resolveSvgViewportBasis = (host: SvgAttributeHost, direction: SvgLengthDirection): number => {
-  const svg = nearestSvgAncestor(host);
-  if (svg === null) return 0;
-  const { width, height } = svgViewportSize(svg);
-  if (direction === "x") return width;
-  if (direction === "y") return height;
-  return Math.hypot(width, height) / Math.SQRT2;
+const svgViewportSize = (svg: SvgAncestor): { readonly width: number; readonly height: number } => {
+  const viewBox = svg.getAttribute("viewBox");
+  const box = viewBox === null ? null : parseRectText(viewBox);
+  if (box !== null && box.width > 0 && box.height > 0) {
+    return { width: box.width, height: box.height };
+  }
+  return {
+    width: lengthAttributePx(svg.getAttribute("width")) ?? 300,
+    height: lengthAttributePx(svg.getAttribute("height")) ?? 150,
+  };
+};
+
+// The percentage basis of a length whose attribute is not on a viewport element is the
+// nearest <svg> viewport: x/width use its width, y/height its height, and other lengths
+// its normalized diagonal (SVGLength-convertToSpecifiedUnits-percentage-directionality.html).
+const resolveSvgViewportBasis = (host: SvgAttributeHost, attribute: string): number => {
+  let node: unknown = host.parentNode;
+  while (isSvgAncestor(node)) {
+    if (node.localName.toLowerCase() === "svg") {
+      const { width, height } = svgViewportSize(node);
+      const name = attribute.toLowerCase();
+      if (name === "x" || name === "width") return width;
+      if (name === "y" || name === "height") return height;
+      return Math.hypot(width, height) / Math.SQRT2;
+    }
+    node = node.parentNode;
+  }
+  return 0;
 };
 
 // Basis per length slot, so a percentage conversion reads the viewport at call time
 // rather than freezing the size the wrapper was created with.
 const slotPercentageBases = new WeakMap<object, () => number>();
-
 const percentageBasisOf = (slot: object): number => slotPercentageBases.get(slot)?.() ?? 0;
 
 const lengthUserUnits = (value: SvgLengthValue, basis: number): number => {
@@ -388,51 +391,20 @@ const lengthSpecifiedFromUserUnits = (userUnits: number, unit: number, basis: nu
   return factor === null ? userUnits : userUnits / factor;
 };
 
-const ANGLE_UNIT_SUFFIX: readonly (string | undefined)[] = ["", "", "deg", "rad", "grad"];
-
-const ANGLE_UNIT_BY_SUFFIX = new Map<string, number>([
-  ["", 1],
-  ["deg", 2],
-  ["rad", 3],
-  ["grad", 4],
+// SVG_PRESERVEASPECTRATIO_NONE is 1, so these values are explicit and one-based.
+const ALIGN_BY_KEYWORD = new Map<string, number>([
+  ["none", 1],
+  ["xMinYMin", 2],
+  ["xMidYMin", 3],
+  ["xMaxYMin", 4],
+  ["xMinYMid", 5],
+  ["xMidYMid", 6],
+  ["xMaxYMid", 7],
+  ["xMinYMax", 8],
+  ["xMidYMax", 9],
+  ["xMaxYMax", 10],
 ]);
-
-const ANGLE_TEXT = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z]*)$/u;
-
-const parseAngleText = (raw: string | null): SvgAngleValue | null => {
-  if (raw === null) return null;
-  const match = ANGLE_TEXT.exec(trimCssWhitespace(raw));
-  if (match === null) return null;
-  const value = Number(match[1]);
-  const unit = ANGLE_UNIT_BY_SUFFIX.get(match[2].toLowerCase());
-  if (!Number.isFinite(value) || unit === undefined) return null;
-  return { value: Math.fround(value), unit };
-};
-
-const serializeAngle = (value: SvgAngleValue): string =>
-  `${formatNumber(value.value)}${ANGLE_UNIT_SUFFIX[value.unit] ?? ""}`;
-
-const angleUnitToDegrees = (unit: number): number => {
-  if (unit === 3) return 180 / Math.PI;
-  if (unit === 4) return 0.9;
-  return 1;
-};
-
-const ALIGN_KEYWORDS = [
-  "none",
-  "xMinYMin",
-  "xMidYMin",
-  "xMaxYMin",
-  "xMinYMid",
-  "xMidYMid",
-  "xMaxYMid",
-  "xMinYMax",
-  "xMidYMax",
-  "xMaxYMax",
-];
-
-const ALIGN_BY_KEYWORD = new Map(ALIGN_KEYWORDS.map((keyword, index) => [keyword, index + 1]));
-
+const ALIGN_KEYWORDS = [...ALIGN_BY_KEYWORD.keys()];
 const MEET_OR_SLICE_BY_KEYWORD = new Map<string, number>([
   ["meet", 1],
   ["slice", 2],
@@ -456,67 +428,34 @@ const serializePreserveAspectRatio = (value: PreserveAspectRatioValue): string =
   return `${align} ${value.meetOrSlice === 2 ? "slice" : "meet"}`;
 };
 
-// A cursor over one attribute string: the SVG list grammars are comma-wsp separated
-// and allow adjacent signed or dotted numbers, which a split cannot express.
+// A cursor over one attribute string: SVG list grammars allow adjacent signed or dotted
+// numbers, which a split cannot express.
 interface NumberCursor {
   readonly text: string;
   index: number;
 }
 
-const isDigitCode = (code: number): boolean => code >= 0x30 && code <= 0x39;
-
-const isWhitespaceCode = (code: number): boolean =>
-  code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
+const NUMBER_SCAN = /[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?/y;
 
 const skipWhitespace = (cursor: NumberCursor): void => {
-  while (isWhitespaceCode(cursor.text.charCodeAt(cursor.index))) cursor.index += 1;
+  while (isCssWhitespaceCode(cursor.text.charCodeAt(cursor.index))) cursor.index += 1;
 };
 
 // SVG <number>: sign, digits with an optional fraction, or a bare fraction, plus an
 // optional exponent. A trailing "." with no digit after it is a parse error.
 const scanNumber = (cursor: NumberCursor): number | null => {
-  const text = cursor.text;
-  const start = cursor.index;
-  let index = start;
-  const sign = text.charCodeAt(index);
-  if (sign === 0x2b || sign === 0x2d) index += 1;
-  let digits = 0;
-  while (isDigitCode(text.charCodeAt(index))) {
-    index += 1;
-    digits += 1;
-  }
-  if (text.charCodeAt(index) === 0x2e) {
-    index += 1;
-    let fraction = 0;
-    while (isDigitCode(text.charCodeAt(index))) {
-      index += 1;
-      fraction += 1;
-    }
-    if (fraction === 0) return null;
-    digits += fraction;
-  }
-  if (digits === 0) return null;
-  const exponent = text.charCodeAt(index);
-  if (exponent === 0x65 || exponent === 0x45) {
-    index += 1;
-    const exponentSign = text.charCodeAt(index);
-    if (exponentSign === 0x2b || exponentSign === 0x2d) index += 1;
-    let exponentDigits = 0;
-    while (isDigitCode(text.charCodeAt(index))) {
-      index += 1;
-      exponentDigits += 1;
-    }
-    if (exponentDigits === 0) return null;
-  }
-  const value = Number(text.slice(start, index));
+  NUMBER_SCAN.lastIndex = cursor.index;
+  const match = NUMBER_SCAN.exec(cursor.text);
+  if (match === null) return null;
+  const value = Number(match[0]);
   if (!Number.isFinite(value)) return null;
-  cursor.index = index;
+  cursor.index = NUMBER_SCAN.lastIndex;
   return Math.fround(value);
 };
 
 const startsNumber = (code: number): boolean => code === 0x2b || code === 0x2d || code === 0x2e;
 
-const parseNumberSequence = (text: string): number[] | null => {
+const scanNumberList = (text: string, allowTrailingComma: boolean): number[] | null => {
   const cursor: NumberCursor = { text, index: 0 };
   const numbers: number[] = [];
   skipWhitespace(cursor);
@@ -532,14 +471,16 @@ const parseNumberSequence = (text: string): number[] | null => {
     if (code === 0x2c) {
       cursor.index += 1;
       skipWhitespace(cursor);
-      if (cursor.text.charCodeAt(cursor.index) === 0x2c) return null;
-      if (cursor.index >= text.length) return null;
+      if (cursor.index >= text.length) return allowTrailingComma ? numbers : null;
+      if (text.charCodeAt(cursor.index) === 0x2c) return null;
       continue;
     }
     if (cursor.index > before || startsNumber(code)) continue;
     return null;
   }
 };
+
+const parseNumberSequence = (text: string): number[] | null => scanNumberList(text, false);
 
 const parseRectText = (raw: string | null): RectValue | null => {
   if (raw === null) return null;
@@ -551,38 +492,11 @@ const parseRectText = (raw: string | null): RectValue | null => {
 const serializeRect = (value: RectValue): string =>
   [value.x, value.y, value.width, value.height].map(formatNumber).join(" ");
 
-export interface SvgPointValue {
-  readonly x: number;
-  readonly y: number;
-}
-
 // SVG 2 <points>: comma-wsp separated numbers. An invalid token makes the whole value
 // invalid, while an odd trailing coordinate is dropped and the pairs before it kept.
-export const parseSvgPointList = (raw: string | null): readonly SvgPointValue[] => {
-  if (raw === null) return [];
-  const cursor: NumberCursor = { text: raw, index: 0 };
-  skipWhitespace(cursor);
-  if (cursor.index >= raw.length) return [];
-  if (raw.charCodeAt(cursor.index) === 0x2c) return [];
-  const numbers: number[] = [];
-  while (true) {
-    const value = scanNumber(cursor);
-    if (value === null) return [];
-    numbers.push(value);
-    const before = cursor.index;
-    skipWhitespace(cursor);
-    if (cursor.index >= raw.length) break;
-    const code = raw.charCodeAt(cursor.index);
-    if (code === 0x2c) {
-      cursor.index += 1;
-      skipWhitespace(cursor);
-      if (cursor.index >= raw.length) break;
-      if (raw.charCodeAt(cursor.index) === 0x2c) return [];
-      continue;
-    }
-    if (cursor.index > before || startsNumber(code)) continue;
-    return [];
-  }
+const parsePointList = (raw: string | null): readonly SvgPointValue[] => {
+  const numbers = raw === null ? null : scanNumberList(raw, true);
+  if (numbers === null) return [];
   const points: SvgPointValue[] = [];
   for (let index = 0; index + 1 < numbers.length; index += 2) {
     points.push({ x: numbers[index], y: numbers[index + 1] });
@@ -590,9 +504,7 @@ export const parseSvgPointList = (raw: string | null): readonly SvgPointValue[] 
   return points;
 };
 
-const parsePointList = (raw: string | null): readonly PointValue[] => parseSvgPointList(raw);
-
-const serializePointList = (values: readonly PointValue[]): string =>
+const serializePointList = (values: readonly SvgPointValue[]): string =>
   values.map((point) => `${formatNumber(point.x)},${formatNumber(point.y)}`).join(" ");
 
 const parseNumberList = (raw: string | null): readonly number[] =>
@@ -625,47 +537,6 @@ const parseStringList = (raw: string | null): readonly string[] => {
 
 const serializeStringList = (values: readonly string[]): string => values.join(" ");
 
-const rotateMatrix = (angle: number, cx: number, cy: number): Matrix => {
-  const radians = (angle * Math.PI) / 180;
-  const cos = Math.cos(radians);
-  const sin = Math.sin(radians);
-  return {
-    a: cos,
-    b: sin,
-    c: -sin,
-    d: cos,
-    e: cx - cos * cx + sin * cy,
-    f: cy - sin * cx - cos * cy,
-  };
-};
-
-const skewXMatrix = (angle: number): Matrix => ({
-  a: 1,
-  b: 0,
-  c: Math.tan((angle * Math.PI) / 180),
-  d: 1,
-  e: 0,
-  f: 0,
-});
-
-const skewYMatrix = (angle: number): Matrix => ({
-  a: 1,
-  b: Math.tan((angle * Math.PI) / 180),
-  c: 0,
-  d: 1,
-  e: 0,
-  f: 0,
-});
-
-const multiplyMatrix = (left: Matrix, right: Matrix): Matrix => ({
-  a: left.a * right.a + left.c * right.b,
-  b: left.b * right.a + left.d * right.b,
-  c: left.a * right.c + left.c * right.d,
-  d: left.b * right.c + left.d * right.d,
-  e: left.a * right.e + left.c * right.f + left.e,
-  f: left.b * right.e + left.d * right.f + left.f,
-});
-
 const TRANSFORM_TYPES = {
   matrix: 1,
   translate: 2,
@@ -675,43 +546,70 @@ const TRANSFORM_TYPES = {
   skewY: 6,
 } as const;
 
+const matrixOf = (matrix: DOMMatrix): Matrix => ({
+  a: matrix.a,
+  b: matrix.b,
+  c: matrix.c,
+  d: matrix.d,
+  e: matrix.e,
+  f: matrix.f,
+});
+
+const matrixFrom = (value: Matrix): DOMMatrix => new DOMMatrix(value);
+
+const rotateMatrix = (angle: number, cx: number, cy: number): Matrix =>
+  matrixOf(new DOMMatrix().translate(cx, cy).rotate(angle).translate(-cx, -cy));
+
+const skewXMatrix = (angle: number): Matrix => matrixOf(new DOMMatrix().skewX(angle));
+const skewYMatrix = (angle: number): Matrix => matrixOf(new DOMMatrix().skewY(angle));
+
+const multiplyMatrix = (left: Matrix, right: Matrix): Matrix =>
+  matrixOf(matrixFrom(left).multiply(right));
+
+const transformValue = (
+  type: number,
+  matrix: Matrix,
+  angle = 0,
+  center: SvgPointValue | null = null,
+): TransformValue => ({ type, matrix, angle, center });
+
 const makeTransformValue = (name: string, args: readonly number[]): TransformValue | null => {
   const count = args.length;
   if (name === "matrix") {
     if (count !== 6) return null;
     const [a, b, c, d, e, f] = args;
-    return { type: 1, matrix: { a, b, c, d, e, f }, angle: 0, center: null };
+    return transformValue(TRANSFORM_TYPES.matrix, { a, b, c, d, e, f });
   }
   if (name === "translate") {
     if (count < 1 || count > 2) return null;
     const e = args[0];
     const f = count === 2 ? args[1] : 0;
-    return { type: 2, matrix: { a: 1, b: 0, c: 0, d: 1, e, f }, angle: 0, center: null };
+    return transformValue(TRANSFORM_TYPES.translate, { a: 1, b: 0, c: 0, d: 1, e, f });
   }
   if (name === "scale") {
     if (count < 1 || count > 2) return null;
     const a = args[0];
     const d = count === 2 ? args[1] : a;
-    return { type: 3, matrix: { a, b: 0, c: 0, d, e: 0, f: 0 }, angle: 0, center: null };
+    return transformValue(TRANSFORM_TYPES.scale, { a, b: 0, c: 0, d, e: 0, f: 0 });
   }
   if (name === "rotate") {
     if (count !== 1 && count !== 3) return null;
     const angle = args[0];
     const center = count === 3 ? { x: args[1], y: args[2] } : null;
-    return {
-      type: 4,
-      matrix: rotateMatrix(angle, center?.x ?? 0, center?.y ?? 0),
+    return transformValue(
+      TRANSFORM_TYPES.rotate,
+      rotateMatrix(angle, center?.x ?? 0, center?.y ?? 0),
       angle,
       center,
-    };
+    );
   }
   if (name === "skewX") {
     if (count !== 1) return null;
-    return { type: 5, matrix: skewXMatrix(args[0]), angle: args[0], center: null };
+    return transformValue(TRANSFORM_TYPES.skewX, skewXMatrix(args[0]), args[0]);
   }
   if (name === "skewY") {
     if (count !== 1) return null;
-    return { type: 6, matrix: skewYMatrix(args[0]), angle: args[0], center: null };
+    return transformValue(TRANSFORM_TYPES.skewY, skewYMatrix(args[0]), args[0]);
   }
   return null;
 };
@@ -795,43 +693,11 @@ const serializeTransform = (value: TransformValue): string => {
 const serializeTransformList = (values: readonly TransformValue[]): string =>
   values.map(serializeTransform).join(" ");
 
-export interface TransformMatrix2D {
-  readonly a: number;
-  readonly b: number;
-  readonly c: number;
-  readonly d: number;
-  readonly e: number;
-  readonly f: number;
-}
-
-const IDENTITY_MATRIX: TransformMatrix2D = Object.freeze({
-  a: 1,
-  b: 0,
-  c: 0,
-  d: 1,
-  e: 0,
-  f: 0,
-});
-
-// The one transform parser. svg-geometry composes these matrices for CTM and bbox so
-// the attribute grammar cannot diverge between the two modules.
-export const parseSvgTransformAttribute = (raw: string | null): readonly TransformMatrix2D[] =>
-  parseTransformList(raw).map((value) => value.matrix);
-
-export const composeSvgTransformAttribute = (raw: string | null): TransformMatrix2D => {
-  let result: TransformMatrix2D = IDENTITY_MATRIX;
-  for (const matrix of parseSvgTransformAttribute(raw)) {
-    result = multiplyMatrix(result, matrix);
-  }
-  return result;
-};
-
 const numberSlots = new WeakMap<object, Slot<number>>();
 
 export class SVGNumber {
   constructor(token?: symbol, slot?: Slot<number>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    numberSlots.set(this, slot);
+    bindSlot(numberSlots, this, token, slot);
   }
   get value(): number {
     return slotOf(numberSlots, this).read();
@@ -841,242 +707,180 @@ export class SVGNumber {
   }
 }
 
+interface UnitValueSpec {
+  readonly name: string;
+  readonly suffixes: readonly (string | undefined)[];
+  readonly parse: (raw: string | null) => SvgLengthValue | null;
+  readonly serialize: (value: SvgLengthValue) => string;
+  readonly basisOf: (slot: object) => number;
+  readonly toUserUnits: (value: SvgLengthValue, basis: number) => number;
+  readonly fromUserUnits: (userUnits: number, unit: number, basis: number) => number;
+}
+
+interface UnitValue {
+  readonly unitType: number;
+  value: number;
+  valueInSpecifiedUnits: number;
+  valueAsString: string;
+  newValueSpecifiedUnits(unitType: number, valueInSpecifiedUnits: number): void;
+  convertToSpecifiedUnits(unitType: number): void;
+}
+
+type UnitValueCtor<C extends Record<string, number>> = Function & {
+  new (token?: symbol, slot?: Slot<SvgLengthValue>): UnitValue;
+  readonly prototype: UnitValue;
+} & { readonly [K in keyof C]: number };
+
+const unitValueClass = <C extends Record<string, number>>(
+  spec: UnitValueSpec,
+  constants: C,
+  slots: WeakMap<object, Slot<SvgLengthValue>> = new WeakMap(),
+): UnitValueCtor<C> => {
+  const cls = class {
+    constructor(token?: symbol, slot?: Slot<SvgLengthValue>) {
+      bindSlot(slots, this, token, slot);
+    }
+    get unitType(): number {
+      return slotOf(slots, this).read().unit;
+    }
+    get value(): number {
+      const slot = slotOf(slots, this);
+      return spec.toUserUnits(slot.read(), spec.basisOf(slot));
+    }
+    set value(value: number) {
+      const slot = slotOf(slots, this);
+      const current = slot.read();
+      const basis = spec.basisOf(slot);
+      slot.write({
+        value: spec.fromUserUnits(toFloat(value), current.unit, basis),
+        unit: current.unit,
+      });
+    }
+    get valueInSpecifiedUnits(): number {
+      return slotOf(slots, this).read().value;
+    }
+    set valueInSpecifiedUnits(value: number) {
+      const slot = slotOf(slots, this);
+      slot.write({ value: toFloat(value), unit: slot.read().unit });
+    }
+    get valueAsString(): string {
+      return spec.serialize(slotOf(slots, this).read());
+    }
+    set valueAsString(value: string) {
+      const slot = slotOf(slots, this);
+      const parsed = spec.parse(String(value));
+      if (parsed === null) throw syntaxError();
+      slot.write(parsed);
+    }
+    newValueSpecifiedUnits(unitType: number, valueInSpecifiedUnits: number): void {
+      requireArguments(arguments.length, 2);
+      const unit = toUint16(unitType);
+      const value = toFloat(valueInSpecifiedUnits);
+      const slot = slotOf(slots, this);
+      if (slot.readOnly) throw readOnlyError();
+      if (spec.suffixes[unit] === undefined || unit === 0) throw notSupportedError();
+      slot.write({ value, unit });
+    }
+    convertToSpecifiedUnits(unitType: number): void {
+      requireArguments(arguments.length, 1);
+      const unit = toUint16(unitType);
+      const slot = slotOf(slots, this);
+      if (slot.readOnly) throw readOnlyError();
+      if (spec.suffixes[unit] === undefined || unit === 0) throw notSupportedError();
+      const current = slot.read();
+      const basis = spec.basisOf(slot);
+      const userUnits = spec.toUserUnits(current, basis);
+      slot.write({ value: spec.fromUserUnits(userUnits, unit, basis), unit });
+    }
+  };
+  Object.defineProperty(cls, "name", { value: spec.name, configurable: true });
+  defineConstants(cls, constants);
+  return cls as UnitValueCtor<C>;
+};
+
+const LENGTH_CONSTANTS = {
+  SVG_LENGTHTYPE_UNKNOWN: 0,
+  SVG_LENGTHTYPE_NUMBER: 1,
+  SVG_LENGTHTYPE_PERCENTAGE: 2,
+  SVG_LENGTHTYPE_EMS: 3,
+  SVG_LENGTHTYPE_EXS: 4,
+  SVG_LENGTHTYPE_PX: 5,
+  SVG_LENGTHTYPE_CM: 6,
+  SVG_LENGTHTYPE_MM: 7,
+  SVG_LENGTHTYPE_IN: 8,
+  SVG_LENGTHTYPE_PT: 9,
+  SVG_LENGTHTYPE_PC: 10,
+} as const;
+
+const ANGLE_CONSTANTS = {
+  SVG_ANGLETYPE_UNKNOWN: 0,
+  SVG_ANGLETYPE_UNSPECIFIED: 1,
+  SVG_ANGLETYPE_DEG: 2,
+  SVG_ANGLETYPE_RAD: 3,
+  SVG_ANGLETYPE_GRAD: 4,
+} as const;
+
 const lengthSlots = new WeakMap<object, Slot<SvgLengthValue>>();
 
-export class SVGLength {
-  static readonly SVG_LENGTHTYPE_UNKNOWN = 0;
-  static readonly SVG_LENGTHTYPE_NUMBER = 1;
-  static readonly SVG_LENGTHTYPE_PERCENTAGE = 2;
-  static readonly SVG_LENGTHTYPE_EMS = 3;
-  static readonly SVG_LENGTHTYPE_EXS = 4;
-  static readonly SVG_LENGTHTYPE_PX = 5;
-  static readonly SVG_LENGTHTYPE_CM = 6;
-  static readonly SVG_LENGTHTYPE_MM = 7;
-  static readonly SVG_LENGTHTYPE_IN = 8;
-  static readonly SVG_LENGTHTYPE_PT = 9;
-  static readonly SVG_LENGTHTYPE_PC = 10;
+export type SVGLength = UnitValue;
+export const SVGLength = unitValueClass(
+  {
+    name: "SVGLength",
+    suffixes: LENGTH_UNIT_SUFFIX,
+    parse: parseLengthText,
+    serialize: serializeLength,
+    basisOf: percentageBasisOf,
+    toUserUnits: lengthUserUnits,
+    fromUserUnits: lengthSpecifiedFromUserUnits,
+  },
+  LENGTH_CONSTANTS,
+  lengthSlots,
+);
 
-  constructor(token?: symbol, slot?: Slot<SvgLengthValue>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    lengthSlots.set(this, slot);
-  }
-  get unitType(): number {
-    return slotOf(lengthSlots, this).read().unit;
-  }
-  get value(): number {
-    const slot = slotOf(lengthSlots, this);
-    return lengthUserUnits(slot.read(), percentageBasisOf(slot));
-  }
-  set value(value: number) {
-    const slot = slotOf(lengthSlots, this);
-    const current = slot.read();
-    const basis = percentageBasisOf(slot);
-    slot.write({
-      value: lengthSpecifiedFromUserUnits(toFloat(value), current.unit, basis),
-      unit: current.unit,
-    });
-  }
-  get valueInSpecifiedUnits(): number {
-    return slotOf(lengthSlots, this).read().value;
-  }
-  set valueInSpecifiedUnits(value: number) {
-    const slot = slotOf(lengthSlots, this);
-    slot.write({ value: toFloat(value), unit: slot.read().unit });
-  }
-  get valueAsString(): string {
-    return serializeLength(slotOf(lengthSlots, this).read());
-  }
-  set valueAsString(value: string) {
-    const slot = slotOf(lengthSlots, this);
-    const parsed = parseLengthText(String(value));
-    if (parsed === null) throw syntaxError();
-    slot.write(parsed);
-  }
-  newValueSpecifiedUnits(unitType: number, valueInSpecifiedUnits: number): void {
-    requireArguments(arguments.length, 2);
-    const unit = toUint16(unitType);
-    const value = toFloat(valueInSpecifiedUnits);
-    const slot = slotOf(lengthSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    if (LENGTH_UNIT_SUFFIX[unit] === undefined || unit === 0) throw notSupportedError();
-    slot.write({ value, unit });
-  }
-  convertToSpecifiedUnits(unitType: number): void {
-    requireArguments(arguments.length, 1);
-    const unit = toUint16(unitType);
-    const slot = slotOf(lengthSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    if (LENGTH_UNIT_SUFFIX[unit] === undefined || unit === 0) throw notSupportedError();
-    const current = slot.read();
-    const basis = percentageBasisOf(slot);
-    const userUnits = lengthUserUnits(current, basis);
-    slot.write({ value: lengthSpecifiedFromUserUnits(userUnits, unit, basis), unit });
-  }
-}
+export type SVGAngle = UnitValue;
+export const SVGAngle = unitValueClass(
+  {
+    name: "SVGAngle",
+    suffixes: ANGLE_UNIT_SUFFIX,
+    parse: parseAngleText,
+    serialize: serializeAngle,
+    basisOf: () => 0,
+    toUserUnits: (value) => value.value * angleUnitToDegrees(value.unit),
+    fromUserUnits: (userUnits, unit) => userUnits / angleUnitToDegrees(unit),
+  },
+  ANGLE_CONSTANTS,
+);
 
-const angleSlots = new WeakMap<object, Slot<SvgAngleValue>>();
-
-export class SVGAngle {
-  static readonly SVG_ANGLETYPE_UNKNOWN = 0;
-  static readonly SVG_ANGLETYPE_UNSPECIFIED = 1;
-  static readonly SVG_ANGLETYPE_DEG = 2;
-  static readonly SVG_ANGLETYPE_RAD = 3;
-  static readonly SVG_ANGLETYPE_GRAD = 4;
-
-  constructor(token?: symbol, slot?: Slot<SvgAngleValue>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    angleSlots.set(this, slot);
-  }
-  get unitType(): number {
-    return slotOf(angleSlots, this).read().unit;
-  }
-  get value(): number {
-    const current = slotOf(angleSlots, this).read();
-    return current.value * angleUnitToDegrees(current.unit);
-  }
-  set value(value: number) {
-    const slot = slotOf(angleSlots, this);
-    const current = slot.read();
-    slot.write({ value: toFloat(value) / angleUnitToDegrees(current.unit), unit: current.unit });
-  }
-  get valueInSpecifiedUnits(): number {
-    return slotOf(angleSlots, this).read().value;
-  }
-  set valueInSpecifiedUnits(value: number) {
-    const slot = slotOf(angleSlots, this);
-    slot.write({ value: toFloat(value), unit: slot.read().unit });
-  }
-  get valueAsString(): string {
-    return serializeAngle(slotOf(angleSlots, this).read());
-  }
-  set valueAsString(value: string) {
-    const slot = slotOf(angleSlots, this);
-    const parsed = parseAngleText(String(value));
-    if (parsed === null) throw syntaxError();
-    slot.write(parsed);
-  }
-  newValueSpecifiedUnits(unitType: number, valueInSpecifiedUnits: number): void {
-    requireArguments(arguments.length, 2);
-    const unit = toUint16(unitType);
-    const value = toFloat(valueInSpecifiedUnits);
-    const slot = slotOf(angleSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    if (ANGLE_UNIT_SUFFIX[unit] === undefined || unit === 0) throw notSupportedError();
-    slot.write({ value, unit });
-  }
-  convertToSpecifiedUnits(unitType: number): void {
-    requireArguments(arguments.length, 1);
-    const unit = toUint16(unitType);
-    const slot = slotOf(angleSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    if (ANGLE_UNIT_SUFFIX[unit] === undefined || unit === 0) throw notSupportedError();
-    const current = slot.read();
-    const degrees = current.value * angleUnitToDegrees(current.unit);
-    slot.write({ value: degrees / angleUnitToDegrees(unit), unit });
-  }
-}
-
-const pointSlots = new WeakMap<object, Slot<PointValue>>();
+const pointSlots = new WeakMap<object, Slot<SvgPointValue>>();
 
 export class SVGPoint {
-  constructor(token?: symbol, slot?: Slot<PointValue>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    pointSlots.set(this, slot);
-  }
-  get x(): number {
-    return slotOf(pointSlots, this).read().x;
-  }
-  set x(value: number) {
-    const slot = slotOf(pointSlots, this);
-    slot.write({ x: toFloat(value), y: slot.read().y });
-  }
-  get y(): number {
-    return slotOf(pointSlots, this).read().y;
-  }
-  set y(value: number) {
-    const slot = slotOf(pointSlots, this);
-    slot.write({ x: slot.read().x, y: toFloat(value) });
+  declare x: number;
+  declare y: number;
+  constructor(token?: symbol, slot?: Slot<SvgPointValue>) {
+    bindSlot(pointSlots, this, token, slot);
   }
   matrixTransform(matrix: SvgMatrixInit): SVGPoint {
     requireArguments(arguments.length, 1);
-    const { a, b, c, d, e, f } = readMatrixInit(matrix);
+    const init = readMatrixInit(matrix);
     const point = slotOf(pointSlots, this).read();
-    return createDetachedSVGPoint(a * point.x + c * point.y + e, b * point.x + d * point.y + f);
+    const transformed = new DOMMatrix(init).transformPoint(new DOMPoint(point.x, point.y));
+    return detachedPoint(transformed.x, transformed.y);
   }
 }
+defineSlotProperties(pointSlots, SVGPoint.prototype, ["x", "y"]);
 
 const rectSlots = new WeakMap<object, Slot<RectValue>>();
 
-export class SVGRect extends DOMRect {
+export class SVGRect {
+  declare x: number;
+  declare y: number;
+  declare width: number;
+  declare height: number;
   constructor(token?: symbol, slot?: Slot<RectValue>) {
-    // SVGRect is the LegacyWindowAlias of DOMRect, so an SVG rect has to be a
-    // DOMRect for `viewBox.baseVal instanceof SVGRect` to hold. The slot-backed
-    // accessors below shadow the base state, so the base values are never read.
-    super(0, 0, 0, 0);
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    rectSlots.set(this, slot);
-  }
-  get x(): number {
-    return slotOf(rectSlots, this).read().x;
-  }
-  set x(value: number) {
-    const slot = slotOf(rectSlots, this);
-    slot.write({ ...slot.read(), x: toFloat(value) });
-  }
-  get y(): number {
-    return slotOf(rectSlots, this).read().y;
-  }
-  set y(value: number) {
-    const slot = slotOf(rectSlots, this);
-    slot.write({ ...slot.read(), y: toFloat(value) });
-  }
-  get width(): number {
-    return slotOf(rectSlots, this).read().width;
-  }
-  set width(value: number) {
-    const slot = slotOf(rectSlots, this);
-    slot.write({ ...slot.read(), width: toFloat(value) });
-  }
-  get height(): number {
-    return slotOf(rectSlots, this).read().height;
-  }
-  set height(value: number) {
-    const slot = slotOf(rectSlots, this);
-    slot.write({ ...slot.read(), height: toFloat(value) });
-  }
-  // DOMRectReadOnly derives these from x/y/width/height, but its implementation
-  // reads the base rect state, which SVGRect's super() zeroed. Override them so
-  // viewBox.baseVal.top and JSON.stringify see the attribute, not zeros.
-  get top(): number {
-    const r = slotOf(rectSlots, this).read();
-    return Math.min(r.y, r.y + r.height);
-  }
-  get right(): number {
-    const r = slotOf(rectSlots, this).read();
-    return Math.max(r.x, r.x + r.width);
-  }
-  get bottom(): number {
-    const r = slotOf(rectSlots, this).read();
-    return Math.max(r.y, r.y + r.height);
-  }
-  get left(): number {
-    const r = slotOf(rectSlots, this).read();
-    return Math.min(r.x, r.x + r.width);
-  }
-  toJSON(): {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    top: number;
-    right: number;
-    bottom: number;
-    left: number;
-  } {
-    const { x, y, width, height, top, right, bottom, left } = this;
-    return { x, y, width, height, top, right, bottom, left };
+    bindSlot(rectSlots, this, token, slot);
   }
 }
+defineSlotProperties(rectSlots, SVGRect.prototype, ["x", "y", "width", "height"]);
 
 const matrixSlots = new WeakMap<object, Slot<Matrix>>();
 
@@ -1113,87 +917,47 @@ const notInvertibleError = (): DOMException =>
   new DOMException("Matrix is not invertible.", "InvalidStateError");
 
 export class SVGMatrix {
+  declare a: number;
+  declare b: number;
+  declare c: number;
+  declare d: number;
+  declare e: number;
+  declare f: number;
   constructor(token?: symbol, slot?: Slot<Matrix>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    matrixSlots.set(this, slot);
-  }
-  get a(): number {
-    return slotOf(matrixSlots, this).read().a;
-  }
-  set a(value: number) {
-    const slot = slotOf(matrixSlots, this);
-    slot.write({ ...slot.read(), a: toFloat(value) });
-  }
-  get b(): number {
-    return slotOf(matrixSlots, this).read().b;
-  }
-  set b(value: number) {
-    const slot = slotOf(matrixSlots, this);
-    slot.write({ ...slot.read(), b: toFloat(value) });
-  }
-  get c(): number {
-    return slotOf(matrixSlots, this).read().c;
-  }
-  set c(value: number) {
-    const slot = slotOf(matrixSlots, this);
-    slot.write({ ...slot.read(), c: toFloat(value) });
-  }
-  get d(): number {
-    return slotOf(matrixSlots, this).read().d;
-  }
-  set d(value: number) {
-    const slot = slotOf(matrixSlots, this);
-    slot.write({ ...slot.read(), d: toFloat(value) });
-  }
-  get e(): number {
-    return slotOf(matrixSlots, this).read().e;
-  }
-  set e(value: number) {
-    const slot = slotOf(matrixSlots, this);
-    slot.write({ ...slot.read(), e: toFloat(value) });
-  }
-  get f(): number {
-    return slotOf(matrixSlots, this).read().f;
-  }
-  set f(value: number) {
-    const slot = slotOf(matrixSlots, this);
-    slot.write({ ...slot.read(), f: toFloat(value) });
+    bindSlot(matrixSlots, this, token, slot);
   }
   multiply(secondMatrix: SvgMatrixInit): SVGMatrix {
     requireArguments(arguments.length, 1);
-    return detachedMatrix(
-      multiplyMatrix(slotOf(matrixSlots, this).read(), readMatrixInit(secondMatrix)),
-    );
+    const current = slotOf(matrixSlots, this).read();
+    return detachedMatrix(multiplyMatrix(current, readMatrixInit(secondMatrix)));
   }
   inverse(): SVGMatrix {
-    const { a, b, c, d, e, f } = slotOf(matrixSlots, this).read();
-    const determinant = a * d - b * c;
+    const current = slotOf(matrixSlots, this).read();
+    const determinant = current.a * current.d - current.b * current.c;
     if (determinant === 0 || !Number.isFinite(determinant)) throw notInvertibleError();
-    return detachedMatrix({
-      a: d / determinant,
-      b: -b / determinant,
-      c: -c / determinant,
-      d: a / determinant,
-      e: (c * f - d * e) / determinant,
-      f: (b * e - a * f) / determinant,
-    });
+    return detachedMatrix(matrixOf(matrixFrom(current).inverse()));
   }
   translate(x: number, y: number): SVGMatrix {
     requireArguments(arguments.length, 2);
-    return this.multiply({ a: 1, b: 0, c: 0, d: 1, e: toFloat(x), f: toFloat(y) });
+    const matrix = matrixFrom(slotOf(matrixSlots, this).read());
+    return detachedMatrix(matrixOf(matrix.translate(toFloat(x), toFloat(y))));
   }
   scale(scaleFactor: number): SVGMatrix {
     requireArguments(arguments.length, 1);
-    const factor = toFloat(scaleFactor);
-    return this.multiply({ a: factor, d: factor });
+    const matrix = matrixFrom(slotOf(matrixSlots, this).read());
+    return detachedMatrix(matrixOf(matrix.scale(toFloat(scaleFactor))));
   }
   scaleNonUniform(scaleFactorX: number, scaleFactorY: number): SVGMatrix {
     requireArguments(arguments.length, 2);
-    return this.multiply({ a: toFloat(scaleFactorX), d: toFloat(scaleFactorY) });
+    const matrix = matrixFrom(slotOf(matrixSlots, this).read());
+    return detachedMatrix(
+      matrixOf(matrix.scaleNonUniform(toFloat(scaleFactorX), toFloat(scaleFactorY))),
+    );
   }
   rotate(angle: number): SVGMatrix {
     requireArguments(arguments.length, 1);
-    return this.multiply(rotateMatrix(toFloat(angle), 0, 0));
+    const matrix = matrixFrom(slotOf(matrixSlots, this).read());
+    return detachedMatrix(matrixOf(matrix.rotate(toFloat(angle))));
   }
   rotateFromVector(x: number, y: number): SVGMatrix {
     requireArguments(arguments.length, 2);
@@ -1202,28 +966,29 @@ export class SVGMatrix {
     if (vectorX === 0 && vectorY === 0) {
       throw new DOMException("Zero vector.", "InvalidStateError");
     }
-    const degrees = (Math.atan2(vectorY, vectorX) * 180) / Math.PI;
-    return this.multiply(rotateMatrix(degrees, 0, 0));
+    const matrix = matrixFrom(slotOf(matrixSlots, this).read());
+    return detachedMatrix(matrixOf(matrix.rotateFromVector(vectorX, vectorY)));
   }
   flipX(): SVGMatrix {
-    return this.multiply({ a: -1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+    return detachedMatrix(matrixOf(matrixFrom(slotOf(matrixSlots, this).read()).flipX()));
   }
   flipY(): SVGMatrix {
-    return this.multiply({ a: 1, b: 0, c: 0, d: -1, e: 0, f: 0 });
+    return detachedMatrix(matrixOf(matrixFrom(slotOf(matrixSlots, this).read()).flipY()));
   }
   skewX(angle: number): SVGMatrix {
     requireArguments(arguments.length, 1);
     const degrees = toFloat(angle);
     if (Math.abs(Math.cos((degrees * Math.PI) / 180)) < 1e-12) throw notInvertibleError();
-    return this.multiply(skewXMatrix(degrees));
+    return detachedMatrix(matrixOf(matrixFrom(slotOf(matrixSlots, this).read()).skewX(degrees)));
   }
   skewY(angle: number): SVGMatrix {
     requireArguments(arguments.length, 1);
     const degrees = toFloat(angle);
     if (Math.abs(Math.sin((degrees * Math.PI) / 180)) < 1e-12) throw notInvertibleError();
-    return this.multiply(skewYMatrix(degrees));
+    return detachedMatrix(matrixOf(matrixFrom(slotOf(matrixSlots, this).read()).skewY(degrees)));
   }
 }
+defineSlotProperties(matrixSlots, SVGMatrix.prototype, ["a", "b", "c", "d", "e", "f"]);
 
 const transformSlots = new WeakMap<object, Slot<TransformValue>>();
 const transformMatrices = new WeakMap<object, SVGMatrix>();
@@ -1241,20 +1006,20 @@ const matrixSlotForTransform = (transform: SVGTransform): Slot<Matrix> => {
 };
 
 const detachedTransform = (value: TransformValue): SVGTransform =>
-  new SVGTransform(INTERNAL_TOKEN, makeRebindableSlot(value));
+  new SVGTransform(INTERNAL_TOKEN, makeItemSlot(value));
+
+const detachedPoint = (x = 0, y = 0): SVGPoint =>
+  new SVGPoint(INTERNAL_TOKEN, makeItemSlot({ x: toFloat(x), y: toFloat(y) }));
+
+const writeTransform = (receiver: unknown, value: TransformValue): void => {
+  const slot = slotOf(transformSlots, receiver);
+  if (slot.readOnly) throw readOnlyError();
+  slot.write(value);
+};
 
 export class SVGTransform {
-  static readonly SVG_TRANSFORM_UNKNOWN = 0;
-  static readonly SVG_TRANSFORM_MATRIX = 1;
-  static readonly SVG_TRANSFORM_TRANSLATE = 2;
-  static readonly SVG_TRANSFORM_SCALE = 3;
-  static readonly SVG_TRANSFORM_ROTATE = 4;
-  static readonly SVG_TRANSFORM_SKEWX = 5;
-  static readonly SVG_TRANSFORM_SKEWY = 6;
-
   constructor(token?: symbol, slot?: Slot<TransformValue>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    transformSlots.set(this, slot);
+    bindSlot(transformSlots, this, token, slot);
   }
   get type(): number {
     return slotOf(transformSlots, this).read().type;
@@ -1270,80 +1035,62 @@ export class SVGTransform {
     return slotOf(transformSlots, this).read().angle;
   }
   setMatrix(matrix: SvgMatrixInit = {}): void {
-    const slot = slotOf(transformSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    slot.write({
-      type: TRANSFORM_TYPES.matrix,
-      matrix: {
-        a: readMatrixComponent(matrix, "a", 1),
-        b: readMatrixComponent(matrix, "b", 0),
-        c: readMatrixComponent(matrix, "c", 0),
-        d: readMatrixComponent(matrix, "d", 1),
-        e: readMatrixComponent(matrix, "e", 0),
-        f: readMatrixComponent(matrix, "f", 0),
-      },
-      angle: 0,
-      center: null,
-    });
+    writeTransform(this, transformValue(TRANSFORM_TYPES.matrix, readMatrixInit(matrix)));
   }
   setTranslate(tx: number, ty: number): void {
     requireArguments(arguments.length, 2);
-    const slot = slotOf(transformSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    slot.write({
-      type: TRANSFORM_TYPES.translate,
-      matrix: { a: 1, b: 0, c: 0, d: 1, e: toFloat(tx), f: toFloat(ty) },
-      angle: 0,
-      center: null,
-    });
+    const matrix = { a: 1, b: 0, c: 0, d: 1, e: toFloat(tx), f: toFloat(ty) };
+    writeTransform(this, transformValue(TRANSFORM_TYPES.translate, matrix));
   }
   setScale(sx: number, sy: number): void {
     requireArguments(arguments.length, 2);
-    const slot = slotOf(transformSlots, this);
-    if (slot.readOnly) throw readOnlyError();
-    slot.write({
-      type: TRANSFORM_TYPES.scale,
-      matrix: { a: toFloat(sx), b: 0, c: 0, d: toFloat(sy), e: 0, f: 0 },
-      angle: 0,
-      center: null,
-    });
+    const matrix = { a: toFloat(sx), b: 0, c: 0, d: toFloat(sy), e: 0, f: 0 };
+    writeTransform(this, transformValue(TRANSFORM_TYPES.scale, matrix));
   }
   setRotate(angle: number, cx: number, cy: number): void {
     requireArguments(arguments.length, 3);
-    const slot = slotOf(transformSlots, this);
-    if (slot.readOnly) throw readOnlyError();
     const degrees = toFloat(angle);
     const center = { x: toFloat(cx), y: toFloat(cy) };
-    slot.write({
-      type: TRANSFORM_TYPES.rotate,
-      matrix: rotateMatrix(degrees, center.x, center.y),
-      angle: degrees,
-      center,
-    });
+    const matrix = rotateMatrix(degrees, center.x, center.y);
+    writeTransform(this, transformValue(TRANSFORM_TYPES.rotate, matrix, degrees, center));
   }
   setSkewX(angle: number): void {
     requireArguments(arguments.length, 1);
-    const slot = slotOf(transformSlots, this);
-    if (slot.readOnly) throw readOnlyError();
     const degrees = toFloat(angle);
-    slot.write({
-      type: TRANSFORM_TYPES.skewX,
-      matrix: skewXMatrix(degrees),
-      angle: degrees,
-      center: null,
-    });
+    writeTransform(this, transformValue(TRANSFORM_TYPES.skewX, skewXMatrix(degrees), degrees));
   }
   setSkewY(angle: number): void {
     requireArguments(arguments.length, 1);
-    const slot = slotOf(transformSlots, this);
-    if (slot.readOnly) throw readOnlyError();
     const degrees = toFloat(angle);
-    slot.write({
-      type: TRANSFORM_TYPES.skewY,
-      matrix: skewYMatrix(degrees),
-      angle: degrees,
-      center: null,
-    });
+    writeTransform(this, transformValue(TRANSFORM_TYPES.skewY, skewYMatrix(degrees), degrees));
+  }
+}
+
+const preserveAspectRatioSlots = new WeakMap<object, Slot<PreserveAspectRatioValue>>();
+
+export class SVGPreserveAspectRatio {
+  constructor(token?: symbol, slot?: Slot<PreserveAspectRatioValue>) {
+    bindSlot(preserveAspectRatioSlots, this, token, slot);
+  }
+  get align(): number {
+    return slotOf(preserveAspectRatioSlots, this).read().align;
+  }
+  set align(value: number) {
+    const slot = slotOf(preserveAspectRatioSlots, this);
+    const next = toUint16(value);
+    if (next < 1 || next > ALIGN_KEYWORDS.length) {
+      throw new TypeError("The alignment value is out of range.");
+    }
+    slot.write({ ...slot.read(), align: next });
+  }
+  get meetOrSlice(): number {
+    return slotOf(preserveAspectRatioSlots, this).read().meetOrSlice;
+  }
+  set meetOrSlice(value: number) {
+    const slot = slotOf(preserveAspectRatioSlots, this);
+    const next = toUint16(value);
+    if (next < 1 || next > 2) throw new TypeError("The meet-or-slice value is out of range.");
+    slot.write({ ...slot.read(), meetOrSlice: next });
   }
 }
 
@@ -1351,74 +1098,73 @@ const LIST_STATE: unique symbol = Symbol("kitesurfSvgListState");
 
 // SVG 2 #TermSynchronizeList: a list interface object follows its reflected attribute,
 // keeping the item object at each surviving index and detaching the rest.
-interface RebindableOwner<T> {
+interface ListOwner<T> {
   readonly readOnly: boolean;
-  readonly lastValues: readonly T[];
+  readonly values: readonly T[];
   sync(): void;
   writeValues(values: readonly T[]): void;
 }
 
-interface RebindableSlot<T> extends Slot<T> {
-  owner: RebindableOwner<T> | null;
+interface ItemSlot<T> extends Slot<T> {
+  owner: ListOwner<T> | null;
   index: number;
-  detachedValue: T;
+  value: T;
 }
 
-interface ListState<T, I> extends RebindableOwner<T> {
+interface ListState<T, I> extends ListOwner<T> {
   readonly slot: Slot<readonly T[]>;
   readonly rawAttr: () => string | null;
   readonly objectItems: boolean;
   readonly makeItem: (slot: Slot<T>) => I;
-  readonly slotForItem: (item: I) => Slot<T> | null;
+  readonly slotForItem: (item: I) => ItemSlot<T> | null;
   readonly toValue: (item: I) => T;
-  lastValues: readonly T[];
-  lastSyncedRaw: string | null | undefined;
-  liveItems: (I | undefined)[];
+  values: readonly T[];
+  lastRaw: string | null | undefined;
+  items: (I | undefined)[];
 }
 
-const isRebindableSlot = <T>(slot: Slot<T>): slot is RebindableSlot<T> =>
-  "owner" in slot && "detachedValue" in slot;
+const isItemSlot = <T>(slot: Slot<T>): slot is ItemSlot<T> => "owner" in slot;
 
-const makeRebindableSlot = <T>(initial: T): RebindableSlot<T> => {
-  const slot: RebindableSlot<T> = {
+const makeItemSlot = <T>(initial: T): ItemSlot<T> => {
+  const slot: ItemSlot<T> = {
     owner: null,
     index: -1,
-    detachedValue: initial,
+    value: initial,
     // A detached item is no longer part of a read-only list, so it accepts writes locally.
     get readOnly(): boolean {
       return slot.owner !== null && slot.owner.readOnly;
     },
     read(): T {
       const owner = slot.owner;
-      if (owner === null) return slot.detachedValue;
+      if (owner === null) return slot.value;
       owner.sync();
-      const values = owner.lastValues;
-      if (slot.index >= 0 && slot.index < values.length) slot.detachedValue = values[slot.index];
-      return slot.detachedValue;
+      const values = owner.values;
+      if (slot.index >= 0 && slot.index < values.length) slot.value = values[slot.index];
+      return slot.value;
     },
     write(value: T): void {
       const owner = slot.owner;
       if (owner === null) {
-        slot.detachedValue = value;
+        slot.value = value;
         return;
       }
       // Syncing can detach this item, after which the write is local and allowed.
       owner.sync();
       if (slot.owner === null) {
-        slot.detachedValue = value;
+        slot.value = value;
         return;
       }
       if (owner.readOnly) throw readOnlyError();
-      const values = owner.lastValues;
+      const values = owner.values;
       if (slot.index < 0 || slot.index >= values.length) {
-        slot.detachedValue = value;
+        slot.value = value;
         slot.owner = null;
         slot.index = -1;
         return;
       }
       const next = [...values];
       next[slot.index] = value;
-      slot.detachedValue = value;
+      slot.value = value;
       owner.writeValues(next);
     },
   };
@@ -1427,26 +1173,26 @@ const makeRebindableSlot = <T>(initial: T): RebindableSlot<T> => {
 
 const syncList = <T, I>(state: ListState<T, I>): void => {
   const raw = state.rawAttr();
-  if (state.lastSyncedRaw !== undefined && raw === state.lastSyncedRaw) return;
+  if (state.lastRaw !== undefined && raw === state.lastRaw) return;
   const next = state.slot.read();
-  const previous = state.lastValues;
-  const live = state.liveItems;
-  for (let index = next.length; index < live.length; index += 1) {
-    const item = live[index];
+  const previous = state.values;
+  const items = state.items;
+  for (let index = next.length; index < items.length; index += 1) {
+    const item = items[index];
     if (item === undefined) continue;
     const slot = state.slotForItem(item);
-    if (slot === null || !isRebindableSlot(slot)) continue;
-    slot.detachedValue = previous[index];
+    if (slot === null) continue;
+    slot.value = previous[index];
     slot.owner = null;
     slot.index = -1;
   }
-  if (live.length !== next.length) live.length = next.length;
-  state.lastValues = next;
-  state.lastSyncedRaw = raw;
+  if (items.length !== next.length) items.length = next.length;
+  state.values = next;
+  state.lastRaw = raw;
 };
 
-const createAttachedItem = <T, I>(state: ListState<T, I>, value: T, at: number): I => {
-  const slot = makeRebindableSlot(value);
+const createItem = <T, I>(state: ListState<T, I>, value: T, at: number): I => {
+  const slot = makeItemSlot(value);
   slot.owner = state;
   slot.index = at;
   return state.makeItem(slot);
@@ -1457,39 +1203,37 @@ const createAttachedItem = <T, I>(state: ListState<T, I>, value: T, at: number):
 const placeItem = <T, I>(state: ListState<T, I>, item: I, value: T, at: number): I => {
   if (!state.objectItems) return item;
   const slot = state.slotForItem(item);
-  if (slot === null || !isRebindableSlot(slot) || slot.owner !== null) {
-    return createAttachedItem(state, value, at);
-  }
+  if (slot === null || slot.owner !== null) return createItem(state, value, at);
   slot.owner = state;
   slot.index = at;
-  slot.detachedValue = value;
+  slot.value = value;
   return item;
 };
 
 const detachItemAt = <T, I>(state: ListState<T, I>, at: number): I | null => {
-  const item = state.liveItems[at];
+  const item = state.items[at];
   if (item === undefined) return null;
   const slot = state.slotForItem(item);
-  if (slot !== null && isRebindableSlot(slot)) {
-    slot.detachedValue = state.lastValues[at];
+  if (slot !== null) {
+    slot.value = state.values[at];
     slot.owner = null;
     slot.index = -1;
   }
-  state.liveItems[at] = undefined;
+  state.items[at] = undefined;
   return item;
 };
 
 const detachAllItems = <T, I>(state: ListState<T, I>): void => {
-  for (let at = 0; at < state.liveItems.length; at += 1) detachItemAt(state, at);
-  state.liveItems.length = 0;
+  for (let at = 0; at < state.items.length; at += 1) detachItemAt(state, at);
+  state.items.length = 0;
 };
 
 const reindexItems = <T, I>(state: ListState<T, I>, from: number): void => {
-  for (let at = from; at < state.liveItems.length; at += 1) {
-    const item = state.liveItems[at];
+  for (let at = from; at < state.items.length; at += 1) {
+    const item = state.items[at];
     if (item === undefined) continue;
     const slot = state.slotForItem(item);
-    if (slot !== null && isRebindableSlot(slot)) slot.index = at;
+    if (slot !== null) slot.index = at;
   }
 };
 
@@ -1498,14 +1242,14 @@ const listState = <T, I>(config: {
   readonly rawAttr: () => string | null;
   readonly objectItems: boolean;
   readonly makeItem: (slot: Slot<T>) => I;
-  readonly slotForItem: (item: I) => Slot<T> | null;
+  readonly slotForItem: (item: I) => ItemSlot<T> | null;
   readonly toValue: (item: I) => T;
 }): ListState<T, I> => {
   const state: ListState<T, I> = {
     ...config,
-    lastValues: [],
-    lastSyncedRaw: undefined,
-    liveItems: [],
+    values: [],
+    lastRaw: undefined,
+    items: [],
     get readOnly(): boolean {
       return state.slot.readOnly;
     },
@@ -1514,8 +1258,8 @@ const listState = <T, I>(config: {
     },
     writeValues(values: readonly T[]): void {
       state.slot.write(values);
-      state.lastValues = values;
-      state.lastSyncedRaw = state.rawAttr();
+      state.values = values;
+      state.lastRaw = state.rawAttr();
     },
   };
   return state;
@@ -1523,19 +1267,19 @@ const listState = <T, I>(config: {
 
 const itemAt = <T, I>(state: ListState<T, I>, index: number): I => {
   state.sync();
-  const values = state.lastValues;
+  const values = state.values;
   if (index >= values.length) throw indexSizeError();
   if (!state.objectItems) {
     return state.makeItem({
       readOnly: state.readOnly,
-      read: () => state.lastValues[index],
+      read: () => state.values[index],
       write: () => undefined,
     });
   }
-  const existing = state.liveItems[index];
+  const existing = state.items[index];
   if (existing !== undefined) return existing;
-  const item = createAttachedItem(state, values[index], index);
-  state.liveItems[index] = item;
+  const item = createItem(state, values[index], index);
+  state.items[index] = item;
   return item;
 };
 
@@ -1550,6 +1294,12 @@ const arrayIndex = (property: PropertyKey): number | null => {
   return index <= 4294967294 ? index : null;
 };
 
+const writableState = <T, I>(state: ListState<T, I>): ListState<T, I> => {
+  state.sync();
+  if (state.readOnly) throw readOnlyError();
+  return state;
+};
+
 const proxiedList = <L extends object, T, I>(list: L, state: ListState<T, I>): L => {
   const handler: ProxyHandler<L> = {
     get(target, property, receiver) {
@@ -1560,13 +1310,12 @@ const proxiedList = <L extends object, T, I>(list: L, state: ListState<T, I>): L
     set(target, property, value) {
       const index = arrayIndex(property);
       if (index !== null) {
-        state.sync();
-        if (state.readOnly) throw readOnlyError();
-        const values = [...state.lastValues];
+        const stateNow = writableState(state);
+        const values = [...stateNow.values];
         if (index >= values.length) throw indexSizeError();
-        values[index] = state.toValue(value);
-        detachItemAt(state, index);
-        state.writeValues(values);
+        values[index] = stateNow.toValue(value);
+        detachItemAt(stateNow, index);
+        stateNow.writeValues(values);
         return true;
       }
       return Reflect.set(target, property, value);
@@ -1590,27 +1339,23 @@ abstract class SvgListBase<T, I> {
   get length(): number {
     const state = this[LIST_STATE];
     state.sync();
-    return state.lastValues.length;
+    return state.values.length;
   }
   get numberOfItems(): number {
     return this.length;
   }
   clear(): void {
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
+    const state = writableState(this[LIST_STATE]);
     detachAllItems(state);
     state.writeValues([]);
   }
   initialize(item: I): I {
     requireArguments(arguments.length, 1);
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
+    const state = writableState(this[LIST_STATE]);
     const value = state.toValue(item);
     detachAllItems(state);
     const placed = placeItem(state, item, value, 0);
-    state.liveItems[0] = placed;
+    state.items[0] = placed;
     state.writeValues([value]);
     return placed;
   }
@@ -1620,62 +1365,54 @@ abstract class SvgListBase<T, I> {
   }
   insertItemBefore(item: I, index: number): I {
     requireArguments(arguments.length, 2);
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
+    const state = writableState(this[LIST_STATE]);
     const value = state.toValue(item);
-    const values = [...state.lastValues];
+    const values = [...state.values];
     const at = Math.min(toUint32(index), values.length);
     values.splice(at, 0, value);
     const placed = placeItem(state, item, value, at);
-    state.liveItems.splice(at, 0, placed);
+    state.items.splice(at, 0, placed);
     reindexItems(state, at);
     state.writeValues(values);
     return placed;
   }
   replaceItem(item: I, index: number): I {
     requireArguments(arguments.length, 2);
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
+    const state = writableState(this[LIST_STATE]);
     const at = toUint32(index);
-    const values = [...state.lastValues];
+    const values = [...state.values];
     if (at >= values.length) throw indexSizeError();
     const value = state.toValue(item);
     values[at] = value;
     detachItemAt(state, at);
     const placed = placeItem(state, item, value, at);
-    state.liveItems[at] = placed;
+    state.items[at] = placed;
     state.writeValues(values);
     return placed;
   }
   removeItem(index: number): I {
     requireArguments(arguments.length, 1);
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
+    const state = writableState(this[LIST_STATE]);
     const at = toUint32(index);
-    if (at >= state.lastValues.length) throw indexSizeError();
-    const values = [...state.lastValues];
+    if (at >= state.values.length) throw indexSizeError();
+    const values = [...state.values];
     const removedValue = values[at];
     // Capture the removed value before the splice: the returned item is detached
     // and must keep the value it had, not read through to its successor.
-    const removed = detachItemAt(state, at) ?? state.makeItem(makeRebindableSlot(removedValue));
+    const removed = detachItemAt(state, at) ?? state.makeItem(makeItemSlot(removedValue));
     values.splice(at, 1);
-    state.liveItems.splice(at, 1);
+    state.items.splice(at, 1);
     reindexItems(state, at);
     state.writeValues(values);
     return removed;
   }
   appendItem(item: I): I {
     requireArguments(arguments.length, 1);
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
+    const state = writableState(this[LIST_STATE]);
     const value = state.toValue(item);
-    const values = [...state.lastValues, value];
+    const values = [...state.values, value];
     const placed = placeItem(state, item, value, values.length - 1);
-    state.liveItems.push(placed);
+    state.items.push(placed);
     state.writeValues(values);
     return placed;
   }
@@ -1684,268 +1421,142 @@ abstract class SvgListBase<T, I> {
   }
 }
 
-const numberListSpec = (
-  slot: Slot<readonly number[]>,
-  rawAttr: () => string | null,
-): ListState<number, SVGNumber> =>
-  listState({
-    slot,
-    rawAttr,
-    objectItems: true,
-    makeItem: (item) => new SVGNumber(INTERNAL_TOKEN, item),
-    slotForItem: (item) => (item instanceof SVGNumber ? (numberSlots.get(item) ?? null) : null),
-    toValue: (item) => {
-      if (!(item instanceof SVGNumber)) throw new TypeError("The item is not an SVGNumber.");
-      return item.value;
-    },
-  });
-
-export class SVGNumberList extends SvgListBase<number, SVGNumber> {}
-
-const makeNumberList = (
-  slot: Slot<readonly number[]>,
-  rawAttr: () => string | null,
-): SVGNumberList => {
-  const state = numberListSpec(slot, rawAttr);
-  return proxiedList(new SVGNumberList(INTERNAL_TOKEN, state), state);
+type SvgListCtor<T, I> = Function & {
+  new (token?: symbol, state?: ListState<T, I>): SvgListBase<T, I>;
+  readonly prototype: SvgListBase<T, I>;
 };
 
-const lengthListSpec = (
-  slot: Slot<readonly SvgLengthValue[]>,
-  rawAttr: () => string | null,
-): ListState<SvgLengthValue, SVGLength> =>
-  listState({
-    slot,
-    rawAttr,
-    objectItems: true,
-    makeItem: (item) => new SVGLength(INTERNAL_TOKEN, item),
-    slotForItem: (item) => (item instanceof SVGLength ? (lengthSlots.get(item) ?? null) : null),
-    toValue: (item) => {
-      if (!(item instanceof SVGLength)) throw new TypeError("The item is not an SVGLength.");
-      return { value: item.valueInSpecifiedUnits, unit: item.unitType };
-    },
-  });
-
-export class SVGLengthList extends SvgListBase<SvgLengthValue, SVGLength> {}
-
-const makeLengthList = (
-  slot: Slot<readonly SvgLengthValue[]>,
-  rawAttr: () => string | null,
-): SVGLengthList => {
-  const state = lengthListSpec(slot, rawAttr);
-  return proxiedList(new SVGLengthList(INTERNAL_TOKEN, state), state);
+const listClass = <T, I>(name: string): SvgListCtor<T, I> => {
+  const cls = class extends SvgListBase<T, I> {};
+  Object.defineProperty(cls, "name", { value: name, configurable: true });
+  return cls;
 };
 
-const pointListSpec = (
-  slot: Slot<readonly PointValue[]>,
-  rawAttr: () => string | null,
-): ListState<PointValue, SVGPoint> =>
-  listState({
-    slot,
-    rawAttr,
-    objectItems: true,
-    makeItem: (item) => new SVGPoint(INTERNAL_TOKEN, item),
-    slotForItem: (item) => (item instanceof SVGPoint ? (pointSlots.get(item) ?? null) : null),
-    toValue: (item) => {
-      if (!(item instanceof SVGPoint)) throw new TypeError("The item is not an SVGPoint.");
-      return { x: item.x, y: item.y };
-    },
-  });
-
-export class SVGPointList extends SvgListBase<PointValue, SVGPoint> {}
-
-const makePointList = (
-  slot: Slot<readonly PointValue[]>,
-  rawAttr: () => string | null,
-): SVGPointList => {
-  const state = pointListSpec(slot, rawAttr);
-  return proxiedList(new SVGPointList(INTERNAL_TOKEN, state), state);
-};
-
-const stringListSpec = (
-  slot: Slot<readonly string[]>,
-  rawAttr: () => string | null,
-): ListState<string, string> =>
-  listState({
-    slot,
-    rawAttr,
-    objectItems: false,
-    makeItem: (item) => item.read(),
-    slotForItem: () => null,
-    toValue: (item) => String(item),
-  });
-
-export class SVGStringList extends SvgListBase<string, string> {}
-
-const makeStringList = (
-  slot: Slot<readonly string[]>,
-  rawAttr: () => string | null,
-): SVGStringList => {
-  const state = stringListSpec(slot, rawAttr);
-  return proxiedList(new SVGStringList(INTERNAL_TOKEN, state), state);
-};
-
-const transformListSpec = (
-  slot: Slot<readonly TransformValue[]>,
-  rawAttr: () => string | null,
-): ListState<TransformValue, SVGTransform> =>
-  listState({
-    slot,
-    rawAttr,
-    objectItems: true,
-    makeItem: (item) => new SVGTransform(INTERNAL_TOKEN, item),
-    slotForItem: (item) =>
-      item instanceof SVGTransform ? (transformSlots.get(item) ?? null) : null,
-    toValue: (item) => {
-      if (!(item instanceof SVGTransform)) throw new TypeError("The item is not an SVGTransform.");
-      return slotOf(transformSlots, item).read();
-    },
-  });
+export type SVGNumberList = SvgListBase<number, SVGNumber>;
+export const SVGNumberList = listClass<number, SVGNumber>("SVGNumberList");
+export type SVGLengthList = SvgListBase<SvgLengthValue, SVGLength>;
+export const SVGLengthList = listClass<SvgLengthValue, SVGLength>("SVGLengthList");
+export type SVGPointList = SvgListBase<SvgPointValue, SVGPoint>;
+export const SVGPointList = listClass<SvgPointValue, SVGPoint>("SVGPointList");
+export type SVGStringList = SvgListBase<string, string>;
+export const SVGStringList = listClass<string, string>("SVGStringList");
 
 export class SVGTransformList extends SvgListBase<TransformValue, SVGTransform> {
   createSVGTransformFromMatrix(matrix: SvgMatrixInit = {}): SVGTransform {
-    return detachedTransform({
-      type: TRANSFORM_TYPES.matrix,
-      matrix: readMatrixInit(matrix),
-      angle: 0,
-      center: null,
-    });
+    return detachedTransform(transformValue(TRANSFORM_TYPES.matrix, readMatrixInit(matrix)));
   }
   consolidate(): SVGTransform | null {
-    const state = this[LIST_STATE];
-    state.sync();
-    if (state.readOnly) throw readOnlyError();
-    const values = state.lastValues;
+    const state = writableState(this[LIST_STATE]);
+    const values = state.values;
     if (values.length === 0) return null;
     let matrix = values[0].matrix;
     for (let index = 1; index < values.length; index += 1) {
       matrix = multiplyMatrix(matrix, values[index].matrix);
     }
     detachAllItems(state);
-    const consolidated: TransformValue = {
-      type: TRANSFORM_TYPES.matrix,
-      matrix,
-      angle: 0,
-      center: null,
-    };
-    const item = createAttachedItem(state, consolidated, 0);
-    state.liveItems[0] = item;
+    const consolidated = transformValue(TRANSFORM_TYPES.matrix, matrix);
+    const item = createItem(state, consolidated, 0);
+    state.items[0] = item;
     state.writeValues([consolidated]);
     return item;
   }
 }
 
-const makeTransformList = (
-  slot: Slot<readonly TransformValue[]>,
+interface ListItemKind<T, I extends object> {
+  readonly ctor: Function & (new (token?: symbol, slot?: Slot<T>) => I);
+  readonly slots: WeakMap<object, Slot<T>>;
+  readonly value: (item: I) => T;
+}
+
+const makeObjectList = <T, I extends object, L extends SvgListBase<T, I>>(
+  List: new (token?: symbol, state?: ListState<T, I>) => L,
+  slot: Slot<readonly T[]>,
   rawAttr: () => string | null,
-): SVGTransformList => {
-  const state = transformListSpec(slot, rawAttr);
-  return proxiedList(new SVGTransformList(INTERNAL_TOKEN, state), state);
+  kind: ListItemKind<T, I>,
+): L => {
+  const state = listState({
+    slot,
+    rawAttr,
+    objectItems: true,
+    makeItem: (item) => new kind.ctor(INTERNAL_TOKEN, item),
+    slotForItem: (item) => {
+      if (!(item instanceof kind.ctor)) return null;
+      const slot = kind.slots.get(item);
+      return slot !== undefined && isItemSlot(slot) ? slot : null;
+    },
+    toValue: (item) => {
+      if (!(item instanceof kind.ctor)) {
+        throw new TypeError(`The item is not an ${kind.ctor.name}.`);
+      }
+      return kind.value(item);
+    },
+  });
+  return proxiedList(new List(INTERNAL_TOKEN, state), state);
 };
 
-// Detached values for SVGSVGElement.createSVG*, each backed by a rebindable slot so a
-// list can attach the very object the factory returned.
-export const createDetachedSVGNumber = (value = 0): SVGNumber =>
-  new SVGNumber(INTERNAL_TOKEN, makeRebindableSlot(toFloat(value)));
+interface AnimatedSlot<T> {
+  baseVal: T;
+  animVal: T;
+}
 
-export const createDetachedSVGLength = (
-  value = 0,
-  unit: number = SVGLength.SVG_LENGTHTYPE_NUMBER,
-): SVGLength =>
-  new SVGLength(
-    INTERNAL_TOKEN,
-    makeRebindableSlot({ value: toFloat(value), unit: toUint16(unit) }),
-  );
+type AnimatedSlotCtor<T> = Function & {
+  new (token?: symbol, slot?: Slot<T>): AnimatedSlot<T>;
+  readonly prototype: AnimatedSlot<T>;
+};
 
-export const createDetachedSVGAngle = (
-  value = 0,
-  unit: number = SVGAngle.SVG_ANGLETYPE_UNSPECIFIED,
-): SVGAngle =>
-  new SVGAngle(INTERNAL_TOKEN, makeRebindableSlot({ value: toFloat(value), unit: toUint16(unit) }));
+const animatedSlotClass = <T>(
+  name: string,
+  convert: (value: unknown) => T,
+): AnimatedSlotCtor<T> => {
+  const slots = new WeakMap<object, Slot<T>>();
+  const cls = class {
+    constructor(token?: symbol, slot?: Slot<T>) {
+      bindSlot(slots, this, token, slot);
+    }
+    get baseVal(): T {
+      return slotOf(slots, this).read();
+    }
+    set baseVal(value: T) {
+      slotOf(slots, this).write(convert(value));
+    }
+    get animVal(): T {
+      return slotOf(slots, this).read();
+    }
+  };
+  Object.defineProperty(cls, "name", { value: name, configurable: true });
+  return cls;
+};
 
-export const createDetachedSVGPoint = (x = 0, y = 0): SVGPoint =>
-  new SVGPoint(INTERNAL_TOKEN, makeRebindableSlot({ x: toFloat(x), y: toFloat(y) }));
+export class SVGAnimatedBoolean {
+  constructor() {
+    throw illegalConstructor();
+  }
+}
 
-export const createDetachedSVGMatrix = (init: SvgMatrixInit = {}): SVGMatrix =>
-  detachedMatrix(readMatrixInit(init));
+export class SVGAnimatedInteger {
+  constructor() {
+    throw illegalConstructor();
+  }
+}
 
-export const createDetachedSVGRect = (x = 0, y = 0, width = 0, height = 0): SVGRect =>
-  new SVGRect(
-    INTERNAL_TOKEN,
-    makeRebindableSlot({
-      x: toFloat(x),
-      y: toFloat(y),
-      width: toFloat(width),
-      height: toFloat(height),
-    }),
-  );
+export type SVGAnimatedNumber = AnimatedSlot<number>;
+export const SVGAnimatedNumber = animatedSlotClass<number>("SVGAnimatedNumber", toFloat);
+export type SVGAnimatedString = AnimatedSlot<string>;
+export const SVGAnimatedString = animatedSlotClass<string>("SVGAnimatedString", String);
 
-export const createDetachedSVGTransform = (): SVGTransform =>
-  detachedTransform({
-    type: TRANSFORM_TYPES.matrix,
-    matrix: IDENTITY_MATRIX,
-    angle: 0,
-    center: null,
-  });
-
-export const createDetachedSVGTransformFromMatrix = (matrix: SvgMatrixInit = {}): SVGTransform =>
-  detachedTransform({
-    type: TRANSFORM_TYPES.matrix,
-    matrix: readMatrixInit(matrix),
-    angle: 0,
-    center: null,
-  });
-
-const animatedBooleans = new WeakMap<object, Map<string, SVGAnimatedBoolean>>();
-const animatedEnumerations = new WeakMap<object, Map<string, SVGAnimatedEnumeration>>();
-const animatedIntegers = new WeakMap<object, Map<string, SVGAnimatedInteger>>();
-const animatedNumbers = new WeakMap<object, Map<string, SVGAnimatedNumber>>();
-const animatedStrings = new WeakMap<object, Map<string, SVGAnimatedString>>();
-const animatedLengths = new WeakMap<object, Map<string, SVGAnimatedLength>>();
-const animatedAngles = new WeakMap<object, Map<string, SVGAnimatedAngle>>();
-const animatedRects = new WeakMap<object, Map<string, SVGAnimatedRect>>();
-const animatedAspectRatios = new WeakMap<object, Map<string, SVGAnimatedPreserveAspectRatio>>();
-const animatedLengthLists = new WeakMap<object, Map<string, SVGAnimatedLengthList>>();
-const animatedNumberLists = new WeakMap<object, Map<string, SVGAnimatedNumberList>>();
-const animatedTransformLists = new WeakMap<object, Map<string, SVGAnimatedTransformList>>();
-const pointLists = new WeakMap<object, Map<string, SVGPointList>>();
-const animatedPointLists = new WeakMap<object, Map<string, SVGPointList>>();
-const stringLists = new WeakMap<object, Map<string, SVGStringList>>();
-
-const animatedBooleanSlots = new WeakMap<object, Slot<boolean>>();
 const animatedEnumerationStates = new WeakMap<
   object,
   { readonly slot: Slot<number>; readonly keywords: readonly string[] }
 >();
-const animatedIntegerSlots = new WeakMap<object, Slot<number>>();
-const animatedNumberSlots = new WeakMap<object, Slot<number>>();
-const animatedStringSlots = new WeakMap<object, Slot<string>>();
-const animatedLengthPairs = new WeakMap<object, Pair<SVGLength, SVGLength>>();
-const animatedAnglePairs = new WeakMap<object, Pair<SVGAngle, SVGAngle>>();
-const animatedRectPairs = new WeakMap<object, Pair<SVGRect, SVGRect>>();
-const animatedAspectRatioPairs = new WeakMap<
-  object,
-  Pair<SVGPreserveAspectRatio, SVGPreserveAspectRatio>
->();
-const animatedLengthListPairs = new WeakMap<object, Pair<SVGLengthList, SVGLengthList>>();
-const animatedNumberListPairs = new WeakMap<object, Pair<SVGNumberList, SVGNumberList>>();
-const animatedTransformListPairs = new WeakMap<object, Pair<SVGTransformList, SVGTransformList>>();
 
-export class SVGAnimatedBoolean {
-  constructor(token?: symbol, slot?: Slot<boolean>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    animatedBooleanSlots.set(this, slot);
-  }
-  get baseVal(): boolean {
-    return slotOf(animatedBooleanSlots, this).read();
-  }
-  set baseVal(value: boolean) {
-    slotOf(animatedBooleanSlots, this).write(Boolean(value));
-  }
-  get animVal(): boolean {
-    return slotOf(animatedBooleanSlots, this).read();
-  }
-}
+const animatedEnumerationState = (
+  receiver: unknown,
+): { readonly slot: Slot<number>; readonly keywords: readonly string[] } => {
+  if (typeof receiver !== "object" || receiver === null) throw illegalInvocation();
+  const state = animatedEnumerationStates.get(receiver);
+  if (state === undefined) throw illegalInvocation();
+  return state;
+};
 
 export class SVGAnimatedEnumeration {
   constructor(token?: symbol, slot?: Slot<number>, keywords?: readonly string[]) {
@@ -1971,314 +1582,127 @@ export class SVGAnimatedEnumeration {
   }
 }
 
-const animatedEnumerationState = (
-  receiver: unknown,
-): { readonly slot: Slot<number>; readonly keywords: readonly string[] } => {
-  if (typeof receiver !== "object" || receiver === null) throw illegalInvocation();
-  const state = animatedEnumerationStates.get(receiver);
-  if (state === undefined) throw illegalInvocation();
-  return state;
+interface AnimatedPair<B, A> {
+  readonly baseVal: B;
+  readonly animVal: A;
+}
+
+type AnimatedPairCtor<B, A> = Function & {
+  new (token?: symbol, pair?: Pair<B, A>): AnimatedPair<B, A>;
+  readonly prototype: AnimatedPair<B, A>;
 };
 
-export class SVGAnimatedInteger {
-  constructor(token?: symbol, slot?: Slot<number>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    animatedIntegerSlots.set(this, slot);
-  }
-  get baseVal(): number {
-    return slotOf(animatedIntegerSlots, this).read();
-  }
-  set baseVal(value: number) {
-    slotOf(animatedIntegerSlots, this).write(toInt32(value));
-  }
-  get animVal(): number {
-    return slotOf(animatedIntegerSlots, this).read();
-  }
-}
-
-export class SVGAnimatedNumber {
-  constructor(token?: symbol, slot?: Slot<number>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    animatedNumberSlots.set(this, slot);
-  }
-  get baseVal(): number {
-    return slotOf(animatedNumberSlots, this).read();
-  }
-  set baseVal(value: number) {
-    slotOf(animatedNumberSlots, this).write(toFloat(value));
-  }
-  get animVal(): number {
-    return slotOf(animatedNumberSlots, this).read();
-  }
-}
-
-export class SVGAnimatedString {
-  constructor(token?: symbol, slot?: Slot<string>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    animatedStringSlots.set(this, slot);
-  }
-  get baseVal(): string {
-    return slotOf(animatedStringSlots, this).read();
-  }
-  set baseVal(value: string) {
-    slotOf(animatedStringSlots, this).write(String(value));
-  }
-  get animVal(): string {
-    return slotOf(animatedStringSlots, this).read();
-  }
-}
-
-export class SVGAnimatedLength {
-  constructor(token?: symbol, pair?: Pair<SVGLength, SVGLength>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedLengthPairs.set(this, pair);
-  }
-  get baseVal(): SVGLength {
-    return pairOf(animatedLengthPairs, this).base;
-  }
-  get animVal(): SVGLength {
-    return pairOf(animatedLengthPairs, this).anim;
-  }
-}
-
-export class SVGAnimatedAngle {
-  constructor(token?: symbol, pair?: Pair<SVGAngle, SVGAngle>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedAnglePairs.set(this, pair);
-  }
-  get baseVal(): SVGAngle {
-    return pairOf(animatedAnglePairs, this).base;
-  }
-  get animVal(): SVGAngle {
-    return pairOf(animatedAnglePairs, this).anim;
-  }
-}
-
-export class SVGAnimatedRect {
-  constructor(token?: symbol, pair?: Pair<SVGRect, SVGRect>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedRectPairs.set(this, pair);
-  }
-  get baseVal(): SVGRect {
-    return pairOf(animatedRectPairs, this).base;
-  }
-  get animVal(): SVGRect {
-    return pairOf(animatedRectPairs, this).anim;
-  }
-}
-
-const preserveAspectRatioSlots = new WeakMap<object, Slot<PreserveAspectRatioValue>>();
-
-export class SVGPreserveAspectRatio {
-  static readonly SVG_PRESERVEASPECTRATIO_UNKNOWN = 0;
-  static readonly SVG_PRESERVEASPECTRATIO_NONE = 1;
-  static readonly SVG_PRESERVEASPECTRATIO_XMINYMIN = 2;
-  static readonly SVG_PRESERVEASPECTRATIO_XMIDYMIN = 3;
-  static readonly SVG_PRESERVEASPECTRATIO_XMAXYMIN = 4;
-  static readonly SVG_PRESERVEASPECTRATIO_XMINYMID = 5;
-  static readonly SVG_PRESERVEASPECTRATIO_XMIDYMID = 6;
-  static readonly SVG_PRESERVEASPECTRATIO_XMAXYMID = 7;
-  static readonly SVG_PRESERVEASPECTRATIO_XMINYMAX = 8;
-  static readonly SVG_PRESERVEASPECTRATIO_XMIDYMAX = 9;
-  static readonly SVG_PRESERVEASPECTRATIO_XMAXYMAX = 10;
-  static readonly SVG_MEETORSLICE_UNKNOWN = 0;
-  static readonly SVG_MEETORSLICE_MEET = 1;
-  static readonly SVG_MEETORSLICE_SLICE = 2;
-
-  constructor(token?: symbol, slot?: Slot<PreserveAspectRatioValue>) {
-    if (token !== INTERNAL_TOKEN || slot === undefined) throw illegalConstructor();
-    preserveAspectRatioSlots.set(this, slot);
-  }
-  get align(): number {
-    return slotOf(preserveAspectRatioSlots, this).read().align;
-  }
-  set align(value: number) {
-    const slot = slotOf(preserveAspectRatioSlots, this);
-    const next = toUint16(value);
-    if (next < 1 || next > ALIGN_KEYWORDS.length) {
-      throw new TypeError("The alignment value is out of range.");
+const animatedPairClass = <B, A>(name: string): AnimatedPairCtor<B, A> => {
+  const pairs = new WeakMap<object, Pair<B, A>>();
+  const cls = class {
+    constructor(token?: symbol, pair?: Pair<B, A>) {
+      if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
+      pairs.set(this, pair);
     }
-    slot.write({ ...slot.read(), align: next });
-  }
-  get meetOrSlice(): number {
-    return slotOf(preserveAspectRatioSlots, this).read().meetOrSlice;
-  }
-  set meetOrSlice(value: number) {
-    const slot = slotOf(preserveAspectRatioSlots, this);
-    const next = toUint16(value);
-    if (next < 1 || next > 2) throw new TypeError("The meet-or-slice value is out of range.");
-    slot.write({ ...slot.read(), meetOrSlice: next });
-  }
-}
+    get baseVal(): B {
+      return pairOf(pairs, this).base;
+    }
+    get animVal(): A {
+      return pairOf(pairs, this).anim;
+    }
+  };
+  Object.defineProperty(cls, "name", { value: name, configurable: true });
+  return cls;
+};
 
-export class SVGAnimatedPreserveAspectRatio {
-  constructor(token?: symbol, pair?: Pair<SVGPreserveAspectRatio, SVGPreserveAspectRatio>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedAspectRatioPairs.set(this, pair);
-  }
-  get baseVal(): SVGPreserveAspectRatio {
-    return pairOf(animatedAspectRatioPairs, this).base;
-  }
-  get animVal(): SVGPreserveAspectRatio {
-    return pairOf(animatedAspectRatioPairs, this).anim;
-  }
-}
+export type SVGAnimatedLength = AnimatedPair<SVGLength, SVGLength>;
+export const SVGAnimatedLength = animatedPairClass<SVGLength, SVGLength>("SVGAnimatedLength");
+export type SVGAnimatedAngle = AnimatedPair<SVGAngle, SVGAngle>;
+export const SVGAnimatedAngle = animatedPairClass<SVGAngle, SVGAngle>("SVGAnimatedAngle");
+export type SVGAnimatedRect = AnimatedPair<SVGRect, SVGRect>;
+export const SVGAnimatedRect = animatedPairClass<SVGRect, SVGRect>("SVGAnimatedRect");
+export type SVGAnimatedPreserveAspectRatio = AnimatedPair<
+  SVGPreserveAspectRatio,
+  SVGPreserveAspectRatio
+>;
+export const SVGAnimatedPreserveAspectRatio = animatedPairClass<
+  SVGPreserveAspectRatio,
+  SVGPreserveAspectRatio
+>("SVGAnimatedPreserveAspectRatio");
+export type SVGAnimatedLengthList = AnimatedPair<SVGLengthList, SVGLengthList>;
+export const SVGAnimatedLengthList = animatedPairClass<SVGLengthList, SVGLengthList>(
+  "SVGAnimatedLengthList",
+);
+export type SVGAnimatedNumberList = AnimatedPair<SVGNumberList, SVGNumberList>;
+export const SVGAnimatedNumberList = animatedPairClass<SVGNumberList, SVGNumberList>(
+  "SVGAnimatedNumberList",
+);
+export type SVGAnimatedTransformList = AnimatedPair<SVGTransformList, SVGTransformList>;
+export const SVGAnimatedTransformList = animatedPairClass<SVGTransformList, SVGTransformList>(
+  "SVGAnimatedTransformList",
+);
 
-export class SVGAnimatedLengthList {
-  constructor(token?: symbol, pair?: Pair<SVGLengthList, SVGLengthList>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedLengthListPairs.set(this, pair);
-  }
-  get baseVal(): SVGLengthList {
-    return pairOf(animatedLengthListPairs, this).base;
-  }
-  get animVal(): SVGLengthList {
-    return pairOf(animatedLengthListPairs, this).anim;
-  }
-}
+const animatedEnumerations = new WeakMap<object, Map<string, SVGAnimatedEnumeration>>();
+const animatedNumbers = new WeakMap<object, Map<string, SVGAnimatedNumber>>();
+const animatedStrings = new WeakMap<object, Map<string, SVGAnimatedString>>();
+const animatedLengths = new WeakMap<object, Map<string, SVGAnimatedLength>>();
+const animatedAngles = new WeakMap<object, Map<string, SVGAnimatedAngle>>();
+const animatedRects = new WeakMap<object, Map<string, SVGAnimatedRect>>();
+const animatedAspectRatios = new WeakMap<object, Map<string, SVGAnimatedPreserveAspectRatio>>();
+const animatedLengthLists = new WeakMap<object, Map<string, SVGAnimatedLengthList>>();
+const animatedNumberLists = new WeakMap<object, Map<string, SVGAnimatedNumberList>>();
+const animatedTransformLists = new WeakMap<object, Map<string, SVGAnimatedTransformList>>();
+const pointLists = new WeakMap<object, Map<string, SVGPointList>>();
+const animatedPointLists = new WeakMap<object, Map<string, SVGPointList>>();
+const stringLists = new WeakMap<object, Map<string, SVGStringList>>();
 
-export class SVGAnimatedNumberList {
-  constructor(token?: symbol, pair?: Pair<SVGNumberList, SVGNumberList>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedNumberListPairs.set(this, pair);
-  }
-  get baseVal(): SVGNumberList {
-    return pairOf(animatedNumberListPairs, this).base;
-  }
-  get animVal(): SVGNumberList {
-    return pairOf(animatedNumberListPairs, this).anim;
-  }
-}
-
-export class SVGAnimatedTransformList {
-  constructor(token?: symbol, pair?: Pair<SVGTransformList, SVGTransformList>) {
-    if (token !== INTERNAL_TOKEN || pair === undefined) throw illegalConstructor();
-    animatedTransformListPairs.set(this, pair);
-  }
-  get baseVal(): SVGTransformList {
-    return pairOf(animatedTransformListPairs, this).base;
-  }
-  get animVal(): SVGTransformList {
-    return pairOf(animatedTransformListPairs, this).anim;
-  }
-}
-
-const lengthPairFor = (
+const pairFor = <T, W>(
   host: SvgAttributeHost,
   attribute: string,
-  initial: SvgLengthValue,
-  direction: SvgLengthDirection,
-): Pair<SVGLength, SVGLength> => {
-  const parse = withInitial(parseLengthText, initial);
-  const base = attributeSlot(host, attribute, parse, serializeLength, false);
-  const anim = attributeSlot(host, attribute, parse, serializeLength, true);
-  const basis = (): number => resolveSvgViewportBasis(host, direction);
-  slotPercentageBases.set(base, basis);
-  slotPercentageBases.set(anim, basis);
-  return { base: new SVGLength(INTERNAL_TOKEN, base), anim: new SVGLength(INTERNAL_TOKEN, anim) };
+  parse: (raw: string | null) => T | null,
+  initial: T,
+  serialize: (value: T) => string,
+  make: (slot: Slot<T>) => W,
+): Pair<W, W> => {
+  const parseWith = withInitial(parse, initial);
+  const base = attributeSlot(host, attribute, parseWith, serialize, false);
+  const anim = attributeSlot(host, attribute, parseWith, serialize, true);
+  return { base: make(base), anim: make(anim) };
 };
 
-const anglePairFor = (
-  host: SvgAttributeHost,
-  attribute: string,
-  initial: SvgAngleValue,
-): Pair<SVGAngle, SVGAngle> => {
-  const parse = withInitial(parseAngleText, initial);
-  return {
-    base: new SVGAngle(
-      INTERNAL_TOKEN,
-      attributeSlot(host, attribute, parse, serializeAngle, false),
-    ),
-    anim: new SVGAngle(INTERNAL_TOKEN, attributeSlot(host, attribute, parse, serializeAngle, true)),
-  };
-};
+const rectInitial: RectValue = { x: 0, y: 0, width: 0, height: 0 };
+const aspectRatioInitial: PreserveAspectRatioValue = { align: 6, meetOrSlice: 1 };
 
-const rectPairFor = (host: SvgAttributeHost, attribute: string): Pair<SVGRect, SVGRect> => {
-  const initial: RectValue = { x: 0, y: 0, width: 0, height: 0 };
-  const parse = withInitial(parseRectText, initial);
-  return {
-    base: new SVGRect(INTERNAL_TOKEN, attributeSlot(host, attribute, parse, serializeRect, false)),
-    anim: new SVGRect(INTERNAL_TOKEN, attributeSlot(host, attribute, parse, serializeRect, true)),
-  };
-};
-
-const aspectRatioPairFor = (
-  host: SvgAttributeHost,
-  attribute: string,
-): Pair<SVGPreserveAspectRatio, SVGPreserveAspectRatio> => {
-  const initial: PreserveAspectRatioValue = { align: 6, meetOrSlice: 1 };
-  const parse = withInitial(parsePreserveAspectRatioText, initial);
-  return {
-    base: new SVGPreserveAspectRatio(
-      INTERNAL_TOKEN,
-      attributeSlot(host, attribute, parse, serializePreserveAspectRatio, false),
-    ),
-    anim: new SVGPreserveAspectRatio(
-      INTERNAL_TOKEN,
-      attributeSlot(host, attribute, parse, serializePreserveAspectRatio, true),
-    ),
-  };
-};
-
-const listSlots = <T>(
+const listPairFor = <T, L>(
   host: SvgAttributeHost,
   attribute: string,
   parse: (raw: string | null) => readonly T[],
   serialize: (values: readonly T[]) => string,
-): Pair<Slot<readonly T[]>, Slot<readonly T[]>> => ({
-  base: attributeSlot(host, attribute, parse, serialize, false),
-  anim: attributeSlot(host, attribute, parse, serialize, true),
-});
-
-const listRawAttribute = (host: SvgAttributeHost, attribute: string): (() => string | null) => {
-  return () => host.getAttribute(attribute);
+  make: (slot: Slot<readonly T[]>, rawAttr: () => string | null) => L,
+): Pair<L, L> => {
+  const rawAttr = () => host.getAttribute(attribute);
+  const slotFor = (readOnly: boolean) => attributeSlot(host, attribute, parse, serialize, readOnly);
+  return { base: make(slotFor(false), rawAttr), anim: make(slotFor(true), rawAttr) };
 };
 
-const lengthListPairFor = (
+const animatedFromSlot = <T>(
+  cache: WeakMap<object, Map<string, AnimatedSlot<T>>>,
   host: SvgAttributeHost,
   attribute: string,
-): Pair<SVGLengthList, SVGLengthList> => {
-  const slots = listSlots(host, attribute, parseLengthList, serializeLengthList);
-  const rawAttr = listRawAttribute(host, attribute);
-  return { base: makeLengthList(slots.base, rawAttr), anim: makeLengthList(slots.anim, rawAttr) };
-};
+  Wrapper: AnimatedSlotCtor<T>,
+  parse: (raw: string | null) => T,
+  serialize: (value: T) => string,
+): AnimatedSlot<T> =>
+  cached(
+    cache,
+    host,
+    attribute,
+    () => new Wrapper(INTERNAL_TOKEN, attributeSlot(host, attribute, parse, serialize, false)),
+  );
 
-const numberListPairFor = (
+const animatedFromPair = <B, A>(
+  cache: WeakMap<object, Map<string, AnimatedPair<B, A>>>,
   host: SvgAttributeHost,
   attribute: string,
-): Pair<SVGNumberList, SVGNumberList> => {
-  const slots = listSlots(host, attribute, parseNumberList, serializeNumberList);
-  const rawAttr = listRawAttribute(host, attribute);
-  return { base: makeNumberList(slots.base, rawAttr), anim: makeNumberList(slots.anim, rawAttr) };
-};
-
-const transformListPairFor = (
-  host: SvgAttributeHost,
-  attribute: string,
-): Pair<SVGTransformList, SVGTransformList> => {
-  const slots = listSlots(host, attribute, parseTransformList, serializeTransformList);
-  const rawAttr = listRawAttribute(host, attribute);
-  return {
-    base: makeTransformList(slots.base, rawAttr),
-    anim: makeTransformList(slots.anim, rawAttr),
-  };
-};
-
-export const svgAnimatedBoolean = (
-  host: SvgAttributeHost,
-  attribute: string,
-  initial = false,
-): SVGAnimatedBoolean =>
-  cached(animatedBooleans, host, attribute, () => {
-    const slot = attributeSlot(
-      host,
-      attribute,
-      withInitial(parseBooleanText, initial),
-      (value) => (value ? "true" : "false"),
-      false,
-    );
-    return new SVGAnimatedBoolean(INTERNAL_TOKEN, slot);
-  });
+  Wrapper: AnimatedPairCtor<B, A>,
+  makePair: (host: SvgAttributeHost, attribute: string) => Pair<B, A>,
+): AnimatedPair<B, A> =>
+  cached(cache, host, attribute, () => new Wrapper(INTERNAL_TOKEN, makePair(host, attribute)));
 
 export const svgAnimatedEnumeration = (
   host: SvgAttributeHost,
@@ -2303,85 +1727,43 @@ export const svgAnimatedEnumeration = (
     return new SVGAnimatedEnumeration(INTERNAL_TOKEN, slot, spec.keywords);
   });
 
-export const svgAnimatedInteger = (
-  host: SvgAttributeHost,
-  attribute: string,
-  initial = 0,
-): SVGAnimatedInteger =>
-  cached(animatedIntegers, host, attribute, () => {
-    const slot = attributeSlot(
-      host,
-      attribute,
-      withInitial(parseIntegerText, initial),
-      (value) => formatNumber(value),
-      false,
-    );
-    return new SVGAnimatedInteger(INTERNAL_TOKEN, slot);
-  });
-
 export const svgAnimatedNumber = (
   host: SvgAttributeHost,
   attribute: string,
   initial = 0,
 ): SVGAnimatedNumber =>
-  cached(animatedNumbers, host, attribute, () => {
-    const slot = attributeSlot(
-      host,
-      attribute,
-      withInitial(parseNumberText, initial),
-      formatNumber,
-      false,
-    );
-    return new SVGAnimatedNumber(INTERNAL_TOKEN, slot);
-  });
+  animatedFromSlot(
+    animatedNumbers,
+    host,
+    attribute,
+    SVGAnimatedNumber,
+    withInitial(parseNumberText, initial),
+    formatNumber,
+  );
 
 export const svgAnimatedString = (host: SvgAttributeHost, attribute: string): SVGAnimatedString =>
-  cached(animatedStrings, host, attribute, () => {
-    const slot = attributeSlot(
-      host,
-      attribute,
-      (raw) => raw ?? "",
-      (value) => value,
-      false,
-    );
-    return new SVGAnimatedString(INTERNAL_TOKEN, slot);
-  });
-
-const markerOrientTypes = new WeakMap<object, Map<string, SVGAnimatedEnumeration>>();
-
-// SVGMarkerElement.orientType reads the same `orient` attribute as orientAngle but
-// reports the keyword form: an angle such as "10deg" is SVG_MARKER_ORIENT_ANGLE, and
-// writing that keyword serialises the angle value it implies ("0").
-export const svgAnimatedMarkerOrientType = (host: SvgAttributeHost): SVGAnimatedEnumeration =>
-  cached(markerOrientTypes, host, "orient", () => {
-    const keywords = ["auto", "angle", "auto-start-reverse"];
-    const parse = (raw: string | null): number => {
-      if (raw === null) return 2;
-      const text = trimCssWhitespace(raw);
-      if (text === "auto") return 1;
-      if (text === "auto-start-reverse") return 3;
-      return 2;
-    };
-    const serialize = (value: number): string => {
-      if (value === 1) return "auto";
-      if (value === 3) return "auto-start-reverse";
-      return "0";
-    };
-    const slot = attributeSlot(host, "orient", parse, serialize, false);
-    return new SVGAnimatedEnumeration(INTERNAL_TOKEN, slot, keywords);
-  });
+  animatedFromSlot(
+    animatedStrings,
+    host,
+    attribute,
+    SVGAnimatedString,
+    (raw) => raw ?? "",
+    (value) => value,
+  );
 
 export const svgAnimatedLength = (
   host: SvgAttributeHost,
   attribute: string,
   initial: SvgLengthValue = { value: 0, unit: SVGLength.SVG_LENGTHTYPE_NUMBER },
-  direction: SvgLengthDirection = "xy",
 ): SVGAnimatedLength =>
-  cached(animatedLengths, host, attribute, () => {
-    return new SVGAnimatedLength(
-      INTERNAL_TOKEN,
-      lengthPairFor(host, attribute, initial, direction),
-    );
+  animatedFromPair(animatedLengths, host, attribute, SVGAnimatedLength, (h, a) => {
+    const parse = withInitial(parseLengthText, initial);
+    const base = attributeSlot(h, a, parse, serializeLength, false);
+    const anim = attributeSlot(h, a, parse, serializeLength, true);
+    const basis = (): number => resolveSvgViewportBasis(h, a);
+    slotPercentageBases.set(base, basis);
+    slotPercentageBases.set(anim, basis);
+    return { base: new SVGLength(INTERNAL_TOKEN, base), anim: new SVGLength(INTERNAL_TOKEN, anim) };
   });
 
 export const svgAnimatedAngle = (
@@ -2389,46 +1771,85 @@ export const svgAnimatedAngle = (
   attribute: string,
   initial: SvgAngleValue = { value: 0, unit: SVGAngle.SVG_ANGLETYPE_UNSPECIFIED },
 ): SVGAnimatedAngle =>
-  cached(animatedAngles, host, attribute, () => {
-    return new SVGAnimatedAngle(INTERNAL_TOKEN, anglePairFor(host, attribute, initial));
-  });
+  animatedFromPair(animatedAngles, host, attribute, SVGAnimatedAngle, (h, a) =>
+    pairFor(
+      h,
+      a,
+      parseAngleText,
+      initial,
+      serializeAngle,
+      (slot) => new SVGAngle(INTERNAL_TOKEN, slot),
+    ),
+  );
 
 export const svgAnimatedRect = (host: SvgAttributeHost, attribute: string): SVGAnimatedRect =>
-  cached(animatedRects, host, attribute, () => {
-    return new SVGAnimatedRect(INTERNAL_TOKEN, rectPairFor(host, attribute));
-  });
+  animatedFromPair(animatedRects, host, attribute, SVGAnimatedRect, (h, a) =>
+    pairFor(
+      h,
+      a,
+      parseRectText,
+      rectInitial,
+      serializeRect,
+      (slot) => new SVGRect(INTERNAL_TOKEN, slot),
+    ),
+  );
 
 export const svgAnimatedPreserveAspectRatio = (
   host: SvgAttributeHost,
   attribute: string,
 ): SVGAnimatedPreserveAspectRatio =>
-  cached(animatedAspectRatios, host, attribute, () => {
-    return new SVGAnimatedPreserveAspectRatio(INTERNAL_TOKEN, aspectRatioPairFor(host, attribute));
-  });
+  animatedFromPair(animatedAspectRatios, host, attribute, SVGAnimatedPreserveAspectRatio, (h, a) =>
+    pairFor(
+      h,
+      a,
+      parsePreserveAspectRatioText,
+      aspectRatioInitial,
+      serializePreserveAspectRatio,
+      (slot) => new SVGPreserveAspectRatio(INTERNAL_TOKEN, slot),
+    ),
+  );
 
 export const svgAnimatedLengthList = (
   host: SvgAttributeHost,
   attribute: string,
 ): SVGAnimatedLengthList =>
-  cached(animatedLengthLists, host, attribute, () => {
-    return new SVGAnimatedLengthList(INTERNAL_TOKEN, lengthListPairFor(host, attribute));
-  });
+  animatedFromPair(animatedLengthLists, host, attribute, SVGAnimatedLengthList, (h, a) =>
+    listPairFor(h, a, parseLengthList, serializeLengthList, (slot, rawAttr) =>
+      makeObjectList(SVGLengthList, slot, rawAttr, {
+        ctor: SVGLength,
+        slots: lengthSlots,
+        value: (item) => ({ value: item.valueInSpecifiedUnits, unit: item.unitType }),
+      }),
+    ),
+  );
 
 export const svgAnimatedNumberList = (
   host: SvgAttributeHost,
   attribute: string,
 ): SVGAnimatedNumberList =>
-  cached(animatedNumberLists, host, attribute, () => {
-    return new SVGAnimatedNumberList(INTERNAL_TOKEN, numberListPairFor(host, attribute));
-  });
+  animatedFromPair(animatedNumberLists, host, attribute, SVGAnimatedNumberList, (h, a) =>
+    listPairFor(h, a, parseNumberList, serializeNumberList, (slot, rawAttr) =>
+      makeObjectList(SVGNumberList, slot, rawAttr, {
+        ctor: SVGNumber,
+        slots: numberSlots,
+        value: (item) => item.value,
+      }),
+    ),
+  );
 
 export const svgAnimatedTransformList = (
   host: SvgAttributeHost,
   attribute: string,
 ): SVGAnimatedTransformList =>
-  cached(animatedTransformLists, host, attribute, () => {
-    return new SVGAnimatedTransformList(INTERNAL_TOKEN, transformListPairFor(host, attribute));
-  });
+  animatedFromPair(animatedTransformLists, host, attribute, SVGAnimatedTransformList, (h, a) =>
+    listPairFor(h, a, parseTransformList, serializeTransformList, (slot, rawAttr) =>
+      makeObjectList(SVGTransformList, slot, rawAttr, {
+        ctor: SVGTransform,
+        slots: transformSlots,
+        value: (item) => slotOf(transformSlots, item).read(),
+      }),
+    ),
+  );
 
 // `points` and `animatedPoints` are two SVGPointLists, not an animated wrapper,
 // so the read-only one needs its own cache to stay a distinct object.
@@ -2438,41 +1859,30 @@ export const svgPointList = (
   readOnly = false,
 ): SVGPointList =>
   cached(readOnly ? animatedPointLists : pointLists, host, attribute, () =>
-    makePointList(
+    makeObjectList(
+      SVGPointList,
       attributeSlot(host, attribute, parsePointList, serializePointList, readOnly),
-      listRawAttribute(host, attribute),
+      () => host.getAttribute(attribute),
+      {
+        ctor: SVGPoint,
+        slots: pointSlots,
+        value: (item) => ({ x: item.x, y: item.y }),
+      },
     ),
   );
 
 export const svgStringList = (host: SvgAttributeHost, attribute: string): SVGStringList =>
-  cached(stringLists, host, attribute, () =>
-    makeStringList(
-      attributeSlot(host, attribute, parseStringList, serializeStringList, false),
-      listRawAttribute(host, attribute),
-    ),
-  );
-
-defineConstants(SVGLength, {
-  SVG_LENGTHTYPE_UNKNOWN: 0,
-  SVG_LENGTHTYPE_NUMBER: 1,
-  SVG_LENGTHTYPE_PERCENTAGE: 2,
-  SVG_LENGTHTYPE_EMS: 3,
-  SVG_LENGTHTYPE_EXS: 4,
-  SVG_LENGTHTYPE_PX: 5,
-  SVG_LENGTHTYPE_CM: 6,
-  SVG_LENGTHTYPE_MM: 7,
-  SVG_LENGTHTYPE_IN: 8,
-  SVG_LENGTHTYPE_PT: 9,
-  SVG_LENGTHTYPE_PC: 10,
-});
-
-defineConstants(SVGAngle, {
-  SVG_ANGLETYPE_UNKNOWN: 0,
-  SVG_ANGLETYPE_UNSPECIFIED: 1,
-  SVG_ANGLETYPE_DEG: 2,
-  SVG_ANGLETYPE_RAD: 3,
-  SVG_ANGLETYPE_GRAD: 4,
-});
+  cached(stringLists, host, attribute, () => {
+    const state = listState({
+      slot: attributeSlot(host, attribute, parseStringList, serializeStringList, false),
+      rawAttr: () => host.getAttribute(attribute),
+      objectItems: false,
+      makeItem: (item) => item.read(),
+      slotForItem: () => null,
+      toValue: (item) => String(item),
+    });
+    return proxiedList(new SVGStringList(INTERNAL_TOKEN, state), state);
+  });
 
 defineConstants(SVGTransform, {
   SVG_TRANSFORM_UNKNOWN: 0,

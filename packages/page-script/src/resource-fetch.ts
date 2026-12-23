@@ -35,7 +35,7 @@ import {
   nativeApply,
   NativeUint8Array,
 } from "./native-http.ts";
-import { ksGlobal, state } from "./state.ts";
+import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { extractMimeType } from "./mime-type.ts";
 import {
@@ -610,33 +610,16 @@ const inflightFetches = new Map<string, SharedFetch>();
 const nativeDeliverResource = DomHandle.prototype.deliverResource;
 const nativeDeliverFontResource = DomHandle.prototype.deliverFontResource;
 
-/** The W3C Resource Timing initiatorType for an engine resource kind. */
-export function initiatorTypeForResourceKind(kind: string): string {
-  switch (kind) {
-    case "Script":
-      return "script";
-    case "Stylesheet":
-      return "link";
-    case "Image":
-      return "img";
-    case "Font":
-      return "css";
-    case "Document":
-    case "Iframe":
-      return "iframe";
-    case "XHR":
-      return "xmlhttprequest";
-    case "Fetch":
-      return "fetch";
-    default:
-      return "other";
-  }
-}
-
-function encodedBodySizeOf(contentLength: string | null, decodedSize: number): number {
-  const declared = Number(contentLength ?? "");
-  return Number.isFinite(declared) && declared > 0 ? declared : decodedSize;
-}
+const INITIATOR_TYPES = new Map<string, string>([
+  ["Script", "script"],
+  ["Stylesheet", "link"],
+  ["Image", "img"],
+  ["Font", "css"],
+  ["Document", "iframe"],
+  ["Iframe", "iframe"],
+  ["XHR", "xmlhttprequest"],
+  ["Fetch", "fetch"],
+]);
 
 type SubresourceTiming = {
   url: string;
@@ -644,79 +627,52 @@ type SubresourceTiming = {
   startTime: number;
   responseStatus: number;
   contentType: string | null;
-  encodedBodySize: number;
-  decodedBodySize: number;
+  contentLength?: string | null;
+  decodedBodySize?: number;
+  /** A cross-origin response the page may not read, so its status, type and sizes stay hidden. */
+  opaque: boolean;
 };
 
 // One PerformanceResourceTiming entry per engine subresource request: doRealFetch and
 // fetchInsertedScript are the only request paths, and fetchResource/fetchTextResource reuse
 // doRealFetch, so nothing is recorded twice. The fetch shim's timing hook must skip requests
 // carrying TrustedRequestMeta, or an engine subresource would produce two entries.
+
+// `url` is the requested URL: the URL after redirects would reveal where another origin redirects.
 function recordSubresourceTiming(timing: SubresourceTiming): void {
+  const initiatorType = INITIATOR_TYPES.get(timing.kind) ?? "other";
+  const duration = Math.max(0, currentPerformanceNow() - timing.startTime);
+  if (timing.opaque) {
+    recordResourceTiming({
+      name: timing.url,
+      initiatorType,
+      startTime: timing.startTime,
+      duration,
+    });
+    return;
+  }
+  const declared = Number(timing.contentLength ?? "");
+  const decodedBodySize = timing.decodedBodySize ?? 0;
   recordResourceTiming({
     name: timing.url,
-    initiatorType: initiatorTypeForResourceKind(timing.kind),
+    initiatorType,
     startTime: timing.startTime,
-    duration: Math.max(0, currentPerformanceNow() - timing.startTime),
+    duration,
     responseStatus: timing.responseStatus,
     contentType: timing.contentType ?? undefined,
-    encodedBodySize: timing.encodedBodySize,
-    decodedBodySize: timing.decodedBodySize,
+    encodedBodySize: Number.isFinite(declared) && declared > 0 ? declared : decodedBodySize,
+    decodedBodySize,
   });
 }
 
-// Origins of cross-origin opaque stylesheets fetched on this document; subresources
-// (@import, @font-face, background-image) fetched from those origins without a matching DOM
-// element are hidden from PerformanceResourceTiming per Resource Timing §4.3.
-const opaqueStylesheetOrigins = new Set<string>();
+// A request made by an opaque stylesheet must not appear on the timeline, but the engine request
+// does not say what started it. Once the document has an opaque stylesheet, hide every request of
+// a kind that CSS can start.
+const STYLESHEET_REQUEST_KINDS = new Set(["Stylesheet", "Image", "Font"]);
+let opaqueStylesheetSeen = false;
 
-function urlOrigin(url: string): string | null {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
-}
-
-function isOpaqueStylesheetSubresource(
-  url: string,
-  kind: string,
-  cors: "clean" | "opaque",
-): boolean {
-  try {
-    const doc = ksGlobal.document as {
-      querySelectorAll?: (sel: string) => ArrayLike<unknown>;
-    } | null;
-    if (!doc || typeof doc.querySelectorAll !== "function") return false;
-    if (kind === "Stylesheet") {
-      if (cors !== "opaque") return false;
-      const origin = urlOrigin(url);
-      if (origin) opaqueStylesheetOrigins.add(origin);
-      const dom = state.dom as { linkedStylesheetURL?: (id: number) => string | undefined } | null;
-      const links = doc.querySelectorAll("link");
-      for (let i = 0; i < links.length; i++) {
-        const el = links[i] as { _id?: number; href?: string } | null;
-        if (!el) continue;
-        if (typeof el.href === "string" && el.href === url) return false;
-        if (typeof el._id === "number" && dom?.linkedStylesheetURL?.(el._id) === url) return false;
-      }
-      return true;
-    }
-    const origin = urlOrigin(url);
-    if (!origin || !opaqueStylesheetOrigins.has(origin)) return false;
-    if (kind === "Font") return true;
-    if (kind === "Image" && cors === "opaque") {
-      const imgs = doc.querySelectorAll("img");
-      for (let i = 0; i < imgs.length; i++) {
-        const img = imgs[i] as { currentSrc?: string; src?: string } | null;
-        if (img && (img.currentSrc === url || img.src === url)) return false;
-      }
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
+function mayComeFromOpaqueStylesheet(kind: string): boolean {
+  return opaqueStylesheetSeen && STYLESHEET_REQUEST_KINDS.has(kind);
 }
 
 async function doRealFetch(url: string, kind: string, corsMode: string = ""): Promise<FetchResult> {
@@ -756,39 +712,40 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     const headersMs = Date.now() - slotStartedAt;
     const responseStatus = response.status || 0;
     const contentType = responseHeaderGet(response, "content-type");
-    if (!responseOk(response)) {
-      fetchPhaseStats.errors++;
-      recordSubresourceTiming({
-        url: response.url || url,
-        kind,
-        startTime: timingStart,
-        responseStatus,
-        contentType,
-        encodedBodySize: 0,
-        decodedBodySize: 0,
-      });
-      return { ok: false };
-    }
     // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
     // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
       url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
+    const opaque = cors === "opaque";
+    const recordTiming = !mayComeFromOpaqueStylesheet(kind);
+    if (kind === "Stylesheet" && opaque) opaqueStylesheetSeen = true;
+    if (!responseOk(response)) {
+      fetchPhaseStats.errors++;
+      if (recordTiming) {
+        recordSubresourceTiming({
+          url,
+          kind,
+          startTime: timingStart,
+          responseStatus,
+          contentType,
+          opaque,
+        });
+      }
+      return { ok: false };
+    }
     const bytes = new NativeUint8Array(await responseArrayBuffer(response));
-    const finalUrl = response.url || url;
-    if (!isOpaqueStylesheetSubresource(finalUrl, kind, cors)) {
+    if (recordTiming) {
       recordSubresourceTiming({
-        url: finalUrl,
+        url,
         kind,
         startTime: timingStart,
         responseStatus,
         contentType,
-        encodedBodySize: encodedBodySizeOf(
-          responseHeaderGet(response, "content-length"),
-          bytes.length,
-        ),
+        contentLength: responseHeaderGet(response, "content-length"),
         decodedBodySize: bytes.length,
+        opaque,
       });
     }
     const slotMs = slotStartedAt - queuedAt;
@@ -884,15 +841,15 @@ export async function fetchInsertedScript(
     release();
     const responseStatus = response.status || 0;
     const contentType = response.headers.get("content-type");
+    const opaque = responseIsOpaque(response.headers.get(KITESURF_CORS_VERDICT_HEADER));
     if (!response.ok) {
       recordSubresourceTiming({
-        url: response.url || url,
+        url,
         kind: "Script",
         startTime: timingStart,
         responseStatus,
         contentType,
-        encodedBodySize: 0,
-        decodedBodySize: 0,
+        opaque,
       });
       return {
         status: responseStatus,
@@ -905,13 +862,14 @@ export async function fetchInsertedScript(
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
     recordSubresourceTiming({
-      url: response.url || url,
+      url,
       kind: "Script",
       startTime: timingStart,
       responseStatus,
       contentType,
-      encodedBodySize: encodedBodySizeOf(response.headers.get("content-length"), bytes.length),
+      contentLength: response.headers.get("content-length"),
       decodedBodySize: bytes.length,
+      opaque,
     });
     return {
       status: response.status,
@@ -1171,8 +1129,8 @@ export async function fetchResource(
 }
 
 /**
- * Fetches a text subresource through the same trusted path as images and stylesheets, which
- * also records its PerformanceResourceTiming entry; returns null on failure.
+ * Fetches a text subresource through the same trusted path as images and stylesheets.
+ * Returns null when the fetch fails or the response is not readable.
  */
 export async function fetchTextResource(url: string, kind: string): Promise<string | null> {
   addInflight(url);

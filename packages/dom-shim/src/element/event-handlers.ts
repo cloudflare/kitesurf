@@ -14,7 +14,16 @@ import type { EventHandlerName } from "../event-handler-names.js";
 import { BRAND_WRAPPED } from "../webidl.js";
 import { setContentAttrHydrator } from "../events/dispatch.js";
 
-const idlEventHandlerNames = ALL_EVENT_HANDLERS;
+const POINTER_EVENT_HANDLERS = [
+  "ongotpointercapture",
+  "onlostpointercapture",
+  "onpointerrawupdate",
+] as const;
+type IdlEventHandlerName = EventHandlerName | (typeof POINTER_EVENT_HANDLERS)[number];
+const idlEventHandlerNames: readonly IdlEventHandlerName[] = [
+  ...ALL_EVENT_HANDLERS,
+  ...POINTER_EVENT_HANDLERS,
+];
 
 const idlHandlerSym = Symbol.for("kitesurf.idlEventHandlers");
 
@@ -204,7 +213,7 @@ function windowHandlerValue(propName: string): unknown {
 
 function installIdlHandlersOn(
   proto: object,
-  names: readonly EventHandlerName[] = idlEventHandlerNames,
+  names: readonly IdlEventHandlerName[] = idlEventHandlerNames,
 ): void {
   const descs: PropertyDescriptorMap = Object.create(null);
   for (const propName of names) {

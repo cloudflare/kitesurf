@@ -10,18 +10,10 @@ import {
   isElementContentEditable,
   setDocumentDesignMode,
   setElementContentEditable,
-  type CompatTextControl,
-  type EditingDocumentLike,
-  type ElementAttrLike,
-  type EditableNodeLike,
 } from "../src/editing/compat.js";
 import type { EditingEngine } from "../src/editing/implementation.js";
 
-const SHADOW_ROOT = { nodeType: 11 };
-
-// The attribute surface compat.ts reads; the getter mirrors the shim's
-// contentEditable so isElementContentEditable sees the same state as the DOM.
-class FakeElement implements ElementAttrLike, EditableNodeLike {
+class FakeElement {
   readonly attributes = new Map<string, string>();
   parentElement: FakeElement | null = null;
   ownerDocument: object | null = null;
@@ -31,10 +23,11 @@ class FakeElement implements ElementAttrLike, EditableNodeLike {
     const value = this.attributes.get("contenteditable");
     if (value === undefined) return "inherit";
     const mode = value.toLowerCase();
-    if (mode === "" || mode === "true") return "true";
-    if (mode === "false") return "false";
-    if (mode === "plaintext-only") return "plaintext-only";
-    return "inherit";
+    return mode === "" || mode === "true"
+      ? "true"
+      : mode === "false" || mode === "plaintext-only"
+        ? mode
+        : "inherit";
   }
 
   getAttribute(name: string): string | null {
@@ -57,7 +50,7 @@ class FakeElement implements ElementAttrLike, EditableNodeLike {
   }
 }
 
-class FakeTextControl implements CompatTextControl {
+class FakeTextControl {
   type = "text";
   selectionStart: number | null = null;
   selectionEnd: number | null = null;
@@ -93,13 +86,9 @@ function fakeEngine(overrides: Partial<EditingEngine> = {}): EditingEngine {
   };
 }
 
-function engineFor(
-  control: CompatTextControl | null,
-  overrides: Partial<EditingEngine> = {},
-): { engine: EditingEngine; base: EditingEngine } {
-  const doc: EditingDocumentLike = { activeElement: control };
+function engineFor(control: FakeTextControl | null, overrides: Partial<EditingEngine> = {}) {
   const base = fakeEngine(overrides);
-  return { engine: createCompatEditingEngine(doc, () => null, base), base };
+  return { engine: createCompatEditingEngine({ activeElement: control }, () => null, base), base };
 }
 
 function caret(control: FakeTextControl, start: number, end = start): FakeTextControl {
@@ -118,49 +107,33 @@ function thrownName(fn: () => void): string {
 }
 
 describe("document designMode", () => {
-  it("defaults to off", () => {
-    expect(getDocumentDesignMode({})).toBe("off");
-  });
-
-  it("accepts on and off case-insensitively", () => {
+  it("defaults to off, accepts on/off case-insensitively and ignores other values", () => {
     const doc = {};
+    expect(getDocumentDesignMode(doc)).toBe("off");
     setDocumentDesignMode(doc, "ON");
+    expect(getDocumentDesignMode(doc)).toBe("on");
+    setDocumentDesignMode(doc, "bogus");
+    setDocumentDesignMode(doc, 1);
     expect(getDocumentDesignMode(doc)).toBe("on");
     setDocumentDesignMode(doc, "Off");
     expect(getDocumentDesignMode(doc)).toBe("off");
   });
-
-  it("ignores unrecognized values", () => {
-    const doc = {};
-    setDocumentDesignMode(doc, "on");
-    setDocumentDesignMode(doc, "bogus");
-    expect(getDocumentDesignMode(doc)).toBe("on");
-    setDocumentDesignMode(doc, 1);
-    expect(getDocumentDesignMode(doc)).toBe("on");
-  });
 });
 
 describe("contenteditable attribute", () => {
-  it("reports inherit when the attribute is missing", () => {
-    expect(getElementContentEditable(new FakeElement())).toBe("inherit");
-  });
-
-  it("maps the recognized values and falls back to inherit", () => {
+  it("maps attribute values and writes canonical values", () => {
     const el = new FakeElement();
-    el.setAttribute("contenteditable", "");
-    expect(getElementContentEditable(el)).toBe("true");
-    el.setAttribute("contenteditable", "TRUE");
-    expect(getElementContentEditable(el)).toBe("true");
-    el.setAttribute("contenteditable", "FALSE");
-    expect(getElementContentEditable(el)).toBe("false");
-    el.setAttribute("contenteditable", "PlainText-Only");
-    expect(getElementContentEditable(el)).toBe("plaintext-only");
-    el.setAttribute("contenteditable", "bogus");
     expect(getElementContentEditable(el)).toBe("inherit");
-  });
-
-  it("writes the canonical attribute values", () => {
-    const el = new FakeElement();
+    for (const [raw, want] of [
+      ["", "true"],
+      ["TRUE", "true"],
+      ["FALSE", "false"],
+      ["PlainText-Only", "plaintext-only"],
+      ["bogus", "inherit"],
+    ] as const) {
+      el.setAttribute("contenteditable", raw);
+      expect(getElementContentEditable(el), raw).toBe(want);
+    }
     setElementContentEditable(el, "plaintext-only");
     expect(el.getAttribute("contenteditable")).toBe("plaintext-only");
     setElementContentEditable(el, "");
@@ -171,7 +144,7 @@ describe("contenteditable attribute", () => {
     expect(el.getAttribute("contenteditable")).toBeNull();
   });
 
-  it("throws SyntaxError for an unrecognized value", () => {
+  it("throws SyntaxError for an unrecognized value without writing", () => {
     const el = new FakeElement();
     el.setAttribute("contenteditable", "true");
     expect(thrownName(() => setElementContentEditable(el, "invalid"))).toBe("SyntaxError");
@@ -180,36 +153,19 @@ describe("contenteditable attribute", () => {
 });
 
 describe("isElementContentEditable", () => {
-  it("is true for a light-DOM element while designMode is on", () => {
+  it("follows the nearest contenteditable state and designMode on a document root", () => {
     const doc = {};
-    const el = new FakeElement();
-    el.ownerDocument = doc;
-    el.root = doc;
     setDocumentDesignMode(doc, "on");
-    expect(isElementContentEditable(el)).toBe(true);
-  });
-
-  it("is false in a shadow tree without its own contenteditable", () => {
-    const doc = {};
-    const el = new FakeElement();
-    el.ownerDocument = doc;
-    el.root = SHADOW_ROOT;
-    setDocumentDesignMode(doc, "on");
-    expect(isElementContentEditable(el)).toBe(false);
-  });
-
-  it("is true inside a shadow tree that sets contenteditable itself", () => {
-    const doc = {};
-    const el = new FakeElement();
-    el.ownerDocument = doc;
-    el.root = SHADOW_ROOT;
-    el.setAttribute("contenteditable", "true");
-    setDocumentDesignMode(doc, "on");
-    expect(isElementContentEditable(el)).toBe(true);
-  });
-
-  it("lets contenteditable=false override an editable ancestor", () => {
-    const doc = {};
+    const light = new FakeElement();
+    light.ownerDocument = doc;
+    light.root = doc;
+    expect(isElementContentEditable(light)).toBe(true);
+    const shadow = new FakeElement();
+    shadow.ownerDocument = doc;
+    shadow.root = { nodeType: 11 };
+    expect(isElementContentEditable(shadow)).toBe(false);
+    shadow.setAttribute("contenteditable", "true");
+    expect(isElementContentEditable(shadow)).toBe(true);
     const parent = new FakeElement();
     parent.ownerDocument = doc;
     parent.root = doc;
@@ -219,224 +175,128 @@ describe("isElementContentEditable", () => {
     child.root = doc;
     child.parentElement = parent;
     child.setAttribute("contenteditable", "false");
-    setDocumentDesignMode(doc, "on");
     expect(isElementContentEditable(child)).toBe(false);
     child.removeAttribute("contenteditable");
     expect(isElementContentEditable(child)).toBe(true);
-  });
-
-  it("is false for a detached editable element", () => {
-    const doc = {};
-    const el = new FakeElement();
-    el.ownerDocument = doc;
-    el.setAttribute("contenteditable", "true");
-    setDocumentDesignMode(doc, "on");
-    expect(isElementContentEditable(el)).toBe(true);
-    el.removeAttribute("contenteditable");
-    expect(isElementContentEditable(el)).toBe(false);
+    const detached = new FakeElement();
+    detached.ownerDocument = doc;
+    detached.setAttribute("contenteditable", "true");
+    expect(isElementContentEditable(detached)).toBe(true);
+    detached.removeAttribute("contenteditable");
+    expect(isElementContentEditable(detached)).toBe(false);
   });
 });
 
-describe("text-control execCommand routing", () => {
-  it("inserts text into a focused input and moves the caret", () => {
-    const control = caret(new FakeTextControl("INPUT", "abc"), 1);
-    const { engine, base } = engineFor(control);
-    const baseExec = vi.spyOn(base, "execCommand");
-    expect(engine.execCommand("insertText", false, "hi")).toBe(true);
-    expect(control.value).toBe("ahibc");
-    expect(control.selectionStart).toBe(3);
-    expect(control.selectionEnd).toBe(3);
-    expect(baseExec).not.toHaveBeenCalled();
+describe("text-control routing", () => {
+  it("edits a focused control's value and caret", () => {
+    const cases: Array<
+      [string, "INPUT" | "TEXTAREA", string, number, number, string, string, number]
+    > = [
+      ["insertText", "INPUT", "abc", 1, 1, "hi", "ahibc", 3],
+      ["insertText", "TEXTAREA", "abcd", 1, 3, "X", "aXd", 2],
+      ["delete", "INPUT", "abcd", 1, 3, "", "ad", 1],
+      ["delete", "INPUT", "abcd", 2, 2, "", "acd", 1],
+      ["forwardDelete", "INPUT", "abcd", 2, 2, "", "abd", 2],
+      ["forwardDelete", "INPUT", "abcd", 4, 4, "", "abcd", 4],
+      ["delete", "INPUT", "a\u{1f600}b", 3, 3, "", "ab", 1],
+      ["forwardDelete", "INPUT", "a\u{1f600}b", 1, 1, "", "ab", 1],
+    ];
+    for (const [cmd, tag, value, start, end, arg, want, caretPos] of cases) {
+      const control = caret(new FakeTextControl(tag, value), start, end);
+      const { engine, base } = engineFor(control);
+      const spy = vi.spyOn(base, "execCommand");
+      expect(engine.execCommand(cmd, false, arg), cmd).toBe(true);
+      expect(control.value, cmd).toBe(want);
+      expect(control.selectionStart, cmd).toBe(caretPos);
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 
-  it("replaces the selected text in a focused textarea", () => {
-    const control = caret(new FakeTextControl("TEXTAREA", "abcd"), 1, 3);
-    const { engine } = engineFor(control);
-    expect(engine.execCommand("insertText", false, "X")).toBe(true);
-    expect(control.value).toBe("aXd");
-    expect(control.selectionStart).toBe(2);
-  });
-
-  it("deletes backward over a selection and over a character", () => {
-    const selected = caret(new FakeTextControl("INPUT", "abcd"), 1, 3);
-    expect(engineFor(selected).engine.execCommand("delete", false, "")).toBe(true);
-    expect(selected.value).toBe("ad");
-    expect(selected.selectionStart).toBe(1);
-
-    const collapsed = caret(new FakeTextControl("INPUT", "abcd"), 2);
-    expect(engineFor(collapsed).engine.execCommand("delete", false, "")).toBe(true);
-    expect(collapsed.value).toBe("acd");
-    expect(collapsed.selectionStart).toBe(1);
-  });
-
-  it("deletes forward over a character and stops at the end", () => {
-    const control = caret(new FakeTextControl("INPUT", "abcd"), 2);
-    expect(engineFor(control).engine.execCommand("forwardDelete", false, "")).toBe(true);
-    expect(control.value).toBe("abd");
-    expect(control.selectionStart).toBe(2);
-
-    const atEnd = caret(new FakeTextControl("INPUT", "abcd"), 4);
-    expect(engineFor(atEnd).engine.execCommand("forwardDelete", false, "")).toBe(true);
-    expect(atEnd.value).toBe("abcd");
-  });
-
-  it("never splits a surrogate pair", () => {
-    const backward = caret(new FakeTextControl("INPUT", "a\u{1f600}b"), 3);
-    expect(engineFor(backward).engine.execCommand("delete", false, "")).toBe(true);
-    expect(backward.value).toBe("ab");
-    expect(backward.selectionStart).toBe(1);
-
-    const forward = caret(new FakeTextControl("INPUT", "a\u{1f600}b"), 1);
-    expect(engineFor(forward).engine.execCommand("forwardDelete", false, "")).toBe(true);
-    expect(forward.value).toBe("ab");
-    expect(forward.selectionStart).toBe(1);
-  });
-
-  it("selects all text in the control", () => {
-    const control = caret(new FakeTextControl("TEXTAREA", "abc"), 1);
-    expect(engineFor(control).engine.execCommand("selectAll", false, "")).toBe(true);
-    expect(control.selectionStart).toBe(0);
-    expect(control.selectionEnd).toBe(3);
-  });
-
-  it("inserts a newline for a paragraph command in a textarea only", () => {
-    const textarea = caret(new FakeTextControl("TEXTAREA", "ab"), 1);
-    expect(engineFor(textarea).engine.execCommand("insertParagraph", false, "")).toBe(true);
-    expect(textarea.value).toBe("a\nb");
-    expect(textarea.selectionStart).toBe(2);
-
+  it("selects all, inserts a newline only in a textarea, and refuses rich text on a control", () => {
+    const select = caret(new FakeTextControl("TEXTAREA", "abc"), 1);
+    expect(engineFor(select).engine.execCommand("selectAll", false, "")).toBe(true);
+    expect([select.selectionStart, select.selectionEnd]).toEqual([0, 3]);
+    const area = caret(new FakeTextControl("TEXTAREA", "ab"), 1);
+    expect(engineFor(area).engine.execCommand("insertParagraph", false, "")).toBe(true);
+    expect([area.value, area.selectionStart]).toEqual(["a\nb", 2]);
     const input = caret(new FakeTextControl("INPUT", "ab"), 1);
-    const { engine, base } = engineFor(input);
-    const baseExec = vi.spyOn(base, "execCommand");
-    expect(engine.execCommand("insertParagraph", false, "")).toBe(false);
+    const rich = engineFor(input);
+    const spy = vi.spyOn(rich.base, "execCommand");
+    expect(rich.engine.execCommand("insertParagraph", false, "")).toBe(false);
+    expect(rich.engine.execCommand("bold", false, "")).toBe(false);
     expect(input.value).toBe("ab");
-    expect(baseExec).not.toHaveBeenCalled();
+    expect(spy).not.toHaveBeenCalled();
   });
 
-  it("refuses rich-text commands while a text control is focused", () => {
-    const input = caret(new FakeTextControl("INPUT", "abc"), 1);
-    const { engine, base } = engineFor(input);
-    const baseExec = vi.spyOn(base, "execCommand");
-    expect(engine.execCommand("bold", false, "")).toBe(false);
-    expect(input.value).toBe("abc");
-    expect(baseExec).not.toHaveBeenCalled();
-  });
-
-  it("delegates commands it does not route, keeping the caller's casing", () => {
+  it("delegates unrouted commands and non-text inputs keeping casing", () => {
     const input = caret(new FakeTextControl("INPUT", "abc"), 1);
     const { engine, base } = engineFor(input, { execCommand: () => true });
-    const baseExec = vi.spyOn(base, "execCommand");
+    const spy = vi.spyOn(base, "execCommand");
     expect(engine.execCommand("copy", false, "")).toBe(true);
-    expect(baseExec).toHaveBeenCalledWith("copy", false, "");
-  });
-
-  it("ignores a non-text input and delegates", () => {
+    expect(spy).toHaveBeenCalledWith("copy", false, "");
     const checkbox = new FakeTextControl("INPUT", "");
     checkbox.type = "checkbox";
-    const { engine, base } = engineFor(checkbox, { execCommand: () => true });
-    const baseExec = vi.spyOn(base, "execCommand");
-    expect(engine.execCommand("insertText", false, "x")).toBe(true);
-    expect(checkbox.value).toBe("");
-    expect(baseExec).toHaveBeenCalledOnce();
-  });
-});
-
-describe("text-control queryCommandEnabled", () => {
-  it("enables plain-text commands on a text control", () => {
-    const { engine } = engineFor(new FakeTextControl("INPUT", ""));
-    expect(engine.queryCommandEnabled("insertText")).toBe(true);
-    expect(engine.queryCommandEnabled("delete")).toBe(true);
-    expect(engine.queryCommandEnabled("forwardDelete")).toBe(true);
-    expect(engine.queryCommandEnabled("selectAll")).toBe(true);
+    const other = engineFor(checkbox, { execCommand: () => true });
+    const otherSpy = vi.spyOn(other.base, "execCommand");
+    expect(other.engine.execCommand("insertText", false, "x")).toBe(true);
+    expect(otherSpy).toHaveBeenCalled();
   });
 
-  it("enables paragraph commands on a textarea only", () => {
+  it("routes queryCommandEnabled for controls, rich text and delegation", () => {
     const input = engineFor(new FakeTextControl("INPUT", "")).engine;
+    for (const cmd of ["insertText", "delete", "forwardDelete", "selectAll"])
+      expect(input.queryCommandEnabled(cmd), cmd).toBe(true);
     expect(input.queryCommandEnabled("insertParagraph")).toBe(false);
     expect(input.queryCommandEnabled("insertLineBreak")).toBe(false);
-
-    const textarea = engineFor(new FakeTextControl("TEXTAREA", "")).engine;
-    expect(textarea.queryCommandEnabled("insertParagraph")).toBe(true);
-    expect(textarea.queryCommandEnabled("insertLineBreak")).toBe(true);
-  });
-
-  it("disables rich-text commands and delegates the rest", () => {
+    const area = engineFor(new FakeTextControl("TEXTAREA", "")).engine;
+    expect(area.queryCommandEnabled("insertParagraph")).toBe(true);
+    expect(area.queryCommandEnabled("insertLineBreak")).toBe(true);
     const { engine, base } = engineFor(new FakeTextControl("INPUT", ""), {
-      queryCommandEnabled: (command) => command === "copy",
+      queryCommandEnabled: (cmd) => cmd === "copy",
     });
-    const baseQuery = vi.spyOn(base, "queryCommandEnabled");
+    const spy = vi.spyOn(base, "queryCommandEnabled");
     expect(engine.queryCommandEnabled("bold")).toBe(false);
     expect(engine.queryCommandEnabled("createLink")).toBe(false);
     expect(engine.queryCommandEnabled("copy")).toBe(true);
-    expect(baseQuery).toHaveBeenCalledWith("copy");
+    expect(spy).toHaveBeenCalledWith("copy");
+    expect(
+      engineFor(null, { queryCommandEnabled: () => true }).engine.queryCommandEnabled("insertText"),
+    ).toBe(true);
   });
 
-  it("delegates everything when no text control is focused", () => {
-    const { engine } = engineFor(null, { queryCommandEnabled: () => true });
-    expect(engine.queryCommandEnabled("insertText")).toBe(true);
-  });
-});
-
-describe("plaintext-only editing host", () => {
-  function plaintextHost(mode: string): FakeElement {
-    const host = new FakeElement();
-    host.setAttribute("contenteditable", mode);
-    return host;
-  }
-
-  it("refuses rich-text formatting from the selection's host", () => {
-    const host = plaintextHost("plaintext-only");
-    const base = fakeEngine({ execCommand: () => true });
-    const baseExec = vi.spyOn(base, "execCommand");
-    const engine = createCompatEditingEngine(
-      { activeElement: null },
-      () => ({ rangeCount: 0, anchorNode: host }),
-      base,
-    );
-    expect(engine.execCommand("bold", false, "")).toBe(false);
-    expect(engine.queryCommandEnabled("italic")).toBe(false);
-    expect(baseExec).not.toHaveBeenCalled();
-  });
-
-  it("still delegates plain-text commands to the engine", () => {
-    const host = plaintextHost("plaintext-only");
-    const base = fakeEngine({ execCommand: () => true, queryCommandEnabled: () => true });
-    const baseExec = vi.spyOn(base, "execCommand");
-    const engine = createCompatEditingEngine(
-      { activeElement: null },
-      () => ({ rangeCount: 0, anchorNode: host }),
-      base,
-    );
-    expect(engine.execCommand("insertText", false, "abc")).toBe(true);
-    expect(baseExec).toHaveBeenCalledWith("insertText", false, "abc");
-  });
-
-  it("uses the range's start container when the anchor is unset", () => {
-    const host = plaintextHost("plaintext-only");
-    const text = { parentElement: host };
-    const base = fakeEngine({ execCommand: () => true });
-    const engine = createCompatEditingEngine(
-      { activeElement: null },
-      () => ({
+  it("refuses rich text in a plaintext-only host and delegates plain text", () => {
+    const plain = new FakeElement();
+    plain.setAttribute("contenteditable", "plaintext-only");
+    const make = (selection: unknown, overrides: Partial<EditingEngine> = {}) => {
+      const base = fakeEngine({
+        execCommand: () => true,
+        queryCommandEnabled: () => true,
+        ...overrides,
+      });
+      return {
+        engine: createCompatEditingEngine({ activeElement: null }, () => selection, base),
+        base,
+      };
+    };
+    const host = make({ rangeCount: 0, anchorNode: plain });
+    const spy = vi.spyOn(host.base, "execCommand");
+    expect(host.engine.execCommand("bold", false, "")).toBe(false);
+    expect(host.engine.queryCommandEnabled("italic")).toBe(false);
+    expect(host.engine.execCommand("insertText", false, "abc")).toBe(true);
+    expect(spy).toHaveBeenCalledWith("insertText", false, "abc");
+    const text = { parentElement: plain };
+    expect(
+      make({
         rangeCount: 1,
         anchorNode: null,
         getRangeAt: () => ({ startContainer: text }),
-      }),
-      base,
-    );
-    expect(engine.execCommand("bold", false, "")).toBe(false);
-  });
-
-  it("allows formatting in a normal editing host", () => {
-    const host = plaintextHost("true");
-    const base = fakeEngine({ execCommand: () => true });
-    const baseExec = vi.spyOn(base, "execCommand");
-    const engine = createCompatEditingEngine(
-      { activeElement: null },
-      () => ({ rangeCount: 0, anchorNode: host }),
-      base,
-    );
-    expect(engine.execCommand("bold", false, "")).toBe(true);
-    expect(baseExec).toHaveBeenCalledWith("bold", false, "");
+      }).engine.execCommand("bold", false, ""),
+    ).toBe(false);
+    const normal = new FakeElement();
+    normal.setAttribute("contenteditable", "true");
+    const allowed = make({ rangeCount: 0, anchorNode: normal });
+    const allowedSpy = vi.spyOn(allowed.base, "execCommand");
+    expect(allowed.engine.execCommand("bold", false, "")).toBe(true);
+    expect(allowedSpy).toHaveBeenCalledWith("bold", false, "");
   });
 });

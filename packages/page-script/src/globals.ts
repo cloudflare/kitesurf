@@ -4,6 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
+import * as domShim from "./dom-shim.js";
 import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
@@ -23,13 +24,9 @@ import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-b
 import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
-import { installBroadcastChannel, installMessageChannel } from "./message-channel.ts";
+import { installMessageChannel } from "./message-channel.ts";
 import { installXhr } from "./xhr-idl.ts";
-import {
-  installLazyAbortController,
-  installSharedWorkerInterface,
-  patchAbortSignalInterface,
-} from "./abort-idl.ts";
+import { installLazyAbortController, patchAbortSignalInterface } from "./abort-idl.ts";
 import { createBrowserEnvIdl } from "./browser-env-idl.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
@@ -51,11 +48,13 @@ import {
 } from "./inserted-scripts.ts";
 import { installFileApiCompat } from "./file-api-compat.ts";
 import { installStreamsCompat } from "./streams-compat.ts";
+import { installStructuredCloneCompat } from "./structured-clone-compat.ts";
 import { installWebMessagingCompat } from "./webmessaging-compat.ts";
 import { installWebCryptoCompat } from "./webcrypto-compat.ts";
 import { installClipboardCompat, type ClipboardCompatEnv } from "./clipboard-compat.ts";
 import { installPermissionsCompat } from "./permissions-compat.ts";
 import { installWebLocks } from "./web-locks.ts";
+import { installCookieStore } from "./cookie-store.ts";
 import { installNavigatorCompat } from "./navigator-compat.ts";
 import { installWindowCompat } from "./window-compat.ts";
 import { installSecurityCompat } from "./security-compat.ts";
@@ -75,10 +74,133 @@ import {
   recordResourceTiming,
   type ResourceTimingSeed,
 } from "./performance.ts";
-import { installUrlPatternShim } from "./urlpattern-shim.ts";
 import { resetKeepaliveInflightBytes, setFetchTimingHook } from "./fetch-shim.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+
+// BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
+// ever-new names would grow the registry forever; past this many buckets the constructor
+// prunes the dead ones before adding another.
+const MAX_BROADCAST_CHANNEL_BUCKETS = 64;
+
+// Shared EventTarget-style listener bookkeeping for a global PageScript implements itself
+// (BroadcastChannel) instead of delegating to a native EventTarget that would reject the shim's
+// events.
+type ShimEventListener = ((event: any) => void) | { handleEvent(event: any): void };
+
+interface ShimListenerEntry {
+  type: string;
+  listener: ShimEventListener;
+  capture: boolean;
+  once: boolean;
+}
+
+// WebIDL converts the listener to a callback interface: any non-null object is accepted, and a
+// missing handleEvent only fails when the event is dispatched (callShimListener).
+function isShimEventListener(value: unknown): value is ShimEventListener {
+  return typeof value === "function" || (typeof value === "object" && value !== null);
+}
+
+function listenerCapture(options: unknown): boolean {
+  if (typeof options === "boolean") return options;
+  if (typeof options === "object" && options !== null) {
+    return (options as { capture?: unknown }).capture === true;
+  }
+  return false;
+}
+
+function listenerOnce(options: unknown): boolean {
+  if (typeof options === "object" && options !== null) {
+    return (options as { once?: unknown }).once === true;
+  }
+  return false;
+}
+
+function addShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  if (
+    entries.some(
+      (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+    )
+  )
+    return;
+  entries.push({ type, listener, capture, once: listenerOnce(options) });
+}
+
+function removeShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  const index = entries.findIndex(
+    (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+  );
+  if (index !== -1) entries.splice(index, 1);
+}
+
+function setShimHandler(
+  entries: ShimListenerEntry[],
+  type: string,
+  previous: unknown,
+  next: unknown,
+): void {
+  if (previous) removeShimListener(entries, type, previous, false);
+  if (typeof next === "function") addShimListener(entries, type, next, false);
+}
+
+function callShimListener(entry: ShimListenerEntry, target: object, event: unknown): void {
+  const listener = entry.listener;
+  if (typeof listener === "function") {
+    Reflect.apply(listener, target, [event]);
+    return;
+  }
+  const handler = listener.handleEvent;
+  if (typeof handler !== "function") throw new TypeError("handleEvent is not callable");
+  Reflect.apply(handler, listener, [event]);
+}
+
+function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: any): boolean {
+  try {
+    Object.defineProperty(event, "target", { value: target, configurable: true });
+    Object.defineProperty(event, "currentTarget", { value: target, configurable: true });
+    Object.defineProperty(event, "srcElement", { value: target, configurable: true });
+  } catch {}
+  const type = event && typeof event.type === "string" ? event.type : "";
+  const captureListeners = entries.filter((entry) => entry.type === type && entry.capture);
+  const bubbleListeners = entries.filter((entry) => entry.type === type && !entry.capture);
+  for (const entry of [...captureListeners, ...bubbleListeners]) {
+    if (entry.once) {
+      const index = entries.indexOf(entry);
+      if (index !== -1) entries.splice(index, 1);
+    }
+    try {
+      callShimListener(entry, target, event);
+    } catch (error) {
+      try {
+        console.error(error);
+      } catch {}
+    }
+  }
+  return !(event && event.defaultPrevented);
+}
+
+// WebIDL makes event handler attributes enumerable own accessors of the interface
+// prototype; the host defines them non-enumerable.
+function makeEventHandlersEnumerable(proto: object, names: readonly string[]): void {
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (descriptor) Object.defineProperty(proto, name, { ...descriptor, enumerable: true });
+  }
+}
 
 // The module URLs this navigate baked as JSON records. Module-private: page code can read the
 // set only through the closures below, so it cannot widen the trusted types.
@@ -127,6 +249,14 @@ const nativeEventTargetAdd = nativeEventTargetPrototype?.addEventListener;
 const nativeEventTargetRemove = nativeEventTargetPrototype?.removeEventListener;
 const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const NativeTextDecoder = ksGlobal.TextDecoder;
+
+// Pass the core XML parser into the DOM shim; its bundle must not import the wasm glue.
+const setXmlParser: unknown = Reflect.get(domShim, "setXmlParser");
+if (typeof setXmlParser === "function") {
+  setXmlParser((bytes: Uint8Array, charset: string, baseUrl: string) =>
+    XmlDocument.parse(bytes, charset, baseUrl),
+  );
+}
 
 const shimEventTargetMethods = new WeakMap<
   object,
@@ -901,228 +1031,21 @@ export function installGlobals(
     }
 
     {
-      type StructuredCloneFunction = (value: unknown, options?: unknown) => unknown;
-      type StructuredCloneGlobal = Omit<typeof globalThis, "structuredClone"> & {
-        structuredClone?: StructuredCloneFunction;
-      };
-      const pageGlobal = globalThis as StructuredCloneGlobal;
-      const nativeSC = pageGlobal.structuredClone;
-      if (typeof nativeSC === "function") {
-        const isBridged = (v: object): boolean => {
-          try {
-            return ks_is_bridged(v);
-          } catch {
-            return false;
-          }
-        };
-        const isContainer = (value: object): boolean => {
-          if (Array.isArray(value)) return true;
-          const proto: object | null = Object.getPrototypeOf(value);
-          return (
-            proto === Object.prototype || proto === null || (isBridged(value) && isBridged(proto))
-          );
-        };
-        const containsInGraph = (
-          value: unknown,
-          seen: WeakSet<object>,
-          matches: (obj: Record<string, unknown>) => boolean,
-          budget?: { left: number },
-        ): boolean => {
-          if (value === null || typeof value !== "object") return false;
-          if (budget !== undefined && budget.left-- <= 0) return false;
-          const objectValue = value as Record<string, unknown>;
-          if (seen.has(objectValue)) return false;
-          seen.add(objectValue);
-          if (matches(objectValue)) return true;
-          if (Array.isArray(objectValue)) {
-            for (let i = 0; i < objectValue.length; i++) {
-              if (containsInGraph(objectValue[i], seen, matches, budget)) return true;
-            }
-            return false;
-          }
-          if (objectValue instanceof Map) {
-            for (const [k, v] of objectValue) {
-              if (
-                containsInGraph(k, seen, matches, budget) ||
-                containsInGraph(v, seen, matches, budget)
-              ) {
-                return true;
-              }
-            }
-            return false;
-          }
-          if (objectValue instanceof Set) {
-            for (const v of objectValue) {
-              if (containsInGraph(v, seen, matches, budget)) return true;
-            }
-            return false;
-          }
-          if (!isContainer(objectValue)) return false;
-          for (const key of Object.keys(objectValue)) {
-            if (containsInGraph(objectValue[key], seen, matches, budget)) return true;
-          }
+      const isBridged = (value: object): boolean => {
+        try {
+          return ks_is_bridged(value);
+        } catch {
           return false;
-        };
-        const materialize = (value: unknown, seen: WeakMap<object, unknown>): unknown => {
-          if (value === null || typeof value !== "object") return value;
-          const objectValue = value as Record<string, unknown>;
-          if (seen.has(objectValue)) return seen.get(objectValue);
-          if (Array.isArray(objectValue)) {
-            const out = new Array(objectValue.length) as unknown[] & Record<string, unknown>;
-            seen.set(objectValue, out);
-            for (const key of Object.keys(objectValue)) {
-              out[key] = materialize(objectValue[key], seen);
-            }
-            return out;
-          }
-          const proto: object | null = Object.getPrototypeOf(objectValue);
-          if (
-            proto === Object.prototype ||
-            proto === null ||
-            (isBridged(objectValue) && isBridged(proto))
-          ) {
-            const out: Record<string, unknown> = {};
-            seen.set(objectValue, out);
-            for (const key of Object.keys(objectValue)) {
-              out[key] = materialize(objectValue[key], seen);
-            }
-            return out;
-          }
-          return objectValue;
-        };
-        // DOM nodes are not serializable; throw DataCloneError instead of copying
-        // a real node into a plain object, while still cloning plain objects that
-        // happen to have `nodeType`/`nodeName` properties.
-        // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-        const isDomNodeEntry = (obj: Record<string, unknown>): boolean =>
-          typeof obj.nodeType === "number" && isDomNode(obj);
-        const IMAGE_DATA_TAG = "__ks_image_data_clone__";
-        const isImageDataInstance = (v: unknown): boolean => {
-          const Ctor = ksGlobal.ImageData;
-          return typeof Ctor === "function" && v instanceof (Ctor as any);
-        };
-        const encodeImageData = (value: unknown, memo: WeakMap<object, unknown>): unknown => {
-          if (value === null || typeof value !== "object") return value;
-          if (memo.has(value)) return memo.get(value);
-          if (isImageDataInstance(value)) {
-            const img = value as {
-              data: Uint8ClampedArray;
-              width: number;
-              height: number;
-              colorSpace?: string;
-            };
-            const sentinel = {
-              [IMAGE_DATA_TAG]: true,
-              data: img.data,
-              width: img.width,
-              height: img.height,
-              colorSpace: img.colorSpace ?? "srgb",
-            };
-            memo.set(value, sentinel);
-            return sentinel;
-          }
-          if (Array.isArray(value)) {
-            const out: unknown[] = new Array(value.length);
-            memo.set(value, out);
-            for (let i = 0; i < value.length; i++) out[i] = encodeImageData(value[i], memo);
-            return out;
-          }
-          if (value instanceof Map) {
-            const out = new Map();
-            memo.set(value, out);
-            for (const [k, v] of value) {
-              out.set(encodeImageData(k, memo), encodeImageData(v, memo));
-            }
-            return out;
-          }
-          if (value instanceof Set) {
-            const out = new Set();
-            memo.set(value, out);
-            for (const v of value) out.add(encodeImageData(v, memo));
-            return out;
-          }
-          if (!isContainer(value)) return value;
-          const out: Record<string, unknown> = {};
-          memo.set(value, out);
-          for (const key of Object.keys(value as Record<string, unknown>)) {
-            out[key] = encodeImageData((value as Record<string, unknown>)[key], memo);
-          }
-          return out;
-        };
-        const decodeImageData = (value: unknown, memo: WeakMap<object, unknown>): unknown => {
-          if (value === null || typeof value !== "object") return value;
-          if (memo.has(value)) return memo.get(value);
-          const rec = value as Record<string, unknown>;
-          if (rec[IMAGE_DATA_TAG] === true) {
-            const Ctor = ksGlobal.ImageData as any;
-            const revived =
-              typeof Ctor === "function"
-                ? new Ctor(rec.data, rec.width, rec.height, { colorSpace: rec.colorSpace })
-                : {
-                    data: rec.data,
-                    width: rec.width,
-                    height: rec.height,
-                    colorSpace: rec.colorSpace,
-                  };
-            memo.set(value, revived);
-            return revived;
-          }
-          if (Array.isArray(value)) {
-            memo.set(value, value);
-            for (let i = 0; i < value.length; i++) value[i] = decodeImageData(value[i], memo);
-            return value;
-          }
-          if (value instanceof Map) {
-            memo.set(value, value);
-            const entries = Array.from(value.entries());
-            value.clear();
-            for (const [k, v] of entries) {
-              value.set(decodeImageData(k, memo), decodeImageData(v, memo));
-            }
-            return value;
-          }
-          if (value instanceof Set) {
-            memo.set(value, value);
-            const items = Array.from(value);
-            value.clear();
-            for (const v of items) value.add(decodeImageData(v, memo));
-            return value;
-          }
-          if (!isContainer(value)) return value;
-          memo.set(value, value);
-          for (const key of Object.keys(rec)) {
-            rec[key] = decodeImageData(rec[key], memo);
-          }
-          return value;
-        };
-        // Native structuredClone cannot traverse Boa proxies; materialize bridged containers first.
-        const wrapped: StructuredCloneFunction = function structuredClone(
-          value: unknown,
-          options?: unknown,
-        ): unknown {
-          if (containsInGraph(value, new WeakSet(), isDomNodeEntry, { left: 10_000 })) {
-            throw new DOMException("Node object could not be cloned.", "DataCloneError");
-          }
-          let bridged = false;
-          try {
-            bridged = ks_bridge_ever_minted() && containsInGraph(value, new WeakSet(), isBridged);
-          } catch {
-            bridged = containsInGraph(value, new WeakSet(), isBridged);
-          }
-          const materializedValue = bridged ? materialize(value, new WeakMap()) : value;
-          const hasImageData = containsInGraph(
-            materializedValue,
-            new WeakSet(),
-            isImageDataInstance,
-          );
-          const toClone = hasImageData
-            ? encodeImageData(materializedValue, new WeakMap())
-            : materializedValue;
-          const cloned = options === undefined ? nativeSC(toClone) : nativeSC(toClone, options);
-          return hasImageData ? decodeImageData(cloned, new WeakMap()) : cloned;
-        };
-        pageGlobal.structuredClone = wrapped;
-      }
+        }
+      };
+      const bridgeEverMinted = (): boolean => {
+        try {
+          return ks_bridge_ever_minted();
+        } catch {
+          return true;
+        }
+      };
+      installStructuredCloneCompat(globalThis, { isDomNode, isBridged, bridgeEverMinted });
     }
 
     // jsg's decode rejects a boa typed array, which reaches V8 as our proxy;
@@ -1416,27 +1339,177 @@ export function installGlobals(
       }
     }
 
+    const ExistingBroadcastChannel: unknown = globalThis.BroadcastChannel;
     if (
-      typeof globalThis.BroadcastChannel !== "function" ||
-      !(globalThis.BroadcastChannel.prototype as any)?.postMessage
+      typeof ExistingBroadcastChannel !== "function" ||
+      !Reflect.get(ExistingBroadcastChannel.prototype, "postMessage")
     ) {
       const EventTargetConstructor =
         (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget;
       if (typeof EventTargetConstructor === "function") {
-        installBroadcastChannel(ksGlobal, {
-          EventTarget: EventTargetConstructor,
-          getOrigin: () => ({
-            origin: state.documentOrigin,
-            opaqueOriginId: state.opaqueOriginId,
-          }),
-          getMessageEventCtor: () => ksEventCtors.MessageEvent,
-          getDOMExceptionCtor: () => ksGlobal.DOMException,
-          structuredClone: (value: unknown, options?: StructuredSerializeOptions) =>
+        // Every channel in this realm that shares an origin and name receives a posted message.
+        // Opaque origins are keyed by their per-document id so sandboxed documents never hear
+        // each other. Peers are held weakly and pruned on register/post so a channel the page
+        // drops without closing does not keep its realm graph alive.
+        const peersByOriginAndName = new Map<string, Set<WeakRef<BroadcastChannel>>>();
+        const livePeers = (registryKey: string): Set<WeakRef<BroadcastChannel>> | undefined => {
+          const peers = peersByOriginAndName.get(registryKey);
+          if (!peers) return undefined;
+          for (const peerRef of peers) {
+            if (peerRef.deref() === undefined) peers.delete(peerRef);
+          }
+          if (peers.size === 0) {
+            peersByOriginAndName.delete(registryKey);
+            return undefined;
+          }
+          return peers;
+        };
+        const cloneForBroadcast = (value: unknown): unknown => {
+          const clone =
             typeof ksGlobal.structuredClone === "function"
-              ? ksGlobal.structuredClone(value, options)
-              : globalThis.structuredClone(value, options),
-          queueTask: queuePortTask,
-        });
+              ? ksGlobal.structuredClone
+              : typeof globalThis.structuredClone === "function"
+                ? globalThis.structuredClone
+                : null;
+          return clone ? clone(value) : value;
+        };
+        class BroadcastChannel extends EventTargetConstructor {
+          private _name: string;
+          private _origin: string;
+          private _registryKey: string;
+          private _closed = false;
+          private _listeners: ShimListenerEntry[] = [];
+          private _onmessage: ((event: any) => void) | null = null;
+          private _onmessageerror: ((event: any) => void) | null = null;
+          __ksOwnerIframe?: { isConnected?: boolean };
+          constructor(name: string) {
+            super();
+            if (arguments.length === 0) {
+              throw new TypeError(
+                "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
+              );
+            }
+            this._name = String(name);
+            this._origin = state.documentOrigin === "" ? "null" : state.documentOrigin;
+            // Same origin and same name share a bucket. An opaque document also needs its
+            // per-document id so two sandboxed documents never hear each other.
+            const originKey =
+              this._origin === "null" ? `null:${state.opaqueOriginId}` : this._origin;
+            this._registryKey = `${originKey}\u0000${this._name}`;
+            const registered = livePeers(this._registryKey);
+            const peers = registered ?? new Set<WeakRef<BroadcastChannel>>();
+            if (!registered) {
+              // A page that keeps opening channels under fresh names would otherwise leave one
+              // bucket per abandoned (origin, name) forever. Past the cap, prune every bucket
+              // before adding another so the map stays bounded by live peers, not by history.
+              if (peersByOriginAndName.size > MAX_BROADCAST_CHANNEL_BUCKETS) {
+                for (const key of [...peersByOriginAndName.keys()]) livePeers(key);
+              }
+              peersByOriginAndName.set(this._registryKey, peers);
+            }
+            peers.add(new WeakRef(this));
+          }
+          get name(): string {
+            return this._name;
+          }
+          get onmessage(): ((event: any) => void) | null {
+            return this._onmessage;
+          }
+          set onmessage(handler: any) {
+            const next = typeof handler === "function" ? handler : null;
+            setShimHandler(this._listeners, "message", this._onmessage, next);
+            this._onmessage = next;
+          }
+          get onmessageerror(): ((event: any) => void) | null {
+            return this._onmessageerror;
+          }
+          set onmessageerror(handler: any) {
+            const next = typeof handler === "function" ? handler : null;
+            setShimHandler(this._listeners, "messageerror", this._onmessageerror, next);
+            this._onmessageerror = next;
+          }
+          addEventListener(type: string, listener: any, options?: any): void {
+            addShimListener(this._listeners, type, listener, options);
+          }
+          removeEventListener(type: string, listener: any, options?: any): void {
+            removeShimListener(this._listeners, type, listener, options);
+          }
+          dispatchEvent(event: any): boolean {
+            return dispatchShimEvent(this, this._listeners, event);
+          }
+          _receive(origin: string, data: unknown): void {
+            const ownerIframe = this.__ksOwnerIframe;
+            if (ownerIframe && ownerIframe.isConnected === false) return;
+            if (this._closed) return;
+            const MessageEventConstructor: any = ksEventCtors.MessageEvent;
+            if (typeof MessageEventConstructor !== "function") return;
+            let event: any;
+            try {
+              const createTrusted = MessageEventConstructor.__ksCreateTrusted;
+              event =
+                typeof createTrusted === "function"
+                  ? createTrusted("message", {
+                      data: cloneForBroadcast(data),
+                      origin,
+                      ports: [],
+                    })
+                  : new MessageEventConstructor("message", {
+                      data: cloneForBroadcast(data),
+                      origin,
+                      ports: [],
+                    });
+            } catch {
+              return;
+            }
+            try {
+              Object.defineProperty(event, "ports", {
+                value: Object.freeze([]),
+                configurable: true,
+                enumerable: true,
+              });
+            } catch {}
+            this.dispatchEvent(event);
+          }
+          postMessage(message?: unknown): void {
+            if (arguments.length === 0) {
+              throw new TypeError(
+                "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
+              );
+            }
+            const ownerIframe = this.__ksOwnerIframe;
+            if (this._closed) {
+              throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
+            }
+            // Serialize once at post time so an uncloneable value throws DataCloneError
+            // synchronously, then deserialize per receiver inside the queued task.
+            const cloned = cloneForBroadcast(message);
+            if (ownerIframe && ownerIframe.isConnected === false) return;
+            const peers = livePeers(this._registryKey);
+            if (!peers) return;
+            for (const peerRef of [...peers]) {
+              const peer = peerRef.deref();
+              if (!peer || peer === this) continue;
+              queuePortTask(() => {
+                if (peer._closed) return;
+                peer._receive(this._origin, cloned);
+              });
+            }
+          }
+          close(): void {
+            if (this._closed) return;
+            this._closed = true;
+            const peers = peersByOriginAndName.get(this._registryKey);
+            if (!peers) return;
+            for (const peerRef of peers) {
+              if (peerRef.deref() === this) peers.delete(peerRef);
+            }
+            if (peers.size === 0) peersByOriginAndName.delete(this._registryKey);
+          }
+        }
+        makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
+        try {
+          ksGlobal.BroadcastChannel = BroadcastChannel;
+        } catch {}
       }
     }
 
@@ -1754,7 +1827,6 @@ export function installGlobals(
       ksGlobal.EventTarget = built.EventTarget;
     }
     patchAbortSignalInterface(ksGlobal, ksGlobal.EventTarget);
-    installSharedWorkerInterface(ksGlobal, ksGlobal.EventTarget);
     for (const constructorName of [
       "ToggleEvent",
       "CommandEvent",
@@ -1786,10 +1858,8 @@ export function installGlobals(
       "NavigationPrecommitController",
       "MediaError",
       "TimeRanges",
-      "AudioTrack",
-      "AudioTrackList",
-      "VideoTrack",
-      "VideoTrackList",
+      // AudioTrack/AudioTrackList/VideoTrack/VideoTrackList are stubs: the shim builds no
+      // track objects, so they are installed from the stub list instead.
       "MediaQueryList",
       "MediaQueryListEvent",
       "CSSRuleList",
@@ -1801,9 +1871,7 @@ export function installGlobals(
       "Sanitizer",
       "NodeRange",
       "CaretPosition",
-      "NotRestoredReasonDetails",
-      "NotRestoredReasons",
-      "VisibilityStateEntry",
+      "ViewTransition",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -1948,19 +2016,10 @@ export function installGlobals(
       setFetchTimingHook((sample) => recordResourceTiming(sample));
       resetKeepaliveInflightBytes();
       try {
-        installUrlPatternShim(ksGlobal);
-      } catch {}
-      try {
         if (typeof built.installTextEncodingShims === "function") {
           built.installTextEncodingShims(ksGlobal);
         }
       } catch {}
-      const PerfEntry = ksGlobalByKey.PerformanceEntry;
-      const VisEntry = ksGlobalByKey.VisibilityStateEntry;
-      if (typeof PerfEntry === "function" && typeof VisEntry === "function") {
-        Object.setPrototypeOf(VisEntry.prototype, PerfEntry.prototype);
-        Object.setPrototypeOf(VisEntry, PerfEntry);
-      }
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
     if (typeof globalThis.MutationObserver !== "function") {
@@ -4384,14 +4443,8 @@ export function installGlobals(
       global: ksGlobalByKey,
       navigator: idlNavigator,
       navigatorProto: navProto,
-      realm: "window",
       EventTarget: compatEventTarget,
-      Event: compatEvent,
-      DOMException: compatDomException,
       isSecureContext: isSecurePageContext,
-      getOrigin: compatOrigin,
-      getBaseUrl: compatBaseUrl,
-      queueTask: queuePortTask,
     });
     const clipboardHandle = installClipboardCompat({
       global: ksGlobalByKey,
@@ -4420,61 +4473,50 @@ export function installGlobals(
       isSecureContext: isSecurePageContext,
       getOrigin: compatOrigin,
     });
+    installCookieStore({
+      global: ksGlobalByKey,
+      window: win,
+      EventTarget: compatEventTarget,
+      Event: compatEvent,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      isOpaqueOrigin: () => state.documentOrigin === "",
+      getCurrentUrl: compatBaseUrl,
+      readCookie: built.readDocumentCookie,
+      writeCookie: built.writeDocumentCookie,
+      setCookieWriteObserver: built.setCookieWriteObserver,
+    });
     const navigatorCompatHandle = installNavigatorCompat({
       global: ksGlobalByKey,
       navigator: idlNavigator,
       navigatorProto: navProto,
       realm: "window",
       EventTarget: compatEventTarget,
-      DOMException: compatDomException,
       isSecureContext: isSecurePageContext,
-      getOrigin: compatOrigin,
       getBaseUrl: compatBaseUrl,
       fetch: (url, init) => ksGlobal.fetch(url, init as RequestInit),
       queueTask: queuePortTask,
-      queryPersistentStoragePermission: () =>
-        permissionsHandle.getPermissionState("persistent-storage"),
     });
     compatSendBeacon = navigatorCompatHandle.sendBeacon;
     installWindowCompat({
       global: ksGlobalByKey,
       window: win,
-      EventTarget: compatEventTarget,
       Event: compatEvent,
       ErrorEvent: (built.ErrorEvent ?? ksGlobal.ErrorEvent) as
         | (new (type: string, init?: Record<string, unknown>) => object)
         | undefined,
-      DOMException: compatDomException,
-      URL: ksGlobal.URL as
-        | { new (url: string, base?: string): { href: string }; readonly prototype: object }
-        | undefined,
-      isSecureContext: isSecurePageContext,
+      URL: ksGlobal.URL as {
+        new (url: string, base?: string): { href: string };
+        readonly prototype: object;
+      },
       getDocumentUrl: compatBaseUrl,
       getInnerDims: () => ({
         width: Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
         height: Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
       }),
-      getOuterDims: () => ({
-        width: Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
-        height: Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
-      }),
       dispatchTrustedEvent: compatDispatchTrusted,
     });
-    const securityHandle = installSecurityCompat({
-      global: ksGlobalByKey,
-      window: win,
-      document: doc,
-      Event: compatEvent,
-      Report: built.Report as Function | undefined,
-      ReportBody: built.ReportBody as Function | undefined,
-      getDocumentUrl: compatBaseUrl,
-      getReferrer: () => {
-        const referrerVal = doc ? Reflect.get(doc, "referrer") : "";
-        return typeof referrerVal === "string" ? referrerVal : "";
-      },
-      dispatchTrustedEvent: compatDispatchTrusted,
-      exposeTrustedTypes: false,
-    });
+    installSecurityCompat({ global: ksGlobalByKey, window: win, Event: compatEvent });
     state.resetCompatState = () => {
       try {
         webLocksHandle.releaseClient();
@@ -4487,9 +4529,6 @@ export function installGlobals(
       } catch {}
       try {
         navigatorCompatHandle.reset();
-      } catch {}
-      try {
-        securityHandle.reset();
       } catch {}
     };
 
@@ -4511,21 +4550,13 @@ export function installGlobals(
       "ClipboardChangeEvent",
       "Permissions",
       "PermissionStatus",
-      "Notification",
       "LockManager",
       "Lock",
-      "StorageManager",
       "NetworkInformation",
       "Geolocation",
       "GeolocationPosition",
       "GeolocationCoordinates",
       "GeolocationPositionError",
-      "CredentialsContainer",
-      "Credential",
-      "PasswordCredential",
-      "FederatedCredential",
-      "ServiceWorkerContainer",
-      "PaymentRequest",
       "SecurityPolicyViolationEvent",
       "PerformancePaintTiming",
       "LargestContentfulPaint",
@@ -4536,7 +4567,6 @@ export function installGlobals(
       "PerformanceLongTaskTiming",
       "TaskAttributionTiming",
       "PerformanceElementTiming",
-      "VisibilityStateEntry",
       "PerformanceTiming",
       "PerformanceNavigation",
       "VTTCue",
@@ -4772,6 +4802,7 @@ export function installGlobals(
       "Sanitizer",
       "NodeRange",
       "CaretPosition",
+      "ViewTransition",
       "CSSStyleProperties",
       "CSSPageDescriptors",
       "StyleSheetList",

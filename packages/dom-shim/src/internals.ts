@@ -42,7 +42,7 @@ export interface ElementInternalsHostDeps {
   validityStateProto?: object;
 }
 
-function defaultGetRootNode(node: object): object | null {
+function defaultGetRootNode(node: object): object {
   const getRootNode: unknown = Reflect.get(node, "getRootNode");
   if (typeof getRootNode !== "function") return node;
   const root: unknown = Reflect.apply(getRootNode, node, []);
@@ -63,8 +63,7 @@ function defaultIsShadowIncludingDescendant(ancestor: object, candidate: object)
       node = parent;
       continue;
     }
-    const root = defaultGetRootNode(node);
-    node = root === null ? null : defaultGetShadowHost(root);
+    node = defaultGetShadowHost(defaultGetRootNode(node));
   }
   return false;
 }
@@ -77,29 +76,15 @@ const DEFAULT_DEPS: ElementInternalsHostDeps = {
   },
   getRootNode: defaultGetRootNode,
   getShadowHost: defaultGetShadowHost,
-  getShadowRoot(): object | null {
-    return null;
-  },
-  getForm(): object | null {
-    return null;
-  },
-  getLabels(): unknown {
-    return EMPTY_NODE_LIST;
-  },
-  getEmptyNodeList(): unknown {
-    return EMPTY_NODE_LIST;
-  },
-  isBarredFromValidation(): boolean {
-    return false;
-  },
-  setFormValue(): void {},
-  dispatchInvalidEvent(): void {},
+  getShadowRoot: () => null,
+  getForm: () => null,
+  getLabels: () => EMPTY_NODE_LIST,
+  getEmptyNodeList: () => EMPTY_NODE_LIST,
+  isBarredFromValidation: () => false,
+  setFormValue: () => {},
+  dispatchInvalidEvent: () => {},
   isShadowIncludingDescendant: defaultIsShadowIncludingDescendant,
 };
-
-function resolveDeps(deps?: Partial<ElementInternalsHostDeps>): ElementInternalsHostDeps {
-  return deps === undefined ? DEFAULT_DEPS : { ...DEFAULT_DEPS, ...deps };
-}
 
 /**
  * A custom element's states, minted by ElementInternals#states. Backed by a native Set,
@@ -165,26 +150,16 @@ export interface CustomStateSet {
 }
 
 const SINGLE_ELEMENT_ARIA_ATTRIBUTE = "ariaActiveDescendantElement";
-const ELEMENT_LIST_ARIA_ATTRIBUTES = [
-  "ariaControlsElements",
-  "ariaDescribedByElements",
-  "ariaDetailsElements",
-  "ariaErrorMessageElements",
-  "ariaFlowToElements",
-  "ariaLabelledByElements",
-  "ariaOwnsElements",
-] as const;
 
-const REFLECTED_ELEMENT_ATTRIBUTES: ReadonlySet<string> = new Set<string>([
-  SINGLE_ELEMENT_ARIA_ATTRIBUTE,
-  ...ELEMENT_LIST_ARIA_ATTRIBUTES,
-]);
-
-// Derived from the pinned IDL so the reflected string set cannot drift from the model.
-const STRING_ARIA_ATTRIBUTES: readonly string[] = Object.keys(
-  WEBIDL_MODEL.ElementInternals.attributes ?? {},
-).filter(
-  (name) => (name === "role" || name.startsWith("aria")) && !REFLECTED_ELEMENT_ATTRIBUTES.has(name),
+// Derived from the pinned IDL so the reflected sets cannot drift from the model.
+const ARIA_ATTRIBUTE_NAMES = Object.keys(WEBIDL_MODEL.ElementInternals.attributes ?? {}).filter(
+  (name) => name === "role" || name.startsWith("aria"),
+);
+const ELEMENT_LIST_ARIA_ATTRIBUTES = ARIA_ATTRIBUTE_NAMES.filter((name) =>
+  name.endsWith("Elements"),
+);
+const STRING_ARIA_ATTRIBUTES = ARIA_ATTRIBUTE_NAMES.filter(
+  (name) => name !== SINGLE_ELEMENT_ARIA_ATTRIBUTE && !name.endsWith("Elements"),
 );
 
 const VALIDITY_FLAG_NAMES = [
@@ -204,47 +179,17 @@ type ValidityFlagName = (typeof VALIDITY_FLAG_NAMES)[number];
 type ValidityFlags = Record<ValidityFlagName, boolean>;
 
 /** The ValidityState members ElementInternals#validity exposes. */
-export interface InternalsValidityState {
-  readonly valueMissing: boolean;
-  readonly typeMismatch: boolean;
-  readonly patternMismatch: boolean;
-  readonly tooLong: boolean;
-  readonly tooShort: boolean;
-  readonly rangeUnderflow: boolean;
-  readonly rangeOverflow: boolean;
-  readonly stepMismatch: boolean;
-  readonly badInput: boolean;
-  readonly customError: boolean;
+export type InternalsValidityState = Readonly<Record<ValidityFlagName, boolean>> & {
   readonly valid: boolean;
-}
+};
 
 /** The dictionary ElementInternals#setValidity accepts. */
-export interface ValidityStateFlagsInput {
-  readonly valueMissing?: unknown;
-  readonly typeMismatch?: unknown;
-  readonly patternMismatch?: unknown;
-  readonly tooLong?: unknown;
-  readonly tooShort?: unknown;
-  readonly rangeUnderflow?: unknown;
-  readonly rangeOverflow?: unknown;
-  readonly stepMismatch?: unknown;
-  readonly badInput?: unknown;
-  readonly customError?: unknown;
-}
+export type ValidityStateFlagsInput = Readonly<Partial<Record<ValidityFlagName, unknown>>>;
 
 function emptyValidityFlags(): ValidityFlags {
-  return {
-    valueMissing: false,
-    typeMismatch: false,
-    patternMismatch: false,
-    tooLong: false,
-    tooShort: false,
-    rangeUnderflow: false,
-    rangeOverflow: false,
-    stepMismatch: false,
-    badInput: false,
-    customError: false,
-  };
+  const flags = {} as ValidityFlags;
+  for (const name of VALIDITY_FLAG_NAMES) flags[name] = false;
+  return flags;
 }
 
 function hasValidityFlag(flags: Readonly<ValidityFlags>): boolean {
@@ -302,55 +247,31 @@ function isInInternalsScope(
   return false;
 }
 
+function elementListTypeError(detail: string): TypeError {
+  return new TypeError(`Failed to set the element list property on 'ElementInternals': ${detail}`);
+}
+
 function toElementSequence(value: unknown, deps: ElementInternalsHostDeps): object[] {
-  if (!isObject(value)) {
-    throw new TypeError(
-      "Failed to set the element list property on 'ElementInternals': value must be a sequence.",
-    );
-  }
+  if (!isObject(value)) throw elementListTypeError("value must be a sequence.");
   const iterator: unknown = Reflect.get(value, Symbol.iterator);
-  if (typeof iterator !== "function") {
-    throw new TypeError(
-      "Failed to set the element list property on 'ElementInternals': value must be a sequence.",
-    );
-  }
+  if (typeof iterator !== "function") throw elementListTypeError("value must be a sequence.");
   const iterated: unknown = Reflect.apply(iterator, value, []);
-  if (!isObject(iterated)) {
-    throw new TypeError(
-      "Failed to set the element list property on 'ElementInternals': iterator is not an object.",
-    );
-  }
+  if (!isObject(iterated)) throw elementListTypeError("iterator is not an object.");
   const elements: object[] = [];
   for (;;) {
     const next: unknown = Reflect.get(iterated, "next");
-    if (typeof next !== "function") {
-      throw new TypeError(
-        "Failed to set the element list property on 'ElementInternals': iterator has no next().",
-      );
-    }
+    if (typeof next !== "function") throw elementListTypeError("iterator has no next().");
     const step: unknown = Reflect.apply(next, iterated, []);
-    if (!isObject(step)) {
-      throw new TypeError(
-        "Failed to set the element list property on 'ElementInternals': iterator result is not an object.",
-      );
-    }
+    if (!isObject(step)) throw elementListTypeError("iterator result is not an object.");
     if (Reflect.get(step, "done")) return elements;
     const item: unknown = Reflect.get(step, "value");
-    if (!deps.isElement(item)) {
-      throw new TypeError(
-        "Failed to set the element list property on 'ElementInternals': items must be Elements.",
-      );
-    }
+    if (!deps.isElement(item)) throw elementListTypeError("items must be Elements.");
     elements.push(item);
   }
 }
 
 function sameElements(a: ReadonlyArray<object>, b: ReadonlyArray<object>): boolean {
-  if (a.length !== b.length) return false;
-  for (let index = 0; index < a.length; index++) {
-    if (a[index] !== b[index]) return false;
-  }
-  return true;
+  return a.length === b.length && a.every((element, index) => element === b[index]);
 }
 
 interface ElementListCacheEntry {
@@ -375,7 +296,6 @@ export class ElementInternals {
   #elementListCache = new Map<string, ElementListCacheEntry>();
   #flags: ValidityFlags = emptyValidityFlags();
   #validationMessage = "";
-  #anchor: object | null = null;
   #validity: InternalsValidityState;
 
   static {
@@ -491,7 +411,6 @@ export class ElementInternals {
     if (!hasValidityFlag(next)) {
       this.#flags = next;
       this.#validationMessage = "";
-      this.#anchor = null;
       return;
     }
     if (message === undefined || String(message) === "") {
@@ -514,7 +433,6 @@ export class ElementInternals {
     }
     this.#flags = next;
     this.#validationMessage = String(message);
-    this.#anchor = anchor ?? null;
   }
 
   checkValidity(): boolean {
@@ -528,19 +446,15 @@ export class ElementInternals {
   }
 
   #getAriaString(name: string): string | null {
-    const strings = this.#ariaStrings;
-    if (strings === null) return null;
-    const value = strings.get(name);
-    return value === undefined ? null : value;
+    return this.#ariaStrings?.get(name) ?? null;
   }
 
   #setAriaString(name: string, value: unknown): void {
     if (value === null || value === undefined) {
-      if (this.#ariaStrings !== null) this.#ariaStrings.delete(name);
+      this.#ariaStrings?.delete(name);
       return;
     }
-    if (this.#ariaStrings === null) this.#ariaStrings = new Map();
-    this.#ariaStrings.set(name, String(value));
+    (this.#ariaStrings ??= new Map()).set(name, String(value));
   }
 
   #getAriaElementList(name: string): ReadonlyArray<object> | null {
@@ -662,7 +576,11 @@ export function createElementInternals(
   host: object,
   deps?: Partial<ElementInternalsHostDeps>,
 ): ElementInternals {
-  return new ElementInternals(INTERNALS_TOKEN, host, resolveDeps(deps));
+  return new ElementInternals(
+    INTERNALS_TOKEN,
+    host,
+    deps === undefined ? DEFAULT_DEPS : { ...DEFAULT_DEPS, ...deps },
+  );
 }
 
 export function attachElementInternals(

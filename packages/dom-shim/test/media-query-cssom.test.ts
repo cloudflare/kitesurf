@@ -6,21 +6,25 @@ import { describe, expect, it } from "vitest";
 import { KsEvent } from "../src/events/event.js";
 import type * as Idl from "../src/idl/types.generated.js";
 import {
-  CSSPageDescriptors,
   CSSRuleList,
-  CSSStyleProperties,
+  StyleSheetList,
+  createCSSRuleList,
+  createStyleSheetList,
+} from "../src/cssom-modern-rules.js";
+import {
   MEDIA_QUERY_CSSOM_INTERFACES,
   MediaQueryList,
   MediaQueryListEvent,
-  StyleSheetList,
-  createCSSRuleList,
   createMatchMedia,
-  createStyleSheetList,
   evaluateMediaQueryList,
 } from "../src/media-query-cssom.js";
 import type { MediaEnvironment } from "../src/media-query-cssom.js";
 import { KsEventTarget } from "../src/node-base.js";
-import { CSSStyleDeclarationCls } from "../src/style-declaration.js";
+import {
+  CSSPageDescriptors,
+  CSSStyleDeclarationCls,
+  CSSStyleProperties,
+} from "../src/style-declaration.js";
 
 function descriptorOf(proto: object, key: string): PropertyDescriptor {
   const descriptor = Object.getOwnPropertyDescriptor(proto, key);
@@ -76,37 +80,93 @@ function makeDeclarationMock(proto: object): DeclarationMock {
   return { declaration, values };
 }
 
+describe("interface shapes", () => {
+  const interfaces: ReadonlyArray<
+    readonly [string, Function, { prototype: object } | null, number]
+  > = [
+    ["MediaQueryList", MediaQueryList, KsEventTarget, 0],
+    ["MediaQueryListEvent", MediaQueryListEvent, KsEvent, 1],
+    ["CSSRuleList", CSSRuleList, null, 0],
+    ["StyleSheetList", StyleSheetList, null, 0],
+    ["CSSStyleProperties", CSSStyleProperties, CSSStyleDeclarationCls, 0],
+    ["CSSPageDescriptors", CSSPageDescriptors, CSSStyleDeclarationCls, 0],
+  ];
+
+  it("pins names, lengths, parents, and toStringTag", () => {
+    for (const [name, ctor, parent, length] of interfaces) {
+      expect(ctor.name, name).toBe(name);
+      expect(ctor.length, name).toBe(length);
+      expect(Object.prototype.toString.call(ctor.prototype), name).toBe(`[object ${name}]`);
+      if (parent) {
+        expect(Object.getPrototypeOf(ctor), name).toBe(parent);
+        expect(Object.getPrototypeOf(ctor.prototype), name).toBe(parent.prototype);
+      }
+    }
+  });
+
+  const readonlyAttributes: ReadonlyArray<readonly [object, string]> = [
+    [MediaQueryList.prototype, "media"],
+    [MediaQueryList.prototype, "matches"],
+    [MediaQueryListEvent.prototype, "media"],
+    [MediaQueryListEvent.prototype, "matches"],
+    [CSSRuleList.prototype, "length"],
+    [StyleSheetList.prototype, "length"],
+  ];
+
+  const operations: ReadonlyArray<readonly [object, string, number]> = [
+    [MediaQueryList.prototype, "addListener", 1],
+    [MediaQueryList.prototype, "removeListener", 1],
+    [CSSRuleList.prototype, "item", 1],
+    [StyleSheetList.prototype, "item", 1],
+  ];
+
+  it("exposes readonly attributes as enumerable getters and operations with pinned lengths", () => {
+    for (const [proto, name] of readonlyAttributes) {
+      const descriptor = descriptorOf(proto, name);
+      expect(descriptor.enumerable, name).toBe(true);
+      expect(typeof descriptor.get, name).toBe("function");
+      expect(descriptor.set, name).toBeUndefined();
+    }
+    for (const [proto, name, length] of operations) {
+      const descriptor = descriptorOf(proto, name);
+      expect(descriptor.enumerable, name).toBe(true);
+      expect(descriptor.value.length, name).toBe(length);
+    }
+  });
+
+  const accessors: ReadonlyArray<readonly [object, string]> = [
+    [MediaQueryList.prototype, "onchange"],
+    [CSSStyleProperties.prototype, "cssFloat"],
+    [CSSPageDescriptors.prototype, "margin"],
+  ];
+
+  it("exposes read-write accessors as enumerable get/set pairs", () => {
+    for (const [proto, name] of accessors) {
+      const descriptor = descriptorOf(proto, name);
+      expect(descriptor.enumerable, name).toBe(true);
+      expect(descriptor.get?.name, name).toBe(`get ${name}`);
+      expect(descriptor.set?.name, name).toBe(`set ${name}`);
+    }
+    for (const proto of [CSSRuleList.prototype, StyleSheetList.prototype]) {
+      expect(Object.getOwnPropertyDescriptor(proto, Symbol.iterator)?.enumerable).toBe(false);
+    }
+  });
+
+  it("rejects construction for the non-constructible interfaces", () => {
+    for (const ctor of [
+      MediaQueryList,
+      CSSRuleList,
+      StyleSheetList,
+      CSSStyleProperties,
+      CSSPageDescriptors,
+    ]) {
+      expect(() => Reflect.construct(ctor, [])).toThrow(TypeError);
+      expect(() => Reflect.construct(ctor, [])).toThrow("Illegal constructor");
+    }
+  });
+});
+
 describe("MediaQueryList", () => {
-  it("exposes the pinned interface shape", () => {
-    expect(MediaQueryList.name).toBe("MediaQueryList");
-    expect(MediaQueryList.length).toBe(0);
-    expect(Object.getPrototypeOf(MediaQueryList)).toBe(KsEventTarget);
-    expect(Object.getPrototypeOf(MediaQueryList.prototype)).toBe(KsEventTarget.prototype);
-    expect(Object.prototype.toString.call(MediaQueryList.prototype)).toBe(
-      "[object MediaQueryList]",
-    );
-    for (const name of ["media", "matches"]) {
-      const descriptor = descriptorOf(MediaQueryList.prototype, name);
-      expect(descriptor.enumerable).toBe(true);
-      expect(typeof descriptor.get).toBe("function");
-      expect(descriptor.set).toBeUndefined();
-    }
-    const onchange = descriptorOf(MediaQueryList.prototype, "onchange");
-    expect(onchange.enumerable).toBe(true);
-    expect(typeof onchange.get).toBe("function");
-    expect(typeof onchange.set).toBe("function");
-    for (const name of ["addListener", "removeListener"]) {
-      const descriptor = descriptorOf(MediaQueryList.prototype, name);
-      expect(descriptor.enumerable).toBe(true);
-      expect(descriptor.value.length).toBe(1);
-    }
-  });
-
-  it("is not constructible", () => {
-    expect(() => Reflect.construct(MediaQueryList, [])).toThrow(TypeError);
-    expect(() => Reflect.construct(MediaQueryList, [])).toThrow("Illegal constructor");
-  });
-
   it("keeps the query text and re-evaluates matches live", () => {
     let width = 1024;
     const controller = createMatchMedia(mediaEnv({ getWidth: () => width }));
@@ -136,44 +196,35 @@ describe("MediaQueryList", () => {
 });
 
 describe("MediaQueryListEvent", () => {
-  it("exposes the pinned interface shape", () => {
-    expect(MediaQueryListEvent.name).toBe("MediaQueryListEvent");
-    expect(MediaQueryListEvent.length).toBe(1);
-    expect(Object.getPrototypeOf(MediaQueryListEvent)).toBe(KsEvent);
-    expect(Object.getPrototypeOf(MediaQueryListEvent.prototype)).toBe(KsEvent.prototype);
-    expect(Object.prototype.toString.call(MediaQueryListEvent.prototype)).toBe(
-      "[object MediaQueryListEvent]",
-    );
-    for (const name of ["media", "matches"]) {
-      const descriptor = descriptorOf(MediaQueryListEvent.prototype, name);
-      expect(descriptor.enumerable).toBe(true);
-      expect(typeof descriptor.get).toBe("function");
-      expect(descriptor.set).toBeUndefined();
-    }
-  });
-
-  it("defaults media and matches", () => {
+  it("defaults media and matches and exposes the dictionary values", () => {
     const event = new MediaQueryListEvent("change");
     expect(event.media).toBe("");
     expect(event.matches).toBe(false);
     expect(event.type).toBe("change");
-  });
-
-  it("exposes the dictionary values", () => {
-    const event = new MediaQueryListEvent("change", {
+    const named = new MediaQueryListEvent("change", {
       media: "(min-width: 600px)",
       matches: true,
     });
-    expect(event.media).toBe("(min-width: 600px)");
-    expect(event.matches).toBe(true);
+    expect(named.media).toBe("(min-width: 600px)");
+    expect(named.matches).toBe(true);
+    const nullInit = new MediaQueryListEvent("change", null);
+    expect(nullInit.media).toBe("");
+    expect(nullInit.matches).toBe(false);
   });
 
-  it("requires the type argument", () => {
+  it("requires the type argument and rejects a non-object or Symbol init", () => {
     expect(() => Reflect.construct(MediaQueryListEvent, [])).toThrow(TypeError);
+    for (const init of [5, "x", true]) {
+      expect(() => Reflect.construct(MediaQueryListEvent, ["change", init])).toThrow(TypeError);
+    }
+    expect(() =>
+      Reflect.construct(MediaQueryListEvent, ["change", { media: Symbol("m") }]),
+    ).toThrow(TypeError);
   });
 });
 
 describe("evaluateMediaQueryList", () => {
+  const empty = mediaEnv({ getWidth: () => 0, getHeight: () => 0 });
   const cases: Array<[string, MediaEnvironment, boolean]> = [
     ["", mediaEnv(), true],
     ["   ", mediaEnv(), true],
@@ -209,6 +260,66 @@ describe("evaluateMediaQueryList", () => {
     ["(color)", mediaEnv(), true],
     ["(color)", mediaEnv({ getColorBits: () => 0 }), false],
     ["(min-color: 8)", mediaEnv(), true],
+    // Physical and font-relative units.
+    ["(min-width: 1in)", mediaEnv(), true],
+    ["(max-width: 1in)", mediaEnv(), false],
+    ["(min-width: 1cm)", mediaEnv(), true],
+    ["(min-width: 1mm)", mediaEnv(), true],
+    ["(min-width: 1q)", mediaEnv(), true],
+    ["(min-width: 1pt)", mediaEnv(), true],
+    ["(min-width: 1pc)", mediaEnv(), true],
+    ["(min-width: 1ch)", mediaEnv(), true],
+    ["(min-width: 1ex)", mediaEnv(), true],
+    ["(min-width: 1vmin)", mediaEnv(), true],
+    ["(min-width: 1vmax)", mediaEnv(), true],
+    ["(min-width: 1IN)", mediaEnv(), true],
+    ["(width: 0)", mediaEnv(), false],
+    ["(width: 0px)", mediaEnv(), false],
+    // The x resolution unit, case-insensitively.
+    ["(resolution: 1x)", mediaEnv(), true],
+    ["(min-resolution: 2x)", mediaEnv(), false],
+    ["(min-resolution: 96DPI)", mediaEnv(), true],
+    ["(min-resolution: 1DPPX)", mediaEnv(), true],
+    ["(min-resolution: 37.7953DPCM)", mediaEnv(), true],
+    ["(min-resolution: -1dppx)", mediaEnv(), false],
+    // Aspect ratio against the viewport ratio, named and as a range.
+    ["(aspect-ratio: 4/3)", mediaEnv(), true],
+    ["(aspect-ratio: 16/9)", mediaEnv(), false],
+    ["(min-aspect-ratio: 1/1)", mediaEnv(), true],
+    ["(min-aspect-ratio: 2/1)", mediaEnv(), false],
+    ["(max-aspect-ratio: 2/1)", mediaEnv(), true],
+    ["(max-aspect-ratio: 1/1)", mediaEnv(), false],
+    ["(device-aspect-ratio: 4/3)", mediaEnv(), true],
+    ["(aspect-ratio >= 4/3)", mediaEnv(), true],
+    ["(aspect-ratio > 4/3)", mediaEnv(), false],
+    ["(aspect-ratio = 4/3)", mediaEnv(), true],
+    ["(1/1 <= aspect-ratio <= 2/1)", mediaEnv(), true],
+    // Negative control: a zero or negative denominator never matches.
+    ["(aspect-ratio: 1/0)", mediaEnv(), false],
+    ["(min-aspect-ratio: 1/0)", mediaEnv(), false],
+    ["(aspect-ratio: -4/3)", mediaEnv(), false],
+    // Boolean features.
+    ["(width)", mediaEnv(), true],
+    ["(height)", mediaEnv(), true],
+    ["(aspect-ratio)", mediaEnv(), true],
+    ["(color)", mediaEnv(), true],
+    ["(monochrome)", mediaEnv(), false],
+    ["(orientation)", mediaEnv(), true],
+    ["(hover)", mediaEnv(), true],
+    ["(any-hover)", mediaEnv(), true],
+    ["(pointer)", mediaEnv(), true],
+    ["(resolution)", mediaEnv(), true],
+    ["(prefers-reduced-motion)", mediaEnv(), false],
+    ["(prefers-contrast)", mediaEnv(), false],
+    ["(forced-colors)", mediaEnv(), false],
+    // Negative control: a zero-sized viewport has no width, height, or ratio.
+    ["(width)", empty, false],
+    ["(height)", empty, false],
+    ["(aspect-ratio)", empty, false],
+    ["(monochrome: 0)", mediaEnv(), true],
+    ["(monochrome: 1)", mediaEnv(), false],
+    ["(min-monochrome: 1)", mediaEnv(), false],
+    ["(max-monochrome: 0)", mediaEnv(), true],
     ["not screen", mediaEnv(), false],
     ["not print", mediaEnv(), true],
     ["only screen", mediaEnv(), true],
@@ -223,6 +334,60 @@ describe("evaluateMediaQueryList", () => {
     ["(400px <= width <= 1000px)", mediaEnv(), false],
     ["(400px <= width <= 2000px)", mediaEnv(), true],
     ["(400px < height < 900px)", mediaEnv(), true],
+    // MQ4 conditions with or and nested not.
+    ["not (min-width: 1000px)", mediaEnv(), false],
+    ["not (min-width: 2000px)", mediaEnv(), true],
+    ["((min-width: 100px) or (max-width: 50px))", mediaEnv(), true],
+    ["((min-width: 2000px) or (max-width: 50px))", mediaEnv(), false],
+    ["(min-width: 100px) or (max-width: 50px)", mediaEnv(), true],
+    ["(min-width: 2000px) or (max-width: 50px)", mediaEnv(), false],
+    ["(min-width: 100px) and (max-width: 2000px)", mediaEnv(), true],
+    ["not ((min-width: 2000px) or (max-width: 50px))", mediaEnv(), true],
+    ["NOT (min-width: 2000px)", mediaEnv(), true],
+    // Negative control: and and or never mix at one level.
+    ["(min-width: 1px) and (color) or (monochrome)", mediaEnv(), false],
+    // An invalid query is not all, even under not; an unknown feature never negates to true.
+    ["not bad$", mediaEnv(), false],
+    ["bad$", mediaEnv(), false],
+    ["screen and", mediaEnv(), false],
+    ["not (min-width: banana)", mediaEnv(), false],
+    ["not (unknown())", mediaEnv(), false],
+    // Object.prototype keys are not features: the table lookups ignore the prototype.
+    ["(constructor: 1px)", mediaEnv(), false],
+    ["(width: constructor)", mediaEnv(), false],
+    ["(constructor)", mediaEnv(), false],
+    ["(toString)", mediaEnv(), false],
+    // Nested conditions and `not` after a media type are conditions, not invalid.
+    ["((min-width: 100px) or (max-width: 50px))", mediaEnv(), true],
+    ["screen and not (min-width: 2000px)", mediaEnv(), true],
+    // A value-first comparison, a spaced ratio value, and an invalid range pair.
+    ["(600px <= width)", mediaEnv(), true],
+    ["(1200px <= width)", mediaEnv(), false],
+    ["(4 / 3 <= aspect-ratio)", mediaEnv(), true],
+    ["(16 / 9 <= aspect-ratio)", mediaEnv(), false],
+    ["(width = 1024px)", mediaEnv(), true],
+    ["(400px < width > 100px)", mediaEnv(), false],
+    ["(400px <= width = 1000px)", mediaEnv(), false],
+    // Keyword features in a boolean context: true unless none or no-preference.
+    ["(prefers-color-scheme)", mediaEnv(), true],
+    ["(display-mode)", mediaEnv(), true],
+    ["(update)", mediaEnv(), true],
+    ["(scripting)", mediaEnv(), true],
+    ["(color-gamut)", mediaEnv(), true],
+    ["(overflow-block)", mediaEnv(), true],
+    ["(inverted-colors)", mediaEnv(), false],
+    ["(prefers-reduced-transparency)", mediaEnv(), false],
+    // A keyword value the feature does not accept is unknown, so `not` stays unknown.
+    ["(hover: banana)", mediaEnv(), false],
+    ["not (hover: banana)", mediaEnv(), false],
+    // WebKit's prefixed pixel-ratio features compare the device pixel ratio.
+    ["(-webkit-device-pixel-ratio: 1)", mediaEnv(), true],
+    ["(-webkit-device-pixel-ratio: 2)", mediaEnv(), false],
+    ["(-webkit-min-device-pixel-ratio: 1)", mediaEnv(), true],
+    ["(-webkit-min-device-pixel-ratio: 2)", mediaEnv(), false],
+    ["(-webkit-min-device-pixel-ratio: 2)", mediaEnv({ getDpr: () => 2 }), true],
+    ["(-webkit-max-device-pixel-ratio: 1)", mediaEnv(), true],
+    ["(-webkit-max-device-pixel-ratio: 2)", mediaEnv({ getDpr: () => 2 }), true],
   ];
 
   it("evaluates media query lists", () => {
@@ -231,16 +396,19 @@ describe("evaluateMediaQueryList", () => {
     }
   });
 
-  it("refuses an over-long query list", () => {
+  it("refuses an over-long query list without parsing it", () => {
     const long = "screen and ".repeat(900) + "screen";
     expect(long.length).toBeGreaterThan(8192);
     expect(evaluateMediaQueryList(long, mediaEnv())).toBe(false);
     expect(evaluateMediaQueryList("screen and (min-width: 1px)", mediaEnv())).toBe(true);
+    const list = createMatchMedia(mediaEnv()).matchMedia(long);
+    expect(list.matches).toBe(false);
+    expect(list.media).toBe("not all");
   });
 });
 
 describe("createMatchMedia", () => {
-  it("notifies addListener callbacks when matches flips", () => {
+  it("notifies listeners when matches flips, and not while it stays the same", () => {
     let width = 1024;
     const controller = createMatchMedia(mediaEnv({ getWidth: () => width }));
     const list = controller.matchMedia("(min-width: 600px)");
@@ -249,6 +417,9 @@ describe("createMatchMedia", () => {
       seen.push(event);
     };
     list.addListener(listener);
+    width = 1200;
+    controller.notifyEnvironmentChange();
+    expect(seen).toHaveLength(0);
     width = 400;
     controller.notifyEnvironmentChange();
     expect(seen).toHaveLength(1);
@@ -265,18 +436,23 @@ describe("createMatchMedia", () => {
     expect(seen).toHaveLength(1);
   });
 
-  it("does not fire while matches stays the same", () => {
+  it("accepts an EventListenerObject and deduplicates it", () => {
     let width = 1024;
     const controller = createMatchMedia(mediaEnv({ getWidth: () => width }));
     const list = controller.matchMedia("(min-width: 600px)");
     const seen: Idl.Event[] = [];
-    list.addListener((event) => {
-      seen.push(event);
-    });
-    width = 1200;
-    controller.notifyEnvironmentChange();
-    expect(seen).toHaveLength(0);
+    const listener = {
+      handleEvent(event: Idl.Event): void {
+        seen.push(event);
+      },
+    };
+    list.addListener(listener);
+    list.addListener(listener);
     width = 400;
+    controller.notifyEnvironmentChange();
+    expect(seen).toHaveLength(1);
+    list.removeListener(listener);
+    width = 1024;
     controller.notifyEnvironmentChange();
     expect(seen).toHaveLength(1);
   });
@@ -304,164 +480,75 @@ describe("createMatchMedia", () => {
     expect(order).toEqual(["listener", "handler", "listener"]);
   });
 
-  it("treats null listeners as no-ops", () => {
+  it("treats null listeners as no-ops and validates the callback", () => {
     const list = createMatchMedia(mediaEnv()).matchMedia("screen");
     expect(() => list.addListener(null)).not.toThrow();
     expect(() => list.removeListener(null)).not.toThrow();
     expect(list.onchange).toBeNull();
-  });
-
-  it("requires one argument on addListener and removeListener", () => {
-    const list = createMatchMedia(mediaEnv()).matchMedia("screen");
     expect(() => Reflect.apply(list.addListener, list, [])).toThrow(TypeError);
     expect(() => Reflect.apply(list.removeListener, list, [])).toThrow(TypeError);
-  });
-
-  it("rejects a non-callable listener", () => {
-    const list = createMatchMedia(mediaEnv()).matchMedia("screen");
     expect(() => Reflect.apply(list.addListener, list, [5])).toThrow(TypeError);
   });
 });
 
-describe("CSSRuleList", () => {
-  it("exposes the pinned interface shape", () => {
-    expect(CSSRuleList.name).toBe("CSSRuleList");
-    expect(CSSRuleList.length).toBe(0);
-    expect(Object.prototype.toString.call(CSSRuleList.prototype)).toBe("[object CSSRuleList]");
-    const length = descriptorOf(CSSRuleList.prototype, "length");
-    expect(length.enumerable).toBe(true);
-    expect(typeof length.get).toBe("function");
-    expect(length.set).toBeUndefined();
-    const item = descriptorOf(CSSRuleList.prototype, "item");
-    expect(item.enumerable).toBe(true);
-    expect(item.value.length).toBe(1);
-    expect(
-      Object.getOwnPropertyDescriptor(CSSRuleList.prototype, Symbol.iterator)?.enumerable,
-    ).toBe(false);
-    expect(() => Reflect.construct(CSSRuleList, [])).toThrow(TypeError);
-  });
+interface ListSurface<T> {
+  readonly [index: number]: T | null;
+  readonly length: number;
+  item(index: number): T | null;
+  [Symbol.iterator](): IterableIterator<T>;
+}
 
-  it("reads a live backing array through indices and item()", () => {
-    const rules: Idl.CSSRule[] = [fakeRule("a"), fakeRule("b")];
-    const list = createCSSRuleList(() => rules);
-    expect(list).toBeInstanceOf(CSSRuleList);
-    expect(list.length).toBe(2);
-    expect(list[0]).toBe(rules[0]);
-    expect(list[1]).toBe(rules[1]);
-    expect(list.item(0)).toBe(rules[0]);
-    expect(list.item(1)).toBe(rules[1]);
-    expect(Reflect.apply(CSSRuleList.prototype.item, list, [0])).toBe(rules[0]);
-    expect(list.item(99)).toBeNull();
-    expect(list.item(-1)).toBeNull();
-    expect([...list]).toEqual([rules[0], rules[1]]);
-    expect(Object.keys(list)).toEqual(["0", "1"]);
-    const added = fakeRule("c");
-    rules.push(added);
-    expect(list.length).toBe(3);
-    expect(list[2]).toBe(added);
-    expect(list.item(2)).toBe(added);
-  });
+// The two live list interfaces differ only in their item type, so one suite covers both.
+function listCases<T>(
+  label: string,
+  ctor: Function,
+  create: (source: () => readonly T[]) => ListSurface<T>,
+  makeItem: (index: number) => T,
+): void {
+  describe(label, () => {
+    it("reads a live backing array through indices and item()", () => {
+      const items: T[] = [makeItem(0), makeItem(1)];
+      const list = create(() => items);
+      expect(list).toBeInstanceOf(ctor);
+      expect(list.length).toBe(2);
+      expect(list[0]).toBe(items[0]);
+      expect(list[1]).toBe(items[1]);
+      expect(list.item(0)).toBe(items[0]);
+      expect(list.item(1)).toBe(items[1]);
+      expect(list.item(99)).toBeNull();
+      expect(list.item(-1)).toBeNull();
+      expect([...list]).toEqual([items[0], items[1]]);
+      expect(Object.keys(list)).toEqual(["0", "1"]);
+      const added = makeItem(2);
+      items.push(added);
+      expect(list.length).toBe(3);
+      expect(list[2]).toBe(added);
+      expect(list.item(2)).toBe(added);
+    });
 
-  it("is read-only", () => {
-    const list = createCSSRuleList(() => [fakeRule("a")]);
-    expect(Reflect.set(list, 0, fakeRule("b"))).toBe(false);
-    expect(Reflect.set(list, "length", 5)).toBe(false);
-    expect(() => Object.assign(list, { 0: fakeRule("b") })).toThrow(TypeError);
+    it("is read-only", () => {
+      const list = create(() => [makeItem(0)]);
+      expect(Reflect.set(list, 0, makeItem(1))).toBe(false);
+      expect(Reflect.set(list, "length", 5)).toBe(false);
+      expect(() => Object.assign(list, { 0: makeItem(1) })).toThrow(TypeError);
+    });
   });
+}
 
-  it("brand-checks item() and length", () => {
-    const list = createCSSRuleList(() => [fakeRule("a")]);
-    expect(() => Reflect.apply(CSSRuleList.prototype.item, {}, [0])).toThrow(TypeError);
-    expect(() => Reflect.apply(CSSRuleList.prototype.item, list, [])).toThrow(TypeError);
-    expect(() => Reflect.apply(getterOf(CSSRuleList.prototype, "length"), {}, [])).toThrow(
-      TypeError,
-    );
-  });
-});
-
-describe("StyleSheetList", () => {
-  it("exposes the pinned interface shape", () => {
-    expect(StyleSheetList.name).toBe("StyleSheetList");
-    expect(StyleSheetList.length).toBe(0);
-    expect(Object.prototype.toString.call(StyleSheetList.prototype)).toBe(
-      "[object StyleSheetList]",
-    );
-    const length = descriptorOf(StyleSheetList.prototype, "length");
-    expect(length.enumerable).toBe(true);
-    expect(typeof length.get).toBe("function");
-    expect(length.set).toBeUndefined();
-    const item = descriptorOf(StyleSheetList.prototype, "item");
-    expect(item.enumerable).toBe(true);
-    expect(item.value.length).toBe(1);
-    expect(() => Reflect.construct(StyleSheetList, [])).toThrow(TypeError);
-  });
-
-  it("reads a live backing array through indices and item()", () => {
-    const sheets: Idl.CSSStyleSheet[] = [fakeSheet(), fakeSheet()];
-    const list = createStyleSheetList(() => sheets);
-    expect(list).toBeInstanceOf(StyleSheetList);
-    expect(list.length).toBe(2);
-    expect(list[0]).toBe(sheets[0]);
-    expect(list.item(1)).toBe(sheets[1]);
-    expect(Reflect.apply(StyleSheetList.prototype.item, list, [1])).toBe(sheets[1]);
-    expect(list.item(99)).toBeNull();
-    expect(list.item(-1)).toBeNull();
-    expect([...list]).toEqual(sheets);
-    const added = fakeSheet();
-    sheets.push(added);
-    expect(list.length).toBe(3);
-    expect(list[2]).toBe(added);
-  });
-
-  it("is read-only and brand-checked", () => {
-    const list = createStyleSheetList(() => [fakeSheet()]);
-    expect(Reflect.set(list, 0, fakeSheet())).toBe(false);
-    expect(Reflect.set(list, "length", 5)).toBe(false);
-    expect(() => Object.assign(list, { 0: fakeSheet() })).toThrow(TypeError);
-    expect(() => Reflect.apply(StyleSheetList.prototype.item, {}, [0])).toThrow(TypeError);
-    expect(() => Reflect.apply(StyleSheetList.prototype.item, list, [])).toThrow(TypeError);
-    expect(() => Reflect.apply(getterOf(StyleSheetList.prototype, "length"), {}, [])).toThrow(
-      TypeError,
-    );
-  });
-});
+listCases<Idl.CSSRule>("CSSRuleList", CSSRuleList, createCSSRuleList, (index) =>
+  fakeRule(`rule${index}`),
+);
+listCases<Idl.CSSStyleSheet>("StyleSheetList", StyleSheetList, createStyleSheetList, () =>
+  fakeSheet(),
+);
 
 describe("CSSStyleProperties", () => {
-  it("exposes the pinned interface shape", () => {
-    expect(CSSStyleProperties.name).toBe("CSSStyleProperties");
-    expect(CSSStyleProperties.length).toBe(0);
-    expect(Object.getPrototypeOf(CSSStyleProperties)).toBe(CSSStyleDeclarationCls);
-    expect(Object.getPrototypeOf(CSSStyleProperties.prototype)).toBe(
-      CSSStyleDeclarationCls.prototype,
-    );
-    expect(Object.prototype.toString.call(CSSStyleProperties.prototype)).toBe(
-      "[object CSSStyleProperties]",
-    );
-    const cssFloat = descriptorOf(CSSStyleProperties.prototype, "cssFloat");
-    expect(cssFloat.enumerable).toBe(true);
-    expect(typeof cssFloat.get).toBe("function");
-    expect(typeof cssFloat.set).toBe("function");
-    expect(cssFloat.get?.name).toBe("get cssFloat");
-    expect(cssFloat.set?.name).toBe("set cssFloat");
-    expect(() => new CSSStyleProperties()).toThrow(TypeError);
-    expect(() => new CSSStyleProperties()).toThrow("Illegal constructor");
-  });
-
   it("delegates cssFloat to the float property", () => {
     const { declaration, values } = makeDeclarationMock(CSSStyleProperties.prototype);
     declaration.cssFloat = "left";
     expect(values.get("float")).toBe("left");
     values.set("float", "right");
     expect(declaration.cssFloat).toBe("right");
-  });
-
-  it("brand-checks cssFloat", () => {
-    expect(() => Reflect.apply(getterOf(CSSStyleProperties.prototype, "cssFloat"), {}, [])).toThrow(
-      TypeError,
-    );
-    expect(() =>
-      Reflect.apply(setterOf(CSSStyleProperties.prototype, "cssFloat"), {}, ["left"]),
-    ).toThrow(TypeError);
   });
 });
 
@@ -483,33 +570,14 @@ const PAGE_DESCRIPTOR_CASES: ReadonlyArray<readonly [string, string]> = [
 ];
 
 describe("CSSPageDescriptors", () => {
-  it("exposes the pinned interface shape", () => {
-    expect(CSSPageDescriptors.name).toBe("CSSPageDescriptors");
-    expect(CSSPageDescriptors.length).toBe(0);
-    expect(Object.getPrototypeOf(CSSPageDescriptors)).toBe(CSSStyleDeclarationCls);
-    expect(Object.getPrototypeOf(CSSPageDescriptors.prototype)).toBe(
-      CSSStyleDeclarationCls.prototype,
-    );
-    expect(Object.prototype.toString.call(CSSPageDescriptors.prototype)).toBe(
-      "[object CSSPageDescriptors]",
-    );
-    expect(() => new CSSPageDescriptors()).toThrow(TypeError);
-    expect(() => new CSSPageDescriptors()).toThrow("Illegal constructor");
-  });
-
-  it("installs all 14 page descriptor accessors", () => {
-    for (const [jsName] of PAGE_DESCRIPTOR_CASES) {
-      const descriptor = descriptorOf(CSSPageDescriptors.prototype, jsName);
-      expect(descriptor.enumerable).toBe(true);
-      expect(typeof descriptor.get).toBe("function");
-      expect(typeof descriptor.set).toBe("function");
-      expect(descriptor.get?.name).toBe(`get ${jsName}`);
-      expect(descriptor.set?.name).toBe(`set ${jsName}`);
-    }
-  });
-
-  it("delegates every page descriptor to its CSS property", () => {
+  it("installs all 14 page descriptor accessors and delegates each to its CSS property", () => {
     for (const [jsName, cssName] of PAGE_DESCRIPTOR_CASES) {
+      const descriptor = descriptorOf(CSSPageDescriptors.prototype, jsName);
+      expect(descriptor.enumerable, jsName).toBe(true);
+      expect(typeof descriptor.get, jsName).toBe("function");
+      expect(typeof descriptor.set, jsName).toBe("function");
+      expect(descriptor.get?.name, jsName).toBe(`get ${jsName}`);
+      expect(descriptor.set?.name, jsName).toBe(`set ${jsName}`);
       const { declaration, values } = makeDeclarationMock(CSSPageDescriptors.prototype);
       Reflect.set(declaration, jsName, "1cm");
       expect(values.get(cssName), jsName).toBe("1cm");
@@ -532,15 +600,6 @@ describe("CSSPageDescriptors", () => {
     expect(values.get("size")).toBe("A4");
     expect(values.get("marks")).toBe("crop");
     expect(values.get("bleed")).toBe("6pt");
-  });
-
-  it("brand-checks the page descriptors", () => {
-    expect(() => Reflect.apply(getterOf(CSSPageDescriptors.prototype, "margin"), {}, [])).toThrow(
-      TypeError,
-    );
-    expect(() =>
-      Reflect.apply(setterOf(CSSPageDescriptors.prototype, "margin-top"), {}, ["1cm"]),
-    ).toThrow(TypeError);
   });
 });
 

@@ -12,17 +12,22 @@ import { canvas2dCache, postMutationHooks } from "./registries.js";
 import { DOMRectReadOnly } from "./element/rect.js";
 import { finalizeInterface, idlInterfaceMeta, markBrandWrapped } from "./webidl.js";
 import { ksInternals } from "./internals.js";
-import { errorMessage } from "./util/strings.js";
+import { asciiLowercase, errorMessage } from "./util/strings.js";
 import {
-  isPointInPathOps,
-  isPointInStrokeOps,
-  normalizePutImageDataDirtyRect,
-  parseIsPointInPathArgs,
-  parseIsPointInStrokeArgs,
-  parseRoundRectRadii,
-  resolveImageDataCtorArgs,
-  validateDrawImageArgs,
-} from "./canvas2d-paths-pixels.js";
+  allFinite,
+  domExc,
+  imageDataBytes,
+  isRecord,
+  MAX_IMAGE_DATA_PIXELS,
+  offscreenBackings,
+  unrestrictedDouble,
+  type Float16Pixels,
+} from "./canvas2d-shared.js";
+import { drawCanvasText, spacingUnitToPx, type TextDrawTarget } from "./canvas2d-text.js";
+export { resolveSpacingPx } from "./canvas2d-text.js";
+import { ImageDataImpl, VALID_COLOR_SPACES } from "./canvas2d-image-data.js";
+import { parseMatrix2DInit, parseRoundRectRadii } from "./canvas2d-path-args.js";
+export { ImageDataImpl };
 
 // Origin checks must not read URL intrinsics after page code can replace them.
 const CanvasURL = URL;
@@ -61,11 +66,9 @@ const urlProtocol = bindMethod<(url: URL) => string>(canvasUrlProtocol);
 // Enum membership runs on every setter call, so it must neither allocate nor
 // reach a page-replaceable Array.prototype method.
 const setHas = bindMethod<(set: ReadonlySet<string>, value: string) => boolean>(Set.prototype.has);
-
-// Captured at shim init: page code shares this realm and can replace
-// globalThis.DOMException with a class that drops the name, which would make a
-// taint check throw something its caller does not recognise as a SecurityError.
-const CanvasDOMException = ksGlobal.DOMException;
+const arrayIndexOf = bindMethod<(arr: readonly string[], value: string) => number>(
+  Array.prototype.indexOf,
+);
 
 class PinnedRef<T extends object> {
   private _v: T;
@@ -169,7 +172,8 @@ function bumpPaintNeutral(nodeId?: number): void {
   } catch {}
 }
 
-const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+const INT32_MIN = -2147483648;
+const INT32_MAX = 2147483647;
 
 // A page-supplied iterator can be infinite; the dash list is bounded so the
 // conversion cannot hang or exhaust memory.
@@ -191,7 +195,6 @@ type ImageDataLike = {
 
 // The half-float view of an `rgba-float16` ImageData: one 0..1 component per
 // entry, four per pixel.
-type Float16Pixels = { readonly length: number; [index: number]: number };
 
 type TextMetricsLike = {
   width: number;
@@ -375,6 +378,21 @@ function textMetricsValue(self: unknown): TextMetricsLike {
   return value;
 }
 
+export interface TextMetricsImpl {
+  readonly width: number;
+  readonly actualBoundingBoxLeft: number;
+  readonly actualBoundingBoxRight: number;
+  readonly actualBoundingBoxAscent: number;
+  readonly actualBoundingBoxDescent: number;
+  readonly fontBoundingBoxAscent: number;
+  readonly fontBoundingBoxDescent: number;
+  readonly emHeightAscent: number;
+  readonly emHeightDescent: number;
+  readonly hangingBaseline: number;
+  readonly alphabeticBaseline: number;
+  readonly ideographicBaseline: number;
+}
+
 export class TextMetricsImpl implements Idl.TextMetrics {
   constructor(token?: symbol, metrics?: TextMetricsLike, data?: TextMetricsData) {
     if (token !== TEXT_METRICS_TOKEN || !metrics || !data) {
@@ -382,43 +400,6 @@ export class TextMetricsImpl implements Idl.TextMetrics {
     }
     textMetricsValuesSet(this, metrics);
     textMetricsData.set(this, data);
-  }
-
-  get width(): number {
-    return textMetricsValue(this).width;
-  }
-  get actualBoundingBoxLeft(): number {
-    return textMetricsValue(this).actualBoundingBoxLeft;
-  }
-  get actualBoundingBoxRight(): number {
-    return textMetricsValue(this).actualBoundingBoxRight;
-  }
-  get actualBoundingBoxAscent(): number {
-    return textMetricsValue(this).actualBoundingBoxAscent;
-  }
-  get actualBoundingBoxDescent(): number {
-    return textMetricsValue(this).actualBoundingBoxDescent;
-  }
-  get fontBoundingBoxAscent(): number {
-    return textMetricsValue(this).fontBoundingBoxAscent;
-  }
-  get fontBoundingBoxDescent(): number {
-    return textMetricsValue(this).fontBoundingBoxDescent;
-  }
-  get emHeightAscent(): number {
-    return textMetricsValue(this).emHeightAscent;
-  }
-  get emHeightDescent(): number {
-    return textMetricsValue(this).emHeightDescent;
-  }
-  get hangingBaseline(): number {
-    return textMetricsValue(this).hangingBaseline;
-  }
-  get alphabeticBaseline(): number {
-    return textMetricsValue(this).alphabeticBaseline;
-  }
-  get ideographicBaseline(): number {
-    return textMetricsValue(this).ideographicBaseline;
   }
 
   getTextClusters(
@@ -552,6 +533,30 @@ export class TextMetricsImpl implements Idl.TextMetrics {
 }
 
 Object.defineProperty(TextMetricsImpl, "name", { value: "TextMetrics", configurable: true });
+const TEXT_METRICS_ATTRIBUTES = [
+  "width",
+  "actualBoundingBoxLeft",
+  "actualBoundingBoxRight",
+  "actualBoundingBoxAscent",
+  "actualBoundingBoxDescent",
+  "fontBoundingBoxAscent",
+  "fontBoundingBoxDescent",
+  "emHeightAscent",
+  "emHeightDescent",
+  "hangingBaseline",
+  "alphabeticBaseline",
+  "ideographicBaseline",
+] as const;
+for (const name of TEXT_METRICS_ATTRIBUTES) {
+  const getter = function (this: unknown): number {
+    return textMetricsValue(this)[name];
+  };
+  Object.defineProperty(TextMetricsImpl.prototype, name, {
+    get: getter,
+    enumerable: true,
+    configurable: true,
+  });
+}
 
 function parseEngineClusters(raw: unknown): EngineTextCluster[] {
   if (!Array.isArray(raw)) return [];
@@ -579,20 +584,36 @@ function parseEngineClusters(raw: unknown): EngineTextCluster[] {
   return out;
 }
 
-// WebIDL `unrestricted double` conversion: BigInt and Symbol are TypeErrors
-// rather than the silent 0 that Number(0n) would produce. Non-numeric values
-// become NaN and the caller decides whether that is ignored.
-function unrestrictedDouble(value: unknown): number {
-  if (typeof value === "bigint" || typeof value === "symbol") {
-    throw new TypeError("expected a number");
-  }
-  return Number(value);
-}
-
 // WebIDL numeric conversion keeps the sign of zero, but a canvas state getter
 // must not report `-0` where the spec's default is positive zero.
 function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
+}
+
+// WebIDL `[EnforceRange] long`: non-finite values, BigInt/Symbol, and values
+// outside [-2^31, 2^31 - 1] throw TypeError instead of wrapping.
+function checkedLong(value: unknown, name: string): number {
+  if (typeof value === "bigint" || typeof value === "symbol") {
+    throw new TypeError(`${name} must be a number`);
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new TypeError(`${name} must be finite`);
+  const truncated = Math.trunc(n);
+  if (truncated < INT32_MIN || truncated > INT32_MAX) {
+    throw new TypeError(`${name} is outside the valid [EnforceRange] long range`);
+  }
+  return truncated === 0 ? 0 : truncated;
+}
+
+function getImageDataLong(value: unknown): number {
+  try {
+    return checkedLong(value, "getImageData: arguments");
+  } catch (error) {
+    if (error instanceof TypeError && error.message.includes("outside")) {
+      throw new TypeError("getImageData: arguments out of [EnforceRange] long range");
+    }
+    throw error;
+  }
 }
 
 function isImageDataValue(
@@ -647,129 +668,15 @@ function makeImageData(
   return new ImageDataImpl(bytes, width, height, settings);
 }
 
-// `rgba-float16` data is not a byte array, so it is identified by shape: an
-// indexable object with a length that is not a Uint8ClampedArray.
-function isFloat16Pixels(value: unknown): value is Float16Pixels {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !(value instanceof Uint8ClampedArray) &&
-    typeof Reflect.get(value, "length") === "number"
-  );
-}
-
 function imageDataPixelFormat(settings: unknown): "rgba-unorm8" | "rgba-float16" {
   if (!isRecord(settings)) return "rgba-unorm8";
   return Reflect.get(settings, "pixelFormat") === "rgba-float16" ? "rgba-float16" : "rgba-unorm8";
 }
 
-const VALID_COLOR_SPACES: ReadonlySet<string> = new Set([
-  "srgb",
-  "srgb-linear",
-  "display-p3",
-  "display-p3-linear",
-]);
-
-interface ImageDataState {
-  width: number;
-  height: number;
-  data: Uint8ClampedArray | Float16Pixels;
-  colorSpace: Idl.PredefinedColorSpace;
-  pixelFormat: Idl.ImageDataPixelFormat;
-}
-
-// ImageData has no usable constructor and its attributes are prototype
-// getters, so the pixels live beside the instance. The bound accessors keep a
-// page-replaced WeakMap.prototype.get from observing them.
-const imageDataStates = new WeakMap<object, ImageDataState>();
-const imageDataStatesGet = imageDataStates.get.bind(imageDataStates);
-const imageDataStatesSet = imageDataStates.set.bind(imageDataStates);
-
-function imageDataState(self: unknown): ImageDataState {
-  const state = typeof self === "object" && self !== null ? imageDataStatesGet(self) : undefined;
-  if (!state) throw new TypeError("Illegal invocation");
-  return state;
-}
-
-// Float16Array is not in the ES2022 lib, so the constructor is read from the
-// global the runtime may or may not provide.
-function float16Constructor(): ((length: number) => object) | null {
-  const ctor: unknown = Reflect.get(globalThis, "Float16Array");
-  return typeof ctor === "function" ? (ctor as (length: number) => object) : null;
-}
-
-function isFloat16ArrayInstance(value: unknown): value is Float16Pixels {
-  const ctor = float16Constructor();
-  return ctor !== null && value instanceof ctor;
-}
-
-// Without Float16Array the pixels keep the 0..1 float component range in a
-// Float32Array, which is the same shape every float16 reader accepts.
-function allocateFloat16Pixels(length: number): Float16Pixels {
-  const ctor = float16Constructor();
-  if (ctor) {
-    try {
-      const pixels: unknown = Reflect.construct(ctor, [length]);
-      return pixels as Float16Pixels;
-    } catch {}
-  }
-  return new Float32Array(length);
-}
-
-export class ImageDataImpl implements Idl.ImageData {
-  constructor(_dataOrSw: unknown, _swOrSh: unknown, ..._rest: unknown[]) {
-    // eslint-disable-next-line prefer-rest-params -- overload selection follows arguments.length.
-    imageDataStatesSet(
-      this,
-      resolveImageDataCtorArgs(arguments, {
-        isFloat16Array: isFloat16ArrayInstance,
-        allocateFloat16: allocateFloat16Pixels,
-        maxPixels: MAX_IMAGE_DATA_PIXELS,
-        domExc,
-      }),
-    );
-  }
-
-  get width(): number {
-    return imageDataState(this).width;
-  }
-  get height(): number {
-    return imageDataState(this).height;
-  }
-  get data(): Uint8ClampedArray | Float16Pixels {
-    return imageDataState(this).data;
-  }
-  get colorSpace(): Idl.PredefinedColorSpace {
-    return imageDataState(this).colorSpace;
-  }
-  get pixelFormat(): Idl.ImageDataPixelFormat {
-    return imageDataState(this).pixelFormat;
-  }
-}
-
-Object.defineProperty(ImageDataImpl, "name", { value: "ImageData", configurable: true });
-
 // The half-float representation of an `rgba-float16` ImageData, four 0..1
 // components per pixel.
 function makeFloat16ImageData(width: number, height: number): ImageDataLike {
   return new ImageDataImpl(width, height, { pixelFormat: "rgba-float16" });
-}
-
-// ImageData components as unorm8 bytes. Float16 components are 0..1, and a
-// Uint8ClampedArray assignment clamps and rounds them to the surface range.
-function imageDataBytes(image: {
-  width: number;
-  height: number;
-  data: unknown;
-}): Uint8ClampedArray {
-  const data = image.data;
-  if (data instanceof Uint8ClampedArray) return data;
-  const bytes = new Uint8ClampedArray(image.width * image.height * 4);
-  if (isFloat16Pixels(data)) {
-    const count = Math.min(bytes.length, data.length);
-    for (let i = 0; i < count; i++) bytes[i] = data[i] * 255;
-  }
-  return bytes;
 }
 
 // The canvas spec converts ImageData dimensions to `long` (truncate toward
@@ -780,14 +687,6 @@ function imageDataDimension(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n)) throw new TypeError("ImageData dimensions must be finite");
   return Math.abs(Math.trunc(n));
-}
-
-function domExc(message: string, name: string): Error {
-  try {
-    return new CanvasDOMException(message, name);
-  } catch {
-    return Object.assign(new Error(message), { name });
-  }
 }
 
 function serializeColor(v: unknown): string {
@@ -1008,9 +907,7 @@ const patternSnapshots = new WeakMap<object, object>();
 
 // An OffscreenCanvas draws from a private backing canvas. The registration keeps
 // that id out of the page object: the source resolvers read it from here.
-const offscreenBackings = new WeakMap<object, CanvasHost>();
 const offscreenBackingGet = offscreenBackings.get.bind(offscreenBackings);
-const offscreenBackingSet = offscreenBackings.set.bind(offscreenBackings);
 
 function resolveCanvasSource(value: unknown): unknown {
   return typeof value === "object" && value !== null
@@ -1056,77 +953,13 @@ export class CanvasGradientShim implements Idl.CanvasGradient {
   }
 }
 
-// DOMMatrix2DInit carries both the short and long member names; supplying
-// both with different values is a TypeError, as the dictionary conversion
-// requires.
-const MATRIX2D_ALIASES: ReadonlyArray<readonly [string, string]> = [
-  ["a", "m11"],
-  ["b", "m12"],
-  ["c", "m21"],
-  ["d", "m22"],
-  ["e", "m41"],
-  ["f", "m42"],
-];
-
-// A dictionary member holds the same value when both aliases are supplied, and
-// `NaN` equals itself for that comparison even though `===` says otherwise.
-function sameMatrixComponent(a: number, b: number): boolean {
-  return a === b || (Number.isNaN(a) && Number.isNaN(b));
-}
-
-function validateMatrix2DInit(transform: unknown): void {
-  if (transform === undefined || transform === null) return;
-  // A function is an object for WebIDL dictionary conversion.
-  if (typeof transform !== "object" && typeof transform !== "function") {
-    throw new TypeError("transform must be a DOMMatrix2DInit");
-  }
-  for (let i = 0; i < MATRIX2D_ALIASES.length; i++) {
-    const shortRaw = Reflect.get(transform, MATRIX2D_ALIASES[i][0]);
-    const longRaw = Reflect.get(transform, MATRIX2D_ALIASES[i][1]);
-    const shortVal = shortRaw !== undefined ? unrestrictedDouble(shortRaw) : undefined;
-    const longVal = longRaw !== undefined ? unrestrictedDouble(longRaw) : undefined;
-    if (
-      shortVal !== undefined &&
-      longVal !== undefined &&
-      !sameMatrixComponent(shortVal, longVal)
-    ) {
-      throw new TypeError("conflicting matrix members");
-    }
-  }
-}
-
-// The 2D matrix a DOMMatrix2DInit describes: each short member wins over its
-// long alias, an absent member keeps the identity default.
-function parseMatrix2DInit(transform: unknown): number[] {
-  if (transform === undefined || transform === null) {
-    return [1, 0, 0, 1, 0, 0];
-  }
-  validateMatrix2DInit(transform);
-  const obj = transform as object;
-  const read = (short: string, long: string, dflt: number): number => {
-    const shortRaw = Reflect.get(obj, short);
-    if (shortRaw !== undefined) return unrestrictedDouble(shortRaw);
-    const longRaw = Reflect.get(obj, long);
-    if (longRaw !== undefined) return unrestrictedDouble(longRaw);
-    return dflt;
-  };
-  return [
-    read("a", "m11", 1),
-    read("b", "m12", 0),
-    read("c", "m21", 0),
-    read("d", "m22", 1),
-    read("e", "m41", 0),
-    read("f", "m42", 0),
-  ];
-}
-
 export class CanvasPatternShim implements Idl.CanvasPattern {
   constructor(token: symbol, spec: CanvasPatternSpec) {
     if (token !== CANVAS_STYLE_TOKEN) throw new TypeError("Illegal constructor");
     patternSet(this, spec);
   }
   setTransform(transform?: Idl.DOMMatrix2DInit): void {
-    validateMatrix2DInit(transform);
+    parseMatrix2DInit(transform);
     /* accepted, not applied */
   }
 }
@@ -1325,7 +1158,7 @@ function isValidCanvasFilter(text: string): boolean {
   return count > 0;
 }
 
-const CSS_LENGTH_UNITS: ReadonlySet<string> = new Set([
+const CSS_LENGTH_UNITS = [
   "px",
   "pt",
   "pc",
@@ -1371,7 +1204,10 @@ const CSS_LENGTH_UNITS: ReadonlySet<string> = new Set([
   "cqb",
   "cqmin",
   "cqmax",
-]);
+];
+
+const CSS_LENGTH_PATTERN = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]+)$/;
+const CSS_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 
 // Canonicalizes a CSS length: lowercase units, a normalized number, and a
 // bare zero as 0px. Anything else is not a length the canvas accepts.
@@ -1380,20 +1216,54 @@ function normalizeCssLength(
   allowNegative: boolean,
   allowPercentage: boolean,
 ): string | null {
-  const s = stringToLowerCase(text.trim());
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]+)$/.exec(s);
+  const s = asciiLowercase(text.trim());
+  const m = CSS_LENGTH_PATTERN.exec(s);
   if (!m) {
-    return /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(s) && Number(s) === 0 ? "0px" : null;
+    return CSS_NUMBER_PATTERN.test(s) && Number(s) === 0 ? "0px" : null;
   }
   const unit = m[2];
-  if (unit === "%" ? !allowPercentage : !setHas(CSS_LENGTH_UNITS, unit)) return null;
+  if (unit === "%" ? !allowPercentage : arrayIndexOf(CSS_LENGTH_UNITS, unit) < 0) return null;
   const n = Number(m[1]);
   if (!Number.isFinite(n) || (!allowNegative && n < 0)) return null;
   return n + unit;
 }
 
-function parseCssSpacing(v: unknown, allowPercentage: boolean): string | null {
-  return normalizeCssLength(String(v), true, allowPercentage);
+// Spacing lengths reject percentages; a Symbol is a WebIDL DOMString TypeError.
+function normalizeSpacingLength(value: unknown): string | null {
+  return normalizeCssLength(webidlString(value), true, false);
+}
+
+const FONT_SIZE_KEYWORD_PX: ReadonlyMap<string, number> = new Map([
+  ["xx-small", 9],
+  ["x-small", 10],
+  ["small", 13],
+  ["medium", 16],
+  ["large", 18],
+  ["x-large", 24],
+  ["xx-large", 32],
+  ["xxx-large", 48],
+]);
+
+export function parseFontSizePx(font: string): number {
+  const text = String(font);
+  let pos = 0;
+  for (;;) {
+    const next = nextFontToken(text, pos);
+    if (!next) return 10;
+    const slash = next.token.indexOf("/");
+    const size = asciiLowercase(slash < 0 ? next.token : next.token.slice(0, slash));
+    if (setHas(FONT_SIZE_KEYWORDS, size) || CSS_LENGTH_PATTERN.test(size)) {
+      const keyword = FONT_SIZE_KEYWORD_PX.get(size);
+      if (keyword !== undefined) return keyword;
+      const match = CSS_LENGTH_PATTERN.exec(size);
+      if (!match) return 10;
+      const value = Number(match[1]);
+      if (!Number.isFinite(value)) return 10;
+      const px = spacingUnitToPx(match[2], value, 10, 16);
+      return Number.isFinite(px) && px > 0 ? px : 10;
+    }
+    pos = next.end;
+  }
 }
 
 const FONT_SIZE_KEYWORDS: ReadonlySet<string> = new Set([
@@ -1601,13 +1471,19 @@ function parseFontFamily(text: string): string | null {
   return families.length > 0 ? families.join(", ") : null;
 }
 
+interface ParsedFontShorthand {
+  readonly text: string;
+  readonly fontVariantCaps: string;
+  readonly fontStretch: string;
+}
+
 // Canonicalizes the font shorthand: validates the size and family, normalizes
 // case and whitespace, and drops default style/variant/weight/line-height.
 function parseFontShorthand(
   value: unknown,
   getBasePx: () => number = () => 10,
   getLineHeightPx?: () => number,
-): string | null {
+): ParsedFontShorthand | null {
   const text = String(value).trim();
   if (!text || /[;{}]/.test(text)) return null;
 
@@ -1659,22 +1535,11 @@ function parseFontShorthand(
   if (stretch !== "normal") parts.push(stretch);
   parts.push(size);
   parts.push(family);
-  return parts.join(" ");
+  return { text: parts.join(" "), fontVariantCaps: variant, fontStretch: stretch };
 }
 
 function fillRule(v: unknown): "evenodd" | "nonzero" {
   return v === "evenodd" ? "evenodd" : "nonzero";
-}
-
-// JSON.stringify turns NaN and Infinity into null, and the renderer drops a
-// whole batch that carries a non-finite coordinate. Every path and rectangle
-// argument is converted, then non-finite calls are ignored before any
-// negative-radius check, matching the canvas algorithm.
-function allFinite(values: number[]): boolean {
-  for (let i = 0; i < values.length; i++) {
-    if (!Number.isFinite(values[i])) return false;
-  }
-  return true;
 }
 
 function pathBuilders(emit: (op: CanvasOp) => void) {
@@ -1848,7 +1713,7 @@ if (pathAddPath) {
 
 const CONTEXT_IMPL = Symbol("kitesurfCanvasContextImpl");
 
-type CanvasHost = {
+export type CanvasHost = {
   _id: number;
   width?: number;
   height?: number;
@@ -1856,9 +1721,6 @@ type CanvasHost = {
   __ks2dCtx?: CanvasRenderingContext2DImpl;
 };
 
-// The backing canvas a context draws into. Track 03's OffscreenCanvas registers
-// one so a private backing surface needs no page-visible `_id`.
-export type Canvas2DHost = CanvasHost;
 // setTransform's matrix argument: a DOMMatrix2DInit, or a DOMMatrix with
 // the m11..m42 aliases.
 type MatrixInput = Idl.DOMMatrix2DInit & {
@@ -1870,7 +1732,7 @@ type MatrixInput = Idl.DOMMatrix2DInit & {
   m42?: number;
 };
 
-// installContextForwarders defines the interface members on this prototype.
+// installCanvas2DForwarders defines the interface members on this prototype.
 export interface CanvasRenderingContext2DImpl extends Idl.CanvasRenderingContext2D {
   measureText(text: string): TextMetricsImpl;
   fillTextCluster(cluster: unknown, x: number, y: number, options?: TextClusterOptions): void;
@@ -1911,38 +1773,79 @@ function named<F extends Function>(fn: F, name: string, length: number): F {
   markBrandWrapped(fn);
   return fn;
 }
+export function makeCanvas2DContext<T extends object>(
+  canvas: CanvasHost,
+  attributes: Idl.CanvasRenderingContext2DSettings | undefined,
+  pageCanvas: object,
+  proto: object,
+): T;
 export function makeCanvas2DContext(
   canvas: CanvasHost,
   attributes?: Idl.CanvasRenderingContext2DSettings,
-): CanvasRenderingContext2DImpl {
+): CanvasRenderingContext2DImpl;
+export function makeCanvas2DContext(
+  canvas: CanvasHost,
+  attributes?: Idl.CanvasRenderingContext2DSettings,
+  pageCanvas?: object,
+  proto: object = CanvasRenderingContext2DImpl.prototype,
+): object {
   noteOutlineDemand();
-  // installContextForwarders builds this prototype; the symbol binds per-canvas state.
-  const ctx = Object.create(CanvasRenderingContext2DImpl.prototype) as CanvasRenderingContext2DImpl;
-  Object.defineProperty(ctx, CONTEXT_IMPL, { value: buildContextImpl(canvas, attributes) });
+  // installCanvas2DForwarders builds the prototype; the symbol binds per-canvas state.
+  const ctx = Object.create(proto) as object;
+  Object.defineProperty(ctx, CONTEXT_IMPL, {
+    value: buildContextImpl(canvas, attributes, pageCanvas),
+  });
   return ctx;
 }
 
 // The context's creation-time attributes never change, so they are normalized
 // once and reported by getContextAttributes.
-type NormalizedContextAttributes = Required<
+const VALID_COLOR_TYPES: ReadonlySet<string> = new Set(["unorm8", "float16"]);
+
+export function normalizeContextAttributes(
+  attributes: unknown,
+  interfaceName: string,
+): Required<
   Pick<
     Idl.CanvasRenderingContext2DSettings,
     "alpha" | "colorSpace" | "colorType" | "desynchronized" | "willReadFrequently"
   >
->;
-
-function normalizeContextAttributes(
-  attributes: Idl.CanvasRenderingContext2DSettings | undefined,
-): NormalizedContextAttributes {
+> {
+  if (attributes === undefined || attributes === null) {
+    return {
+      alpha: true,
+      colorSpace: "srgb",
+      colorType: "unorm8",
+      desynchronized: false,
+      willReadFrequently: false,
+    };
+  }
+  if (typeof attributes !== "object") {
+    throw new TypeError(
+      `Failed to execute 'getContext' on '${interfaceName}': The provided value is not a CanvasRenderingContext2DSettings.`,
+    );
+  }
+  const read = <T extends string>(
+    name: string,
+    allowed: ReadonlySet<string>,
+    fallback: T,
+    typeName: string,
+  ): T => {
+    const raw = Reflect.get(attributes, name);
+    if (raw === undefined) return fallback;
+    const text = String(raw);
+    if (allowed.has(text)) return text as T;
+    throw new TypeError(
+      `Failed to execute 'getContext' on '${interfaceName}': The provided value '${text}' is not a valid enum value of type ${typeName}.`,
+    );
+  };
+  const alpha = Reflect.get(attributes, "alpha");
   return {
-    alpha: attributes?.alpha !== undefined ? Boolean(attributes.alpha) : true,
-    colorSpace:
-      attributes?.colorSpace && VALID_COLOR_SPACES.has(attributes.colorSpace)
-        ? attributes.colorSpace
-        : "srgb",
-    colorType: attributes?.colorType === "float16" ? "float16" : "unorm8",
-    desynchronized: Boolean(attributes?.desynchronized),
-    willReadFrequently: Boolean(attributes?.willReadFrequently),
+    alpha: alpha === undefined ? true : Boolean(alpha),
+    colorSpace: read("colorSpace", VALID_COLOR_SPACES, "srgb", "PredefinedColorSpace"),
+    colorType: read("colorType", VALID_COLOR_TYPES, "unorm8", "CanvasColorType"),
+    desynchronized: Boolean(Reflect.get(attributes, "desynchronized")),
+    willReadFrequently: Boolean(Reflect.get(attributes, "willReadFrequently")),
   };
 }
 
@@ -1952,13 +1855,13 @@ function isElementLike(value: unknown): boolean {
   return typeof value === "object" && value !== null && Reflect.get(value, "nodeType") === 1;
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null;
-}
-
-function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingContext2DSettings) {
+function buildContextImpl(
+  canvas: CanvasHost,
+  attributes?: Idl.CanvasRenderingContext2DSettings,
+  pageCanvas?: object,
+) {
   const dbg = { attempts: 0, pushes: 0, opsSent: 0, last: "" };
-  const contextAttributes = normalizeContextAttributes(attributes);
+  const contextAttributes = normalizeContextAttributes(attributes, "HTMLCanvasElement");
   const selfRef = new CtxWeakRef(canvas);
   function isLive(): boolean {
     // Numeric IDs are local to each DomHandle; wrapper identity prevents a stale
@@ -1967,7 +1870,6 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
     return !!entry && entry.deref() === canvas;
   }
   let q: CanvasOp[] = [];
-  let currentPathOps: CanvasOp[] = [];
   let pendingFullPut: { w: number; h: number; data: Uint8ClampedArray } | null = null;
   let putStaging: Uint8ClampedArray | null = null;
   let lastPushTs = 0;
@@ -2161,7 +2063,6 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
 
   function resetAll(): void {
     q = [];
-    currentPathOps = [];
     pendingFullPut = null;
     putStaging = null;
     st = defaultState();
@@ -2599,8 +2500,9 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
     return clean;
   }
 
+  let textTarget: TextDrawTarget;
   const ctx = {
-    canvas,
+    canvas: pageCanvas ?? canvas,
     __ksDbg: dbg,
 
     get fillStyle() {
@@ -2739,29 +2641,20 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       if (typeof value !== "object" && typeof value !== "function") {
         throw new TypeError("Failed to execute 'setLineDash': value is not iterable.");
       }
-      const iterFn: unknown = Reflect.get(value, Symbol.iterator);
-      if (typeof iterFn !== "function") {
+      const iteratorMethod: unknown = Reflect.get(value, Symbol.iterator);
+      if (typeof iteratorMethod !== "function") {
         throw new TypeError("Failed to execute 'setLineDash': value is not iterable.");
       }
-      const iterator: unknown = Reflect.apply(iterFn, value, []);
-      if (typeof iterator !== "object" || iterator === null) {
-        throw new TypeError("Failed to execute 'setLineDash': iterator is not an object.");
-      }
-      const nextFn: unknown = Reflect.get(iterator, "next");
-      if (typeof nextFn !== "function") {
-        throw new TypeError("Failed to execute 'setLineDash': iterator.next is not callable.");
-      }
+      // Reuse the method that was read, because a page can observe a second read.
+      const iterable: Iterable<unknown> = {
+        [Symbol.iterator]: () => Reflect.apply(iteratorMethod, value, []),
+      };
       const arr: number[] = [];
-      while (true) {
-        const step: unknown = Reflect.apply(nextFn, iterator, []);
-        if (typeof step !== "object" || step === null) {
-          throw new TypeError("Failed to execute 'setLineDash': iterator result is not an object.");
-        }
-        if (Reflect.get(step, "done")) break;
+      for (const item of iterable) {
         if (arr.length >= MAX_DASH_SEGMENTS) {
           throw new RangeError("setLineDash: segment count exceeds limit");
         }
-        appendPrivate(arr, normalizeZero(unrestrictedDouble(Reflect.get(step, "value"))));
+        appendPrivate(arr, normalizeZero(unrestrictedDouble(item)));
       }
       for (let i = 0; i < arr.length; i++) {
         if (!Number.isFinite(arr[i]) || arr[i] < 0) return;
@@ -2788,17 +2681,19 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       return st.font;
     },
     set font(v: string) {
-      const text = String(v);
+      const text = webidlString(v);
       // The base size and line-height are read only when the shorthand has a
       // relative size token.
-      const s = parseFontShorthand(
+      const parsed = parseFontShorthand(
         text,
         () => canvasFontSizePx(canvas),
         () => canvasLineHeightPx(canvas),
       );
-      if (s !== null) {
-        st.font = s;
-        enqueue({ o: "font", s });
+      if (parsed !== null) {
+        st.font = parsed.text;
+        st.fontVariantCaps = parsed.fontVariantCaps;
+        st.fontStretch = parsed.fontStretch;
+        enqueue({ o: "font", s: parsed.text });
       }
     },
     get textAlign(): string {
@@ -2850,21 +2745,21 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       return st.letterSpacing;
     },
     set letterSpacing(v: string) {
-      const s = parseCssSpacing(v, false);
+      const s = normalizeSpacingLength(v);
       if (s !== null) st.letterSpacing = s;
     },
     get wordSpacing() {
       return st.wordSpacing;
     },
     set wordSpacing(v: string) {
-      const s = parseCssSpacing(v, false);
+      const s = normalizeSpacingLength(v);
       if (s !== null) st.wordSpacing = s;
     },
     get fontKerning(): string {
       return st.fontKerning;
     },
     set fontKerning(v: Idl.CanvasFontKerning) {
-      const s = String(v);
+      const s = webidlString(v);
       if (setHas(FONT_KERNINGS, s)) {
         st.fontKerning = s;
         enqueue({ o: "fontKerning", s });
@@ -2874,14 +2769,14 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       return st.fontStretch;
     },
     set fontStretch(v: Idl.CanvasFontStretch) {
-      const s = String(v);
+      const s = webidlString(v);
       if (setHas(FONT_STRETCH_VALUES, s)) st.fontStretch = s;
     },
     get fontVariantCaps(): string {
       return st.fontVariantCaps;
     },
     set fontVariantCaps(v: Idl.CanvasFontVariantCaps) {
-      const s = String(v);
+      const s = webidlString(v);
       if (setHas(FONT_VARIANT_CAPS_VALUES, s)) {
         st.fontVariantCaps = s;
       }
@@ -2890,7 +2785,7 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       return st.textRendering;
     },
     set textRendering(v: Idl.CanvasTextRendering) {
-      const s = String(v);
+      const s = webidlString(v);
       if (setHas(TEXT_RENDERINGS, s)) st.textRendering = s;
     },
     get direction(): string {
@@ -3099,13 +2994,9 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
     },
 
     beginPath() {
-      currentPathOps = [];
       enqueue({ o: "beginPath" });
     },
-    ...pathBuilders((op) => {
-      appendPrivate(currentPathOps, op);
-      enqueue(op);
-    }),
+    ...pathBuilders(enqueue),
     fill(pathOrRule?: Idl.Path2D | Idl.CanvasFillRule, rule?: Idl.CanvasFillRule) {
       if (pathOrRule instanceof Path2D) withPath2D(pathOrRule, { o: "fill", s: fillRule(rule) });
       else enqueue({ o: "fill", s: fillRule(pathOrRule) });
@@ -3125,15 +3016,21 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       _maybeRule?: Idl.CanvasFillRule,
     ) {
       // eslint-disable-next-line prefer-rest-params -- overload selection follows arguments.length.
-      const parsed = parseIsPointInPathArgs(arguments, (value) => value instanceof Path2D);
-      if (parsed === null) return false;
-      const path = parsed.path as Idl.Path2D | null;
-      const { x: nx, y: ny, rule } = parsed;
-      const wasmHook: unknown = dom ? Reflect.get(dom, "canvasIsPointInPath") : undefined;
-      if (typeof wasmHook !== "function" || canvas._id < 0) {
-        const targetOps = path ? opsOf(path, "isPointInPath") : currentPathOps;
-        return isPointInPathOps(targetOps, nx, ny, rule, st.transform);
+      const argc = arguments.length;
+      if (argc < 2) throw new TypeError("isPointInPath: 2 arguments required");
+      const first: unknown = _pathOrX;
+      const path = first instanceof Path2D && argc >= 3 ? first : null;
+      if (path ? argc > 4 : argc > 3) {
+        throw new TypeError("isPointInPath: invalid arguments");
       }
+      const ruleValue = path ? _maybeRule : _yOrRule;
+      const ruleText = ruleValue === undefined ? "nonzero" : String(ruleValue);
+      if (ruleText !== "nonzero" && ruleText !== "evenodd") {
+        throw new TypeError(`isPointInPath: '${ruleText}' is not a valid CanvasFillRule`);
+      }
+      const nx = unrestrictedDouble(path ? _xOrY : _pathOrX);
+      const ny = unrestrictedDouble(path ? _yOrRule : _xOrY);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return false;
       if (path) {
         enqueue({ o: "pathPush" });
         const pathOps = opsOf(path, "isPointInPath");
@@ -3141,38 +3038,25 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       }
       flushOps(true);
       try {
-        return !!dom.canvasIsPointInPath(canvas._id, nx, ny, rule === "evenodd");
+        return !!dom.canvasIsPointInPath(canvas._id, nx, ny, ruleText === "evenodd");
       } catch {
-        const targetOps = path ? opsOf(path, "isPointInPath") : currentPathOps;
-        return isPointInPathOps(targetOps, nx, ny, rule, st.transform);
+        return false;
       } finally {
         if (path) enqueue({ o: "pathPop" });
       }
     },
     isPointInStroke(_pathOrX: Idl.Path2D | number, _xOrY?: number, _y?: number) {
       // eslint-disable-next-line prefer-rest-params -- overload selection follows arguments.length.
-      const parsed = parseIsPointInStrokeArgs(arguments, (value) => value instanceof Path2D);
-      if (parsed === null) return false;
-      const path = parsed.path as Idl.Path2D | null;
-      const { x: nx, y: ny } = parsed;
-      const strokeHook: unknown = dom ? Reflect.get(dom, "canvasIsPointInStroke") : undefined;
-      if (typeof strokeHook !== "function" || canvas._id < 0) {
-        const targetOps = path ? opsOf(path, "isPointInStroke") : currentPathOps;
-        return isPointInStrokeOps(
-          targetOps,
-          nx,
-          ny,
-          {
-            lineWidth: st.lineWidth,
-            lineCap: st.lineCap,
-            lineJoin: st.lineJoin,
-            miterLimit: st.miterLimit,
-            lineDash: st.lineDash,
-            lineDashOffset: st.lineDashOffset,
-          },
-          st.transform,
-        );
+      const argc = arguments.length;
+      if (argc < 2) throw new TypeError("isPointInStroke: 2 arguments required");
+      const first: unknown = _pathOrX;
+      const path = first instanceof Path2D && argc >= 3 ? first : null;
+      if (path ? argc > 3 : argc > 2) {
+        throw new TypeError("isPointInStroke: invalid arguments");
       }
+      const nx = unrestrictedDouble(path ? _xOrY : _pathOrX);
+      const ny = unrestrictedDouble(path ? _y : _xOrY);
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return false;
       if (path) {
         enqueue({ o: "pathPush" });
         const pathOps = opsOf(path, "isPointInStroke");
@@ -3180,53 +3064,24 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       }
       flushOps(true);
       try {
-        return !!Reflect.apply(strokeHook, dom, [canvas._id, nx, ny]);
+        const stroke: unknown = Reflect.get(dom, "canvasIsPointInStroke");
+        return typeof stroke === "function"
+          ? !!Reflect.apply(stroke, dom, [canvas._id, nx, ny])
+          : false;
       } catch {
-        const targetOps = path ? opsOf(path, "isPointInStroke") : currentPathOps;
-        return isPointInStrokeOps(
-          targetOps,
-          nx,
-          ny,
-          {
-            lineWidth: st.lineWidth,
-            lineCap: st.lineCap,
-            lineJoin: st.lineJoin,
-            miterLimit: st.miterLimit,
-            lineDash: st.lineDash,
-            lineDashOffset: st.lineDashOffset,
-          },
-          st.transform,
-        );
+        return false;
       } finally {
         if (path) enqueue({ o: "pathPop" });
       }
     },
 
     fillText(text: string, x: number, y: number, maxWidth?: number) {
-      const a = [Number(x), Number(y)];
-      if (!allFinite(a)) return;
-      if (maxWidth !== undefined) {
-        const width = Number(maxWidth);
-        if (!Number.isFinite(width)) return;
-        a.push(width);
-      }
-      noteOutlineDemand();
-      emitDirection();
-      emitLang();
-      enqueue({ o: "fillText", s: String(text), a });
+      // eslint-disable-next-line prefer-rest-params -- arity decides the TypeError.
+      drawCanvasText(textTarget, "fillText", text, x, y, maxWidth, arguments.length);
     },
     strokeText(text: string, x: number, y: number, maxWidth?: number) {
-      const a = [Number(x), Number(y)];
-      if (!allFinite(a)) return;
-      if (maxWidth !== undefined) {
-        const width = Number(maxWidth);
-        if (!Number.isFinite(width)) return;
-        a.push(width);
-      }
-      noteOutlineDemand();
-      emitDirection();
-      emitLang();
-      enqueue({ o: "strokeText", s: String(text), a });
+      // eslint-disable-next-line prefer-rest-params -- arity decides the TypeError.
+      drawCanvasText(textTarget, "strokeText", text, x, y, maxWidth, arguments.length);
     },
     measureText(text: string) {
       let fontsReady = true;
@@ -3535,9 +3390,17 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
           throw domExc("zero-sized canvas", "InvalidStateError");
         }
       }
-      const normalized = validateDrawImageArgs(args);
-      if (normalized === null) return;
-      const a = normalized;
+      const len = args.length;
+      if (len < 2 || len === 3 || len === 5 || len === 6 || len === 7) {
+        throw new TypeError("drawImage: invalid number of arguments");
+      }
+      // Arguments past the widest overload are ignored, as WebIDL does.
+      const count = len >= 8 ? 8 : len >= 4 ? 4 : 2;
+      const a: number[] = [];
+      for (let i = 0; i < count; i++) a.push(unrestrictedDouble(args[i]));
+      if (!allFinite(a)) return;
+      if (count === 4 && (a[2] === 0 || a[3] === 0)) return;
+      if (count === 8 && (a[2] === 0 || a[3] === 0 || a[6] === 0 || a[7] === 0)) return;
       if (src.kind === "canvas") flushSourceContext(img);
       const op: CanvasOp = { o: "drawImage", s: src.kind, id: src.id, a };
       if (src.kind === "canvas") {
@@ -3578,18 +3441,58 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
       }
       const iw = img.width;
       const ih = img.height;
-      const rect = normalizePutImageDataDirtyRect(
-        iw,
-        ih,
-        dx,
-        dy,
-        dirtyX,
-        dirtyY,
-        dirtyWidth,
-        dirtyHeight,
-      );
-      if (rect === null) return;
-      const { srcX, srcY, srcW, srcH, dstX: x0, dstY: y0 } = rect;
+      let x0 = checkedLong(dx, "dx");
+      let y0 = checkedLong(dy, "dy");
+      let srcX = 0;
+      let srcY = 0;
+      let srcW = iw;
+      let srcH = ih;
+      if (
+        dirtyX !== undefined ||
+        dirtyY !== undefined ||
+        dirtyWidth !== undefined ||
+        dirtyHeight !== undefined
+      ) {
+        if (
+          dirtyX === undefined ||
+          dirtyY === undefined ||
+          dirtyWidth === undefined ||
+          dirtyHeight === undefined
+        ) {
+          throw new TypeError("putImageData: dirty rectangle requires four arguments");
+        }
+        let dX = checkedLong(dirtyX, "dirtyX");
+        let dY = checkedLong(dirtyY, "dirtyY");
+        let dW = checkedLong(dirtyWidth, "dirtyWidth");
+        let dH = checkedLong(dirtyHeight, "dirtyHeight");
+        // A negative size flips the rectangle around its origin.
+        if (dW < 0) {
+          dX += dW;
+          dW = -dW;
+        }
+        if (dH < 0) {
+          dY += dH;
+          dH = -dH;
+        }
+        if (dX < 0) {
+          dW += dX;
+          dX = 0;
+        }
+        if (dY < 0) {
+          dH += dY;
+          dY = 0;
+        }
+        if (dX >= iw || dY >= ih) return;
+        if (dX + dW > iw) dW = iw - dX;
+        if (dY + dH > ih) dH = ih - dY;
+        if (dW <= 0 || dH <= 0) return;
+        srcX = dX;
+        srcY = dY;
+        srcW = dW;
+        srcH = dH;
+        x0 += dX;
+        y0 += dY;
+      }
       const cropped = srcX !== 0 || srcY !== 0 || srcW !== iw || srcH !== ih;
       // A float16 ImageData is widened to the unorm8 surface before cropping.
       const source = imageDataBytes(img);
@@ -3632,29 +3535,10 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
     },
 
     getImageData(sx: number, sy: number, sw: number, sh: number, ...rest: unknown[]) {
-      const fx = Number(sx);
-      const fy = Number(sy);
-      const fw = Number(sw);
-      const fh = Number(sh);
-      if (!allFinite([fx, fy, fw, fh])) {
-        throw new TypeError("getImageData: arguments must be finite");
-      }
-      let x = Math.trunc(fx);
-      let y = Math.trunc(fy);
-      let w = Math.trunc(fw);
-      let h = Math.trunc(fh);
-      if (
-        x < -2147483648 ||
-        x > 2147483647 ||
-        y < -2147483648 ||
-        y > 2147483647 ||
-        w < -2147483648 ||
-        w > 2147483647 ||
-        h < -2147483648 ||
-        h > 2147483647
-      ) {
-        throw new TypeError("getImageData: arguments out of [EnforceRange] long range");
-      }
+      let x = getImageDataLong(sx);
+      let y = getImageDataLong(sy);
+      let w = getImageDataLong(sw);
+      let h = getImageDataLong(sh);
       // Negative sizes flip the origin; the result is still top-to-bottom,
       // left-to-right.
       if (w < 0) {
@@ -3713,6 +3597,30 @@ function buildContextImpl(canvas: CanvasHost, attributes?: Idl.CanvasRenderingCo
     },
   };
 
+  function enqueueTextOp(
+    op: "fillText" | "strokeText",
+    text: string,
+    x: number,
+    y: number,
+    maxWidth?: number,
+  ): void {
+    const a = [x, y];
+    if (maxWidth !== undefined) a.push(maxWidth);
+    noteOutlineDemand();
+    emitDirection();
+    emitLang();
+    enqueue({ o: op, s: text, a });
+  }
+
+  textTarget = {
+    get state() {
+      return st;
+    },
+    context: ctx,
+    fontSizePx: () => parseFontSizePx(st.font),
+    enqueue: enqueueTextOp,
+  };
+
   return ctx;
 }
 
@@ -3749,7 +3657,7 @@ type ImageBitmapState = {
   canvas: CanvasElementLike | null;
 };
 
-const IMAGE_BITMAP_TOKEN = Symbol("kitesurfImageBitmap");
+export const IMAGE_BITMAP_TOKEN = Symbol("kitesurfImageBitmap");
 const bitmapStates = new WeakMap<ImageBitmapImpl, ImageBitmapState>();
 
 export class ImageBitmapImpl implements Idl.ImageBitmap {
@@ -3937,6 +3845,19 @@ function base64FromBytes(bytes: Uint8Array): string {
   return ksGlobal.btoa(binary);
 }
 
+const MINIMAL_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=";
+let minimalPngBytesCache: Uint8Array | null = null;
+
+export function minimalPngBytes(): Uint8Array {
+  if (minimalPngBytesCache) return minimalPngBytesCache;
+  const binary = atob(MINIMAL_PNG_BASE64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  minimalPngBytesCache = bytes;
+  return bytes;
+}
+
 async function pixelsFromBlob(blob: BlobLike): Promise<BitmapPixels> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   if (bytes.length === 0) throw domExc("blob has no image data", "InvalidStateError");
@@ -4119,32 +4040,6 @@ export async function createImageBitmap(
   return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data);
 }
 
-// Track 03's OffscreenCanvas builds a bitmap from pixels it already owns.
-export function makeImageBitmapFromPixels(
-  width: number,
-  height: number,
-  data: Uint8ClampedArray,
-): ImageBitmapImpl {
-  if (
-    !(width > 0) ||
-    !(height > 0) ||
-    width * height > MAX_IMAGE_DATA_PIXELS ||
-    data.length !== width * height * 4
-  ) {
-    throw domExc("ImageBitmap pixels do not match the size", "InvalidStateError");
-  }
-  return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data);
-}
-
-// Track 03's OffscreenCanvas registers the private canvas its context draws
-// into. Keeping the pairing here means the page object needs no `_id`.
-export function registerOffscreenCanvasBacking(offscreen: object, backing: Canvas2DHost): void {
-  if (typeof offscreen !== "object" || offscreen === null) {
-    throw new TypeError("registerOffscreenCanvasBacking: offscreen must be an object");
-  }
-  offscreenBackingSet(offscreen, backing);
-}
-
 // Queue materialization: pixels become a hidden canvas once, then drawImage
 // and createPattern use it as a canvas source.
 function materializeBitmap(bitmap: ImageBitmapImpl): CanvasImageSource | null {
@@ -4172,10 +4067,12 @@ if (typeof ksGlobalByKey.createImageBitmap === "undefined") {
   ksGlobalByKey.createImageBitmap = createImageBitmap;
 }
 
-(function installContextForwarders(): void {
-  const proto = CanvasRenderingContext2DImpl.prototype;
-  const template = buildContextImpl({ _id: -1 });
+let forwarderTemplate: ReturnType<typeof buildContextImpl> | null = null;
+
+export function installCanvas2DForwarders(proto: object, omit?: ReadonlySet<string>): void {
+  const template = (forwarderTemplate ??= buildContextImpl({ _id: -1 }));
   for (const key of Object.getOwnPropertyNames(template)) {
+    if (omit?.has(key)) continue;
     const d = Object.getOwnPropertyDescriptor(template, key);
     if (!d) continue;
     const enumerable = !key.startsWith("__ks");
@@ -4217,7 +4114,8 @@ if (typeof ksGlobalByKey.createImageBitmap === "undefined") {
       Object.defineProperty(proto, key, { get, set, enumerable, configurable: true });
     }
   }
-})();
+}
+installCanvas2DForwarders(CanvasRenderingContext2DImpl.prototype);
 
 // The canvas interfaces are pinned by the shim's entry point once the page
 // globals exist: exact names, arities, enumerability and receiver brands.

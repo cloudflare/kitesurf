@@ -40,7 +40,7 @@ import {
 import { applyDeclarativeShadowRoots, resolveCurrentScriptForDocument } from "./element/shadow.js";
 import { coerceWriteMarkup } from "./dom-parsing-compat.js";
 import { documentHasFocus } from "./focus-management.js";
-import { handleDocumentOpenForSelection } from "./selection-compat.js";
+import { handleDocumentOpenForSelection } from "./range.js";
 import { getSelection as selectionSingleton } from "./range.js";
 import { wrapCDATASection, wrapProcessingInstruction } from "./xml-dom-nodes.js";
 import {
@@ -84,8 +84,9 @@ import {
   setDocumentDesignMode,
 } from "./editing/compat.js";
 import type { ParsedDocument } from "./parser.js";
-import type { Element } from "./element/element.js";
+import { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
+import { toDOMString } from "./webidl-binding.js";
 import { cssEscape, cssString } from "./util/strings.js";
 import { isHtmlTag } from "./element/html-tag.js";
 import {
@@ -131,6 +132,7 @@ import {
   type HtmlCollectionCls,
   type NodeListCls,
   rawElementFromPoint,
+  rawCaretPositionFromPoint,
   retargetToRoot,
   elementsFromPointForRoot,
 } from "./collections.js";
@@ -138,6 +140,8 @@ import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
+import { createCaretPosition } from "./misc-web-apis.js";
+import { startViewTransitionFor, type ViewTransition } from "./view-transition.js";
 import { applyLocalCookieWrite } from "./window.js";
 import { getOrMakeSyntheticScript } from "./current-script.js";
 import { animationsFor, getDocumentTimeline } from "./animations.js";
@@ -465,6 +469,25 @@ function parseFontLoadRequest(
   };
 }
 
+let cookieWriteObserver: ((before: string, after: string) => void) | null = null;
+
+/** Registers the one observer the script write path calls; null removes it. */
+export function setCookieWriteObserver(observer: typeof cookieWriteObserver): void {
+  cookieWriteObserver = observer;
+}
+
+export function readDocumentCookie(): string {
+  return cookieString;
+}
+
+/** Applies a script cookie write locally, queues it for the jar, and tells the observer. */
+export function writeDocumentCookie(raw: string): void {
+  const before = cookieWriteObserver === null ? "" : cookieString;
+  applyLocalCookieWrite(raw);
+  cookieWrites.push(raw);
+  cookieWriteObserver?.(before, cookieString);
+}
+
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
@@ -546,7 +569,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return dom.title();
   }
   set title(value) {
-    const s = value == null ? "" : String(value);
+    const s = value == null ? "" : toDOMString(value);
     let t = Array.prototype.find.call(
       this.getElementsByTagName("title"),
       (el: { namespaceURI?: string | null }) => el.namespaceURI === HTML_NS,
@@ -604,8 +627,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     const raw = String(value ?? "");
     if (!raw) return;
-    applyLocalCookieWrite(raw);
-    cookieWrites.push(raw);
+    writeDocumentCookie(raw);
   }
   // Blitz drops doctypes during parse, so keep a synthetic node for this document.
   get doctype(): DocumentTypeNode | null {
@@ -2776,7 +2798,7 @@ class DetachedDocument implements Idl.Document {
         (head || root).appendChild(t);
       } catch {}
     }
-    if (t) t.textContent = v == null ? "" : String(v);
+    if (t) t.textContent = v == null ? "" : toDOMString(v);
   }
   // The live document is a DocumentImpl, so `document instanceof Document`
   // needs this: anything with nodeType 9 counts.
@@ -2934,9 +2956,78 @@ type SharedDocumentMember =
   | "alinkColor"
   | "bgColor"
   | "dir";
+
+function getDocumentBody(doc: DocumentImpl | DetachedDocument): Element | null {
+  if (doc instanceof DocumentImpl) {
+    const el = elementFor(dom.querySelector("body"));
+    if (isHtmlTag(el, "body")) return el;
+  }
+  const root = doc.documentElement;
+  if (root === null || root.namespaceURI !== HTML_NS || root.localName !== "html") return null;
+  for (let child = root.firstChild; child !== null; child = child.nextSibling) {
+    if (child.nodeType !== ELEMENT_NODE) continue;
+    const element = child as Element;
+    if (element.namespaceURI !== HTML_NS) continue;
+    if (element.localName === "body" || element.localName === "frameset") return element;
+  }
+  return null;
+}
+
+function isHtmlElement(value: unknown): value is Element {
+  return value instanceof Element && value.namespaceURI === HTML_NS;
+}
+
+function setDocumentBody(doc: DocumentImpl | DetachedDocument, value: unknown): void {
+  if (value !== null && !isHtmlElement(value)) {
+    throw new TypeError(
+      "Failed to set the 'body' property on 'Document': The provided value is not of type 'HTMLElement'.",
+    );
+  }
+  if (value === null || (value.localName !== "body" && value.localName !== "frameset")) {
+    throw new DOMException("The new body element is of an invalid type.", "HierarchyRequestError");
+  }
+  const current = getDocumentBody(doc);
+  if (value === current) return;
+  if (current !== null && current.parentNode !== null) {
+    current.parentNode.replaceChild(value, current);
+    return;
+  }
+  const root = doc.documentElement;
+  if (root === null) {
+    throw new DOMException(
+      "Cannot set body on a document without a root element.",
+      "HierarchyRequestError",
+    );
+  }
+  root.appendChild(value);
+}
+
+/** Installs the body accessor on a document prototype. */
+export function installDocumentAccessors(prototype: object): void {
+  Object.defineProperty(prototype, "body", {
+    enumerable: true,
+    configurable: true,
+    get(this: DocumentImpl | DetachedDocument): Element | null {
+      return getDocumentBody(this);
+    },
+    set(this: DocumentImpl | DetachedDocument, value: unknown): void {
+      setDocumentBody(this, value);
+    },
+  });
+}
+for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
+  installDocumentAccessors(proto);
+}
+
 // The shared members idl/type-gaps.json leaves out of Idl.Document.
 interface SharedDocumentTypeGaps {
   createEvent(interfaceName: string): KsEvent | KsBeforeUnloadEvent;
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): Idl.CaretPosition | null;
+  startViewTransition(callbackOptions?: unknown): ViewTransition;
 }
 function bodyColor(body: Element | null, attribute: string): string {
   return body ? body.getAttribute(attribute) || "" : "";
@@ -3200,6 +3291,32 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
     state.initialized = false;
     state.dispatched = false;
     return ev;
+  },
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): Idl.CaretPosition | null {
+    if (arguments.length < 2) {
+      throw new TypeError(
+        "Failed to execute 'caretPositionFromPoint' on 'Document': 2 arguments required, but only " +
+          arguments.length +
+          " present.",
+      );
+    }
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      throw new TypeError(
+        "Failed to execute 'caretPositionFromPoint' on 'Document': The provided double value is non-finite.",
+      );
+    }
+    if (!(this instanceof DocumentImpl)) return null;
+    const hit = rawCaretPositionFromPoint(px, py, options);
+    return hit ? createCaretPosition(hit.node, hit.offset) : null;
+  },
+  startViewTransition(callbackOptions: unknown = undefined): ViewTransition {
+    return startViewTransitionFor(this, callbackOptions);
   },
 };
 for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {

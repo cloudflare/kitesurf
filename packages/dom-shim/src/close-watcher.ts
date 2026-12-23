@@ -10,170 +10,120 @@ import { dispatchTrustedOnKey } from "./events/dispatch.js";
 import { KsEvent, isEventDefaultPrevented } from "./events/event.js";
 import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 
-export interface CloseWatcherOptions {
-  signal?: AbortSignal;
+// One group per user interaction; watchers created while the interaction is fresh join the last
+// group so one close request closes the whole group.
+interface CloseWatcherManager {
+  groups: CloseWatcher[][];
+  allowed: number;
+  nextAllows: boolean;
+  activated: boolean;
 }
 
-// The manager decides how many close requests a page's current user interaction may open: one
-// group per interaction, and every watcher created while that interaction is still fresh joins
-// the last group so a single close request closes the whole group.
-// https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-class CloseWatcherManager {
-  groups: CloseWatcher[][] = [];
-  allowedNumberOfGroups = 1;
-  nextUserInteractionAllowsANewGroup = true;
-  hasHistoryActionActivation = false;
+function createManager(): CloseWatcherManager {
+  return { groups: [], allowed: 1, nextAllows: true, activated: false };
 }
 
-let manager = new CloseWatcherManager();
+let manager = createManager();
 
 // A new document reuses the isolate, so the previous document's watchers must not answer for it.
 export function resetCloseWatcherManager(): void {
-  manager = new CloseWatcherManager();
+  manager = createManager();
 }
 
-// Told by shape, as events/dispatch.ts does for addEventListener options: the page can replace the
-// AbortSignal global, and an instanceof check would then miss a signal made before it did.
-function isAbortSignal(value: unknown): value is AbortSignal {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof Reflect.get(value, "aborted") === "boolean" &&
-    typeof Reflect.get(value, "addEventListener") === "function"
-  );
-}
-
+// Told by shape: the page can replace AbortSignal, so instanceof would miss an older signal.
 function signalFromOptions(options: unknown): AbortSignal | undefined {
   if (options === null || (typeof options !== "object" && typeof options !== "function")) {
     return undefined;
   }
   const raw: unknown = Reflect.get(options, "signal");
   if (raw === undefined) return undefined;
-  if (!isAbortSignal(raw)) {
+  if (
+    typeof raw !== "object" ||
+    raw === null ||
+    typeof Reflect.get(raw, "aborted") !== "boolean" ||
+    typeof Reflect.get(raw, "addEventListener") !== "function"
+  ) {
     throw new TypeError(
       "Failed to construct 'CloseWatcher': member signal is not of type AbortSignal.",
     );
   }
-  return raw;
+  return raw as AbortSignal;
 }
 
-function addCloseWatcher(watcher: CloseWatcher): void {
-  if (manager.groups.length < manager.allowedNumberOfGroups) manager.groups.push([]);
-  const group = manager.groups[manager.groups.length - 1];
-  if (!group) return;
-  group.push(watcher);
-  manager.nextUserInteractionAllowsANewGroup = true;
-}
-
-function removeCloseWatcher(watcher: CloseWatcher): void {
-  for (const group of manager.groups) {
-    const index = group.indexOf(watcher);
-    if (index < 0) continue;
-    group.splice(index, 1);
-    break;
-  }
-  // The spec removes every empty group, not just trailing ones: a hole left in the
-  // middle inflates groups.length, which makes a later cancel non-cancelable.
-  // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-  manager.groups = manager.groups.filter((group) => group.length > 0);
-}
-
-/** Grants the page one more close request group for this user interaction. */
 export function notifyCloseWatcherUserActivation(): void {
-  manager.hasHistoryActionActivation = true;
-  if (!manager.nextUserInteractionAllowsANewGroup) return;
-  manager.allowedNumberOfGroups += 1;
-  manager.nextUserInteractionAllowsANewGroup = false;
+  manager.activated = true;
+  if (manager.nextAllows) {
+    manager.allowed += 1;
+    manager.nextAllows = false;
+  }
 }
 
-/**
- * Runs one close request over the top group, newest watcher first, until one cancels or the group
- * closes. A prevented cancel consumes the interaction's activation.
- */
 export function processCloseWatcherCloseRequest(): void {
   if (manager.groups.length === 0) return;
-  // One close request has one permission to be prevented: every watcher in the group sees the
-  // same answer, even after an earlier one in the group closes and shrinks the manager.
-  // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-  const canPreventClose =
-    manager.groups.length < manager.allowedNumberOfGroups && manager.hasHistoryActionActivation;
+  const canPreventClose = manager.groups.length < manager.allowed && manager.activated;
   const group = manager.groups[manager.groups.length - 1];
-  // A cancel listener can close or destroy another watcher in this group, so walk a snapshot and
-  // skip the ones that left it.
+  // A cancel listener can close or destroy another watcher in this group.
   const pending = group.slice();
   for (let index = pending.length - 1; index >= 0; index--) {
     const watcher = pending[index];
-    if (!group.includes(watcher)) continue;
-    if (watcher._requestToClose(canPreventClose)) {
-      manager.hasHistoryActionActivation = false;
+    if (group.includes(watcher) && watcher._requestToClose(canPreventClose)) {
+      manager.activated = false;
       break;
     }
   }
-  // The spec decrements once per close request, after the walk, not once per
-  // watcher that closed, and it still decrements when a cancel was prevented.
-  // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
-  if (manager.allowedNumberOfGroups > 1) manager.allowedNumberOfGroups -= 1;
+  if (manager.allowed > 1) manager.allowed -= 1;
 }
+
+type HandlerSlot = {
+  handler: unknown;
+  wrapper: (event: Idl.Event) => void;
+};
 
 class CloseWatcher extends KsEventTarget {
   #active = false;
   #runningCancel = false;
-  #signal: AbortSignal | null = null;
-  #abortHandler: (() => void) | null = null;
-  #handlers = new Map<string, unknown>();
-  #handlerWrappers = new Map<string, (event: Idl.Event) => void>();
+  #cleanupAbort: (() => void) | null = null;
+  #handlers = new Map<string, HandlerSlot>();
 
-  constructor(options?: CloseWatcherOptions | null) {
+  constructor(options?: { signal?: AbortSignal } | null) {
     super();
     const signal = signalFromOptions(options);
     // An already-aborted signal constructs an inactive watcher that never joins a group.
     if (signal?.aborted) return;
-    if (signal) this.#signal = signal;
     this.#active = true;
-    addCloseWatcher(this);
+    if (manager.groups.length < manager.allowed) manager.groups.push([]);
+    manager.groups[manager.groups.length - 1].push(this);
+    manager.nextAllows = true;
     if (!signal) return;
-    const onAbort = () => this.destroy();
-    this.#abortHandler = onAbort;
+    const onAbort = (): void => this.destroy();
+    this.#cleanupAbort = (): void => {
+      try {
+        signal.removeEventListener("abort", onAbort);
+      } catch {
+        // A page-supplied fake signal can throw from removeEventListener; that must not leave
+        // the watcher registered.
+      }
+    };
     signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  // A programmatic request is always cancelable; the grouping rules only shape close requests
-  // that arrive from user interaction.
+  // A programmatic request is always cancelable; grouping only shapes user close requests.
   requestClose(): void {
     this._requestToClose(true);
   }
 
   close(): void {
-    if (!this.#active) return;
-    this.#detachAbort();
-    this.#active = false;
+    if (!this.#stop()) return;
     // Leave the group before the event so a close listener sees a watcher that is already gone.
-    removeCloseWatcher(this);
     dispatchTrustedOnKey(this, new KsEvent("close", { bubbles: false, cancelable: false }));
   }
 
   destroy(): void {
-    if (!this.#active) return;
-    this.#detachAbort();
-    this.#active = false;
-    removeCloseWatcher(this);
+    this.#stop();
   }
 
-  get oncancel(): Idl.EventHandler {
-    return this.#handler("cancel");
-  }
-  set oncancel(value: Idl.EventHandler) {
-    this.#setHandler("cancel", value);
-  }
-  get onclose(): Idl.EventHandler {
-    return this.#handler("close");
-  }
-  set onclose(value: Idl.EventHandler) {
-    this.#setHandler("close", value);
-  }
-
-  // The manager's entry point: dispatch `cancel` and close unless the page prevented it. The
-  // re-entrancy guard keeps a cancel listener's own requestClose() from nesting another dispatch.
+  // Dispatches cancel and closes unless prevented; the guard keeps a cancel listener's own
+  // requestClose() from nesting another dispatch.
   _requestToClose(canPreventClose: boolean): boolean {
     if (!this.#active || this.#runningCancel) return false;
     this.#runningCancel = true;
@@ -193,55 +143,61 @@ class CloseWatcher extends KsEventTarget {
     return this.#active;
   }
 
-  #detachAbort(): void {
-    const signal = this.#signal;
-    const handler = this.#abortHandler;
-    this.#abortHandler = null;
-    if (!signal || !handler) return;
-    // A page-supplied fake signal can throw from removeEventListener; that must
-    // not abort close() and leave the watcher registered.
-    try {
-      if (typeof Reflect.get(signal, "removeEventListener") === "function") {
-        signal.removeEventListener("abort", handler);
-      }
-    } catch {}
+  get oncancel(): Idl.EventHandler {
+    return (this.#handlers.get("cancel")?.handler ?? null) as Idl.EventHandler;
   }
 
-  #handler(type: string): Idl.EventHandler {
-    const handler = this.#handlers.get(type);
-    return handler === undefined ? null : (handler as Idl.EventHandler);
+  set oncancel(value: Idl.EventHandler) {
+    this.#setHandler("cancel", value);
+  }
+
+  get onclose(): Idl.EventHandler {
+    return (this.#handlers.get("close")?.handler ?? null) as Idl.EventHandler;
+  }
+
+  set onclose(value: Idl.EventHandler) {
+    this.#setHandler("close", value);
   }
 
   // The handler is a real listener added when first set, so it keeps its registration order
   // against addEventListener calls and replacing it never moves it.
   #setHandler(type: string, value: unknown): void {
-    const wrapper = this.#handlerWrappers.get(type);
+    const existing = this.#handlers.get(type);
     if (typeof value !== "function" && (typeof value !== "object" || value === null)) {
       this.#handlers.delete(type);
-      if (!wrapper) return;
-      this.#handlerWrappers.delete(type);
-      this.removeEventListener(type, wrapper);
+      if (existing) this.removeEventListener(type, existing.wrapper);
       return;
     }
-    this.#handlers.set(type, value);
-    if (wrapper) return;
-    const added = (event: Idl.Event) => this.#invokeHandler(type, event);
-    this.#handlerWrappers.set(type, added);
-    this.addEventListener(type, added);
+    if (existing) {
+      existing.handler = value;
+      return;
+    }
+    const wrapper = (event: Idl.Event): void => {
+      const handler = this.#handlers.get(type)?.handler;
+      if (handler === undefined) return;
+      const callable =
+        typeof handler === "function" ? handler : Reflect.get(Object(handler), "handleEvent");
+      if (typeof callable !== "function") return;
+      const result: unknown = Reflect.apply(
+        callable,
+        typeof handler === "function" ? this : handler,
+        [event],
+      );
+      if (result === false) event.preventDefault();
+    };
+    this.#handlers.set(type, { handler: value, wrapper });
+    this.addEventListener(type, wrapper);
   }
 
-  #invokeHandler(type: string, event: Idl.Event): void {
-    const handler = this.#handlers.get(type);
-    if (handler === undefined) return;
-    let result: unknown;
-    if (typeof handler === "function") {
-      result = Reflect.apply(handler, this, [event]);
-    } else {
-      const handleEvent: unknown = Reflect.get(Object(handler), "handleEvent");
-      if (typeof handleEvent !== "function") return;
-      result = Reflect.apply(handleEvent, handler, [event]);
-    }
-    if (result === false) event.preventDefault();
+  #stop(): boolean {
+    if (!this.#active) return false;
+    this.#active = false;
+    this.#cleanupAbort?.();
+    const group = manager.groups.find((candidate) => candidate.includes(this));
+    if (group) group.splice(group.indexOf(this), 1);
+    // Every empty group goes: a middle hole inflates groups.length and blocks a later cancel.
+    manager.groups = manager.groups.filter((candidate) => candidate.length > 0);
+    return true;
   }
 }
 

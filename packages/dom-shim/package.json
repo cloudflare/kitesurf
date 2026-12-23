@@ -14,6 +14,7 @@
     "./html-encoding": "./src/html-encoding.ts",
     "./contract": "./src/contract.ts",
     "./geometry": "./src/geometry.ts",
+    "./idl-install": "./src/idl-install.ts",
     "./rect": "./src/element/rect.ts"
   },
   "scripts": {

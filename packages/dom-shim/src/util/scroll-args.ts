@@ -2,11 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Normalizes supported scrollTo/scrollBy and scrollIntoView argument forms into one request.
+// Normalizes supported scrollTo/scrollBy argument forms into one scroll request.
 
 export type ScrollBehavior = "auto" | "instant" | "smooth";
-export type ScrollLogicalPosition = "start" | "center" | "end" | "nearest";
-export type ScrollIntoViewContainer = "all" | "nearest";
 
 export interface NormalizedScrollArgs {
   left: number | null;
@@ -14,51 +12,13 @@ export interface NormalizedScrollArgs {
   behavior: ScrollBehavior;
 }
 
-export interface NormalizedScrollIntoViewOptions {
-  behavior: ScrollBehavior;
-  block: ScrollLogicalPosition;
-  inline: ScrollLogicalPosition;
-  container: ScrollIntoViewContainer;
-}
-
-const SCROLL_BEHAVIORS: readonly ScrollBehavior[] = ["auto", "instant", "smooth"];
-const SCROLL_LOGICAL_POSITIONS: readonly ScrollLogicalPosition[] = [
-  "start",
-  "center",
-  "end",
-  "nearest",
-];
-const SCROLL_INTO_VIEW_CONTAINERS: readonly ScrollIntoViewContainer[] = ["all", "nearest"];
-
-const DEFAULT_SCROLL_INTO_VIEW_OPTIONS: NormalizedScrollIntoViewOptions = {
-  behavior: "auto",
-  block: "start",
-  inline: "nearest",
-  container: "all",
-};
-
 // WebIDL enum conversion: an absent member takes the dictionary default, any other value is
 // stringified and must name one of the allowed values.
-function enumMember<T extends string>(
-  value: unknown,
-  allowed: readonly T[],
-  fallback: T,
-  fnName: string,
-  member: string,
-): T {
-  if (value === undefined) return fallback;
-  if (typeof value === "string" && (allowed as readonly string[]).includes(value)) {
-    return value as T;
-  }
+function scrollBehavior(value: unknown, fnName: string): ScrollBehavior {
+  if (value === undefined) return "auto";
+  if (value === "auto" || value === "instant" || value === "smooth") return value;
   throw new TypeError(
-    fnName +
-      ": " +
-      member +
-      " must be one of " +
-      allowed.join(", ") +
-      " (got " +
-      String(value) +
-      ")",
+    fnName + ": behavior must be one of auto, instant, smooth (got " + String(value) + ")",
   );
 }
 
@@ -79,8 +39,7 @@ export function normalizeScrollArgs(
   fnName: string,
 ): NormalizedScrollArgs | null {
   const len = argsList.length;
-  // No arguments is the legacy no-op form; null tells callers to return without writing, which
-  // keeps a zero-argument scrollTo/scrollBy from cancelling an in-flight smooth scroll.
+  // No arguments is the legacy no-op form; null tells callers to return without writing.
   if (len === 0) return null;
   if (len === 1) {
     const arg = argsList[0];
@@ -93,7 +52,7 @@ export function normalizeScrollArgs(
     return {
       left: scrollAxisValue(options.left),
       top: scrollAxisValue(options.top),
-      behavior: enumMember(options.behavior, SCROLL_BEHAVIORS, "auto", fnName, "behavior"),
+      behavior: scrollBehavior(options.behavior, fnName),
     };
   }
   // 2+ args: numeric (x, y) form. WebIDL coerces to double.
@@ -103,55 +62,5 @@ export function normalizeScrollArgs(
     left: Number.isFinite(x) ? x : 0,
     top: Number.isFinite(y) ? y : 0,
     behavior: "auto",
-  };
-}
-
-// Resolves a ScrollToOptions behavior against the element's computed `scroll-behavior`.
-export function resolveScrollBehavior(
-  optionBehavior: ScrollBehavior,
-  computedCssScrollBehavior: string | null | undefined,
-): "instant" | "smooth" {
-  if (optionBehavior === "instant") return "instant";
-  if (optionBehavior === "smooth") return "smooth";
-  return computedCssScrollBehavior?.trim().toLowerCase() === "smooth" ? "smooth" : "instant";
-}
-
-// Parses the boolean-or-dictionary scrollIntoView argument, validating every enum member.
-export function normalizeScrollIntoViewOptions(arg: unknown): NormalizedScrollIntoViewOptions {
-  if (arg === undefined || arg === null || arg === true) {
-    return { ...DEFAULT_SCROLL_INTO_VIEW_OPTIONS };
-  }
-  if (arg === false) {
-    return { ...DEFAULT_SCROLL_INTO_VIEW_OPTIONS, block: "end" };
-  }
-  if (!isObjectLike(arg)) {
-    // The union's boolean branch: a non-object primitive coerces through ToBoolean.
-    return arg
-      ? { ...DEFAULT_SCROLL_INTO_VIEW_OPTIONS }
-      : { ...DEFAULT_SCROLL_INTO_VIEW_OPTIONS, block: "end" };
-  }
-  const options = arg as {
-    behavior?: unknown;
-    block?: unknown;
-    inline?: unknown;
-    container?: unknown;
-  };
-  return {
-    behavior: enumMember(options.behavior, SCROLL_BEHAVIORS, "auto", "scrollIntoView", "behavior"),
-    block: enumMember(options.block, SCROLL_LOGICAL_POSITIONS, "start", "scrollIntoView", "block"),
-    inline: enumMember(
-      options.inline,
-      SCROLL_LOGICAL_POSITIONS,
-      "nearest",
-      "scrollIntoView",
-      "inline",
-    ),
-    container: enumMember(
-      options.container,
-      SCROLL_INTO_VIEW_CONTAINERS,
-      "all",
-      "scrollIntoView",
-      "container",
-    ),
   };
 }

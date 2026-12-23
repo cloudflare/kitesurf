@@ -378,13 +378,18 @@ export function readerRead<T>(
   return nativeApply(method, reader, []) as Promise<ReadableStreamReadResult<T>>;
 }
 
-export function readerCancel<T>(reader: ReadableStreamDefaultReader<T>, reason: unknown): void {
+export function readerCancel<T>(
+  reader: ReadableStreamDefaultReader<T>,
+  reason: unknown,
+): Promise<void> {
   const method = requireIntrinsic(
     nativeReaderCancel,
     "ReadableStreamDefaultReader.prototype.cancel",
   );
   const cancelled = nativeApply(method, reader, [reason]) as Promise<void>;
+  // Fire-and-forget callers need no handler; awaiting callers still see the rejection.
   void cancelled.catch(() => {});
+  return cancelled;
 }
 
 export function byteControllerClose(controller: ReadableByteStreamController): void {

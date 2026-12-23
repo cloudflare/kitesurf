@@ -11,24 +11,15 @@ import {
   createElementInternals,
   finalizeElementInternalsInterfaces,
   ksInternals,
-  type ElementInternalsHostDeps,
 } from "../src/internals.js";
 
 finalizeElementInternalsInterfaces();
 
-const ELEMENT_REFLECTIONS = new Set([
-  "ariaActiveDescendantElement",
-  "ariaControlsElements",
-  "ariaDescribedByElements",
-  "ariaDetailsElements",
-  "ariaErrorMessageElements",
-  "ariaFlowToElements",
-  "ariaLabelledByElements",
-  "ariaOwnsElements",
-]);
-
 const STRING_ARIA_NAMES = Object.keys(WEBIDL_MODEL.ElementInternals.attributes ?? {}).filter(
-  (name) => (name === "role" || name.startsWith("aria")) && !ELEMENT_REFLECTIONS.has(name),
+  (name) =>
+    (name === "role" || name.startsWith("aria")) &&
+    name !== "ariaActiveDescendantElement" &&
+    !name.endsWith("Elements"),
 );
 
 const ELEMENT_LIST_NAMES = [
@@ -58,64 +49,14 @@ class MockElement {
   constructor(root: MockRoot) {
     this.root = root;
   }
+
+  getRootNode(): MockRoot {
+    return this.root;
+  }
 }
 
 class FormAssociatedElement extends MockElement {
   static formAssociated = true;
-}
-
-function isMockElement(value: unknown): value is MockElement {
-  return value instanceof MockElement;
-}
-
-function mockIsShadowIncludingDescendant(ancestor: object, candidate: object): boolean {
-  let node: object | null = candidate;
-  for (let hops = 0; node !== null && hops < 64; hops++) {
-    if (node === ancestor) return true;
-    const parent: unknown = Reflect.get(node, "parentNode");
-    if (parent !== null && typeof parent === "object") {
-      node = parent;
-      continue;
-    }
-    const root: unknown = Reflect.get(node, "root");
-    if (root === null || typeof root !== "object") return false;
-    const host: unknown = Reflect.get(root, "host");
-    node = host !== null && typeof host === "object" ? host : null;
-  }
-  return false;
-}
-
-function makeDeps(overrides: Partial<ElementInternalsHostDeps> = {}): ElementInternalsHostDeps {
-  return {
-    isElement: isMockElement,
-    getRootNode(node: object): object | null {
-      const root: unknown = Reflect.get(node, "root");
-      return root !== null && typeof root === "object" ? root : null;
-    },
-    getShadowHost(root: object): object | null {
-      const host: unknown = Reflect.get(root, "host");
-      return host !== null && typeof host === "object" ? host : null;
-    },
-    getShadowRoot(): object | null {
-      return null;
-    },
-    getForm(): object | null {
-      return null;
-    },
-    getLabels(): unknown {
-      return [];
-    },
-    getEmptyNodeList(): unknown {
-      return [];
-    },
-    isBarredFromValidation(): boolean {
-      return false;
-    },
-    setFormValue(): void {},
-    dispatchInvalidEvent(): void {},
-    isShadowIncludingDescendant: mockIsShadowIncludingDescendant,
-    ...overrides,
-  };
 }
 
 function ownDescriptor(target: object, name: string | symbol): PropertyDescriptor {
@@ -237,7 +178,7 @@ describe("illegal construction and receiver brand checks", () => {
   });
 
   it("enforces required argument counts", () => {
-    const internals = createElementInternals(new MockElement(new MockRoot()), makeDeps());
+    const internals = createElementInternals(new MockElement(new MockRoot()));
     const states = internals.states;
     expect(() => Reflect.apply(internals.setFormValue, internals, [])).toThrow(TypeError);
     expect(() => Reflect.apply(states.add, states, [])).toThrow(TypeError);
@@ -249,11 +190,13 @@ describe("illegal construction and receiver brand checks", () => {
 
 describe("CustomStateSet", () => {
   function makeStates(): CustomStateSet {
-    return createElementInternals(new MockElement(new MockRoot()), makeDeps()).states;
+    return createElementInternals(new MockElement(new MockRoot())).states;
   }
 
   it("behaves like an ordered set of strings", () => {
-    const states = makeStates();
+    const internals = createElementInternals(new MockElement(new MockRoot()));
+    const states = internals.states;
+    expect(internals.states).toBe(states);
     expect(states.size).toBe(0);
     expect(states.add("a")).toBe(states);
     states.add(42);
@@ -296,16 +239,11 @@ describe("CustomStateSet", () => {
     }, thisArg);
     expect(received).toBe(thisArg);
   });
-
-  it("returns the same instance for repeated states reads", () => {
-    const internals = createElementInternals(new MockElement(new MockRoot()), makeDeps());
-    expect(internals.states).toBe(internals.states);
-  });
 });
 
 describe("string ARIA reflection", () => {
   function makeInternals(): ElementInternals {
-    return createElementInternals(new MockElement(new MockRoot()), makeDeps());
+    return createElementInternals(new MockElement(new MockRoot()));
   }
 
   it("derives the 44 modeled string attributes and defaults them to null", () => {
@@ -333,7 +271,7 @@ describe("string ARIA reflection", () => {
 
   it("never touches the host's content attributes", () => {
     const host = new MockElement(new MockRoot());
-    const internals = createElementInternals(host, makeDeps());
+    const internals = createElementInternals(host);
     internals.ariaLabel = "foo";
     internals.role = "button";
     expect(Reflect.ownKeys(host)).not.toContain("aria-label");
@@ -357,11 +295,9 @@ describe("element and FrozenArray ARIA reflection", () => {
     const ownShadowRoot = new MockShadowRoot();
     ownShadowRoot.host = host;
     const inOwnShadowTree = new MockElement(ownShadowRoot);
-    const deps = makeDeps({
-      getShadowRoot(target: object): object | null {
-        return target === host ? ownShadowRoot : null;
-      },
-    });
+    const deps = {
+      getShadowRoot: (target: object) => (target === host ? ownShadowRoot : null),
+    };
 
     const internals = createElementInternals(host, deps);
     expect(internals.ariaActiveDescendantElement).toBeNull();
@@ -373,7 +309,7 @@ describe("element and FrozenArray ARIA reflection", () => {
     internals.ariaActiveDescendantElement = inDescendantTree;
     expect(internals.ariaActiveDescendantElement).toBeNull();
 
-    const shadowInternals = createElementInternals(hostInShadowTree, makeDeps());
+    const shadowInternals = createElementInternals(hostInShadowTree);
     shadowInternals.ariaActiveDescendantElement = inAncestorTree;
     expect(shadowInternals.ariaActiveDescendantElement).toBe(inAncestorTree);
   });
@@ -383,7 +319,7 @@ describe("element and FrozenArray ARIA reflection", () => {
     const otherRoot = new MockRoot();
     const host = new MockElement(documentRoot);
     const other = new MockElement(documentRoot);
-    const internals = createElementInternals(host, makeDeps());
+    const internals = createElementInternals(host);
     internals.ariaActiveDescendantElement = other;
     other.root = otherRoot;
     expect(internals.ariaActiveDescendantElement).toBeNull();
@@ -392,7 +328,7 @@ describe("element and FrozenArray ARIA reflection", () => {
   });
 
   it("clears and validates ariaActiveDescendantElement writes", () => {
-    const internals = createElementInternals(new MockElement(new MockRoot()), makeDeps());
+    const internals = createElementInternals(new MockElement(new MockRoot()));
     const element = new MockElement(new MockRoot());
     internals.ariaActiveDescendantElement = element;
     internals.ariaActiveDescendantElement = null;
@@ -409,7 +345,7 @@ describe("element and FrozenArray ARIA reflection", () => {
     const host = new MockElement(root);
     const first = new MockElement(root);
     const second = new MockElement(root);
-    const internals = createElementInternals(host, makeDeps());
+    const internals = createElementInternals(host);
     for (const name of ELEMENT_LIST_NAMES) {
       expect(Reflect.get(internals, name), name).toBeNull();
     }
@@ -428,7 +364,7 @@ describe("element and FrozenArray ARIA reflection", () => {
     const host = new MockElement(root);
     const inScope = new MockElement(root);
     const outOfScope = new MockElement(otherRoot);
-    const internals = createElementInternals(host, makeDeps());
+    const internals = createElementInternals(host);
     internals.ariaOwnsElements = [inScope, outOfScope];
     expect(internals.ariaOwnsElements).toEqual([inScope]);
     internals.ariaOwnsElements = [outOfScope];
@@ -443,7 +379,7 @@ describe("element and FrozenArray ARIA reflection", () => {
 
   it("rejects non-iterable and non-Element list writes", () => {
     const root = new MockRoot();
-    const internals = createElementInternals(new MockElement(root), makeDeps());
+    const internals = createElementInternals(new MockElement(root));
     const element = new MockElement(root);
     expect(() => Reflect.set(internals, "ariaLabelledByElements", 123)).toThrow(TypeError);
     expect(() => Reflect.set(internals, "ariaLabelledByElements", {})).toThrow(TypeError);
@@ -458,10 +394,7 @@ describe("form participation and validity", () => {
     const host = new MockElement(new MockRoot());
     const setFormValue = vi.fn();
     const dispatchInvalidEvent = vi.fn();
-    const internals = createElementInternals(
-      host,
-      makeDeps({ setFormValue, dispatchInvalidEvent }),
-    );
+    const internals = createElementInternals(host, { setFormValue, dispatchInvalidEvent });
     expect(() => internals.setFormValue("ignored")).not.toThrow();
     expect(setFormValue).not.toHaveBeenCalled();
     expect(internals.willValidate).toBe(false);
@@ -474,7 +407,7 @@ describe("form participation and validity", () => {
   it("submits values for a form-associated element", () => {
     const host = new FormAssociatedElement(new MockRoot());
     const setFormValue = vi.fn();
-    const internals = createElementInternals(host, makeDeps({ setFormValue }));
+    const internals = createElementInternals(host, { setFormValue });
     internals.setFormValue("ok");
     expect(setFormValue).toHaveBeenCalledWith(host, "ok", undefined);
     internals.setFormValue("ok", "state");
@@ -485,7 +418,7 @@ describe("form participation and validity", () => {
   it("tracks validity flags, message, and the invalid event", () => {
     const host = new FormAssociatedElement(new MockRoot());
     const dispatchInvalidEvent = vi.fn();
-    const internals = createElementInternals(host, makeDeps({ dispatchInvalidEvent }));
+    const internals = createElementInternals(host, { dispatchInvalidEvent });
     const validity = internals.validity;
     expect(internals.validity).toBe(validity);
     expect(validity.valid).toBe(true);
@@ -506,10 +439,9 @@ describe("form participation and validity", () => {
 
   it("uses the provided validity prototype", () => {
     class FakeValidityState {}
-    const internals = createElementInternals(
-      new FormAssociatedElement(new MockRoot()),
-      makeDeps({ validityStateProto: FakeValidityState.prototype }),
-    );
+    const internals = createElementInternals(new FormAssociatedElement(new MockRoot()), {
+      validityStateProto: FakeValidityState.prototype,
+    });
     expect(internals.validity instanceof FakeValidityState).toBe(true);
     expect(internals.validity.valueMissing).toBe(false);
     expect(internals.validity.valid).toBe(true);
@@ -521,7 +453,7 @@ describe("form participation and validity", () => {
     const descendant = new MockElement(root);
     descendant.parentNode = host;
     const sibling = new MockElement(root);
-    const internals = createElementInternals(host, makeDeps());
+    const internals = createElementInternals(host);
     expect(() => internals.setValidity({ valueMissing: true })).toThrow(TypeError);
     expect(() => internals.setValidity({ valueMissing: true }, "")).toThrow(TypeError);
     expect(() => Reflect.apply(internals.setValidity, internals, ["nope"])).toThrow(TypeError);
@@ -543,21 +475,18 @@ describe("form participation and validity", () => {
   it("exposes the shadow root and labels from the host deps", () => {
     const closedRoot = new MockShadowRoot();
     const labels = { length: 1 };
-    const internals = createElementInternals(
-      new FormAssociatedElement(new MockRoot()),
-      makeDeps({
-        getShadowRoot: () => closedRoot,
-        getLabels: () => labels,
-      }),
-    );
+    const internals = createElementInternals(new FormAssociatedElement(new MockRoot()), {
+      getShadowRoot: () => closedRoot,
+      getLabels: () => labels,
+    });
     expect(internals.shadowRoot).toBe(closedRoot);
     expect(internals.labels).toBe(labels);
   });
 
   it("rejects attaching twice", () => {
     const host = new MockElement(new MockRoot());
-    attachElementInternals(host, makeDeps());
-    expect(() => attachElementInternals(host, makeDeps())).toThrow(
+    attachElementInternals(host);
+    expect(() => attachElementInternals(host)).toThrow(
       expect.objectContaining({ name: "NotSupportedError" }),
     );
   });

@@ -21,6 +21,7 @@ import {
   hitTestElementsViaPaint,
   elementFor,
   elementDocument,
+  nodeFor,
   setCollectionsClasses,
   shadowRootModes,
   shadowRootOptions,
@@ -71,14 +72,18 @@ import {
   parseLayerStatementPrelude,
   parseScopePrelude,
   parseStartingStylePrelude,
-} from "./cssom-rules-compat.js";
-import type { StyleSheetList } from "./media-query-cssom.js";
+} from "./cssom-modern-rules.js";
+import type { StyleSheetList } from "./cssom-modern-rules.js";
 import {
+  CSSPropertyRuleCls,
   createCSSPropertyRule,
-  createCSSViewTransitionRule,
   parseAtPropertyRule,
+} from "./css-property-registration.js";
+import {
+  CSSViewTransitionRuleCls,
+  createCSSViewTransitionRule,
   parseViewTransitionRule,
-} from "./view-transitions-compat.js";
+} from "./css-view-transition-rule.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
@@ -454,12 +459,12 @@ class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
 }
 
 // tagName is not defined on DocumentFragment per spec — it's inherited
-// from Element which reads from wasm. Force undefined. Defined here, not
-// as a class getter, because Element types tagName as a string.
+// from Element which reads from wasm. Force undefined. A data property, not a
+// getter: the interface finalizer brand-wraps accessors, which would make a
+// plain read of the prototype throw instead of answering undefined.
 Object.defineProperty(DocumentFragmentImpl.prototype, "tagName", {
-  get: function tagName() {
-    return undefined;
-  },
+  value: undefined,
+  writable: true,
   enumerable: false,
   configurable: true,
 });
@@ -504,6 +509,80 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
     if (id >= 0) return elementFor(id);
   } catch {}
   return null;
+}
+
+function caretShadowRoots(options: unknown): readonly ShadowRootImpl[] {
+  if (options === undefined || options === null) return [];
+  if (typeof options !== "object" && typeof options !== "function") {
+    throw new TypeError(
+      "Failed to execute 'caretPositionFromPoint' on 'Document': The provided value is not of type 'CaretPositionFromPointOptions'.",
+    );
+  }
+  const raw: unknown = Reflect.get(options, "shadowRoots");
+  if (raw === undefined || raw === null) return [];
+  if (
+    (typeof raw !== "object" && typeof raw !== "function") ||
+    typeof Reflect.get(raw, Symbol.iterator) !== "function"
+  ) {
+    throw new TypeError(
+      "Failed to execute 'caretPositionFromPoint' on 'Document': The 'shadowRoots' member is not iterable.",
+    );
+  }
+  const roots: ShadowRootImpl[] = [];
+  for (const root of raw as Iterable<unknown>) {
+    if (!(root instanceof ShadowRootImpl)) {
+      throw new TypeError(
+        "Failed to execute 'caretPositionFromPoint' on 'Document': The provided value is not of type 'ShadowRoot'.",
+      );
+    }
+    roots.push(root);
+  }
+  return roots;
+}
+
+function retargetCaretNode(
+  node: NodeBase,
+  offset: number,
+  roots: readonly ShadowRootImpl[],
+): { node: NodeBase; offset: number } {
+  let cur: NodeBase = node;
+  let host: Element | null = null;
+  while (true) {
+    const root = cur.getRootNode();
+    if (!(root instanceof ShadowRootImpl)) break;
+    const rootHost = root.host;
+    if (!rootHost) break;
+    if (!roots.includes(root)) host = rootHost;
+    cur = rootHost;
+  }
+  return host ? { node: host, offset: 0 } : { node, offset };
+}
+
+export function rawCaretPositionFromPoint(
+  x: number,
+  y: number,
+  options?: unknown,
+): { node: NodeBase; offset: number } | null {
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  const roots = caretShadowRoots(options);
+  if (!isPointInViewport(px, py)) return null;
+  if (layoutMode() === "off") return null;
+  const scroll = scrollOffset();
+  let raw: unknown;
+  try {
+    raw = dom.caretFromPoint(px + scroll.x, py + scroll.y);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(raw)) return null;
+  const id: unknown = raw[0];
+  const offset: unknown = raw[1];
+  if (typeof id !== "number" || typeof offset !== "number") return null;
+  const node = nodeFor(id);
+  if (!node) return null;
+  return retargetCaretNode(node, offset, roots);
 }
 
 function isShadowIncludingInclusiveAncestor(ancestor: NodeBase, node: NodeBase): boolean {
@@ -4159,6 +4238,11 @@ function makeImportedSheet(
   return sheet;
 }
 
+for (const ruleClass of [CSSPropertyRuleCls, CSSViewTransitionRuleCls]) {
+  Object.setPrototypeOf(ruleClass, CSSRuleInterface);
+  Object.setPrototypeOf(ruleClass.prototype, CSSRuleInterface.prototype);
+}
+
 const CSSOM_GLOBALS = {
   CSSRule: CSSRuleInterface,
   CSSGroupingRule: CSSGroupingRuleCls,
@@ -4183,6 +4267,8 @@ const CSSOM_GLOBALS = {
   MediaList: MediaListCls,
   StyleSheet: StyleSheetCls,
   CSSStyleSheet: CSSStyleSheetCtor,
+  CSSPropertyRule: CSSPropertyRuleCls,
+  CSSViewTransitionRule: CSSViewTransitionRuleCls,
   ...MODERN_CSSOM_RULE_INTERFACES,
 } as const;
 for (const [n, C] of Object.entries(CSSOM_GLOBALS) as Array<[string, { prototype: object }]>) {

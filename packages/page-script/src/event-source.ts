@@ -499,11 +499,7 @@ export function installEventSource(): void {
 
   // The IDL constants are data properties on both the interface object and its prototype, and
   // WebIDL freezes them: a page cannot write or delete them.
-  for (const [key, value] of [
-    ["CONNECTING", CONNECTING],
-    ["OPEN", OPEN],
-    ["CLOSED", CLOSED],
-  ] as const) {
+  for (const [key, value] of Object.entries({ CONNECTING, OPEN, CLOSED })) {
     const descriptor: PropertyDescriptor = {
       value,
       writable: false,
@@ -529,22 +525,10 @@ export function installEventSource(): void {
     }
   }
   try {
-    Object.defineProperty(KsEventSource, "name", {
-      value: "EventSource",
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
-    Object.defineProperty(KsEventSource, "length", {
-      value: 1,
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
+    Object.defineProperty(KsEventSource, "name", { value: "EventSource", configurable: true });
+    Object.defineProperty(KsEventSource, "length", { value: 1, configurable: true });
     Object.defineProperty(KsEventSource.prototype, Symbol.toStringTag, {
       value: "EventSource",
-      writable: false,
-      enumerable: false,
       configurable: true,
     });
   } catch {}
@@ -553,7 +537,6 @@ export function installEventSource(): void {
       value: KsEventSource,
       writable: true,
       configurable: true,
-      enumerable: false,
     });
   } catch {
     ksGlobalByKey.EventSource = KsEventSource;

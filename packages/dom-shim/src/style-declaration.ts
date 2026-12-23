@@ -6,6 +6,7 @@
 // to the backend, while CSS property names route to the handler.
 import type * as Idl from "./idl/types.generated.js";
 import { toDOMString } from "./webidl-binding.js";
+import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 
 export interface StyleDeclarationBackend {
   cssText(): string;
@@ -130,3 +131,73 @@ export function makeStyleDeclaration(
   backends.set(target, backend);
   return proxy;
 }
+
+// The declaration interfaces install their attributes on the prototype; the instances come
+// from makeStyleDeclaration, whose proxy target already carries CSSStyleDeclarationCls's
+// prototype, so the CSS property names keep routing to the handler.
+function defineDelegatingAccessor(proto: object, jsName: string, cssName: string): void {
+  Object.defineProperty(proto, jsName, {
+    configurable: true,
+    enumerable: true,
+    get(this: CSSStyleDeclarationCls): string {
+      return this.getPropertyValue(cssName);
+    },
+    set(this: CSSStyleDeclarationCls, value: string): void {
+      this.setProperty(cssName, String(value));
+    },
+  });
+}
+
+class CSSStyleProperties extends CSSStyleDeclarationCls {
+  constructor() {
+    // CSSStyleDeclarationCls's constructor throws Illegal constructor, so neither can be newed.
+    super();
+  }
+}
+
+// The interface members are the delegating accessors installed below.
+interface CSSStyleProperties extends Idl.CSSStyleProperties {}
+
+defineDelegatingAccessor(CSSStyleProperties.prototype, "cssFloat", "float");
+
+class CSSPageDescriptors extends CSSStyleDeclarationCls {
+  constructor() {
+    // CSSStyleDeclarationCls's constructor throws Illegal constructor, so neither can be newed.
+    super();
+  }
+}
+
+interface CSSPageDescriptors extends Idl.CSSPageDescriptors {}
+
+const PAGE_DESCRIPTOR_MAP: ReadonlyArray<readonly [string, string]> = [
+  ["margin", "margin"],
+  ["marginTop", "margin-top"],
+  ["marginRight", "margin-right"],
+  ["marginBottom", "margin-bottom"],
+  ["marginLeft", "margin-left"],
+  ["margin-top", "margin-top"],
+  ["margin-right", "margin-right"],
+  ["margin-bottom", "margin-bottom"],
+  ["margin-left", "margin-left"],
+  ["size", "size"],
+  ["pageOrientation", "page-orientation"],
+  ["page-orientation", "page-orientation"],
+  ["marks", "marks"],
+  ["bleed", "bleed"],
+];
+
+for (const [jsName, cssName] of PAGE_DESCRIPTOR_MAP) {
+  defineDelegatingAccessor(CSSPageDescriptors.prototype, jsName, cssName);
+}
+
+for (const [name, ctor] of [
+  ["CSSStyleProperties", CSSStyleProperties],
+  ["CSSPageDescriptors", CSSPageDescriptors],
+] as const) {
+  finalizeInterface(
+    ctor,
+    idlInterfaceMeta(name, { parent: CSSStyleDeclarationCls, brandOps: true, brandAttrs: true }),
+  );
+}
+
+export { CSSStyleProperties, CSSPageDescriptors };

@@ -44,7 +44,6 @@ import {
   setFocusContextHooks,
 } from "./element.js";
 import "./dialog.js";
-import { computeAccessibleName, computeAccessibleRole, computeImplicitRole } from "./aria.js";
 import {
   getTopModalDialog,
   onDialogLightDismissClick,
@@ -60,7 +59,13 @@ import {
 } from "./popover.js";
 import { activateSummaryIfNeeded, onDetailsInserted } from "./details.js";
 import { markSelectPresent, onSelectTreeMutation } from "./forms/select-options.js";
-import { HTMLElement, defineHTMLClass, InternalElementCtorToken } from "./html-element.js";
+import {
+  HTMLElement,
+  HTMLSelectedContentElement,
+  wrapHtmlElementConstructor,
+  defineHTMLClass,
+  InternalElementCtorToken,
+} from "./html-element.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLTextAreaElement } from "./forms/textarea.js";
 import { HTMLSelectElement, HTMLOptionElement, HTMLOptGroupElement } from "./forms/select.js";
@@ -118,7 +123,6 @@ import {
 } from "./html-classes.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
 import { SVGElement, SVG_ELEMENT_INTERFACES, resolveSvgElementClass } from "./svg.js";
-import { installSvgGeometryMethods } from "./svg-geometry.js";
 import {
   SVGAngle,
   SVGAnimatedAngle,
@@ -157,12 +161,7 @@ import {
   HTMLTableRowElement,
   HTMLTableCellElement,
 } from "./table.js";
-import {
-  HTMLCanvasElement,
-  flushCanvasCtx,
-  canvasPngBytes,
-  ensureCanvasOriginClean,
-} from "./canvas.js";
+import { HTMLCanvasElement } from "./canvas.js";
 import {
   applyDeclarativeShadowRoots,
   cloneClonableShadowRoot,
@@ -176,11 +175,6 @@ import {
   retargetHitTestElement,
   retargetHitTestElements,
 } from "./shadow.js";
-import {
-  HTMLSelectedContentElement,
-  installHtmlElementIdlGaps,
-  wrapHtmlElementConstructor,
-} from "./html-idl-gaps.js";
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
 import { declaredElementNamespace } from "./html-tag.js";
@@ -335,13 +329,8 @@ export {
   retargetHitTestElement,
   retargetHitTestElements,
   cloneClonableShadowRoot,
-  installSvgGeometryMethods,
   getTopModalDialog,
   setFocusContextHooks,
-  computeAccessibleName,
-  computeAccessibleRole,
-  computeImplicitRole,
-  installHtmlElementIdlGaps,
   wrapHtmlElementConstructor,
   resolveElementClass,
   declaredElementNamespace,
@@ -393,9 +382,6 @@ export {
   onNodeDisconnectedForDialog,
   pruneDisconnectedPopovers,
   pruneDisconnectedDialogs,
-  flushCanvasCtx,
-  canvasPngBytes,
-  ensureCanvasOriginClean,
   registerElementClickHook,
 };
 

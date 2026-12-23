@@ -441,9 +441,9 @@ function buildWindow(
   };
 
   const MAX_HISTORY_ENTRIES = 1000;
-  const trimHistoryStack = (maxEntries = MAX_HISTORY_ENTRIES) => {
-    if (historyStack.length <= maxEntries) return;
-    const drop = historyStack.length - maxEntries;
+  const trimHistoryStack = () => {
+    if (historyStack.length <= MAX_HISTORY_ENTRIES) return;
+    const drop = historyStack.length - MAX_HISTORY_ENTRIES;
     historyStack.splice(0, drop);
     historyIndex = Math.max(0, historyIndex - drop);
   };
@@ -453,7 +453,7 @@ function buildWindow(
         getCurrentUrl,
         getDocumentUrl,
         setCurrentUrl: setCurrentUrl ?? undefined,
-        onHistoryCommit: (navigationType, url, _navState, currentIndex, maxEntries) => {
+        onHistoryCommit: (navigationType, url, currentIndex) => {
           // Classic history.state and Navigation API entry.getState() are separate slots
           // (HTML §7.4.2.1); a navigation.navigate() commit leaves classic history.state null.
           if (navigationType === "push") {
@@ -465,7 +465,7 @@ function buildWindow(
             historyStack.length = historyIndex + 1;
             historyStack.push({ url, state: null, scrollX: 0, scrollY: 0 });
             historyIndex = historyStack.length - 1;
-            trimHistoryStack(maxEntries);
+            trimHistoryStack();
           } else if (navigationType === "replace") {
             const current = historyStack[historyIndex];
             historyStack[historyIndex] = {
@@ -483,7 +483,6 @@ function buildWindow(
           }
         },
         scrollTo: (x, y) => windowObj.scrollTo(x, y),
-        getScrollOffset: () => ({ x: windowObj.scrollX, y: windowObj.scrollY }),
       })
     : null;
 
@@ -518,7 +517,6 @@ function buildWindow(
         scrollY: 0,
       });
       historyIndex = historyStack.length - 1;
-      trimHistoryStack();
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
       navController?.syncPush(target);
     },

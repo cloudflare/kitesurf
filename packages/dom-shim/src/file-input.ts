@@ -9,6 +9,7 @@
 
 import type * as Idl from "./idl/types.generated.js";
 import { ksGlobal, ksGlobalByKey } from "./state.js";
+import { asciiLowercase } from "./util/strings.js";
 import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 
 export const fileInputFiles: Map<number, File[]> = new Map();
@@ -166,160 +167,446 @@ export class KsFile extends NativeFile {
   }
 }
 
-// A minimal DataTransfer for the `input.files = dt.files` pattern
-// (drag-and-drop and paste polyfills, WPT file-upload tests).
-// DataTransferItem and DataTransferItemList have no IDL constructor; only
-// this module, which holds the token, makes them.
-const DATA_TRANSFER_TOKEN = Symbol("kitesurf-data-transfer");
+// DataTransfer, DataTransferItem and DataTransferItemList: one authoritative drag
+// data store shared by drag, clipboard and input.files polyfills.
+const MAX_DATA_TRANSFER_ITEMS = 1024;
+const MAX_ARRAY_INDEX = 0xfffffffe;
+const ASCII_WHITESPACE = "\t\n\f\r ";
 
-class KsDataTransferItem implements Idl.DataTransferItem {
-  readonly #type: string;
-  readonly #data: string | File;
-  constructor(token: symbol, type: string, data: string | File) {
-    if (token !== DATA_TRANSFER_TOKEN) throw new TypeError("Illegal constructor");
-    this.#type = type;
-    this.#data = data;
+const DROP_EFFECTS = ["none", "copy", "link", "move"] as const;
+const EFFECT_ALLOWEDS = [
+  "none",
+  "copy",
+  "copyLink",
+  "copyMove",
+  "link",
+  "linkMove",
+  "move",
+  "all",
+  "uninitialized",
+] as const;
+type DropEffect = (typeof DROP_EFFECTS)[number];
+type EffectAllowed = (typeof EFFECT_ALLOWEDS)[number];
+const DROP_EFFECT_SET: ReadonlySet<string> = new Set<string>(DROP_EFFECTS);
+const EFFECT_ALLOWED_SET: ReadonlySet<string> = new Set<string>(EFFECT_ALLOWEDS);
+
+function trimAsciiWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && ASCII_WHITESPACE.includes(value[start])) start++;
+  while (end > start && ASCII_WHITESPACE.includes(value[end - 1])) end--;
+  return value.slice(start, end);
+}
+
+// An array index key is a canonical integer in 0..2**32-2; "01" and "-1" are not.
+function isArrayIndexKey(key: string): number | null {
+  if (key.length === 0 || key.length > 10) return null;
+  const index = Number(key);
+  if (!Number.isInteger(index) || index < 0 || index > MAX_ARRAY_INDEX) return null;
+  return String(index) === key ? index : null;
+}
+
+function indexOfKey(key: PropertyKey): number | null {
+  return typeof key === "string" ? isArrayIndexKey(key) : null;
+}
+
+function domException(message: string, name: string): Error {
+  const ctor: typeof DOMException | undefined = ksGlobal.DOMException;
+  if (ctor !== undefined) return new ctor(message, name);
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+function requireArguments(
+  iface: string,
+  operation: string,
+  required: number,
+  present: number,
+): void {
+  if (present >= required) return;
+  const plural = required === 1 ? "argument" : "arguments";
+  throw new TypeError(
+    `Failed to execute '${operation}' on '${iface}': ${required} ${plural} required, but only ` +
+      `${present} present.`,
+  );
+}
+
+interface StoreEntry {
+  readonly kind: "string" | "file";
+  readonly type: string;
+  readonly stringData: string | null;
+  readonly fileData: File | null;
+  readonly item: KsDataTransferItem;
+}
+
+type StoreEntryFields = Omit<StoreEntry, "item">;
+
+interface DataTransferStore {
+  readonly entries: StoreEntry[];
+  dropEffect: DropEffect;
+  effectAllowed: EffectAllowed;
+  typesCache: readonly string[] | null;
+  filesCache: KsFileList | null;
+  itemList: KsDataTransferItemList | null;
+}
+
+interface ItemState {
+  entry: StoreEntry | null;
+}
+
+const ITEM_TOKEN = Symbol("kitesurf-data-transfer-item");
+const ITEM_LIST_TOKEN = Symbol("kitesurf-data-transfer-item-list");
+
+const itemStates = new WeakMap<object, ItemState>();
+const itemListStores = new WeakMap<object, DataTransferStore>();
+const dataTransferStores = new WeakMap<object, DataTransferStore>();
+
+function stateOf<T>(map: WeakMap<object, T>, receiver: unknown): T {
+  if (receiver === null || typeof receiver !== "object") {
+    throw new TypeError("Illegal invocation");
   }
-  get kind() {
-    return typeof this.#data === "string" ? "string" : "file";
+  const state = map.get(receiver);
+  if (state === undefined) throw new TypeError("Illegal invocation");
+  return state;
+}
+
+export class KsDataTransferItem implements Idl.DataTransferItem {
+  constructor(token?: symbol, state?: ItemState) {
+    if (token !== ITEM_TOKEN || state === undefined) throw new TypeError("Illegal constructor");
+    itemStates.set(this, state);
   }
-  get type() {
-    return this.#type;
+
+  get kind(): string {
+    return stateOf(itemStates, this).entry?.kind ?? "";
   }
-  getAsFile() {
-    return typeof this.#data === "string" ? null : this.#data;
+
+  get type(): string {
+    return stateOf(itemStates, this).entry?.type ?? "";
   }
-  getAsString(callback: Idl.FunctionStringCallback | null) {
-    const data = this.#data;
-    if (typeof data === "string" && typeof callback === "function") {
-      queueMicrotask(() => callback(data));
+
+  getAsFile(): File | null {
+    const entry = stateOf(itemStates, this).entry;
+    return entry !== null && entry.kind === "file" ? entry.fileData : null;
+  }
+
+  getAsString(callback?: Idl.FunctionStringCallback | null): void {
+    const entry = stateOf(itemStates, this).entry;
+    if (callback === null || callback === undefined) return;
+    if (typeof callback !== "function") {
+      throw new TypeError(
+        "Failed to execute 'getAsString' on 'DataTransferItem': parameter 1 is not of type " +
+          "'FunctionStringCallback'.",
+      );
     }
+    if (entry === null || entry.kind !== "string") return;
+    const data = entry.stringData ?? "";
+    queueMicrotask(() => callback(data));
   }
 }
 
-// Items are only reachable by iteration (idl/type-gaps.json).
-class KsDataTransferItemList implements Idl.DataTransferItemList {
-  readonly #items: KsDataTransferItem[] = [];
-  constructor(token: symbol) {
-    if (token !== DATA_TRANSFER_TOKEN) throw new TypeError("Illegal constructor");
-  }
-  get length() {
-    return this.#items.length;
-  }
-  // The IDL overloads by argument count: add(data, type) adds a string,
-  // add(file) a File, and anything else fails the conversion to File.
-  add(data: string, type: string): KsDataTransferItem;
-  add(data: Idl.File): KsDataTransferItem;
-  add(data: string | Idl.File, type?: string): KsDataTransferItem {
-    let item: KsDataTransferItem;
-    if (arguments.length >= 2) {
-      item = new KsDataTransferItem(DATA_TRANSFER_TOKEN, String(type), String(data));
-    } else if (data instanceof NativeFile) {
-      item = new KsDataTransferItem(DATA_TRANSFER_TOKEN, data.type, data);
-    } else {
-      throw new TypeError(
-        "Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.",
-      );
+export class KsDataTransferItemList implements Idl.DataTransferItemList {
+  constructor(token?: symbol, store?: DataTransferStore) {
+    if (token !== ITEM_LIST_TOKEN || store === undefined) {
+      throw new TypeError("Illegal constructor");
     }
-    this.#items.push(item);
-    return item;
+    return createItemListProxy(this, store);
   }
-  remove(index: number) {
-    const i = Number(index) | 0;
-    if (i >= 0 && i < this.#items.length) this.#items.splice(i, 1);
+
+  get length(): number {
+    return stateOf(itemListStores, this).entries.length;
   }
-  clear() {
-    this.#items.length = 0;
+
+  add(data: string, type: string): KsDataTransferItem | null;
+  add(data: File): KsDataTransferItem | null;
+  add(data: string | File, type: string | undefined = undefined): KsDataTransferItem | null {
+    const store = stateOf(itemListStores, this);
+    if (arguments.length >= 2) return addStringItem(store, String(data), String(type));
+    if (data instanceof KsFile || data instanceof ksGlobal.File) {
+      return addEntry(store, {
+        kind: "file",
+        type: String(data.type ?? ""),
+        stringData: null,
+        fileData: data,
+      });
+    }
+    throw new TypeError(
+      "Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.",
+    );
   }
-  [Symbol.iterator](): IterableIterator<KsDataTransferItem> {
-    return this.#items[Symbol.iterator]();
+
+  remove(index: number): void {
+    const store = stateOf(itemListStores, this);
+    requireArguments("DataTransferItemList", "remove", 1, arguments.length);
+    const position = Number(index) >>> 0;
+    if (position >= store.entries.length) return;
+    removeEntryAt(store, position);
   }
+
+  clear(): void {
+    const store = stateOf(itemListStores, this);
+    if (store.entries.length === 0) return;
+    for (const entry of store.entries) disableEntryItem(entry);
+    store.entries.length = 0;
+    store.typesCache = null;
+    store.filesCache = null;
+  }
+
+  *[Symbol.iterator](): IterableIterator<KsDataTransferItem> {
+    for (const entry of stateOf(itemListStores, this).entries) yield entry.item;
+  }
+}
+
+function createItemListProxy(
+  target: KsDataTransferItemList,
+  store: DataTransferStore,
+): KsDataTransferItemList {
+  const entryAt = (index: number): StoreEntry | undefined =>
+    index < store.entries.length ? store.entries[index] : undefined;
+  const proxy = new Proxy(target, {
+    get(list, key, receiver) {
+      const index = indexOfKey(key);
+      if (index !== null) return entryAt(index)?.item;
+      return Reflect.get(list, key, receiver);
+    },
+    has(list, key) {
+      const index = indexOfKey(key);
+      if (index !== null) return entryAt(index) !== undefined;
+      return Reflect.has(list, key);
+    },
+    set(list, key, value) {
+      if (indexOfKey(key) !== null) return false;
+      return Reflect.set(list, key, value);
+    },
+    getOwnPropertyDescriptor(list, key) {
+      const index = indexOfKey(key);
+      if (index !== null) {
+        const entry = entryAt(index);
+        return entry === undefined
+          ? undefined
+          : { value: entry.item, writable: false, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(list, key);
+    },
+    ownKeys(list) {
+      const keys = new Set<string | symbol>();
+      for (let i = 0; i < store.entries.length; i++) keys.add(String(i));
+      for (const key of Reflect.ownKeys(list)) keys.add(key);
+      return [...keys];
+    },
+  });
+  itemListStores.set(proxy, store);
+  return proxy;
+}
+
+function disableEntryItem(entry: StoreEntry): void {
+  const state = itemStates.get(entry.item);
+  if (state !== undefined) state.entry = null;
+}
+
+function addEntry(store: DataTransferStore, fields: StoreEntryFields): KsDataTransferItem {
+  if (store.entries.length >= MAX_DATA_TRANSFER_ITEMS) {
+    throw domException("The drag data store is full.", "QuotaExceededError");
+  }
+  const state: ItemState = { entry: null };
+  const item = new KsDataTransferItem(ITEM_TOKEN, state);
+  const entry: StoreEntry = { ...fields, item };
+  state.entry = entry;
+  store.entries.push(entry);
+  store.typesCache = null;
+  if (fields.kind === "file") store.filesCache = null;
+  return item;
+}
+
+function addStringItem(store: DataTransferStore, data: string, type: string): KsDataTransferItem {
+  const normalized = asciiLowercase(type);
+  if (store.entries.some((entry) => entry.kind === "string" && entry.type === normalized)) {
+    throw domException(`An item already exists for type '${normalized}'.`, "NotSupportedError");
+  }
+  return addEntry(store, {
+    kind: "string",
+    type: normalized,
+    stringData: data,
+    fileData: null,
+  });
+}
+
+function removeEntryAt(store: DataTransferStore, position: number): void {
+  const removed = store.entries.splice(position, 1)[0];
+  if (removed === undefined) return;
+  disableEntryItem(removed);
+  store.typesCache = null;
+  if (removed.kind === "file") store.filesCache = null;
+}
+
+function removeStringEntry(store: DataTransferStore, type: string): void {
+  const index = store.entries.findIndex((entry) => entry.kind === "string" && entry.type === type);
+  if (index < 0) return;
+  removeEntryAt(store, index);
+}
+
+function clearStringEntries(store: DataTransferStore): void {
+  const kept = store.entries.filter((entry) => {
+    if (entry.kind !== "string") return true;
+    disableEntryItem(entry);
+    return false;
+  });
+  if (kept.length === store.entries.length) return;
+  store.entries.length = 0;
+  store.entries.push(...kept);
+  store.typesCache = null;
+}
+
+function isEffect<T extends string>(set: ReadonlySet<string>, value: unknown): value is T {
+  return typeof value === "string" && set.has(value);
 }
 
 export class KsDataTransfer implements Idl.DataTransfer {
-  readonly #items = new KsDataTransferItemList(DATA_TRANSFER_TOKEN);
-  readonly #data = new Map<string, string>();
-  #filesCache: KsFileList | undefined;
-  // The setters neither convert nor check the value; the spec ignores
-  // values that are not one of the effect keywords.
-  #dropEffect = "none";
-  #effectAllowed = "uninitialized";
-  get items() {
-    return this.#items;
+  constructor() {
+    const store: DataTransferStore = {
+      entries: [],
+      dropEffect: "none",
+      effectAllowed: "none",
+      typesCache: null,
+      filesCache: null,
+      itemList: null,
+    };
+    dataTransferStores.set(this, store);
   }
-  get dropEffect() {
-    return this.#dropEffect;
+
+  get dropEffect(): string {
+    return stateOf(dataTransferStores, this).dropEffect;
   }
-  set dropEffect(v: string) {
-    this.#dropEffect = v;
+
+  set dropEffect(value: string) {
+    const store = stateOf(dataTransferStores, this);
+    if (isEffect<DropEffect>(DROP_EFFECT_SET, value)) store.dropEffect = value;
   }
-  get effectAllowed() {
-    return this.#effectAllowed;
+
+  get effectAllowed(): string {
+    return stateOf(dataTransferStores, this).effectAllowed;
   }
-  set effectAllowed(v: string) {
-    this.#effectAllowed = v;
+
+  set effectAllowed(value: string) {
+    const store = stateOf(dataTransferStores, this);
+    if (isEffect<EffectAllowed>(EFFECT_ALLOWED_SET, value)) store.effectAllowed = value;
   }
-  get files(): KsFileList {
-    const files: File[] = [];
-    for (const item of this.#items) {
-      const file = item.getAsFile();
-      if (file) files.push(file);
+
+  get items(): KsDataTransferItemList {
+    const store = stateOf(dataTransferStores, this);
+    if (store.itemList === null) {
+      store.itemList = new KsDataTransferItemList(ITEM_LIST_TOKEN, store);
     }
-    // WPT files.html reads dt.files more than once and assigns it to
-    // input.files, so the list keeps its identity while the files match.
-    const cached = this.#filesCache;
-    if (cached && cached.length === files.length && files.every((f, i) => cached[i] === f)) {
+    return store.itemList;
+  }
+
+  get types(): readonly string[] {
+    const store = stateOf(dataTransferStores, this);
+    const cached = store.typesCache;
+    if (cached !== null) return cached;
+    const types: string[] = [];
+    let hasFile = false;
+    for (const entry of store.entries) {
+      if (entry.kind === "string") types.push(entry.type);
+      else hasFile = true;
+    }
+    if (hasFile) types.push("Files");
+    const frozen = Object.freeze(types);
+    store.typesCache = frozen;
+    return frozen;
+  }
+
+  get files(): KsFileList {
+    const store = stateOf(dataTransferStores, this);
+    const files: File[] = [];
+    for (const entry of store.entries) {
+      if (entry.kind === "file" && entry.fileData !== null) files.push(entry.fileData);
+    }
+    const cached = store.filesCache;
+    if (
+      cached !== null &&
+      cached.length === files.length &&
+      files.every((f, i) => cached[i] === f)
+    ) {
       return cached;
     }
-    return (this.#filesCache = makeFileList(files));
+    return (store.filesCache = fileListFor(files));
   }
-  get types(): string[] {
-    const types = [...this.#data.keys()];
-    for (const item of this.#items) {
-      if (item.kind === "file" && !types.includes("Files")) types.push("Files");
+
+  setData(format: string, data: string): void {
+    const store = stateOf(dataTransferStores, this);
+    requireArguments("DataTransfer", "setData", 2, arguments.length);
+    const normalized = normalizeDataTransferFormat(format, false).format;
+    removeStringEntry(store, normalized);
+    addEntry(store, {
+      kind: "string",
+      type: normalized,
+      stringData: String(data),
+      fileData: null,
+    });
+  }
+
+  getData(format: string): string {
+    const store = stateOf(dataTransferStores, this);
+    requireArguments("DataTransfer", "getData", 1, arguments.length);
+    const normalized = normalizeDataTransferFormat(format, true);
+    for (const entry of store.entries) {
+      if (entry.kind !== "string" || entry.type !== normalized.format) continue;
+      const value = entry.stringData ?? "";
+      return normalized.convertToUrl ? extractFirstUriFromList(value) : value;
     }
-    return types;
+    return "";
   }
-  setData(format: string, data: string) {
-    this.#data.set(normalizeFormat(format), String(data));
+
+  clearData(format: string | undefined = undefined): void {
+    const store = stateOf(dataTransferStores, this);
+    if (arguments.length === 0 || format === undefined) {
+      clearStringEntries(store);
+      return;
+    }
+    removeStringEntry(store, normalizeDataTransferFormat(format, false).format);
   }
-  getData(format: string) {
-    return this.#data.get(normalizeFormat(format)) || "";
-  }
-  clearData(format?: string) {
-    if (format === undefined) this.#data.clear();
-    else this.#data.delete(normalizeFormat(format));
-  }
-  setDragImage(_image: Idl.Element, _x: number, _y: number) {
-    /* no drag UI */
+
+  setDragImage(image: Idl.Element, _x: number, _y: number): void {
+    stateOf(dataTransferStores, this);
+    requireArguments("DataTransfer", "setDragImage", 3, arguments.length);
+    if (Reflect.get(image, "nodeType") !== 1) {
+      throw new TypeError(
+        "Failed to execute 'setDragImage' on 'DataTransfer': parameter 1 is not of type 'Element'.",
+      );
+    }
   }
 }
 
-function normalizeFormat(format: string): string {
-  const f = String(format).toLowerCase();
-  if (f === "text") return "text/plain";
-  if (f === "url") return "text/uri-list";
-  return f;
+export function normalizeDataTransferFormat(
+  format: string,
+  forGetData: boolean,
+): { readonly format: string; readonly convertToUrl: boolean } {
+  const raw = String(format);
+  const trimmedLower = asciiLowercase(trimAsciiWhitespace(raw));
+  if (trimmedLower === "text") return { format: "text/plain", convertToUrl: false };
+  if (trimmedLower === "url") return { format: "text/uri-list", convertToUrl: forGetData };
+  if (forGetData && trimmedLower.startsWith("text/uri-list;")) {
+    return { format: "text/uri-list", convertToUrl: false };
+  }
+  return { format: asciiLowercase(raw), convertToUrl: false };
 }
 
-finalizeInterface(
-  KsDataTransfer,
-  idlInterfaceMeta("DataTransfer", { brandOps: true, brandAttrs: true }),
-);
-finalizeInterface(
-  KsDataTransferItem,
-  idlInterfaceMeta("DataTransferItem", {
-    brandOps: true,
-    brandAttrs: true,
-  }),
-);
-finalizeInterface(
-  KsDataTransferItemList,
-  idlInterfaceMeta("DataTransferItemList", {
-    brandOps: true,
-    brandAttrs: true,
-  }),
-);
+export function extractFirstUriFromList(uriList: string): string {
+  for (const line of uriList.split(/\r?\n/u)) {
+    if (line.length === 0 || line.startsWith("#")) continue;
+    return line;
+  }
+  return "";
+}
+
+for (const [cls, name] of [
+  [KsDataTransfer, "DataTransfer"],
+  [KsDataTransferItem, "DataTransferItem"],
+  [KsDataTransferItemList, "DataTransferItemList"],
+] as const) {
+  finalizeInterface(cls, idlInterfaceMeta(name, { brandOps: true }));
+}
 
 // The classes keep their Ks prefix in source; the exposed names match the
 // platform for feature detection and idlharness.

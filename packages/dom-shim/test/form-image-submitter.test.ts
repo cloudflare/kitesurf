@@ -274,7 +274,10 @@ function buildForm(
   return { form, image, button };
 }
 
-function stringEntries(entries: ReadonlyArray<[name: string, value: string | File]>): string[] {
+function stringEntries(
+  entries: ReadonlyArray<[name: string, value: string | File]> | null,
+): string[] {
+  if (entries === null) throw new Error("expected form entries");
   return entries.map(([n, v]) => `${n}=${v}`);
 }
 

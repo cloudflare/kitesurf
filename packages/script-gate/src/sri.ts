@@ -31,28 +31,14 @@ const SUBTLE_NAME: Record<SriAlgorithm, string> = {
 const SRI_WHITESPACE = /[\t\n\f\r ]+/;
 const BASE64_DIGEST_PATTERN = /^[A-Za-z0-9+/\-_]+={0,2}$/;
 
-// SRI §3.3.1 option-expression = 1*( VCHAR ): every `?option` segment must be non-empty
-// printable ASCII (0x21..0x7E).
-function isValidSriOptions(options: string): boolean {
-  if (options === "") return false;
-  for (let index = 0; index < options.length; index++) {
-    const code = options.charCodeAt(index);
-    if (code < 0x21 || code > 0x7e) return false;
-  }
-  return true;
-}
-
 export function parseIntegrity(attribute: string | null | undefined): SriMetadataEntry[] {
   if (!attribute) return [];
   const entries: SriMetadataEntry[] = [];
   for (const token of attribute.split(SRI_WHITESPACE)) {
     if (!token) continue;
-    const question = token.indexOf("?");
-    if (question >= 0) {
-      const options = token.slice(question + 1).split("?");
-      if (!options.every(isValidSriOptions)) continue;
-    }
-    const noOptions = question < 0 ? token : token.slice(0, question);
+    // Options never affect the digest. A malformed one must not discard the token, because
+    // losing the only digest would let the resource load unchecked.
+    const noOptions = token.split("?")[0] ?? "";
     const dash = noOptions.indexOf("-");
     if (dash <= 0) continue;
     const normalizedAlgorithm = noOptions.slice(0, dash).toLowerCase();

@@ -11,6 +11,7 @@ import { isEventListenerAllowed } from "./events/dispatch.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { dom, ksGlobal, opts } from "./state.js";
 import { ksInternals } from "./internals.js";
+import { finalizeInterface } from "./webidl.js";
 
 type TaskScheduler = (fn: () => void, ms: number) => unknown;
 type Direction = "normal" | "reverse" | "alternate" | "alternate-reverse";
@@ -1322,39 +1323,97 @@ export function animateElement(
   return animation;
 }
 
-type AnimationsCollectorHook = (
-  root: unknown,
-  subtree: boolean,
-  webAnimations: readonly KsAnimation[],
-) => KsAnimation[];
-
-let animationsCollectorHook: AnimationsCollectorHook | null = null;
-
-export function setAnimationsCollectorHook(hook: AnimationsCollectorHook | null): void {
-  animationsCollectorHook = hook;
-}
-
 // getAnimations(): live animations whose effect targets `root`, or with `subtree` any
 // element inside it, in composite order (creation order, as ids are minted).
 export function animationsFor(root: unknown, subtree: boolean): KsAnimation[] {
-  if (animationsCollectorHook !== null) {
-    return animationsCollectorHook(root, subtree, Array.from(relevantAnimations));
-  }
   const out: KsAnimation[] = [];
   for (const animation of relevantAnimations) {
-    const effect = animation.effect;
-    const target = effect instanceof KsKeyframeEffect ? effect.target : null;
-    if (!target || animation.playState === "idle") continue;
-    const contains: unknown =
-      subtree && typeof root === "object" && root !== null
-        ? Reflect.get(root, "contains")
-        : undefined;
-    if (
-      target === root ||
-      (typeof contains === "function" && Reflect.apply(contains, root, [target]) === true)
-    ) {
-      out.push(animation);
-    }
+    if (isRelevantInRoot(animation, root, subtree)) out.push(animation);
   }
   return out.sort((a, b) => a._ksId - b._ksId);
 }
+
+// The relevance filter `getAnimations()` applies: which effects draw, and where they draw.
+function fillOf(effect: KsKeyframeEffect): string {
+  const fill = effect._timing.fill;
+  return fill === "auto" ? "none" : fill;
+}
+
+function targetOf(animation: KsAnimation): Idl.Element | null {
+  const effect = animation.effect;
+  return effect instanceof KsKeyframeEffect ? effect.target : null;
+}
+
+// Web Animations 1 §6.4: idle effects, and finished effects that do not fill, draw nothing.
+function isAnimationRelevant(animation: KsAnimation): boolean {
+  const effect = animation.effect;
+  if (!(effect instanceof KsKeyframeEffect) || effect.target === null) return false;
+  const state = animation.playState;
+  if (state === "idle") return false;
+  if (state !== "finished") return true;
+  const fill = fillOf(effect);
+  if (fill === "forwards" || fill === "both") return true;
+  const current = animation.currentTime ?? 0;
+  return animation.playbackRate < 0 && current > 0;
+}
+
+function matchesRoot(root: unknown, subtree: boolean, target: Idl.Element | null): boolean {
+  if (target === null) return false;
+  if (target === root) return true;
+  if (!subtree || typeof root !== "object" || root === null) return false;
+  const contains: unknown = Reflect.get(root, "contains");
+  return typeof contains === "function" && Reflect.apply(contains, root, [target]) === true;
+}
+
+function isRelevantInRoot(animation: KsAnimation, root: unknown, subtree: boolean): boolean {
+  return isAnimationRelevant(animation) && matchesRoot(root, subtree, targetOf(animation));
+}
+
+// CSS Animations 2 / CSS Transitions 2: the CSSAnimation and CSSTransition interfaces. No
+// producer materializes them yet, so they stay interfaces and no instance can be created.
+
+const CSS_ANIMATION_TOKEN = Symbol("kitesurf.css-animation");
+const CSS_TRANSITION_TOKEN = Symbol("kitesurf.css-transition");
+
+/** CSS Animations 2 `CSSAnimation`, an Animation carrying the `@keyframes` name. */
+export class KsCSSAnimation extends KsAnimation {
+  // No producer materializes one yet, so no page path constructs it; the token keeps the
+  // super call unreachable.
+  constructor(token?: unknown) {
+    if (token !== CSS_ANIMATION_TOKEN) throw new TypeError("Illegal constructor");
+    super();
+  }
+  get animationName(): string {
+    throw new TypeError("Illegal invocation");
+  }
+}
+
+/** CSS Transitions 2 `CSSTransition`, an Animation carrying the transitioned property. */
+export class KsCSSTransition extends KsAnimation {
+  constructor(token?: unknown) {
+    if (token !== CSS_TRANSITION_TOKEN) throw new TypeError("Illegal constructor");
+    super();
+  }
+  get transitionProperty(): string {
+    throw new TypeError("Illegal invocation");
+  }
+}
+
+finalizeInterface(KsCSSAnimation, {
+  name: "CSSAnimation",
+  length: 0,
+  parent: KsAnimation,
+  brandAttrs: true,
+});
+finalizeInterface(KsCSSTransition, {
+  name: "CSSTransition",
+  length: 0,
+  parent: KsAnimation,
+  brandAttrs: true,
+});
+
+/** The CSSAnimation/CSSTransition interface objects the page global installs. */
+export const CSS_ANIMATIONS_INTERFACES = {
+  CSSAnimation: KsCSSAnimation,
+  CSSTransition: KsCSSTransition,
+} as const;
