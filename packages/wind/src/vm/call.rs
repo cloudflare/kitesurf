@@ -130,7 +130,9 @@ fn coerce_sloppy_this(
 pub(crate) use accessor::{
     call_getter, enter_fast_accessor, enter_field_init, enter_getter, enter_private, enter_setter,
 };
-pub(crate) use callback::{Callback, finish_invoked, with_callback};
+pub(crate) use callback::{
+    Callback, call_reaction_handler, finish_invoked, with_callback, with_microtask_drain,
+};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::fast_return;

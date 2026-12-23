@@ -127,6 +127,9 @@ impl Vm {
         if let Some(value) = self.pending_throw {
             visit(value);
         }
+        if let Some(promise) = self.pending_rejection {
+            visit(Value::from_object(promise));
+        }
         if let Some(global) = self.global_object {
             visit(Value::from_object(global));
         }

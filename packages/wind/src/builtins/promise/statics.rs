@@ -32,8 +32,25 @@ pub(super) fn promise_resolve(
     args: &[Value],
 ) -> R<Value> {
     check_receiver(this, "PromiseResolve")?;
+    let value = arg(args, 0);
+    if protocol::is_intrinsic_ctor(vm, this) {
+        if !value.is_object() {
+            return Ok(Value::from_object(super::state::new_fulfilled_promise(
+                vm, value,
+            )));
+        }
+        if let Some(id) = value.as_object() {
+            if protocol::is_plain(vm, id) {
+                return Ok(value);
+            }
+            if crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|then| !then.is_object()) {
+                return Ok(Value::from_object(super::state::new_fulfilled_promise(
+                    vm, value,
+                )));
+            }
+        }
+    }
     with_roots(vm, |vm| {
-        let value = arg(args, 0);
         vm.root_temp(this);
         vm.root_temp(value);
         protocol::promise_resolve(vm, host, this, value)

@@ -243,3 +243,218 @@ fn a_page_that_replaces_promise_does_not_change_async_functions() {
     engine.eval_script(source).expect("setup");
     assert_eq!(engine.eval_script("log.join()").expect("log"), "true,1,2,3");
 }
+
+#[test]
+fn inline_async_functions_match_v8_across_returns_throws_finally_and_this() {
+    let source = r#"
+        var out = "";
+        function run() {
+          out = "";
+          const log = [];
+          const add = v => { out += (out ? "|" : "") + String(v); };
+          const settle = p => p.then(
+            v => String(v),
+            e => e && e.name === "SyntaxError" ? e.name : (e && e.message ? e.message : e),
+          );
+          const obj = { tag: "o", valueOf() { return "o"; } };
+          async function empty() {}
+          async function retObj(o) { return o && o.a !== undefined ? o.a : o; }
+          const inner = Promise.resolve(7);
+          async function retProm(p) { return p; }
+          async function retThenable(v) { return { then(res) { res(v + 1); } }; }
+          async function retThrowThen() {
+            return { get then() { throw new Error("bad-then"); } };
+          }
+          async function syncThrow() { throw "boom"; }
+          function helperThrow() { throw "from-helper"; }
+          async function callHelperThrow() { return helperThrow(); }
+          async function builtinThrow() { return JSON.parse("{"); }
+          async function finRetOver() { try { return 1; } finally { return 2; } }
+          async function finRetKeep() { try { return 1; } finally { log.push("fin"); } }
+          async function finThrowOver() { try { throw 1; } finally { return 2; } }
+          async function finRetThrow() { try { return 1; } finally { throw "fin-err"; } }
+          async function sloppyThis() {
+            return this === globalThis ? "g" : typeof this + ":" + this;
+          }
+          async function strictThis() {
+            "use strict";
+            return this === undefined ? "u" : typeof this + ":" + this;
+          }
+          const bound = retObj.bind(null, 99);
+          try { new empty(); } catch (e) { add(e.name); }
+          const wrapped = retProm(inner);
+          const results = [
+            settle(empty()),
+            settle(retObj({ a: 1 })),
+            settle(wrapped.then(v => (wrapped !== inner) + ":" + v)),
+            settle(retThenable(4)),
+            settle(retThrowThen()),
+            settle(syncThrow()),
+            settle(callHelperThrow()),
+            settle(builtinThrow()),
+            settle(finRetOver()),
+            settle(finRetKeep()),
+            settle(finThrowOver()),
+            settle(finRetThrow()),
+            settle(sloppyThis()),
+            settle(sloppyThis.call(1)),
+            settle(sloppyThis.call(obj)),
+            settle(strictThis()),
+            settle(bound()),
+          ];
+          add(log.join());
+          Promise.all(results).then(values => { for (const v of values) add(v); });
+        }
+    "#;
+    let expected = "TypeError|fin|undefined|1|true:7|5|bad-then|boom|from-helper|SyntaxError|\
+                    2|1|2|fin-err|g|object:1|object:o|u|99";
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script(source).expect("setup");
+    assert_eq!(engine.eval_script("run(); 0").expect("pass 1"), "0");
+    assert_eq!(engine.eval_script("out").expect("out 1"), expected);
+    assert_eq!(engine.eval_script("out = ''; 0").expect("reset"), "0");
+    assert_eq!(engine.eval_script("run(); 0").expect("pass 2"), "0");
+    assert_eq!(engine.eval_script("out").expect("out 2"), expected);
+
+    let mut lazy = Engine::new().expect("lazy");
+    lazy.realm_mut().vm.enable_lazy_compilation_forced();
+    let lazy_source = r#"
+        async function lazySync(x) { return x + 1; }
+        async function lazyWait(x) { return (await x) + 1; }
+    "#;
+    lazy.eval_script(lazy_source).expect("lazy setup");
+    lazy.eval_script(
+        "var lazyOut = ''; Promise.all([lazySync(1), lazySync(2), lazyWait(10)]) \
+         .then(v => { lazyOut = v.join(','); }); 0",
+    )
+    .expect("lazy run");
+    assert_eq!(lazy.eval_script("lazyOut").expect("lazy out"), "2,3,11");
+
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    realm
+        .vm
+        .eval_source("async function syncLeaf(x) { return x + 1; }", host)
+        .expect("sync leaf setup");
+    realm.vm.eval_source("syncLeaf(0)", host).expect("warm");
+    let before_nested = total(Event::NestedRun);
+    let before_slow = total(Event::SlowCall);
+    realm
+        .vm
+        .eval_source("for (let i = 0; i < 50; i++) syncLeaf(i);", host)
+        .expect("calls");
+    assert_eq!(total(Event::NestedRun) - before_nested, 1);
+    assert_eq!(total(Event::SlowCall) - before_slow, 0);
+}
+
+#[test]
+fn plain_promise_resolve_then_catch_and_handler_fast_paths_match_v8() {
+    let source = r#"
+        var out = "";
+        function run() {
+          const orig = Promise.resolve(10);
+          class Sub extends Promise {}
+          const subRes = Sub.resolve(orig);
+          const subThen = subRes.then(v => v + 1);
+          const subCatch = Sub.reject("e").catch(e => e + "!");
+          const outcome = p => p.then(v => String(v), e => e && e.name ? e.name : String(e));
+          const entries = [
+            Promise.resolve(),
+            Promise.resolve("hi"),
+            Promise.resolve({ x: 42 }).then(v => v.x),
+            Promise.resolve(orig).then(v => (Promise.resolve(orig) === orig) + ":" + v),
+            Promise.resolve({ then(res) { res(5); } }),
+            Promise.resolve({ get then() { throw "getter-err"; } }),
+            Promise.all([subThen, subCatch]).then(([v]) => [
+              subRes instanceof Sub, subThen instanceof Sub, subCatch instanceof Sub, v,
+            ].join(":")),
+            subCatch,
+            Promise.resolve(2).then(function (v) {
+              return (this === globalThis ? "g" : "x") + ":" + v;
+            }),
+            Promise.resolve(3).then(function (v) {
+              "use strict";
+              return (this === undefined ? "u" : "x") + ":" + v;
+            }),
+            Promise.resolve(14).then((function (v) { return this.tag + v; }).bind({ tag: "b" })),
+            Promise.resolve(5).then(async v => v + 10),
+            Promise.resolve(6).then(class C {}),
+            Promise.resolve(7).then(() => { throw "h-err"; }),
+            Promise.resolve(8).then(123),
+            Promise.resolve(9).then(new Proxy(v => v * 3 + 1, {})),
+          ];
+          Promise.all(entries.map(outcome)).then(values => { out = values.join("|"); });
+        }
+    "#;
+    let expected = "undefined|hi|42|true:10|5|getter-err|true:true:true:11|e!|\
+                    g:2|u:3|b14|15|TypeError|h-err|8|28";
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script(source).expect("setup");
+    engine.eval_script("run(); 0").expect("run");
+    assert_eq!(engine.eval_script("out").expect("out"), expected);
+
+    let mutated = r#"
+        var out = "";
+        function run() {
+          const p1 = Promise.resolve(1);
+          Object.defineProperty(p1, "constructor", {
+            get() {
+              out += "own-ctor,";
+              return { [Symbol.species]: class extends Promise {} };
+            },
+          });
+          const d1 = p1.then(v => v + 1);
+          const p2 = Promise.reject("x");
+          p2.then = function (a, b) {
+            out += "own-then:";
+            return Promise.prototype.then.call(this, a, b);
+          };
+          const d2 = p2.catch(e => e + "!");
+          Promise.all([d1, d2]).then(([v1, v2]) => {
+            out += String(d1.constructor.species) + ":" + typeof d2.then + "|" + v1 + "," + v2;
+          });
+        }
+    "#;
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script(mutated).expect("mutated setup");
+    engine.eval_script("run(); 0").expect("mutated run");
+    assert_eq!(
+        engine.eval_script("out").expect("mutated out"),
+        "own-ctor,own-then:undefined:function|2,x!"
+    );
+}
+
+#[test]
+fn old_promises_keep_young_results_and_reactions_across_gc() {
+    let mut realm = Realm::new().expect("realm");
+    let host = &mut DefaultHost;
+    let setup = "var p1, p2, p3, p4, r1, r2, r4, out1, out2, out3, out4; \
+        p1 = new Promise(r => { r1 = r; }); \
+        p2 = new Promise(r => { r2 = r; }); \
+        p4 = new Promise(r => { r4 = r; }); \
+        p3 = Promise.resolve({ tag: 'old' });";
+    realm.vm.eval_source(setup, host).expect("setup");
+    realm.vm.collect_garbage(host);
+    let settle = "r1({ tag: 'young' }); r2(42); \
+        p1.then(v => { out1 = v.tag; }); \
+        p2.then(v => { out2 = v; }); \
+        p3.then(v => { out3 = v.tag; }); \
+        p4.then(v => { out4 = v.tag; });";
+    realm.vm.eval_source(settle, host).expect("settle");
+    realm.vm.collect_young(host);
+    realm
+        .vm
+        .eval_source("r4({ tag: 'late' });", host)
+        .expect("settle late");
+    realm.vm.collect_young(host);
+    drain_microtasks(&mut realm.vm, host, usize::MAX).expect("drain");
+    let value = realm
+        .vm
+        .eval_source("[out1, out2, out3, out4].join('|')", host)
+        .expect("out");
+    let text = value.as_string().expect("string");
+    assert_eq!(
+        realm.vm.heap.strings.to_rust_string_lossy(text),
+        "young|42|old|late"
+    );
+}

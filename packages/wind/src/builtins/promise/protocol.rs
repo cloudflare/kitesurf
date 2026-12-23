@@ -54,7 +54,8 @@ fn protocol_is_intact(vm: &mut Vm) -> bool {
 
 /// A promise without properties of its own on the original prototype. Looking up `then`,
 /// `constructor` or its species would run no page code and find the originals.
-fn is_plain(vm: &mut Vm, id: ObjectId) -> bool {
+#[inline]
+pub(super) fn is_plain(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Promise
         && header.shape == ShapeId::EMPTY

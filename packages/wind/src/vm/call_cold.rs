@@ -17,8 +17,8 @@ use super::call::{
     unwind_bound_chain,
 };
 use super::frame::{
-    CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
-    FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
+    CallFrame, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
+    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::Vm;
 use super::property_errors;
@@ -164,7 +164,42 @@ pub(crate) fn return_value(
     if let Some(outcome) = super::call::finish_round(vm, host, value) {
         return outcome;
     }
+    if let Some(outcome) = finish_inline_async(vm, host, value) {
+        return outcome;
+    }
     return_unusual(vm, value)
+}
+#[inline(never)]
+fn finish_inline_async(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    mut value: Value,
+) -> Option<ReturnOutcome> {
+    let frame_index = vm.frames.len().checked_sub(1)?;
+    let frame = vm.frames[frame_index];
+    if frame.flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) != FRAME_IS_ASYNC {
+        return None;
+    }
+    if frame.has_cold()
+        && let Some(PendingCompletion::Return(returned)) =
+            exception::take_pending_completion(vm, frame_index)
+    {
+        value = returned;
+    }
+    if vm.open_upvals_top > frame.reg_base {
+        upvalue::close_upvalues(vm, frame.reg_base);
+    }
+    pop_frame_cleanup(vm, frame);
+    let promise = crate::builtins::promise::new_resolved_promise(vm, host, value);
+    if let Some(caller) = vm.frames.last()
+        && frame.ret_dst != NO_RESULT
+    {
+        let dst = caller.reg_base as usize + usize::from(frame.ret_dst);
+        if dst < vm.regs.len() {
+            vm.regs[dst] = Value::from_object(promise);
+        }
+    }
+    Some(ReturnOutcome::Resumed)
 }
 /// Ends generators, traps and whatever else has something to do before it returns. Callbacks return
 /// all the time and must not pay for the registers that this needs.

@@ -16,7 +16,10 @@ mod statics;
 pub(crate) use functions::{call as call_stateful_function, module_url_resolver};
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
 pub(crate) use reactions::{await_value, resolve_intrinsic, wait_for};
-pub(crate) use state::{new_promise, reject_promise, resolve_promise};
+pub(crate) use state::{
+    new_promise, new_rejected_promise_deferred, new_resolved_promise, reject_promise,
+    report_deferred_rejection, resolve_promise,
+};
 
 use crate::atom::Atom;
 use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjectKind, SlabClass};

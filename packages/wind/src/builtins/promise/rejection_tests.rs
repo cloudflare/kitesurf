@@ -146,6 +146,20 @@ fn promise_rejection_events_keep_their_turn() {
             ],
             "",
         ),
+        (
+            &[
+                "async function boom() { throw 1; } boom().catch(() => {}); \
+               queueMicrotask(push(1)); boom(); queueMicrotask(push(2));",
+            ],
+            "reject0@1",
+        ),
+        (
+            &[
+                "var p; async function boom() { throw 1; } boom().catch(() => {}); \
+               p = boom(); queueMicrotask(() => p.catch(() => {}));",
+            ],
+            "reject0@0 handle0@0",
+        ),
     ];
     let failures: Vec<String> = rows
         .iter()

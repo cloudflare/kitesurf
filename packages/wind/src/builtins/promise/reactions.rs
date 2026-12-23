@@ -19,6 +19,33 @@ fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
     value.as_object().filter(|_| is_callable(vm, value))
 }
 
+fn plain_then(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    on_fulfilled: Option<ObjectId>,
+    on_rejected: Option<ObjectId>,
+) -> Value {
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(promise));
+    if let Some(handler) = on_fulfilled {
+        vm.root_temp(Value::from_object(handler));
+    }
+    if let Some(handler) = on_rejected {
+        vm.root_temp(Value::from_object(handler));
+    }
+    let derived = state::new_promise(vm);
+    vm.root_temp(Value::from_object(derived));
+    let reaction = Reaction::Handlers {
+        on_fulfilled,
+        on_rejected,
+        target: ReactionTarget::Promise(derived),
+    };
+    state::react_to(vm, host, promise, reaction);
+    vm.exit_roots(base);
+    Value::from_object(derived)
+}
+
 pub(super) fn promise_then(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(promise) = state::promise_id(vm, this) else {
         // Resolving with a host promise finds this `then` on the shared prototype, so it has
@@ -36,6 +63,26 @@ pub(super) fn promise_then(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Val
             )),
         };
     };
+    if protocol::is_plain(vm, promise) {
+        return Ok(plain_then(
+            vm,
+            host,
+            promise,
+            handler(vm, args, 0),
+            handler(vm, args, 1),
+        ));
+    }
+    promise_then_slow(vm, host, this, args, promise)
+}
+
+#[inline(never)]
+fn promise_then_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+    promise: ObjectId,
+) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(this);
         for &value in args {
@@ -92,6 +139,7 @@ pub(super) fn run(
     host: Host<'_>,
     reaction: Reaction,
     outcome: Result<Value, Value>,
+    guarded: bool,
 ) -> R<()> {
     match reaction {
         Reaction::Handlers {
@@ -104,14 +152,9 @@ pub(super) fn run(
                 Err(reason) => (on_rejected, reason),
             };
             let outcome = match handler {
-                Some(handler) => vm
-                    .call_value(
-                        Value::from_object(handler),
-                        Value::UNDEFINED,
-                        &[value],
-                        host,
-                    )
-                    .map_err(|error| caught_value(vm, &error)),
+                Some(handler) => {
+                    crate::vm::call_reaction_handler(vm, host, handler, value, guarded)
+                }
                 None => outcome,
             };
             let reason = match outcome {
@@ -166,6 +209,11 @@ pub(super) fn call_then(
 }
 
 pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    if let Some(promise) = this.as_object()
+        && protocol::is_plain(vm, promise)
+    {
+        return Ok(plain_then(vm, host, promise, None, handler(vm, args, 0)));
+    }
     with_roots(vm, |vm| {
         let on_rejected = arg(args, 0);
         vm.root_temp(this);

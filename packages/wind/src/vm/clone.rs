@@ -58,6 +58,7 @@ impl Clone for Vm {
             host_microtasks: self.host_microtasks.clone(),
             pending_error: self.pending_error.clone(),
             pending_throw: self.pending_throw,
+            pending_rejection: self.pending_rejection,
             pending_thrown_value: self.pending_thrown_value,
             pending_thrown_error: self.pending_thrown_error.clone(),
             fuel: self.fuel,
