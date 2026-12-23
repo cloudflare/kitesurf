@@ -22,7 +22,7 @@ struct Scope {
 }
 
 #[derive(Default)]
-pub(super) struct ListOrdinals {
+pub(crate) struct ListOrdinals {
     /// Lists around the current element, the innermost last.
     lists: Vec<Scope>,
     /// Numbers of items that are in no list, by parent element.
@@ -31,7 +31,7 @@ pub(super) struct ListOrdinals {
 }
 
 impl ListOrdinals {
-    pub(super) fn enter_list(&mut self, owner: NodeId, before_first: i32, reversed: bool) {
+    pub(crate) fn enter_list(&mut self, owner: NodeId, before_first: i32, reversed: bool) {
         self.lists.push(Scope {
             owner,
             value: before_first,
@@ -41,13 +41,13 @@ impl ListOrdinals {
 
     /// Go on in a list around the part of the page that is built, from the number of the item in
     /// front of that.
-    pub(super) fn go_on_in(&mut self, list: NodeId, number: i32) {
+    pub(crate) fn go_on_in(&mut self, list: NodeId, number: i32) {
         self.enter_list(list, number, false);
         self.outer = self.lists.len();
     }
 
     /// Pops only when `node` is the innermost list.
-    pub(super) fn exit(&mut self, node: NodeId) {
+    pub(crate) fn exit(&mut self, node: NodeId) {
         if self.lists.last().is_some_and(|scope| scope.owner == node) {
             self.lists.pop();
         }
@@ -55,19 +55,19 @@ impl ListOrdinals {
 
     /// Whether an item here is in no list that is being built. If only a part of the page is built,
     /// it can be in one around that.
-    pub(super) fn are_loose(&self) -> bool {
+    pub(crate) fn are_loose(&self) -> bool {
         self.lists.len() == self.outer
     }
 
     /// The innermost list, and the number that it goes on from.
     /// Items outside of any list count by their parent, and have none.
-    pub(super) fn list(&self) -> Option<(NodeId, i32)> {
+    pub(crate) fn list(&self) -> Option<(NodeId, i32)> {
         let scope = self.lists.last()?;
         Some((scope.owner, scope.value))
     }
 
     /// Count one item and return its number.
-    pub(super) fn next_item(
+    pub(crate) fn next_item(
         &mut self,
         parent: Option<NodeId>,
         step: Option<i32>,
@@ -102,11 +102,11 @@ pub(crate) fn list_around(doc: &Document, node: NodeId) -> Option<NodeId> {
     std::iter::successors(Some(node), parent).find(|&node| doc.element(node).is_some_and(is_list))
 }
 
-pub(super) fn is_list(el: &ElementData) -> bool {
+pub(crate) fn is_list(el: &ElementData) -> bool {
     el.ns.is_html() && matches!(&*el.local_name, "ol" | "ul" | "menu" | "dir")
 }
 
-pub(super) fn parse_integer(raw: &str) -> Option<i32> {
+pub(crate) fn parse_integer(raw: &str) -> Option<i32> {
     let mut chars = raw.chars().peekable();
     while chars
         .peek()
@@ -133,7 +133,9 @@ pub(super) fn parse_integer(raw: &str) -> Option<i32> {
         }
         chars.next();
         digits += 1;
-        value = value.checked_mul(10)?.checked_add((c as u8 - b'0') as i64)?;
+        value = value
+            .checked_mul(10)?
+            .checked_add((c as u8 - b'0') as i64)?;
     }
     if digits == 0 {
         return None;
@@ -153,7 +155,7 @@ fn pseudo_is_item(el: &ElementData, pseudo: PseudoElement) -> bool {
         && (style.display == DisplayMode::ListItem || style.is_inline_list_item())
 }
 
-pub(super) fn count_items(doc: &Document, list: NodeId, budget: &mut usize) -> i32 {
+pub(crate) fn count_items(doc: &Document, list: NodeId, budget: &mut usize) -> i32 {
     let mut count = 0i32;
     if let Some(el) = doc.element(list) {
         for pseudo in [PseudoElement::Before, PseudoElement::After] {

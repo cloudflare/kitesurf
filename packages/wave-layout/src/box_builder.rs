@@ -42,7 +42,7 @@ mod children;
 mod fieldset;
 mod first_letter;
 mod inline_split;
-mod ordinals;
+pub(crate) mod ordinals;
 mod ruby;
 
 const MAX_TABLE_SPAN: i64 = 1000;
@@ -52,9 +52,9 @@ const RANGE_HEIGHT: f32 = 16.0;
 const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
-const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
+pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
 const MAX_BOX_DEPTH: usize = 256;
-const PRESCAN_BUDGET: usize = 100_000;
+pub(crate) const PRESCAN_BUDGET: usize = 100_000;
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
@@ -1945,7 +1945,7 @@ fn is_block_container(kind: BoxKind) -> bool {
     )
 }
 
-fn default_display_for_element(el: &ElementData) -> DisplayMode {
+pub(crate) fn default_display_for_element(el: &ElementData) -> DisplayMode {
     let name: &str = &el.local_name;
     match name {
         "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "body" | "html" | "section"
@@ -2455,7 +2455,7 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
 }
 
 /// The box style of `el`, with what its element or display type changes in the computed style.
-fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
+pub(crate) fn element_box_style(el: &ElementData, computed: &ComputedValues) -> BoxStyle {
     let mut style = extract_box_style(computed);
     let display = *computed.get_box().get_display();
     if matches!(
@@ -2514,7 +2514,7 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     })
 }
 
-fn marker_style_from_computed(
+pub(crate) fn marker_style_from_computed(
     value: &CounterStyle,
     scope: NodeId,
     author: &mut AuthorCounterStyles<'_>,
@@ -2529,7 +2529,7 @@ fn marker_style_from_computed(
 
 /// The built-in symbol `marker` draws, which layout sizes by its kind when it is outside. An
 /// author style is text even when it extends a symbol, because its rule can change that text.
-fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
+pub(crate) fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
     let MarkerStyle::BuiltIn(kind) = marker else {
         return None;
     };
@@ -2545,7 +2545,7 @@ fn symbol_list_style(marker: &MarkerStyle) -> Option<ListStyleType> {
 
 /// Natural size of the image that replaces the marker text of a list item with this style.
 /// `None` falls back to `list-style-type`: no image, or one still loading, failed or unsupported.
-fn marker_image_size(doc: &Document, item: &ComputedValues) -> Option<NaturalSize> {
+pub(crate) fn marker_image_size(doc: &Document, item: &ComputedValues) -> Option<NaturalSize> {
     match &item.get_list().list_style_image {
         Image::Url(url) => doc.marker_image_size(url.url()?.as_str()),
         Image::Gradient(_) | Image::Image(_) => Some(NaturalSize::default()),
@@ -2553,7 +2553,7 @@ fn marker_image_size(doc: &Document, item: &ComputedValues) -> Option<NaturalSiz
     }
 }
 
-fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
+pub(crate) fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
     let kind = match value {
         ListStyleType::None => return MarkerStyle::None,
         ListStyleType::Disc => CounterStyleKind::Disc,
@@ -2574,7 +2574,9 @@ fn marker_style_from_box(value: ListStyleType) -> MarkerStyle {
     MarkerStyle::BuiltIn(kind)
 }
 
-fn partition_counter_ops(ops: Vec<CounterOp>) -> (Vec<CounterOp>, Vec<CounterOp>, Vec<CounterOp>) {
+pub(crate) fn partition_counter_ops(
+    ops: Vec<CounterOp>,
+) -> (Vec<CounterOp>, Vec<CounterOp>, Vec<CounterOp>) {
     let mut resets = Vec::new();
     let mut increments = Vec::new();
     let mut sets = Vec::new();
@@ -2589,7 +2591,7 @@ fn partition_counter_ops(ops: Vec<CounterOp>) -> (Vec<CounterOp>, Vec<CounterOp>
 }
 
 /// The author's step for an item. Its own reset adds to an increment and does nothing alone.
-fn list_item_step(ops: &[CounterOp]) -> Option<i32> {
+pub(crate) fn list_item_step(ops: &[CounterOp]) -> Option<i32> {
     let mut increment = None;
     let mut reset = 0i32;
     for op in ops {
@@ -2604,14 +2606,14 @@ fn list_item_step(ops: &[CounterOp]) -> Option<i32> {
     increment.map(|delta| delta.saturating_add(reset))
 }
 
-fn list_item_set(ops: &[CounterOp]) -> Option<i32> {
+pub(crate) fn list_item_set(ops: &[CounterOp]) -> Option<i32> {
     ops.iter().rev().find_map(|op| match op {
         CounterOp::Set { name, value } if name == "list-item" => Some(*value),
         _ => None,
     })
 }
 
-fn list_item_fixed(doc: &Document, node: NodeId, ops: &[CounterOp]) -> Option<i32> {
+pub(crate) fn list_item_fixed(doc: &Document, node: NodeId, ops: &[CounterOp]) -> Option<i32> {
     if let Some(value) = list_item_set(ops) {
         return Some(value);
     }
@@ -2622,7 +2624,7 @@ fn list_item_fixed(doc: &Document, node: NodeId, ops: &[CounterOp]) -> Option<i3
         .and_then(ordinals::parse_integer)
 }
 
-fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i32, bool) {
+pub(crate) fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i32, bool) {
     let is_ol = doc
         .element(node)
         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
@@ -2641,7 +2643,7 @@ fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i32, bool) {
     (before_first, reversed)
 }
 
-fn implicit_list_op(doc: &Document, node: NodeId, tag: &str) -> CounterOp {
+pub(crate) fn implicit_list_op(doc: &Document, node: NodeId, tag: &str) -> CounterOp {
     let (start, reversed) = if tag == "ol" {
         let start = doc
             .attr(node, &LocalName::from("start"))
@@ -2663,7 +2665,7 @@ fn implicit_list_op(doc: &Document, node: NodeId, tag: &str) -> CounterOp {
     }
 }
 
-fn element_display(doc: &Document, node: NodeId) -> Option<(bool, bool)> {
+pub(crate) fn element_display(doc: &Document, node: NodeId) -> Option<(bool, bool)> {
     doc.with_computed_style(node, |cv| {
         let display = cv.get_box().display;
         (
@@ -2673,7 +2675,9 @@ fn element_display(doc: &Document, node: NodeId) -> Option<(bool, bool)> {
     })
 }
 
-fn counter_ops_from_computed(computed: &style::properties::ComputedValues) -> Vec<CounterOp> {
+pub(crate) fn counter_ops_from_computed(
+    computed: &style::properties::ComputedValues,
+) -> Vec<CounterOp> {
     let counters = computed.get_counters();
     let mut ops = Vec::new();
     for pair in counters.counter_reset.iter() {
@@ -2708,7 +2712,7 @@ fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
         .unwrap_or_default()
 }
 
-fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
+pub(crate) fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
     let Some(style) = doc.attr(node, &LocalName::from("style")) else {
         return Vec::new();
     };

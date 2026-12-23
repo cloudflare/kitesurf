@@ -13,6 +13,7 @@ use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use wave_layout::sweep::GeneratedProbe;
 use wave_layout::sweep::IntrinsicProbe;
 use wave_layout::sweep::LinesProbe;
 use wave_layout::sweep::SweepProbe;
@@ -491,6 +492,14 @@ impl DomHandle {
         let mut doc = self.doc.borrow_mut();
         let doc = &mut *doc;
         lines.0.run(&doc.dom, &mut doc.text);
+    }
+
+    /// Compare the generated text walker of `wave_layout::sweep` with the layout of the page.
+    #[wasm_bindgen(js_name = "debugGenerated")]
+    pub fn debug_generated(&self) -> String {
+        self.ensure_layout();
+        let doc = self.doc.borrow();
+        GeneratedProbe::new(&doc.layout, &doc.dom).into_report()
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

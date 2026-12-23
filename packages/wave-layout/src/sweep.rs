@@ -10,6 +10,8 @@ mod content;
 mod flex;
 mod flex_probe;
 mod flow;
+mod generated;
+mod generated_probe;
 mod grid;
 mod grid_probe;
 mod intrinsic;
@@ -25,6 +27,7 @@ mod table_probe;
 mod walk;
 
 pub use flex_probe::flex_probe;
+pub use generated_probe::GeneratedProbe;
 pub use grid_probe::grid_report;
 pub use intrinsic_probe::IntrinsicProbe;
 pub use lines_probe::LinesProbe;
