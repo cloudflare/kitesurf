@@ -1524,7 +1524,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         )
     };
     // Trials stay up to the first one that cannot be the layout of its item. Giving it up frees
-    // the ones after it too, so those are laid out again.
+    // the ones after it too, so those are laid out again. The dry pass keeps what it worked out.
     let mut trial_order: Vec<usize> = items
         .iter()
         .enumerate()
@@ -1532,8 +1532,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         .map(|(index, _)| index)
         .collect();
     trial_order.sort_by_key(|&index| (items[index].y, index));
+    let mut dry_laid: Vec<Option<Laid>> = (0..items.len()).map(|_| None).collect();
     for (pos, &index) in trial_order.iter().enumerate() {
-        if lay_out(ctx, &items[index], true).is_some() {
+        if let Some(laid) = lay_out(ctx, &items[index], true) {
+            dry_laid[index] = Some(laid);
             continue;
         }
         if let Some(trial) = items[index].tried.and_then(|tried| tried.trial) {
@@ -1550,7 +1552,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let tried = items.iter().position(|item| trial_of(item).is_some());
     let trial = tried.and_then(|index| trial_of(&items[index]));
     let first_left = trial.map_or(ctx.oof_candidates.len(), |trial| trial.first_left);
-    let mut tried_laid = tried.and_then(|index| lay_out(ctx, &items[index], false));
+    let mut tried_laid = tried.and_then(|index| dry_laid[index].take());
     // The boxes that it left to wait are queued again in its place. Anchors have to be there before
     // the boxes that refer to them.
     let mut waiting = ctx.oof_candidates.split_off(first_left);
@@ -4931,15 +4933,19 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     }
     // Text far from the screen has no lines, so a trial somewhere else can lack some.
     // Its place was only a guess from the rows above it.
-    let kept = i.tried.and_then(|tried| {
-        let is_in_place = (tried.abs_block_y - cs.abs_block_y).abs() <= 1.0;
-        let trial = tried.trial?;
-        let can_stay = keeps_height && is_in_place && trial.left == 0;
-        if dry {
-            return ctx.can_settle(trial, can_stay).then_some(trial.fragment);
-        }
-        ctx.settle(trial, can_stay)
-    });
+    let kept = if dry {
+        i.tried.and_then(|tried| {
+            let is_in_place = (tried.abs_block_y - cs.abs_block_y).abs() <= 1.0;
+            let trial = tried.trial?;
+            let can_stay = keeps_height && is_in_place && trial.left == 0;
+            ctx.can_settle(trial, can_stay).then_some(trial.fragment)
+        })
+    } else {
+        // The dry pass accepted these trials, so they stay. Giving one up here would free what
+        // was laid out since its mark, which includes later trials and finished items.
+        i.tried
+            .and_then(|tried| tried.trial.map(|trial| trial.fragment))
+    };
     if dry && kept.is_none() {
         return None;
     }
