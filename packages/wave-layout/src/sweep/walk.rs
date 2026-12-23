@@ -18,6 +18,7 @@ use super::flow::{
     FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
+use super::lines::AtomicRange;
 use super::record::{
     BlockRecord, Chunks, ParagraphRecord, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED,
     RECORD_FLOATS_IN, RECORD_THROUGH,
@@ -27,7 +28,7 @@ use super::styles::{
     STYLE_SCROLLS,
 };
 
-use crate::fc::inline::LineFinder;
+use crate::fc::inline::{AtomicSpec, LineFinder};
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
@@ -59,6 +60,8 @@ impl State {
 pub(super) struct Records {
     pub(super) blocks: Chunks<BlockRecord>,
     pub(super) paragraphs: Chunks<ParagraphRecord>,
+    pub(super) atomics: Vec<AtomicSpec>,
+    pub(super) atomic_ranges: Vec<AtomicRange>,
     pub(super) positioned: Vec<PositionedRecord>,
     pub(super) stats: nested::Stats,
 }

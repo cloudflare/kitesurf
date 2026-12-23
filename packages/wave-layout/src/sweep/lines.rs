@@ -50,6 +50,8 @@ pub(super) struct LineOut {
     pub(super) run_len: u32,
     pub(super) box_start: u32,
     pub(super) box_len: u32,
+    pub(super) atomic_start: u32,
+    pub(super) atomic_len: u32,
 }
 
 /// One text run: a font and size, a node and byte range, and its glyphs.
@@ -91,6 +93,25 @@ pub(super) struct BoxOut {
     pub(super) cut_end: bool,
 }
 
+/// One atomic inline box on a line, in the border box of the block.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AtomicOut {
+    pub(super) node: Option<NodeId>,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+}
+
+/// The atomic boxes of one paragraph, in the records' shared list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AtomicRange {
+    pub(super) paragraph: u32,
+    pub(super) start: u32,
+    pub(super) len: u32,
+    pub(super) block_basis: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
     line_start: u32,
@@ -105,6 +126,7 @@ pub(super) struct Band {
     runs: Vec<RunOut>,
     glyphs: Vec<GlyphOut>,
     boxes: Vec<BoxOut>,
+    atomics: Vec<AtomicOut>,
     /// One entry per paragraph from `first` on, in paragraph order.
     entries: Vec<Entry>,
     first: u32,
@@ -139,7 +161,7 @@ impl Band {
             let Some(paragraph) = records.paragraphs.get(index).copied() else {
                 break;
             };
-            let entry = self.shape_one(doc, styles, finder, records, &paragraph);
+            let entry = self.shape_one(doc, styles, finder, records, index, &paragraph);
             if entry.refusal != Refusal::None {
                 self.counts[refusal_slot(entry.refusal)] += 1;
             }
@@ -153,6 +175,7 @@ impl Band {
         styles: &mut Styles<'_>,
         finder: &mut LineFinder<'_>,
         records: &Records,
+        index: u32,
         paragraph: &ParagraphRecord,
     ) -> Entry {
         let refused = |refusal| Entry {
@@ -181,8 +204,29 @@ impl Band {
                 text
             }
         };
-        let Some(shaped) = finder.shape_lines(doc, &entry.style, text_style, &nodes, block.width)
-        else {
+        let range = records
+            .atomic_ranges
+            .get(
+                records
+                    .atomic_ranges
+                    .partition_point(|range| range.paragraph < index),
+            )
+            .filter(|range| range.paragraph == index);
+        let specs = range.map_or(&[][..], |range| {
+            let start = range.start as usize;
+            let end = start.saturating_add(range.len as usize);
+            records.atomics.get(start..end).unwrap_or_default()
+        });
+        let block_basis = range.and_then(|range| range.block_basis);
+        let Some(shaped) = finder.shape_lines(
+            doc,
+            &entry.style,
+            text_style,
+            &nodes,
+            block.width,
+            specs,
+            block_basis,
+        ) else {
             return refused(Refusal::Content);
         };
         if shaped.lines.len() as u32 != paragraph.lines
@@ -191,9 +235,10 @@ impl Band {
             return refused(Refusal::Shape);
         }
         let line_start = self.lines.len() as u32;
-        for line in &shaped.lines {
+        for (line_index, line) in shaped.lines.iter().enumerate() {
             let run_start = self.runs.len() as u32;
             let box_start = self.boxes.len() as u32;
+            let atomic_start = self.atomics.len() as u32;
             for item in
                 &shaped.items[line.item_start as usize..(line.item_start + line.item_len) as usize]
             {
@@ -268,6 +313,29 @@ impl Band {
                 }
             }
             let box_end = self.boxes.len() as u32;
+            let (atomic_from, atomic_len) = shaped
+                .atomic_ranges
+                .get(line_index)
+                .copied()
+                .unwrap_or((0, 0));
+            let atomic_to = (atomic_from as usize).saturating_add(atomic_len as usize);
+            for pos in shaped
+                .atomics
+                .get(atomic_from as usize..atomic_to)
+                .unwrap_or_default()
+            {
+                let Some(spec) = specs.iter().find(|spec| spec.node == pos.node) else {
+                    continue;
+                };
+                self.atomics.push(AtomicOut {
+                    node: Some(pos.node),
+                    x: pos.x,
+                    y: pos.y,
+                    width: spec.size.width,
+                    height: spec.size.height,
+                });
+            }
+            let atomic_end = self.atomics.len() as u32;
             self.lines.push(LineOut {
                 x: line.rect.x,
                 y: line.rect.y,
@@ -280,6 +348,8 @@ impl Band {
                 run_len: run_end - run_start,
                 box_start,
                 box_len: box_end - box_start,
+                atomic_start,
+                atomic_len: atomic_end - atomic_start,
             });
         }
         Entry {
@@ -295,6 +365,7 @@ impl Band {
         self.runs.clear();
         self.glyphs.clear();
         self.boxes.clear();
+        self.atomics.clear();
         self.entries.clear();
         self.first = 0;
         self.counts = [0; REFUSAL_NAMES.len() + 1];
@@ -356,6 +427,16 @@ impl Band {
         self.boxes.get(start..end).unwrap_or_default()
     }
 
+    /// The atomic boxes of one line of the buffer.
+    pub(super) fn atomics(&self, line: u32) -> &[AtomicOut] {
+        let Some(line) = self.lines.get(line as usize) else {
+            return &[];
+        };
+        let start = line.atomic_start as usize;
+        let end = start.saturating_add(line.atomic_len as usize);
+        self.atomics.get(start..end).unwrap_or_default()
+    }
+
     /// The glyphs of one run of the buffer.
     pub(super) fn glyphs(&self, run: u32) -> &[GlyphOut] {
         let Some(run) = self.runs.get(run as usize) else {
@@ -372,12 +453,13 @@ impl Band {
             + self.runs.capacity() * size_of::<RunOut>()
             + self.glyphs.capacity() * size_of::<GlyphOut>()
             + self.boxes.capacity() * size_of::<BoxOut>()
+            + self.atomics.capacity() * size_of::<AtomicOut>()
             + self.entries.capacity() * size_of::<Entry>()
     }
 
     /// Paragraphs, lines, runs, glyphs and boxes in the buffer, and refusals by reason.
     pub(super) fn counts_json(&self) -> String {
-        let (mut lines, mut runs, mut glyphs, mut boxes) = (0, 0, 0, 0);
+        let (mut lines, mut runs, mut glyphs, mut boxes, mut atomics) = (0, 0, 0, 0, 0);
         for entry in &self.entries {
             let start = entry.line_start as usize;
             let end = start.saturating_add(entry.line_len as usize);
@@ -385,6 +467,7 @@ impl Band {
                 lines += 1;
                 runs += line.run_len;
                 boxes += line.box_len;
+                atomics += line.atomic_len;
                 let start = line.run_start as usize;
                 let end = start.saturating_add(line.run_len as usize);
                 for run in self.runs.get(start..end).unwrap_or_default() {
@@ -394,7 +477,7 @@ impl Band {
         }
         let mut out = format!(
             "{{\"paragraphs\":{},\"lines\":{lines},\"runs\":{runs},\"glyphs\":{glyphs},\
-             \"boxes\":{boxes},\"bytes\":{},\"refusals\":{{",
+             \"boxes\":{boxes},\"atomics\":{atomics},\"bytes\":{},\"refusals\":{{",
             self.entries.len(),
             self.bytes(),
         );

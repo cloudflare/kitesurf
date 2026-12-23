@@ -32,6 +32,8 @@ use crate::BoxId;
 struct Mark {
     block: u32,
     paragraph: u32,
+    atomics: usize,
+    atomic_ranges: usize,
     positioned: usize,
 }
 
@@ -39,6 +41,8 @@ fn mark(records: &Records) -> Mark {
     Mark {
         block: records.blocks.len(),
         paragraph: records.paragraphs.len(),
+        atomics: records.atomics.len(),
+        atomic_ranges: records.atomic_ranges.len(),
         positioned: records.positioned.len(),
     }
 }
@@ -46,6 +50,8 @@ fn mark(records: &Records) -> Mark {
 fn rollback(records: &mut Records, mark: Mark) {
     records.blocks.truncate(mark.block);
     records.paragraphs.truncate(mark.paragraph);
+    records.atomics.truncate(mark.atomics);
+    records.atomic_ranges.truncate(mark.atomic_ranges);
     records.positioned.truncate(mark.positioned);
 }
 

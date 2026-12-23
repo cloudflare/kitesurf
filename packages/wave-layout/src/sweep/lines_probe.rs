@@ -120,8 +120,8 @@ impl LinesProbe {
         band.shape(doc, &mut styles, &mut finder, &self.records, 0, all);
         let totals = band.counts_json();
         let (mut asked, mut handled, mut equal) = (0u32, 0u32, 0u32);
-        let (mut no_old, mut lines, mut runs, mut glyphs, mut boxes) =
-            (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut no_old, mut lines, mut runs, mut glyphs, mut boxes, mut atomics) =
+            (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         let mut refused = [0u32; REFUSAL_NAMES.len()];
         let mut listed: Vec<String> = Vec::new();
         for index in 0..all {
@@ -151,6 +151,7 @@ impl LinesProbe {
                 let line_no = line_index as u32;
                 runs += line.run_len;
                 boxes += line.box_len;
+                atomics += line.atomic_len;
                 for run in band.runs(first_line(&band, index) + line_no) {
                     glyphs += run.glyph_len;
                 }
@@ -172,7 +173,7 @@ impl LinesProbe {
         let _ = write!(
             report,
             "\"asked\":{asked},\"handled\":{handled},\"equal\":{equal},\"lines\":{lines},\
-             \"runs\":{runs},\"glyphs\":{glyphs},\"boxes\":{boxes},\"noOld\":{no_old},\
+             \"runs\":{runs},\"glyphs\":{glyphs},\"boxes\":{boxes},\"atomics\":{atomics},\"noOld\":{no_old},\
              \"refusals\":{{",
         );
         for (slot, (_, name)) in REFUSAL_NAMES.iter().enumerate() {
@@ -363,6 +364,54 @@ fn compare_one(
                         glyph.glyph_id, glyph.cluster, want, old_glyph.glyph_id, old_glyph.cluster, got
                     );
                 }
+            }
+        }
+        let old_atoms: Vec<&LineItem> = old_items
+            .iter()
+            .filter(|item| matches!(item, LineItem::AtomicBox { .. }))
+            .collect();
+        let atoms = band.atomics(line_no);
+        if atoms.len() != old_atoms.len() {
+            return format!(
+                "line {index}: {} atomics instead of {}",
+                atoms.len(),
+                old_atoms.len()
+            );
+        }
+        for (atom_index, (atom, old_atom)) in atoms.iter().zip(old_atoms).enumerate() {
+            let LineItem::AtomicBox {
+                fragment_id,
+                x: old_x,
+                y: old_y,
+            } = old_atom
+            else {
+                continue;
+            };
+            let old_fragment = engine.fragments.get(*fragment_id);
+            let old_node = old_fragment.and_then(|fragment| fragment.node_id);
+            let old_rect = old_fragment.map(|fragment| {
+                engine
+                    .round_backup
+                    .unrounded_rect(&engine.fragments, *fragment_id)
+                    .unwrap_or(fragment.border_rect)
+            });
+            let same = atom.node == old_node && bits(&[atom.x, atom.y]) == bits(&[*old_x, *old_y]);
+            let size = old_rect.is_some_and(|rect| {
+                bits(&[atom.width, atom.height]) == bits(&[rect.width, rect.height])
+            });
+            if !same || !size {
+                return format!(
+                    "line {index} atomic {atom_index}: node {:?} at {:?} size {:?} instead of {:?} at {:?} size {:?}",
+                    atom.node,
+                    bits(&[atom.x, atom.y]),
+                    bits(&[atom.width, atom.height]),
+                    old_node,
+                    bits(&[*old_x, *old_y]),
+                    bits(&[
+                        old_rect.map_or(0.0, |rect| rect.width),
+                        old_rect.map_or(0.0, |rect| rect.height),
+                    ]),
+                );
             }
         }
         let old_boxes: Vec<&LineItem> = old_items

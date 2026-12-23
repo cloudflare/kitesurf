@@ -25,6 +25,8 @@ use self::live::probe;
 pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
 use super::{PositionedRecord, Records, Sweep, Top, NO_BASELINE, NO_RECORD};
+use crate::sweep::lines::AtomicRange;
+use crate::fc::inline::AtomicSpec;
 use crate::sweep::replaced;
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
@@ -50,6 +52,8 @@ struct Replaced {
 pub(in crate::sweep) struct Mark {
     block: u32,
     paragraph: u32,
+    atomics: usize,
+    atomic_ranges: usize,
     positioned: usize,
 }
 
@@ -58,6 +62,8 @@ impl Records {
         Mark {
             block: self.blocks.len(),
             paragraph: self.paragraphs.len(),
+            atomics: self.atomics.len(),
+            atomic_ranges: self.atomic_ranges.len(),
             positioned: self.positioned.len(),
         }
     }
@@ -65,6 +71,8 @@ impl Records {
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
         self.blocks.truncate(mark.block);
         self.paragraphs.truncate(mark.paragraph);
+        self.atomics.truncate(mark.atomics);
+        self.atomic_ranges.truncate(mark.atomic_ranges);
         self.positioned.truncate(mark.positioned);
     }
 }
@@ -415,6 +423,8 @@ pub(in crate::sweep) struct Work<'a> {
 struct Sorted {
     blocks: Vec<BlockRecord>,
     paragraphs: Vec<ParagraphRecord>,
+    atomics: Vec<AtomicSpec>,
+    atomic_ranges: Vec<AtomicRange>,
     positioned: Vec<PositionedRecord>,
 }
 
@@ -448,6 +458,26 @@ impl Records {
             let mut text = *self.paragraphs.get(index)?;
             text.block = shift(text.block);
             sorted.paragraphs.push(text);
+            let paragraph = paragraph_base + (index - item.start.paragraph);
+            let at = self
+                .atomic_ranges
+                .partition_point(|range| range.paragraph < index);
+            for range in self.atomic_ranges.get(at..).unwrap_or_default() {
+                if range.paragraph != index {
+                    break;
+                }
+                let start = range.start as usize;
+                let end = start.saturating_add(range.len as usize);
+                let specs = self.atomics.get(start..end)?;
+                let new_start = sorted.atomics.len() as u32;
+                sorted.atomics.extend_from_slice(specs);
+                sorted.atomic_ranges.push(AtomicRange {
+                    paragraph,
+                    start: new_start,
+                    len: range.len,
+                    block_basis: range.block_basis,
+                });
+            }
         }
         let range = item.start.positioned..item.end.positioned;
         for &pos in self.positioned.get(range)? {
@@ -482,6 +512,8 @@ impl Records {
         }
         sorted.blocks.clear();
         sorted.paragraphs.clear();
+        sorted.atomics.clear();
+        sorted.atomic_ranges.clear();
         sorted.positioned.clear();
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
@@ -495,6 +527,8 @@ impl Records {
         for text in sorted.paragraphs.drain(..) {
             self.paragraphs.push(text);
         }
+        self.atomics.append(&mut sorted.atomics);
+        self.atomic_ranges.append(&mut sorted.atomic_ranges);
         self.positioned.append(&mut sorted.positioned);
         Some(())
     }

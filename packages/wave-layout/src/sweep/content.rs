@@ -16,6 +16,7 @@ use super::flow::{
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
+use super::lines::AtomicRange;
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
 use super::styles::{block_key, inline_key, is_special, Role, Styles, STYLE_CLEARS};
@@ -478,6 +479,18 @@ impl Sweep<'_, '_> {
             last_baseline: lines.last.0 + lines.last.1,
             widths: lines.widths,
         });
+        if !atomics.is_empty() {
+            let start = self.records.atomics.len() as u32;
+            self.records
+                .atomics
+                .extend(atomics.iter().map(|&(_, spec)| spec));
+            self.records.atomic_ranges.push(AtomicRange {
+                paragraph,
+                start,
+                len: atomics.len() as u32,
+                block_basis,
+            });
+        }
         self.position_run(run, paragraph);
         true
     }

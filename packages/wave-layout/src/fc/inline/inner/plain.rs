@@ -208,6 +208,8 @@ impl<'t> LineFinder<'t> {
         text_style: StyleId,
         nodes: &[NodeId],
         border_inline: f32,
+        atomics: &[AtomicSpec],
+        block_basis: Option<f32>,
     ) -> Option<super::lines::ShapedLines> {
         let out = super::lines::shape(
             super::lines::Pass {
@@ -222,6 +224,8 @@ impl<'t> LineFinder<'t> {
             text_style,
             nodes,
             border_inline,
+            atomics,
+            block_basis,
         )?;
         // Glyphs and items of this paragraph are in the caller's buffer now.
         self.fragments = FragmentTree::new();

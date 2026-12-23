@@ -24,6 +24,9 @@ pub(crate) struct ShapedLines {
     pub(crate) lines: Vec<LineBox>,
     pub(crate) items: Vec<LineItem>,
     pub(crate) glyphs: Vec<FragmentGlyph>,
+    /// Atomic boxes in the border box of the block, and the range of each line.
+    pub(crate) atomics: Vec<AtomicPos>,
+    pub(crate) atomic_ranges: Vec<(u32, u32)>,
     /// The bottom of the last line from the top of the first one.
     pub(crate) height: f32,
 }
@@ -37,6 +40,8 @@ pub(crate) fn shape(
     text_style: StyleId,
     nodes: &[NodeId],
     border_inline: f32,
+    specs: &[AtomicSpec],
+    block_basis: Option<f32>,
 ) -> Option<ShapedLines> {
     let Pass {
         text,
@@ -59,14 +64,15 @@ pub(crate) fn shape(
     let raw_edges = edges(style, border_inline, mode, style.direction);
     let inline =
         (border_inline - raw_edges.logical.inline_start - raw_edges.logical.inline_end).max(0.0);
+    let mut is_atomic = |node: NodeId, _: &BoxStyle| specs.iter().any(|spec| spec.node == node);
     collect_direct_dom(
         &mut ctx,
         doc,
         inline,
-        None,
+        block_basis,
         mode,
         false,
-        &mut |_, _| false,
+        &mut is_atomic,
         &mut s,
     );
     shape_items(
@@ -77,12 +83,12 @@ pub(crate) fn shape(
         false,
         style.direction == Direction::Rtl,
     );
-    let has_box = s.items.iter().any(|item| {
-        matches!(
-            item,
-            Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)
-        )
-    });
+    let atomic_nodes =
+        atomic::make_atomics(&mut ctx, &mut s, doc, style, inline, specs, block_basis);
+    let has_box = s
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)));
     if has_box {
         *scratch = Some(s);
         return None;
@@ -126,10 +132,20 @@ pub(crate) fn shape(
         lines: Vec::new(),
         items: Vec::new(),
         glyphs: Vec::new(),
+        atomics: Vec::new(),
+        atomic_ranges: Vec::new(),
         height: 0.0,
     };
+    let mut plan_atomics: Vec<(bool, u32)> = Vec::with_capacity(s.plans.len());
     for index in 0..s.plans.len() {
         let plan = s.plans[index];
+        let count = s
+            .items
+            .get(plan.start..plan.end)
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| matches!(item, Item::Atomic(_)))
+            .count() as u32;
         let line = render_line(
             &mut ctx,
             &mut s,
@@ -145,6 +161,7 @@ pub(crate) fn shape(
             },
             &mut scroll,
         );
+        plan_atomics.push((line.is_some(), count));
         let Some(mut line) = line else { continue };
         out.height = out.height.max(plan.block + plan.height);
         let item_start = out.items.len() as u32;
@@ -170,6 +187,39 @@ pub(crate) fn shape(
         line.item_len = items.len() as u32;
         out.items.extend(items);
         out.lines.push(line);
+    }
+    let mut positions = Vec::new();
+    if !atomic_nodes.is_empty() {
+        atomic::place_atomics(
+            &mut ctx,
+            &mut s,
+            style,
+            AtomicLayout {
+                specs,
+                origin: (0.0, 0.0),
+                border_inline,
+                positions: &mut positions,
+                block_basis,
+            },
+            &atomic_nodes,
+        );
+    }
+    let mut pos_index = 0usize;
+    for &(visible, count) in &plan_atomics {
+        let end = pos_index.saturating_add(count as usize);
+        if visible {
+            let start = out.atomics.len() as u32;
+            for pos in positions.get(pos_index..end).unwrap_or_default() {
+                out.atomics.push(AtomicPos {
+                    node: pos.node,
+                    x: pos.x + raw_edges.logical.inline_start,
+                    y: pos.y + raw_edges.logical.block_start,
+                });
+            }
+            let len = out.atomics.len() as u32 - start;
+            out.atomic_ranges.push((start, len));
+        }
+        pos_index = end;
     }
     *scratch = Some(s);
     Some(out)

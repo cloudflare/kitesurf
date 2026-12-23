@@ -290,6 +290,8 @@ fn emit(
     let mut sorted = std::mem::take(&mut sweep.work.sorted);
     sorted.blocks.clear();
     sorted.paragraphs.clear();
+    sorted.atomics.clear();
+    sorted.atomic_ranges.clear();
     sorted.positioned.clear();
     let mut rows_of = vec![usize::MAX; parts.items.len()];
     for &i in &order {
@@ -427,6 +429,11 @@ fn emit(
     for text in sorted.paragraphs.drain(..) {
         sweep.records.paragraphs.push(text);
     }
+    sweep.records.atomics.append(&mut sorted.atomics);
+    sweep
+        .records
+        .atomic_ranges
+        .append(&mut sorted.atomic_ranges);
     sweep.records.positioned.append(&mut sorted.positioned);
     sweep.work.sorted = sorted;
 }
