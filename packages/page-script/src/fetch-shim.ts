@@ -813,8 +813,6 @@ function installRequestShim(): typeof Request {
       );
     }
     const referrerState = requestReferrerState(input, requestInit);
-    const initBody: unknown =
-      requestInit === undefined ? undefined : Reflect.get(requestInit, "body");
     validateRequestBody(input, requestInit);
     const fields = resolveRequestFields(input, requestInit);
     const hasMethodMember =
@@ -831,19 +829,6 @@ function installRequestShim(): typeof Request {
       [resolvedInput, effectiveInit],
       new.target ?? RealRequest,
     );
-    // Supplying a new body still disturbs the source Request: the native constructor only does
-    // that when it takes the source body itself.
-    if (
-      initBody != null &&
-      isObjectLike(input) &&
-      isRequestInstance(input) &&
-      inputRequestBody(input) != null &&
-      Reflect.get(input, "bodyUsed") !== true
-    ) {
-      try {
-        Reflect.construct(RealRequest, [input], RealRequest);
-      } catch {}
-    }
     if (isObjectLike(effectiveInit) && isEmptyFormDataBlob(Reflect.get(effectiveInit, "body"))) {
       emptyFormDataObjects.add(request);
     }
