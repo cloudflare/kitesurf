@@ -54,6 +54,10 @@ impl<'a> LayoutView<'a> {
         !self.fragments.split_parts(node).is_empty()
     }
 
+    pub fn is_stand_in(self, piece: Piece) -> bool {
+        self.fragments.stand_in_owner(piece.0).is_some()
+    }
+
     pub fn border_box(self, piece: Piece) -> Option<Rounded> {
         Some(Rounded(self.fragments.get(piece.0)?.border_rect))
     }

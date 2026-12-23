@@ -230,11 +230,11 @@ pub(crate) fn doc_position(doc: &WaveDoc, node: NodeId) -> PhysicalPoint {
 
 pub(crate) fn layout_box_rect(doc: &WaveDoc, node: NodeId) -> Rect {
     let pos = doc_position(doc, node);
-    let size = node_fragment(doc, node)
-        .and_then(|id| doc.layout.fragments().get(id))
-        .map_or((0.0, 0.0), |fragment| {
-            (fragment.border_rect.width, fragment.border_rect.height)
-        });
+    let view = doc.layout.view();
+    let size = view
+        .first_piece(node)
+        .and_then(|piece| view.border_box(piece))
+        .map_or((0.0, 0.0), |rect| (rect.0.width, rect.0.height));
     Rect::resolved(pos.x, pos.y, size.0, size.1)
 }
 
@@ -250,7 +250,7 @@ fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState)
 
 pub(crate) fn client_rects(doc: &WaveDoc, node: NodeId) -> Vec<Rect> {
     let page = page_scroll(doc);
-    query::client_rects(doc.layout.fragments(), node, doc.layout.scroll())
+    doc.layout.client_rects(node)
         .into_iter()
         .map(|rect| rect_from_viewport(rect, page))
         .collect()
@@ -304,14 +304,14 @@ fn evicted_inline_fragments(doc: &Document, tree: &FragmentTree, node: NodeId) -
 
 /// Whether `node` has a sized box of its own. What stands in for the lines of an inline element
 /// does not count, since only its text has all rects of a line and says which column it is in.
-fn has_sized_box(tree: &FragmentTree, node: NodeId) -> bool {
-    let Some(&id) = tree.fragments_for_node(node).first() else {
+fn has_sized_box(view: wave_layout::view::LayoutView<'_>, node: NodeId) -> bool {
+    let Some(piece) = view.own_pieces(node).next() else {
         return false;
     };
-    let is_sized = tree.get(id).is_some_and(|fragment| {
-        fragment.border_rect.width > 0.0 && fragment.border_rect.height > 0.0
-    });
-    is_sized && tree.stand_in_owner(id).is_none()
+    let is_sized = view
+        .border_box(piece)
+        .is_some_and(|rect| rect.0.width > 0.0 && rect.0.height > 0.0);
+    is_sized && !view.is_stand_in(piece)
 }
 
 /// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
@@ -330,7 +330,7 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     if let Some(id) = nearest {
         layout.ensure_columns_shaped(dom, text, id);
     }
-    if has_sized_box(layout.fragments(), node) {
+    if has_sized_box(layout.view(), node) {
         return;
     }
     for id in evicted_inline_fragments(dom, layout.fragments(), node) {
@@ -343,7 +343,7 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
 pub(crate) fn content_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     ensure_node_inline_shaped(doc, node);
     let tree = doc.layout.fragments();
-    if has_sized_box(tree, node) {
+    if has_sized_box(doc.layout.view(), node) {
         return vec![bounding_rect_for_node(doc, node)];
     }
     let lines = query::inline_line_rects(tree, node, doc.layout.scroll());
