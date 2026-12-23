@@ -777,9 +777,7 @@ fn subtree_size_impl(
         return size;
     }
     // Unassigned handles are issued while describing; bound each by the last possible ID.
-    let max_new_id = handles
-        .next_external
-        .saturating_add(u32::try_from(size.nodes).unwrap_or(u32::MAX));
+    let max_new_id = handles.max_new_external(u32::try_from(size.nodes).unwrap_or(u32::MAX));
     walk_subtree(doc, root, subtree, |node, scope| {
         let scope = if single_node {
             scope.without_children()

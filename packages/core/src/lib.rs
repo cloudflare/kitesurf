@@ -54,108 +54,140 @@ mod zlib_text;
 
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
-/// Stable `u32` handles for nodes, as given out to JS. Seeded nodes take handle
-/// `slot` (the root is handle 0), so only their versions are stored.
-/// `sparse_latest` and `latest_beyond` track later generations; older ones that
-/// still resolve stay in `displaced`.
+const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
+const _: () = assert!(std::mem::size_of::<[Option<NodeId>; 64]>() == 256);
+const _: () = assert!(std::mem::size_of::<[u32; 64]>() == 256);
+
+// Dynamic handles span [2^24, 2^30): disjoint from 24-bit slots, strictly greater than any
+// gen-1 handle, and within 31-bit signed small-integer range on every JS engine build.
+const DYNAMIC_BASE: u32 = 1 << 24;
+const MAX_EXTERNAL: u32 = (1 << 30) - 1;
+const IDENTITY_CHUNK_SLOTS: usize = 2048;
+const IDENTITY_CHUNK_SHIFT: u32 = 11;
+const IDENTITY_CHUNK_MASK: usize = IDENTITY_CHUNK_SLOTS - 1;
+const IDENTITY_CHUNK_WORDS: usize = IDENTITY_CHUNK_SLOTS / 16;
+const DYNAMIC_CHUNK_SLOTS: usize = 64;
+const DYNAMIC_CHUNK_SHIFT: u32 = 6;
+const DYNAMIC_CHUNK_MASK: usize = DYNAMIC_CHUNK_SLOTS - 1;
+const MAX_IDENTITY_GAP: usize = 1 << 20;
+
+const STATE_UNUSED: u32 = 0;
+const STATE_GEN1: u32 = 1;
+const STATE_RETIRED: u32 = 2;
+const STATE_OTHER: u32 = 3;
+
+// Stable u32 handles for nodes given out to JS: first-generation and seeded nodes take handle
+// `slot` in 2 bits/slot; later generations and outliers take monotonic slab-chunked handles.
 pub(crate) struct NodeHandleMap {
-    next_external: u32,
-    /// The version seeded handle `e` was given for slot `e`; 0 for a slot
-    /// that was free when seeded, or once the handle is retired.
-    seeded_versions: SeededVersions,
-    dynamic_forward: HandleMap<u32, NodeId>,
-    /// Latest handle of each slot past the seeded range, from its first slot.
-    latest_beyond: Vec<u32>,
-    /// Latest handle of a seeded-range slot that has one besides its seeded
-    /// handle (`NO_EXTERNAL` once that one is retired), and of outlier slots.
-    sparse_latest: HandleMap<u32, u32>,
+    identity: IdentityHandles,
+    next_dynamic: u32,
+    dynamic_forward: HandleMap<u32, ForwardChunk>,
+    latest_dynamic: HandleMap<u32, LatestChunk>,
     displaced: HandleMap<NodeId, u32>,
 }
 
-/// [`NodeHandleMap::seeded_versions`] in about two bits a slot: almost every
-/// slot of a parsed tree holds its first version, so only the others are kept.
-struct SeededVersions {
-    len: usize,
-    /// Bit `e`: handle `e` is live.
-    live: Box<[u32]>,
-    /// Bit `e`: handle `e`'s version is in `other`, not [`Self::FIRST`].
-    has_other: Box<[u32]>,
-    other: HandleMap<u32, u32>,
+// 256-byte slab-allocated chunk of 64 dynamic forward entries; freed when `live` reaches zero
+// so memory stays bounded by live handles even when an ancient handle stays alive forever.
+struct ForwardChunk {
+    entries: Box<[Option<NodeId>; DYNAMIC_CHUNK_SLOTS]>,
+    live: u8,
 }
 
-impl SeededVersions {
-    /// The version a node tree gives a slot's first node.
-    const FIRST: u32 = 1;
-    /// The version of a handle that is no longer live.
-    const RETIRED: u32 = 0;
+// 256-byte slab-allocated chunk of 64 latest dynamic reverse entries, freed when `live` hits 0.
+// Keying by slot >> 6 also handles forged outlier slots without a separate sparse map.
+struct LatestChunk {
+    entries: Box<[u32; DYNAMIC_CHUNK_SLOTS]>,
+    live: u8,
+}
 
-    fn new(len: usize, versions: impl IntoIterator<Item = (usize, u32)>) -> Self {
-        let words = len.div_ceil(32);
-        let mut seeded = Self {
+// Chunked 2-bit state per slot (2,048 slots = 512 B/chunk, matching NodeArena::CHUNK_LEN);
+// untouched cloned or created slots remain STATE_UNUSED so existing_external answers None.
+struct IdentityHandles {
+    len: usize,
+    chunks: Vec<Option<Box<[u32; IDENTITY_CHUNK_WORDS]>>>,
+    other: HandleMap<u32, u8>,
+}
+
+impl IdentityHandles {
+    fn seeded(len: usize, versions: impl IntoIterator<Item = (usize, u8)>) -> Self {
+        let chunk_count = len.div_ceil(IDENTITY_CHUNK_SLOTS);
+        let mut handles = Self {
             len,
-            live: vec![0; words].into_boxed_slice(),
-            has_other: vec![0; words].into_boxed_slice(),
+            chunks: (0..chunk_count).map(|_| None).collect(),
             other: HandleMap::default(),
         };
-        for (index, version) in versions {
-            debug_assert_ne!(version, Self::RETIRED, "a live node's version is never 0");
-            Self::set(&mut seeded.live, index);
-            if version != Self::FIRST {
-                Self::set(&mut seeded.has_other, index);
-                seeded.other.insert(index as u32, version);
+        for (slot, generation) in versions {
+            debug_assert_ne!(generation, 0, "a live node's generation is never 0");
+            if generation == 1 {
+                handles.set_state(slot, STATE_GEN1);
+            } else {
+                handles.set_state(slot, STATE_OTHER);
+                handles.other.insert(slot as u32, generation);
             }
         }
-        seeded
+        handles
     }
 
+    #[cfg(test)]
     #[inline]
     fn len(&self) -> usize {
         self.len
     }
 
-    /// Set bit `index` of `bits`, which packs 32 slots to a word.
     #[inline]
-    fn set(bits: &mut [u32], index: usize) {
-        bits[index / 32] |= 1 << (index % 32);
+    fn state(&self, slot: usize) -> u32 {
+        let Some(Some(chunk)) = self.chunks.get(slot >> IDENTITY_CHUNK_SHIFT) else {
+            return STATE_UNUSED;
+        };
+        let offset = slot & IDENTITY_CHUNK_MASK;
+        (chunk[offset >> 4] >> ((offset & 15) * 2)) & 3
     }
 
-    /// Clear bit `index` of `bits`.
-    #[inline]
-    fn clear(bits: &mut [u32], index: usize) {
-        bits[index / 32] &= !(1 << (index % 32));
+    fn set_state(&mut self, slot: usize, state: u32) {
+        let chunk_idx = slot >> IDENTITY_CHUNK_SHIFT;
+        if chunk_idx >= self.chunks.len() {
+            self.chunks.resize_with(chunk_idx + 1, || None);
+        }
+        let chunk =
+            self.chunks[chunk_idx].get_or_insert_with(|| Box::new([0u32; IDENTITY_CHUNK_WORDS]));
+        let offset = slot & IDENTITY_CHUNK_MASK;
+        let shift = (offset & 15) * 2;
+        let word = &mut chunk[offset >> 4];
+        *word = (*word & !(3 << shift)) | ((state & 3) << shift);
+        if slot + 1 > self.len {
+            self.len = slot + 1;
+        }
     }
 
     #[inline]
-    fn bit(bits: &[u32], index: usize) -> bool {
-        bits[index / 32] & (1 << (index % 32)) != 0
+    fn resolve(&self, external: u32) -> Option<NodeId> {
+        match self.state(external as usize) {
+            STATE_GEN1 => NodeId::from_parts(external, 1),
+            STATE_OTHER => NodeId::from_parts(external, *self.other.get(&external)?),
+            _ => None,
+        }
     }
 
-    /// Handle `index`'s version, [`Self::RETIRED`] once retired; `None` past the seeded range.
     #[inline]
-    fn get(&self, index: usize) -> Option<u32> {
-        if index >= self.len {
-            return None;
+    fn existing_external(&self, id: NodeId) -> Option<u32> {
+        let slot = slot_of(id);
+        let generation = id.generation();
+        match self.state(slot) {
+            STATE_GEN1 if generation == 1 => Some(slot as u32),
+            STATE_OTHER if self.other.get(&(slot as u32)) == Some(&generation) => Some(slot as u32),
+            _ => None,
         }
-        if !Self::bit(&self.live, index) {
-            return Some(Self::RETIRED);
-        }
-        if !Self::bit(&self.has_other, index) {
-            return Some(Self::FIRST);
-        }
-        Some(self.other[&(index as u32)])
     }
 
-    /// Retire handle `index`, returning whether it is in the seeded range.
-    fn retire(&mut self, index: usize) -> bool {
-        if index >= self.len {
-            return false;
+    fn retire(&mut self, external: u32) {
+        let slot = external as usize;
+        let prev = self.state(slot);
+        if prev == STATE_OTHER {
+            self.other.remove(&external);
         }
-        Self::clear(&mut self.live, index);
-        if Self::bit(&self.has_other, index) {
-            Self::clear(&mut self.has_other, index);
-            self.other.remove(&(index as u32));
+        if prev == STATE_GEN1 || prev == STATE_OTHER {
+            self.set_state(slot, STATE_RETIRED);
         }
-        true
     }
 }
 
@@ -164,13 +196,18 @@ fn slot_of(id: NodeId) -> usize {
     id.index() as usize
 }
 
-#[inline]
-fn version_of(id: NodeId) -> u32 {
-    u32::from(id.generation())
+fn trim_chunk_map<V>(map: &mut HandleMap<u32, V>) {
+    if map.is_empty() {
+        *map = HandleMap::default();
+    } else if map.capacity() > 32 && map.len() * 4 < map.capacity() {
+        map.shrink_to_fit();
+    }
 }
 
 impl NodeHandleMap {
     const NO_EXTERNAL: u32 = u32::MAX;
+    const DYNAMIC_BASE: u32 = DYNAMIC_BASE;
+    const MAX_EXTERNAL: u32 = MAX_EXTERNAL;
 
     fn seeded(doc: &crate::wave_doc::WaveDoc) -> Self {
         let root = doc.root();
@@ -180,47 +217,52 @@ impl NodeHandleMap {
             .map(|(id, _)| slot_of(id))
             .max()
             .map_or(1, |max| max + 1);
-        let versions = SeededVersions::new(
+        let identity = IdentityHandles::seeded(
             slots,
             doc.iter_nodes()
-                .map(|(id, _)| (slot_of(id), version_of(id))),
+                .map(|(id, _)| (slot_of(id), id.generation())),
         );
         Self {
-            next_external: u32::try_from(slots).expect("external node handle space exhausted"),
-            seeded_versions: versions,
+            identity,
+            next_dynamic: Self::DYNAMIC_BASE,
             dynamic_forward: HandleMap::default(),
-            latest_beyond: Vec::new(),
-            sparse_latest: HandleMap::default(),
+            latest_dynamic: HandleMap::default(),
             displaced: HandleMap::default(),
         }
     }
 
-    /// The live seeded handle for `slot`, if any.
     #[inline]
-    fn seeded_external(&self, slot: usize) -> Option<u32> {
-        (self.seeded_versions.get(slot)? != SeededVersions::RETIRED).then_some(slot as u32)
+    pub(crate) fn max_new_external(&self, count: u32) -> u32 {
+        self.next_dynamic
+            .saturating_add(count)
+            .min(Self::MAX_EXTERNAL)
     }
 
     #[inline]
-    fn latest(&self, slot: usize) -> Option<u32> {
-        let seeded = self.seeded_versions.len();
-        let latest = match self.sparse_latest.get(&(slot as u32)) {
-            Some(&external) => external,
-            None if slot >= seeded => *self.latest_beyond.get(slot - seeded)?,
-            None => return self.seeded_external(slot),
-        };
-        (latest != Self::NO_EXTERNAL).then_some(latest)
+    fn latest_dynamic(&self, slot: usize) -> Option<u32> {
+        if self.latest_dynamic.is_empty() {
+            return None;
+        }
+        let chunk = self
+            .latest_dynamic
+            .get(&((slot >> DYNAMIC_CHUNK_SHIFT) as u32))?;
+        let external = chunk.entries[slot & DYNAMIC_CHUNK_MASK];
+        (external != Self::NO_EXTERNAL).then_some(external)
     }
 
     #[inline]
     pub(crate) fn resolve(&self, external: u32) -> Option<NodeId> {
-        let Some(version) = self.seeded_versions.get(external as usize) else {
-            return self.dynamic_forward.get(&external).copied();
-        };
-        if version == SeededVersions::RETIRED {
+        if external < Self::DYNAMIC_BASE {
+            return self.identity.resolve(external);
+        }
+        if self.dynamic_forward.is_empty() {
             return None;
         }
-        NodeId::from_parts(external, version as u8)
+        let offset = (external - Self::DYNAMIC_BASE) as usize;
+        let chunk = self
+            .dynamic_forward
+            .get(&((offset >> DYNAMIC_CHUNK_SHIFT) as u32))?;
+        chunk.entries[offset & DYNAMIC_CHUNK_MASK]
     }
 
     #[inline]
@@ -231,9 +273,18 @@ impl NodeHandleMap {
 
     #[inline]
     pub(crate) fn existing_external(&self, id: NodeId) -> Option<u32> {
-        self.latest(slot_of(id))
-            .filter(|&external| self.resolve(external) == Some(id))
-            .or_else(|| self.displaced.get(&id).copied())
+        if let Some(external) = self.identity.existing_external(id) {
+            return Some(external);
+        }
+        if let Some(external) = self.latest_dynamic(slot_of(id)) {
+            if self.resolve(external) == Some(id) {
+                return Some(external);
+            }
+        }
+        if self.displaced.is_empty() {
+            return None;
+        }
+        self.displaced.get(&id).copied()
     }
 
     fn external_for_live_opaque(
@@ -259,15 +310,27 @@ impl NodeHandleMap {
         if let Some(external) = self.existing_external(internal) {
             return external;
         }
-        let external = self.next_external;
-        self.next_external = self
-            .next_external
-            .checked_add(1)
-            .expect("external node handle space exhausted");
-        self.dynamic_forward.insert(external, internal);
+        let slot = slot_of(internal);
+        if internal.generation() == 1
+            && self.identity.state(slot) == STATE_UNUSED
+            && slot <= self.identity.len.saturating_add(MAX_IDENTITY_GAP)
+        {
+            self.identity.set_state(slot, STATE_GEN1);
+            return slot as u32;
+        }
+        self.alloc_dynamic(internal)
+    }
 
-        if let Some(previous) = self.set_latest(slot_of(internal), external) {
-            // The older generation still resolves, so keep its handle reachable.
+    fn alloc_dynamic(&mut self, internal: NodeId) -> u32 {
+        let external = self.next_dynamic;
+        assert!(
+            external <= Self::MAX_EXTERNAL,
+            "external node handle space exhausted"
+        );
+        self.next_dynamic = external + 1;
+        self.insert_dynamic_forward(external, internal);
+        if let Some(previous) = self.set_latest_dynamic(slot_of(internal), external) {
+            // The older dynamic generation still resolves, so keep its handle reachable.
             if let Some(previous_id) = self.resolve(previous) {
                 self.displaced.insert(previous_id, previous);
             }
@@ -275,91 +338,105 @@ impl NodeHandleMap {
         external
     }
 
-    /// Make `external` the latest handle of `slot` and return the one it replaced.
-    fn set_latest(&mut self, slot: usize, external: u32) -> Option<u32> {
-        if slot < self.seeded_versions.len() {
-            // Slots are reused rarely, so the seeded range keeps its other handles sparse.
-            self.sparse_latest
-                .insert(slot as u32, external)
-                .or_else(|| self.seeded_external(slot))
-        } else if slot > self.next_external as usize {
-            // A forged ID must not allocate a reverse vector up to its slot, so
-            // outliers take a sparse entry rather than grow the dense vector.
-            self.sparse_latest.insert(slot as u32, external)
-        } else {
-            self.set_latest_beyond(slot, external)
-        }
+    fn insert_dynamic_forward(&mut self, external: u32, internal: NodeId) {
+        let offset = (external - Self::DYNAMIC_BASE) as usize;
+        let chunk_id = (offset >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let chunk = self
+            .dynamic_forward
+            .entry(chunk_id)
+            .or_insert_with(|| ForwardChunk {
+                entries: Box::new([None; DYNAMIC_CHUNK_SLOTS]),
+                live: 0,
+            });
+        chunk.entries[offset & DYNAMIC_CHUNK_MASK] = Some(internal);
+        chunk.live += 1;
     }
 
-    /// Store `external` in the dense reverse index, growing it to cover the slot.
-    fn set_latest_beyond(&mut self, slot: usize, external: u32) -> Option<u32> {
-        let index = slot - self.seeded_versions.len();
-        if index >= self.latest_beyond.len() {
-            self.grow_latest_beyond(index);
+    fn set_latest_dynamic(&mut self, slot: usize, external: u32) -> Option<u32> {
+        let chunk_id = (slot >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let chunk = self
+            .latest_dynamic
+            .entry(chunk_id)
+            .or_insert_with(|| LatestChunk {
+                entries: Box::new([Self::NO_EXTERNAL; DYNAMIC_CHUNK_SLOTS]),
+                live: 0,
+            });
+        let entry = &mut chunk.entries[slot & DYNAMIC_CHUNK_MASK];
+        let previous = std::mem::replace(entry, external);
+        if previous == Self::NO_EXTERNAL {
+            chunk.live += 1;
+            return None;
         }
-
-        let previous = self
-            .sparse_latest
-            .remove(&(slot as u32))
-            .unwrap_or(self.latest_beyond[index]);
-        self.latest_beyond[index] = external;
         Some(previous)
-    }
-
-    /// Grow the dense reverse index to cover `index`, by an eighth of its length
-    /// per step: doubling for one new slot would hold megabytes of headroom on a
-    /// large document.
-    fn grow_latest_beyond(&mut self, index: usize) {
-        let len = self.latest_beyond.len();
-        if index >= self.latest_beyond.capacity() {
-            self.latest_beyond
-                .reserve_exact((index + 1 - len).max(len / 8));
-        }
-        self.latest_beyond.resize(index + 1, Self::NO_EXTERNAL);
     }
 
     fn retire(&mut self, internal: NodeId) {
         let Some(external) = self.existing_external(internal) else {
             return;
         };
-        let slot = slot_of(internal);
-        self.forget_handle(slot, external);
-        self.displaced.remove(&internal);
-        self.forget_latest(slot, external);
-    }
-
-    /// Drop `external` itself: a seeded version, or the dynamic forward entry.
-    fn forget_handle(&mut self, slot: usize, external: u32) {
-        if !self.seeded_versions.retire(external as usize) {
-            self.dynamic_forward.remove(&external);
+        if external < Self::DYNAMIC_BASE {
+            self.identity.retire(external);
             return;
         }
-        // The slot's tombstone only shadowed this handle.
-        if self.sparse_latest.get(&(slot as u32)) == Some(&Self::NO_EXTERNAL) {
-            self.sparse_latest.remove(&(slot as u32));
+        self.remove_dynamic_forward(external);
+        self.displaced.remove(&internal);
+        self.forget_latest_dynamic(slot_of(internal), external);
+    }
+
+    fn remove_dynamic_forward(&mut self, external: u32) {
+        let offset = (external - Self::DYNAMIC_BASE) as usize;
+        let chunk_id = (offset >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let Some(chunk) = self.dynamic_forward.get_mut(&chunk_id) else {
+            return;
+        };
+        if chunk.entries[offset & DYNAMIC_CHUNK_MASK].take().is_none() {
+            return;
+        }
+        chunk.live -= 1;
+        if chunk.live == 0 {
+            self.dynamic_forward.remove(&chunk_id);
+            trim_chunk_map(&mut self.dynamic_forward);
         }
     }
 
-    /// Leave the slot without a latest handle if `external` was it. A displaced
-    /// seeded handle must not become the slot's latest again.
-    fn forget_latest(&mut self, slot: usize, external: u32) {
-        if self.sparse_latest.get(&(slot as u32)) == Some(&external) {
-            if self.seeded_external(slot).is_some() {
-                self.sparse_latest.insert(slot as u32, Self::NO_EXTERNAL);
-            } else {
-                self.sparse_latest.remove(&(slot as u32));
-            }
+    fn forget_latest_dynamic(&mut self, slot: usize, external: u32) {
+        let chunk_id = (slot >> DYNAMIC_CHUNK_SHIFT) as u32;
+        let Some(chunk) = self.latest_dynamic.get_mut(&chunk_id) else {
+            return;
+        };
+        let entry = &mut chunk.entries[slot & DYNAMIC_CHUNK_MASK];
+        if *entry != external {
+            return;
         }
+        *entry = Self::NO_EXTERNAL;
+        chunk.live -= 1;
+        if chunk.live == 0 {
+            self.latest_dynamic.remove(&chunk_id);
+            trim_chunk_map(&mut self.latest_dynamic);
+        }
+    }
 
-        let seeded = self.seeded_versions.len();
-        if let Some(current) = slot
-            .checked_sub(seeded)
-            .and_then(|index| self.latest_beyond.get_mut(index))
-        {
-            if *current == external {
-                *current = Self::NO_EXTERNAL;
-            }
-        }
+    #[cfg(test)]
+    fn dynamic_bytes(&self) -> usize {
+        let map_bytes = |cap: usize, entry: usize| cap * (entry + 1);
+        let forward_chunks = self.dynamic_forward.len()
+            * std::mem::size_of::<[Option<NodeId>; DYNAMIC_CHUNK_SLOTS]>();
+        let latest_chunks =
+            self.latest_dynamic.len() * std::mem::size_of::<[u32; DYNAMIC_CHUNK_SLOTS]>();
+        forward_chunks
+            + latest_chunks
+            + map_bytes(
+                self.dynamic_forward.capacity(),
+                std::mem::size_of::<(u32, ForwardChunk)>(),
+            )
+            + map_bytes(
+                self.latest_dynamic.capacity(),
+                std::mem::size_of::<(u32, LatestChunk)>(),
+            )
+            + map_bytes(
+                self.displaced.capacity(),
+                std::mem::size_of::<(NodeId, u32)>(),
+            )
     }
 }
 
