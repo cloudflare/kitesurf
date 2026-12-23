@@ -47,7 +47,7 @@ import {
   TEXT_NODE,
 } from "./constants.js";
 import type { DetachedDocument } from "./document.js";
-import type { ParsedDocument } from "./parser.js";
+import type { ParsedDocument, ParsedElement } from "./parser.js";
 import type { DocumentFragmentImpl, ShadowRootImpl } from "./collections.js";
 import type { Element } from "./element/element.js";
 import { parseDeclarationText, splitDeclarations } from "./util/strings.js";
@@ -481,6 +481,8 @@ interface RangeBounds<N = BoundaryNode> {
   startOffset: number;
   endContainer: N;
   endOffset: number;
+  selectionDoc?: BoundaryNode | null;
+  invalidated?: boolean;
 }
 let boundsOf!: (range: object) => RangeBounds | undefined;
 function rangeBounds(range: object): RangeBounds {
@@ -1073,8 +1075,9 @@ function isShadowIncludingInclusiveAncestor(
 
 function selComposedRootIsDocument(
   node: BoundaryNode | null,
-  ownerDoc: BoundaryNode = document,
+  ownerDoc: BoundaryNode | null = document,
 ): boolean {
+  if (!ownerDoc) return false;
   let cur: BoundaryNode | null = node;
   let hops = 0;
   while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
@@ -1504,6 +1507,7 @@ function selBuildTextRun() {
   const blockExtents = new Map<BoundaryNode, [number, number]>();
   let text = "";
   let lineHasContent = false;
+  let flushedSpaces = 0;
   let pendingSpace: {
     node: NodeBase;
     offset: number;
@@ -1520,6 +1524,7 @@ function selBuildTextRun() {
       kind: "text",
     });
     text += " ";
+    flushedSpaces++;
     const afterPos = text.length;
     for (const [arr, idx] of pendingSpace.afterSlots) arr[idx] = afterPos;
     pendingSpace = null;
@@ -1618,7 +1623,8 @@ function selBuildTextRun() {
     if (selDisplayOf(node) === "none" || selStyleValue(node, "content-visibility") === "hidden") {
       return;
     }
-    const ceAttr = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    const ceAttr =
+      typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
     if (ceAttr === "false") {
       if (!inEditable) return;
       const disp = selDisplayOf(node);
@@ -1660,9 +1666,14 @@ function selBuildTextRun() {
       paraBreaks.add(text.length);
       lineHasContent = false;
     }
-    const from = text.length;
+    const hadPendingSpace = pendingSpace !== null;
+    const flushedBefore = flushedSpaces;
+    const fromBase = text.length;
     const kids = node.childNodes;
     for (let i = 0; kids && i < kids.length; i++) visit(kids[i], childWsMode, childEditable);
+    // A pending space from preceding siblings belongs outside this inline node.
+    const from = hadPendingSpace && flushedSpaces > flushedBefore ? fromBase + 1 : fromBase;
+    if (from !== fromBase) starts.set(node, from);
     if (block) {
       dropPendingSpace();
       breaks.add(text.length);
@@ -1898,6 +1909,12 @@ function selRunParagraphMove(run: TextRun, p: number, forward: boolean) {
     }
   }
   if (forward) return selRunBoundary(run, blockEnd, true, run.paraBreaks, true);
+  // Collapsed inter-block whitespace leaves the previous block ending at blockStart.
+  if (blockStart > 0 && blockStart < p) {
+    for (const extent of run.blockExtents.values()) {
+      if (extent[1] === blockStart && extent[0] < blockStart) return blockStart;
+    }
+  }
   return selRunBoundary(run, blockStart, false, run.paraBreaks, true);
 }
 
@@ -1945,7 +1962,8 @@ function selInputSupportsSelection(control: Element): boolean {
 
 // A focused text control keeps its selection outside the document tree, so
 // there is no live Range to serialize. Read the control's visible value instead.
-function selTextControlSelectionText(ownerDoc: BoundaryNode = document): string {
+function selTextControlSelectionText(ownerDoc: BoundaryNode | null = document): string {
+  if (!ownerDoc) return "";
   const control = activeElement;
   if (!control) return "";
   const tag = control.localName;
@@ -1975,7 +1993,7 @@ class SelectionImpl implements Idl.Selection {
     };
   }
 
-  constructor(ownerDoc: BoundaryNode = document) {
+  constructor(ownerDoc: BoundaryNode = liveDocument()) {
     if (!selConstructing) throw new TypeError("Illegal constructor");
     this.#doc = ownerDoc;
     this.#composed = {
@@ -2533,13 +2551,17 @@ class SelectionImpl implements Idl.Selection {
     return startsBeforeNode <= 0 && endsAfterNode <= 0;
   }
 
-  modify(alter?: string, direction?: string, granularity?: string) {
+  #computeModifyTarget(
+    alter?: string,
+    direction?: string,
+    granularity?: string,
+  ): { alt: "move" | "extend"; point: [NodeBase, number] } | null {
     const alt = String(alter == null ? "" : alter).toLowerCase();
     const dir = String(direction == null ? "" : direction).toLowerCase();
     const gran = String(granularity == null ? "" : granularity).toLowerCase();
-    if (alt !== "extend" && alt !== "move") return;
+    if (alt !== "extend" && alt !== "move") return null;
     if (dir !== "forward" && dir !== "backward" && dir !== "left" && dir !== "right") {
-      return;
+      return null;
     }
     if (
       gran !== "character" &&
@@ -2552,17 +2574,18 @@ class SelectionImpl implements Idl.Selection {
       gran !== "sentenceboundary" &&
       gran !== "paragraphboundary"
     ) {
-      return;
+      return null;
     }
-    if (!this.#live()) return;
+    if (!this.#live()) return null;
     const rtl = (dir === "left" || dir === "right") && selDirectionAt(this.focusNode) === "rtl";
     const forward = dir === "forward" || (dir === "right" && !rtl) || (dir === "left" && rtl);
     const run = selWithStyleCache(selBuildTextRun);
-    if (!run) return;
-    const fN = this.focusNode,
-      fO = this.focusOffset;
-    let p = selRunPositionOf(run, fN, fO);
-    if (p < 0) return;
+    if (!run) return null;
+    const fN = this.focusNode;
+    const fO = this.focusOffset;
+    const oldP = selRunPositionOf(run, fN, fO);
+    if (oldP < 0) return null;
+    let p = oldP;
     if (gran === "documentboundary") {
       p = forward ? run.text.length : 0;
     } else if (gran === "lineboundary") {
@@ -2583,10 +2606,15 @@ class SelectionImpl implements Idl.Selection {
     const host = selEditingHostOf(fN);
     const extent = host && run.extents.get(host);
     if (extent) p = Math.min(Math.max(p, extent[0]), extent[1]);
+    if (p === oldP && alt === "extend") return null;
     // Paragraph movement lands at the previous block's end, so resolve at the
     // boundary toward the preceding text.
     const point = selRunResolve(run, p, forward || gran === "paragraph");
-    if (!point) return;
+    if (!point) return null;
+    return { alt, point };
+  }
+
+  #applyModifyTarget(alt: "move" | "extend", point: [NodeBase, number]): void {
     if (alt === "move") {
       this.#applyAnchorFocus(point[0], point[1], point[0], point[1]);
     } else {
@@ -2594,6 +2622,30 @@ class SelectionImpl implements Idl.Selection {
       const anchor = this.anchorNode;
       if (anchor) this.#applyAnchorFocus(anchor, this.anchorOffset, point[0], point[1]);
     }
+  }
+
+  modify(alter?: string, direction?: string, granularity?: string) {
+    const target = this.#computeModifyTarget(alter, direction, granularity);
+    if (!target) return;
+    this.#applyModifyTarget(target.alt, target.point);
+  }
+
+  // User-initiated extension out of a collapsed caret fires cancelable selectstart.
+  __ksUserModify(alter?: string, direction?: string, granularity?: string): void {
+    const target = this.#computeModifyTarget(alter, direction, granularity);
+    if (!target) return;
+    if (target.alt === "extend" && this.isCollapsed) {
+      const anchor = this.anchorNode;
+      if (!anchor) return;
+      if (target.point[0] === anchor && target.point[1] === this.anchorOffset) return;
+      const ev = new KsEvent("selectstart", { bubbles: true, cancelable: true });
+      const ok =
+        this.#doc === document && "_id" in anchor
+          ? dispatchTrustedEvent(anchor, ev)
+          : anchor.dispatchEvent(ev);
+      if (!ok) return;
+    }
+    this.#applyModifyTarget(target.alt, target.point);
   }
 
   deleteFromDocument() {
@@ -2631,7 +2683,7 @@ function getSelectionForDocument(ownerDoc: BoundaryNode | ParsedDocument): Selec
   return sel;
 }
 function getSelection(): SelectionImpl {
-  return getSelectionForDocument(document);
+  return getSelectionForDocument(liveDocument());
 }
 
 // StaticRange requires all four init members; DocumentType and Attr boundaries throw.
@@ -2693,35 +2745,41 @@ function rangeAfterInsert(parent: BoundaryNode, refIndex: number, count: number)
 
 // `child` is null when the removed node has no wrapper: no live endpoint can sit under it, so
 // only the offset shift of the parent's own endpoints applies.
-function rangeBeforeRemove(parent: BoundaryNode, index: number, child: BoundaryNode | null): void {
+function rangeBeforeRemove(
+  parent: BoundaryNode | ParsedDocument,
+  index: number,
+  child: BoundaryNode | ParsedElement | null,
+): void {
   if (liveRanges.size === 0) return;
+  const parentNode = parent as BoundaryNode;
+  const childNode = child as BoundaryNode | null;
   for (const range of liveRanges) {
     // Composed selection endpoints follow shadow hosts; ordinary Range endpoints remain tree-local.
     const contains = range.composedSel ? isShadowIncludingInclusiveAncestor : isInclusiveDescendant;
-    const startRemoved = contains(child, range.startContainer);
-    const endRemoved = contains(child, range.endContainer);
+    const startRemoved = contains(childNode, range.startContainer);
+    const endRemoved = contains(childNode, range.endContainer);
     // A selection that lives in a shadow tree goes away with its host; a
     // document-tree selection is collapsed to the host's former position.
     if (
       !range.composedSel &&
       range.selectionDoc &&
-      (isShadowIncludingInclusiveAncestor(child, range.startContainer) ||
-        isShadowIncludingInclusiveAncestor(child, range.endContainer)) &&
+      (isShadowIncludingInclusiveAncestor(childNode, range.startContainer) ||
+        isShadowIncludingInclusiveAncestor(childNode, range.endContainer)) &&
       (rootOf(range.startContainer) !== range.selectionDoc ||
         rootOf(range.endContainer) !== range.selectionDoc)
     ) {
       range.invalidated = true;
     }
     if (startRemoved) {
-      range.startContainer = parent;
+      range.startContainer = parentNode;
       range.startOffset = index;
-    } else if (range.startContainer === parent && range.startOffset > index) {
+    } else if (range.startContainer === parentNode && range.startOffset > index) {
       range.startOffset -= 1;
     }
     if (endRemoved) {
-      range.endContainer = parent;
+      range.endContainer = parentNode;
       range.endOffset = index;
-    } else if (range.endContainer === parent && range.endOffset > index) {
+    } else if (range.endContainer === parentNode && range.endOffset > index) {
       range.endOffset -= 1;
     }
     if (range.composedSel && range.startContainer !== null && range.endContainer !== null) {

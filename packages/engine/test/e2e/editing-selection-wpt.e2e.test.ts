@@ -30,9 +30,7 @@ async function dispatchKey(
   });
 }
 
-test("iframe Selection identity, constructor, and document.open() preservation", async ({
-  page,
-}) => {
+test("iframe Selection identity, constructor, and document.open()", async ({ page }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
 
   const result = await page.evaluate(async () => {
@@ -91,9 +89,7 @@ test("iframe Selection identity, constructor, and document.open() preservation",
   });
 });
 
-test("shadow DOM removal keeps shadow Range intact and rescopes composed ranges on innerHTML", async ({
-  page,
-}) => {
+test("shadow DOM removal keeps shadow Range and rescopes composed ranges", async ({ page }) => {
   await setContent(page, '<div id="container"></div>');
 
   const result = await page.evaluate(() => {
@@ -154,6 +150,10 @@ test("shadow DOM removal keeps shadow Range intact and rescopes composed ranges 
       }
     ).getComposedRanges({ shadowRoots: [shadowRoot] })[0];
 
+    if (!composedAfterInnerHtml || !composedAfterTextContent) {
+      throw new Error("missing composed range");
+    }
+
     return {
       removals,
       innerHtmlStartIsRoot: composedAfterInnerHtml.startContainer === shadowRoot,
@@ -185,9 +185,7 @@ test("shadow DOM removal keeps shadow Range intact and rescopes composed ranges 
   });
 });
 
-test("Selection.modify handles collapsed spaces, non-editable spans, lines, and Korean/symbol words", async ({
-  page,
-}) => {
+test("Selection.modify handles spaces, non-editable spans, lines, and words", async ({ page }) => {
   await setContent(
     page,
     `<!doctype html><html><body>
@@ -198,6 +196,11 @@ test("Selection.modify handles collapsed spaces, non-editable spans, lines, and 
       </div>
       <div id="kr" contenteditable>희진DJ</div>
       <div id="sym" contenteditable>~&gt;&gt;&gt;&gt;&gt;p+++</div>
+      <div>Prefix: <span id="inlinehost" contenteditable>Editable</span>: Suffix</div>
+      <div id="paras" contenteditable>
+        <p>P1</p>
+        <p>Line 1 <span contenteditable="false">No</span> <span id="pend">End</span></p>
+      </div>
     </body></html>`,
   );
 
@@ -219,9 +222,9 @@ test("Selection.modify handles collapsed spaces, non-editable spans, lines, and 
 
     // 2. Non-editable inline islands.
     const ne = document.getElementById("ne")!;
-    const neLead = ne.childNodes[0];
-    const neMid = ne.childNodes[2];
-    const neTrail = ne.childNodes[4];
+    const neLead = ne.childNodes[0]!;
+    const neMid = ne.childNodes[2]!;
+    const neTrail = ne.childNodes[4]!;
     sel.collapse(neLead, 1);
     sel.modify("move", "forward", "character");
     const neFwdStart = [sel.focusNode === ne, sel.focusOffset];
@@ -263,6 +266,18 @@ test("Selection.modify handles collapsed spaces, non-editable spans, lines, and 
     sel.modify("move", "forward", "word");
     const symFwd = sel.focusOffset;
 
+    // 5. Inline editing host after preceding space stays clamped inside host.
+    const inlineHostText = document.getElementById("inlinehost")!.firstChild!;
+    sel.collapse(inlineHostText, 1);
+    sel.modify("move", "backward", "lineboundary");
+    const inlineHostBack = [sel.focusNode === inlineHostText, sel.focusOffset];
+
+    // 6. Backward paragraph move across collapsed inter-block whitespace.
+    const pendText = document.getElementById("pend")!.firstChild!;
+    sel.collapse(pendText, 3);
+    sel.modify("move", "backward", "paragraph");
+    const paraBack = [sel.anchorNode?.nodeValue ?? "", sel.anchorOffset];
+
     return {
       wsRight1,
       wsRight2,
@@ -278,6 +293,8 @@ test("Selection.modify handles collapsed spaces, non-editable spans, lines, and 
       krBack,
       symBack,
       symFwd,
+      inlineHostBack,
+      paraBack,
     };
   });
 
@@ -296,13 +313,12 @@ test("Selection.modify handles collapsed spaces, non-editable spans, lines, and 
     krBack: 2,
     symBack: 0,
     symFwd: 10,
+    inlineHostBack: [true, 0],
+    paraBack: ["P1", 2],
   });
 });
 
-test("keyboard word navigation and backspace selectionchange on text controls and contenteditable", async ({
-  page,
-  cdpSession,
-}) => {
+test("keyboard nav, selectstart, and backspace selectionchange", async ({ page, cdpSession }) => {
   await setContent(
     page,
     `<!doctype html><html><body>
@@ -338,14 +354,15 @@ test("keyboard word navigation and backspace selectionchange on text controls an
     const inp = document.getElementById("inp") as HTMLInputElement;
     inp.focus();
     inp.setSelectionRange(5, 5);
-    (globalThis as unknown as { __inpSelEvents: number }).__inpSelEvents = 0;
+    inp.dataset.selEvents = "0";
     inp.addEventListener("selectionchange", () => {
-      (globalThis as unknown as { __inpSelEvents: number }).__inpSelEvents++;
+      inp.dataset.selEvents = String(Number(inp.dataset.selEvents ?? "0") + 1);
     });
   });
   await new Promise((r) => setTimeout(r, 30));
   await page.evaluate(() => {
-    (globalThis as unknown as { __inpSelEvents: number }).__inpSelEvents = 0;
+    const inp = document.getElementById("inp") as HTMLInputElement;
+    inp.dataset.selEvents = "0";
   });
   await dispatchKey(cdpSession, "Backspace", "Backspace", 8);
   await new Promise((r) => setTimeout(r, 30));
@@ -354,42 +371,81 @@ test("keyboard word navigation and backspace selectionchange on text controls an
     return {
       value: inp.value,
       start: inp.selectionStart,
-      events: (globalThis as unknown as { __inpSelEvents: number }).__inpSelEvents,
+      events: Number(inp.dataset.selEvents ?? "0"),
     };
   });
 
+  // selectstart fires on Shift+key extension from collapsed caret and respects preventDefault.
   await page.evaluate(() => {
     const ce = document.getElementById("ce")!;
     ce.focus();
+    ce.dataset.selectStarts = "0";
+    ce.dataset.cancelSelectStart = "0";
+    document.addEventListener("selectstart", (ev) => {
+      ce.dataset.selectStarts = String(Number(ce.dataset.selectStarts ?? "0") + 1);
+      if (ce.dataset.cancelSelectStart === "1") ev.preventDefault();
+    });
+    getSelection()!.collapse(ce, 0);
+  });
+  await dispatchKey(cdpSession, "Home", "Home", 36, SHIFT);
+  const shiftHomeAtStart = await page.evaluate(() => ({
+    collapsed: getSelection()!.isCollapsed,
+    starts: Number(document.getElementById("ce")!.dataset.selectStarts ?? "0"),
+  }));
+
+  await page.evaluate(() => {
+    const ce = document.getElementById("ce")!;
+    ce.dataset.selectStarts = "0";
+    ce.dataset.cancelSelectStart = "1";
+    getSelection()!.collapse(ce.firstChild!, 1);
+  });
+  await dispatchKey(cdpSession, "ArrowRight", "ArrowRight", 39, SHIFT);
+  const shiftRightCanceled = await page.evaluate(() => ({
+    collapsed: getSelection()!.isCollapsed,
+    starts: Number(document.getElementById("ce")!.dataset.selectStarts ?? "0"),
+  }));
+
+  await page.evaluate(() => {
+    const ce = document.getElementById("ce")!;
+    ce.dataset.selectStarts = "0";
+    ce.dataset.cancelSelectStart = "0";
+    ce.dataset.docSelEvents = "0";
     getSelection()!.collapse(ce.firstChild!, 0);
-    (globalThis as unknown as { __docSelEvents: number }).__docSelEvents = 0;
     document.addEventListener("selectionchange", () => {
-      (globalThis as unknown as { __docSelEvents: number }).__docSelEvents++;
+      ce.dataset.docSelEvents = String(Number(ce.dataset.docSelEvents ?? "0") + 1);
     });
   });
   await new Promise((r) => setTimeout(r, 30));
   await page.evaluate(() => {
-    (globalThis as unknown as { __docSelEvents: number }).__docSelEvents = 0;
+    document.getElementById("ce")!.dataset.docSelEvents = "0";
   });
   await dispatchKey(cdpSession, "End", "End", 35);
   await dispatchKey(cdpSession, "ArrowLeft", "ArrowLeft", 37, SHIFT);
+  const shiftLeftFired = await page.evaluate(() => ({
+    collapsed: getSelection()!.isCollapsed,
+    starts: Number(document.getElementById("ce")!.dataset.selectStarts ?? "0"),
+  }));
   await dispatchKey(cdpSession, "Backspace", "Backspace", 8);
   await new Promise((r) => setTimeout(r, 30));
-  const ceAfterBs = await page.evaluate(() => ({
-    text: document.getElementById("ce")!.textContent,
-    docEvents: (globalThis as unknown as { __docSelEvents: number }).__docSelEvents,
-  }));
+  const ceAfterBs = await page.evaluate(() => {
+    const ce = document.getElementById("ce")!;
+    return {
+      text: ce.textContent,
+      docEvents: Number(ce.dataset.docSelEvents ?? "0"),
+    };
+  });
 
   expect(taFwd).toBe(2);
   expect(taBack).toBe(2);
   expect(inpAfterBs).toEqual({ value: "hell", start: 4, events: 1 });
+  expect(shiftHomeAtStart).toEqual({ collapsed: true, starts: 0 });
+  expect(shiftRightCanceled).toEqual({ collapsed: true, starts: 1 });
+  expect(shiftLeftFired).toEqual({ collapsed: false, starts: 1 });
   expect(ceAfterBs.text).toBe("ab");
   expect(ceAfterBs.docEvents).toBeGreaterThanOrEqual(1);
 });
 
-test("execCommand supports text controls (including shadow trees) and dispatches InputEvent", async ({
-  page,
-}) => {
+test("execCommand supports text controls and dispatches InputEvent", async ({ page }) => {
   await setContent(
     page,
     `<!doctype html><html><body>
@@ -472,8 +528,13 @@ test("execCommand supports text controls (including shadow trees) and dispatches
     range.selectNodeContents(ed.querySelector("b")!);
     getSelection()!.removeAllRanges();
     getSelection()!.addRange(range);
-    let ceInput: { bubbles: boolean; cancelable: boolean; trusted: boolean; isInput: boolean } | null =
-      null;
+    type CeInputInfo = {
+      bubbles: boolean;
+      cancelable: boolean;
+      trusted: boolean;
+      isInput: boolean;
+    };
+    let ceInput: CeInputInfo | null = null;
     ed.addEventListener("input", (e) => {
       ceInput = {
         bubbles: e.bubbles,

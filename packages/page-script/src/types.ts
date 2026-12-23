@@ -102,6 +102,7 @@ export interface ShimDocument extends ShimNode {
     extend(node: unknown, offset: number): void;
     collapse(node: unknown, offset: number): void;
     modify?(alter?: string, direction?: string, granularity?: string): void;
+    __ksUserModify?(alter?: string, direction?: string, granularity?: string): void;
   } | null;
   execCommand?: (command: string, showUI: boolean, value: string) => boolean;
   __ksExecCommandQuiet?: (command: string, showUI: boolean, value: string) => boolean;

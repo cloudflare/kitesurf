@@ -3582,13 +3582,14 @@ function navigateTextControl(control: ShimElement, key: string, init: Record<str
 
 function navigateContentEditable(key: string, init: Record<string, any>): void {
   const sel = state.document?.getSelection?.();
-  if (!sel || typeof sel.modify !== "function") return;
+  const fn = sel && (typeof sel.__ksUserModify === "function" ? sel.__ksUserModify : sel.modify);
+  if (!sel || typeof fn !== "function") return;
   const alter = init?.shiftKey ? "extend" : "move";
   if (key === "ArrowLeft" || key === "ArrowRight") {
     const gran = init?.ctrlKey || init?.altKey ? "word" : "character";
-    sel.modify(alter, key === "ArrowLeft" ? "left" : "right", gran);
+    fn.call(sel, alter, key === "ArrowLeft" ? "left" : "right", gran);
   } else if (key === "Home" || key === "End") {
-    sel.modify(alter, key === "Home" ? "backward" : "forward", "lineboundary");
+    fn.call(sel, alter, key === "Home" ? "backward" : "forward", "lineboundary");
   }
 }
 

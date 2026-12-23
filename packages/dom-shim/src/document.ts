@@ -344,7 +344,7 @@ function isTextControlWritable(control: TextControlElement): boolean {
 
 function hasEditableAncestor(doc: DocumentImpl, control: Element): boolean {
   if (doc.designMode === "on") return true;
-  let cur: NodeBase | null = control.parentNode;
+  let cur = control.parentNode;
   let hops = 0;
   while (cur && hops++ < MAX_NODE_ANCESTOR_HOPS) {
     if (isElementNode(cur)) {
@@ -368,7 +368,8 @@ function historyForTextControl(control: TextControlElement): TextControlHistory 
 }
 
 function textControlSelection(control: TextControlElement, value: string): [number, number] {
-  const rawStart = typeof control.selectionStart === "number" ? control.selectionStart : value.length;
+  const rawStart =
+    typeof control.selectionStart === "number" ? control.selectionStart : value.length;
   const rawEnd = typeof control.selectionEnd === "number" ? control.selectionEnd : rawStart;
   const start = Math.max(0, Math.min(rawStart, value.length));
   const end = Math.max(start, Math.min(rawEnd, value.length));
@@ -443,7 +444,7 @@ function execTextControlCommand(
   control: TextControlElement,
   command: string,
   showUI: boolean,
-  rawValue: unknown,
+  rawValue: string | undefined,
 ): boolean {
   const cmd = command.toLowerCase();
   if (TEXT_CONTROL_UNSUPPORTED_COMMANDS.has(cmd)) return false;
@@ -585,14 +586,15 @@ function execTextControlCommand(
   }
   if (cmd === "stylewithcss" || cmd === "defaultparagraphseparator") {
     if (!hasEditableAncestor(doc, control)) return false;
-    return editingEngine(doc).execCommand(command, showUI, rawValue == null ? "" : String(rawValue));
+    const val = rawValue == null ? "" : String(rawValue);
+    return editingEngine(doc).execCommand(command, showUI, val);
   }
   return false;
 }
 
-function editingHostOfNode(doc: DocumentImpl, node: NodeBase | null): Element | null {
+function editingHostOfNode(doc: DocumentImpl, node: Idl.Node | null): Element | null {
   if (doc.designMode === "on") return doc.body || doc.documentElement;
-  let cur: NodeBase | null = node && isElementNode(node) ? node : node ? node.parentNode : null;
+  let cur = node && isElementNode(node) ? node : node ? node.parentNode : null;
   let host: Element | null = null;
   let hops = 0;
   while (cur && hops++ < MAX_NODE_ANCESTOR_HOPS) {
@@ -615,9 +617,9 @@ function activeEditingHostForSelection(doc: DocumentImpl): Element | null {
   } catch {
     return null;
   }
-  const startHost = editingHostOfNode(doc, range.startContainer as unknown as NodeBase);
+  const startHost = editingHostOfNode(doc, range.startContainer);
   if (!startHost) return null;
-  const endHost = editingHostOfNode(doc, range.endContainer as unknown as NodeBase);
+  const endHost = editingHostOfNode(doc, range.endContainer);
   return startHost === endHost ? startHost : null;
 }
 
@@ -2033,7 +2035,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const control = focusedTextControl(this);
       if (control) {
         const lower = cmd.toLowerCase();
-        if (lower === "defaultparagraphseparator") return editingEngine(this).queryCommandValue(cmd);
+        if (lower === "defaultparagraphseparator") {
+          return editingEngine(this).queryCommandValue(cmd);
+        }
         return "";
       }
       return editingEngine(this).queryCommandValue(cmd);

@@ -1299,12 +1299,8 @@ class ParsedDocument {
     const childIds = Array.from<number>(handle.childIds(docId));
     for (const id of childIds) {
       const child = getOrCreateParsedNode(handle, id, this);
-      if (hasLiveRanges()) {
-        rangeBeforeRemove(
-          this as unknown as Parameters<typeof rangeBeforeRemove>[0],
-          0,
-          child as unknown as Parameters<typeof rangeBeforeRemove>[2],
-        );
+      if (child && hasLiveRanges()) {
+        rangeBeforeRemove(this, 0, child);
       }
       try {
         handle.removeNode(id);
