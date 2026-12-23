@@ -1876,7 +1876,11 @@ function handleDynamicIframeInsert(iframeEl: any) {
     fireIframeLoad(iframeEl);
     return;
   }
-  if (deferLazyIframe(iframeEl, src, resolvedUrl)) return;
+  if (deferLazyIframe(iframeEl, src, resolvedUrl)) {
+    // The frame shows its first empty document until then, and nothing waits for it.
+    emitFrameLifecycle(frameId, "about:blank", sandboxAttr);
+    return;
+  }
   if (facadeMustBeCrossOrigin(sandbox, resolvedUrl)) {
     Promise.resolve().then(() => {
       installCrossOriginFacade(iframeEl, resolvedUrl);
