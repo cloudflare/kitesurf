@@ -435,26 +435,33 @@ impl V8HostCallbacks for V8Host {
         this: Value,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
-        let (proto, ctor) = {
-            let state = self.shared.borrow();
-            let proto = match class {
-                "Object" => state.v8_object_proto.clone(),
-                _ => state.v8_classes.proto(class)?.clone(),
+        let method = if class == "globalThis" {
+            let _swap = VmSwap::enter(vm, self.shared.clone());
+            super::handles::global_value(key)
+        } else {
+            let (proto, ctor) = match class {
+                "Math" => (super::handles::global_value("Math"), None),
+                "Uint8Array" => {
+                    let ctor = super::handles::global_value("Uint8Array");
+                    (super::handles::prop_of(&ctor, "prototype"), Some(ctor))
+                }
+                _ => {
+                    let state = self.shared.borrow();
+                    let proto = match class {
+                        "Object" => state.v8_object_proto.clone(),
+                        _ => state.v8_classes.proto(class)?.clone(),
+                    };
+                    let ctor = match class {
+                        "Object" => None,
+                        _ => state.v8_classes.ctor(class).cloned(),
+                    };
+                    (proto, ctor)
+                }
             };
-            let ctor = match class {
-                "Object" => None,
-                _ => state.v8_classes.ctor(class).cloned(),
-            };
-            (proto, ctor)
-        };
-        let method = {
             let _swap = VmSwap::enter(vm, self.shared.clone());
             let key_js = JsValue::from_str(key);
-            let own = own_descriptor(&proto, &key_js);
-            let desc = match own {
-                Some(desc) => Some(desc),
-                None => ctor.as_ref().and_then(|ctor| own_descriptor(ctor, &key_js)),
-            }?;
+            let desc = own_descriptor(&proto, &key_js)
+                .or_else(|| ctor.as_ref().and_then(|ctor| own_descriptor(ctor, &key_js)))?;
             field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?
         };
         let method: Function = method.dyn_into().ok()?;

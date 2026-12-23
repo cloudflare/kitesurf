@@ -8,8 +8,12 @@ use core::f64::consts::{E, FRAC_1_SQRT_2, LN_10, LN_2, LOG10_E, LOG2_E, PI, SQRT
 
 use super::meta::{self, MethodSpec};
 use super::number::{BuiltinHost, to_number_arg};
-use super::object::{define_data, is_callable};
-use super::{arg, err, math_ops, number_ops, sval, to_bool, to_i32, with_roots, R};
+use super::object::define_data;
+#[cfg(feature = "local-math-cold")]
+use super::object::is_callable;
+#[cfg(feature = "local-math-cold")]
+use super::to_bool;
+use super::{arg, err, math_ops, number_ops, sval, to_i32, with_roots, R};
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
@@ -17,7 +21,9 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, Value};
-use crate::vm::{Vm, get_property};
+use crate::vm::Vm;
+#[cfg(feature = "local-math-cold")]
+use crate::vm::get_property;
 
 const CONSTANTS: [(&str, f64); 8] = [
     ("E", E),
@@ -92,16 +98,25 @@ fn math_f16round(
     args: &[Value],
 ) -> R<Value> {
     let value = to_number_arg(vm, host, arg(args, 0))?;
-    let rounded = math_ops::f16round(value);
-    // `math_ops::f16round` returns 2^-1022 for inputs that round up to the
-    // smallest normal binary16 value; rewrite that marker to 2^-14.
-    let magnitude = rounded.to_bits() & !(1u64 << 63);
-    let fixed = if magnitude == (1u64 << 52) {
-        f64::from_bits((rounded.to_bits() & (1u64 << 63)) | (1009u64 << 52))
-    } else {
-        rounded
-    };
-    Ok(number_result(fixed))
+    #[cfg(feature = "local-math-cold")]
+    {
+        let rounded = math_ops::f16round(value);
+        // `math_ops::f16round` returns 2^-1022 for inputs that round up to the
+        // smallest normal binary16 value; rewrite that marker to 2^-14.
+        let magnitude = rounded.to_bits() & !(1u64 << 63);
+        let fixed = if magnitude == (1u64 << 52) {
+            f64::from_bits((rounded.to_bits() & (1u64 << 63)) | (1009u64 << 52))
+        } else {
+            rounded
+        };
+        Ok(number_result(fixed))
+    }
+    #[cfg(not(feature = "local-math-cold"))]
+    {
+        let call_args = [Value::from_number(value)];
+        host.host_call_builtin(vm, "Math", "f16round", Value::UNDEFINED, &call_args)
+            .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Math.f16round requires a host")))
+    }
 }
 
 const INTEGRAL_KERNELS: [fn(f64) -> f64; 4] = [
@@ -314,6 +329,7 @@ fn math_random(
     Ok(Value::from_f64(output))
 }
 
+#[cfg(feature = "local-math-cold")]
 fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value) {
     let return_atom = crate::atom::Atom::RETURN;
     let method = match get_property(vm, host, iterator, return_atom) {
@@ -331,6 +347,7 @@ fn close_sum_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iterator: Value
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 fn sum_precise_items(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<Vec<f64>> {
     const NOT_ITERABLE: &str = "Math.sumPrecise argument must be iterable";
     if source.is_nullish() {
@@ -397,8 +414,16 @@ fn math_sum_precise(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let values = sum_precise_items(vm, host, arg(args, 0))?;
-    Ok(Value::from_number(math_ops::sum_precise(&values)))
+    #[cfg(feature = "local-math-cold")]
+    {
+        let values = sum_precise_items(vm, host, arg(args, 0))?;
+        Ok(Value::from_number(math_ops::sum_precise(&values)))
+    }
+    #[cfg(not(feature = "local-math-cold"))]
+    {
+        host.host_call_builtin(vm, "Math", "sumPrecise", Value::UNDEFINED, args)
+            .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Math.sumPrecise requires a host")))
+    }
 }
 
 fn install_constants(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {

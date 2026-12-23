@@ -15,6 +15,9 @@ default = [
   "local-unicode-normalize",
   "local-date-parse",
   "local-number-formatters",
+  "local-uri",
+  "local-base64-hex",
+  "local-math-cold",
 ]
 annex-b = []
 gc_zeal = []
@@ -22,6 +25,9 @@ intl = ["local-unicode-normalize"]
 local-unicode-normalize = ["dep:icu_normalizer"]
 local-date-parse = []
 local-number-formatters = []
+local-uri = []
+local-base64-hex = []
+local-math-cold = []
 host-delegation = []
 threaded-dispatch = []
 counters = []

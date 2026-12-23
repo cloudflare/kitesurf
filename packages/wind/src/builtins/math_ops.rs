@@ -4,10 +4,16 @@
 
 //! Pure ES2025 `Math.*` kernels with ECMA-262 special-case handling.
 
+#[cfg(not(any(feature = "local-math-cold", feature = "host-delegation")))]
+compile_error!("Cold Math kernels need local-math-cold or host-delegation");
+
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
+#[cfg(feature = "local-math-cold")]
 use crate::bigint::{BigInt, Sign};
 
+#[cfg(feature = "local-math-cold")]
 use super::bigint_ops::round_shifted;
+#[cfg(feature = "local-math-cold")]
 use super::number_ops::decode_positive;
 
 const MAX_SAFE_INTEGER_PLUS_ONE: f64 = 9_007_199_254_740_992.0;
@@ -236,6 +242,7 @@ pub fn fround(x: f64) -> f64 {
 }
 
 /// Rounds to IEEE 754 binary16 precision and returns the binary64 value.
+#[cfg(feature = "local-math-cold")]
 pub fn f16round(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 || x.is_infinite() {
         return x;
@@ -274,6 +281,7 @@ pub fn f16round(x: f64) -> f64 {
     f64::from_bits(sign_mask | (field << 52) | ((mantissa & 0x3ff) << 42))
 }
 
+#[cfg(feature = "local-math-cold")]
 fn round_f16_subnormal(sign_mask: u64, significand: u64, exponent: i32) -> f64 {
     let shift = 28 - exponent;
     let rounded = if shift >= 64 {
@@ -291,6 +299,7 @@ fn round_f16_subnormal(sign_mask: u64, significand: u64, exponent: i32) -> f64 {
     f64::from_bits(sign_mask | value.to_bits())
 }
 
+#[cfg(feature = "local-math-cold")]
 fn round_shift_half_even(value: u64, shift: u32) -> u64 {
     let quotient = value >> shift;
     let remainder = value & ((1u64 << shift) - 1);
@@ -504,6 +513,7 @@ pub fn trunc(x: f64) -> f64 {
     keep_special(x, f64::trunc)
 }
 
+#[cfg(feature = "local-math-cold")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SumState {
     MinusZero,
@@ -514,6 +524,7 @@ enum SumState {
 }
 
 /// Implements `Math.sumPrecise` over an already-validated Number list.
+#[cfg(feature = "local-math-cold")]
 pub fn sum_precise(values: &[f64]) -> f64 {
     let mut state = SumState::MinusZero;
     let mut total = BigInt::ZERO;
@@ -532,6 +543,7 @@ pub fn sum_precise(values: &[f64]) -> f64 {
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 fn accumulate_state(state: SumState, value: f64) -> SumState {
     if state == SumState::NotANumber {
         return state;
@@ -562,6 +574,7 @@ fn accumulate_state(state: SumState, value: f64) -> SumState {
     SumState::Finite
 }
 
+#[cfg(feature = "local-math-cold")]
 fn add_exact(total: &mut BigInt, value: f64) {
     let (mantissa, e2) = decode_positive(value.abs());
     let term = BigInt::from(mantissa) << (e2 + 1074) as u32;
@@ -572,6 +585,7 @@ fn add_exact(total: &mut BigInt, value: f64) {
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 fn dyadic_to_f64(total: &BigInt) -> f64 {
     if total.sign() == Sign::Zero {
         return 0.0;
@@ -751,6 +765,11 @@ mod tests {
         assert_eq!(fround(1.1), f64::from(1.1f32));
         assert!(same_bits(fround(-0.0), -0.0));
         assert_eq!(fround(f64::INFINITY), f64::INFINITY);
+    }
+
+    #[cfg(feature = "local-math-cold")]
+    #[test]
+    fn f16round_matches_ieee_binary16() {
         assert_eq!(f16round(65519.0), 65504.0);
         assert_eq!(f16round(65520.0), f64::INFINITY);
         assert_eq!(f16round(-65520.0), f64::NEG_INFINITY);
@@ -836,6 +855,7 @@ mod tests {
         assert_eq!(pow(2.0, 0.0), 1.0);
     }
 
+    #[cfg(feature = "local-math-cold")]
     #[test]
     fn sum_precise_states_and_exact_rounding() {
         assert!(same_bits(sum_precise(&[]), -0.0));

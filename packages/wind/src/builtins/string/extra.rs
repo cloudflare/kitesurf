@@ -17,8 +17,8 @@ use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
 use crate::builtins::uri;
-use crate::error::ErrorKind;
-use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
+use crate::error::{ErrorKind, JsError};
+use crate::heap::{FLAG_CTOR, Heap, ObjectKind, SlabClass};
 use crate::shape::PropertyFlags;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
@@ -344,11 +344,50 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
     })
 }
 
+type UriOp = fn(&mut Heap, StringId) -> Result<StringId, JsError>;
+
+pub(super) fn uri_global_call(
+    vm: &mut Vm,
+    host: Host<'_>,
+    args: &[Value],
+    name: &'static str,
+    op: UriOp,
+) -> R<Value> {
+    let id = to_str(vm, host, arg(args, 0))?;
+    #[cfg(feature = "local-uri")]
+    {
+        let _ = name;
+        Ok(Value::from_string(op(&mut vm.heap, id)?))
+    }
+    #[cfg(not(feature = "local-uri"))]
+    {
+        let _ = op;
+        let call_args = [Value::from_string(id)];
+        host.host_call_builtin(vm, "globalThis", name, Value::UNDEFINED, &call_args)
+            .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "URI functions require a host")))
+    }
+}
+
+#[cfg(not(feature = "local-uri"))]
+pub(super) fn uri_host_name(path: &str) -> &'static str {
+    match path.rsplit("::").next().unwrap_or(path).trim() {
+        "encode_uri_id" => "encodeURI",
+        "encode_uri_component_id" => "encodeURIComponent",
+        "decode_uri_id" => "decodeURI",
+        "decode_uri_component_id" => "decodeURIComponent",
+        "escape_id" => "escape",
+        _ => "unescape",
+    }
+}
+
 macro_rules! uri_global {
     ($name:ident, $func:path) => {
         fn $name(vm: &mut Vm, host: Host<'_>, _t: Value, args: &[Value]) -> R<Value> {
-            let id = to_str(vm, host, arg(args, 0))?;
-            Ok(Value::from_string($func(&mut vm.heap, id)?))
+            #[cfg(feature = "local-uri")]
+            let name = "";
+            #[cfg(not(feature = "local-uri"))]
+            let name = crate::builtins::string::extra::uri_host_name(stringify!($func));
+            crate::builtins::string::extra::uri_global_call(vm, host, args, name, $func)
         }
     };
 }
