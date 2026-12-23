@@ -24,6 +24,7 @@ pub struct PdfSceneStream {
     next: usize,
     entry_print: bool,
     scene: std::panic::AssertUnwindSafe<RecordingScene>,
+    cache: wave_paint::stacking::PlanStyleCache,
 }
 
 #[wasm_bindgen]
@@ -40,7 +41,7 @@ impl PdfSceneStream {
             dom.restore_print_media(self.entry_print);
             return Ok(Vec::new());
         };
-        let page = record_stream_page(dom, planned, &mut self.scene.0)?;
+        let page = record_stream_page(dom, planned, &mut self.scene.0, &mut self.cache)?;
         self.next += 1;
         if self.next >= self.pages.len() {
             dom.release_inline_keep_extent();
@@ -56,6 +57,7 @@ fn record_stream_page(
     dom: &DomHandle,
     page: &PlannedPage,
     scene: &mut RecordingScene,
+    cache: &mut wave_paint::stacking::PlanStyleCache,
 ) -> Result<Vec<u8>, JsError> {
     let mut doc = dom
         .doc
@@ -81,19 +83,17 @@ fn record_stream_page(
             PdfPageBuffer {
                 scene,
                 out: &mut out,
+                cache: Some(cache),
             },
         )
     }));
     drop(images);
     drop(fonts);
-    doc.layout.set_inline_keep_extent(None);
-    let cleanup = cleanup_stream_page(&mut doc);
     drop(doc);
     if let Ok(mut recency) = dom.rbi_image_recency.try_borrow_mut() {
         recency.note(seen_images);
     }
     recorded.map_err(|_| JsError::new("PDF page recording panicked"))?;
-    cleanup.map_err(|_| JsError::new("PDF page cleanup panicked"))?;
     Ok(out)
 }
 
@@ -182,6 +182,7 @@ impl DomHandle {
             next: 0,
             entry_print,
             scene: std::panic::AssertUnwindSafe(RecordingScene::for_pdf()),
+            cache: wave_paint::stacking::PlanStyleCache::default(),
         })
     }
 
