@@ -215,12 +215,72 @@ impl StringArena {
     }
 
     pub(crate) fn same_text(&self, left: StringId, right: StringId) -> bool {
-        if left == right || !(left.is_gc_managed() || right.is_gc_managed()) {
-            return left == right;
+        if left == right {
+            return true;
         }
-        !self.hashes_differ(left, right)
-            && self.len(left) == self.len(right)
-            && self.compare(left, right) == Ordering::Equal
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            return false;
+        }
+        fn text_of<'a>(arena: &'a StringArena, data: &'a super::JsStringData) -> Option<Text<'a>> {
+            match &data.kind {
+                StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
+                StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
+                StringKind::Utf16(units) => Some(Text::Utf16(units)),
+                StringKind::Slice { parent, start, len } => {
+                    Some(arena.text(*parent)?.part(*start, *len))
+                }
+                StringKind::Rope { .. } => None,
+            }
+        }
+        let same_flat = |a: Text<'_>, b: Text<'_>| match (a, b) {
+            (Text::Latin1(a), Text::Latin1(b)) => a == b,
+            (Text::Utf16(a), Text::Utf16(b)) => a == b,
+            (Text::Latin1(a), Text::Utf16(b)) => {
+                a.iter().map(|&c| u16::from(c)).eq(b.iter().copied())
+            }
+            (Text::Utf16(a), Text::Latin1(b)) => {
+                a.iter().copied().eq(b.iter().map(|&c| u16::from(c)))
+            }
+        };
+        let (a, b) = match (left.is_gc_managed(), right.is_gc_managed()) {
+            (true, true) => {
+                let (Some(a), Some(b)) = (self.get(left), self.get(right)) else {
+                    return self.get(left).is_none() && self.get(right).is_none();
+                };
+                if a.hash != 0 && b.hash != 0 && a.hash != b.hash {
+                    return false;
+                }
+                if a.kind.len() != b.kind.len() {
+                    return false;
+                }
+                (text_of(self, a), text_of(self, b))
+            }
+            (false, true) => {
+                let static_text = Self::static_latin1(left).unwrap_or(&[]);
+                let Some(b) = self.get(right) else {
+                    return static_text.is_empty();
+                };
+                if b.kind.len() as usize != static_text.len() {
+                    return false;
+                }
+                (Some(Text::Latin1(static_text)), text_of(self, b))
+            }
+            (true, false) => {
+                let static_text = Self::static_latin1(right).unwrap_or(&[]);
+                let Some(a) = self.get(left) else {
+                    return static_text.is_empty();
+                };
+                if a.kind.len() as usize != static_text.len() {
+                    return false;
+                }
+                (text_of(self, a), Some(Text::Latin1(static_text)))
+            }
+            (false, false) => return false,
+        };
+        match (a, b) {
+            (Some(a), Some(b)) => same_flat(a, b),
+            _ => self.code_units(left) == self.code_units(right),
+        }
     }
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.
@@ -288,6 +348,21 @@ mod tests {
                 assert_eq!(text, arena.to_rust_string_lossy(a));
             }
         }
+    }
+
+    #[test]
+    fn same_text_rejects_static_length_and_wide_mismatches() {
+        let mut arena = StringArena::new();
+        let static_a = StringId(1 + 97);
+        let four = arena.literal(&[0x61, 0x62, 0x63, 0x64]);
+        let delta = arena.intern_utf16(&[0x0394]);
+        let xa = arena.intern_latin1(b"xa");
+        let slice_a = arena.slice(xa, 1, 1);
+        assert!(!arena.same_text(static_a, four));
+        assert!(!arena.same_text(four, static_a));
+        assert!(!arena.same_text(static_a, delta));
+        assert!(!arena.same_text(delta, static_a));
+        assert!(arena.same_text(static_a, slice_a));
     }
 
     #[test]

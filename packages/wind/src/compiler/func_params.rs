@@ -191,6 +191,8 @@ impl<'a> Compiler<'a> {
                 0 => self.emit_ext(ExtOp::CreateArguments, u16::from(reg), payload, span),
                 kept => self.emit_abc(Opcode::KeepArguments, reg, kept, 0, span),
             }
+        } else if let Some(reg) = self.ctx().arguments_length_reg {
+            self.emit_ext(ExtOp::GetArgumentsLength, u16::from(reg), 0, span);
         }
         if let Some(reg) = new_target {
             self.emit_ext(ExtOp::GetNewTarget, u16::from(reg), 0, span);

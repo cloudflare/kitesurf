@@ -57,7 +57,7 @@ fn payload_cases() {
     let cases: &[(&str, &str, &str)] = &[
         ("function f(a){ return a } f", "f", "none"),
         ("function f(a){ return arguments[0] } f", "f", "0"),
-        ("function f(a){ return arguments.length } f", "f", "0"),
+        ("function f(a){ return arguments.length } f", "f", "none"),
         (
             "function f(a){ return [].slice.call(arguments) } f",
             "f",
