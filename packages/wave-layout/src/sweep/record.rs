@@ -161,6 +161,8 @@ pub(super) struct PositionedRecord {
     /// The position is a logical flow point relative to `origin`, not a physical point.
     pub(super) logical: bool,
     pub(super) done: bool,
+    /// The next record that waits for the same containing block, in reverse record order.
+    pub(super) next: u32,
 }
 
 const _: () = assert!(size_of::<BlockRecord>() == 64);

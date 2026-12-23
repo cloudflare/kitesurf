@@ -66,29 +66,20 @@ pub(in crate::sweep) struct Mark {
 }
 
 impl Records {
-    pub(in crate::sweep) fn push_positioned(&mut self, position: PositionedRecord) {
-        if !position.done {
-            *self.positioned_waiting.entry(position.block).or_default() += 1;
-        }
+    pub(in crate::sweep) fn push_positioned(&mut self, mut position: PositionedRecord) {
+        let index = self.positioned.len() as u32;
+        position.next = if position.done {
+            NO_RECORD
+        } else {
+            self.positioned_waiting
+                .insert(position.block, index)
+                .unwrap_or(NO_RECORD)
+        };
         self.positioned.push(position);
     }
 
-    pub(in crate::sweep) fn mark_positioned_done(&mut self, index: usize) -> bool {
-        let Some(entry) = self.positioned.get_mut(index) else {
-            return false;
-        };
-        if entry.done {
-            return false;
-        }
-        entry.done = true;
-        let block = entry.block;
-        if let Some(count) = self.positioned_waiting.get_mut(&block) {
-            *count -= 1;
-            if *count == 0 {
-                self.positioned_waiting.remove(&block);
-            }
-        }
-        true
+    pub(in crate::sweep) fn take_positioned(&mut self, block: u32) -> u32 {
+        self.positioned_waiting.remove(&block).unwrap_or(NO_RECORD)
     }
 
     pub(in crate::sweep) fn waiting_positioned(&self, block: u32) -> bool {
@@ -97,10 +88,19 @@ impl Records {
 
     pub(in crate::sweep) fn recount_positioned(&mut self) {
         self.positioned_waiting.clear();
-        for position in &self.positioned {
-            if !position.done {
-                *self.positioned_waiting.entry(position.block).or_default() += 1;
-            }
+        let Records {
+            positioned,
+            positioned_waiting,
+            ..
+        } = self;
+        for (index, position) in positioned.iter_mut().enumerate() {
+            position.next = if position.done {
+                NO_RECORD
+            } else {
+                positioned_waiting
+                    .insert(position.block, index as u32)
+                    .unwrap_or(NO_RECORD)
+            };
         }
     }
 
@@ -127,9 +127,27 @@ impl Records {
         self.exclusions.truncate(mark.exclusions);
         self.exclusion_ranges.truncate(mark.exclusion_ranges);
         let positioned = self.positioned.len();
-        self.positioned.truncate(mark.positioned);
         if positioned != mark.positioned {
-            self.recount_positioned();
+            for index in mark.positioned..positioned {
+                let Some(block) = self.positioned.get(index).map(|position| position.block) else {
+                    continue;
+                };
+                let Some(mut head) = self.positioned_waiting.get(&block).copied() else {
+                    continue;
+                };
+                while head != NO_RECORD && (head as usize) >= mark.positioned {
+                    head = self
+                        .positioned
+                        .get(head as usize)
+                        .map_or(NO_RECORD, |position| position.next);
+                }
+                if head == NO_RECORD {
+                    self.positioned_waiting.remove(&block);
+                } else {
+                    self.positioned_waiting.insert(block, head);
+                }
+            }
+            self.positioned.truncate(mark.positioned);
         }
         self.margins.truncate_from(mark.block);
         self.captions.truncate_from(mark.block);
@@ -429,6 +447,7 @@ impl Sweep<'_, '_> {
         let top = Top {
             node: Some(node),
             margin: used.margin_top,
+            margin_strut: None,
             is_bfc,
             clears,
             clear,

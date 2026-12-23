@@ -227,6 +227,7 @@ impl Sweep<'_, '_> {
         let top = Top {
             node: None,
             margin: old.margin_top,
+            margin_strut: None,
             is_bfc: crate::fc::block::establishes_bfc(style, style.is_multicol()),
             clears: style.clear != ClearSide::None,
             clear: style.clear,
@@ -588,6 +589,7 @@ impl Items<'_, '_, '_> {
                     origin: self.parent,
                     logical: false,
                     done: false,
+                    next: NO_RECORD,
                 });
             }
         }

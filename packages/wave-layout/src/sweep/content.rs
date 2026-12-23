@@ -701,6 +701,7 @@ impl Sweep<'_, '_> {
             Top {
                 node: None,
                 margin: 0.0,
+                margin_strut: None,
                 is_bfc: false,
                 clears: false,
                 clear: crate::style_extract::ClearSide::None,
@@ -1261,6 +1262,7 @@ impl Sweep<'_, '_> {
         let top = Top {
             node: Some(node),
             margin: old.margin_top,
+            margin_strut: None,
             is_bfc,
             clears,
             clear,
