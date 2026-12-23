@@ -460,7 +460,6 @@ pub(super) struct Quick {
     has_punct: bool,
     saved: Vec<QItem>,
     saved_map: FxHashMap<(usize, u64), (u32, u32)>,
-    saved_rare: Vec<RareItem>,
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
@@ -495,7 +494,6 @@ impl Quick {
             has_punct: false,
             saved: Vec::new(),
             saved_map: FxHashMap::default(),
-            saved_rare: Vec::new(),
             shaped: ShapedBuffer::default(),
             stack: Vec::new(),
             children: Vec::new(),
@@ -1416,24 +1414,26 @@ fn boundary_break(
 
 /// Whether overflow-wrap needs a word cut, or anywhere changes min-content widths.
 pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32) -> bool {
+    items_overflow(&quick.items, &quick.rare, style, inline)
+}
+
+fn items_overflow(items: &[QItem], rare: &[RareItem], style: &BoxStyle, inline: f32) -> bool {
     match style.overflow_wrap {
         OverflowWrap::Normal => false,
         OverflowWrap::Anywhere | OverflowWrap::BreakWord => {
-            if quick.rare.is_empty() {
-                return quick
-                    .items
+            if rare.is_empty() {
+                return items
                     .iter()
                     .any(|item| item.kind == Kind::Text && item.width > inline);
             }
             let mut rare_index = 0usize;
-            for (index, item) in quick.items.iter().enumerate() {
+            for (index, item) in items.iter().enumerate() {
                 let mut trimmed = 0.0;
-                if quick
-                    .rare
+                if rare
                     .get(rare_index)
                     .is_some_and(|entry| entry.index as usize == index)
                 {
-                    trimmed = quick.rare[rare_index].trimmed;
+                    trimmed = rare[rare_index].trimmed;
                     rare_index += 1;
                 }
                 if item.kind == Kind::Text && item.width + trimmed > inline {
@@ -2560,13 +2560,6 @@ fn nodes_key(nodes: &[NodeId]) -> u64 {
 /// Keep the current items for a later width.
 pub(super) fn save_items(quick: &mut Quick) -> (u32, u32) {
     let start = quick.saved.len() as u32;
-    if !quick.rare.is_empty() {
-        for entry in &quick.rare {
-            let mut saved = *entry;
-            saved.index = saved.index.saturating_add(start);
-            quick.saved_rare.push(saved);
-        }
-    }
     quick.saved.extend_from_slice(&quick.items);
     (start, quick.items.len() as u32)
 }
@@ -2578,9 +2571,12 @@ pub(super) fn save_cell_items(
     nodes: &[NodeId],
 ) -> (u32, u32) {
     let range = save_items(quick);
-    quick
-        .saved_map
-        .insert((style_addr, nodes_key(nodes)), range);
+    // The saved items do not carry the rare facts that an overflow check needs.
+    if quick.rare.is_empty() {
+        quick
+            .saved_map
+            .insert((style_addr, nodes_key(nodes)), range);
+    }
     range
 }
 
@@ -2680,7 +2676,7 @@ pub(super) fn find(
             return None;
         }
     };
-    let saved = (style.display == DisplayMode::TableCell)
+    let saved = (style.display == DisplayMode::TableCell && floats.is_none())
         .then(|| {
             quick
                 .saved_map
@@ -2689,7 +2685,8 @@ pub(super) fn find(
         })
         .flatten();
     if let Some((start, len)) = saved {
-        if overflow_refused(quick, style, inline, false) {
+        let items = quick.saved.get(start as usize..(start + len) as usize)?;
+        if items_overflow(items, &[], style, inline) {
             quick.fail(doc, nodes, R_OVERFLOW);
             return None;
         }
@@ -2704,7 +2701,6 @@ pub(super) fn find(
             )
         };
         let strut_height = extents.line_height.max(0.0);
-        let items = quick.saved.get(start as usize..(start + len) as usize)?;
         quick.quick_paragraphs += 1;
         return Some(break_lines(
             &mut quick.alignment,
@@ -2715,6 +2711,7 @@ pub(super) fn find(
             style.white_space.allows_wrap(),
             style.overflow_wrap != OverflowWrap::Normal,
             (extents.over, extents.under, extents.line_height),
+            None,
         ));
     }
     let mut flow = std::mem::take(&mut quick.flow);
