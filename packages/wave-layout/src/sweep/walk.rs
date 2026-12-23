@@ -512,6 +512,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let style = self.state.frames[index].style;
         match self.styles.pseudo_of(style, node, PseudoElement::Before) {
             None | Some(Role::None | Role::OutOfFlow) => {}
+            Some(Role::Inline)
+                if self
+                    .styles
+                    .pseudo_box(style, node, PseudoElement::Before)
+                    .is_some_and(|info| info.image) =>
+            {
+                self.cut(index);
+            }
             Some(Role::Inline) => {
                 let next = self.state.frames[index].next;
                 self.lines(index, next, true);
