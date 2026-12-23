@@ -816,7 +816,7 @@ fn paint_dashed_side<S: PaintSink>(
     let (dash, gap) = if dotted {
         (width, width)
     } else {
-        (width * 3.0, width)
+        (width * 2.0, width)
     };
     let mut position = origin;
     let limit = origin + length;
@@ -845,14 +845,16 @@ fn paint_dashed_side<S: PaintSink>(
 }
 
 fn shade(color: Rgba8, factor: f32) -> Rgba8 {
+    let peak = f32::from(color.0[0].max(color.0[1]).max(color.0[2]));
+    let target = (peak + 255.0 * factor).clamp(0.0, 255.0);
     let channel = |c: u8| {
-        let v = f32::from(c);
-        let mixed = if factor >= 0.0 {
-            v + (255.0 - v) * factor
+        if peak > 0.0 {
+            (f32::from(c) * target / peak).round().clamp(0.0, 255.0) as u8
+        } else if factor > 0.0 {
+            (255.0 * factor).round() as u8
         } else {
-            v * (1.0 + factor)
-        };
-        mixed.round().clamp(0.0, 255.0) as u8
+            0
+        }
     };
     Rgba8::new(
         channel(color.0[0]),
@@ -878,9 +880,9 @@ fn paint_3d_side<S: PaintSink>(
                 !top_or_left
             };
             let tone = if dark {
-                shade(color, -0.35)
+                shade(color, -0.33)
             } else {
-                shade(color, 0.35)
+                shade(color, 0.33)
             };
             sink.fill_path(&band_path(geometry, 0.0, 1.0), tone);
         }
@@ -889,14 +891,14 @@ fn paint_3d_side<S: PaintSink>(
             let outer_dark = if groove { top_or_left } else { !top_or_left };
             let inner_light = outer_dark;
             let outer_color = if outer_dark {
-                shade(color, -0.35)
+                shade(color, -0.33)
             } else {
-                shade(color, 0.35)
+                shade(color, 0.33)
             };
             let inner_color = if inner_light {
-                shade(color, 0.35)
+                shade(color, 0.33)
             } else {
-                shade(color, -0.35)
+                shade(color, -0.33)
             };
             sink.fill_path(&band_path(geometry, 0.0, 0.5), outer_color);
             sink.fill_path(&band_path(geometry, 0.5, 1.0), inner_color);
@@ -1278,7 +1280,7 @@ fn dashed_contour_path(
     }
     let cumulative = polyline_cumulative(&points);
     let total = cumulative.last().copied().unwrap_or(0.0);
-    let dash = if dotted { width } else { width * 3.0 };
+    let dash = if dotted { width } else { width * 2.0 };
     let step = dash + width;
     if !step.is_finite() || step <= 0.0 || !total.is_finite() || total <= 0.0 {
         return path;
@@ -3389,6 +3391,13 @@ mod tests {
         assert!(matches!(&sink.clips[0], ClipShape::Path(p) if moves(p) == 2));
         let mut dashed = spec(4.0, BorderStyleKind::Dashed, color); dashed.styles[1] = BorderStyleKind::Dotted;
         let sink = borders(&dashed); assert!(sink.rects.len() > 4 && sink.paths.is_empty());
+        let wide = borders(&spec(10.0, BorderStyleKind::Dashed, color));
+        let top: Vec<&(PhysicalRect, Rgba8)> =
+            wide.rects.iter().filter(|(r, _)| r.y == 0.0 && r.height == 10.0).collect();
+        assert_eq!(top.len(), 4);
+        assert_close(top[0].0.x, 0.0); assert_close(top[0].0.width, 20.0);
+        assert_close(top[1].0.x, 30.0); assert_close(top[1].0.width, 20.0);
+        assert_close(top[3].0.x, 90.0); assert_close(top[3].0.width, 10.0);
         let mut rounded_dashed = spec(4.0, BorderStyleKind::Dashed, color);
         rounded_dashed.radii = [CornerRadius::circular(10.0); 4];
         let sink = borders(&rounded_dashed);
@@ -3415,6 +3424,17 @@ mod tests {
             let top_lighter = sink.paths[0].1.0[0] > base.0[0];
             assert_eq!(top_lighter, style == BorderStyleKind::Outset, "{style:?}");
         }
+    }
+    #[test]
+    fn groove_shades_scale_the_peak_channel() {
+        let groove = |rgb: [u8; 3]| {
+            let color = Rgba8::new(rgb[0], rgb[1], rgb[2], 255);
+            let sink = borders(&spec(10.0, BorderStyleKind::Groove, color));
+            (sink.paths[0].1, sink.paths[1].1)
+        };
+        assert_eq!(groove([0x88, 0x88, 0x88]), (Rgba8::new(52, 52, 52, 255), Rgba8::new(220, 220, 220, 255)));
+        assert_eq!(groove([0xff, 0x00, 0x00]), (Rgba8::new(171, 0, 0, 255), Rgba8::new(255, 0, 0, 255)));
+        assert_eq!(groove([0x12, 0x34, 0x56]), (Rgba8::new(0, 1, 2, 255), Rgba8::new(36, 103, 170, 255)));
     }
     #[test]
     fn outline_paints_outside_border_box() {

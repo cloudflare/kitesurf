@@ -101,6 +101,8 @@ pub(crate) fn paint_document_to_image_scrolled(
     }
 
     let mut recording = RecordingScene::for_replay();
+    // A local frame decodes its own images; an encoded image is a host resource.
+    recording.raw_images = true;
     let clip = PhysicalRect {
         x: 0.0,
         y: 0.0,

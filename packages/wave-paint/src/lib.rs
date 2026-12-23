@@ -7,6 +7,7 @@
 //! Direct display-list painting and KSC0/PDF sink interfaces for Kitesurf.
 
 pub mod backgrounds_text;
+pub mod border_image;
 pub mod borders_shadows;
 pub mod box_styles;
 pub mod effects_replaced;
@@ -1481,7 +1482,35 @@ fn paint_fragment_entry<S: PaintSink>(
             let collapsed_cell = borders_shadows::is_collapsed_border_cell_style(cv)
                 && has_collapsed_table_ancestor(fragments, doc, entry.fragment_id);
             let borderless_part = borders_shadows::is_separated_borderless_table_part(cv);
-            if has_border && !collapsed_cell && !suppress_empty_table && !borderless_part {
+            let border_image_painted = if border_image::has_border_image_source(cv)
+                && !collapsed_cell
+                && !suppress_empty_table
+                && !borderless_part
+            {
+                if let Some(node) = frag.node_id {
+                    sink.begin_part(node, PaintPartKind::Border);
+                }
+                let painted = border_image::paint_border_image(
+                    sink,
+                    cv,
+                    frag.node_id.or(pseudo_origin),
+                    bounds,
+                    border_widths,
+                    resources,
+                );
+                if frag.node_id.is_some() {
+                    sink.end_part();
+                }
+                painted
+            } else {
+                false
+            };
+            if !border_image_painted
+                && has_border
+                && !collapsed_cell
+                && !suppress_empty_table
+                && !borderless_part
+            {
                 let spec = style_extract::extract_border_spec(cv, border_widths, bounds);
                 if let Some(node) = frag.node_id {
                     sink.begin_part(node, PaintPartKind::Border);
