@@ -14,7 +14,7 @@ use wave_dom::{Document, NodeId};
 use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
-use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
+use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
 use wave_layout::FragmentId;
 
 use crate::borders_shadows::CornerRadius;
@@ -1178,20 +1178,20 @@ impl<'a> PlanBuilder<'a> {
         plan: &mut StackingPlan,
         scratch: &mut PlanScratch,
     ) {
-        if self.view.border_box(id).is_none() {
+        let Some(facts) = self.view.facts(id) else {
             return;
-        }
-        let (in_fixed, transformed) = scratch.state.flags(id).unwrap_or((
-            self.view.is_fixed_position(id),
-            self.view.transform(id).is_some(),
-        ));
+        };
+        let (in_fixed, transformed) = scratch
+            .state
+            .flags(id)
+            .unwrap_or((facts.is_fixed_position, facts.transform.is_some()));
         let legacy_clip = self.legacy_clip_for(id, origin, scratch);
         if legacy_clip.is_some_and(rect_is_empty) {
             plan.culled_count += 1;
             return;
         }
         let entry_clip = with_legacy_clip(clip, legacy_clip);
-        let visible = transformed || self.is_visible(id, origin, &mut scratch.state);
+        let visible = transformed || self.is_visible(id, facts, origin, &mut scratch.state);
         let z_index = self.view.z_index(id).unwrap_or(0);
         let outline_base = scratch.outline_entries.len();
         if visible {
@@ -1213,8 +1213,8 @@ impl<'a> PlanBuilder<'a> {
             }
         }
         let mut buckets = scratch.take_buckets();
-        let skips_contents = self.view.skips_contents(id);
-        if !skips_contents && self.has_lines(id) {
+        let skips_contents = facts.skips_contents;
+        if !skips_contents && self.view.has_lines(id) {
             let fg_clip = self.foreground_clip(entry_clip, id, origin, scratch);
             buckets.foreground.push(ContextItem {
                 id,
@@ -1228,8 +1228,8 @@ impl<'a> PlanBuilder<'a> {
                 transformed,
             });
         }
-        if let Some(first) = self.view.children(id).next().filter(|_| !skips_contents) {
-            let clips_overflow = self.view.clips_overflow(id);
+        if let Some(first) = facts.first_child.filter(|_| !skips_contents) {
+            let clips_overflow = facts.clips_overflow;
             let clip_ancestor = if clips_overflow {
                 Some(id)
             } else {
@@ -1266,10 +1266,10 @@ impl<'a> PlanBuilder<'a> {
     ) {
         while let Some(pending) = scratch.pending.pop() {
             let child = pending.id;
-            let Some(Rounded(border)) = self.view.border_box(child) else {
+            let Some(facts) = self.view.facts(child) else {
                 continue;
             };
-            if let Some(sibling) = self.view.next_sibling(child) {
+            if let Some(sibling) = facts.next_sibling {
                 scratch.pending.push(PendingFragment {
                     id: sibling,
                     parent_id: pending.parent_id,
@@ -1283,12 +1283,12 @@ impl<'a> PlanBuilder<'a> {
                     group: pending.group,
                 });
             }
-            let (origin, clip, own_transformed) = self.child_state(&pending, child, border);
+            let (origin, clip, own_transformed) = self.child_state(&pending, child, facts);
             let transformed = pending.ancestor_transformed || own_transformed;
-            let in_fixed = pending.ancestor_in_fixed || self.view.is_fixed_position(child);
-            let skips_contents = self.view.skips_contents(child);
-            let has_children = !skips_contents && self.view.children(child).next().is_some();
-            if self.view.is_stacking_context(child) {
+            let in_fixed = pending.ancestor_in_fixed || facts.is_fixed_position;
+            let skips_contents = facts.skips_contents;
+            let has_children = !skips_contents && facts.first_child.is_some();
+            if facts.is_stacking_context {
                 let legacy_clip = self.legacy_clip_for(child, origin, scratch);
                 if legacy_clip.is_some_and(rect_is_empty) {
                     plan.culled_count += 1;
@@ -1305,7 +1305,7 @@ impl<'a> PlanBuilder<'a> {
                 let clip = with_legacy_clip(clip, legacy_clip);
                 let z_index = self.view.z_index(child);
                 let z = z_index.unwrap_or(0);
-                let phase = if self.view.is_positioned(child) || z_index.is_some() {
+                let phase = if facts.is_positioned || z_index.is_some() {
                     PaintPhase::Positioned
                 } else {
                     PaintPhase::BackgroundAndBorders
@@ -1324,7 +1324,7 @@ impl<'a> PlanBuilder<'a> {
                 push_stacking_item(main, z, item);
                 continue;
             }
-            let visible = transformed || self.is_visible(child, origin, &mut scratch.state);
+            let visible = transformed || self.is_visible(child, facts, origin, &mut scratch.state);
             if !visible {
                 if !has_children || self.clips_both_axes(child, &mut scratch.state) {
                     plan.culled_count += 1;
@@ -1348,13 +1348,13 @@ impl<'a> PlanBuilder<'a> {
             if !visible {
                 plan.culled_count += 1;
             }
-            let clips_overflow = self.view.clips_overflow(child);
+            let clips_overflow = facts.clips_overflow;
             let child_clip_ancestor = if clips_overflow {
                 Some(child)
             } else {
                 pending.clip_ancestor
             };
-            if self.view.is_positioned(child) || self.view.is_float(child) {
+            if facts.is_positioned || facts.is_float {
                 self.collect_pseudo_child(
                     child,
                     origin,
@@ -1371,7 +1371,7 @@ impl<'a> PlanBuilder<'a> {
                 continue;
             }
             let parent_is_flex_or_grid = pending.parent_is_flex_or_grid;
-            let inline_like = self.view.is_inline_level(child) || parent_is_flex_or_grid;
+            let inline_like = facts.is_inline_level || parent_is_flex_or_grid;
             let atomic = inline_like
                 && (parent_is_flex_or_grid
                     || self.style_facts(child, &mut scratch.state) & FACT_ATOMIC_INLINE != 0);
@@ -1386,7 +1386,7 @@ impl<'a> PlanBuilder<'a> {
                 visible,
                 transformed,
             };
-            let lines = if visible && !skips_contents && self.has_lines(child) {
+            let lines = if visible && !skips_contents && self.view.has_lines(child) {
                 let fg_clip = self.foreground_clip(clip, child, origin, scratch);
                 Some(ContextItem {
                     id: child,
@@ -1425,15 +1425,14 @@ impl<'a> PlanBuilder<'a> {
                         main,
                         scratch,
                         pending.group,
-                        self.view.is_inline_level(child),
+                        facts.is_inline_level,
                         background,
                         lines,
                     );
                 }
                 pending.group
             };
-            if let Some(first_child) = self.view.children(child).next().filter(|_| !skips_contents)
-            {
+            if let Some(first_child) = facts.first_child.filter(|_| !skips_contents) {
                 let child_clip =
                     self.children_clip(child, clips_overflow, origin, clip, legacy_clip, scratch);
                 let child_scroll = self.child_scroll_offset(child, clips_overflow);
@@ -1695,11 +1694,38 @@ impl<'a> PlanBuilder<'a> {
         self.style_facts(id, state) & FACT_FLEX_OR_GRID != 0
     }
 
-    fn is_visible(&self, id: Piece, origin: PhysicalPoint, state: &mut FragmentState) -> bool {
-        let Some(ink) = absolute_ink_rect(self.view, id, origin) else {
+    fn is_visible(
+        &self,
+        id: Piece,
+        facts: PieceFacts,
+        origin: PhysicalPoint,
+        state: &mut FragmentState,
+    ) -> bool {
+        let Some(ink) = self.view.ink_overflow(id) else {
             return false;
         };
-        rects_intersect(ink, self.viewport_clip)
+        let border = facts.border;
+        let rect = if ink.width <= 0.0 || ink.height <= 0.0 {
+            PhysicalRect {
+                x: origin.x,
+                y: origin.y,
+                width: border.width,
+                height: border.height,
+            }
+        } else {
+            let (dx, dy) = if ink == border {
+                (0.0, 0.0)
+            } else {
+                (ink.x, ink.y)
+            };
+            PhysicalRect {
+                x: origin.x + dx,
+                y: origin.y + dy,
+                width: ink.width,
+                height: ink.height,
+            }
+        };
+        rects_intersect(rect, self.viewport_clip)
             || self.style_facts(id, state) & FACT_REACHES_OUT != 0
     }
 
@@ -1909,18 +1935,23 @@ impl<'a> PlanBuilder<'a> {
         &self,
         pending: &PendingFragment,
         child: Piece,
-        border: PhysicalRect,
+        facts: PieceFacts,
     ) -> (PhysicalPoint, Option<ClipInfo>, bool) {
-        let sticky = sticky_offset_for(self.view, child, self.scroll);
+        let sticky = if facts.is_sticky {
+            self.view.sticky_offset(child, self.scroll)
+        } else {
+            PhysicalPoint::default()
+        };
+        let border = facts.border;
         let mut origin = PhysicalPoint {
             x: pending.parent_origin.x + border.x - pending.parent_scroll.x + sticky.x,
             y: pending.parent_origin.y + border.y - pending.parent_scroll.y + sticky.y,
         };
-        if self.view.is_fixed_position(child) && pending.parent_id == self.root {
+        if facts.is_fixed_position && pending.parent_id == self.root {
             origin.x += self.root_scroll.x;
             origin.y += self.root_scroll.y;
         }
-        let transform = self.view.transform(pending.id);
+        let transform = facts.transform;
         let origin = match transform {
             Some([a, b, c, d, _, _]) if [a, b, c, d] != [1.0, 0.0, 0.0, 1.0] => PhysicalPoint {
                 x: snap_to_pixel(origin.x),
@@ -1973,34 +2004,6 @@ fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
             || !matches!(cv.get_svg().clip_path, ClipPath::None)
     })
     .unwrap_or(false)
-}
-
-fn absolute_ink_rect(
-    view: LayoutView,
-    piece: Piece,
-    origin: PhysicalPoint,
-) -> Option<PhysicalRect> {
-    let Rounded(border) = view.border_box(piece)?;
-    let ink = view.ink_overflow(piece)?;
-    if ink.width <= 0.0 || ink.height <= 0.0 {
-        return Some(PhysicalRect {
-            x: origin.x,
-            y: origin.y,
-            width: border.width,
-            height: border.height,
-        });
-    }
-    let (dx, dy) = if ink == border {
-        (0.0, 0.0)
-    } else {
-        (ink.x, ink.y)
-    };
-    Some(PhysicalRect {
-        x: origin.x + dx,
-        y: origin.y + dy,
-        width: ink.width,
-        height: ink.height,
-    })
 }
 
 fn absolute_padding_rect(
