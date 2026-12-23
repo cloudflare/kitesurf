@@ -182,7 +182,7 @@ fn missing_with_error(vm: &Vm, atom: Atom) -> JsError {
 
 fn op_atom(vm: &Vm, index: u16) -> Result<Atom, JsError> {
     let Some(chunk) = top_chunk(vm) else {
-        return Err(JsError::new(
+        return Err(crate::error::error(
             ErrorKind::InternalError,
             "scope operation without a chunk",
         ));

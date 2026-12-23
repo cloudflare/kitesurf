@@ -84,6 +84,7 @@ impl fmt::Debug for JsError {
 impl JsError {
     /// Creates a new error with no source span.
     #[cold]
+    #[inline(never)]
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self::with_details(kind, message, None, None)
     }
@@ -124,6 +125,13 @@ impl JsError {
         } = *self.0;
         (kind, message, span, stack)
     }
+}
+
+/// Creates an error with a static message, through one cold non-generic entry point.
+#[cold]
+#[inline(never)]
+pub(crate) fn error(kind: ErrorKind, text: &'static str) -> JsError {
+    JsError::new(kind, text)
 }
 
 impl fmt::Display for JsError {

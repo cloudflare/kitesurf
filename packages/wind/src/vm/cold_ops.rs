@@ -115,7 +115,7 @@ fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
         .get(chunk)
         .and_then(|entry| entry.as_resident())
         .and_then(|body| body.atoms.get(usize::from(index)).copied())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
+        .ok_or_else(|| crate::error::error(ErrorKind::InternalError, "atom index out of range"))
 }
 fn read_pair(vm: &Vm, base: usize, args: ExtArgs) -> (Value, Value) {
     (read_reg(vm, base, args.b0()), read_reg(vm, base, args.b1()))
@@ -161,7 +161,7 @@ fn template_object(
             .get(chunk)
             .and_then(|e| e.as_resident())
             .ok_or_else(|| {
-                JsError::new(ErrorKind::InternalError, "template chunk is not resident")
+                crate::error::error(ErrorKind::InternalError, "template chunk is not resident")
             })?;
         let mut cooked = Vec::with_capacity(count);
         let mut raw = Vec::with_capacity(count);
@@ -178,7 +178,10 @@ fn template_object(
     vm.root_temp(template);
     let raw_atom = vm.atoms.intern("raw");
     if !define_data(vm, template_id, raw_atom, raw_value, PropertyFlags::NONE)? {
-        return Err(JsError::new(ErrorKind::InternalError, "cannot define raw"));
+        return Err(crate::error::error(
+            ErrorKind::InternalError,
+            "cannot define raw",
+        ));
     }
     // Freeze both arrays: close the template's dictionary entries and set the frozen flags.
     freeze_template_array(vm, template_id);
@@ -310,7 +313,7 @@ fn step_ext(
         return error_outcome(
             vm,
             instr_pc,
-            JsError::new(ErrorKind::InternalError, "unknown ext opcode"),
+            crate::error::error(ErrorKind::InternalError, "unknown ext opcode"),
         );
     };
     let base_roots = vm.enter_roots();
@@ -365,7 +368,8 @@ fn run_ext_inner(
             };
             if let Some(id) = value.as_bigint() {
                 let Some(result) = vm.heap.bigint(id).map(bigint_ops::not) else {
-                    return Err(JsError::new(ErrorKind::TypeError, "invalid BigInt operand").into());
+                    let error = crate::error::error(ErrorKind::TypeError, "invalid BigInt operand");
+                    return Err(error.into());
                 };
                 let id = vm.heap.alloc_bigint(result);
                 return Ok(put(vm, base, reg, Value::from_bigint(id)));
@@ -681,7 +685,9 @@ fn run_ext_inner(
             Ok(put(vm, base, reg, value))
         }
         ExtOp::GetImportMeta => {
-            Err(JsError::new(ErrorKind::InternalError, "import.meta is not supported yet").into())
+            let error =
+                crate::error::error(ErrorKind::InternalError, "import.meta is not supported yet");
+            Err(error.into())
         }
         ExtOp::DynamicImport => {
             let spec = read_reg(vm, base, args.b0());

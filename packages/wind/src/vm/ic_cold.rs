@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{
     IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
 };
-use crate::error::{ErrorKind, JsError};
+use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
@@ -458,8 +458,12 @@ pub(crate) fn read_prop_ic(
     };
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        let error = JsError::new(ErrorKind::InternalError, "inline cache index out of range");
-        return exception::raise_error(vm, instr_pc, error);
+        return exception::throw(
+            vm,
+            instr_pc,
+            ErrorKind::InternalError,
+            "inline cache index out of range",
+        );
     };
     prop_ic_common(
         vm,
@@ -484,8 +488,12 @@ pub(crate) fn get_prop_ic(
 ) -> OpResult {
     super::call::store_pc(vm, instr_pc + 1);
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        let error = JsError::new(ErrorKind::InternalError, "inline cache index out of range");
-        return exception::raise_error(vm, instr_pc, error);
+        return exception::throw(
+            vm,
+            instr_pc,
+            ErrorKind::InternalError,
+            "inline cache index out of range",
+        );
     };
     prop_ic_common(vm, host, chunk, ic_index, cache, obj, instr_pc, 0, false)
 }
@@ -722,7 +730,7 @@ fn set_elsewhere(
         ic.once(vm, header.shape, 0, pack_kind(IcKind::HostDirect));
         let written = host.host_set_prop(vm, header.host_handle(), target, cache.atom, value);
         match written {
-            Ok(false) if strict => Err(JsError::new(
+            Ok(false) if strict => Err(crate::error::error(
                 ErrorKind::TypeError,
                 "cannot set property on host object",
             )),
@@ -756,8 +764,12 @@ pub(crate) fn set_prop_ic(
     };
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        let error = JsError::new(ErrorKind::InternalError, "inline cache index out of range");
-        return exception::raise_error(vm, instr_pc, error);
+        return exception::throw(
+            vm,
+            instr_pc,
+            ErrorKind::InternalError,
+            "inline cache index out of range",
+        );
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {

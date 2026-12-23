@@ -169,6 +169,13 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
     propagate(vm, instruction_pc)
 }
 
+/// Throws a static engine error at `pc` through the shared cold constructor.
+#[cold]
+#[inline(never)]
+pub(crate) fn throw(vm: &mut Vm, pc: u32, kind: ErrorKind, text: &'static str) -> OpResult {
+    raise_error(vm, pc, crate::error::error(kind, text))
+}
+
 /// The value that a `catch` around the failed call would bind. It is no longer rooted by the
 /// VM afterwards, so callers root it before they allocate.
 pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
@@ -181,7 +188,7 @@ pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
 /// Makes native code throw `value` itself. The text is only seen if no caller looks for the
 /// value, and reading a better one from it could run a getter of the page.
 pub(crate) fn thrown_error(vm: &mut Vm, value: Value) -> JsError {
-    let error = JsError::new(ErrorKind::Error, "a rejected promise was passed on");
+    let error = crate::error::error(ErrorKind::Error, "a rejected promise was passed on");
     vm.record_thrown_value(error.clone(), value);
     error
 }
@@ -371,19 +378,20 @@ pub(crate) fn fetch_error(vm: &mut Vm, chunk: ChunkId, _instr_pc: u32) {
     };
     vm.clear_pending_thrown();
     vm.pending_throw = None;
-    vm.pending_error = Some(JsError::new(ErrorKind::InternalError, message));
+    vm.pending_error = Some(crate::error::error(ErrorKind::InternalError, message));
 }
 
 pub(crate) fn upvalue_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
-    raise_error(
+    throw(
         vm,
         instr_pc,
-        JsError::new(ErrorKind::InternalError, "upvalue index out of range"),
+        ErrorKind::InternalError,
+        "upvalue index out of range",
     )
 }
 
 pub(crate) fn fuel_error() -> JsError {
-    JsError::new(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
+    crate::error::error(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
 }
 
 pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {

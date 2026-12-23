@@ -408,8 +408,10 @@ fn with_key(
     }
 }
 
-fn internal(message: &str) -> JsError {
-    JsError::new(ErrorKind::InternalError, message)
+#[cold]
+#[inline(never)]
+fn internal(message: &'static str) -> JsError {
+    crate::error::error(ErrorKind::InternalError, message)
 }
 
 fn key_atom(key: Value) -> Result<Atom, JsError> {

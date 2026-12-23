@@ -551,8 +551,9 @@ fn to_bigint_set(
         }
         if let Some(id) = primitive.as_string() {
             let text = vm.heap.strings.to_rust_string_lossy(id);
-            return crate::builtins::bigint_ops::from_str_ecma(&text)
-                .ok_or_else(|| JsError::new(ErrorKind::SyntaxError, "invalid BigInt string"));
+            return crate::builtins::bigint_ops::from_str_ecma(&text).ok_or_else(|| {
+                crate::error::error(ErrorKind::SyntaxError, "invalid BigInt string")
+            });
         }
         Err(type_error("cannot convert value to BigInt"))
     })();

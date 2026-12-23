@@ -27,7 +27,7 @@ pub(super) fn known_error(
 ) -> JsError {
     match known {
         KnownError::ConstAssign => type_error("Assignment to constant variable."),
-        KnownError::InvalidAssignTarget => JsError::new(
+        KnownError::InvalidAssignTarget => crate::error::error(
             ErrorKind::ReferenceError,
             "Invalid left-hand side in assignment",
         ),
@@ -46,7 +46,7 @@ pub(super) fn known_error(
 }
 
 pub(super) fn missing_super() -> JsError {
-    JsError::new(ErrorKind::ReferenceError, MISSING_SUPER)
+    crate::error::error(ErrorKind::ReferenceError, MISSING_SUPER)
 }
 
 /// The error for reading a binding before its declaration, or `this` before `super()`.
@@ -71,7 +71,7 @@ pub(super) fn uninitialized(vm: &mut Vm, instr_pc: u32) -> JsError {
             format!("Cannot access '{name}' before initialization"),
         ),
         Some(None) => missing_super(),
-        None => JsError::new(
+        None => crate::error::error(
             ErrorKind::ReferenceError,
             "Cannot access a variable before initialization",
         ),
