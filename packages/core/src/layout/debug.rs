@@ -478,6 +478,15 @@ impl DomHandle {
         wave_layout::sweep::replaced_probe(&doc.layout, &doc.dom, &mut doc.text)
     }
 
+    /// Compare out-of-flow box geometry with the unrounded layout of this page.
+    #[wasm_bindgen(js_name = "debugPositioned")]
+    pub fn debug_positioned(&self) -> String {
+        self.ensure_layout();
+        let mut doc = self.doc.borrow_mut();
+        let doc = &mut *doc;
+        wave_layout::sweep::positioned_probe(&doc.layout, &doc.dom, &mut doc.text)
+    }
+
     /// Compare the sweep of `wave_layout::sweep` with the layout of the page.
     #[wasm_bindgen(js_name = "debugSweep")]
     pub fn debug_sweep(&self) -> SweepHandle {

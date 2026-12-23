@@ -29,16 +29,16 @@ const DEFAULT_REPLACED_WIDTH: f32 = 300.0;
 const DEFAULT_REPLACED_HEIGHT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug)]
-struct AxisInput {
-    cb: f32,
-    insets: [Option<f32>; 2],
-    size: Option<f32>,
-    margins: [Option<f32>; 2],
-    static_offset: f32,
-    reversed: bool,
+pub(crate) struct AxisInput {
+    pub(crate) cb: f32,
+    pub(crate) insets: [Option<f32>; 2],
+    pub(crate) size: Option<f32>,
+    pub(crate) margins: [Option<f32>; 2],
+    pub(crate) static_offset: f32,
+    pub(crate) reversed: bool,
     /// Auto margins on the block axis stay equal even when the box overflows.
-    block: bool,
-    static_end: bool,
+    pub(crate) block: bool,
+    pub(crate) static_end: bool,
 }
 
 /// Resolve a replaced element's border-box size from its style and natural dimensions.
@@ -1609,7 +1609,7 @@ fn styled_content_axis(ctx: &LayoutCtx<'_>, box_id: BoxId, horizontal: bool) -> 
     Some((border_box - padding_extra - border_extra).max(0.0))
 }
 
-fn adjust_overconstrained_axis(
+pub(crate) fn adjust_overconstrained_axis(
     start: &mut Option<f32>,
     end: &mut Option<f32>,
     port: Option<f32>,
@@ -1633,7 +1633,11 @@ fn adjust_overconstrained_axis(
     }
 }
 
-fn axis_start_is_physical_end(mode: WritingMode, dir: Direction, horizontal: bool) -> bool {
+pub(crate) fn axis_start_is_physical_end(
+    mode: WritingMode,
+    dir: Direction,
+    horizontal: bool,
+) -> bool {
     if horizontal {
         match mode {
             WritingMode::HorizontalTb => dir == Direction::Rtl,
@@ -1655,12 +1659,12 @@ fn absolute_length(value: LengthPctAuto) -> Option<f32> {
     }
 }
 
-fn resolve_length(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> {
+pub(crate) fn resolve_length(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> {
     let resolved = value.resolve(basis)?;
     resolved.is_finite().then_some(resolved)
 }
 
-fn resolve_size(
+pub(crate) fn resolve_size(
     value: LengthPctAuto,
     basis: Option<f32>,
     extra: f32,
@@ -1669,21 +1673,21 @@ fn resolve_size(
     resolve_length(value, basis).map(|v| to_content_box(v.max(0.0), extra, sizing))
 }
 
-fn to_content_box(value: f32, extra: f32, sizing: BoxSizing) -> f32 {
+pub(crate) fn to_content_box(value: f32, extra: f32, sizing: BoxSizing) -> f32 {
     match sizing {
         BoxSizing::BorderBox => (value - extra).max(0.0),
         BoxSizing::ContentBox => value,
     }
 }
 
-fn to_border_box(value: f32, extra: f32, sizing: BoxSizing) -> f32 {
+pub(crate) fn to_border_box(value: f32, extra: f32, sizing: BoxSizing) -> f32 {
     match sizing {
         BoxSizing::BorderBox => value,
         BoxSizing::ContentBox => value + extra,
     }
 }
 
-fn edges(top: f32, right: f32, bottom: f32, left: f32) -> PhysicalEdges {
+pub(crate) fn edges(top: f32, right: f32, bottom: f32, left: f32) -> PhysicalEdges {
     PhysicalEdges {
         top,
         right,
@@ -1692,17 +1696,17 @@ fn edges(top: f32, right: f32, bottom: f32, left: f32) -> PhysicalEdges {
     }
 }
 
-fn resolved_padding(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
+pub(crate) fn resolved_padding(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
     let [t, r, b, l] = style.padding.map(|v| v.resolve_or_zero(basis));
     edges(t, r, b, l)
 }
 
-fn resolved_border(style: &BoxStyle) -> PhysicalEdges {
+pub(crate) fn resolved_border(style: &BoxStyle) -> PhysicalEdges {
     let [t, r, b, l] = style.border;
     edges(t, r, b, l)
 }
 
-fn padding_border_extents(style: &BoxStyle, basis: Option<f32>) -> (f32, f32) {
+pub(crate) fn padding_border_extents(style: &BoxStyle, basis: Option<f32>) -> (f32, f32) {
     let p = resolved_padding(style, basis);
     let b = resolved_border(style);
     (
@@ -1733,7 +1737,7 @@ pub(crate) fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f3
     }
 }
 
-fn ratio_content_w_from_h(
+pub(crate) fn ratio_content_w_from_h(
     ratio: f32,
     content_h: f32,
     extra_w: f32,
@@ -1747,7 +1751,7 @@ fn ratio_content_w_from_h(
     }
 }
 
-fn ratio_content_h_from_w(
+pub(crate) fn ratio_content_h_from_w(
     ratio: f32,
     content_w: f32,
     extra_w: f32,
@@ -1877,15 +1881,25 @@ pub(super) fn shrink_inline_size(
     measure_space.pct_inline = Some(inline_cb);
     measure_space.fixed_inline = Some(inline_cb);
     let intrinsic = ctx.measure_intrinsic(box_id, &measure_space);
-    let size = match preferred {
-        LengthPctAuto::MinContent => intrinsic.min_content,
-        LengthPctAuto::MaxContent => intrinsic.max_content,
-        _ => intrinsic.max_content.min(available),
-    };
-    size.max(intrinsic.min_content).max(0.0)
+    shrink_to_fit(
+        intrinsic.min_content,
+        intrinsic.max_content,
+        preferred,
+        available,
+    )
 }
 
-pub(super) fn child_constraint_space(
+/// Fit an automatic inline size into its limits.
+pub(crate) fn shrink_to_fit(min: f32, max: f32, preferred: LengthPctAuto, available: f32) -> f32 {
+    let size = match preferred {
+        LengthPctAuto::MinContent => min,
+        LengthPctAuto::MaxContent => max,
+        _ => max.min(available),
+    };
+    size.max(min).max(0.0)
+}
+
+pub(crate) fn child_constraint_space(
     cb: PhysicalRect,
     style: &BoxStyle,
     content_w: Option<f32>,
@@ -1929,14 +1943,14 @@ pub(super) fn child_constraint_space(
 }
 
 /// The room that insets leave on an axis. One that is `auto` takes nothing.
-fn room_between(cb: f32, insets: [Option<f32>; 2]) -> f32 {
+pub(crate) fn room_between(cb: f32, insets: [Option<f32>; 2]) -> f32 {
     (cb - insets[0].unwrap_or(0.0) - insets[1].unwrap_or(0.0)).max(0.0)
 }
 
 /// The border box of a replaced element with the used sizes `size`, in a containing block `cb` of
 /// which its insets leave `room`.
 #[inline(never)]
-fn replaced_size_in(
+pub(crate) fn replaced_size_in(
     style: &BoxStyle,
     meta: &BoxMetadata,
     cb: (f32, f32),
@@ -1951,7 +1965,7 @@ fn replaced_size_in(
     resolve_replaced_size(&own, meta, &space)
 }
 
-fn stretch_content(
+pub(crate) fn stretch_content(
     cb: f32,
     insets: [Option<f32>; 2],
     margin_start: Option<f32>,
@@ -1967,7 +1981,7 @@ fn stretch_content(
     )
 }
 
-fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
+pub(crate) fn solve_axis(input: &AxisInput, final_size: f32) -> (f32, f32, f32) {
     let size = final_size.max(0.0);
     let [start, end] = input.insets;
     let [ms, me] = input.margins;
