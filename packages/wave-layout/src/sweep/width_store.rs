@@ -143,7 +143,7 @@ impl WidthStore {
             let entry = self.entries.get(head_index)?;
             if entry.node == node.raw() {
                 let mut index = head_index;
-                loop {
+                for _ in 0..2 {
                     let entry = self.entries.get(index)?;
                     if entry.key == key {
                         return Some(decode(entry));
@@ -154,6 +154,7 @@ impl WidthStore {
                     }
                     index = prev - 1;
                 }
+                return None;
             }
             slot = (slot + 1) & mask;
         }
@@ -223,6 +224,7 @@ impl WidthStore {
                 return;
             }
             // Two entries are held: replace the older one and make it the head.
+            let head_plus = entry.link >> 27;
             if let Some(older) = self.entries.get_mut(prev_index) {
                 *older = Entry {
                     node: node.raw(),
@@ -231,8 +233,11 @@ impl WidthStore {
                     max,
                     link: (plus << 27) | head,
                 };
-                self.index[slot] = prev_index + 1;
             }
+            if let Some(old_head) = self.entries.get_mut(head_index) {
+                old_head.link = head_plus << 27;
+            }
+            self.index[slot] = prev_index + 1;
             return;
         }
     }
