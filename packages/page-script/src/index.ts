@@ -8365,6 +8365,7 @@ interface PendingImageCaptureRect {
 
 interface PendingImageDom {
   discoverPendingImages?: () => number;
+  loadDeferredLazyImages?: () => number;
   pendingImagesCount?: () => number;
   pendingImageNodes?: (url: string) => ArrayLike<number>;
   getBoundingClientRect?: (
@@ -8427,6 +8428,11 @@ async function drainPendingImages(
       lastResolveSheetSeq = sheetSeq;
       lastResolveAt = drainClockNow();
       resolves++;
+      if (!captureRect && typeof dom.loadDeferredLazyImages === "function") {
+        try {
+          dom.loadDeferredLazyImages();
+        } catch {}
+      }
       try {
         pending = dom.discoverPendingImages() | 0;
       } catch {

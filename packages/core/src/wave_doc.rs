@@ -303,6 +303,8 @@ pub struct WaveDoc {
     pub pending_images: FxHashMap<String, FxHashSet<NodeId>>,
     /// `<img>` nodes with `loading="lazy"` waiting to come within the viewport margin.
     deferred_lazy_images: FxHashSet<NodeId>,
+    /// A full-document pass loads deferred lazy images wherever they are.
+    force_lazy_images: bool,
     pub image_node_urls: FxHashMap<NodeId, Arc<str>>,
     /// How many image pixels make one CSS pixel; only nodes where it is not 1 are listed.
     image_densities: FxHashMap<NodeId, f64>,
@@ -567,6 +569,7 @@ impl WaveDoc {
             svgs: InlineSvgs::default(),
             pending_images: FxHashMap::default(),
             deferred_lazy_images: FxHashSet::default(),
+            force_lazy_images: false,
             image_node_urls: FxHashMap::default(),
             image_densities: FxHashMap::default(),
             pending_background_images: FxHashSet::default(),
@@ -1691,7 +1694,7 @@ impl WaveDoc {
             self.apply_image_to_node(&url, node, cached, 0);
             return;
         }
-        if self.is_lazy_image(node) && !self.is_lazy_image_near_viewport(node) {
+        if !self.force_lazy_images && self.is_lazy_image(node) && !self.is_lazy_image_near_viewport(node) {
             self.deferred_lazy_images.insert(node);
             if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
                 self.clear_image_for_node(node);
@@ -1731,6 +1734,22 @@ impl WaveDoc {
         };
         let viewport = self.dom.viewport();
         rect_within_lazy_viewport(rect, viewport.width.max(0.0), viewport.height.max(0.0))
+    }
+
+    /// Request every deferred `loading="lazy"` image, for a print or a full-document pass.
+    pub fn load_all_deferred_lazy_images(&mut self) {
+        if self.deferred_lazy_images.is_empty() {
+            return;
+        }
+        let candidates = in_id_order(self.deferred_lazy_images.iter().copied());
+        self.deferred_lazy_images.clear();
+        self.force_lazy_images = true;
+        for node in candidates {
+            if self.dom.is_in_document(node) {
+                self.load_image_for_node(node);
+            }
+        }
+        self.force_lazy_images = false;
     }
 
     /// Enqueue deferred `loading="lazy"` images that entered the viewport margin or lost `lazy`.
