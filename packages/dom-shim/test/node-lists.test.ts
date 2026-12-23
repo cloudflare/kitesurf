@@ -13,6 +13,8 @@ import { liveWrapper, optionSelected } from "../src/registries.js";
 import { elementFor, liveDocument } from "../src/state.js";
 import type { HTMLFormElement } from "../src/element/forms/form.js";
 import type { HTMLFieldSetElement } from "../src/element/forms/fieldset.js";
+import type { HTMLInputElement } from "../src/element/forms/input.js";
+import type { HTMLLabelElement } from "../src/element/forms/label.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "../src/element/forms/select.js";
 import { selectClearedWith } from "../src/element/forms/select-options.js";
 import { FakeDom, FIRST_ID } from "./fake-dom.js";
@@ -48,6 +50,7 @@ function pageElement(id: number): Element {
 const make = (name: string): Element => liveDocument().createElement(name);
 const label = (node: NodeBase | null | undefined): string => node?.nodeName.toLowerCase() ?? "none";
 const labels = (nodes: Iterable<NodeBase>): string => Array.from(nodes, label).join(" ");
+const labelElements = (control: HTMLInputElement): unknown[] => Array.from(control.labels ?? []);
 
 function errorName(run: () => unknown): string {
   try {
@@ -649,4 +652,127 @@ it("item, index, remove, add, and options writes stop at the target option", () 
   expect(added.item(3)).toBe(ab);
   expect(added.item(4)).toBe(ac);
   expect(insertedByOptions.index).toBe(2);
+});
+
+it("control.labels refreshes on relevant changes only", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const l1 = make("label") as HTMLLabelElement;
+  l1.htmlFor = "c1";
+  const input = make("input") as HTMLInputElement;
+  input.id = "c1";
+  body.append(l1, input);
+  const list = input.labels;
+  expect(list).not.toBeNull();
+  expect(input.labels).toBe(list);
+  expect(labelElements(input)).toEqual([l1]);
+  for (const [name, value] of [
+    ["title", "t"],
+    ["data-v", "d"],
+    ["name", "n"],
+    ["class", "c"],
+  ]) {
+    input.setAttribute(name, value);
+    l1.setAttribute(name, value);
+    expect(input.labels).toBe(list);
+    expect(labelElements(input)).toEqual([l1]);
+  }
+  l1.htmlFor = "other";
+  expect(labelElements(input)).toEqual([]);
+  l1.htmlFor = "c1";
+  expect(labelElements(input)).toEqual([l1]);
+  l1.htmlFor = "";
+  expect(labelElements(input)).toEqual([]);
+  l1.setAttribute("for", "c1");
+  expect(labelElements(input)).toEqual([l1]);
+  l1.getAttributeNode("for")!.value = "c2";
+  expect(labelElements(input)).toEqual([]);
+  input.id = "c2";
+  expect(labelElements(input)).toEqual([l1]);
+  const shadow = make("div");
+  shadow.id = "c2";
+  body.prepend(shadow);
+  expect(labelElements(input)).toEqual([]);
+  shadow.remove();
+  expect(labelElements(input)).toEqual([l1]);
+  l1.setAttribute("FOR", "c2");
+  expect(labelElements(input)).toEqual([l1]);
+  l1.removeAttribute("for");
+  expect(labelElements(input)).toEqual([]);
+  l1.setAttributeNS(null, "for", "c2");
+  expect(labelElements(input)).toEqual([l1]);
+  l1.removeAttributeNS(null, "for");
+  expect(labelElements(input)).toEqual([]);
+  l1.htmlFor = "c2";
+  input.type = "text";
+  const held = input.labels;
+  expect(held).not.toBeNull();
+  input.type = "hidden";
+  expect(input.labels).toBeNull();
+  expect(held?.length).toBe(0);
+  input.type = "text";
+  expect(input.labels).toBe(held);
+  expect(held?.length).toBe(1);
+});
+
+it("control.labels handles nested labels and type changes", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const outer = make("label") as HTMLLabelElement;
+  outer.id = "outer";
+  const first = make("input") as HTMLInputElement;
+  first.id = "first";
+  first.type = "hidden";
+  const inner = make("label") as HTMLLabelElement;
+  inner.id = "inner";
+  const second = make("input") as HTMLInputElement;
+  second.id = "second";
+  body.append(outer);
+  outer.append(first, inner);
+  inner.append(second);
+  expect(labelElements(second)).toEqual([outer, inner]);
+  first.type = "text";
+  expect(labelElements(second)).toEqual([inner]);
+  expect(labelElements(first)).toEqual([outer]);
+  first.type = "hidden";
+  expect(labelElements(second)).toEqual([outer, inner]);
+  outer.htmlFor = "none";
+  expect(labelElements(second)).toEqual([inner]);
+  outer.removeAttribute("for");
+  expect(labelElements(second)).toEqual([outer, inner]);
+});
+
+it("control.labels isolates shadow trees and follows moves and detached roots", () => {
+  const body = liveDocument().body;
+  if (!body) throw new Error("no body");
+  const lightLabel = make("label") as HTMLLabelElement;
+  lightLabel.htmlFor = "s";
+  body.append(lightLabel);
+  const host = make("div");
+  body.append(host);
+  const shadow = host.attachShadow({ mode: "open" });
+  const shadowLabel = liveDocument().createElement("label") as HTMLLabelElement;
+  shadowLabel.htmlFor = "s";
+  const shadowInput = liveDocument().createElement("input") as HTMLInputElement;
+  shadowInput.id = "s";
+  shadow.append(shadowLabel, shadowInput);
+  expect(labelElements(shadowInput)).toEqual([shadowLabel]);
+  shadowLabel.htmlFor = "other";
+  expect(labelElements(shadowInput)).toEqual([]);
+  shadowLabel.htmlFor = "s";
+  expect(labelElements(shadowInput)).toEqual([shadowLabel]);
+  shadowInput.id = "other";
+  expect(labelElements(shadowInput)).toEqual([]);
+  shadowInput.id = "s";
+  expect(labelElements(shadowInput)).toEqual([shadowLabel]);
+  body.append(shadowInput);
+  expect(labelElements(shadowInput)).toEqual([lightLabel]);
+  const detachedLabel = liveDocument().createElement("label") as HTMLLabelElement;
+  const detachedInput = liveDocument().createElement("input") as HTMLInputElement;
+  detachedLabel.append(detachedInput);
+  expect(labelElements(detachedInput)).toEqual([detachedLabel]);
+  detachedInput.remove();
+  expect(labelElements(detachedInput)).toEqual([]);
+  detachedLabel.append(detachedInput);
+  expect(labelElements(detachedInput)).toEqual([detachedLabel]);
 });

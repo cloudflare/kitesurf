@@ -134,7 +134,11 @@ export class FakeDom {
     return { attributes: this.nodes[id]?.attributes.slice() ?? [], attributeNamespaces: [] };
   }
   setAttribute(id: number, name: string, value: string): boolean {
-    this.removeAttribute(id, name);
+    const at = this.attributeIndex(id, name);
+    if (at >= 0) {
+      this.nodes[id].attributes[at + 1] = value;
+      return true;
+    }
     return this.nodes[id].attributes.push(name, value) > 0;
   }
   setNodeText(id: number, text: string): boolean {
@@ -147,7 +151,7 @@ export class FakeDom {
   getElementById(id: string): number {
     if (id === "") return -1;
     return (
-      this.withShadowTrees(0).find((nodeId) => {
+      this.descendantsOf(0).find((nodeId) => {
         if (this.nodes[nodeId].nodeType !== ELEMENT_NODE) return false;
         const at = this.attributeIndex(nodeId, "id");
         return at >= 0 && this.nodes[nodeId].attributes[at + 1] === id;
@@ -337,7 +341,7 @@ export class FakeDom {
   insertedResourceDescendants(): number[] {
     return [];
   }
-  // Simple comma-separated selectors: optional tag, `.class` tokens, and `[attr]` presence.
+  // Simple selectors: optional tag, .class tokens, and [attr] or [attr="value"].
   querySelectorAllInSubtree(root: number, selector: string): number[] {
     const selectors = selector
       .split(",")
@@ -361,9 +365,11 @@ export class FakeDom {
           if (!classes.includes(cls[1])) return false;
           rest = rest.slice(cls[0].length);
         } else if (rest.startsWith("[")) {
-          const attr = /^\[([a-zA-Z0-9_:-]+)\]/.exec(rest);
+          const attr = /^\[([a-zA-Z0-9_:-]+)(?:="([^"]*)")?\]/.exec(rest);
           if (!attr) return false;
-          if (this.attributeIndex(id, attr[1].toLowerCase()) < 0) return false;
+          const at = this.attributeIndex(id, attr[1].toLowerCase());
+          if (at < 0) return false;
+          if (attr[2] !== undefined && this.nodes[id].attributes[at + 1] !== attr[2]) return false;
           rest = rest.slice(attr[0].length);
         } else {
           return false;

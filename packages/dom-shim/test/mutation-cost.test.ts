@@ -8,6 +8,8 @@ import { buildDocument } from "../src/index.js";
 import { MutationObserverImpl } from "../src/mutations/observer.js";
 import { elementFor, liveDocument } from "../src/state.js";
 import type { HTMLFormElement } from "../src/element/forms/form.js";
+import type { HTMLInputElement } from "../src/element/forms/input.js";
+import type { HTMLLabelElement } from "../src/element/forms/label.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "../src/element/forms/select.js";
 import { FakeDom, FIRST_ID } from "./fake-dom.js";
 
@@ -142,6 +144,26 @@ const prepareSelectValue: Prepare = (list, size) => {
   };
 };
 
+const prepareControlLabels: Prepare = (list, size) => {
+  const rows: HTMLLabelElement[] = [];
+  for (let i = 0; i < size; i++) {
+    const label = liveDocument().createElement("label") as HTMLLabelElement;
+    if (i === 0) label.htmlFor = "target";
+    list.append(label);
+    rows.push(label);
+  }
+  const input = liveDocument().createElement("input") as HTMLInputElement;
+  input.id = "target";
+  list.append(input);
+  void input.labels?.length;
+  return () => {
+    for (let i = 0; i < size; i++) {
+      rows[i].setAttribute("title", "x");
+      void input.labels?.length;
+    }
+  };
+};
+
 const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["creating and appending rows", 2, appendRows],
   [
@@ -246,6 +268,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["writing an attribute of every select option by its index", 4, prepareSelectOptions],
   ["setting selectedIndex on a long select", 4, prepareSelectSelectedIndex],
   ["setting value on a long select", 4, prepareSelectValue],
+  ["reading labels of every form control by its index", 4, prepareControlLabels],
   // The range lives until it is collected, and every later removal would have to look at it. So no
   // case may come after this one.
   [

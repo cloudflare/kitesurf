@@ -526,7 +526,14 @@ export function nodePeek(nodeId: number): NodeBase | null {
   return nodePeekFn ? nodePeekFn(nodeId) : null;
 }
 
-export type CollectionSeqKind = "mutation" | "tree" | "class" | "name" | "form" | "select";
+export type CollectionSeqKind =
+  | "mutation"
+  | "tree"
+  | "class"
+  | "name"
+  | "form"
+  | "select"
+  | "label";
 type MakeNodeList = <T extends NodeBase>(
   source: number | (() => T[]),
   owner?: object | null,
