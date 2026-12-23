@@ -26,6 +26,7 @@ pub mod freeze_probe;
 mod island;
 mod lines;
 mod lines_probe;
+mod place_positioned;
 mod positioned;
 mod positioned_probe;
 mod probe;

@@ -10,7 +10,9 @@ use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
 use super::flow::resolve_in;
-use super::record::{BlockRecord, Chunks, Origin, NO_RECORD, RECORD_ANONYMOUS, RECORD_DEAD};
+use super::record::{
+    BlockRecord, Chunks, Origin, NO_RECORD, RECORD_ANONYMOUS, RECORD_DEAD, RECORD_POSITIONED,
+};
 use super::styles::Styles;
 use super::walk::Records;
 use crate::fc::block::resolve_edges;
@@ -220,7 +222,7 @@ impl<'a> RecordView<'a> {
                 let index = next;
                 let block = blocks.get(index)?;
                 next = block.end.max(index + 1);
-                if block.flags & RECORD_DEAD != 0 {
+                if block.flags & (RECORD_DEAD | RECORD_POSITIONED) != 0 {
                     continue;
                 }
                 return Some(RecordPiece(index));

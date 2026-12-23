@@ -26,6 +26,8 @@ pub(super) const RECORD_CUT: u32 = 1 << 2;
 pub(super) const RECORD_THROUGH: u32 = 1 << 3;
 pub(super) const RECORD_DEAD: u32 = 1 << 4;
 pub(super) const RECORD_ANONYMOUS: u32 = 1 << 5;
+/// Out of flow: it stands behind the flow range of its containing block and flow readers skip it.
+pub(super) const RECORD_POSITIONED: u32 = 1 << 6;
 
 /// One block. Its position is relative to the border box of its parent and is not rounded.
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +79,14 @@ pub(super) struct PositionedRecord {
     /// The line in that paragraph and the offset along it, both from the line breaker.
     pub(super) line: u32,
     pub(super) offset: f32,
+    /// A flow static position is logical and relative to `origin`; otherwise it is relative to
+    /// the containing block's border box.
     pub(super) position: Option<crate::context::OofStaticPosition>,
+    /// The record of the box that holds the flow position, or `NO_RECORD` when it is final.
+    pub(super) origin: u32,
+    /// The position is a logical flow point relative to `origin`, not a physical point.
+    pub(super) logical: bool,
+    pub(super) done: bool,
 }
 
 const _: () = assert!(size_of::<BlockRecord>() == 64);

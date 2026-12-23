@@ -123,7 +123,13 @@ impl Sweep<'_, '_> {
         }
     }
 
-    fn nested(&mut self, node: NodeId, style: u32, parent: u32, used: Used) -> Result<u32, String> {
+    pub(in crate::sweep) fn nested(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+    ) -> Result<u32, String> {
         if self.doc.element(node).is_none_or(is_special)
             || super::flat::is_details_island(self.doc, node)
             || super::flat::is_closed(self.doc, node)
@@ -388,7 +394,7 @@ fn quirky_cell(doc: &wave_dom::Document, boxes: &crate::box_tree::BoxTree, cell:
 }
 
 #[derive(Default)]
-pub(super) struct Work<'a> {
+pub(in crate::sweep) struct Work<'a> {
     levels: Vec<Level<'a>>,
     open: Vec<live::Open>,
     roots: Vec<ConstraintSpace>,
@@ -397,8 +403,8 @@ pub(super) struct Work<'a> {
     memo: FxHashMap<(BoxId, Given), Answer>,
     widths: crate::sweep::intrinsic::Cache,
     depth: usize,
-    trial: bool,
-    incomplete: bool,
+    pub(in crate::sweep) trial: bool,
+    pub(in crate::sweep) incomplete: bool,
     sorted: Sorted,
 }
 
@@ -446,6 +452,9 @@ impl Records {
             pos.block = shift(pos.block);
             if pos.paragraph != NO_RECORD {
                 pos.paragraph = paragraph_base + (pos.paragraph - item.start.paragraph);
+            }
+            if pos.origin != NO_RECORD {
+                pos.origin = shift(pos.origin);
             }
             sorted.positioned.push(pos);
         }
@@ -876,6 +885,8 @@ impl<'a> Sweep<'a, '_> {
         let boxes = self.islands.layout.boxes;
         let own = boxes.get(id).ok_or("missing")?;
         let node = own.node_id.ok_or("anonymous")?;
+        let (own_style, own_kind) = (own.style_id, own.kind);
+        let container_cb = boxes.style_by_id(own_style).is_abs_cb();
         let mut level = self.work.levels.pop().unwrap_or_default();
         let kind = crate::sweep::table::TableParts::kind_of(id, boxes);
         let adapter: &mut dyn Adapter = match kind {
@@ -895,7 +906,7 @@ impl<'a> Sweep<'a, '_> {
         let mut items = Items {
             sweep: self,
             children: &level.children,
-            style: boxes.style_by_id(own.style_id),
+            style: boxes.style_by_id(own_style),
             used,
             space,
             parent: record,
@@ -920,11 +931,10 @@ impl<'a> Sweep<'a, '_> {
             self.records.rollback(mark);
             return Err(refused.unwrap_or("kernel").to_string());
         };
-        self.records.stats.container(id, own.kind);
-        let end = self.records.blocks.len();
+        self.records.stats.container(id, own_kind);
         let root = self.records.blocks.get_mut(record).ok_or("missing")?;
         root.flags = 0;
-        root.end = end;
+        root.end = 0;
         root.width = chosen.unwrap_or(used.width + used.edges_x);
         root.height = size.block;
         root.reach_bottom = size.block;
@@ -932,6 +942,11 @@ impl<'a> Sweep<'a, '_> {
         root.margin_bottom = used.margin_bottom;
         root.first_baseline = size.first.unwrap_or(NO_BASELINE);
         root.last_baseline = size.last.unwrap_or(NO_BASELINE);
+        self.place_in_cb(record, container_cb);
+        let end = self.records.blocks.len();
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.end = end;
+        }
         Ok(record)
     }
 }
