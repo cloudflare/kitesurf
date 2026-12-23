@@ -7,9 +7,9 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { materializeEditingImplementation } from "./editing-implementation.mjs";
-import { minifyBundle } from "./minify.mjs";
+import { assertNoUncapturedBuiltins, minifyBundle } from "./minify.mjs";
 import { rollupTwinGuard } from "../../../scripts/declaration-twin-guard.mjs";
-import { CAPTURED_BUILTINS } from "../../../scripts/captured-builtins.mjs";
+import { CAPTURED_BUILTINS, CAPTURED_DEFINE } from "../../../scripts/captured-builtins.mjs";
 import { OWN_COLLECTIONS } from "../../../scripts/own-collections.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -32,6 +32,7 @@ async function run() {
     root: PKG_ROOT,
     configFile: false,
     logLevel: "warn",
+    define: CAPTURED_DEFINE,
     build: {
       lib: {
         entry: SRC_ENTRY,
@@ -60,6 +61,7 @@ async function run() {
   // Vite does not remove the whitespace of a library in ESM format, so it minifies nothing above.
   const bundled =
     CAPTURED_BUILTINS + OWN_COLLECTIONS + minifyBundle(await readFile(BUNDLE_OUT, "utf8"));
+  assertNoUncapturedBuiltins(bundled, "dom-shim");
   await writeFile(BUNDLE_OUT, bundled);
 
   const wrapper =

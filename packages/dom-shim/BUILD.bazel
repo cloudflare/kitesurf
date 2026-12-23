@@ -45,9 +45,13 @@ js_library(
     srcs = ["scripts/minify.mjs"],
     visibility = [
         "//packages/page-script:__pkg__",
+        "//packages/worker-script:__pkg__",
         "//scripts:__pkg__",
     ],
-    deps = [":node_modules/vite"],
+    deps = [
+        ":node_modules/vite",
+        "//scripts:captured_builtins",
+    ],
 )
 
 js_binary(

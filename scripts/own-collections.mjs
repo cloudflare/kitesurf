@@ -6,14 +6,12 @@
 // copies of the methods, so a page that replaces Map.prototype.get and the like cannot break them.
 // Code that takes a collection from the page, or gives it one, must name globalThis.Map.
 export const OWN_COLLECTIONS = `const [Map, Set, WeakMap, WeakSet] = (() => {
+  const O = globalThis.Object;
+  const R = globalThis.Reflect;
   const own = (Native, Own) => {
-    for (const key of Reflect.ownKeys(Native.prototype)) {
+    for (const key of R.ownKeys(Native.prototype)) {
       if (key === "constructor") continue;
-      Object.defineProperty(
-        Own.prototype,
-        key,
-        Object.getOwnPropertyDescriptor(Native.prototype, key),
-      );
+      O.defineProperty(Own.prototype, key, O.getOwnPropertyDescriptor(Native.prototype, key));
     }
     return Own;
   };

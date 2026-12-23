@@ -16,7 +16,10 @@ import {
 } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { minifyBundle } from "../packages/dom-shim/scripts/minify.mjs";
+import {
+  assertNoUncapturedBuiltins,
+  minifyBundle,
+} from "../packages/dom-shim/scripts/minify.mjs";
 import { BRIDGE_GLUE } from "./bridge-glue.mjs";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
@@ -570,15 +573,14 @@ console.log("[build-wasm] post-pass: capture the built-ins that imports call");
     process.exit(1);
   } else {
     const NAMES =
-      "Array|ArrayBuffer|BigInt|JSON|Map|Object|Promise|Proxy|RegExp|String|Symbol|Uint8Array|" +
-      "WeakMap|WeakRef|(?:Aggregate|Eval|Range|Reference|Syntax|Type|URI)?Error";
+      "Array|ArrayBuffer|BigInt|JSON|Map|Object|Promise|Proxy|Reflect|RegExp|String|Symbol|" +
+      "Uint8Array|WeakMap|WeakRef|(?:Aggregate|Eval|Range|Reference|Syntax|Type|URI)?Error";
     const captured = new Map();
     const capture = (name, value) => {
       captured.set(name, value);
       return name;
     };
     const replaced = original
-      .slice(at)
       .replace(
         new RegExp(`(?<![\\w.$])(${NAMES})\\.(\\w+)\\(`, "g"),
         (_, owner, method) =>
@@ -600,7 +602,7 @@ console.log("[build-wasm] post-pass: capture the built-ins that imports call");
     const preamble =
       "// CAPTURED-BUILTINS-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
       [...captured].map(([name, value]) => `const ${name} = ${value};\n`).join("");
-    writeFileSync(gluePath, preamble + original.slice(0, at) + replaced);
+    writeFileSync(gluePath, preamble + replaced);
     console.log(`[build-wasm]   captured ${captured.size} built-ins`);
   }
 }
@@ -608,7 +610,9 @@ console.log("[build-wasm] post-pass: capture the built-ins that imports call");
 console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
 const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
 // The page isolate loads this copy beside the page's own scripts.
-writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), OWN_COLLECTIONS + minifyBundle(glue));
+const glueOut = OWN_COLLECTIONS + minifyBundle(glue);
+assertNoUncapturedBuiltins(glueOut, "kitesurf_core.glue.js");
+writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), glueOut);
 
 console.log("[build-wasm] emit kitesurf_core.glue.d.ts");
 const glueDts = `// Companion declaration for kitesurf_core.glue.js (minified copy of

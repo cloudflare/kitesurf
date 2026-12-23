@@ -158,6 +158,7 @@ js_binary(
     data = [
         ":wasm_build_helpers",
         "//packages/dom-shim:minify",
+        ":captured_builtins",
     ],
     entry_point = "build-wasm.mjs",
     visibility = ["//packages/core/pkg:__pkg__"],
@@ -474,6 +475,7 @@ js_library(
 
 _HELPERS_DATA = glob(["*.mjs"]) + [
     "lint/scope.mjs",
+    "//packages/dom-shim:minify",
     # wasm-opt.test.mjs compares the JS sha256 pin with the Bazel pin.
     "//:module_bazel",
     # check-public-imports.mjs parses imports with the TypeScript compiler, and

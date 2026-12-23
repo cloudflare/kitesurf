@@ -6,8 +6,15 @@
 // every byte is parsed and every top-level call runs again on each navigation.
 
 import { minifySync, parseSync } from "vite";
+import { CAPTURED_STATICS } from "../../../scripts/captured-builtins.mjs";
 
 const HELPER = "__name";
+const STATIC_METHODS = new Map(
+  Object.entries(CAPTURED_STATICS).map(([owner, methods]) => [
+    owner,
+    new Set(Object.keys(methods)),
+  ]),
+);
 
 const isAnonymousFunction = (node) =>
   node.type === "ArrowFunctionExpression" ||
@@ -95,4 +102,40 @@ export function minifyBundle(code) {
   });
   if (errors.length) throw new Error(errors[0].message);
   return minified;
+}
+
+/** Fails when a bundle still calls a captured static through its page-owned global name.
+ * @param {string} code
+ * @param {string} label
+ * @returns {void} */
+export function assertNoUncapturedBuiltins(code, label = "bundle") {
+  const { program, errors } = parseSync("bundle.js", code);
+  if (errors.length) throw new Error(`${label}: ${errors[0].message}`);
+  let found;
+  function visit(node) {
+    if (found || !node || typeof node !== "object") return;
+    if (node.type === "CallExpression") {
+      const callee = node.callee;
+      if (
+        callee?.type === "MemberExpression" &&
+        !callee.computed &&
+        callee.object?.type === "Identifier" &&
+        callee.property?.type === "Identifier" &&
+        STATIC_METHODS.get(callee.object.name)?.has(callee.property.name)
+      ) {
+        found = `${callee.object.name}.${callee.property.name}`;
+        return;
+      }
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "type" || !value || typeof value !== "object") continue;
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child?.type) visit(child);
+      }
+    }
+  }
+  visit(program);
+  if (found) {
+    throw new Error(`${label}: uncaptured ${found}( call; apply the captured built-ins define`);
+  }
 }
