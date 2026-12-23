@@ -1607,6 +1607,7 @@ export function installGlobals(
             removeShimListener(this._listeners, type, listener, options);
           }
           dispatchEvent(event: any): boolean {
+            state.markEventTrusted(event, false);
             return dispatchShimEvent(this, this._listeners, event);
           }
           _receive(origin: string, data: unknown): void {
@@ -1640,7 +1641,8 @@ export function installGlobals(
                 enumerable: true,
               });
             } catch {}
-            this.dispatchEvent(event);
+            state.markEventTrusted(event, true);
+            dispatchShimEvent(this, this._listeners, event);
           }
           postMessage(message?: unknown): void {
             if (arguments.length === 0) {
@@ -1815,6 +1817,7 @@ export function installGlobals(
       queuePortTask,
       () => !state.scriptExecutionDisabled,
       ks_is_bridged,
+      (event, trusted) => state.markEventTrusted(event, trusted),
     );
 
     for (const eventName of Object.keys(built)) {

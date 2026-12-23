@@ -1243,7 +1243,7 @@ function buildWindow(document: DocumentImpl) {
     if (target !== "*" && target !== "/" && target !== ownOrigin) return;
     setTimeout(() => {
       try {
-        dispatchOnKey(WINDOW_KEY, postMessageEvent(cloned, ownOrigin, window, ports));
+        dispatchTrustedOnKey(WINDOW_KEY, postMessageEvent(cloned, ownOrigin, window, ports));
       } catch {}
     }, 0);
   };

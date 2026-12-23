@@ -282,9 +282,22 @@ export const SCRIPT_LINE_OFFSET = 3;
 
 let scriptUrl = "";
 
+export function markWorkerEventTrusted(event: unknown, trusted = true): void {
+  if (!event || typeof event !== "object") return;
+  try {
+    Object.defineProperty(event, "isTrusted", {
+      value: trusted,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
+  } catch {}
+}
+
 export function reportException(error: unknown): void {
   const info = errorInfo(error, scriptUrl);
   const event = new ErrorEventClass("error", { ...info, error });
+  markWorkerEventTrusted(event, true);
   const handled = dispatchOnScope("error", event);
   if (!handled) {
     try {
@@ -463,6 +476,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   );
   defineValue("removeEventListener", (type: string, l: unknown) => removeListener(String(type), l));
   defineValue("dispatchEvent", (event: Event) => {
+    markWorkerEventTrusted(event, false);
     dispatchOnScope(event.type, event);
     return !event.defaultPrevented;
   });
@@ -487,7 +501,14 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   defineValue("DedicatedWorkerGlobalScope", dedicatedWorkerGlobalScope);
   installWorkerClock(params.timeOrigin);
   installUncaughtReporting();
-  installMessageChannel(scope, () => MessageEventClass);
+  installMessageChannel(
+    scope,
+    () => MessageEventClass,
+    undefined,
+    undefined,
+    undefined,
+    markWorkerEventTrusted,
+  );
 }
 
 function illegalConstructor(name: string): { prototype: object } {
@@ -802,5 +823,7 @@ function installUncaughtReporting(): void {
 
 export function deliverToScope(data: unknown): void {
   if (closing) return;
-  dispatchOnScope("message", new MessageEventClass("message", { data }));
+  const event = new MessageEventClass("message", { data });
+  markWorkerEventTrusted(event, true);
+  dispatchOnScope("message", event);
 }

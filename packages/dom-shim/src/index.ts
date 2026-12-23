@@ -18,6 +18,7 @@ import {
   HTML_NS,
 } from "./constants.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
+import { __ks_setEventTrusted } from "./trust.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
 import { installFastpath } from "./fastpath.js";
@@ -838,6 +839,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       return out;
     },
     __ks_dispatchTrustedEvent: dispatchTrustedEvent,
+    __ks_markEventTrusted: (event: unknown, trusted = true): void => {
+      if (event && typeof event === "object") {
+        try {
+          __ks_setEventTrusted(event, trusted);
+        } catch {}
+      }
+    },
     __ks_activateLabel: activateLabel,
     __ks_commitTextChange: (target: unknown) => {
       if (target instanceof Element) fireChangeOnFocusLoss(target);

@@ -87,6 +87,7 @@ export interface PageScriptState {
   getActiveElement: () => ShimElement | null;
   drainCdpMutationsRaw: () => RawCdpMutation[];
   dispatchTrustedEvent: (target: ShimNode, event: unknown) => boolean;
+  markEventTrusted: (event: unknown, trusted?: boolean) => void;
   notifyImageResults: (nodeIds: Iterable<number>, ok: boolean) => void;
 
   notifyStylesheetResults: (url: string, ok: boolean) => void;
@@ -178,6 +179,7 @@ export const state: PageScriptState = {
   getActiveElement: () => null,
   drainCdpMutationsRaw: () => [],
   dispatchTrustedEvent: (target, event) => target.dispatchEvent(event),
+  markEventTrusted: () => {},
   notifyImageResults: () => {},
   notifyStylesheetResults: () => {},
 

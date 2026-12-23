@@ -18,6 +18,7 @@ export function installMessageChannel(
   },
   canDispatch: () => boolean = () => true,
   isBridged: (value: unknown) => boolean = () => false,
+  markTrusted?: (event: unknown, trusted?: boolean) => void,
 ): void {
   type QueuedMessage = { data: unknown; ports: KsMessagePort[]; userActivation: unknown };
   type PageMessageEventConstructor = new (
@@ -258,7 +259,8 @@ export function installMessageChannel(
         } catch {
           event = { type: "close" };
         }
-        this.dispatchEvent(event);
+        markTrusted?.(event, true);
+        this._dispatch(event);
         // A close event leaves nothing to deliver, so the retention ends with it.
         livePorts.delete(this);
       });
@@ -311,6 +313,10 @@ export function installMessageChannel(
       }
     }
     dispatchEvent(event: any): boolean {
+      markTrusted?.(event, false);
+      return this._dispatch(event);
+    }
+    _dispatch(event: any): boolean {
       if (!canDispatch()) return true;
       const type = event && typeof event.type === "string" ? event.type : "";
       for (const entry of this._listeners.slice()) {
@@ -398,7 +404,8 @@ export function installMessageChannel(
             });
           } catch {}
         }
-        this.dispatchEvent(event);
+        markTrusted?.(event, true);
+        this._dispatch(event);
       });
     }
     _enqueue(data: unknown, ports: KsMessagePort[] = [], userActivation: unknown = null): void {

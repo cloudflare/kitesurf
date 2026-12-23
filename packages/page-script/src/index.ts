@@ -4638,6 +4638,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     __ks_activateLabel = built.__ks_activateLabel;
     __ks_commitTextChange = built.__ks_commitTextChange;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
+    state.markEventTrusted = built.__ks_markEventTrusted || (() => {});
     const resourceTimings: ResourceTimingSeed[] = [];
     {
       const seenResourceNames = new Set<string>();
@@ -5581,6 +5582,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         // A parent-hosted facade has no EventTarget machinery, so its onmessage property is the
         // handler the page set on the frame window.
         runPageTaskOrQueue(() => {
+          state.markEventTrusted(event, true);
           let handler: unknown;
           try {
             handler = Reflect.get(target, "onmessage");
@@ -5594,7 +5596,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         });
         return { ok: true };
       }
-      runPageTaskOrQueue(() => win.dispatchEvent(event));
+      runPageTaskOrQueue(() => __ks_dispatchTrusted(win, event));
       return { ok: true };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };

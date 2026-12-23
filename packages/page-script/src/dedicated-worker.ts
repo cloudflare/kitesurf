@@ -428,7 +428,9 @@ function buildWorkerClass(): unknown {
             );
           } catch {}
           finish(ws);
-          dispatch(ws, new (shimEventCtor("Event"))("error"));
+          const errorEvent = new (shimEventCtor("Event"))("error");
+          state.markEventTrusted(errorEvent, true);
+          dispatch(ws, errorEvent);
         },
       );
     }
@@ -483,6 +485,7 @@ function buildWorkerClass(): unknown {
     }
 
     dispatchEvent(event: PageEvent): boolean {
+      state.markEventTrusted(event, false);
       dispatch(this[STATE], event);
       return !event.defaultPrevented;
     }
@@ -561,6 +564,7 @@ function buildWorkerClass(): unknown {
           });
         } catch {}
       }
+      state.markEventTrusted(event, true);
       dispatch(ws, event);
     } else if (params.type === "error") {
       const Ctor: ErrorEventCtor = ksEventCtors.ErrorEvent || ksGlobal.ErrorEvent;
@@ -577,6 +581,7 @@ function buildWorkerClass(): unknown {
       } catch {
         event = Object.assign(new (shimEventCtor("Event"))("error", { cancelable: true }), init);
       }
+      state.markEventTrusted(event, true);
       dispatch(ws, event);
       if (!event.defaultPrevented) {
         try {
@@ -585,7 +590,9 @@ function buildWorkerClass(): unknown {
       }
     } else if (params.type === "loadError") {
       finish(ws);
-      dispatch(ws, new (shimEventCtor("Event"))("error"));
+      const errorEvent = new (shimEventCtor("Event"))("error");
+      state.markEventTrusted(errorEvent, true);
+      dispatch(ws, errorEvent);
     } else if (params.type === "closed") {
       finish(ws);
     }
