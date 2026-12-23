@@ -1,902 +1,338 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-
-//! Lossless column codec for chunks of `BlockRecord` and `ParagraphRecord`, and a chunk list
-//! that holds live and frozen chunks.
-
+//! Lossless column codec for chunks of block and paragraph records, and a live/frozen chunk list.
 use std::cell::RefCell;
-
-use rustc_hash::FxHashSet;
 use wave_dom::NodeId;
-
 use super::record::{BlockRecord, ParagraphRecord};
-
-/// What kind of values a column holds, which picks the transforms worth trying.
+pub(super) const CHUNK: usize = 1024;
+const PAD: usize = 8;
+const HASH: u32 = 0x9E37_79B1;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ColumnKind {
-    Plain,
-    Integer,
-    Float,
-}
-
+#[rustfmt::skip]
+pub(super) enum ColumnKind { None, Delta, Float }
+const N: ColumnKind = ColumnKind::None;
+const D: ColumnKind = ColumnKind::Delta;
+const F: ColumnKind = ColumnKind::Float;
 pub(super) trait Pack: Copy {
-    const CHUNK: usize;
     const COLUMNS: usize;
-    fn kind(column: usize) -> ColumnKind;
-    fn blank() -> Self;
-    fn extract(record: &Self, columns: &mut [Vec<u32>]);
-    fn write_column(records: &mut [Self], column: usize, values: &[u32]);
+    const KINDS: &'static [ColumnKind];
+    fn to_words(&self, out: &mut [u32]);
+    fn from_words(words: &[u32]) -> Option<Self>;
 }
-
-impl Pack for BlockRecord {
-    const CHUNK: usize = 1024;
-    const COLUMNS: usize = 16;
-
-    fn kind(column: usize) -> ColumnKind {
-        match column {
-            0..=2 | 14 | 15 => ColumnKind::Integer,
-            4..=13 => ColumnKind::Float,
-            _ => ColumnKind::Plain,
-        }
-    }
-
-    fn extract(record: &Self, columns: &mut [Vec<u32>]) {
-        let values = [
-            record.node.raw(),
-            record.parent,
-            record.end,
-            record.flags,
-            record.x.to_bits(),
-            record.y.to_bits(),
-            record.width.to_bits(),
-            record.height.to_bits(),
-            record.first_baseline.to_bits(),
-            record.last_baseline.to_bits(),
-            record.margin_top.to_bits(),
-            record.margin_bottom.to_bits(),
-            record.reach_top.to_bits(),
-            record.reach_bottom.to_bits(),
-            record.key[0],
-            record.key[1],
-        ];
-        for (column, value) in columns.iter_mut().zip(values) {
-            column.push(value);
-        }
-    }
-
-    fn blank() -> Self {
-        Self {
-            node: NodeId::from_raw(1).expect("node id"),
-            parent: 0,
-            end: 0,
-            flags: 0,
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-            first_baseline: 0.0,
-            last_baseline: 0.0,
-            margin_top: 0.0,
-            margin_bottom: 0.0,
-            reach_top: 0.0,
-            reach_bottom: 0.0,
-            key: [0, 0],
-        }
-    }
-
-    fn write_column(records: &mut [Self], column: usize, values: &[u32]) {
-        match column {
-            0 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.node = NodeId::from_raw(value).expect("node id");
-                }
+macro_rules! pack {
+    ($type:ty, $cols:expr, $kinds:expr, $s:ident, $w:ident, [$($get:expr),+], [$($field:ident: $set:expr),+]) => {
+        impl Pack for $type {
+            const COLUMNS: usize = $cols;
+            const KINDS: &'static [ColumnKind] = $kinds;
+            fn to_words(&self, out: &mut [u32]) {
+                let $s = self;
+                out[..$cols].copy_from_slice(&[$($get),+]);
             }
-            1 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.parent = value;
-                }
-            }
-            2 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.end = value;
-                }
-            }
-            3 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.flags = value;
-                }
-            }
-            4 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.x = f32::from_bits(value);
-                }
-            }
-            5 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.y = f32::from_bits(value);
-                }
-            }
-            6 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.width = f32::from_bits(value);
-                }
-            }
-            7 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.height = f32::from_bits(value);
-                }
-            }
-            8 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.first_baseline = f32::from_bits(value);
-                }
-            }
-            9 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.last_baseline = f32::from_bits(value);
-                }
-            }
-            10 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.margin_top = f32::from_bits(value);
-                }
-            }
-            11 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.margin_bottom = f32::from_bits(value);
-                }
-            }
-            12 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.reach_top = f32::from_bits(value);
-                }
-            }
-            13 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.reach_bottom = f32::from_bits(value);
-                }
-            }
-            14 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.key[0] = value;
-                }
-            }
-            _ => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.key[1] = value;
-                }
+            fn from_words(w: &[u32]) -> Option<Self> {
+                let $w = w;
+                Some(Self { $($field: $set,)+ })
             }
         }
+    };
+}
+#[rustfmt::skip]
+pack!(BlockRecord, 16, &[D, D, D, N, N, F, N, N, N, N, N, N, N, N, N, N], s, w,
+    [s.node.raw(), s.parent, s.end, s.flags, s.x.to_bits(), s.y.to_bits(), s.width.to_bits(), s.height.to_bits(), s.first_baseline.to_bits(), s.last_baseline.to_bits(), s.margin_top.to_bits(), s.margin_bottom.to_bits(), s.reach_top.to_bits(), s.reach_bottom.to_bits(), s.key[0], s.key[1]],
+    [node: NodeId::from_raw(w[0])?, parent: w[1], end: w[2], flags: w[3], x: f32::from_bits(w[4]), y: f32::from_bits(w[5]), width: f32::from_bits(w[6]), height: f32::from_bits(w[7]), first_baseline: f32::from_bits(w[8]), last_baseline: f32::from_bits(w[9]), margin_top: f32::from_bits(w[10]), margin_bottom: f32::from_bits(w[11]), reach_top: f32::from_bits(w[12]), reach_bottom: f32::from_bits(w[13]), key: [w[14], w[15]]]);
+#[rustfmt::skip]
+pack!(ParagraphRecord, 9, &[D, D, N, N, N, N, N, F, F], s, w,
+    [s.block, s.first.raw(), s.lines, s.y.to_bits(), s.height.to_bits(), s.first_baseline.to_bits(), s.last_baseline.to_bits(), s.widths[0].to_bits(), s.widths[1].to_bits()],
+    [block: w[0], first: NodeId::from_raw(w[1])?, lines: w[2], y: f32::from_bits(w[3]), height: f32::from_bits(w[4]), first_baseline: f32::from_bits(w[5]), last_baseline: f32::from_bits(w[6]), widths: [f32::from_bits(w[7]), f32::from_bits(w[8])]]);
+#[rustfmt::skip]
+fn zigzag(value: u32) -> u32 { let s = value as i32; ((s << 1) ^ (s >> 31)) as u32 }
+#[rustfmt::skip]
+fn unzigzag(value: u32) -> u32 { ((value >> 1) as i32 ^ -((value & 1) as i32)) as u32 }
+#[rustfmt::skip]
+fn delta(values: &mut [u32], is_float: bool) {
+    let mut prev = 0u32;
+    for value in values {
+        let b = *value;
+        let m = 0u32.wrapping_sub(b >> 31);
+        let cur = if is_float { b ^ (0x8000_0000 ^ (m & 0x7fff_ffff)) } else { b };
+        *value = zigzag(cur.wrapping_sub(prev));
+        prev = cur;
     }
 }
-
-impl Pack for ParagraphRecord {
-    const CHUNK: usize = 1820;
-    const COLUMNS: usize = 9;
-
-    fn kind(column: usize) -> ColumnKind {
-        match column {
-            0 | 1 => ColumnKind::Integer,
-            3..=8 => ColumnKind::Float,
-            _ => ColumnKind::Plain,
-        }
-    }
-
-    fn extract(record: &Self, columns: &mut [Vec<u32>]) {
-        let values = [
-            record.block,
-            record.first.raw(),
-            record.lines,
-            record.y.to_bits(),
-            record.height.to_bits(),
-            record.first_baseline.to_bits(),
-            record.last_baseline.to_bits(),
-            record.widths[0].to_bits(),
-            record.widths[1].to_bits(),
-        ];
-        for (column, value) in columns.iter_mut().zip(values) {
-            column.push(value);
-        }
-    }
-
-    fn blank() -> Self {
-        Self {
-            block: 0,
-            first: NodeId::from_raw(1).expect("node id"),
-            lines: 0,
-            y: 0.0,
-            height: 0.0,
-            first_baseline: 0.0,
-            last_baseline: 0.0,
-            widths: [0.0, 0.0],
-        }
-    }
-
-    fn write_column(records: &mut [Self], column: usize, values: &[u32]) {
-        match column {
-            0 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.block = value;
-                }
-            }
-            1 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.first = NodeId::from_raw(value).expect("node id");
-                }
-            }
-            2 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.lines = value;
-                }
-            }
-            3 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.y = f32::from_bits(value);
-                }
-            }
-            4 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.height = f32::from_bits(value);
-                }
-            }
-            5 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.first_baseline = f32::from_bits(value);
-                }
-            }
-            6 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.last_baseline = f32::from_bits(value);
-                }
-            }
-            7 => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.widths[0] = f32::from_bits(value);
-                }
-            }
-            _ => {
-                for (record, &value) in records.iter_mut().zip(values) {
-                    record.widths[1] = f32::from_bits(value);
-                }
-            }
-        }
+#[rustfmt::skip]
+fn undo(values: &mut [u32], is_float: bool) {
+    let mut prev = 0u32;
+    for value in values {
+        prev = prev.wrapping_add(unzigzag(*value));
+        let m = 0u32.wrapping_sub(prev >> 31);
+        *value = if is_float { prev ^ (0xffff_ffff ^ (m & 0x7fff_ffff)) } else { prev };
     }
 }
-
-const NONE: u8 = 0;
-const DELTA: u8 = 1;
-const ORDERED: u8 = 2;
-
-const CONST: u8 = 0;
-const DICT: u8 = 1;
-const BITPACK: u8 = 2;
-const VARINT: u8 = 3;
-const RAW: u8 = 4;
-
-fn zigzag(value: u32) -> u32 {
-    let signed = value as i32;
-    ((signed << 1) ^ (signed >> 31)) as u32
-}
-
-fn unzigzag(value: u32) -> u32 {
-    ((value >> 1) as i32 ^ -((value & 1) as i32)) as u32
-}
-
-fn to_ordered(bits: u32) -> u32 {
-    if bits & 0x8000_0000 != 0 {
-        !bits
-    } else {
-        bits ^ 0x8000_0000
-    }
-}
-
-fn from_ordered(ordered: u32) -> u32 {
-    if ordered & 0x8000_0000 != 0 {
-        ordered ^ 0x8000_0000
-    } else {
-        !ordered
-    }
-}
-
-fn varint_len(mut value: u32) -> usize {
-    let mut len = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        len += 1;
-    }
-    len
-}
-
-fn put_varint(out: &mut Vec<u8>, mut value: u32) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            break;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn get_varint(src: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
+#[rustfmt::skip]
+fn bits(diff: u32) -> u32 { u32::BITS - diff.leading_zeros() }
+#[rustfmt::skip]
+fn varint_len(mut v: u32) -> usize { let mut n = 1; while v >= 0x80 { v >>= 7; n += 1; } n }
+#[rustfmt::skip]
+fn put_varint(out: &mut Vec<u8>, mut v: u32) { loop { let b = (v & 0x7f) as u8; v >>= 7; if v == 0 { out.push(b); break; } out.push(b | 0x80); } }
+#[rustfmt::skip]
+fn get_varint(bytes: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
     let (mut value, mut shift) = (0u32, 0u32);
     loop {
-        let byte = *src.get(*pos).ok_or("varint eof")?;
-        *pos += 1;
-        value |= u32::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-        shift += 7;
-        if shift >= 35 {
-            return Err("varint too long");
-        }
+        let b = *bytes.get(*pos).ok_or("eof")?; *pos += 1; value |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 { return Ok(value); }
+        shift += 7; if shift >= 35 { return Err("varint"); }
     }
 }
-
-fn get_u8(src: &[u8], pos: &mut usize) -> Result<u8, &'static str> {
-    let byte = *src.get(*pos).ok_or("header eof")?;
-    *pos += 1;
-    Ok(byte)
-}
-
-fn get_u16(src: &[u8], pos: &mut usize) -> Result<u16, &'static str> {
-    let bytes = src.get(*pos..*pos + 2).ok_or("header eof")?;
-    *pos += 2;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn get_u32(src: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
-    let bytes = src.get(*pos..*pos + 4).ok_or("header eof")?;
-    *pos += 4;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-struct BitWriter {
-    out: Vec<u8>,
-    acc: u64,
-    bits: u32,
-}
-
-impl BitWriter {
-    fn new(capacity: usize) -> Self {
-        Self {
-            out: Vec::with_capacity(capacity),
-            acc: 0,
-            bits: 0,
-        }
-    }
-
-    fn put(&mut self, value: u32, width: u32) {
-        self.acc |= u64::from(value) << self.bits;
-        self.bits += width;
-        while self.bits >= 8 {
-            self.out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.bits -= 8;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        if self.bits > 0 {
-            self.out.push(self.acc as u8);
-        }
-        self.out
-    }
-}
-
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    acc: u64,
-    bits: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            acc: 0,
-            bits: 0,
-        }
-    }
-
-    fn get(&mut self, width: u32) -> u32 {
-        while self.bits < width {
-            let byte = self.bytes.get(self.pos).copied().unwrap_or(0);
-            self.pos += 1;
-            self.acc |= u64::from(byte) << self.bits;
-            self.bits += 8;
-        }
-        let value = (self.acc & ((1u64 << width) - 1)) as u32;
-        self.acc >>= width;
-        self.bits -= width;
-        value
-    }
-}
-
-fn bits_needed(count: usize) -> u32 {
-    if count <= 1 {
-        0
-    } else {
-        usize::BITS - (count - 1).leading_zeros()
-    }
-}
-
-fn transform(values: &[u32], kind: u8) -> Vec<u32> {
-    match kind {
-        DELTA => {
-            let mut prev = 0u32;
-            values
-                .iter()
-                .map(|&value| {
-                    let delta = value.wrapping_sub(prev);
-                    prev = value;
-                    zigzag(delta)
-                })
-                .collect()
-        }
-        ORDERED => {
-            let mut prev = 0u32;
-            values
-                .iter()
-                .map(|&value| {
-                    let ordered = to_ordered(value);
-                    let delta = ordered.wrapping_sub(prev);
-                    prev = ordered;
-                    zigzag(delta)
-                })
-                .collect()
-        }
-        _ => values.to_vec(),
-    }
-}
-
-fn untransform(values: &mut [u32], kind: u8) {
-    match kind {
-        DELTA => {
-            let mut prev = 0u32;
-            for value in values.iter_mut() {
-                prev = prev.wrapping_add(unzigzag(*value));
-                *value = prev;
-            }
-        }
-        ORDERED => {
-            let mut prev = 0u32;
-            for value in values.iter_mut() {
-                prev = prev.wrapping_add(unzigzag(*value));
-                *value = from_ordered(prev);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The smallest encoding of transformed values, as a method byte and its data.
-fn encode_body(values: &[u32]) -> (u8, Vec<u8>) {
-    let count = values.len();
-    let mut or = 0u32;
-    let mut varint_bytes = 0usize;
-    let mut set = FxHashSet::default();
-    let mut dict_ok = true;
+#[rustfmt::skip]
+fn pack_bits(values: &[u32], min: u32, width: u32, out: &mut Vec<u8>) {
+    if width == 0 { return; }
+    let (mut acc, mut rest) = (0u64, 0u32);
     for &value in values {
-        or |= value;
-        varint_bytes += varint_len(value);
-        if dict_ok {
-            set.insert(value);
-            if set.len() > 256 {
-                dict_ok = false;
-                set.clear();
-            }
+        acc |= u64::from(value.wrapping_sub(min)) << rest;
+        rest += width;
+        while rest >= 8 { out.push(acc as u8); acc >>= 8; rest -= 8; }
+    }
+    if rest > 0 { out.push(acc as u8); }
+}
+
+#[rustfmt::skip]
+fn encode_column(values: &mut [u32], out: &mut Vec<u8>) {
+    let count = values.len();
+    let (mut min, mut max, mut varint_bytes) = (u32::MAX, 0u32, 0usize);
+    for &value in values.iter() { min = min.min(value); max = max.max(value); varint_bytes += varint_len(value); }
+    let width = bits(max - min);
+    let mut keys = [0u32; 512];
+    let mut slots = [u16::MAX; 512];
+    let mut dict = [0u32; 256];
+    let mut distinct = 0usize;
+    for &value in values.iter() {
+        if distinct > 256 { break; }
+        let mut slot = (value.wrapping_mul(HASH) >> 23) as usize;
+        while slots[slot] != u16::MAX && keys[slot] != value { slot = (slot + 1) & 511; }
+        if slots[slot] == u16::MAX {
+            if distinct == 256 { distinct = 257; break; }
+            keys[slot] = value; slots[slot] = distinct as u16; dict[distinct] = value; distinct += 1;
         }
     }
-    if dict_ok && set.len() == 1 {
-        let value = values.first().copied().unwrap_or(0);
-        return (CONST, value.to_le_bytes().to_vec());
+    let packed = |w: u32| if w == 0 { 0 } else { (count * w as usize).div_ceil(8) };
+    let (bit_size, raw_size) = (6 + packed(width), 1 + 4 * count);
+    let index_width = bits(distinct.saturating_sub(1) as u32);
+    let mut dict_varint_bytes = 0usize;
+    if distinct <= 256 {
+        dict[..distinct].sort_unstable();
+        for i in 1..distinct { dict_varint_bytes += varint_len(dict[i].wrapping_sub(dict[i - 1])); }
     }
-    let width = u32::BITS - or.leading_zeros();
-    let mut best = if width < 32 {
-        let size = 1 + (count * width as usize).div_ceil(8);
-        (BITPACK, size)
-    } else {
-        (RAW, 4 * count)
-    };
-    if varint_bytes < best.1 {
-        best = (VARINT, varint_bytes);
-    }
-    let mut dict = Vec::new();
-    if dict_ok {
-        dict.extend(set.into_iter());
-        dict.sort_unstable();
-        let index_width = bits_needed(dict.len());
-        let mut header = 1 + varint_len(dict[0]);
-        for pair in dict.windows(2) {
-            header += varint_len(pair[1].wrapping_sub(pair[0]));
+    let dict_size = 7 + dict_varint_bytes + packed(index_width);
+    let (mut method, mut size) = if bit_size <= raw_size { (0u8, bit_size) } else { (2u8, raw_size) };
+    if 1 + varint_bytes < size { method = 3; size = 1 + varint_bytes; }
+    if distinct <= 256 && dict_size < size { method = 1; }
+    match method {
+        0 => {
+            out.push(0); out.push(width as u8); out.extend_from_slice(&min.to_le_bytes());
+            pack_bits(values, min, width, out);
         }
-        let size = header + 1 + (count * index_width as usize).div_ceil(8);
-        if size < best.1 {
-            best = (DICT, size);
-        }
-    }
-    let method = best.0;
-    let data = match method {
-        CONST => unreachable!(),
-        DICT => {
-            let mut out = Vec::with_capacity(best.1);
-            let count_byte = if dict.len() == 256 {
-                0
-            } else {
-                dict.len() as u8
-            };
-            out.push(count_byte);
-            put_varint(&mut out, dict[0]);
-            for pair in dict.windows(2) {
-                put_varint(&mut out, pair[1].wrapping_sub(pair[0]));
-            }
-            let index_width = bits_needed(dict.len());
+        1 => {
+            out.push(1); out.push(if distinct == 256 { 0 } else { distinct as u8 });
+            out.extend_from_slice(&dict[0].to_le_bytes());
+            for i in 1..distinct { put_varint(out, dict[i].wrapping_sub(dict[i - 1])); }
             out.push(index_width as u8);
-            let mut bits = BitWriter::new(count * index_width as usize / 8 + 1);
-            for &value in values {
-                let index = dict
-                    .binary_search(&value)
-                    .expect("dictionary holds every value");
-                bits.put(index as u32, index_width);
+            for (index, &value) in dict[..distinct].iter().enumerate() {
+                let mut slot = (value.wrapping_mul(HASH) >> 23) as usize;
+                while keys[slot] != value { slot = (slot + 1) & 511; }
+                slots[slot] = index as u16;
             }
-            out.extend(bits.finish());
-            out
-        }
-        BITPACK => {
-            let mut out = Vec::with_capacity(best.1);
-            out.push(width as u8);
-            let mut bits = BitWriter::new(count * width as usize / 8 + 1);
-            for &value in values {
-                bits.put(value, width);
+            for value in values.iter_mut() {
+                let mut slot = ((*value).wrapping_mul(HASH) >> 23) as usize;
+                while keys[slot] != *value { slot = (slot + 1) & 511; }
+                *value = u32::from(slots[slot]);
             }
-            out.extend(bits.finish());
-            out
+            pack_bits(values, 0, index_width, out);
         }
-        VARINT => {
-            let mut out = Vec::with_capacity(best.1);
-            for &value in values {
-                put_varint(&mut out, value);
-            }
-            out
-        }
-        _ => {
-            let mut out = Vec::with_capacity(4 * count);
-            for &value in values {
-                out.extend_from_slice(&value.to_le_bytes());
-            }
-            out
-        }
-    };
-    (method, data)
-}
-
-fn encode_column(values: &[u32], kind: ColumnKind) -> Vec<u8> {
-    let transforms: &[u8] = match kind {
-        ColumnKind::Plain => &[NONE],
-        ColumnKind::Integer => &[NONE, DELTA],
-        ColumnKind::Float => &[NONE, ORDERED],
-    };
-    let mut best: Option<(u8, u8, Vec<u8>)> = None;
-    for &kind in transforms {
-        let transformed = transform(values, kind);
-        let (method, data) = encode_body(&transformed);
-        let better = match &best {
-            None => true,
-            Some((_, best_method, best_data)) => {
-                let size = data.len();
-                size < best_data.len()
-                    || (size == best_data.len() && method_rank(method) < method_rank(*best_method))
-            }
-        };
-        if better {
-            best = Some((kind, method, data));
-        }
-    }
-    let (kind, method, data) = best.unwrap_or((NONE, CONST, Vec::new()));
-    let mut out = Vec::with_capacity(2 + data.len());
-    out.push(kind);
-    out.push(method);
-    out.extend_from_slice(&data);
-    out
-}
-
-fn method_rank(method: u8) -> u8 {
-    match method {
-        CONST => 0,
-        DICT => 1,
-        BITPACK => 2,
-        RAW => 3,
-        _ => 4,
+        3 => { out.push(3); for &value in values.iter() { put_varint(out, value); } }
+        _ => { out.push(2); for &value in values.iter() { out.extend_from_slice(&value.to_le_bytes()); } }
     }
 }
 
-/// Unpack `count` values of `width` bits (1..=8) from a two-byte window per value.
-fn unpack_small(bytes: &[u8], count: usize, width: u32, out: &mut Vec<u32>) {
-    out.reserve(count);
-    let mask = (1u32 << width) - 1;
-    let mut bit = 0usize;
-    for _ in 0..count {
-        let byte = bit >> 3;
-        let shift = (bit & 7) as u32;
-        let lo = u32::from(bytes[byte]);
-        let hi = if byte + 1 < bytes.len() {
-            u32::from(bytes[byte + 1])
-        } else {
-            0
-        };
-        out.push(((lo | (hi << 8)) >> shift) & mask);
-        bit += width as usize;
-    }
-}
-
-fn decode_body(
-    src: &[u8],
-    pos: &mut usize,
-    count: usize,
-    method: u8,
-    out: &mut Vec<u32>,
-) -> Result<(), &'static str> {
-    out.clear();
-    match method {
-        CONST => {
-            let value = get_u32(src, pos)?;
-            out.resize(count, value);
-        }
-        DICT => {
-            let stored = get_u8(src, pos)?;
-            let entries = if stored == 0 { 256 } else { stored as usize };
-            let mut dict = [0u32; 256];
-            let mut prev = 0u32;
-            for (index, slot) in dict.iter_mut().enumerate().take(entries) {
-                let delta = get_varint(src, pos)?;
-                prev = if index == 0 {
-                    delta
-                } else {
-                    prev.wrapping_add(delta)
-                };
-                *slot = prev;
-            }
-            let width = u32::from(get_u8(src, pos)?);
-            let needed = (count * width as usize).div_ceil(8);
-            let bytes = src.get(*pos..*pos + needed).ok_or("dictionary bits eof")?;
-            *pos += needed;
-            if width == 0 {
-                out.resize(count, dict[0]);
-            } else if width <= 8 {
-                unpack_small(bytes, count, width, out);
-                for value in out.iter_mut() {
-                    *value = dict[*value as usize];
-                }
-            } else {
-                let mut reader = BitReader::new(bytes);
-                out.reserve(count);
-                for _ in 0..count {
-                    let index = reader.get(width) as usize;
-                    out.push(dict[index]);
-                }
-            }
-        }
-        BITPACK => {
-            let width = u32::from(get_u8(src, pos)?);
-            let needed = (count * width as usize).div_ceil(8);
-            let bytes = src.get(*pos..*pos + needed).ok_or("bitpack eof")?;
-            *pos += needed;
-            if width == 0 {
-                out.resize(count, 0);
-            } else if width <= 8 {
-                unpack_small(bytes, count, width, out);
-            } else {
-                let mut reader = BitReader::new(bytes);
-                out.reserve(count);
-                for _ in 0..count {
-                    out.push(reader.get(width));
-                }
-            }
-        }
-        VARINT => {
-            out.reserve(count);
-            for _ in 0..count {
-                out.push(get_varint(src, pos)?);
-            }
-        }
-        RAW => {
-            let bytes = src.get(*pos..*pos + 4 * count).ok_or("raw eof")?;
-            *pos += 4 * count;
-            out.reserve(count);
-            for word in bytes.chunks_exact(4) {
-                out.push(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
-            }
-        }
-        _ => return Err("unknown method"),
-    }
-    Ok(())
-}
-
-/// Freeze records into one buffer, in chunks of `T::CHUNK` records.
-pub(super) fn freeze<T: Pack>(records: &[T]) -> Box<[u8]> {
+/// Freeze records in chunks of `CHUNK` records. `scratch` is reused across calls.
+#[rustfmt::skip]
+pub(super) fn freeze<T: Pack>(records: &[T], scratch: &mut Vec<u32>) -> Box<[u8]> {
     let mut out = Vec::new();
     out.extend_from_slice(&(records.len() as u32).to_le_bytes());
-    let mut columns: Vec<Vec<u32>> = (0..T::COLUMNS)
-        .map(|_| Vec::with_capacity(T::CHUNK))
-        .collect();
-    for chunk in records.chunks(T::CHUNK) {
-        out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-        for column in &mut columns {
-            column.clear();
+    let mut words = [0u32; 16];
+    let mut temp = Vec::with_capacity(CHUNK);
+    for chunk in records.chunks(CHUNK) {
+        let count = chunk.len();
+        scratch.clear(); scratch.resize(T::COLUMNS * count, 0);
+        for (index, record) in chunk.iter().enumerate() {
+            record.to_words(&mut words[..T::COLUMNS]);
+            for col in 0..T::COLUMNS { scratch[col * count + index] = words[col]; }
         }
-        for record in chunk {
-            T::extract(record, &mut columns);
+        let start = out.len(); out.extend_from_slice(&[0u8; 4]);
+        for col in 0..T::COLUMNS {
+            let values = &mut scratch[col * count..(col + 1) * count];
+            match T::KINDS[col] {
+                ColumnKind::None => { out.push(0); encode_column(values, &mut out); }
+                ColumnKind::Delta => { delta(values, false); out.push(1); encode_column(values, &mut out); }
+                ColumnKind::Float => {
+                    temp.clear(); temp.extend_from_slice(values); delta(&mut temp, true);
+                    let mark = out.len(); out.push(0); encode_column(values, &mut out);
+                    let none_end = out.len();
+                    let ordered = out.len(); out.push(2); encode_column(&mut temp, &mut out); let end = out.len();
+                    if end - ordered < none_end - mark {
+                        out.copy_within(ordered..end, mark); out.truncate(mark + end - ordered);
+                    } else { out.truncate(none_end); }
+                }
+            }
         }
-        for (index, column) in columns.iter().enumerate() {
-            let encoded = encode_column(column, T::kind(index));
-            out.extend_from_slice(&encoded);
-        }
+        out.extend_from_slice(&[0u8; PAD]);
+        let len = (out.len() - start - 4) as u32;
+        out[start..start + 4].copy_from_slice(&len.to_le_bytes());
     }
     out.into_boxed_slice()
 }
 
-/// Thaw a buffer from `freeze` into `out`, replacing its contents.
-pub(super) fn thaw<T: Pack>(bytes: &[u8], out: &mut Vec<T>) -> Result<(), &'static str> {
-    out.clear();
-    let mut pos = 0usize;
-    let total = get_u32(bytes, &mut pos)? as usize;
-    out.reserve(total);
-    let mut column: Vec<u32> = Vec::with_capacity(T::CHUNK);
-    let mut read = 0usize;
-    while read < total {
-        let count = usize::from(get_u16(bytes, &mut pos)?);
-        if count == 0 || read + count > total {
-            return Err("bad chunk length");
-        }
-        let start = out.len();
-        out.resize(start + count, T::blank());
-        for column_index in 0..T::COLUMNS {
-            let kind = get_u8(bytes, &mut pos)?;
-            let method = get_u8(bytes, &mut pos)?;
-            decode_body(bytes, &mut pos, count, method, &mut column)?;
-            if kind != NONE {
-                if kind != DELTA && kind != ORDERED {
-                    return Err("unknown transform");
-                }
-                untransform(&mut column, kind);
-            }
-            T::write_column(&mut out[start..start + count], column_index, &column);
-        }
-        read += count;
-    }
-    if pos != bytes.len() {
-        return Err("trailing bytes");
+#[rustfmt::skip]
+fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, &'static str> {
+    let value = *bytes.get(*pos).ok_or("eof")?; *pos += 1; Ok(value)
+}
+#[rustfmt::skip]
+fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
+    let b = bytes.get(*pos..*pos + 4).ok_or("eof")?; *pos += 4;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+#[rustfmt::skip]
+fn unpack(payload: &[u8], start: usize, count: usize, width: u32, min: u32, out: &mut [u32]) -> Result<(), &'static str> {
+    let end = start.checked_add((count * width as usize).div_ceil(8)).ok_or("eof")?;
+    if end > payload.len().saturating_sub(PAD) { return Err("bits eof"); }
+    let mask = (1u64 << width) - 1;
+    let mut bit = 0usize;
+    for slot in out.iter_mut() {
+        let at = start + (bit >> 3);
+        let word = u64::from_le_bytes(payload[at..at + 8].try_into().unwrap_or_default());
+        *slot = (((word >> (bit & 7)) & mask) as u32).wrapping_add(min);
+        bit += width as usize;
     }
     Ok(())
 }
 
-enum Chunk<T> {
-    Live(Vec<T>),
-    Frozen(Box<[u8]>),
-}
-
-/// A list like `Chunks`, but a chunk can be frozen. Reading a frozen chunk thaws it into one
-/// scratch buffer; writing thaws the chunk in place.
-pub(super) struct FrozenChunks<T: Pack> {
-    chunks: Vec<Chunk<T>>,
-    len: usize,
-    scratch: RefCell<Scratch<T>>,
-}
-
-struct Scratch<T> {
-    index: Option<usize>,
-    values: Vec<T>,
-}
-
-impl<T: Pack> Default for FrozenChunks<T> {
-    fn default() -> Self {
-        Self {
-            chunks: Vec::new(),
-            len: 0,
-            scratch: RefCell::new(Scratch {
-                index: None,
-                values: Vec::new(),
-            }),
+#[rustfmt::skip]
+fn decode_column(payload: &[u8], cursor: &mut usize, out: &mut [u32]) -> Result<(), &'static str> {
+    let count = out.len();
+    let mut pos = *cursor;
+    match read_u8(payload, &mut pos)? {
+        0 => {
+            let (width, min) = (u32::from(read_u8(payload, &mut pos)?), read_u32(payload, &mut pos)?);
+            if width == 0 { out.fill(min); }
+            else { unpack(payload, pos, count, width, min, out)?; pos += (count * width as usize).div_ceil(8); }
         }
+        1 => {
+            let stored = read_u8(payload, &mut pos)?;
+            let entries = if stored == 0 { 256 } else { usize::from(stored) };
+            let mut dict = [0u32; 256];
+            let first = read_u32(payload, &mut pos)?; dict[0] = first;
+            for i in 1..entries { dict[i] = dict[i - 1].wrapping_add(get_varint(payload, &mut pos)?); }
+            let width = u32::from(read_u8(payload, &mut pos)?);
+            if width == 0 { out.fill(first); }
+            else {
+                unpack(payload, pos, count, width, 0, out)?;
+                for value in out.iter_mut() { *value = dict[(*value as usize) & 255]; }
+                pos += (count * width as usize).div_ceil(8);
+            }
+        }
+        2 => {
+            let bytes = payload.get(pos..pos + 4 * count).ok_or("raw eof")?;
+            for (slot, word) in out.iter_mut().zip(bytes.chunks_exact(4)) { *slot = u32::from_le_bytes([word[0], word[1], word[2], word[3]]); }
+            pos += 4 * count;
+        }
+        3 => { for slot in out.iter_mut() { *slot = get_varint(payload, &mut pos)?; } }
+        _ => return Err("method"),
     }
+    *cursor = pos;
+    Ok(())
 }
 
+/// Thaw a buffer from `freeze` into `out`, replacing its contents.
+#[rustfmt::skip]
+pub(super) fn thaw<T: Pack>(bytes: &[u8], out: &mut Vec<T>, scratch: &mut Vec<u32>) -> Result<(), &'static str> {
+    out.clear();
+    let mut pos = 0usize;
+    let total = read_u32(bytes, &mut pos)? as usize;
+    out.reserve(total);
+    let (mut read, mut words) = (0usize, [0u32; 16]);
+    while read < total {
+        let count = CHUNK.min(total - read);
+        let len = read_u32(bytes, &mut pos)? as usize;
+        let end = pos.checked_add(len).ok_or("eof")?;
+        let payload = bytes.get(pos..end).ok_or("chunk eof")?;
+        pos = end;
+        scratch.clear(); scratch.resize(T::COLUMNS * count, 0);
+        let mut cursor = 0usize;
+        for col in 0..T::COLUMNS {
+            let values = &mut scratch[col * count..(col + 1) * count];
+            let transform = read_u8(payload, &mut cursor)?;
+            decode_column(payload, &mut cursor, values)?;
+            match transform { 0 => {} 1 => undo(values, false), 2 => undo(values, true), _ => return Err("transform") }
+        }
+        for index in 0..count {
+            for col in 0..T::COLUMNS { words[col] = scratch[col * count + index]; }
+            out.push(T::from_words(&words[..T::COLUMNS]).ok_or("invalid node id")?);
+        }
+        read += count;
+    }
+    if pos != bytes.len() { return Err("trailing bytes"); }
+    Ok(())
+}
+
+#[rustfmt::skip]
+enum Chunk<T> { Live(Vec<T>), Frozen(Box<[u8]>) }
+
+/// A list like `Chunks` that can freeze chunks; reads use one scratch buffer, writes thaw.
+#[rustfmt::skip]
+pub(super) struct FrozenChunks<T: Pack> {
+    chunks: Vec<Chunk<T>>, len: usize, scratch: RefCell<(Option<usize>, Vec<T>, Vec<u32>)>,
+}
+
+#[rustfmt::skip]
 impl<T: Pack> FrozenChunks<T> {
+    pub(super) fn new() -> Self { Self { chunks: Vec::new(), len: 0, scratch: RefCell::new((None, Vec::new(), Vec::new())) } }
     pub(super) fn push(&mut self, value: T) -> u32 {
         let index = self.len;
-        if index.is_multiple_of(T::CHUNK) {
-            self.chunks.push(Chunk::Live(Vec::with_capacity(T::CHUNK)));
-        }
-        if let Some(Chunk::Live(chunk)) = self.chunks.last_mut() {
-            chunk.push(value);
-        }
-        self.len += 1;
-        index as u32
+        if index.is_multiple_of(CHUNK) { self.chunks.push(Chunk::Live(Vec::with_capacity(CHUNK))); }
+        if let Some(Chunk::Live(chunk)) = self.chunks.last_mut() { chunk.push(value); }
+        self.len += 1; index as u32
     }
 
     pub(super) fn get(&self, index: u32) -> Option<T> {
-        let index = index as usize;
-        let chunk = index / T::CHUNK;
-        let offset = index % T::CHUNK;
+        let (chunk, offset) = (index as usize / CHUNK, index as usize % CHUNK);
         match self.chunks.get(chunk)? {
             Chunk::Live(values) => values.get(offset).copied(),
             Chunk::Frozen(bytes) => {
-                let mut scratch = self.scratch.borrow_mut();
-                if scratch.index != Some(chunk) {
-                    thaw(bytes, &mut scratch.values).ok()?;
-                    scratch.index = Some(chunk);
-                }
-                scratch.values.get(offset).copied()
+                let mut guard = self.scratch.borrow_mut();
+                let (cached, values, columns) = &mut *guard;
+                if *cached != Some(chunk) { thaw(bytes, values, columns).ok()?; *cached = Some(chunk); }
+                values.get(offset).copied()
             }
         }
     }
-
-    fn thaw_chunk(&mut self, chunk: usize) -> bool {
-        match self.chunks.get(chunk) {
-            Some(Chunk::Live(_)) => return true,
-            Some(Chunk::Frozen(_)) => {}
-            None => return false,
-        }
-        let Chunk::Frozen(bytes) =
-            std::mem::replace(&mut self.chunks[chunk], Chunk::Live(Vec::new()))
-        else {
-            return false;
-        };
-        let mut values = Vec::with_capacity(T::CHUNK);
-        if thaw(&bytes, &mut values).is_err() {
-            self.chunks[chunk] = Chunk::Frozen(bytes);
-            return false;
-        }
-        self.chunks[chunk] = Chunk::Live(values);
-        true
-    }
-
     pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut T> {
-        let index = index as usize;
-        let chunk = index / T::CHUNK;
-        if !self.thaw_chunk(chunk) {
-            return None;
+        let (chunk, offset) = (index as usize / CHUNK, index as usize % CHUNK);
+        if matches!(self.chunks.get(chunk), Some(Chunk::Frozen(_))) {
+            let Chunk::Frozen(bytes) = std::mem::replace(&mut self.chunks[chunk], Chunk::Live(Vec::new())) else { return None; };
+            let mut guard = self.scratch.borrow_mut(); let (cached, _, columns) = &mut *guard;
+            let mut live = Vec::with_capacity(CHUNK); let ok = thaw(&bytes, &mut live, columns).is_ok();
+            *cached = None; drop(guard);
+            if !ok { self.chunks[chunk] = Chunk::Frozen(bytes); return None; }
+            self.chunks[chunk] = Chunk::Live(live);
         }
-        match self.chunks.get_mut(chunk)? {
-            Chunk::Live(values) => values.get_mut(index % T::CHUNK),
-            Chunk::Frozen(_) => None,
-        }
+        match self.chunks.get_mut(chunk)? { Chunk::Live(values) => values.get_mut(offset), Chunk::Frozen(_) => None }
     }
-
-    pub(super) fn freeze_chunk(&mut self, chunk: usize) -> bool {
-        let Some(Chunk::Live(values)) = self.chunks.get_mut(chunk) else {
-            return self.chunks.get(chunk).is_some();
-        };
-        let bytes = freeze(values);
-        self.scratch.borrow_mut().index = None;
-        self.chunks[chunk] = Chunk::Frozen(bytes);
-        true
-    }
-
     pub(super) fn freeze_all(&mut self) {
-        for chunk in 0..self.chunks.len() {
-            self.freeze_chunk(chunk);
+        let (chunks, scratch) = (&mut self.chunks, &mut self.scratch);
+        for chunk in 0..chunks.len() {
+            if let Some(Chunk::Live(values)) = chunks.get_mut(chunk) {
+                let mut guard = scratch.borrow_mut(); let (cached, _, columns) = &mut *guard;
+                let bytes = freeze(values, columns); *cached = None; drop(guard); chunks[chunk] = Chunk::Frozen(bytes);
+            }
         }
-    }
-
-    pub(super) fn len(&self) -> u32 {
-        self.len as u32
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .map(|chunk| match chunk {
-                Chunk::Live(values) => values.capacity() * std::mem::size_of::<T>(),
-                Chunk::Frozen(bytes) => bytes.len(),
-            })
-            .sum::<usize>()
-            + self.chunks.capacity() * std::mem::size_of::<Chunk<T>>()
     }
 }
