@@ -23,13 +23,13 @@ async function redirectedFetchStatus(page: Page): Promise<number | string> {
 
 test("an outbound filter is applied to a redirect hop, not only the entry URL", async ({
   page,
-  cdpSession,
+  browserSession,
 }) => {
   await page.goto(GATE, { waitUntil: "domcontentloaded" });
   expect(await redirectedFetchStatus(page), "the unfiltered redirect must succeed").toBe(200);
 
   // The entry URL is on ks.invalid, so only the redirect target matches.
-  await cdpSession.send("Kitesurf.setOutboundFilters", {
+  await browserSession.send("Kitesurf.setOutboundFilters", {
     rejectRequestPattern: ["^https://ks-other\\.invalid/"],
   });
   expect(await redirectedFetchStatus(page)).not.toBe(200);

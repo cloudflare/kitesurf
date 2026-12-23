@@ -35,7 +35,9 @@ import { cancelAndRemoveTargetWheelQueues, stopAndRemoveWheelQueue } from "./whe
 import { unregisterIsolateLimitListenersForTarget } from "../eval/limit-registry.ts";
 import { registerCookieJar, unregisterCookieJar, cookieKeyFor } from "./cookie-jar-registry.ts";
 
-const BROWSER_TARGET_ID = "browser";
+/** The target `Target.attachToBrowserTarget` attaches to. The connection-wide engine state is its
+ * sessions' to change; a page or frame session's reach stops at its own page. */
+export const BROWSER_TARGET_ID = "browser";
 
 function announceExistingOopifTargets(ctx: DispatchCtx): void {
   for (const target of ctx.browser.targets.values()) {

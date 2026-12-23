@@ -5,7 +5,7 @@
 import { expect, test } from "../harness";
 import { decodePng, encodePng } from "./png";
 
-test("page-renderer-relaunch-cache", async ({ page, cdpSession }) => {
+test("page-renderer-relaunch-cache", async ({ page, cdpSession, browserSession }) => {
   const SIDE = 96;
   const rgba = new Uint8Array(SIDE * SIDE * 4);
   for (let i = 0; i < SIDE * SIDE; i++) {
@@ -31,7 +31,7 @@ test("page-renderer-relaunch-cache", async ({ page, cdpSession }) => {
   const before = await info();
   expect(before.framesRendered).toBeGreaterThanOrEqual(1);
 
-  const disposed = await cdpSession.send("Kitesurf.disposeRenderer");
+  const disposed = await browserSession.send("Kitesurf.disposeRenderer");
   expect(disposed.disposed).toBe(true);
 
   const shot2 = new Uint8Array(await page.screenshot({ type: "png" }));

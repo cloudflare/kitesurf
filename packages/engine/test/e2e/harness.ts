@@ -6,7 +6,7 @@ import { env } from "cloudflare:test";
 import { test as base } from "vitest";
 import type { Browser, CDPSession, Page } from "@cloudflare/puppeteer";
 
-import { connectEngine } from "./connect";
+import { attachBrowserSession, connectEngine } from "./connect";
 
 export { expect } from "vitest";
 
@@ -27,6 +27,7 @@ export const test = base.extend<{
   browser: Browser;
   page: Page;
   cdpSession: CDPSession;
+  browserSession: CDPSession;
 }>({
   browserFactory: async ({}, use) => {
     const browsers: Browser[] = [];
@@ -59,6 +60,18 @@ export const test = base.extend<{
       await use(session);
     } finally {
       await session.detach();
+    }
+  },
+  // For the Kitesurf commands that change the whole connection rather than one page, which a
+  // page session may not send.
+  browserSession: async ({ page }, use) => {
+    const pageSession = await page.createCDPSession();
+    const session = await attachBrowserSession(pageSession);
+    try {
+      await use(session);
+    } finally {
+      await session.detach().catch(() => {});
+      await pageSession.detach().catch(() => {});
     }
   },
 });

@@ -55,3 +55,19 @@ export async function targetIdForSession(session: CDPSession): Promise<Protocol.
   }
   return session._target()._targetId;
 }
+
+/**
+ * A CDP session on the connection's browser target, for the commands that act on the whole
+ * connection rather than on one page. It shares the connection, so what it sets reaches the pages.
+ */
+export async function attachBrowserSession(session: CDPSession): Promise<CDPSession> {
+  const connection = session.connection();
+  if (!connection) throw new Error("the session is not attached to a connection");
+  const { sessionId } = await connection.send("Target.attachToTarget", {
+    targetId: "browser",
+    flatten: true,
+  });
+  const browserSession = connection.session(sessionId);
+  if (!browserSession) throw new Error(`no session ${sessionId} on the connection`);
+  return browserSession;
+}

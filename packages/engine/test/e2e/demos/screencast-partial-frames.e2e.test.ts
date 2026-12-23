@@ -6,7 +6,11 @@ import { expect, test } from "../harness";
 import { setContent } from "../set-content";
 import { decodePng, sample, near } from "./png";
 
-test("full JPEG frames detect changes in an unaligned row tail", async ({ page, cdpSession }) => {
+test("full JPEG frames detect changes in an unaligned row tail", async ({
+  page,
+  cdpSession,
+  browserSession,
+}) => {
   await page.setViewport({ width: 161, height: 65 });
   await setContent(
     page,
@@ -23,7 +27,7 @@ test("full JPEG frames detect changes in an unaligned row tail", async ({ page, 
     document.getElementById("layout")!.style.height = "2px";
   });
   const changed = await cdpSession.send("Page.captureScreenshot", { format: "jpeg", quality: 95 });
-  await cdpSession.send("Kitesurf.setPartialRaster", { enabled: false });
+  await browserSession.send("Kitesurf.setPartialRaster", { enabled: false });
   const fresh = await cdpSession.send("Page.captureScreenshot", { format: "jpeg", quality: 95 });
   expect(changed.data).not.toBe(before.data);
   expect(changed.data).toBe(fresh.data);
@@ -329,7 +333,7 @@ test("a transform move of a box with overflowing text clears the old text", asyn
 
 test.for(["png", "jpeg"] as const)(
   "a page scroll ships as a shifted %s partial that keeps pinned boxes in place",
-  async (format, { page, cdpSession }) => {
+  async (format, { page, cdpSession, browserSession }) => {
     const rows = Array.from(
       { length: 60 },
       (_, i) => `<div style="height:37px;background:hsl(${(i * 47) % 360},70%,60%)">${i}</div>`,
@@ -375,7 +379,7 @@ test.for(["png", "jpeg"] as const)(
     ).toBeGreaterThanOrEqual(3);
     expect(info.relaunchCount, "no renderer relaunch burned the base").toBe(0);
 
-    await cdpSession.send("Kitesurf.setPartialRaster", { enabled: false });
+    await browserSession.send("Kitesurf.setPartialRaster", { enabled: false });
     for (const [i, y] of scrolls.entries()) {
       await page.evaluate((top: number) => window.scrollTo(0, top), y);
       const { data } = await cdpSession.send("Page.captureScreenshot", { format, quality: 80 });
@@ -467,6 +471,7 @@ test("inner-element scrolling damages its retained-frame region", async ({ page,
 test("disabling partials keeps the pixels, and re-enabling resumes them", async ({
   page,
   cdpSession,
+  browserSession,
 }) => {
   const HTML_URL =
     "data:text/html;charset=utf-8," +
@@ -533,7 +538,7 @@ test("disabling partials keeps the pixels, and re-enabling resumes them", async 
   const partialsWhileOn = (await getInfo()).partialFramesRendered;
   expect(partialsWhileOn, "composites engaged before the switch").toBeGreaterThanOrEqual(1);
 
-  const off = await cdpSession.send("Kitesurf.setPartialRaster", { enabled: false });
+  const off = await browserSession.send("Kitesurf.setPartialRaster", { enabled: false });
   expect(off.enabled).toBe(false);
   expect((await getInfo()).partialRaster, "switch reflected").toBe(false);
 
@@ -552,7 +557,7 @@ test("disabling partials keeps the pixels, and re-enabling resumes them", async 
     partialsWhileOn,
   );
 
-  await cdpSession.send("Kitesurf.setPartialRaster", { enabled: true });
+  await browserSession.send("Kitesurf.setPartialRaster", { enabled: true });
   const resumed = await paint("#0000ff");
   expect(near(sample(resumed, 330, 230), [0, 0, 255]), "re-keyed frame").toBe(true);
   const after = await paint("#ff00ff");

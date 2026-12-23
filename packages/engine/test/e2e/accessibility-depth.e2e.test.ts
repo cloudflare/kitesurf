@@ -9,9 +9,10 @@ for (const depth of [500, 2_000]) {
   test(`Accessibility.getFullAXTree handles ${depth} nested elements with layout off`, async ({
     page,
     cdpSession,
+    browserSession,
   }) => {
     await setContent(page, "<main></main>");
-    await cdpSession.send("Kitesurf.setLayoutMode", { mode: "off" });
+    await browserSession.send("Kitesurf.setLayoutMode", { mode: "off" });
     await page.evaluate((depth) => {
       const main = document.querySelector("main");
       if (!main) throw new Error("main element missing");

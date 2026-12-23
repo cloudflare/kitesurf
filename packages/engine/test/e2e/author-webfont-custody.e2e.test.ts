@@ -40,7 +40,10 @@ async function rectOf(page: Page, id: string): Promise<{ top: number; bottom: nu
   return { top: Math.floor(top), bottom: Math.ceil(bottom) };
 }
 
-test("author-font custody survives ack, relaunch and late canvas", async ({ page }) => {
+test("author-font custody survives ack, relaunch and late canvas", async ({
+  page,
+  browserSession,
+}) => {
   await page.setViewport({ width: 600, height: 400 });
   await page.goto(FIXTURE, { waitUntil: "domcontentloaded", timeout: 30000 });
   await waitTitle(page, "FONTSETTLED");
@@ -54,8 +57,7 @@ test("author-font custody survives ack, relaunch and late canvas", async ({ page
   const second = await redInkIn(page, wf.top, wf.bottom);
   expect(second, "post-ack paint lost the webfont").toEqual(first);
 
-  const session = await page.createCDPSession();
-  await session.send("Kitesurf.disposeRenderer");
+  await browserSession.send("Kitesurf.disposeRenderer");
   const third = await redInkIn(page, wf.top, wf.bottom);
   expect(third, "post-relaunch paint lost the webfont").toEqual(first);
 

@@ -54,6 +54,7 @@ const cookies = async (cdp: CDPSession, browserContextId?: string) =>
 test("setStorageState replaces the context's cookies and localStorage", async ({
   page,
   cdpSession,
+  browserSession,
 }) => {
   await page.goto(OTHER, { waitUntil: "load" });
   await page.evaluate(() => localStorage.setItem("stale", "other"));
@@ -65,7 +66,7 @@ test("setStorageState replaces the context's cookies and localStorage", async ({
   // Let the page's batched localStorage write reach the engine.
   await page.evaluate(() => new Promise((r) => setTimeout(r, 0)));
 
-  await cdpSession.send("Kitesurf.setStorageState", { storageState: STATE });
+  await browserSession.send("Kitesurf.setStorageState", { storageState: STATE });
   expect(await cookies(cdpSession)).toEqual(["pref=dark", "sid=abc"]);
   // The file's expires is Unix seconds, and -1 is a session cookie.
   const jar = (await cdpSession.send("Storage.getCookies", {})).cookies;
@@ -85,7 +86,7 @@ test("setStorageState replaces the context's cookies and localStorage", async ({
 
 test("an open document gets the new localStorage without a storage event", async ({
   page,
-  cdpSession,
+  browserSession,
 }) => {
   await page.goto(A, { waitUntil: "load" });
   await page.evaluate(() => {
@@ -95,16 +96,19 @@ test("an open document gets the new localStorage without a storage event", async
     addEventListener("storage", (e) => events.push(e.key));
   });
   await page.evaluate(() => new Promise((r) => setTimeout(r, 0)));
-  await cdpSession.send("Kitesurf.setStorageState", { storageState: STATE });
+  await browserSession.send("Kitesurf.setStorageState", { storageState: STATE });
   expect(await read(page)).toEqual({ token: "t1" });
   expect(await page.evaluate(() => Reflect.get(window, "__events"))).toEqual([]);
 }, 120_000);
 
-test("an open document gets an area too large for one message", async ({ page, cdpSession }) => {
+test("an open document gets an area too large for one message", async ({
+  page,
+  browserSession,
+}) => {
   await page.goto(A, { waitUntil: "load" });
   const count = 200_000;
   const localStorage = Array.from({ length: count }, (_, i) => ({ name: `k${i}`, value: "v" }));
-  await cdpSession.send("Kitesurf.setStorageState", {
+  await browserSession.send("Kitesurf.setStorageState", {
     storageState: { origins: [{ origin: "https://ks.invalid", localStorage }] },
   });
   expect(
@@ -112,7 +116,12 @@ test("an open document gets an area too large for one message", async ({ page, c
   ).toEqual([count, "v"]);
 }, 120_000);
 
-test("setStorageState is per browser context", async ({ browser, page, cdpSession }) => {
+test("setStorageState is per browser context", async ({
+  browser,
+  page,
+  cdpSession,
+  browserSession,
+}) => {
   // The default context holds its own state first, so a command that wrote to every context
   // would wipe it.
   await page.goto(A, { waitUntil: "load" });
@@ -126,7 +135,10 @@ test("setStorageState is per browser context", async ({ browser, page, cdpSessio
   const context = await browser.createBrowserContext();
   try {
     const browserContextId = context.id;
-    await cdpSession.send("Kitesurf.setStorageState", { storageState: STATE, browserContextId });
+    await browserSession.send("Kitesurf.setStorageState", {
+      storageState: STATE,
+      browserContextId,
+    });
     expect(await cookies(cdpSession, browserContextId)).toEqual(["pref=dark", "sid=abc"]);
     expect(await cookies(cdpSession)).toEqual(["own=1"]);
     const other = await context.newPage();
@@ -142,15 +154,16 @@ test("setStorageState is per browser context", async ({ browser, page, cdpSessio
 test("a bad storageState or context id is refused and changes nothing", async ({
   page,
   cdpSession,
+  browserSession,
 }) => {
-  await cdpSession.send("Kitesurf.setStorageState", { storageState: STATE });
+  await browserSession.send("Kitesurf.setStorageState", { storageState: STATE });
   await expect(
-    cdpSession.send("Kitesurf.setStorageState", {
+    browserSession.send("Kitesurf.setStorageState", {
       storageState: { cookies: [{ name: "a", value: "b" }] },
     }),
   ).rejects.toThrow(/storageState\.cookies\[0\]: needs a url, or a domain and a path/);
   await expect(
-    cdpSession.send("Kitesurf.setStorageState", {
+    browserSession.send("Kitesurf.setStorageState", {
       storageState: { cookies: [] },
       browserContextId: "ctx-nope",
     }),

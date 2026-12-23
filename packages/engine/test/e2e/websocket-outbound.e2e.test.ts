@@ -24,10 +24,13 @@ function openSocket(page: Page, path: string): Promise<string> {
   );
 }
 
-test("a websocket resource-type filter blocks the page's sockets", async ({ page, cdpSession }) => {
+test("a websocket resource-type filter blocks the page's sockets", async ({
+  page,
+  browserSession,
+}) => {
   await page.goto(PAGE, { waitUntil: "load" });
   expect(await openSocket(page, "ws-echo")).toBe("echo:ping");
-  await cdpSession.send("Kitesurf.setOutboundFilters", { rejectResourceTypes: ["websocket"] });
+  await browserSession.send("Kitesurf.setOutboundFilters", { rejectResourceTypes: ["websocket"] });
   expect(await openSocket(page, "ws-echo")).toBe("error");
 }, 30_000);
 

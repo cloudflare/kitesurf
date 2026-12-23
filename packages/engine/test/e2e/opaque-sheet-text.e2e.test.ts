@@ -52,9 +52,10 @@ test("the engine reads an opaque sheet's text when its server sends no ACAO", as
 test("an outbound filter also applies to the engine's opaque-sheet fetch", async ({
   page,
   cdpSession,
+  browserSession,
 }) => {
   const filter = () =>
-    cdpSession.send("Kitesurf.setOutboundFilters", {
+    browserSession.send("Kitesurf.setOutboundFilters", {
       rejectRequestPattern: ["^https://ks-alt\\.invalid/"],
     });
   expect(await opaqueSheetText(page, cdpSession, filter)).toBe("");

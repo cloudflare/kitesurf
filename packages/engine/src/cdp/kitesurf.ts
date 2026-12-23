@@ -16,7 +16,12 @@ import {
   type QueryDomCarrier,
   type QueryDomMethod,
 } from "./page-session.ts";
-import { engineMemoryBreakdown, storageForContextId } from "./target.ts";
+import {
+  BROWSER_TARGET_ID,
+  engineMemoryBreakdown,
+  findSessionOwner,
+  storageForContextId,
+} from "./target.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { setCdpCookie } from "../cookies.ts";
 import { parseStorageState, storageStateOps } from "../state/storage-state.ts";
@@ -41,6 +46,35 @@ function firstPageTarget(ctx: DispatchCtx): TargetState | null {
     if (t.type === "page") return t;
   }
   return null;
+}
+
+/** The part of a CDP request that says which session sent it. */
+type SessionScope = { method: string; sessionId?: string };
+
+// Layout mode, partial raster, the renderer, the outbound filters and a browser context's storage
+// are the connection's, not a page's. Only its root session, or one attached to the browser
+// target, may change them: every other session shares the connection with sibling pages, and a
+// page-mode socket is one page.
+function isConnectionSession(ctx: DispatchCtx, req: SessionScope): boolean {
+  if (req.sessionId === undefined) return ctx.client.connectionMode !== "page";
+  const browser = ctx.browser.targets.get(BROWSER_TARGET_ID);
+  return browser?.sessions.has(req.sessionId) === true;
+}
+
+// Answering -32601 is how a command a session cannot reach is refused elsewhere (dispatch.ts).
+function requireConnectionSession(ctx: DispatchCtx, req: SessionScope): void {
+  if (!isConnectionSession(ctx, req)) throw new CdpMethodNotFound(req.method);
+}
+
+// The page a page-scoped session may name: the page target it is attached to, or the page a
+// page-mode socket is. A frame session, a sibling page's session and an unknown session have none.
+function sessionPageTarget(ctx: DispatchCtx, req: SessionScope): TargetState | null {
+  if (req.sessionId === undefined) {
+    return ctx.client.connectionMode === "page" ? firstPageTarget(ctx) : null;
+  }
+  const owner = findSessionOwner(ctx, req.sessionId);
+  if (!owner || owner.frame !== null || owner.target.type !== "page") return null;
+  return owner.target;
 }
 
 function splitMissingHashes(missing: Uint8Array): {
@@ -160,6 +194,7 @@ const kitesurfMethods = {
     const targetId = targetIdOf(req.params);
 
     if (targetId === null) {
+      requireConnectionSession(ctx, req);
       ctx.browser.layoutMode = mode;
       const updated: string[] = [];
       for (const t of ctx.browser.targets.values()) {
@@ -170,6 +205,11 @@ const kitesurfMethods = {
         updated.push(t.targetId);
       }
       return cdpResult(req, { mode, scope: "browser", targets: updated });
+    }
+
+    // A page-scoped session may only switch the layout of the page it is attached to.
+    if (!isConnectionSession(ctx, req) && sessionPageTarget(ctx, req)?.targetId !== targetId) {
+      throw new Error("targetId: not this session's page target");
     }
 
     const target = ctx.browser.targets.get(targetId);
@@ -235,12 +275,14 @@ const kitesurfMethods = {
   },
 
   "Kitesurf.setPartialRaster": (ctx, req) => {
+    requireConnectionSession(ctx, req);
     const enabled = req.params?.enabled !== false;
     ctx.browser.skipPartialRaster = !enabled;
     return cdpResult(req, { enabled });
   },
 
   "Kitesurf.disposeRenderer": (ctx, req) => {
+    requireConnectionSession(ctx, req);
     const m = ctx.browser.rendererManager;
     if (m) m.dispose("Kitesurf.disposeRenderer");
     return cdpResult(req, { disposed: !!m });
@@ -461,6 +503,7 @@ const kitesurfMethods = {
   // jar's Set-Cookie checks refuse is dropped. Open documents get the localStorage at once, with
   // no `storage` event; cookies reach the next request, and document.cookie the next document.
   "Kitesurf.setStorageState": async (ctx, req) => {
+    requireConnectionSession(ctx, req);
     const browserContextId: unknown = req.params?.browserContextId;
     if (browserContextId !== undefined && typeof browserContextId !== "string") {
       throw new Error("browserContextId: not a string");
@@ -483,6 +526,7 @@ const kitesurfMethods = {
   },
 
   "Kitesurf.setOutboundFilters": async (ctx, req) => {
+    requireConnectionSession(ctx, req);
     const { compileOutboundFilters, registerOutboundFilters } =
       await import("./outbound-filter-registry.ts");
     const params = req.params ?? {};
