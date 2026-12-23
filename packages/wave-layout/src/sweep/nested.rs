@@ -849,13 +849,13 @@ impl Items<'_, '_, '_> {
         place: bool,
     ) -> Answer {
         let child = self.children[i];
-        let reads = self.sweep.reads(child.id, space);
         let mut given = Given::new(child.id, space, inline, block);
         let flows = matches!(
             child.node.kind,
             BoxKind::Block | BoxKind::Flex | BoxKind::Grid
         );
-        if flows && !reads.outer {
+        let has_outer = given.pct_block.is_some() || given.fixed_block.is_some();
+        if flows && has_outer && !self.sweep.reads(child.id, space).outer {
             given.pct_block = None;
             given.fixed_block = None;
         }
@@ -875,7 +875,7 @@ impl Items<'_, '_, '_> {
                 return answer;
             }
         }
-        if let Some((answer, complete)) = self.natural(i, given, reads, basis, final_place) {
+        if let Some((answer, complete)) = self.natural(i, given, space, basis, final_place) {
             self.sweep.work.incomplete |= place && !complete;
             self.sweep.records.stats.reused += 1;
             return answer;
@@ -924,7 +924,7 @@ impl Items<'_, '_, '_> {
         &mut self,
         i: usize,
         given: Given,
-        reads: Reads,
+        space: &ConstraintSpace,
         basis: f32,
         final_place: bool,
     ) -> Option<(Answer, bool)> {
@@ -940,12 +940,15 @@ impl Items<'_, '_, '_> {
             return None;
         }
         let used = resolve(child.style, basis, None);
+        if f32::from_bits(block) + used.edges_y != live.answer.size.block {
+            return None;
+        }
         let keeps = match child.node.kind {
             BoxKind::Grid => keeps_natural_rows(child.style) && used.min_height <= 0.0,
-            BoxKind::Flex => !reads.own,
+            BoxKind::Flex => !self.sweep.reads(child.id, space).own,
             _ => false,
         };
-        if !keeps || f32::from_bits(block) + used.edges_y != live.answer.size.block {
+        if !keeps {
             return None;
         }
         live.given = given;
@@ -1084,7 +1087,7 @@ impl<'a> Sweep<'a, '_> {
                         reads_height: matches!(
                             child.node.kind,
                             BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid
-                        ) || self.reads(child.id, space).own,
+                        ) || self.context().reads_own_height(child.id, space),
                     };
                 }
                 Err(reason) => reason,
