@@ -54,12 +54,14 @@ interface WorkerEntry {
   connectionId: string;
   label: string;
   workerId: number;
+  origin: string;
   owner: WorkerOwner;
   lease: WorkerLease | null;
   cancelWait: (() => void) | null;
   handle: DedicatedWorkerHandle | null;
   started: boolean;
   pending: unknown[];
+  pendingBroadcasts: Array<{ name: string; origin: string; data: unknown }>;
   // How many of `pending` the connection-wide cap counted; only unleased messages do.
   countedPending: number;
   dead: boolean;
@@ -80,6 +82,50 @@ interface WorkerStart {
 }
 
 let nextDocumentSerial = 1;
+
+const MAX_PENDING_WORKER_BROADCASTS = 256;
+
+export interface BroadcastRelaySource {
+  browserContextId: string | undefined;
+  origin: string;
+  name: string;
+  data: unknown;
+  excludeStub?: PageScriptStub;
+  excludeWorkerKey?: string;
+}
+
+// Relays a BroadcastChannel post across all same-origin isolates (pages, child frames, and
+// dedicated workers) in the same browser context. Opaque origins never cross isolate boundaries.
+export function relayBroadcastChannel(ctx: DispatchCtx, source: BroadcastRelaySource): void {
+  if (ctx.browser.wsClosing) return;
+  const tupleOrigin = originOf(source.origin);
+  if (!tupleOrigin) return;
+  const payload = { name: source.name, origin: tupleOrigin, data: source.data };
+  for (const target of ctx.browser.targets?.values() ?? []) {
+    if (target.browserContextId !== source.browserContextId) continue;
+    if (
+      target.pageScript &&
+      target.pageScript !== source.excludeStub &&
+      originOf(target.pageScriptUrl ?? target.url) === tupleOrigin
+    ) {
+      void target.pageScript.deliverBroadcastMessage?.(payload).catch(() => {});
+    }
+    for (const frame of target.frames?.values() ?? []) {
+      if (frame.parentFrameId === null || frame.detached) continue;
+      if (!frame.pageScript || frame.pageScript === source.excludeStub) continue;
+      if (!(frame.pageScriptSandbox ?? frame.sandbox).sameOrigin) continue;
+      if (originOf(frame.pageScriptUrl ?? frame.url) !== tupleOrigin) continue;
+      void frame.pageScript.deliverBroadcastMessage?.(payload).catch(() => {});
+    }
+  }
+  ctx.browser.dedicatedWorkers?.deliverBroadcast(
+    source.browserContextId,
+    tupleOrigin,
+    source.name,
+    source.data,
+    source.excludeWorkerKey,
+  );
+}
 
 export function isWorkerUpstreamEvent(event: UpstreamEventName): boolean {
   return (
@@ -233,6 +279,28 @@ export class DedicatedWorkers {
     for (const entry of [...this.workers.values()]) this.retire(entry, reason);
   }
 
+  deliverBroadcast(
+    browserContextId: string | undefined,
+    origin: string,
+    name: string,
+    data: unknown,
+    excludeWorkerKey?: string,
+  ): void {
+    const payload = { name, origin, data };
+    for (const entry of this.workers.values()) {
+      if (entry.dead || entry.key === excludeWorkerKey) continue;
+      if (entry.owner.target.browserContextId !== browserContextId) continue;
+      if (entry.origin !== origin) continue;
+      if (!entry.started) {
+        if (entry.pendingBroadcasts.length < MAX_PENDING_WORKER_BROADCASTS) {
+          entry.pendingBroadcasts.push(payload);
+        }
+        continue;
+      }
+      void entry.handle?.deliverBroadcastMessage?.(payload).catch(() => {});
+    }
+  }
+
   private ownerAlive(ctx: DispatchCtx, owner: WorkerOwner): boolean {
     const targetId = owner.target.targetId;
     return (
@@ -285,12 +353,14 @@ export class DedicatedWorkers {
       connectionId: ctx.connectionId,
       label,
       workerId,
+      origin,
       owner,
       lease: null,
       cancelWait: null,
       handle: null,
       started: false,
       pending: [],
+      pendingBroadcasts: [],
       countedPending: 0,
       dead: false,
       wallTimer: null,
@@ -396,7 +466,7 @@ export class DedicatedWorkers {
           source,
           imports,
           sandboxOutbound: ctx.browser.sandboxOutbound,
-          onUpstream: (message) => this.fromWorker(entry, message),
+          onUpstream: (message) => this.fromWorker(ctx, entry, message),
         });
         const reply = await entry.handle.start({
           url,
@@ -426,6 +496,11 @@ export class DedicatedWorkers {
         this.totalPendingMessages -= entry.countedPending;
         entry.countedPending = 0;
         for (const data of pending) this.deliver(entry, data);
+        const pendingBroadcasts = entry.pendingBroadcasts;
+        entry.pendingBroadcasts = [];
+        for (const broadcast of pendingBroadcasts) {
+          void entry.handle?.deliverBroadcastMessage?.(broadcast).catch(() => {});
+        }
       } catch (err) {
         if (entry.dead) return;
         const detail = err instanceof Error ? err.message : String(err);
@@ -447,11 +522,19 @@ export class DedicatedWorkers {
     });
   }
 
-  private fromWorker(entry: WorkerEntry, message: WorkerUpstreamMessage): void {
+  private fromWorker(ctx: DispatchCtx, entry: WorkerEntry, message: WorkerUpstreamMessage): void {
     if (entry.dead) return;
     const workerId = entry.workerId;
     if (message.event === "worker.message") {
       this.toPage(entry, { workerId, type: "message", data: message.params.data });
+    } else if (message.event === "worker.broadcastChannelPost") {
+      relayBroadcastChannel(ctx, {
+        browserContextId: entry.owner.target.browserContextId,
+        origin: entry.origin,
+        name: String(message.params.name ?? ""),
+        data: message.params.data,
+        excludeWorkerKey: entry.key,
+      });
     } else if (message.event === "worker.error") {
       const params = message.params;
       this.toPage(entry, {
@@ -512,6 +595,7 @@ export class DedicatedWorkers {
     this.totalPendingMessages -= entry.countedPending;
     entry.countedPending = 0;
     entry.pending = [];
+    entry.pendingBroadcasts = [];
     entry.cancelWait?.();
     entry.cancelWait = null;
     if (entry.wallTimer) clearTimeout(entry.wallTimer);

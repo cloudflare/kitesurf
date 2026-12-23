@@ -29,6 +29,7 @@ import { state } from "@kitesurf/page-script/state";
 import { setTailToken, writeIsolateKillLine } from "@kitesurf/page-script/tail-channel";
 import { captureTrustedFetch } from "@kitesurf/page-script/trusted-fetch";
 import {
+  deliverBroadcastToScope,
   deliverToScope,
   errorInfo,
   ErrorEventClass,
@@ -165,6 +166,14 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
       async deliverMessage(data: unknown): Promise<void> {
         if (isClosing()) return;
         deliverToScope(data);
+      }
+      async deliverBroadcastMessage(params: {
+        name: string;
+        origin: string;
+        data: unknown;
+      }): Promise<void> {
+        if (isClosing()) return;
+        deliverBroadcastToScope(params.name, params.origin, params.data);
       }
       async close(): Promise<void> {
         closeSession();

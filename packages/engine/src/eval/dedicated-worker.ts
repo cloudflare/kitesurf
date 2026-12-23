@@ -36,6 +36,7 @@ export type WorkerUpstreamHandler = (message: WorkerUpstreamMessage) => void;
 
 const UPSTREAM_EVENTS: ReadonlySet<string> = new Set<WorkerUpstreamEventName>([
   "worker.message",
+  "worker.broadcastChannelPost",
   "worker.error",
   "worker.closed",
 ]);
@@ -69,6 +70,7 @@ export interface SpawnDedicatedWorkerOptions {
 export interface DedicatedWorkerHandle {
   start(params: WorkerStartParams): Promise<WorkerStartReply>;
   deliverMessage(data: unknown): Promise<void>;
+  deliverBroadcastMessage?(params: { name: string; origin: string; data: unknown }): Promise<void>;
   // `gone` says the platform already ended the isolate, so it is not killed: a kill would start a
   // fresh isolate only to abort it.
   terminate(reason: string, opts?: { gone?: boolean }): Promise<void>;
@@ -249,6 +251,13 @@ export function spawnDedicatedWorker(
     async deliverMessage(data) {
       const session = await sessionReady;
       await session.deliverMessage(data).catch((err: unknown) => {
+        noteFailure(err);
+        throw err;
+      });
+    },
+    async deliverBroadcastMessage(params) {
+      const session = await sessionReady;
+      await session.deliverBroadcastMessage?.(params).catch((err: unknown) => {
         noteFailure(err);
         throw err;
       });

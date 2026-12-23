@@ -273,6 +273,12 @@ export interface DeliverMessageParams {
   targetFrameId?: string;
 }
 
+export interface BroadcastMessageParams {
+  name: string;
+  origin: string;
+  data: unknown;
+}
+
 export interface ModifierKeys {
   altKey?: boolean;
   ctrlKey?: boolean;
@@ -352,6 +358,7 @@ export interface PageScriptSession {
   /** Clears a previously displayed child bitmap, e.g. when its next document is refused. */
   clearFrameBitmap(params: ClearFrameBitmapParams): Promise<OkReply>;
   deliverMessage(params: DeliverMessageParams): Promise<{ ok: boolean; error?: string }>;
+  deliverBroadcastMessage(params: BroadcastMessageParams): Promise<OkReply>;
   deliverWorkerEvent(params: WorkerEventParams): Promise<OkReply>;
   evaluate(expression: string, opts: EvalOptions): Promise<EvalResult>;
   callFunctionOn(
@@ -396,6 +403,7 @@ export interface PageScriptWireParams {
   setFrameBitmap: FrameBitmapParams;
   clearFrameBitmap: ClearFrameBitmapParams;
   deliverMessage: DeliverMessageParams;
+  deliverBroadcastMessage: BroadcastMessageParams;
   deliverWorkerEvent: WorkerEventParams;
   evaluate: { expression: string; opts?: EvalOptions };
   callFunctionOn: {
@@ -502,6 +510,7 @@ export interface UpstreamEvents {
     // committed URL; page script never supplies it.
     sourceOrigin?: string;
   };
+  "kitesurf.broadcastChannelPost": { name: string; data: unknown };
   "kitesurf.workerCreate": {
     workerId: number;
     url: string;

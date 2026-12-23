@@ -12,6 +12,7 @@ import { resolveInitialLayoutAtDcl } from "./initial-layout.ts";
 import { createFrameBitmapDeliveryGate } from "./frame-bitmap-gate.ts";
 import type {
   ArgSpec,
+  BroadcastMessageParams,
   CallFunctionOnOptions,
   ClearFrameBitmapParams,
   CompileScriptReply,
@@ -411,7 +412,7 @@ import {
   timersScheduledCount,
   yieldToDuePageTasks,
 } from "./page-tasks.ts";
-import { installGlobals } from "./globals.ts";
+import { deliverBroadcastMessage, installGlobals } from "./globals.ts";
 import {
   createFramePerformance,
   markDocumentPerformanceTiming,
@@ -5651,6 +5652,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  async deliverBroadcastMessage(params: BroadcastMessageParams): Promise<OkReply> {
+    runPageTaskOrQueue(() => deliverBroadcastMessage(params));
+    return { ok: true };
   }
 
   async deliverWorkerEvent(params: WorkerEventParams): Promise<OkReply> {

@@ -164,7 +164,7 @@ import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/re
 import { PageRendererManager, withTimeout } from "../eval/page-renderer.ts";
 import { headersToRecord, type NetworkEventTracker } from "./network-events.ts";
 import { effectiveExtraHeaders } from "./network.ts";
-import { isWorkerUpstreamEvent } from "./dedicated-workers.ts";
+import { isWorkerUpstreamEvent, relayBroadcastChannel } from "./dedicated-workers.ts";
 import { isRecord } from "../guards.ts";
 import { classifyRequest } from "../request-blocker.ts";
 import { emitMutations, viewportNavigateOptions } from "./dom.ts";
@@ -4326,6 +4326,14 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
       return (event, params) => {
         if (event === "kitesurf.postMessage") {
           routeChildFramePostMessage(target, f, params, url, sealedSandbox);
+        } else if (event === "kitesurf.broadcastChannelPost") {
+          relayBroadcastChannel(ctx, {
+            browserContextId: target.browserContextId,
+            origin: sealedSandbox.sameOrigin ? pageScriptOriginOf(url) : "",
+            name: String(params.name ?? ""),
+            data: params.data,
+            excludeStub: stub,
+          });
         } else if (isWorkerUpstreamEvent(event)) {
           ctx.browser.dedicatedWorkers.handle(ctx, workerOwner, event, params);
         }
@@ -4942,6 +4950,16 @@ export function installUpstreamEventHandler(
         screencast.paintDirty = true;
         screencast.wake?.();
       }
+      return;
+    }
+    if (event === "kitesurf.broadcastChannelPost") {
+      relayBroadcastChannel(ctx, {
+        browserContextId: target.browserContextId,
+        origin: pageScriptOriginOf(url),
+        name: String(params.name ?? ""),
+        data: params.data,
+        excludeStub: stub,
+      });
       return;
     }
     if (isWorkerUpstreamEvent(event)) {

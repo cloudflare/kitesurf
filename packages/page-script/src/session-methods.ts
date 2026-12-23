@@ -52,6 +52,7 @@ export const PAGE_SCRIPT_METHODS: PageScriptArgBuilders = {
   setFrameBitmap: (params): MethodArguments<"setFrameBitmap"> => [params],
   clearFrameBitmap: (params): MethodArguments<"clearFrameBitmap"> => [params],
   deliverMessage: (params): MethodArguments<"deliverMessage"> => [params],
+  deliverBroadcastMessage: (params): MethodArguments<"deliverBroadcastMessage"> => [params],
   deliverWorkerEvent: (params): MethodArguments<"deliverWorkerEvent"> => [params],
   evaluate: (params): MethodArguments<"evaluate"> => [params.expression, params.opts ?? {}],
   callFunctionOn: (params): MethodArguments<"callFunctionOn"> => [

@@ -482,6 +482,12 @@ export class PageScriptRpcSession implements PageScriptStub {
     return this.call("deliverMessage", params, 10_000);
   }
 
+  deliverBroadcastMessage(
+    params: Parameters<PageScriptStub["deliverBroadcastMessage"]>[0],
+  ): ReturnType<PageScriptStub["deliverBroadcastMessage"]> {
+    return this.call("deliverBroadcastMessage", params, 10_000);
+  }
+
   deliverWorkerEvent(
     params: Parameters<PageScriptStub["deliverWorkerEvent"]>[0],
   ): ReturnType<PageScriptStub["deliverWorkerEvent"]> {

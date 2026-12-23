@@ -57,6 +57,7 @@ export interface WorkerStartReply {
 
 export interface WorkerUpstreamEvents {
   "worker.message": { data: unknown };
+  "worker.broadcastChannelPost": { name: string; data: unknown };
   "worker.error": WorkerErrorInfo;
   "worker.closed": Record<never, never>;
 }
@@ -76,6 +77,7 @@ export interface OpenWorkerSessionInit {
 export interface RetainedWorkerSession {
   start(params: WorkerStartParams): Promise<WorkerStartReply>;
   deliverMessage(data: unknown): Promise<void>;
+  deliverBroadcastMessage?(params: { name: string; origin: string; data: unknown }): Promise<void>;
   close(): Promise<void>;
 }
 

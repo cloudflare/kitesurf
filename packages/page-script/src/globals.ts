@@ -48,7 +48,7 @@ import { newHeaders } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
 import { storageBuckets } from "./storage-buckets.ts";
 import { StorageInterface } from "./web-storage.ts";
-import { getInternalState } from "./internal-state.js";
+import { getInternalState, sendUpstreamEvent } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
@@ -1617,22 +1617,33 @@ export function installGlobals(
             const MessageEventConstructor: any = ksEventCtors.MessageEvent;
             if (typeof MessageEventConstructor !== "function") return;
             let event: any;
+            let clonedData: unknown;
             try {
+              clonedData = cloneForBroadcast(data);
               const createTrusted = MessageEventConstructor.__ksCreateTrusted;
               event =
                 typeof createTrusted === "function"
                   ? createTrusted("message", {
-                      data: cloneForBroadcast(data),
+                      data: clonedData,
                       origin,
                       ports: [],
                     })
                   : new MessageEventConstructor("message", {
-                      data: cloneForBroadcast(data),
+                      data: clonedData,
                       origin,
                       ports: [],
                     });
             } catch {
               return;
+            }
+            if (clonedData === undefined) {
+              try {
+                Object.defineProperty(event, "data", {
+                  value: undefined,
+                  configurable: true,
+                  enumerable: true,
+                });
+              } catch {}
             }
             try {
               Object.defineProperty(event, "ports", {
@@ -1659,13 +1670,20 @@ export function installGlobals(
             const cloned = cloneForBroadcast(message);
             if (ownerIframe && ownerIframe.isConnected === false) return;
             const peers = livePeers(this._registryKey);
-            if (!peers) return;
-            for (const peerRef of [...peers]) {
-              const peer = peerRef.deref();
-              if (!peer || peer === this) continue;
-              queuePortTask(() => {
-                if (peer._closed) return;
-                peer._receive(this._origin, cloned);
+            if (peers) {
+              for (const peerRef of [...peers]) {
+                const peer = peerRef.deref();
+                if (!peer || peer === this) continue;
+                queuePortTask(() => {
+                  if (peer._closed) return;
+                  peer._receive(this._origin, cloned);
+                });
+              }
+            }
+            if (this._origin !== "null" && this._origin !== "") {
+              sendUpstreamEvent({
+                event: "kitesurf.broadcastChannelPost",
+                params: { name: this._name, data: cloned },
               });
             }
           }
@@ -1680,6 +1698,19 @@ export function installGlobals(
             if (peers.size === 0) peersByOriginAndName.delete(this._registryKey);
           }
         }
+        deliverBroadcastMessageImpl = ({ name, origin, data }) => {
+          if (!origin || origin === "null") return;
+          const peers = livePeers(`${origin}\u0000${name}`);
+          if (!peers) return;
+          for (const peerRef of [...peers]) {
+            const peer = peerRef.deref();
+            if (!peer || peer._closed) continue;
+            queuePortTask(() => {
+              if (peer._closed) return;
+              peer._receive(origin, data);
+            });
+          }
+        };
         makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
         try {
           ksGlobal.BroadcastChannel = BroadcastChannel;
@@ -5935,4 +5966,16 @@ function installBlobMimeTypeSerialization(): void {
 
   wrapConstructor("Blob", 1);
   wrapConstructor("File", 2);
+}
+
+let deliverBroadcastMessageImpl:
+  | ((params: { name: string; origin: string; data: unknown }) => void)
+  | null = null;
+
+export function deliverBroadcastMessage(params: {
+  name: string;
+  origin: string;
+  data: unknown;
+}): void {
+  deliverBroadcastMessageImpl?.(params);
 }

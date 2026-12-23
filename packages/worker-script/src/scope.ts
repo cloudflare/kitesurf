@@ -53,11 +53,13 @@ const NativeURL = URL;
 let hooks: ScopeHooks = { send: () => {} };
 let closing = false;
 let nameValue = "";
+let workerOrigin = "null";
 let topLevelDone = false;
 let idleCheckScheduled = false;
 let activeFetches = 0;
 let activeStreams = 0;
 const activeTimers = new Set<unknown>();
+const activeBroadcastChannels = new Set<object>();
 
 function hasMessageListener(): boolean {
   if (handlers.get("message")) return true;
@@ -66,7 +68,7 @@ function hasMessageListener(): boolean {
 }
 
 // Reclaim a finished worker that has no message listener, pending timers,
-// in-flight fetches/body reads, or open EventSource/WebSocket streams.
+// in-flight fetches/body reads, open EventSource/WebSocket streams, or active BroadcastChannels.
 // https://html.spec.whatwg.org/multipage/workers.html#the-worker's-lifetime
 function scheduleIdleCloseCheck(): void {
   if (
@@ -76,7 +78,8 @@ function scheduleIdleCloseCheck(): void {
     hasMessageListener() ||
     activeTimers.size > 0 ||
     activeFetches > 0 ||
-    activeStreams > 0
+    activeStreams > 0 ||
+    activeBroadcastChannels.size > 0
   ) {
     return;
   }
@@ -89,7 +92,8 @@ function scheduleIdleCloseCheck(): void {
       !hasMessageListener() &&
       activeTimers.size === 0 &&
       activeFetches === 0 &&
-      activeStreams === 0
+      activeStreams === 0 &&
+      activeBroadcastChannels.size === 0
     ) {
       workerClose();
     }
@@ -452,6 +456,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   scriptUrl = params.url;
   importBase = params.importBase;
   nameValue = params.name;
+  workerOrigin = params.origin || "null";
   defineValue("self", scope);
   defineValue("name", nameValue);
   defineValue("postMessage", workerPostMessage);
@@ -491,6 +496,7 @@ export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]
   }
   defineValue("ErrorEvent", ErrorEventClass);
   defineValue("MessageEvent", MessageEventClass);
+  defineValue("BroadcastChannel", WorkerBroadcastChannel);
   // workerd has no ImageData. MapLibre's worker serializer tests
   // `x instanceof ImageData` without a typeof guard, so every reply failed.
   if (!("ImageData" in scope)) defineValue("ImageData", ImageDataClass);
@@ -818,6 +824,221 @@ function installUncaughtReporting(): void {
     });
   } catch (error) {
     console.debug("[kitesurf-worker] could not listen for unhandledrejection:", error);
+  }
+}
+
+interface BroadcastListenerEntry {
+  type: string;
+  src: unknown;
+  fn: Listener;
+  once: boolean;
+  handler: boolean;
+}
+
+const broadcastChannelsByName = new Map<string, Set<WorkerBroadcastChannel>>();
+
+class WorkerBroadcastChannel extends EventTarget {
+  private readonly _name: string;
+  private _closed = false;
+  private _listeners: BroadcastListenerEntry[] = [];
+  private _onmessage: Listener | null = null;
+  private _onmessageerror: Listener | null = null;
+
+  constructor(name?: unknown) {
+    super();
+    if (arguments.length === 0) {
+      throw new TypeError(
+        "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
+      );
+    }
+    this._name = String(name);
+    let peers = broadcastChannelsByName.get(this._name);
+    if (!peers) {
+      peers = new Set();
+      broadcastChannelsByName.set(this._name, peers);
+    }
+    peers.add(this);
+  }
+
+  get name(): string {
+    return this._name;
+  }
+
+  get onmessage(): Listener | null {
+    return this._onmessage;
+  }
+
+  set onmessage(handler: unknown) {
+    const next = isListener(handler) ? handler : null;
+    this._onmessage = this._setHandler("message", this._onmessage, next);
+  }
+
+  get onmessageerror(): Listener | null {
+    return this._onmessageerror;
+  }
+
+  set onmessageerror(handler: unknown) {
+    const next = isListener(handler) ? handler : null;
+    this._onmessageerror = this._setHandler("messageerror", this._onmessageerror, next);
+  }
+
+  private _hasActiveListener(): boolean {
+    if (this._onmessage || this._onmessageerror) return true;
+    return this._listeners.some((entry) => entry.type === "message" || entry.type === "messageerror");
+  }
+
+  private _syncActive(): void {
+    if (!this._closed && this._hasActiveListener()) {
+      activeBroadcastChannels.add(this);
+    } else if (activeBroadcastChannels.delete(this)) {
+      scheduleIdleCloseCheck();
+    }
+  }
+
+  private _setHandler(
+    type: "message" | "messageerror",
+    current: Listener | null,
+    next: Listener | null,
+  ): Listener | null {
+    const index = this._listeners.findIndex((entry) => entry.handler && entry.type === type);
+    if (next === null) {
+      if (index >= 0) this._listeners.splice(index, 1);
+    } else if (current !== null && index >= 0) {
+      const existing = this._listeners[index];
+      if (existing) {
+        existing.fn = next;
+        existing.src = next;
+      }
+    } else {
+      this._listeners.push({ type, src: next, fn: next, once: false, handler: true });
+    }
+    this._syncActive();
+    return next;
+  }
+
+  addEventListener(type: string, listener: unknown, options?: unknown): void {
+    let fn: Listener | null = null;
+    if (isListener(listener)) {
+      fn = listener;
+    } else if (hasHandleEvent(listener)) {
+      fn = function (event: unknown) {
+        return listener.handleEvent(event);
+      };
+    }
+    if (!fn) return;
+    const opts: { once?: unknown; signal?: unknown } =
+      options && typeof options === "object" ? (options as { once?: unknown; signal?: unknown }) : {};
+    const signal = opts.signal instanceof AbortSignal ? opts.signal : undefined;
+    if (signal?.aborted) return;
+    const key = String(type);
+    if (this._listeners.some((entry) => !entry.handler && entry.type === key && entry.src === listener)) {
+      return;
+    }
+    this._listeners.push({ type: key, src: listener, fn, once: !!opts.once, handler: false });
+    this._syncActive();
+    signal?.addEventListener?.("abort", () => this.removeEventListener(key, listener), { once: true });
+  }
+
+  removeEventListener(type: string, listener: unknown): void {
+    const key = String(type);
+    const index = this._listeners.findIndex(
+      (entry) => !entry.handler && entry.type === key && entry.src === listener,
+    );
+    if (index >= 0) {
+      this._listeners.splice(index, 1);
+      this._syncActive();
+    }
+  }
+
+  dispatchEvent(event: Event): boolean {
+    markWorkerEventTrusted(event, false);
+    return this._dispatch(event);
+  }
+
+  private _dispatch(event: Event): boolean {
+    for (const prop of ["target", "currentTarget", "srcElement"] as const) {
+      try {
+        Object.defineProperty(event, prop, {
+          value: this,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch {}
+    }
+    const type = event.type;
+    for (const entry of this._listeners.slice()) {
+      if (entry.type !== type) continue;
+      if (entry.once) this.removeEventListener(type, entry.src);
+      try {
+        entry.fn.call(this, event);
+      } catch (error) {
+        reportException(error);
+      }
+    }
+    return !event.defaultPrevented;
+  }
+
+  _receive(origin: string, data: unknown): void {
+    if (closing || this._closed) return;
+    const cloned = structuredClone(data);
+    const event = new MessageEventClass("message", { data: cloned, origin });
+    markWorkerEventTrusted(event, true);
+    this._dispatch(event);
+  }
+
+  postMessage(message?: unknown): void {
+    if (arguments.length === 0) {
+      throw new TypeError(
+        "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
+      );
+    }
+    if (this._closed) {
+      throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
+    }
+    const cloned = structuredClone(message);
+    const peers = broadcastChannelsByName.get(this._name);
+    if (peers) {
+      for (const peer of [...peers]) {
+        if (peer === this) continue;
+        nativeSetTimeout(() => {
+          if (!closing && !peer._closed) peer._receive(workerOrigin, cloned);
+        }, 0);
+      }
+    }
+    if (workerOrigin !== "null" && workerOrigin !== "") {
+      hooks.send({
+        event: "worker.broadcastChannelPost",
+        params: { name: this._name, data: cloned },
+      });
+    }
+  }
+
+  close(): void {
+    if (this._closed) return;
+    this._closed = true;
+    const peers = broadcastChannelsByName.get(this._name);
+    if (peers) {
+      peers.delete(this);
+      if (peers.size === 0) broadcastChannelsByName.delete(this._name);
+    }
+    this._syncActive();
+  }
+}
+
+Object.defineProperty(WorkerBroadcastChannel, "name", { value: "BroadcastChannel" });
+Object.defineProperty(WorkerBroadcastChannel.prototype, Symbol.toStringTag, {
+  value: "BroadcastChannel",
+  configurable: true,
+});
+
+export function deliverBroadcastToScope(name: string, origin: string, data: unknown): void {
+  if (closing) return;
+  const peers = broadcastChannelsByName.get(name);
+  if (!peers) return;
+  for (const peer of [...peers]) {
+    nativeSetTimeout(() => {
+      if (!closing && !peer._closed) peer._receive(origin, data);
+    }, 0);
   }
 }
 
