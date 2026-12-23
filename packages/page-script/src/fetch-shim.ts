@@ -2731,6 +2731,19 @@ async function verifyResponseIntegrity(response: Response, integrity: string): P
   return rebuildResponseWithBody(response, bytes);
 }
 
+// Resolves the effective AbortSignal for fetch(input, init): an explicit init.signal (including
+// null) overrides any signal carried by an input Request.
+function resolveActiveSignal(
+  init: unknown,
+  inputRequest: PageRequest | null,
+): AbortSignal | null | undefined {
+  const initSignal = isObjectLike(init)
+    ? (Reflect.get(init, "signal") as AbortSignal | null | undefined)
+    : undefined;
+  if (initSignal !== undefined) return initSignal;
+  return inputRequest?.signal;
+}
+
 export function installFetchShim(): void {
   installHeadersShim();
   // Page script may replace the Request global; fetch must still recognise a request built with
@@ -2775,8 +2788,7 @@ export function installFetchShim(): void {
     // A data: or blob: request never reaches the network; an already-aborted signal rejects it
     // before any body is built.
     if (DATA_URL_PATTERN.test(resolvedUrl) || BLOB_URL_PATTERN.test(resolvedUrl)) {
-      const earlySignal =
-        (init && isObjectLike(init) ? init.signal : undefined) ?? inputRequest?.signal ?? undefined;
+      const earlySignal = resolveActiveSignal(init, inputRequest);
       if (earlySignal?.aborted) throw abortReason(earlySignal);
     }
     if (DATA_URL_PATTERN.test(resolvedUrl)) {
@@ -2883,16 +2895,18 @@ export function installFetchShim(): void {
     });
     mergedInit.redirect = "manual";
     if (inputRequest && inputRequest.body && mergedInit.body == null) {
+      const replaySignal =
+        mergedInit.signal !== undefined ? mergedInit.signal : inputRequest.signal;
       const snap = await snapshotRequestBody(
         inputRequest.body as ReadableStream<Uint8Array>,
         MAX_REPLAYABLE_BODY_BYTES,
-        mergedInit.signal ?? inputRequest.signal ?? undefined,
+        replaySignal ?? undefined,
       );
       const replayable = snap.replayable !== null;
       mergedInit.body = snap.body;
       if (!replayable) mergedInit.duplex = "half";
       mergedInit.method = mergedInit.method ?? inputRequest.method;
-      mergedInit.signal = mergedInit.signal ?? inputRequest.signal;
+      mergedInit.signal = replaySignal;
       resolved = inputRequest.url;
     } else if (isStreamBody(mergedInit.body)) {
       const snap = await snapshotRequestBody(
@@ -3034,11 +3048,11 @@ export function installFetchShim(): void {
       return await kitesurfFetchImpl(input, init);
     } catch (error) {
       if (error instanceof TypeError) throw error;
-      const aborted =
-        (init as KsRequestInit | undefined)?.signal?.aborted === true ||
-        (typeof EngineRequest === "function" &&
-          input instanceof EngineRequest &&
-          input.signal?.aborted === true);
+      const inputReq =
+        typeof EngineRequest === "function" && input instanceof EngineRequest
+          ? (input as PageRequest)
+          : null;
+      const aborted = resolveActiveSignal(init, inputReq)?.aborted === true;
       if (aborted || (error as any)?.name === "AbortError") throw error;
       if (isDisallowedError(error)) throw error;
       try {

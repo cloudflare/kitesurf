@@ -245,7 +245,8 @@ export function routeViaSession(native: typeof globalThis.fetch): typeof globalT
     ) {
       return native(input, init);
     }
-    const signal = init?.signal ?? requestSignal(request);
+    const signal =
+      init !== undefined && init.signal !== undefined ? init.signal : requestSignal(request);
     if (signal?.aborted) throw abortError(signal);
     const headers = newHeaders(requestHeaders(request));
     applyCacheMode(headers, requestCache(request));
