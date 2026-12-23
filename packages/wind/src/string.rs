@@ -19,6 +19,7 @@ mod ascii;
 mod build;
 mod key;
 mod literal;
+mod short_cache;
 mod text;
 mod view;
 pub(crate) use view::TextView;
@@ -140,6 +141,7 @@ pub struct StringArena {
     /// The string of each literal by the hash of its text. It keeps no string alive, so an id
     /// can be that of another string by now, and its text has to be compared.
     literals: FxHashMap<u32, StringId>,
+    short_cache: short_cache::ShortCacheSlot,
     /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
     /// programs create nothing else.
     pub(crate) call_limit: usize,
@@ -826,6 +828,7 @@ impl StringArena {
     pub(crate) fn free_dynamic(&mut self, id: StringId) {
         if let Some(raw) = Self::raw(id) {
             self.dynamic.free_raw(raw);
+            self.prune_short_cache();
             self.view = view::ViewCache::default();
         }
     }
@@ -856,6 +859,9 @@ impl StringArena {
 
     pub(crate) fn sweep(&mut self, full: bool) -> usize {
         let freed = self.dynamic.sweep(full, drop);
+        if freed > 0 {
+            self.prune_short_cache();
+        }
         if full {
             self.forget_freed_literals();
         }
