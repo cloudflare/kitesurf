@@ -16,6 +16,13 @@ export type MutationHint =
   | "style"
   | { attribute: string; node?: number };
 
+// Registered by element/inline-style.ts so attribute writes drop cached reads without a cycle.
+let inlineStyleInvalidator: ((nodeId: number) => void) | null = null;
+
+export function registerInlineStyleInvalidator(fn: (nodeId: number) => void): void {
+  inlineStyleInvalidator = fn;
+}
+
 /** Advances mutation sequences, invalidates caches, and runs post-mutation hooks. */
 export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): void {
   const cs = getInternalState();
@@ -38,6 +45,19 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   }
   if (typeof hint !== "object" && hint !== "data" && hint !== "paint" && hint !== "style") {
     cs.childSeq = (cs.childSeq | 0) + 1;
+  }
+  if (typeof hint === "object") {
+    if (hint.attribute === "style") {
+      inlineStyleInvalidator?.(typeof hint.node === "number" ? hint.node : -1);
+    }
+  } else if (
+    hint !== "text" &&
+    hint !== "data" &&
+    hint !== "paint" &&
+    hint !== "style" &&
+    !attrsUnchanged
+  ) {
+    inlineStyleInvalidator?.(-1);
   }
   cs.lastMutationAt = Date.now();
   for (const h of postMutationHooks) {

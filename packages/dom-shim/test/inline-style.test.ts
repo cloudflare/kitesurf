@@ -83,7 +83,6 @@ const steps: Array<[name: string, call: string, step: (style: Style, frame: numb
     (style, i) => style.setProperty("--x", String(i)),
   ],
   ["cssText", "setInlineStyleText", (style, i) => (style.cssText = `left: ${i}px; top: 1px`)],
-  ["nothing but a read", "inlineStyleValue", (style) => void style.width],
 ];
 
 it.each(steps)("%s costs one call per element and frame", (_, call, step) => {
@@ -99,6 +98,89 @@ it.each(steps)("%s costs one call per element and frame", (_, call, step) => {
     expect(calls.length).toBe(count * FRAMES);
     expect(new Set(calls)).toEqual(new Set([call]));
   }
+});
+
+it("repeated reads are cached without more wasm calls", () => {
+  const styles = Array.from({ length: 200 }, () => styleOf(make("color: red; width: 1px")));
+  const probe = styleOf(make());
+  void ("width" in probe);
+  void ("height" in probe);
+  calls = [];
+  for (let frame = 1; frame <= FRAMES; frame++) {
+    for (const style of styles) {
+      expect(style.width).toBe("1px");
+      expect(style.height).toBe("");
+      expect(style.getPropertyValue("color")).toBe("red");
+    }
+  }
+  expect(calls.length).toBe(200 * 3);
+  expect(new Set(calls)).toEqual(new Set(["inlineStyleValue"]));
+});
+
+it("descriptor lookups query the property and reuse the read cache", () => {
+  const style = styleOf(make("color: red; width: 1px; top: 2px; left: 3px; --x: 4"));
+  void ("width" in style);
+  void ("height" in style);
+  void ("--x" in style);
+  write(style, "mark", 7);
+  calls = [];
+  const declared = { value: "1px", writable: true, enumerable: true, configurable: true };
+  expect(Object.getOwnPropertyDescriptor(style, "width")).toEqual(declared);
+  expect(Object.getOwnPropertyDescriptor(style, "width")).toEqual(declared);
+  expect(calls).toEqual(["inlineStyleValue"]);
+  expect(Object.getOwnPropertyDescriptor(style, "height")).toBeUndefined();
+  expect(Object.getOwnPropertyDescriptor(style, "height")).toBeUndefined();
+  expect(calls).toEqual(["inlineStyleValue", "inlineStyleValue"]);
+  const custom = { value: "4", writable: true, enumerable: true, configurable: true };
+  expect(Object.getOwnPropertyDescriptor(style, "--x")).toEqual(custom);
+  expect(Object.getOwnPropertyDescriptor(style, "--x")).toEqual(custom);
+  expect(calls).toEqual(["inlineStyleValue", "inlineStyleValue", "inlineStyleValue"]);
+  expect(Object.getOwnPropertyDescriptor(style, "length")).toBeUndefined();
+  expect(Object.getOwnPropertyDescriptor(style, "mark")?.value).toBe(7);
+  expect(calls.length).toBe(3);
+});
+
+it("style mutations invalidate only the element they change", () => {
+  const a = make("width: 1px; color: red");
+  const b = make("width: 2px");
+  expect(styleOf(a).width).toBe("1px");
+  expect(styleOf(b).width).toBe("2px");
+  a.setAttribute("class", "hot");
+  styleOf(b).width = "9px";
+  calls = [];
+  expect(styleOf(a).width).toBe("1px");
+  expect(calls).toEqual([]);
+  expect(styleOf(b).width).toBe("9px");
+  expect(calls).toEqual(["inlineStyleValue"]);
+  const style = styleOf(a);
+  style.width = "3px";
+  expect(style.width).toBe("3px");
+  style.setProperty("width", "4px");
+  expect(style.width).toBe("4px");
+  style.removeProperty("width");
+  expect(style.width).toBe("");
+  style.cssText = "width: 5px";
+  expect(style.width).toBe("5px");
+  a.setAttribute("style", "width: 6px");
+  expect(style.width).toBe("6px");
+  a.removeAttribute("style");
+  expect(style.width).toBe("");
+  a.setAttributeNS(null, "style", "width: 7px");
+  expect(style.width).toBe("7px");
+  a.removeAttributeNS(null, "style");
+  expect(style.width).toBe("");
+  a.setAttribute("style", "width: 8px");
+  const attr = a.getAttributeNode("style");
+  if (attr === null) throw new Error("missing style attribute");
+  attr.value = "width: 9px";
+  expect(style.width).toBe("9px");
+  const clone = a.cloneNode(true) as Element;
+  expect(styleOf(clone).width).toBe("9px");
+  styleOf(clone).width = "10px";
+  expect(style.width).toBe("9px");
+  expect(styleOf(clone).width).toBe("10px");
+  a.innerHTML = "<span style='width: 11px'></span>";
+  expect(style.width).toBe("9px");
 });
 
 it("an element that gave out its style asks the core for nothing until it is used", () => {
