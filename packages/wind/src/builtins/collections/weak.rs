@@ -45,7 +45,7 @@ pub(super) const MAP_ENTRIES: u32 = 0x4b53_6303;
 pub(super) const SET_VALUES: u32 = 0x4b53_6304;
 pub(super) const SET_ENTRIES: u32 = 0x4b53_6305;
 
-fn bool_value(flag: bool) -> Value {
+pub(super) fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
 }
 
@@ -263,6 +263,67 @@ pub(crate) fn for_each_iterable(
     for_each_iterator(vm, host, iterator, &mut f)
 }
 
+/// Builds a collection from the iterable in args[0] through the target's adder method.
+pub(super) fn construct_collection(
+    vm: &mut Vm,
+    host: Host<'_>,
+    names: (&str, &str),
+    this: Value,
+    args: &[Value],
+    alloc: impl FnOnce(&mut Vm, ObjectId) -> Value,
+    mut step: impl FnMut(&mut Vm, Host<'_>, Value, Value, Value) -> R<()>,
+) -> R<Value> {
+    let (name, adder_name) = names;
+    require_new(vm, this, name)?;
+    let proto = ctor_proto(vm, host, this, name)?;
+    let base = vm.enter_roots();
+    let target = alloc(vm, proto);
+    vm.root_temp(target);
+    let outcome = (|| -> R<()> {
+        let iterable = arg(args, 0);
+        if iterable.is_undefined() || iterable.is_null() {
+            return Ok(());
+        }
+        let adder_atom = vm.atoms.intern(adder_name);
+        let adder = get_property(vm, host, target, adder_atom)?;
+        if !is_callable_value(vm, adder) {
+            let message = format!("{name} {adder_name} method is not callable");
+            return Err(err(ErrorKind::TypeError, &message));
+        }
+        for_each_iterable(vm, host, iterable, |vm, host, item| {
+            step(vm, host, target, adder, item)
+        })
+    })();
+    vm.exit_roots(base);
+    outcome.map(|()| target)
+}
+
+/// Reads the [key, value] pair of one entry object with both parts rooted.
+pub(super) fn for_each_entry(
+    vm: &mut Vm,
+    host: Host<'_>,
+    entry: Value,
+    f: impl FnOnce(&mut Vm, Host<'_>, Value, Value) -> R<()>,
+) -> R<()> {
+    if entry.as_object().is_none() {
+        let message = format!(
+            "Iterator value {} is not an entry object",
+            crate::builtins::describe::value_text(vm, entry)
+        );
+        return Err(err(ErrorKind::TypeError, &message));
+    }
+    let inner = vm.enter_roots();
+    let step = (|| -> R<()> {
+        let key = get_element(vm, host, entry, Value::from_i32(0))?;
+        vm.root_temp(key);
+        let value = get_element(vm, host, entry, Value::from_i32(1))?;
+        vm.root_temp(value);
+        f(vm, host, key, value)
+    })();
+    vm.exit_roots(inner);
+    step
+}
+
 fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     if value.as_object().is_some() {
         return true;
@@ -307,53 +368,20 @@ fn alloc_weak_set(vm: &mut Vm, proto: ObjectId) -> Value {
 }
 
 fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    require_new(vm, this, "WeakMap")?;
-    let proto = ctor_proto(vm, host, this, "WeakMap")?;
-    let base = vm.enter_roots();
-    let map = alloc_weak_map(vm, proto);
-    vm.root_temp(map);
-    let outcome = (|| -> R<()> {
-        let iterable = arg(args, 0);
-        if iterable.is_undefined() || iterable.is_null() {
-            return Ok(());
-        }
-        let adder_atom = Atom::SET;
-        let adder = get_property(vm, host, map, adder_atom)?;
-        if !is_callable_value(vm, adder) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "WeakMap set method is not callable",
-            ));
-        }
-        for_each_iterable(vm, host, iterable, |vm, host, entry| {
-            if entry.as_object().is_none() {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    &format!(
-                        "Iterator value {} is not an entry object",
-                        crate::builtins::describe::value_text(vm, entry)
-                    ),
-                ));
-            }
-            let inner = vm.enter_roots();
-            let step = (|| -> R<()> {
-                let key = get_element(vm, host, entry, Value::from_i32(0))?;
-                vm.root_temp(key);
-                let value = get_element(vm, host, entry, Value::from_i32(1))?;
-                vm.root_temp(value);
-                vm.call_value(adder, map, &[key, value], host)?;
+    construct_collection(
+        vm,
+        host,
+        ("WeakMap", "set"),
+        this,
+        args,
+        alloc_weak_map,
+        |vm, host, target, adder, entry| {
+            for_each_entry(vm, host, entry, |vm, host, key, value| {
+                vm.call_value(adder, target, &[key, value], host)?;
                 Ok(())
-            })();
-            vm.exit_roots(inner);
-            step
-        })
-    })();
-    let result = match outcome {
-        Ok(()) => Ok(map),
-        Err(error) => Err(error),
-    };
-    vm.exit_roots(base);
-    result
+            })
+        },
+    )
 }
 
 fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -401,35 +429,18 @@ fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
 }
 
 fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    require_new(vm, this, "WeakSet")?;
-    let proto = ctor_proto(vm, host, this, "WeakSet")?;
-    let base = vm.enter_roots();
-    let set = alloc_weak_set(vm, proto);
-    vm.root_temp(set);
-    let outcome = (|| -> R<()> {
-        let iterable = arg(args, 0);
-        if iterable.is_undefined() || iterable.is_null() {
-            return Ok(());
-        }
-        let adder_atom = vm.atoms.intern("add");
-        let adder = get_property(vm, host, set, adder_atom)?;
-        if !is_callable_value(vm, adder) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "WeakSet add method is not callable",
-            ));
-        }
-        for_each_iterable(vm, host, iterable, |vm, host, value| {
-            vm.call_value(adder, set, &[value], host)?;
+    construct_collection(
+        vm,
+        host,
+        ("WeakSet", "add"),
+        this,
+        args,
+        alloc_weak_set,
+        |vm, host, target, adder, value| {
+            vm.call_value(adder, target, &[value], host)?;
             Ok(())
-        })
-    })();
-    let result = match outcome {
-        Ok(()) => Ok(set),
-        Err(error) => Err(error),
-    };
-    vm.exit_roots(base);
-    result
+        },
+    )
 }
 
 fn add_weak_set_value(vm: &mut Vm, payload: u32, value: Value) {
