@@ -331,10 +331,30 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         .then(|| col_width.resolve(space.pct_inline))
         .flatten()
         .map(col_content);
-    let col_max = col_max_width.resolve(space.pct_inline).map(col_content)
-        .or_else(|| col_max_width.is_auto_basis_calc().then(|| col_max_width.calc_size_auto(f32::INFINITY, col_pb_inline, style.box_sizing, space.pct_inline)).filter(|v| v.is_finite()));
-    let col_min = col_min_width.resolve(space.pct_inline).map(col_content)
-        .or_else(|| col_min_width.is_auto_basis_calc().then(|| col_min_width.calc_size_auto(0.0, col_pb_inline, style.box_sizing, space.pct_inline)));
+    let col_max = col_max_width
+        .resolve(space.pct_inline)
+        .map(col_content)
+        .or_else(|| {
+            col_max_width
+                .is_auto_basis_calc()
+                .then(|| {
+                    col_max_width.calc_size_auto(
+                        f32::INFINITY,
+                        col_pb_inline,
+                        style.box_sizing,
+                        space.pct_inline,
+                    )
+                })
+                .filter(|v| v.is_finite())
+        });
+    let col_min = col_min_width
+        .resolve(space.pct_inline)
+        .map(col_content)
+        .or_else(|| {
+            col_min_width.is_auto_basis_calc().then(|| {
+                col_min_width.calc_size_auto(0.0, col_pb_inline, style.box_sizing, space.pct_inline)
+            })
+        });
     let col_max_basis = col_definite.or(col_max);
     let col_min_basis = if col_max_basis.is_none() {
         match (transferred, col_min) {
@@ -353,12 +373,28 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         .then(|| row_max_height.resolve(block_basis))
         .flatten()
         .map(row_content)
-        .or_else(|| row_max_height.is_auto_basis_calc().then(|| row_max_height.calc_size_auto(f32::INFINITY, inset_b, style.box_sizing, block_basis)).filter(|v| v.is_finite()));
+        .or_else(|| {
+            row_max_height
+                .is_auto_basis_calc()
+                .then(|| {
+                    row_max_height.calc_size_auto(
+                        f32::INFINITY,
+                        inset_b,
+                        style.box_sizing,
+                        block_basis,
+                    )
+                })
+                .filter(|v| v.is_finite())
+        });
     let row_min = (!row_min_height.has_percentage())
         .then(|| row_min_height.resolve(block_basis))
         .flatten()
         .map(row_content)
-        .or_else(|| row_min_height.is_auto_basis_calc().then(|| row_min_height.calc_size_auto(0.0, inset_b, style.box_sizing, block_basis)));
+        .or_else(|| {
+            row_min_height
+                .is_auto_basis_calc()
+                .then(|| row_min_height.calc_size_auto(0.0, inset_b, style.box_sizing, block_basis))
+        });
     let container_block_basis = axis_value(style, mode, Axis::Rows)
         .resolve(space.pct_block)
         .filter(|v| v.is_finite())
@@ -663,10 +699,15 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         0.0
     } else {
         let value = axis_min(style, mode, Axis::Rows);
-        value.resolve(block_basis)
+        value
+            .resolve(block_basis)
             .filter(|v| v.is_finite())
             .map(|v| content_size(style, v.max(0.0), inset_b))
-            .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(0.0, inset_b, style.box_sizing, block_basis)))
+            .or_else(|| {
+                value
+                    .is_auto_basis_calc()
+                    .then(|| value.calc_size_auto(0.0, inset_b, style.box_sizing, block_basis))
+            })
             .unwrap_or(0.0)
             .max(0.0)
     };
@@ -674,10 +715,15 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         f32::INFINITY
     } else {
         let value = axis_max(style, mode, Axis::Rows);
-        value.resolve(block_basis)
+        value
+            .resolve(block_basis)
             .filter(|v| v.is_finite())
             .map(|v| content_size(style, v.max(0.0), inset_b))
-            .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(f32::INFINITY, inset_b, style.box_sizing, block_basis)))
+            .or_else(|| {
+                value.is_auto_basis_calc().then(|| {
+                    value.calc_size_auto(f32::INFINITY, inset_b, style.box_sizing, block_basis)
+                })
+            })
             .unwrap_or(f32::INFINITY)
             .max(min_b)
     };
@@ -1073,7 +1119,12 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         (None, None) => auto_b,
     };
     let content_b = if explicit_b.is_none() {
-        axis_value(style, mode, Axis::Rows).calc_size_auto(content_b, inset_b, style.box_sizing, block_basis)
+        axis_value(style, mode, Axis::Rows).calc_size_auto(
+            content_b,
+            inset_b,
+            style.box_sizing,
+            block_basis,
+        )
     } else {
         content_b
     };
@@ -1297,7 +1348,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             style.justify_content,
         );
     }
-    if needs_col_reresolve && style.display == DisplayMode::InlineGrid && width_value.is_auto_sizing() {
+    if needs_col_reresolve
+        && style.display == DisplayMode::InlineGrid
+        && width_value.is_auto_sizing()
+    {
         let used = cols.iter().sum::<f32>() + gap_c * cols.len().saturating_sub(1) as f32;
         content_i = used.max(0.0);
         border_i = content_i + inset_i;
@@ -2005,7 +2059,13 @@ fn probe_orthogonal_item(
     let inset = logical(add(p, b), s.writing_mode, s.direction);
     let margin = logical(m, s.writing_mode, s.direction);
     let outer = inset.inline_start + inset.inline_end + margin.inline_start + margin.inline_end;
-    let inline = crate::fc::block::orthogonal_fit(ctx, intrinsic, s.writing_mode.is_vertical(), space.pct_block, outer);
+    let inline = crate::fc::block::orthogonal_fit(
+        ctx,
+        intrinsic,
+        s.writing_mode.is_vertical(),
+        space.pct_block,
+        outer,
+    );
     let mut cs = space.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
@@ -2338,13 +2398,21 @@ fn contribution(
     let min_i = min_i_value
         .resolve(None)
         .map(|v| content_size(s, v.max(0.0), inset_i))
-        .or_else(|| min_i_value.is_auto_basis_calc().then(|| min_i_value.calc_size_auto(0.0, inset_i, s.box_sizing, None)))
+        .or_else(|| {
+            min_i_value
+                .is_auto_basis_calc()
+                .then(|| min_i_value.calc_size_auto(0.0, inset_i, s.box_sizing, None))
+        })
         .unwrap_or(0.0);
     let max_i_value = axis_max(s, mode, Axis::Columns);
     let max_i = max_i_value
         .resolve(None)
         .map(|v| content_size(s, v.max(0.0), inset_i))
-        .or_else(|| max_i_value.is_auto_basis_calc().then(|| max_i_value.calc_size_auto(f32::INFINITY, inset_i, s.box_sizing, None)))
+        .or_else(|| {
+            max_i_value
+                .is_auto_basis_calc()
+                .then(|| max_i_value.calc_size_auto(f32::INFINITY, inset_i, s.box_sizing, None))
+        })
         .unwrap_or(f32::INFINITY)
         .max(min_i);
     let (mut minc, mut maxc) = match inline_value {
@@ -2408,12 +2476,20 @@ fn contribution(
     let min_b_value = axis_min(s, mode, Axis::Rows);
     let min_b = resolve_non_pct(min_b_value)
         .map(|v| content_size(s, v.max(0.0), inset_b))
-        .or_else(|| min_b_value.is_auto_basis_calc().then(|| min_b_value.calc_size_auto(0.0, inset_b, s.box_sizing, None)))
+        .or_else(|| {
+            min_b_value
+                .is_auto_basis_calc()
+                .then(|| min_b_value.calc_size_auto(0.0, inset_b, s.box_sizing, None))
+        })
         .unwrap_or(0.0);
     let max_b_value = axis_max(s, mode, Axis::Rows);
     let max_b = resolve_non_pct(max_b_value)
         .map(|v| content_size(s, v.max(0.0), inset_b))
-        .or_else(|| max_b_value.is_auto_basis_calc().then(|| max_b_value.calc_size_auto(f32::INFINITY, inset_b, s.box_sizing, None)))
+        .or_else(|| {
+            max_b_value
+                .is_auto_basis_calc()
+                .then(|| max_b_value.calc_size_auto(f32::INFINITY, inset_b, s.box_sizing, None))
+        })
         .unwrap_or(f32::INFINITY)
         .max(min_b);
     minb = clamp(minb, min_b, max_b);
@@ -2442,8 +2518,10 @@ fn contribution(
         inline_auto: width_auto,
         block_auto: height_auto,
         baseline_i: 0.0,
-        zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto_sizing()).then_some(edges_i),
-        zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto_sizing()).then_some(edges_b),
+        zero_min_i: (width_auto && axis_min(s, mode, Axis::Columns).is_auto_sizing())
+            .then_some(edges_i),
+        zero_min_b: (height_auto && axis_min(s, mode, Axis::Rows).is_auto_sizing())
+            .then_some(edges_b),
     }
 }
 
@@ -4312,11 +4390,18 @@ fn trial_space(
         rowless_inline_size(item, style, mode, pb, axis)
     } else {
         let limit = |value: LengthPctAuto, auto_content: f32| {
-            value.resolve(basis).filter(|v| v.is_finite())
+            value
+                .resolve(basis)
+                .filter(|v| v.is_finite())
                 .map(|v| content_size(style, v.max(0.0), ii))
-                .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, ii, style.box_sizing, basis)))
+                .or_else(|| {
+                    value
+                        .is_auto_basis_calc()
+                        .then(|| value.calc_size_auto(auto_content, ii, style.box_sizing, basis))
+                })
         };
-        let most = limit(axis_max(style, mode, Axis::Columns), f32::INFINITY).unwrap_or(f32::INFINITY);
+        let most =
+            limit(axis_max(style, mode, Axis::Columns), f32::INFINITY).unwrap_or(f32::INFINITY);
         wi.min(most)
             .max(limit(axis_min(style, mode, Axis::Columns), 0.0).unwrap_or(0.0))
     };
@@ -4916,18 +5001,28 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         0.0
     } else {
         let value = axis_min(s, mode, Axis::Columns);
-        value.resolve(Some(ai))
+        value
+            .resolve(Some(ai))
             .map(|v| content_size(s, v.max(0.0), ii))
-            .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(0.0, ii, s.box_sizing, Some(ai))))
+            .or_else(|| {
+                value
+                    .is_auto_basis_calc()
+                    .then(|| value.calc_size_auto(0.0, ii, s.box_sizing, Some(ai)))
+            })
             .unwrap_or(0.0)
     };
     let inline_max = if subgridded_cols {
         f32::INFINITY
     } else {
         let value = axis_max(s, mode, Axis::Columns);
-        value.resolve(Some(ai))
+        value
+            .resolve(Some(ai))
             .map(|v| content_size(s, v.max(0.0), ii))
-            .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(f32::INFINITY, ii, s.box_sizing, Some(ai))))
+            .or_else(|| {
+                value
+                    .is_auto_basis_calc()
+                    .then(|| value.calc_size_auto(f32::INFINITY, ii, s.box_sizing, Some(ai)))
+            })
             .unwrap_or(f32::INFINITY)
     };
     let iw = if subgridded_cols {
@@ -4962,9 +5057,14 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         (0.0, f32::INFINITY)
     } else {
         let limit = |value: LengthPctAuto, auto_content: f32| {
-            value.resolve(Some(ab))
+            value
+                .resolve(Some(ab))
                 .map(|v| content_size(s, v.max(0.0), ib))
-                .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, ib, s.box_sizing, Some(ab))))
+                .or_else(|| {
+                    value
+                        .is_auto_basis_calc()
+                        .then(|| value.calc_size_auto(auto_content, ib, s.box_sizing, Some(ab)))
+                })
         };
         (
             limit(axis_min(s, mode, Axis::Rows), 0.0).unwrap_or(0.0),
@@ -5060,7 +5160,12 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             },
         ),
     };
-    if bh.is_none() && aa == AlignValue::Stretch && bc == 0 && auto_b && block_value.is_auto_basis_calc() {
+    if bh.is_none()
+        && aa == AlignValue::Stretch
+        && bc == 0
+        && auto_b
+        && block_value.is_auto_basis_calc()
+    {
         hb = block_value.calc_size_auto(hb, ib, s.box_sizing, Some(ab));
     }
     if !subgridded_cols {
@@ -5119,7 +5224,12 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let has_other_edges = i.extra_b != 0.0 || margin_extra_b != [0.0, 0.0];
     let is_subgrid = sub_c.is_some() || sub_r.is_some();
     let keeps_height = auto_b
-        && !(has_other_edges || is_subgrid || ratio.is_some() || parent.annotation_space != 0.0 || parent.trim_start || parent.trim_end)
+        && !(has_other_edges
+            || is_subgrid
+            || ratio.is_some()
+            || parent.annotation_space != 0.0
+            || parent.trim_start
+            || parent.trim_end)
         && i.tried.is_some_and(|tried| {
             (tried.area_inline, tried.inline) == (ai, wi)
                 && (!stretched_block
@@ -6621,12 +6731,13 @@ fn container_size(
 ) -> f32 {
     let value = axis_value(s, mode, a);
     let preferred = value.resolve(basis).filter(|v| v.is_finite());
-    let content = preferred.map_or_else(|| {
-        let auto = (auto - inset).max(0.0);
-        value.calc_size_auto(auto, inset, s.box_sizing, basis)
-    }, |v| {
-        content_size(s, v.max(0.0), inset)
-    });
+    let content = preferred.map_or_else(
+        || {
+            let auto = (auto - inset).max(0.0);
+            value.calc_size_auto(auto, inset, s.box_sizing, basis)
+        },
+        |v| content_size(s, v.max(0.0), inset),
+    );
     clamp_container_content(s, mode, a, basis, inset, content)
 }
 fn container_size_forced(
@@ -6652,14 +6763,22 @@ fn clamp_container_content(
         .resolve(basis)
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), inset))
-        .or_else(|| min_value.is_auto_basis_calc().then(|| min_value.calc_size_auto(0.0, inset, s.box_sizing, basis)))
+        .or_else(|| {
+            min_value
+                .is_auto_basis_calc()
+                .then(|| min_value.calc_size_auto(0.0, inset, s.box_sizing, basis))
+        })
         .unwrap_or(0.0);
     let max_value = axis_max(s, mode, a);
     let max = max_value
         .resolve(basis)
         .filter(|v| v.is_finite())
         .map(|v| content_size(s, v.max(0.0), inset))
-        .or_else(|| max_value.is_auto_basis_calc().then(|| max_value.calc_size_auto(f32::INFINITY, inset, s.box_sizing, basis)))
+        .or_else(|| {
+            max_value
+                .is_auto_basis_calc()
+                .then(|| max_value.calc_size_auto(f32::INFINITY, inset, s.box_sizing, basis))
+        })
         .unwrap_or(f32::INFINITY)
         .max(min);
     (content.max(min).min(max) + inset).max(inset)
