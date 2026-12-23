@@ -34,6 +34,8 @@ mod frame;
 mod global_cache;
 pub use global_cache::GlobalBinding;
 mod host_class;
+mod host_roots;
+pub use host_roots::HostRoots;
 mod ic;
 pub(crate) use ic::lookup as lookup_data;
 mod ic_cold;
@@ -309,6 +311,7 @@ pub struct Vm {
     pub open_by_upval: Vec<u32>,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
+    pub host_roots: HostRoots,
     /// Functions that many objects use, made on first use. A native function is never freed.
     pub(crate) shared_natives: Vec<(NativeFnPtr, Value)>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
@@ -386,6 +389,7 @@ impl Vm {
             open_by_upval: Vec::new(),
             natives: Vec::new(),
             native_objects: Vec::new(),
+            host_roots: HostRoots::default(),
             shared_natives: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),
@@ -664,6 +668,9 @@ impl Vm {
             visit(value);
         }
         for &value in &self.native_objects {
+            visit(value);
+        }
+        for value in self.host_roots.iter() {
             visit(value);
         }
         for job in self.microtasks.iter().chain(&self.host_microtasks) {

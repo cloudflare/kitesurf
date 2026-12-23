@@ -348,3 +348,43 @@ test("a WeakMap value stays reachable through its V8-held key", async ({ page })
   expect(intact).toBe(n);
   expect((await bridge(page)).ccDeadReads).toBe(0);
 });
+
+// A Wind value gets a new V8 proxy after its old one dies. Each proxy owns its root slot, so
+// releasing the old proxy must leave the new proxy's root in place.
+test("a Wind value stays alive when its proxy is dropped and made again", async ({ page }) => {
+  await setContent(
+    page,
+    `${PAGE}<script>globalThis.__pressure = () => { let a = []; for (let i = 0; i < 20000; i++) a.push({ x: i }); return a.length; };<\/script>`,
+  );
+  await page.evaluate(() => {
+    const host = document.getElementById("host");
+    if (!host) throw new Error("#host is missing");
+    Reflect.set(globalThis, "__held", { mark: "alive" });
+  });
+  for (let round = 0; round < 20; round++) {
+    await page.evaluate(() => {
+      const host = document.getElementById("host");
+      const value: unknown = Reflect.get(globalThis, "__held");
+      if (!host || typeof value !== "object" || value === null)
+        throw new Error("missing #host or __held");
+      const el = document.createElement("div");
+      host.appendChild(el);
+      host.removeChild(el);
+      Reflect.set(el, "__fiber", value);
+      Reflect.set(globalThis, "__el", el);
+      return (globalThis as typeof globalThis & { __pressure(): number }).__pressure();
+    });
+    await collectBoa(page);
+  }
+  // Drop the Wind-side reference so only the V8-held proxy roots the value.
+  await page.evaluate(() => Reflect.set(globalThis, "__held", null));
+  await collectBoa(page);
+  const ok = await page.evaluate(() => {
+    const el: unknown = Reflect.get(globalThis, "__el");
+    if (typeof el !== "object" || el === null) return false;
+    const value: unknown = Reflect.get(el, "__fiber");
+    return typeof value === "object" && value !== null && Reflect.get(value, "mark") === "alive";
+  });
+  expect(ok).toBe(true);
+  expect((await bridge(page)).ccDeadReads).toBe(0);
+});

@@ -33,6 +33,7 @@ pub(crate) struct HandleEntry {
 /// One Wind value exposed to V8 through a Proxy.
 pub(crate) struct ProxyEntry {
     pub value: Value,
+    pub root: u32,
 }
 
 pub(crate) struct ProxySlot {
@@ -106,7 +107,7 @@ pub(crate) struct Shared {
     pub boa_pins: u64,
     pub released_v8: u64,
     pub released_boa: u64,
-    pending_proxy_drops: Vec<Value>,
+    pending_proxy_drops: Vec<u32>,
     pub v8_object_proto: JsValue,
     pub v8_array_proto: JsValue,
     pub v8_function_proto: JsValue,
@@ -466,10 +467,16 @@ impl Shared {
     }
 
     /// Registers a Wind value behind a fresh proxy id and returns the id.
-    pub(crate) fn add_proxy(&mut self, value: Value, target: &JsValue, proxy: &JsValue) -> u32 {
+    pub(crate) fn add_proxy(
+        &mut self,
+        value: Value,
+        root: u32,
+        target: &JsValue,
+        proxy: &JsValue,
+    ) -> u32 {
         BRIDGE_EVER_MINTED.with(|cell| cell.set(true));
         let id = self.proxy_handles.len() as u32;
-        self.proxy_handles.push(Some(ProxyEntry { value }));
+        self.proxy_handles.push(Some(ProxyEntry { value, root }));
         let id_js = JsValue::from_f64(f64::from(id));
         self.proxy_by_target.set(target, &id_js);
         self.proxy_ids.set(proxy, &id_js);
@@ -523,7 +530,7 @@ impl Shared {
 
 /// Releases one finalized V8 proxy and drops its Wind value root.
 fn release_proxy(shared: &SharedRef, id: u32) {
-    let dropped = {
+    let root = {
         let Ok(mut state) = shared.try_borrow_mut() else {
             return;
         };
@@ -543,21 +550,21 @@ fn release_proxy(shared: &SharedRef, id: u32) {
         }
         state.boa_pins = state.boa_pins.saturating_sub(1);
         state.released_boa += 1;
-        entry.value
+        entry.root
     };
     let removed = with_active_vm(shared, false, |vm| {
-        remove_native_object(vm, dropped);
+        vm.host_roots.remove(root);
         drain_pending_proxy_drops(vm, shared);
         true
     });
     if !removed {
         if let Ok(mut state) = shared.try_borrow_mut() {
-            state.pending_proxy_drops.push(dropped);
+            state.pending_proxy_drops.push(root);
         }
     }
 }
 
-/// Drops finalized proxy values from the VM's native object roots.
+/// Drops finalized proxy root slots from the VM's host roots.
 pub(crate) fn drain_pending_proxy_drops(vm: &mut Vm, shared: &SharedRef) {
     let dropped = {
         let Ok(mut state) = shared.try_borrow_mut() else {
@@ -568,18 +575,8 @@ pub(crate) fn drain_pending_proxy_drops(vm: &mut Vm, shared: &SharedRef) {
         }
         std::mem::take(&mut state.pending_proxy_drops)
     };
-    for value in dropped {
-        remove_native_object(vm, value);
-    }
-}
-
-pub(crate) fn remove_native_object(vm: &mut Vm, value: Value) {
-    if let Some(index) = vm
-        .native_objects
-        .iter()
-        .position(|root| root.to_bits() == value.to_bits())
-    {
-        vm.native_objects.swap_remove(index);
+    for root in dropped {
+        vm.host_roots.remove(root);
     }
 }
 

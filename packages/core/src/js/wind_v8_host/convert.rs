@@ -549,9 +549,9 @@ fn proxy_for_value(
     let object: &Object = handler.unchecked_ref();
     let proxy = js_sys::Proxy::new(&target, object);
     let proxy_value: JsValue = proxy.into();
-    vm.native_objects.push(value);
+    let root = vm.host_roots.add(value);
     let mut state = shared.borrow_mut();
-    state.add_proxy(value, &target, &proxy_value);
+    state.add_proxy(value, root, &target, &proxy_value);
     proxy_value
 }
 
