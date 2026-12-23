@@ -11,18 +11,21 @@ use rustc_hash::FxHashMap;
 use crate::text_buf::hash_str;
 use crate::NodeId;
 
-/// A slot holds a node id, which is non-zero, so the option is no wider than the id.
-const _: () = assert!(size_of::<Option<NodeId>>() == 4);
+/// A slot holds the low half of a name hash and the first node with that name. The node id is
+/// non-zero, so an empty slot needs no extra byte.
+type Slot = Option<(u32, NodeId)>;
+
+const _: () = assert!(size_of::<Slot>() == 8);
 
 /// The slot count a new table starts with.
 const INITIAL_SLOTS: usize = 8;
 
 /// The nodes that carry one id or one anchor name, found by a hash of the name. The name is read
-/// back from the node's attribute for equality, so the index keeps no copy of it. The first node
-/// of a name takes a 4-byte slot; a name that several nodes share lists the others at the side.
+/// back from the node's attribute for equality, so the index keeps no copy of it. A slot holds
+/// the first node of a name; a name that several nodes share lists the others at the side.
 #[derive(Default)]
 pub(crate) struct FragmentIndex {
-    slots: Vec<Option<NodeId>>,
+    slots: Vec<Slot>,
     used: usize,
     shared: FxHashMap<u32, Vec<NodeId>>,
 }
@@ -38,13 +41,13 @@ impl FragmentIndex {
         if self.slots.is_empty() {
             return;
         }
-        let hash = hash_str(name);
-        if let Ok(slot) = self.probe(hash, name, name_of) {
-            if let Some(node) = self.slots[slot] {
+        let key = key_of(name);
+        if let Ok(slot) = self.probe(key, name, name_of) {
+            if let Some((_, node)) = self.slots[slot] {
                 visit(node);
             }
         }
-        let Some(nodes) = self.shared.get(&shared_key(hash)) else {
+        let Some(nodes) = self.shared.get(&key) else {
             return;
         };
         for &node in nodes {
@@ -65,29 +68,25 @@ impl FragmentIndex {
         count
     }
 
-    /// Add `node` as a carrier of `name`, whose attribute must already hold it.
+    /// Add `node` as a carrier of `name`, whose attribute must already hold it. The caller removes
+    /// the name the node had before, so a node is never added twice.
     pub(crate) fn insert<'a>(
         &mut self,
         name: &str,
         node: NodeId,
         name_of: &impl Fn(NodeId) -> Option<&'a str>,
     ) {
-        let hash = hash_str(name);
+        let key = key_of(name);
         if self.slots.is_empty() || (self.used + 1) * 4 > self.slots.len() * 3 {
-            self.grow(name_of);
+            self.grow();
         }
-        match self.probe(hash, name, name_of) {
+        match self.probe(key, name, name_of) {
             Err(slot) => {
-                self.slots[slot] = Some(node);
+                self.slots[slot] = Some((key, node));
                 self.used += 1;
             }
-            Ok(slot) if self.slots[slot] == Some(node) => {}
-            Ok(_) => {
-                let nodes = self.shared.entry(shared_key(hash)).or_default();
-                if !nodes.contains(&node) {
-                    nodes.push(node);
-                }
-            }
+            Ok(slot) if self.slots[slot].is_some_and(|(_, entry)| entry == node) => {}
+            Ok(_) => self.shared.entry(key).or_default().push(node),
         }
     }
 
@@ -102,12 +101,11 @@ impl FragmentIndex {
         if self.slots.is_empty() {
             return;
         }
-        let hash = hash_str(name);
-        let key = shared_key(hash);
+        let key = key_of(name);
         if remove_shared(&mut self.shared, key, node) {
             return;
         }
-        let Some(slot) = self.slot_of(hash, node) else {
+        let Some(slot) = self.slot_of(key, node) else {
             return;
         };
         let mut promoted = None;
@@ -122,47 +120,49 @@ impl FragmentIndex {
             self.shared.remove(&key);
         }
         match promoted {
-            Some(next) => self.slots[slot] = Some(next),
-            None => self.delete_slot(slot, name_of),
+            Some(next) => self.slots[slot] = Some((key, next)),
+            None => self.delete_slot(slot),
         }
     }
 
     /// The slot that holds a node carrying `name`, or the first empty slot of its probe path.
     fn probe<'a>(
         &self,
-        hash: u64,
+        key: u32,
         name: &str,
         name_of: &impl Fn(NodeId) -> Option<&'a str>,
     ) -> Result<usize, usize> {
         let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mut slot = (key as usize) & mask;
         for _ in 0..self.slots.len() {
             match self.slots[slot] {
                 None => return Err(slot),
-                Some(node) if name_of(node) == Some(name) => return Ok(slot),
+                Some((entry_key, node)) if entry_key == key && name_of(node) == Some(name) => {
+                    return Ok(slot);
+                }
                 Some(_) => slot = (slot + 1) & mask,
             }
         }
         Err(slot)
     }
 
-    /// The slot that holds `node`, probed from `hash`. The node's attribute no longer holds the
+    /// The slot that holds `node`, probed from `key`. The node's attribute no longer holds the
     /// name, so only its id can be matched.
-    fn slot_of(&self, hash: u64, node: NodeId) -> Option<usize> {
+    fn slot_of(&self, key: u32, node: NodeId) -> Option<usize> {
         let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mut slot = (key as usize) & mask;
         for _ in 0..self.slots.len() {
             match self.slots[slot] {
                 None => return None,
-                Some(entry) if entry == node => return Some(slot),
+                Some((_, entry)) if entry == node => return Some(slot),
                 Some(_) => slot = (slot + 1) & mask,
             }
         }
         None
     }
 
-    /// Double the slots and place every node again by the hash of the name it carries.
-    fn grow<'a>(&mut self, name_of: &impl Fn(NodeId) -> Option<&'a str>) {
+    /// Double the slots and place every entry again by the hash it holds.
+    fn grow(&mut self) {
         let capacity = if self.slots.is_empty() {
             INITIAL_SLOTS
         } else {
@@ -170,34 +170,32 @@ impl FragmentIndex {
         };
         let old = std::mem::replace(&mut self.slots, vec![None; capacity]);
         self.used = 0;
-        for node in old.into_iter().flatten() {
-            let hash = name_of(node).map_or(0, hash_str);
-            let mask = self.slots.len() - 1;
-            let mut slot = (hash as usize) & mask;
+        let mask = capacity - 1;
+        for entry in old.into_iter().flatten() {
+            let mut slot = (entry.0 as usize) & mask;
             while self.slots[slot].is_some() {
                 slot = (slot + 1) & mask;
             }
-            self.slots[slot] = Some(node);
+            self.slots[slot] = Some(entry);
             self.used += 1;
         }
     }
 
-    /// Clear the slot at `hole` and shift back the later nodes whose probe path crosses it.
-    fn delete_slot<'a>(&mut self, mut hole: usize, name_of: &impl Fn(NodeId) -> Option<&'a str>) {
+    /// Clear the slot at `hole` and shift back the later entries whose probe path crosses it.
+    fn delete_slot(&mut self, mut hole: usize) {
         let mask = self.slots.len() - 1;
         self.used -= 1;
         let mut scan = hole;
         loop {
             scan = (scan + 1) & mask;
-            let Some(node) = self.slots[scan] else {
+            let Some((key, node)) = self.slots[scan] else {
                 break;
             };
-            let home = (name_of(node).map_or(0, hash_str) as usize) & mask;
+            let home = (key as usize) & mask;
             let to_hole = hole.wrapping_sub(home) & mask;
             let to_scan = scan.wrapping_sub(home) & mask;
-            let crosses = to_hole < to_scan;
-            if crosses {
-                self.slots[hole] = Some(node);
+            if to_hole < to_scan {
+                self.slots[hole] = Some((key, node));
                 hole = scan;
             }
         }
@@ -205,9 +203,9 @@ impl FragmentIndex {
     }
 }
 
-/// The low half of a name hash, which keys the side list.
-fn shared_key(hash: u64) -> u32 {
-    (hash >> 32) as u32
+/// The low half of the hash of a name, which keys a slot and the side list.
+fn key_of(name: &str) -> u32 {
+    hash_str(name) as u32
 }
 
 /// Drop `node` from the side list of `key`, and drop the list when it empties.
