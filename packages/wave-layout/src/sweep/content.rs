@@ -10,8 +10,8 @@ use wave_dom::{NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
 use super::flow::{
-    resolve, Ending, Strut, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID,
-    FRAME_TOP_OPEN,
+    resolve, Ending, Strut, FRAME_END_TAKEN, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED,
+    FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
 use super::record::{BlockRecord, ParagraphRecord, PositionedRecord, RECORD_CUT, RECORD_ISLAND};
@@ -220,6 +220,27 @@ impl Sweep<'_, '_> {
         true
     }
 
+    /// The line of a block's inline `::after` behind its blocks, in a paragraph of its own.
+    pub(super) fn end_lines(&mut self, index: usize) -> bool {
+        let container = self.state.frames[index].node;
+        let mut run = Run {
+            first: None,
+            next: None,
+            has_content: true,
+            joins: false,
+            split: None,
+            has_block: false,
+            has_float: false,
+            obstacle: None,
+            positioned: Vec::new(),
+            pieces: Vec::new(),
+        };
+        if !self.add_piece(container, false, &mut run.pieces) {
+            return false;
+        }
+        self.text_lines(index, &run, false, None)
+    }
+
     /// Lines of text and inline elements only. False when the quick path refused the pieces.
     fn text_lines(&mut self, index: usize, run: &Run, is_all: bool, first: Option<NodeId>) -> bool {
         let frame = &self.state.frames[index];
@@ -395,8 +416,12 @@ impl Sweep<'_, '_> {
         let after = self.styles.pseudo(container, PseudoElement::After);
         if after == Some(Role::Inline) {
             run.has_content = true;
-            // Behind blocks the ::after comes after them, which the sweep does not lay out.
-            if run.next.is_some() || !self.add_piece(container, false, &mut run.pieces) {
+            if run.next.is_some() {
+                // Behind blocks the ::after has a line of its own after the last one.
+                run.obstacle = run.obstacle.or(Some(Reason::Generated));
+            } else if self.add_piece(container, false, &mut run.pieces) {
+                self.state.frames[index].flags |= FRAME_END_TAKEN;
+            } else {
                 run.obstacle = run.obstacle.or(Some(Reason::Generated));
             }
         }
@@ -461,9 +486,10 @@ impl Sweep<'_, '_> {
         let Some(style) = style.filter(|_| is_text) else {
             return Some(Reason::Atomic);
         };
-        if self.has_pseudos(node) {
-            let before = self.styles.pseudo(node, PseudoElement::Before);
-            let after = self.styles.pseudo(node, PseudoElement::After);
+        // Both roles at once: with none there is nothing to ask the walker for.
+        let before = self.styles.pseudo(node, PseudoElement::Before);
+        let after = self.styles.pseudo(node, PseudoElement::After);
+        if before.is_some() || after.is_some() {
             let ok_before = match before {
                 None => true,
                 Some(Role::Inline) => self.add_piece(node, true, pieces),

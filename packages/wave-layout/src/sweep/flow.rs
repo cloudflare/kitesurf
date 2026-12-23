@@ -201,6 +201,8 @@ pub(super) const FRAME_MARKER: u8 = 1 << 4;
 pub(super) const FRAME_AUTO_HEIGHT: u8 = 1 << 5;
 /// It has a child box in flow or a float, so its lines are in anonymous blocks.
 pub(super) const FRAME_HAS_BLOCKS: u8 = 1 << 6;
+/// The block's inline `::after` text went into its last line run.
+pub(super) const FRAME_END_TAKEN: u8 = 1 << 7;
 
 /// A block that is not finished: all that is needed to go on in it, together with its record.
 #[derive(Clone, Copy, Debug)]

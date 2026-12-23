@@ -12,8 +12,8 @@ use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
 use super::flow::{
-    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_HAS_BLOCKS, FRAME_MARKER,
-    FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
+    resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN,
+    FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Islands, Reason};
 use super::record::{
@@ -539,6 +539,13 @@ impl<'a, 'r> Sweep<'a, 'r> {
             && self.state.frames[index].floats_end > self.state.frames[index].cursor;
         let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
         let has_end = self.styles.pseudo(node, PseudoElement::After);
+        if matches!(has_end, Some(Role::Inline))
+            && self.state.frames[index].flags & FRAME_END_TAKEN == 0
+            && self.state.frames[index].has(FRAME_SOLID)
+            && !self.end_lines(index)
+        {
+            self.cut(index);
+        }
         let is_generated = match has_end {
             Some(Role::Block | Role::Island) if self.depth != 0 => {
                 self.state.frames[index].old_height.is_none()
