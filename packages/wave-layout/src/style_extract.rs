@@ -285,12 +285,24 @@ fn clamp_used_length(value: f32) -> f32 {
     }
 }
 
+/// A length as layout adds it up: whole 1/64 px, cut towards zero.
+pub(crate) fn layout_length(value: f32) -> f32 {
+    (clamp_used_length(value) * 64.0).trunc() / 64.0
+}
+
+/// `pct` is a fraction such as `0.29`, which can put a whole result just below its value and get
+/// it cut. The percentage as written, with five decimals, does not.
+pub(crate) fn percent_of(basis: f32, pct: f32) -> f32 {
+    let percent = (f64::from(pct) * 1e7).round_ties_even() / 1e5;
+    basis * percent as f32 / 100.0
+}
+
 impl LengthPct {
     /// Resolve against a percentage basis in pixels.
     pub fn resolve(self, basis: f32) -> f32 {
-        clamp_used_length(match self {
+        layout_length(match self {
             Self::Px(px) => px,
-            Self::Percent(pct) => basis * pct,
+            Self::Percent(pct) => percent_of(basis, pct),
             Self::Calc { px, pct } => px + basis * pct,
             Self::MinConstPct { px, pct } => px.min(basis * pct),
             Self::MaxConstPct { px, pct } => px.max(basis * pct),
@@ -300,9 +312,9 @@ impl LengthPct {
 
     /// Resolve against an optional basis, treating percentages as zero when absent.
     pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
-        clamp_used_length(match self {
+        layout_length(match self {
             Self::Px(px) => px,
-            Self::Percent(pct) => basis.map_or(0.0, |value| value * pct),
+            Self::Percent(pct) => basis.map_or(0.0, |value| percent_of(value, pct)),
             Self::Calc { px, pct } => basis.map_or(0.0, |value| px + value * pct),
             Self::MinConstPct { .. } | Self::MaxConstPct { .. } | Self::CalcExpr(_) => {
                 basis.map_or(0.0, |value| self.resolve(value))
@@ -391,13 +403,13 @@ impl LengthPctAuto {
             | Self::FitContent
             | Self::CalcSize { .. } => None,
             Self::Px(px) => Some(px),
-            Self::Percent(pct) => basis.map(|value| value * pct),
+            Self::Percent(pct) => basis.map(|value| percent_of(value, pct)),
             Self::Calc { px, pct } => basis.map(|value| value * pct + px),
             Self::MinConstPct { px, pct } => basis.map(|value| px.min(value * pct)),
             Self::MaxConstPct { px, pct } => basis.map(|value| px.max(value * pct)),
             Self::CalcExpr(index) => basis.map(|value| resolve_calc_expr(index, value)),
         }
-        .map(clamp_used_length)
+        .map(layout_length)
     }
 
     /// Resolve a `calc-size()` sum against an already resolved basis value.
@@ -407,7 +419,7 @@ impl LengthPctAuto {
         };
         let data = calc_size_data(index)?;
         let pct_term = data.pct * pct_basis.unwrap_or(0.0);
-        Some(clamp_used_length(
+        Some(layout_length(
             data.size_coeff * basis_value + data.px + pct_term,
         ))
     }
@@ -2980,8 +2992,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         table_layout: table_layout(*cv.get_table_layout()),
         border_collapse: border_collapse(inherited_table.border_collapse),
         border_spacing: (
-            inherited_table.border_spacing.0.width.px(),
-            inherited_table.border_spacing.0.height.px(),
+            layout_length(inherited_table.border_spacing.0.width.px()),
+            layout_length(inherited_table.border_spacing.0.height.px()),
         ),
         caption_side: caption_side(inherited_table.caption_side),
         font_size: used_font_size(adjusted_font_size),
@@ -3651,9 +3663,15 @@ fn margin_nonzero(value: LengthPctAuto) -> bool {
 
 fn length_pct(lp: &LengthPercentage) -> LengthPct {
     match lp.unpack() {
-        Unpacked::Length(length) => LengthPct::Px(length.px()),
+        Unpacked::Length(length) => LengthPct::Px(layout_length(length.px())),
         Unpacked::Percentage(percentage) => LengthPct::Percent(percentage.0),
-        Unpacked::Calc(calc) => calc_length_pct(calc),
+        Unpacked::Calc(calc) => match calc_length_pct(calc) {
+            LengthPct::Calc { px, pct } if pct == 0.0 => LengthPct::Calc {
+                px: layout_length(px),
+                pct,
+            },
+            value => value,
+        },
     }
 }
 
@@ -4262,8 +4280,8 @@ fn containment_applies_to_display(display: DisplayMode) -> bool {
 
 fn contain_intrinsic_length(value: &ContainIntrinsicSize) -> (Option<f32>, bool) {
     match value {
-        ContainIntrinsicSize::Length(length) => (Some(length.px()), false),
-        ContainIntrinsicSize::AutoLength(length) => (Some(length.px()), true),
+        ContainIntrinsicSize::Length(length) => (Some(layout_length(length.px())), false),
+        ContainIntrinsicSize::AutoLength(length) => (Some(layout_length(length.px())), true),
         ContainIntrinsicSize::None => (None, false),
         ContainIntrinsicSize::AutoNone => (None, true),
     }
@@ -4358,7 +4376,7 @@ pub fn used_font_size(computed: f32) -> f32 {
     (computed * 100.0 + SLACK).floor() / 100.0
 }
 
-map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some((font_size * 64.0).round() / 64.0 * number.0), LineHeight::Length(length) => Some(length.px()));
+map_fn!(line_height(value: LineHeight, font_size: f32) -> Option<f32>; LineHeight::Normal => None, LineHeight::Number(number) => Some(layout_length((font_size * 64.0).round() / 64.0 * number.0)), LineHeight::Length(length) => Some((length.px() * 64.0).round() / 64.0));
 map_fn!(text_align(value: StyloTextAlign) -> TextAlign; StyloTextAlign::Start => TextAlign::Start, StyloTextAlign::End => TextAlign::End, StyloTextAlign::Left | StyloTextAlign::MozLeft => TextAlign::Left, StyloTextAlign::Right | StyloTextAlign::MozRight => TextAlign::Right, StyloTextAlign::Center | StyloTextAlign::MozCenter => TextAlign::Center, StyloTextAlign::Justify => TextAlign::Justify);
 map_fn!(text_wrap_style(value: StyloTextWrapStyle) -> TextWrapStyle; StyloTextWrapStyle::Balance => TextWrapStyle::Balance, StyloTextWrapStyle::Pretty => TextWrapStyle::Pretty, _ => TextWrapStyle::Auto);
 map_fn!(word_break(value: StyloWordBreak) -> WordBreak; StyloWordBreak::BreakAll => WordBreak::BreakAll, StyloWordBreak::KeepAll => WordBreak::KeepAll, _ => WordBreak::Normal);

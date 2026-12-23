@@ -6,6 +6,79 @@
 
 use crate::DomHandle;
 
+/// The width and height of `#x`, in 1/64 px.
+fn units(css: &str, body: &str) -> (f32, f32) {
+    let dom = DomHandle::new(
+        &format!("<!DOCTYPE html><style>body{{margin:0}}{css}</style>{body}"),
+        "https://test.example/",
+    );
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = dom.query_selector("#x").expect("valid selector");
+    let rect = dom.test_get_inline_aware_rect(id as u32);
+    // The rect is in whole hundredths of a pixel, which is less than one unit off.
+    ((rect.2 * 64.0).round(), (rect.3 * 64.0).round())
+}
+
+#[test]
+fn lengths_are_cut_to_whole_units() {
+    for (style, expected) in [
+        ("height:6.4px", 409.0),
+        ("height:6.399px", 409.0),
+        ("min-height:6.4px", 409.0),
+        ("height:20px;max-height:6.4px", 409.0),
+        ("padding-top:6.4px", 409.0),
+        ("height:calc(6.4px + 0px)", 409.0),
+        ("height:calc(3.21px + 3.21px)", 410.0),
+        ("height:.4em", 409.0),
+        ("height:2.13vh", 817.0),
+        ("box-sizing:border-box;height:9.7px;padding-top:3.2px", 620.0),
+    ] {
+        let body = format!("<div id=x style='{style}'></div>");
+        assert_eq!(units("", &body).1, expected, "{style}");
+    }
+}
+
+#[test]
+fn whole_percentages_do_not_lose_a_unit() {
+    for (pct, room, expected) in [("29%", 100.0, 1856.0), ("33.33%", 101.0, 2154.0)] {
+        let body = format!("<div style='width:{room}px'><p id=x style='width:{pct}'></p></div>");
+        assert_eq!(units("", &body).0, expected, "{pct} of {room}");
+        let css = format!("section{{display:grid;width:{room}px;grid-template-columns:{pct} 1fr}}");
+        let body = "<section><p id=x></p></section>";
+        assert_eq!(units(&css, body).0, expected, "a track of {pct} of {room}");
+    }
+}
+
+#[test]
+fn line_heights_in_pixels_are_rounded_and_numbers_are_cut() {
+    for (style, expected) in [
+        ("line-height:23.2px", 1485.0),
+        ("line-height:1.45em", 1485.0),
+        ("line-height:145%", 1485.0),
+        ("line-height:1.45", 1484.0),
+        ("font-size:15px;line-height:1.43", 1372.0),
+    ] {
+        let body = format!("<div id=x style='font-size:16px;{style}'>x</div>");
+        assert_eq!(units("", &body).1, expected, "{style}");
+    }
+}
+
+#[test]
+fn font_sizes_are_not_rounded() {
+    for (size, expected) in [
+        ("18.72px", 11980.0),
+        ("1.17em", 11980.0),
+        ("13.337px", 8535.0),
+        ("1.37vw", 7014.0),
+        (".123456px", 79.0),
+        ("20000px", 6_400_000.0),
+    ] {
+        let body = format!("<div id=x style='font-size:{size};width:10em'></div>");
+        assert_eq!(units("", &body).0, expected, "10em at {size}");
+    }
+}
+
 #[test]
 fn flex_items_end_exactly_at_their_container() {
     let items = "<i style='flex:1'></i>".repeat(7);

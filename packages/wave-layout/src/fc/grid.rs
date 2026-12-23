@@ -26,8 +26,9 @@ use crate::geometry::{
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, DisplayMode, GridLine, GridLineNameList, GridRareStyle,
-    GridTrackList, LengthPct, LengthPctAuto, NamedGridLine, OverflowMode, PositionKind, TrackSize,
+    layout_length, percent_of, AlignValue, BoxSizing, BoxStyle, DisplayMode, GridLine,
+    GridLineNameList, GridRareStyle, GridTrackList, LengthPct, LengthPctAuto, NamedGridLine,
+    OverflowMode, PositionKind, TrackSize,
 };
 use crate::{BoxId, FragmentId};
 
@@ -2823,12 +2824,16 @@ fn subgrid_line_names(style: &BoxStyle, axis: Axis, span: usize) -> Vec<Vec<Stri
     names
 }
 
+fn percent_length(basis: f32, pct: f32) -> f32 {
+    layout_length(percent_of(basis, pct))
+}
+
 fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
     match track {
         TrackSize::Px(px) => Some(*px),
-        TrackSize::Percent(pct) => basis.map(|basis| (basis * pct).max(0.0)),
+        TrackSize::Percent(pct) => basis.map(|basis| percent_length(basis, *pct).max(0.0)),
         TrackSize::Calc { px, pct } if *pct == 0.0 || basis.is_some() => {
-            Some((px + basis.unwrap_or(0.0) * pct).max(0.0))
+            Some(layout_length(px + basis.unwrap_or(0.0) * pct).max(0.0))
         }
         TrackSize::Math(math) => basis.map(|basis| math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, _) => fixed_track_px(min, basis),
@@ -2838,8 +2843,8 @@ fn fixed_track_px(track: &TrackSize, basis: Option<f32>) -> Option<f32> {
 fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
     match track {
         TrackSize::Px(px) => Some((*px).max(0.0)),
-        TrackSize::Percent(pct) => Some((basis * pct).max(0.0)),
-        TrackSize::Calc { px, pct } => Some((px + basis * pct).max(0.0)),
+        TrackSize::Percent(pct) => Some(percent_length(basis, *pct).max(0.0)),
+        TrackSize::Calc { px, pct } => Some(layout_length(px + basis * pct).max(0.0)),
         TrackSize::Math(math) => Some(math.resolve(basis).max(0.0)),
         TrackSize::MinMax(min, max) => {
             let min_px = auto_repeat_px(min, basis);
@@ -3653,12 +3658,14 @@ impl OwnColumn {
 fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
-        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| Sizing::Fixed(finite(basis * v))),
+        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| {
+            Sizing::Fixed(finite(percent_length(basis, *v)))
+        }),
         TrackSize::Calc { px, pct } => {
             if *pct != 0.0 && b.is_none() {
                 Sizing::Auto
             } else {
-                Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
+                Sizing::Fixed(finite(layout_length(px + b.unwrap_or(0.0) * pct)))
             }
         }
         TrackSize::Math(math) => b.map_or(Sizing::Auto, |basis| {
@@ -3673,12 +3680,14 @@ fn min_func(s: &TrackSize, b: Option<f32>) -> Sizing {
 fn max_func(s: &TrackSize, b: Option<f32>) -> Sizing {
     match s {
         TrackSize::Px(v) => Sizing::Fixed(finite(*v)),
-        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| Sizing::Fixed(finite(basis * v))),
+        TrackSize::Percent(v) => b.map_or(Sizing::Auto, |basis| {
+            Sizing::Fixed(finite(percent_length(basis, *v)))
+        }),
         TrackSize::Calc { px, pct } => {
             if *pct != 0.0 && b.is_none() {
                 Sizing::Auto
             } else {
-                Sizing::Fixed(finite(px + b.unwrap_or(0.0) * pct))
+                Sizing::Fixed(finite(layout_length(px + b.unwrap_or(0.0) * pct)))
             }
         }
         TrackSize::Math(math) => b.map_or(Sizing::Auto, |basis| {
@@ -6496,12 +6505,12 @@ fn definite_row_sizes(
             }
             TrackSize::Percent(v) => {
                 let avail = available?;
-                sizes[i] = (avail * v).max(0.0);
+                sizes[i] = percent_length(avail, *v).max(0.0);
                 fixed += sizes[i];
             }
             TrackSize::Calc { px, pct } => {
                 let avail = available?;
-                sizes[i] = (px + avail * pct).max(0.0);
+                sizes[i] = layout_length(px + avail * pct).max(0.0);
                 fixed += sizes[i];
             }
             TrackSize::Math(math) => {
