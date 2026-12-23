@@ -194,8 +194,15 @@ impl<'a> Islands<'a> {
                 *next = fragment.next_sibling;
                 let node = old.boxes.get(fragment.box_id)?;
                 let start = node.first_child.and_then(|child| old.boxes.get(child));
+                let starts_with_generated = start.is_some_and(|start| start.node_id.is_none());
+                let holds_first = first.is_some_and(|first| {
+                    old.boxes
+                        .children(fragment.box_id)
+                        .any(|child| old.boxes.get(child).and_then(|n| n.node_id) == Some(first))
+                });
                 if node.kind == BoxKind::AnonymousBlock
-                    && start.is_some_and(|start| start.node_id == first)
+                    && (start.is_some_and(|start| start.node_id == first)
+                        || starts_with_generated && holds_first)
                 {
                     return old.island(id);
                 }
