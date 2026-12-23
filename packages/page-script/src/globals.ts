@@ -23,6 +23,7 @@ import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-b
 import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
+import { installDomException } from "./dom-exception.ts";
 import { installMessageChannel } from "./message-channel.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
@@ -1685,129 +1686,7 @@ export function installGlobals(
       }
     }
 
-    {
-      const NativeDOMException = (globalThis as any).DOMException as
-        | (new (message?: string, name?: string) => Error)
-        | undefined;
-      const NAME_TO_CODE: Record<string, number> = {
-        IndexSizeError: 1,
-        HierarchyRequestError: 3,
-        WrongDocumentError: 4,
-        InvalidCharacterError: 5,
-        NoModificationAllowedError: 7,
-        NotFoundError: 8,
-        NotSupportedError: 9,
-        InUseAttributeError: 10,
-        InvalidStateError: 11,
-        SyntaxError: 12,
-        InvalidModificationError: 13,
-        NamespaceError: 14,
-        InvalidAccessError: 15,
-        TypeMismatchError: 17,
-        SecurityError: 18,
-        NetworkError: 19,
-        AbortError: 20,
-        URLMismatchError: 21,
-        QuotaExceededError: 22,
-        TimeoutError: 23,
-        InvalidNodeTypeError: 24,
-        DataCloneError: 25,
-      };
-      const CONSTANTS: Array<[string, number]> = [
-        ["INDEX_SIZE_ERR", 1],
-        ["DOMSTRING_SIZE_ERR", 2],
-        ["HIERARCHY_REQUEST_ERR", 3],
-        ["WRONG_DOCUMENT_ERR", 4],
-        ["INVALID_CHARACTER_ERR", 5],
-        ["NO_DATA_ALLOWED_ERR", 6],
-        ["NO_MODIFICATION_ALLOWED_ERR", 7],
-        ["NOT_FOUND_ERR", 8],
-        ["NOT_SUPPORTED_ERR", 9],
-        ["INUSE_ATTRIBUTE_ERR", 10],
-        ["INVALID_STATE_ERR", 11],
-        ["SYNTAX_ERR", 12],
-        ["INVALID_MODIFICATION_ERR", 13],
-        ["NAMESPACE_ERR", 14],
-        ["INVALID_ACCESS_ERR", 15],
-        ["VALIDATION_ERR", 16],
-        ["TYPE_MISMATCH_ERR", 17],
-        ["SECURITY_ERR", 18],
-        ["NETWORK_ERR", 19],
-        ["ABORT_ERR", 20],
-        ["URL_MISMATCH_ERR", 21],
-        ["QUOTA_EXCEEDED_ERR", 22],
-        ["TIMEOUT_ERR", 23],
-        ["INVALID_NODE_TYPE_ERR", 24],
-        ["DATA_CLONE_ERR", 25],
-      ];
-      const brand = new WeakMap<object, { message: string; name: string }>();
-      const DOMException = function (
-        this: unknown,
-        message: unknown = "",
-        name: unknown = "Error",
-      ): Error {
-        if (!new.target) {
-          throw new TypeError("Failed to construct 'DOMException': Please use the 'new' operator.");
-        }
-        const self = Reflect.construct(Error, [String(message)], new.target) as Error;
-        delete (self as any).message;
-        brand.set(self, { message: String(message), name: String(name) });
-        return self;
-      };
-      Object.setPrototypeOf(DOMException.prototype, Error.prototype);
-      Object.defineProperty(DOMException, "prototype", { writable: false });
-      const defineGetter = (
-        key: string,
-        read: (exception: { message: string; name: string }) => unknown,
-      ) => {
-        Object.defineProperty(DOMException.prototype, key, {
-          get(this: object) {
-            const domExceptionState = brand.get(this);
-            if (!domExceptionState) {
-              throw new TypeError(
-                `Illegal invocation: '${key}' getter called on an object that is not a DOMException`,
-              );
-            }
-            return read(domExceptionState);
-          },
-          enumerable: true,
-          configurable: true,
-        });
-      };
-      defineGetter("message", (exception) => exception.message);
-      defineGetter("name", (exception) => exception.name);
-      defineGetter("code", (exception) => NAME_TO_CODE[exception.name] ?? 0);
-      Object.defineProperty(DOMException.prototype, Symbol.toStringTag, {
-        value: "DOMException",
-        writable: false,
-        enumerable: false,
-        configurable: true,
-      });
-      for (const [key, value] of CONSTANTS) {
-        for (const target of [DOMException, DOMException.prototype]) {
-          Object.defineProperty(target, key, {
-            value,
-            writable: false,
-            enumerable: true,
-            configurable: false,
-          });
-        }
-      }
-      if (typeof NativeDOMException === "function") {
-        try {
-          Object.setPrototypeOf(NativeDOMException.prototype, DOMException.prototype);
-          Object.defineProperty(NativeDOMException.prototype, "constructor", {
-            value: DOMException,
-            writable: true,
-            enumerable: false,
-            configurable: true,
-          });
-        } catch {}
-      }
-      try {
-        (globalThis as any).DOMException = DOMException;
-      } catch {}
-    }
+    installDomException(ksGlobal);
 
     installMessageChannel(
       ksGlobal,
@@ -5644,6 +5523,7 @@ export function installGlobals(
       "HTMLMarqueeElement",
       "HTMLUnknownElement",
       "DOMException",
+      "QuotaExceededError",
       "DOMTokenList",
       "NamedNodeMap",
       "Attr",
