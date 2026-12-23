@@ -554,7 +554,7 @@ fn copy_values(values: &[Value]) -> Vec<Value> {
 mod tests {
     use super::*;
     use crate::value::{ObjectId, SymbolId};
-    use num_bigint::BigInt;
+    use crate::bigint::BigInt;
 
     fn ints(values: &[i32]) -> ElementsKind {
         ElementsKind::PackedI32(values.to_vec())

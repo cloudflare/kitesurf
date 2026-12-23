@@ -4,7 +4,7 @@
 
 //! BigInt constructor, width functions, and prototype methods wired to `bigint_ops`.
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 
 use super::convert::to_primitive;
 use super::number::{

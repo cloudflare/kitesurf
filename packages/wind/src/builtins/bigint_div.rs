@@ -4,7 +4,7 @@
 
 //! BigInt long division with reusable scratch buffers.
 
-use num_bigint::{BigInt, Sign};
+use crate::bigint::{BigInt, Sign};
 
 const MAX_CACHED_LIMBS: usize = 4096;
 const MAX_DIVISOR_LIMBS: usize = 64;
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn division_matches_num_bigint() {
+    fn division_matches_bigint() {
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
         let mut scratch = DivisionScratch::default();
         let signs = [Sign::Plus, Sign::Minus];

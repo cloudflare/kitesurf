@@ -7,7 +7,7 @@
 
 use core::ops::Range;
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;

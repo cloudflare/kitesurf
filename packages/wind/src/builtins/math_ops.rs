@@ -5,7 +5,7 @@
 //! Pure ES2025 `Math.*` kernels with ECMA-262 special-case handling.
 
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
-use num_bigint::{BigInt, Sign};
+use crate::bigint::{BigInt, Sign};
 
 use super::bigint_ops::round_shifted;
 use super::number_ops::decode_positive;

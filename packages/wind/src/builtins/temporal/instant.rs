@@ -111,7 +111,7 @@ fn get_epoch_nanoseconds(
     _a: &[Value],
 ) -> R<Value> {
     let ns = read_instant(vm, this)?.as_i128();
-    let big = num_bigint::BigInt::from(ns);
+    let big = crate::bigint::BigInt::from(ns);
     Ok(Value::from_bigint(vm.heap.alloc_bigint(big)))
 }
 

@@ -507,11 +507,11 @@ pub(crate) fn typed_array_get_with_host(
     match element {
         TypedElement::Number(number) => Some(Value::from_number(number)),
         TypedElement::BigInt(value) => {
-            let id = vm.heap.alloc_bigint(num_bigint::BigInt::from(value));
+            let id = vm.heap.alloc_bigint(crate::bigint::BigInt::from(value));
             Some(Value::from_bigint(id))
         }
         TypedElement::BigUint(value) => {
-            let id = vm.heap.alloc_bigint(num_bigint::BigInt::from(value));
+            let id = vm.heap.alloc_bigint(crate::bigint::BigInt::from(value));
             Some(Value::from_bigint(id))
         }
     }
@@ -520,7 +520,7 @@ fn to_bigint_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-) -> Result<num_bigint::BigInt, JsError> {
+) -> Result<crate::bigint::BigInt, JsError> {
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = (|| {
@@ -547,7 +547,7 @@ fn to_bigint_set(
                 .ok_or_else(|| type_error("invalid BigInt"));
         }
         if let Some(flag) = primitive.as_bool() {
-            return Ok(num_bigint::BigInt::from(i32::from(flag)));
+            return Ok(crate::bigint::BigInt::from(i32::from(flag)));
         }
         if let Some(id) = primitive.as_string() {
             let text = vm.heap.strings.to_rust_string_lossy(id);

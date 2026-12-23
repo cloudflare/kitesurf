@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::{BigInt, BigUint, Sign};
+use crate::bigint::{BigInt, BigUint, Sign};
 
 use super::number_ops::{
     decode_positive, is_js_whitespace, parse_digits, strip_radix_prefix, strip_sign,

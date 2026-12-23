@@ -4,7 +4,7 @@
 
 //! `Atomics` object and its static methods over integer TypedArrays.
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 
 use super::meta::{MethodSpec, install_methods};
 use super::object::{define_data, is_callable};

@@ -7,9 +7,9 @@
 #[cfg(not(any(feature = "local-number-formatters", feature = "host-delegation")))]
 compile_error!("Number formatting needs local-number-formatters or host-delegation");
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 #[cfg(feature = "local-number-formatters")]
-use num_bigint::BigUint;
+use crate::bigint::BigUint;
 
 use super::bigint_ops::to_f64;
 #[cfg(feature = "local-number-formatters")]

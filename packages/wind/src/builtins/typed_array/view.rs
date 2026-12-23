@@ -7,7 +7,7 @@
 #[path = "base64_hex.rs"]
 mod base64_hex;
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;

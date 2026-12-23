@@ -520,7 +520,8 @@ impl<'a> Compiler<'a> {
         } else {
             (10, cleaned)
         };
-        let value = num_bigint::BigInt::parse_bytes(digits.as_bytes(), radix).unwrap_or_default();
+        let value =
+            crate::bigint::BigInt::parse_bytes(digits.as_bytes(), radix).unwrap_or_default();
         let handle = self.heap.alloc_bigint(value);
         let packed = Value::from_bigint(handle);
         self.emit_const_value(dst, packed, span)

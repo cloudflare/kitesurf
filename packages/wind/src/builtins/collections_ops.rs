@@ -136,7 +136,7 @@ fn latin1_eq_utf16(latin: &[u8], utf16: &[u16]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
+    use crate::bigint::BigInt;
 
     use super::*;
     use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};

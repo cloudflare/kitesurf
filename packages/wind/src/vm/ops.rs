@@ -17,7 +17,7 @@ use crate::value::{ChunkId, ObjectId, StringId, Value};
 use super::{OpResult, Vm, exception, property};
 pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 use std::cmp::Ordering;
 
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
@@ -54,7 +54,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
         return vm
             .heap
             .bigint(id)
-            .is_some_and(|big| big != &num_bigint::BigInt::from(0));
+            .is_some_and(|big| big != &crate::bigint::BigInt::from(0));
     }
     !value.is_undetectable()
 }

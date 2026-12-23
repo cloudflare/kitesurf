@@ -38,7 +38,7 @@ pub use promise::{PromiseData, PromiseState};
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 use rustc_hash::FxHashMap;
 
 use crate::atom::Atom;

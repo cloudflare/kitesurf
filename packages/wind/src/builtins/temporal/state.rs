@@ -124,7 +124,7 @@ pub(crate) fn to_bigint(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
     message: &str,
-) -> R<num_bigint::BigInt> {
+) -> R<crate::bigint::BigInt> {
     if let Some(id) = value.as_bigint() {
         return vm
             .heap
@@ -133,7 +133,7 @@ pub(crate) fn to_bigint(
             .ok_or_else(|| err(ErrorKind::TypeError, message));
     }
     if let Some(flag) = value.as_bool() {
-        return Ok(num_bigint::BigInt::from(if flag { 1 } else { 0 }));
+        return Ok(crate::bigint::BigInt::from(if flag { 1 } else { 0 }));
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
@@ -165,8 +165,8 @@ pub(crate) fn to_bigint(
     Err(err(ErrorKind::TypeError, message))
 }
 
-fn bigint_to_i128(big: &num_bigint::BigInt) -> Option<i128> {
-    use num_bigint::Sign;
+fn bigint_to_i128(big: &crate::bigint::BigInt) -> Option<i128> {
+    use crate::bigint::Sign;
     let (sign, digits) = big.to_u64_digits();
     if digits.len() > 2 {
         return None;
