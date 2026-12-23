@@ -250,7 +250,8 @@ fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState)
 
 pub(crate) fn client_rects(doc: &WaveDoc, node: NodeId) -> Vec<Rect> {
     let page = page_scroll(doc);
-    doc.layout.client_rects(node)
+    doc.layout
+        .client_rects(node)
         .into_iter()
         .map(|rect| rect_from_viewport(rect, page))
         .collect()
