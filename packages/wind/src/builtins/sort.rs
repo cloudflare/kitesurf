@@ -6,31 +6,64 @@
 
 use core::cmp::Ordering;
 
-use crate::error::JsError;
+use crate::error::{ErrorKind, JsError};
 use crate::value::Value;
 
 const K_MIN_GALLOP_WINS: usize = 7;
 const K_MAX_BINARY_INSERTION_SORT_LENGTH: usize = 16;
+const MAX_RUN_STACK: usize = 64;
 const UNUSED_POWER_SLOT: u32 = u32::MAX;
 
+/// Result of one sort comparison, returned in a machine register instead of a multi-word
+/// `Result`. On `Error`, the caller inspects its out-of-band `Option<JsError>` slot.
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderStep {
+    Less = -1,
+    NotLess = 0,
+    Error = 1,
+}
+
+#[inline(always)]
+fn checked(order: OrderStep) -> Option<OrderStep> {
+    (order != OrderStep::Error).then_some(order)
+}
+
 /// Stable sort matching V8's `array-sort.tq` PowerSort comparator order.
-pub(crate) fn power_sort_values<F>(values: &mut [Value], compare: F) -> Result<(), JsError>
+pub(crate) fn power_sort_values<F>(values: &mut [Value], mut compare: F) -> Result<(), JsError>
 where
     F: FnMut(Value, Value) -> Result<Ordering, JsError>,
 {
-    let mut compare = compare;
+    let mut error = None;
+    let sorted = power_sort_steps(values, |left, right| match compare(left, right) {
+        Ok(Ordering::Less) => OrderStep::Less,
+        Ok(_) => OrderStep::NotLess,
+        Err(err) => {
+            error = Some(err);
+            OrderStep::Error
+        }
+    });
+    if sorted {
+        return Ok(());
+    }
+    Err(error.unwrap_or_else(|| JsError::new(ErrorKind::InternalError, "sort comparator failed")))
+}
+
+pub(crate) fn power_sort_steps<F>(values: &mut [Value], mut compare: F) -> bool
+where
+    F: FnMut(Value, Value) -> OrderStep,
+{
     let len = values.len();
     if len < K_MAX_BINARY_INSERTION_SORT_LENGTH {
-        binary_insertion_sort(values, 0, 0, len, &mut compare)?;
-        return Ok(());
+        return binary_insertion_sort(values, 0, 0, len, &mut compare);
     }
     let mut state = PowerSort {
         values,
-        temp: vec![Value::UNDEFINED; len.max(1)],
+        temp: vec![Value::UNDEFINED; len / 2],
         compare,
-        bases: vec![0; 64],
-        lengths: vec![0; 64],
-        powers: vec![UNUSED_POWER_SLOT; 64],
+        bases: [0; MAX_RUN_STACK],
+        lengths: [0; MAX_RUN_STACK],
+        powers: [UNUSED_POWER_SLOT; MAX_RUN_STACK],
         size: 0,
         min_gallop: K_MIN_GALLOP_WINS,
     };
@@ -38,14 +71,13 @@ where
 }
 
 /// Stable merge sort matching V8's `typed-array-sort.tq` comparator order.
-pub(crate) fn merge_sort_values<F>(values: &mut [Value], compare: F) -> Result<(), JsError>
+pub(crate) fn merge_sort_values<F>(values: &mut [Value], mut compare: F) -> Result<(), JsError>
 where
     F: FnMut(Value, Value) -> Result<Ordering, JsError>,
 {
     if values.len() < 2 {
         return Ok(());
     }
-    let mut compare = compare;
     let mut temp = vec![Value::UNDEFINED; values.len()];
     merge_sort_rec(values, &mut temp, &mut compare)
 }
@@ -100,9 +132,9 @@ fn binary_insertion_sort<F>(
     start_arg: usize,
     high: usize,
     compare: &mut F,
-) -> Result<(), JsError>
+) -> bool
 where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+    F: FnMut(Value, Value) -> OrderStep,
 {
     let mut start = if low == start_arg {
         start_arg + 1
@@ -116,7 +148,11 @@ where
         while left < right {
             let middle = left + ((right - left) >> 1);
             let middle_value = values[middle];
-            if compare(pivot, middle_value)? == Ordering::Less {
+            let order = compare(pivot, middle_value);
+            if order == OrderStep::Error {
+                return false;
+            }
+            if order == OrderStep::Less {
                 right = middle;
             } else {
                 left = middle + 1;
@@ -130,7 +166,7 @@ where
         values[left] = pivot;
         start += 1;
     }
-    Ok(())
+    true
 }
 
 fn reverse_range(values: &mut [Value], from: usize, to: usize) {
@@ -151,27 +187,27 @@ fn count_and_make_run<F>(
     low_arg: usize,
     high: usize,
     compare: &mut F,
-) -> Result<usize, JsError>
+) -> Option<usize>
 where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+    F: FnMut(Value, Value) -> OrderStep,
 {
     let low = low_arg + 1;
     if low == high {
-        return Ok(1);
+        return Some(1);
     }
     let mut run_length = 2;
     let mut previous = values[low];
-    let order = compare(previous, values[low - 1])?;
-    let descending = order == Ordering::Less;
+    let order = checked(compare(previous, values[low - 1]))?;
+    let descending = order == OrderStep::Less;
     let mut index = low + 1;
     while index < high {
         let current = values[index];
-        let order = compare(current, previous)?;
+        let order = checked(compare(current, previous))?;
         if descending {
-            if order != Ordering::Less {
+            if order != OrderStep::Less {
                 break;
             }
-        } else if order == Ordering::Less {
+        } else if order == OrderStep::Less {
             break;
         }
         previous = current;
@@ -181,7 +217,7 @@ where
     if descending {
         reverse_range(values, low_arg, low_arg + run_length);
     }
-    Ok(run_length)
+    Some(run_length)
 }
 
 fn node_power(s1: usize, n1: usize, n2: usize, n: usize) -> u32 {
@@ -199,19 +235,19 @@ fn gallop_left<F>(
     length: usize,
     hint: usize,
     compare: &mut F,
-) -> Result<usize, JsError>
+) -> Option<usize>
 where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+    F: FnMut(Value, Value) -> OrderStep,
 {
     let mut last_ofs: isize = 0;
     let mut offset: isize = 1;
-    let mut order = compare(values[base + hint], key)?;
-    if order == Ordering::Less {
+    let mut order = checked(compare(values[base + hint], key))?;
+    if order == OrderStep::Less {
         let max_ofs = (length - hint) as isize;
         while offset < max_ofs {
             let offset_value = values[base + hint + offset as usize];
-            order = compare(offset_value, key)?;
-            if order != Ordering::Less {
+            order = checked(compare(offset_value, key))?;
+            if order != OrderStep::Less {
                 break;
             }
             last_ofs = offset;
@@ -229,8 +265,8 @@ where
         let max_ofs = (hint + 1) as isize;
         while offset < max_ofs {
             let offset_value = values[base + hint - offset as usize];
-            order = compare(offset_value, key)?;
-            if order == Ordering::Less {
+            order = checked(compare(offset_value, key))?;
+            if order == OrderStep::Less {
                 break;
             }
             last_ofs = offset;
@@ -249,14 +285,14 @@ where
     last_ofs += 1;
     while last_ofs < offset {
         let middle = last_ofs + ((offset - last_ofs) >> 1);
-        order = compare(values[base + middle as usize], key)?;
-        if order == Ordering::Less {
+        order = checked(compare(values[base + middle as usize], key))?;
+        if order == OrderStep::Less {
             last_ofs = middle + 1;
         } else {
             offset = middle;
         }
     }
-    Ok(offset as usize)
+    Some(offset as usize)
 }
 
 fn gallop_right<F>(
@@ -266,19 +302,19 @@ fn gallop_right<F>(
     length: usize,
     hint: usize,
     compare: &mut F,
-) -> Result<usize, JsError>
+) -> Option<usize>
 where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+    F: FnMut(Value, Value) -> OrderStep,
 {
     let mut last_ofs: isize = 0;
     let mut offset: isize = 1;
-    let mut order = compare(key, values[base + hint])?;
-    if order == Ordering::Less {
+    let mut order = checked(compare(key, values[base + hint]))?;
+    if order == OrderStep::Less {
         let max_ofs = (hint + 1) as isize;
         while offset < max_ofs {
             let offset_value = values[base + hint - offset as usize];
-            order = compare(key, offset_value)?;
-            if order != Ordering::Less {
+            order = checked(compare(key, offset_value))?;
+            if order != OrderStep::Less {
                 break;
             }
             last_ofs = offset;
@@ -297,8 +333,8 @@ where
         let max_ofs = (length - hint) as isize;
         while offset < max_ofs {
             let offset_value = values[base + hint + offset as usize];
-            order = compare(key, offset_value)?;
-            if order == Ordering::Less {
+            order = checked(compare(key, offset_value))?;
+            if order == OrderStep::Less {
                 break;
             }
             last_ofs = offset;
@@ -316,50 +352,39 @@ where
     last_ofs += 1;
     while last_ofs < offset {
         let middle = last_ofs + ((offset - last_ofs) >> 1);
-        order = compare(key, values[base + middle as usize])?;
-        if order == Ordering::Less {
+        order = checked(compare(key, values[base + middle as usize]))?;
+        if order == OrderStep::Less {
             offset = middle;
         } else {
             last_ofs = middle + 1;
         }
     }
-    Ok(offset as usize)
+    Some(offset as usize)
 }
 
 struct PowerSort<'a, F> {
     values: &'a mut [Value],
     temp: Vec<Value>,
     compare: F,
-    bases: Vec<usize>,
-    lengths: Vec<usize>,
-    powers: Vec<u32>,
+    bases: [usize; MAX_RUN_STACK],
+    lengths: [usize; MAX_RUN_STACK],
+    powers: [u32; MAX_RUN_STACK],
     size: usize,
     min_gallop: usize,
 }
 
 impl<'a, F> PowerSort<'a, F>
 where
-    F: FnMut(Value, Value) -> Result<Ordering, JsError>,
+    F: FnMut(Value, Value) -> OrderStep,
 {
-    fn ensure_stack_capacity(&mut self, needed: usize) {
-        if self.bases.len() >= needed {
-            return;
-        }
-        let capacity = needed.next_power_of_two().max(64);
-        self.bases.resize(capacity, 0);
-        self.lengths.resize(capacity, 0);
-        self.powers.resize(capacity, UNUSED_POWER_SLOT);
-    }
-
     fn push_run(&mut self, base: usize, length: usize) {
         let size = self.size;
-        self.ensure_stack_capacity(size + 1);
         self.bases[size] = base;
         self.lengths[size] = length;
         self.size = size + 1;
     }
 
-    fn run(&mut self, length: usize) -> Result<(), JsError> {
+    fn run(&mut self, length: usize) -> bool {
         let mut remaining = length;
         let mut mr_step = length;
         let mut mr_mask = 0usize;
@@ -378,17 +403,21 @@ where
                 mr_accum -= mr_threshold;
                 min_run_length += 1;
             }
-            let mut current_run_length =
-                count_and_make_run(self.values, low, low + remaining, &mut self.compare)?;
+            let run = count_and_make_run(self.values, low, low + remaining, &mut self.compare);
+            let Some(mut current_run_length) = run else {
+                return false;
+            };
             if current_run_length < min_run_length {
                 let forced_run_length = min_run_length.min(remaining);
-                binary_insertion_sort(
+                if !binary_insertion_sort(
                     self.values,
                     low,
                     low + current_run_length,
                     low + forced_run_length,
                     &mut self.compare,
-                )?;
+                ) {
+                    return false;
+                }
                 current_run_length = forced_run_length;
             }
             if self.size == 0 {
@@ -398,10 +427,11 @@ where
                 let prev_len = self.lengths[self.size - 1];
                 let power = node_power(prev_base, prev_len, current_run_length, length);
                 while self.size > 1 && self.powers[self.size - 2] > power {
-                    self.merge_at(self.size - 2)?;
+                    if !self.merge_at(self.size - 2) {
+                        return false;
+                    }
                 }
                 let slot = self.size - 1;
-                self.ensure_stack_capacity(self.size + 1);
                 self.powers[slot] = power;
                 self.push_run(low, current_run_length);
             }
@@ -413,17 +443,19 @@ where
             if index > 0 && self.lengths[index - 1] < self.lengths[index + 1] {
                 index -= 1;
             }
-            self.merge_at(index)?;
+            if !self.merge_at(index) {
+                return false;
+            }
         }
-        Ok(())
+        true
     }
 
-    fn merge_at(&mut self, index: usize) -> Result<(), JsError> {
+    fn merge_at(&mut self, index: usize) -> bool {
         let stack_size = self.size;
         let mut base_a = self.bases[index];
         let mut length_a = self.lengths[index];
         let base_b = self.bases[index + 1];
-        let mut length_b = self.lengths[index + 1];
+        let length_b = self.lengths[index + 1];
         self.lengths[index] = length_a + length_b;
         if stack_size >= 3 && index == stack_size - 3 {
             self.bases[index + 1] = self.bases[index + 2];
@@ -432,30 +464,34 @@ where
         self.size = stack_size - 1;
 
         let key_right = self.values[base_b];
-        let skipped = gallop_right(
+        let Some(skipped) = gallop_right(
             self.values,
             key_right,
             base_a,
             length_a,
             0,
             &mut self.compare,
-        )?;
+        ) else {
+            return false;
+        };
         base_a += skipped;
         length_a -= skipped;
         if length_a == 0 {
-            return Ok(());
+            return true;
         }
         let key_left = self.values[base_a + length_a - 1];
-        length_b = gallop_left(
+        let Some(length_b) = gallop_left(
             self.values,
             key_left,
             base_b,
             length_b,
             length_b - 1,
             &mut self.compare,
-        )?;
+        ) else {
+            return false;
+        };
         if length_b == 0 {
-            return Ok(());
+            return true;
         }
         if length_a <= length_b {
             self.merge_low(base_a, length_a, base_b, length_b)
@@ -470,7 +506,7 @@ where
         length_a_arg: usize,
         base_b: usize,
         length_b_arg: usize,
-    ) -> Result<(), JsError> {
+    ) -> bool {
         enum Finish {
             Loop,
             Succeed,
@@ -502,8 +538,11 @@ where
             let mut wins_a = 0usize;
             let mut wins_b = 0usize;
             loop {
-                let order = compare(values[cursor_b], temp[cursor_temp])?;
-                if order == Ordering::Less {
+                let order = compare(values[cursor_b], temp[cursor_temp]);
+                if order == OrderStep::Error {
+                    return false;
+                }
+                if order == OrderStep::Less {
                     values[dest] = values[cursor_b];
                     dest += 1;
                     cursor_b += 1;
@@ -543,7 +582,11 @@ where
                 min_gallop = min_gallop.saturating_sub(1).max(1);
                 self.min_gallop = min_gallop;
                 let key = values[cursor_b];
-                wins_a = gallop_right(temp, key, cursor_temp, length_a, 0, compare)?;
+                let Some(new_wins_a) = gallop_right(temp, key, cursor_temp, length_a, 0, compare)
+                else {
+                    return false;
+                };
+                wins_a = new_wins_a;
                 if wins_a > 0 {
                     values[dest..dest + wins_a]
                         .copy_from_slice(&temp[cursor_temp..cursor_temp + wins_a]);
@@ -568,7 +611,11 @@ where
                     break;
                 }
                 let key = temp[cursor_temp];
-                wins_b = gallop_left(values, key, cursor_b, length_b, 0, compare)?;
+                let Some(new_wins_b) = gallop_left(values, key, cursor_b, length_b, 0, compare)
+                else {
+                    return false;
+                };
+                wins_b = new_wins_b;
                 if wins_b > 0 {
                     values.copy_within(cursor_b..cursor_b + wins_b, dest);
                     dest += wins_b;
@@ -607,7 +654,7 @@ where
             }
             Finish::Loop => {}
         }
-        Ok(())
+        true
     }
 
     fn merge_high(
@@ -616,7 +663,7 @@ where
         length_a_arg: usize,
         base_b: usize,
         length_b_arg: usize,
-    ) -> Result<(), JsError> {
+    ) -> bool {
         enum Finish {
             Loop,
             Succeed,
@@ -648,8 +695,11 @@ where
             let mut wins_a = 0usize;
             let mut wins_b = 0usize;
             loop {
-                let order = compare(temp[cursor_temp as usize], values[cursor_a as usize])?;
-                if order == Ordering::Less {
+                let order = compare(temp[cursor_temp as usize], values[cursor_a as usize]);
+                if order == OrderStep::Error {
+                    return false;
+                }
+                if order == OrderStep::Less {
                     values[dest as usize] = values[cursor_a as usize];
                     dest -= 1;
                     cursor_a -= 1;
@@ -689,8 +739,11 @@ where
                 min_gallop = min_gallop.saturating_sub(1).max(1);
                 self.min_gallop = min_gallop;
                 let key = temp[cursor_temp as usize];
-                let positioned =
-                    gallop_right(values, key, base_a, length_a, length_a - 1, compare)?;
+                let Some(positioned) =
+                    gallop_right(values, key, base_a, length_a, length_a - 1, compare)
+                else {
+                    return false;
+                };
                 wins_a = length_a - positioned;
                 if wins_a > 0 {
                     dest -= wins_a as isize;
@@ -712,7 +765,10 @@ where
                     break;
                 }
                 let key = values[cursor_a as usize];
-                let positioned = gallop_left(temp, key, 0, length_b, length_b - 1, compare)?;
+                let Some(positioned) = gallop_left(temp, key, 0, length_b, length_b - 1, compare)
+                else {
+                    return false;
+                };
                 wins_b = length_b - positioned;
                 if wins_b > 0 {
                     dest -= wins_b as isize;
@@ -762,7 +818,7 @@ where
             }
             Finish::Loop => {}
         }
-        Ok(())
+        true
     }
 }
 

@@ -5,10 +5,9 @@
 //! Functions that a built-in calls once per element. A typical one is so short that checking
 //! it before every call costs more than running it, so the built-in checks it once.
 
-use core::cmp::Ordering;
-
 use smallvec::SmallVec;
 
+use crate::builtins::sort::OrderStep;
 use crate::builtins::to_num;
 use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
@@ -19,8 +18,8 @@ use super::super::frame::{
     FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_GUARDED,
     FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
-use super::super::{NATIVE_WORK_PER_STEP, Vm, VmRunGuard};
-use super::start::{Place, find_plain, pass, push, rewind};
+use super::super::{NATIVE_WORK_PER_STEP, RunStep, Vm, VmRunGuard};
+use super::start::{Place, find_plain, pass, push, rewind, rewind_known};
 use super::{
     ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
     push_invoke_frame,
@@ -41,6 +40,7 @@ struct Direct {
     closure: ObjectId,
     chunk: ChunkId,
     this: Value,
+    params: u16,
     bound: SmallVec<[Value; 8]>,
 }
 
@@ -81,6 +81,7 @@ impl Direct {
             closure,
             chunk: target.chunk,
             this: constant_receiver(vm, target.entry, this)?,
+            params: target.entry.parameters() as u16,
             bound,
         })
     }
@@ -184,48 +185,198 @@ impl Callback {
         run(vm, host)
     }
 
-    /// Compares two values for a sort. Nothing else runs between two comparisons, so the frame
-    /// of one stays for the next, which then only has to replace the arguments.
+    /// Compares two values for a sort without returning a multi-word `Result` through memory.
+    /// Keeps the comparator frame alive across calls and checks safe points every 8 rounds.
     #[inline(never)]
-    pub(crate) fn order(
+    pub(crate) fn order_step(
         &self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
         left: Value,
         right: Value,
-    ) -> Result<Ordering, JsError> {
+        error: &mut Option<JsError>,
+    ) -> OrderStep {
+        if vm.fuel != u64::MAX
+            && let Err(err) = charge_order_work(vm)
+        {
+            *error = Some(err);
+            return OrderStep::Error;
+        }
+        let Some(direct) = &self.direct else {
+            return self.order_cold(vm, host, left, right, error);
+        };
+        if !direct.bound.is_empty() || vm.frames.len() <= self.callers {
+            return self.order_cold(vm, host, left, right, error);
+        }
+        rewind_known(vm, 2, usize::from(direct.params));
+        pass(vm, vm.top_reg_base(), direct.this, [left, right]);
+        let rounds = vm.tier_up.rounds.wrapping_add(1);
+        vm.tier_up.rounds = rounds;
+        if rounds & 7 == 0 {
+            vm.safe_point(host);
+        }
+        let roots = vm.heap.roots.len();
+        let step = vm.run_u32(host);
+        vm.heap.roots.truncate(roots);
+        let RunStep::Return(value) = step else {
+            return self.finish_order_slow(vm, host, roots, error);
+        };
+        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+            return take_order_error(vm, host, error);
+        }
+        if vm.pending_thrown_error.is_some() {
+            vm.clear_pending_thrown();
+        }
+        if let Some(int) = value.as_i32() {
+            return if int < 0 {
+                OrderStep::Less
+            } else {
+                OrderStep::NotLess
+            };
+        }
+        if value.is_f64() {
+            return if value.as_f64_unchecked() < 0.0 {
+                OrderStep::Less
+            } else {
+                OrderStep::NotLess
+            };
+        }
+        self.order_non_number(vm, host, value, error)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn order_cold(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        left: Value,
+        right: Value,
+        error: &mut Option<JsError>,
+    ) -> OrderStep {
         let args = [left, right];
         let result = match &self.direct {
             Some(direct) if direct.bound.is_empty() => {
                 if vm.frames.len() > self.callers {
                     rewind(vm, args.len());
                     pass(vm, vm.top_reg_base(), direct.this, args);
-                } else {
-                    direct.push(vm, args, FRAME_IS_ROUND)?;
+                } else if let Err(err) = direct.push(vm, args, FRAME_IS_ROUND) {
+                    *error = Some(err);
+                    return OrderStep::Error;
                 }
-                run(vm, host)?
+                run(vm, host)
             }
-            _ => self.invoke(vm, host, args)?,
+            _ => self.invoke(vm, host, args),
         };
-        if let Some(order) = result.as_i32() {
-            return Ok(order.cmp(&0));
+        match result {
+            Ok(value) => self.classify_order(vm, host, value, error),
+            Err(err) => {
+                *error = Some(err);
+                OrderStep::Error
+            }
         }
-        if !result.is_number() {
-            // The conversion can run code of the page, which must not find the function on the
-            // stack after it has returned.
-            self.release(vm);
-        }
-        let number = to_num(vm, host, result)?;
-        Ok(number.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
     }
 
-    /// Removes the frame that `order` has kept. A frame whose code could not be run is still there
-    /// as well, and nothing else would remove it.
+    #[cold]
+    #[inline(never)]
+    fn finish_order_slow(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        roots: usize,
+        error: &mut Option<JsError>,
+    ) -> OrderStep {
+        loop {
+            let step = vm.run_u32(host);
+            vm.heap.roots.truncate(roots);
+            let RunStep::Return(value) = step else {
+                continue;
+            };
+            if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+                return take_order_error(vm, host, error);
+            }
+            if vm.pending_thrown_error.is_some() {
+                vm.clear_pending_thrown();
+            }
+            return self.classify_order(vm, host, value, error);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn classify_order(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        value: Value,
+        error: &mut Option<JsError>,
+    ) -> OrderStep {
+        if let Some(int) = value.as_i32() {
+            return if int < 0 {
+                OrderStep::Less
+            } else {
+                OrderStep::NotLess
+            };
+        }
+        if value.is_f64() {
+            return if value.as_f64_unchecked() < 0.0 {
+                OrderStep::Less
+            } else {
+                OrderStep::NotLess
+            };
+        }
+        self.order_non_number(vm, host, value, error)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn order_non_number(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        value: Value,
+        error: &mut Option<JsError>,
+    ) -> OrderStep {
+        self.release(vm);
+        match to_num(vm, host, value) {
+            Ok(number) => {
+                if number < 0.0 {
+                    OrderStep::Less
+                } else {
+                    OrderStep::NotLess
+                }
+            }
+            Err(err) => {
+                *error = Some(err);
+                OrderStep::Error
+            }
+        }
+    }
+
+    /// Removes the frame that `order_step` has kept. A frame whose code could not be run is still
+    /// there as well, and nothing else would remove it.
     fn release(&self, vm: &mut Vm) {
         while vm.frames.len() > self.callers {
             pop_frame_for_unwind(vm);
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn charge_order_work(vm: &mut Vm) -> Result<(), JsError> {
+    vm.charge_work(super::super::ELEMENT_ACCESS_WORK)
+}
+
+#[cold]
+#[inline(never)]
+fn take_order_error(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    error: &mut Option<JsError>,
+) -> OrderStep {
+    *error = Some(vm.take_failure(host));
+    OrderStep::Error
 }
 
 #[inline(always)]
@@ -298,8 +449,8 @@ pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
     {
         return false;
     }
-    // A sort goes on with the same frame, see `Callback::order`. Its next comparison only has to
-    // replace the arguments.
+    // A sort goes on with the same frame, see `Callback::order_step`. Its next comparison only
+    // has to replace the arguments.
     if !frame.has_flag(FRAME_IS_ROUND) {
         vm.frames.pop();
     }
