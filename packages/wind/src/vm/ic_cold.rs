@@ -31,6 +31,10 @@ use super::{exception, property};
 const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
+mod elements;
+pub(super) use elements::{get_elem_by_name, set_elem_by_name};
+pub(crate) use elements::{get_elem_slow, set_elem_slow};
+use elements::{defines_in_place, set_elsewhere};
 
 pub(super) fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
@@ -221,7 +225,12 @@ fn describe_get(
             Found::Data(_) => IcKind::Dictionary,
             Found::Accessor(_) => IcKind::Accessor,
         };
-        return Some(make_entry(ShapeId::DICT, 0, pack_kind(kind)));
+        let slot = if kind == IcKind::Accessor {
+            u32::MAX
+        } else {
+            0
+        };
+        return Some(make_entry(ShapeId::DICT, slot, pack_kind(kind)));
     }
     if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
         return None;
@@ -482,13 +491,14 @@ pub(crate) fn read_prop_ic(
     obj: Value,
     pc: u32,
 ) -> OpResult {
-    super::call::store_pc(vm, pc + 1);
+    let Some(caller) = vm.frames.last_mut() else {
+        return OpResult::Unhandled;
+    };
+    caller.pc = pc + 1;
+    let (chunk, reg_end) = (caller.chunk, caller.reg_end as usize);
     // Getters can read each other without a single call, and setters can assign to each other. All
     // that this needs is still in the registers of the instruction.
     vm.safe_point(host);
-    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
-        return OpResult::Unhandled;
-    };
     let ic_index = usize::from(decode_c(word));
     let dest = decode_a(word);
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
@@ -498,6 +508,12 @@ pub(crate) fn read_prop_ic(
             JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
         );
     };
+    if cache.aux == IcKind::Accessor as u32
+        && cache.slot_or_pic < super::ic::GETTER_SLOTS
+        && super::call::enter_fast_getter(vm, cache, obj, dest, reg_end)
+    {
+        return OpResult::Caught;
+    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, pc) {
         return private_ops::read(vm, host, site, obj, Some(dest));
     }
@@ -508,7 +524,7 @@ pub(crate) fn read_prop_ic(
         return result;
     }
     let e = if may_have_accessor(cache.aux) {
-        match enter_getter(vm, host, cache, obj, dest, pc) {
+        match enter_getter(vm, host, cache, obj, dest, pc, chunk, ic_index) {
             Entered::Entered => return OpResult::Caught,
             Entered::Done(result) => return result,
             other => other,
@@ -636,191 +652,6 @@ fn get_prop_ic_with(
         }
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
-}
-
-/// Reads `object[key]` when that calls nothing, or a character of a string. `EMPTY` leaves the
-/// read to `get_elem_slow`. An `Option` or a result would go through memory.
-#[inline(never)]
-pub(super) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
-    match object.as_object() {
-        Some(id) => super::keyed::read(vm, id, key),
-        None => super::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY),
-    }
-}
-
-/// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns
-/// false and has changed nothing. A write to the global object also has to reach its binding.
-#[inline(never)]
-pub(super) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
-    let id = object
-        .as_object()
-        .filter(|&id| vm.global_object != Some(id));
-    id.is_some_and(|id| super::keyed::write(vm, id, key, value))
-}
-
-#[inline]
-pub(crate) fn get_elem_slow(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: Value,
-    mut key: Value,
-    key_slot: Option<usize>,
-    instr_pc: u32,
-) -> OpResult {
-    super::call::store_pc(vm, instr_pc + 1);
-    if let Some(slot) = key_slot
-        && key.is_object()
-        && !obj.is_nullish()
-    {
-        key = match super::ops::to_property_key(vm, host, key) {
-            Ok(value) => value,
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
-        };
-        vm.regs[slot] = key;
-    }
-    read_element(vm, host, obj, key, instr_pc)
-}
-
-/// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
-/// be converted. Plain objects never get here, so they do not pay for the check for a proxy.
-fn read_element(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    object: Value,
-    key: Value,
-    instr_pc: u32,
-) -> OpResult {
-    if is_proxy(vm, object) {
-        // Traps can use each other's proxies without a call, just like getters.
-        vm.safe_point(host);
-        if let Some(result) = enter_get_element(vm, object, key, instr_pc) {
-            return result;
-        }
-    }
-    match property::get_element(vm, host, object, key) {
-        Ok(value) => OpResult::Value(value),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
-    }
-}
-
-fn is_proxy(vm: &Vm, object: Value) -> bool {
-    object
-        .as_object()
-        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy)
-}
-
-/// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
-/// which grow or have holes.
-fn write_element(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    key: Value,
-    value: Value,
-    strict: bool,
-    instr_pc: u32,
-) -> OpResult {
-    if is_proxy(vm, target) {
-        vm.safe_point(host);
-        if let Some(result) = enter_set_element(vm, target, key, value, instr_pc) {
-            return result;
-        }
-    }
-    match property::set_element(vm, host, target, key, value, strict) {
-        Ok(_) => OpResult::Value(Value::TRUE),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
-    }
-}
-
-#[inline]
-pub(crate) fn set_elem_slow(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    key: Value,
-    value: Value,
-    instr_pc: u32,
-) -> OpResult {
-    super::call::store_pc(vm, instr_pc + 1);
-    let strict = vm
-        .frames
-        .last()
-        .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT));
-    if super::cold_ops::is_global_object(vm, target) {
-        let atom = match super::ops::value_to_atom(vm, host, key) {
-            Ok(atom) => atom,
-            Err(error) => return exception::raise_error(vm, instr_pc, error),
-        };
-        return match property::set_property(vm, host, target, atom, value, strict) {
-            Ok(written) => {
-                if written {
-                    super::cold_ops::sync_global_write(vm, atom, value);
-                }
-                OpResult::Value(Value::TRUE)
-            }
-            Err(error) => exception::raise_error(vm, instr_pc, error),
-        };
-    }
-    write_element(vm, host, target, key, value, strict, instr_pc)
-}
-
-/// Assigns to an object of the embedder or to a proxy. The assignments to all other objects need
-/// none of this, and should not have to make room for it on the stack.
-#[inline(never)]
-fn set_elsewhere(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    (chunk, ic_index): (ChunkId, usize),
-    cache: InlineCache,
-    target: Value,
-    value: Value,
-    instr_pc: u32,
-) -> OpResult {
-    let strict = is_strict_frame(vm);
-    let header = target.as_object().map(|id| vm.heap.header(id));
-    let written = if let Some(header) = header.filter(|header| header.kind == ObjectKind::Host) {
-        if cache.kind() == IcKind::Uninitialized {
-            let mut next = cache;
-            next.shape = header.shape;
-            next.slot_or_pic = 0;
-            next.aux = pack_kind(IcKind::HostDirect);
-            store_ic(vm, chunk, ic_index, next);
-        }
-        let written = host.host_set_prop(vm, header.host_handle(), target, cache.atom, value);
-        match written {
-            Ok(false) if strict => Err(JsError::new(
-                ErrorKind::TypeError,
-                "cannot set property on host object",
-            )),
-            other => other,
-        }
-    } else {
-        property::set_property(vm, host, target, cache.atom, value, strict)
-    };
-    match written {
-        Ok(written) => OpResult::Value(bool_value(written)),
-        Err(error) => exception::raise_error(vm, instr_pc, error),
-    }
-}
-
-/// An object literal always defines on a new object. A class field can meet anything that a
-/// constructor returned, and then the definition has to follow the rules of that object.
-fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
-    let Some(id) = target.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    let special = match header.kind {
-        ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray => true,
-        ObjectKind::RegExp | ObjectKind::Arguments => true,
-        ObjectKind::Array => atom == Atom::LENGTH,
-        _ => header.shape == ShapeId::PROXY || vm.global_object == Some(id),
-    };
-    if special || !header.is_extensible() || creates_on_first_use(vm, header, atom) {
-        return false;
-    }
-    let existing = property::own_private(vm, id, atom);
-    existing.is_none_or(|(flags, _, _)| flags == PropertyFlags::DEFAULT)
 }
 
 #[inline(always)]

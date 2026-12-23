@@ -481,6 +481,7 @@ pub fn evict_chunk(
         length: body.length,
         flags: body.flags.0,
     }));
+    chunks.note_eviction();
     Ok(true)
 }
 

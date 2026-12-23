@@ -21,9 +21,9 @@ const ROOM: usize = 1024;
 
 /// A function that can run, in the way its frame remembers it.
 #[derive(Clone, Copy)]
-pub(super) struct Target {
-    pub(super) chunk: ChunkId,
-    pub(super) closure: ObjectId,
+pub(crate) struct Target {
+    pub(crate) chunk: ChunkId,
+    pub(crate) closure: ObjectId,
     pub(super) entry: Entry,
     body: usize,
     upvals: usize,

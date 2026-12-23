@@ -22,6 +22,8 @@ use super::answer;
 const INDEX_BITS: u32 = 12;
 const ENTRIES: usize = 1 << INDEX_BITS;
 const ACCESSORS: usize = ENTRIES / 4;
+const GETTERS: usize = 256;
+pub(crate) const GETTER_SLOTS: u32 = GETTERS as u32;
 const INDEX_CHAINS: usize = 4;
 /// Stands for "not in the first prototype's shape"; no object can ever have this shape.
 /// The reserved shapes would not do, because a prototype can be a dictionary or empty.
@@ -33,6 +35,29 @@ pub(crate) const NO_HOLDER: ShapeId = ShapeId(u32::MAX);
 pub(crate) struct Accessor {
     pub(crate) getter: Value,
     pub(crate) setter: Value,
+}
+
+/// One pre-resolved JS getter for `read_prop_ic`: skips dict/proto lookups and `find_plain`.
+/// Not a GC root; `gc/sweep.rs` bumps all proto epochs on any freed object, invalidating it.
+#[derive(Clone, Copy)]
+struct GetterEntry {
+    subject: u64,
+    epoch: u32,
+    code_epoch: u32,
+    target: Option<crate::vm::call::Target>,
+    own: bool,
+    above: bool,
+}
+
+impl GetterEntry {
+    const EMPTY: Self = Self {
+        subject: 0,
+        epoch: 0,
+        code_epoch: 0,
+        target: None,
+        own: false,
+        above: false,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -141,13 +166,14 @@ impl Indices {
 
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time.
-#[derive(Clone)]
 pub(crate) struct ProtoCache {
     entries: Box<[Entry<Value>; ENTRIES]>,
     accessors: Box<[Entry<Accessor>; ACCESSORS]>,
     additions: Box<[Addition; ENTRIES]>,
     places: Box<[Place; ENTRIES]>,
     indices: [Indices; INDEX_CHAINS],
+    getters: Box<[GetterEntry; GETTERS]>,
+    getter_misses: u64,
 }
 
 impl ProtoCache {
@@ -158,6 +184,8 @@ impl ProtoCache {
             additions: Box::new([Addition::EMPTY; ENTRIES]),
             places: Box::new([Place::EMPTY; ENTRIES]),
             indices: [Indices::EMPTY; INDEX_CHAINS],
+            getters: Box::new([GetterEntry::EMPTY; GETTERS]),
+            getter_misses: 0,
         }
     }
 
@@ -167,6 +195,29 @@ impl ProtoCache {
         self.additions.fill(Addition::EMPTY);
         self.places.fill(Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
+        self.getters.fill(GetterEntry::EMPTY);
+        self.getter_misses = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn getter_misses(&self) -> u64 {
+        self.getter_misses
+    }
+}
+
+impl Clone for ProtoCache {
+    /// `getters` holds raw pointers into this VM's chunks and heap, so a clone starts empty.
+    /// All other tables store only values, shapes and epoch numbers.
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            accessors: self.accessors.clone(),
+            additions: self.additions.clone(),
+            places: self.places.clone(),
+            indices: self.indices,
+            getters: Box::new([GetterEntry::EMPTY; GETTERS]),
+            getter_misses: 0,
+        }
     }
 }
 
@@ -461,21 +512,122 @@ fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
 }
 
 #[inline(always)]
+fn probe_entry<T: Copy, const N: usize>(
+    vm: &Vm,
+    entries: &[Entry<T>; N],
+    start: ObjectId,
+    atom: Atom,
+) -> Option<Entry<T>> {
+    let subject = subject(start.raw(), atom);
+    let index = index_of(start.raw(), atom) % N;
+    for way in [index, index ^ 1] {
+        let Entry { key, value } = &entries[way];
+        if key.subject == subject && key.epoch == epoch(vm, start, key.above) {
+            return Some(Entry {
+                key: *key,
+                value: *value,
+            });
+        }
+    }
+    None
+}
+
+#[inline(always)]
 fn probe<T: Copy, const N: usize>(
     vm: &Vm,
     entries: &[Entry<T>; N],
     start: ObjectId,
     atom: Atom,
 ) -> Option<T> {
-    let subject = subject(start.raw(), atom);
-    let index = index_of(start.raw(), atom) % N;
-    for way in [index, index ^ 1] {
-        let Entry { key, value } = &entries[way];
-        if key.subject == subject && key.epoch == epoch(vm, start, key.above) {
-            return Some(*value);
-        }
+    probe_entry(vm, entries, start, atom).map(|entry| entry.value)
+}
+
+pub(crate) fn note_getter_miss(vm: &mut Vm) {
+    vm.proto_cache.getter_misses = vm.proto_cache.getter_misses.wrapping_add(1);
+}
+
+#[inline(always)]
+pub(crate) fn getter_at(
+    vm: &Vm,
+    header: ObjHeader,
+    id: ObjectId,
+    atom: Atom,
+    slot: u32,
+) -> Option<crate::vm::call::Target> {
+    if header.kind != ObjectKind::Ordinary
+        && (computes_properties(header) || creates_on_first_use(vm, header, atom))
+    {
+        return None;
+    }
+    let entry = *vm.proto_cache.getters.get(slot as usize)?;
+    let target = entry.target?;
+    if entry.own != (header.shape == ShapeId::DICT) {
+        return None;
+    }
+    let holder = if entry.own { id } else { header.proto? };
+    if entry.subject == subject(holder.raw(), atom)
+        && entry.code_epoch == vm.chunks.evictions()
+        && entry.epoch == epoch(vm, holder, entry.above)
+    {
+        return Some(target);
     }
     None
+}
+
+pub(crate) fn record_getter(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    target: crate::vm::call::Target,
+) -> Option<u32> {
+    if vm
+        .chunks
+        .get(target.chunk)
+        .and_then(|chunk| chunk.as_resident())
+        .is_none_or(|body| body.lazy_id().is_some())
+    {
+        return None;
+    }
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        && (computes_properties(header) || creates_on_first_use(vm, header, atom))
+    {
+        return None;
+    }
+    let (holder, epoch, own, above) = if header.shape == ShapeId::DICT {
+        if header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
+            return None;
+        }
+        let dict = vm.heap.dicts.get_raw(header.aux)?;
+        let entry = dict.get(atom)?;
+        if !entry.flags.is_accessor()
+            || entry.value.as_object() != Some(target.closure)
+            || entry.value.to_bits() == entry.setter.to_bits()
+        {
+            return None;
+        }
+        watch(vm, id, Some(id));
+        (id, vm.heap.shapes.proto_epoch_for(id), true, false)
+    } else {
+        let start = header.proto?;
+        let found = probe_entry(vm, &vm.proto_cache.accessors, start, atom)?;
+        if found.value.getter.as_object() != Some(target.closure)
+            || found.value.getter.to_bits() == found.value.setter.to_bits()
+        {
+            return None;
+        }
+        (start, found.key.epoch, false, found.key.above)
+    };
+    let slot = index_of(holder.raw(), atom) % GETTERS;
+    vm.proto_cache.getters[slot] = GetterEntry {
+        subject: subject(holder.raw(), atom),
+        epoch,
+        code_epoch: vm.chunks.evictions(),
+        target: Some(target),
+        own,
+        above,
+    };
+    Some(slot as u32)
 }
 
 fn insert<T: Copy, const N: usize>(

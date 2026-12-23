@@ -125,7 +125,9 @@ fn coerce_sloppy_this(
     let boxed = crate::builtins::number::box_primitive(vm, host, this)?;
     Ok(if boxed.is_undefined() { this } else { boxed })
 }
-pub(crate) use accessor::{call_getter, enter_field_init, enter_getter, enter_private, enter_setter};
+pub(crate) use accessor::{
+    call_getter, enter_fast_getter, enter_field_init, enter_getter, enter_private, enter_setter,
+};
 pub(crate) use callback::{Callback, finish_invoked, with_callback};
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::{apply_arguments, bound_function};
@@ -133,7 +135,7 @@ pub(crate) use leave::fast_return;
 pub(crate) use native::mark_shortcuts;
 pub(crate) use rounds::finish_round;
 pub(crate) use start::{
-    Place, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
+    Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };
 pub(crate) use super_call::{SuperPush, push_super};
 pub(crate) use trap::{
