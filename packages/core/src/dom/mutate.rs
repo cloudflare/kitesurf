@@ -362,6 +362,72 @@ fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
     attr_qname(key)
 }
 
+// Bit flags packed into `cloneSubtree`'s return value so JS skips post-clone walks.
+const CLONE_HAS_CHILDREN: u32 = 1 << 0;
+const CLONE_HAS_COMMENT: u32 = 1 << 1;
+const CLONE_HAS_SCRIPT: u32 = 1 << 2;
+const CLONE_HAS_CONTROL: u32 = 1 << 3;
+const CLONE_HAS_TEMPLATE: u32 = 1 << 4;
+
+fn clone_node_flags(doc: &Document, id: NodeId) -> u32 {
+    let Some(links) = doc.links(id) else {
+        return 0;
+    };
+    match links.kind {
+        NodeKind::Comment => CLONE_HAS_COMMENT,
+        NodeKind::Element => {
+            let Some(el) = doc.element(id) else {
+                return 0;
+            };
+            if el.ns.is_html() && &*el.local_name == "template" {
+                return CLONE_HAS_TEMPLATE;
+            }
+            let local = &*el.local_name;
+            if local.eq_ignore_ascii_case("script") {
+                CLONE_HAS_SCRIPT
+            } else if local.eq_ignore_ascii_case("input") || local.eq_ignore_ascii_case("textarea")
+            {
+                CLONE_HAS_CONTROL
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn clone_subtree_flags(doc: &Document, root: NodeId) -> u32 {
+    let mut flags = clone_node_flags(doc, root);
+    let Some(first) = doc
+        .links(children_parent(doc, root))
+        .and_then(|links| links.first_child())
+    else {
+        return flags;
+    };
+    flags |= CLONE_HAS_CHILDREN;
+    let all = CLONE_HAS_CHILDREN
+        | CLONE_HAS_COMMENT
+        | CLONE_HAS_SCRIPT
+        | CLONE_HAS_CONTROL
+        | CLONE_HAS_TEMPLATE;
+    let mut stack = Vec::new();
+    let mut current = Some(first);
+    while let Some(id) = current {
+        if let Some(next) = doc.links(id).and_then(|links| links.next_sibling) {
+            stack.push(next);
+        }
+        flags |= clone_node_flags(doc, id);
+        if flags == all {
+            break;
+        }
+        let child = doc
+            .links(children_parent(doc, id))
+            .and_then(|links| links.first_child());
+        current = child.or_else(|| stack.pop());
+    }
+    flags
+}
+
 fn can_have_children(doc: &Document, node: NodeId) -> bool {
     doc.links(node).is_some_and(|links| {
         matches!(
@@ -708,6 +774,30 @@ impl DomHandle {
         self.external_node_id(id)
     }
 
+    /// Deep-clones `node_id` and packs `(clone_id << 8) | flags` into an exact f64, or 0 on error.
+    #[wasm_bindgen(js_name = "cloneSubtree")]
+    pub fn clone_subtree(&self, node_id: u32) -> f64 {
+        let Some(source_id) = self.resolve_node_id(node_id) else {
+            return 0.0;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return 0.0,
+        };
+        if doc
+            .links(source_id)
+            .is_none_or(|links| links.kind == NodeKind::ShadowRoot)
+        {
+            drop(doc);
+            return 0.0;
+        }
+        let id = doc.deep_clone_node(source_id);
+        let flags = clone_subtree_flags(&doc, id);
+        drop(doc);
+        let ext = self.external_node_id(id);
+        ((u64::from(ext) << 8) | u64::from(flags)) as f64
+    }
+
     #[wasm_bindgen(js_name = "appendChildNode")]
     pub fn append_child_node(&self, parent_id: u32, child_id: u32) -> bool {
         let (Some(parent_id), Some(child_id)) = (
@@ -887,6 +977,55 @@ impl DomHandle {
             flags |= INSERT_FLAG_IN_DETACHED_PARENT;
         }
         i32::try_from(flags).unwrap_or(0)
+    }
+
+    /// Detaches every child of `parent_id` in one pass, returning `[flags, ...child_ids]`
+    /// or an empty vec without mutating when the caller must take the general path.
+    #[wasm_bindgen(js_name = "clearChildren")]
+    pub fn clear_children(
+        &self,
+        parent_id: u32,
+        want_names: bool,
+        forbid_iframes: bool,
+        check_detached: bool,
+    ) -> Vec<u32> {
+        let Some(parent) = self.resolve_node_id(parent_id) else {
+            return Vec::new();
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        if !can_have_children(&doc, parent) {
+            drop(doc);
+            return Vec::new();
+        }
+        if forbid_iframes && doc.has_iframe_elements() {
+            drop(doc);
+            return Vec::new();
+        }
+        let has_names = want_names && doc.has_id_descendant(parent);
+        let in_detached_parent = check_detached && !doc.is_in_document(parent);
+        let detached = doc.detach_all_children(parent);
+        drop(doc);
+        if !detached.is_empty() {
+            self.layout_dirty.set(true);
+        }
+        let mut flags: u32 = 0;
+        if has_names {
+            flags |= 1;
+        }
+        if in_detached_parent {
+            flags |= INSERT_FLAG_IN_DETACHED_PARENT;
+        }
+        let mut out = Vec::with_capacity(detached.len() + 1);
+        out.push(flags);
+        let mut handles = self.node_handles.borrow_mut();
+        for id in detached {
+            out.push(handles.external_for(id));
+        }
+        drop(handles);
+        out
     }
 
     /// Records that `contents_id` holds the content of the template `template_id`, which the

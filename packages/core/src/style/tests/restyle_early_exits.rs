@@ -21,8 +21,11 @@ fn first_fill_rgb(tree: &usvg::Tree) -> Option<(u8, u8, u8)> {
 }
 
 fn svg_tree(dom: &DomHandle, svg: u32) -> usvg::Tree {
+    let handles = dom.node_handles.borrow();
+    let id = handles.resolve(svg).expect("svg handle");
+    drop(handles);
     let doc = dom.doc_for_test().borrow();
-    let tree = doc.svgs.tree(crate::wave_node_id(svg));
+    let tree = doc.svgs.tree(id);
     let tree = usvg::Tree::clone(tree.expect("svg tree"));
     drop(doc);
     tree

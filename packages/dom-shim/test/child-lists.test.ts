@@ -16,6 +16,14 @@ let calls: string[] = [];
 let page: TrackingDom;
 
 class TrackingDom extends FakeDom {
+  // The shim binds the attribute calls to the first document of the process, so they go on from
+  // there to the page of the running test.
+  override setAttribute(id: number, name: string, value: string): boolean {
+    return FakeDom.prototype.setAttribute.call(page, id, name, value);
+  }
+  override removeAttribute(id: number, name: string): boolean {
+    return FakeDom.prototype.removeAttribute.call(page, id, name);
+  }
   detachedRoots(ids: Uint32Array): number[] {
     return Array.from(ids, (id) => {
       if (!this.nodes[id]) return -2;
@@ -31,6 +39,7 @@ beforeEach(() => {
   page = new TrackingDom("<ul><a></a><b></b><i></i></ul>");
   const handle = new Proxy(page, {
     get(target, name) {
+      if (name === "constructor") return FakeDom;
       const member: unknown = Reflect.get(target, name);
       if (typeof member !== "function") return member;
       return (...args: unknown[]): unknown => {

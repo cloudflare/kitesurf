@@ -17,7 +17,8 @@ use crate::NodeId;
 use crate::{DomHandle, LayoutMode, NodeHandleMap};
 use crate::dom::cdp::{
     check_node_budget, check_subtree_budget, describe_attributes, describe_node,
-    describe_node_identity, subtree_size, AttributeList, Subtree, SubtreeBudgetError,
+    describe_node_identity, describe_node_identity_code, identity_tag_table, subtree_size,
+    AttributeList, Subtree, SubtreeBudgetError, NODE_IDENTITY_BUSY, NODE_IDENTITY_MISSING,
     SUBTREE_BUDGET_BYTES,
 };
 
@@ -2207,6 +2208,26 @@ impl DomHandle {
         drop(doc);
         let info = info.ok_or_else(|| JsError::new("node not found"))?;
         serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    // Integer code for common nodes so wrapper creation skips serde object decoding.
+    #[wasm_bindgen(js_name = "nodeIdentityCode")]
+    pub fn node_identity_code(&self, node_id: u32) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return NODE_IDENTITY_MISSING;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(doc) => doc,
+            Err(_) => return NODE_IDENTITY_BUSY,
+        };
+        let code = describe_node_identity_code(&doc, internal_id).unwrap_or(NODE_IDENTITY_MISSING);
+        drop(doc);
+        code
+    }
+
+    #[wasm_bindgen(js_name = "identityTagTable")]
+    pub fn identity_tag_table(&self) -> String {
+        identity_tag_table()
     }
 
     /// An element's namespace (`""` for none), prefix (`""` for none) and local name, which

@@ -29,6 +29,7 @@ import {
   cachedSingleSelectChoice,
   explicitlySelected,
   storeSelectedness,
+  clearOptionSelectedness,
 } from "./select-options.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
@@ -135,9 +136,12 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     const opts = selectOptions(this);
     let chosen: HTMLOptionElement | null = null;
     for (let i = 0; i < opts.length; i++) {
-      const match = i === idx;
-      storeSelectedness(opts[i], { selected: match, dirty: true });
-      if (match) chosen = opts[i];
+      if (i === idx) {
+        storeSelectedness(opts[i], { selected: true, dirty: true });
+        chosen = opts[i];
+      } else {
+        clearOptionSelectedness(opts[i]);
+      }
     }
     if (chosen) selectClearedWith.delete(this);
     else selectClearedWith.set(this, opts);
@@ -155,9 +159,12 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     const opts = selectOptions(this);
     let matched: HTMLOptionElement | null = null;
     for (const o of opts) {
-      const match = matched === null && o.value === str;
-      storeSelectedness(o, { selected: match, dirty: true });
-      if (match) matched = o;
+      if (matched === null && o.value === str) {
+        storeSelectedness(o, { selected: true, dirty: true });
+        matched = o;
+      } else {
+        clearOptionSelectedness(o);
+      }
     }
     if (matched) selectClearedWith.delete(this);
     else selectClearedWith.set(this, opts);
@@ -261,9 +268,7 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
       if (bool && !p.multiple) {
         const siblings = selectOptions(p);
         for (const o of siblings) {
-          if (o !== this) {
-            storeSelectedness(o, { selected: false, dirty: true });
-          }
+          if (o !== this) clearOptionSelectedness(o);
         }
         resyncSelectLabel(p, p === owner ? this : undefined);
       } else {

@@ -77,16 +77,16 @@ The Rust driver runs the pinned `workerd bench` twice with the same
 [Worker cases](../scripts/hotpath/cases.mjs). Omit the filter to run all
 cases. Use `--quick` only to check that the cases work.
 
-| Filter            | Cases                                                                                                                                                                                                                                                                                                        |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `dom.*`           | `dom.parse` (including disposal), `dom.query`, `dom.query-all`, `dom.scan` (streaming source scan), `dom.set-text-1k` and `dom.set-text-64k` (a long ASCII string into Wasm), `dom.outer-html-bytes` and `dom.outer-html-stream` (serialize and read 1 MiB), `dom.outer-html-chunks` (the chunk reads alone) |
-| `style.*`         | `style.cascade` (selector matching), `style.inheritance` (subtree recoloring)                                                                                                                                                                                                                                |
-| `layout.*`        | `layout.initial`, `layout.read` (clean geometry), `layout.reflow` (width change), `layout.grid`, `layout.flex`, `layout.text` (font size and wrapping)                                                                                                                                                       |
-| `paint.*`         | `paint.record` (clean scene), `paint.scroll`, `paint.dirty` (background change)                                                                                                                                                                                                                              |
-| `js.*`            | `js.execution` (Boa evaluation), `js.dom-read`, `js.dom-write` (Boa calling the Wasm DOM bindings), `js.str-out-*` (a Boa string to V8), `js.str-in-*` (a V8 string into Boa), each ASCII, Latin-1 or CJK                                                                                                    |
-| `boa.*`           | [Boa workloads](../scripts/hotpath/boa-cases.mjs), including `boa.numeric`, `boa.crypto`, `boa.compile`, `boa.regexp` and `boa.sort`                                                                                                                                                                         |
-| `shim.*`          | `shim.append-rows`, `shim.attributes`, `shim.by-class`, `shim.bytes`, `shim.children`, `shim.class-list`, `shim.events`, `shim.options`, `shim.style`, `shim.style-lookup`, `shim.style-read` over a real `DomHandle`. `shim.bytes` reports retained JS bytes per element from Node `--expose-gc`            |
-| `memory.detached` | Clone, attach, detach and explicitly drop a subtree. Check that the node count returns to baseline.                                                                                                                                                                                                          |
+| Filter            | Cases                                                                                                                                                                                                                                                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dom.*`           | `dom.parse` (including disposal), `dom.query`, `dom.query-all`, `dom.scan` (streaming source scan), `dom.set-text-1k` and `dom.set-text-64k` (a long ASCII string into Wasm), `dom.outer-html-bytes` and `dom.outer-html-stream` (serialize and read 1 MiB), `dom.outer-html-chunks` (the chunk reads alone)                                                             |
+| `style.*`         | `style.cascade` (selector matching), `style.inheritance` (subtree recoloring)                                                                                                                                                                                                                                                                                            |
+| `layout.*`        | `layout.initial`, `layout.read` (clean geometry), `layout.reflow` (width change), `layout.grid`, `layout.flex`, `layout.text` (font size and wrapping)                                                                                                                                                                                                                   |
+| `paint.*`         | `paint.record` (clean scene), `paint.scroll`, `paint.dirty` (background change)                                                                                                                                                                                                                                                                                          |
+| `js.*`            | `js.execution` (Boa evaluation), `js.dom-read`, `js.dom-write` (Boa calling the Wasm DOM bindings), `js.str-out-*` (a Boa string to V8), `js.str-in-*` (a V8 string into Boa), each ASCII, Latin-1 or CJK                                                                                                                                                                |
+| `boa.*`           | [Boa workloads](../scripts/hotpath/boa-cases.mjs), including `boa.numeric`, `boa.crypto`, `boa.compile`, `boa.regexp` and `boa.sort`                                                                                                                                                                                                                                     |
+| `shim.*`          | `shim.append-rows`, `shim.attributes`, `shim.by-class`, `shim.bytes`, `shim.children`, `shim.class-list`, `shim.clone-rows`, `shim.dataset`, `shim.events`, `shim.first-access`, `shim.labels`, `shim.options`, `shim.style`, `shim.style-lookup`, `shim.style-read` over a real `DomHandle`. `shim.bytes` reports retained JS bytes per element from Node `--expose-gc` |
+| `memory.detached` | Clone, attach, detach and explicitly drop a subtree. Check that the node count returns to baseline.                                                                                                                                                                                                                                                                      |
 
 Paint cases record scenes, not pixels. The JS cases use the core's Boa
 bridge directly, not the full PageScript environment. The `boa.*` cases use
@@ -95,6 +95,14 @@ compilation and execution separately. For
 `memory.detached`, `liveBytesDelta` is the median change in live Wasm
 bytes after 32 cycles on a primed document. It includes retained allocator
 and document state, not just nodes. A positive value alone isn't a leak.
+
+For `shim.bytes`, each metric runs in an isolated Node `--expose-gc` worker
+sharing one compiled Wasm module and reports the settled JS data-heap delta
+per element from 2,000 to 4,000 live elements, excluding read-only, code and
+trusted spaces. Metric names are unchanged after `2b635fd89`, but earlier
+commits measured `used_heap_size` from 0 to 2,000 elements after a 32-element
+warm-up (which included one-time compiled code), so numbers before and after
+`2b635fd89` are not directly comparable.
 
 For a normal run:
 
@@ -281,7 +289,7 @@ instead so the macro doesn't also run during binding generation.
 
 The [Wasm backend](../scripts/hotpath/wasm.rs) uses the
 hotpath 0.34 macros and workerd's local `performance.now()` clock. It
-buffers up to 4096 completed calls per isolate between memory reads.
+buffers up to 65536 completed calls per isolate between memory reads.
 The client drains samples on the existing post-load and post-screenshot
 memory requests and feeds a [patched collector](../scripts/hotpath/external-timing.patch).
 The run fails if the buffer overflows.

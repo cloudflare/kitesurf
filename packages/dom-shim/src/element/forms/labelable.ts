@@ -50,7 +50,7 @@ function computeLabelsForControl(control: Element): Element[] {
 function labelsForControl(control: Element): NodeListCls {
   let nl = labelsNodeListCache.get(control);
   if (!nl) {
-    nl = makeNodeList(() => computeLabelsForControl(control));
+    nl = makeNodeList(() => computeLabelsForControl(control), null, "label");
     labelsNodeListCache.set(control, nl);
   }
   return nl;

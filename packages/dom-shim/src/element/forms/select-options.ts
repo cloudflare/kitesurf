@@ -92,6 +92,12 @@ function storeSelectedness(option: HTMLOptionElement, state: Selectedness): void
   if (option[KEYED_BY_OBJECT]) parsedOptionSelected.set(option, state);
   else optionSelected.set(option._id, state);
 }
+function clearOptionSelectedness(option: HTMLOptionElement): void {
+  const state = option[KEYED_BY_OBJECT]
+    ? parsedOptionSelected.get(option)
+    : optionSelected.get(option._id);
+  storeSelectedness(option, { selected: false, dirty: state?.dirty ?? false });
+}
 function explicitlySelected(option: HTMLOptionElement): boolean {
   const isParsed = option[KEYED_BY_OBJECT];
   const state = isParsed ? parsedOptionSelected.get(option) : optionSelected.get(option._id);
@@ -153,6 +159,7 @@ function resyncSelectLabel(select: Element | null, chosen?: HTMLOptionElement | 
 
 export {
   cachedSingleSelectChoice,
+  clearOptionSelectedness,
   explicitlySelected,
   isOptionEffectivelyDisabled,
   ownerSelectOf,

@@ -31,16 +31,26 @@ export function registerInlineStyleInvalidator(fn: (nodeId: number) => void): vo
 }
 
 let classSeq = 0;
+let idSeq = 0;
 let nameSeq = 0;
 let formSeq = 0;
+let labelSeq = 0;
 
 function bumpAttributeSeq(attr: string): void {
   if (attr === "class") {
     classSeq = (classSeq + 1) | 0;
     return;
   }
-  if (attr === "id" || attr === "name") {
+  if (attr === "id") {
+    idSeq = (idSeq + 1) | 0;
+    return;
+  }
+  if (attr === "name") {
     nameSeq = (nameSeq + 1) | 0;
+    return;
+  }
+  if (attr === "for") {
+    labelSeq = (labelSeq + 1) | 0;
     return;
   }
   if (attr === "form" || attr === "type") {
@@ -54,8 +64,10 @@ function bumpAttributeSeq(attr: string): void {
   if (attr.charCodeAt(0) === 0) {
     // Collision-encoded setAttributeNS keys are rare; refresh every attribute-sensitive list.
     classSeq = (classSeq + 1) | 0;
+    idSeq = (idSeq + 1) | 0;
     nameSeq = (nameSeq + 1) | 0;
     formSeq = (formSeq + 1) | 0;
+    labelSeq = (labelSeq + 1) | 0;
     bumpSelectSeq();
   }
 }
@@ -68,9 +80,11 @@ export function collectionSeq(kind: CollectionSeqKind): number {
     case "class":
       return (cs.childSeq + classSeq) | 0;
     case "name":
-      return (cs.childSeq + nameSeq) | 0;
+      return (cs.childSeq + idSeq + nameSeq) | 0;
     case "form":
-      return (cs.childSeq + nameSeq + formSeq) | 0;
+      return (cs.childSeq + idSeq + nameSeq + formSeq) | 0;
+    case "label":
+      return (cs.childSeq + idSeq + formSeq + labelSeq) | 0;
     case "select":
       return (cs.childSeq + selectSeq) | 0;
     default:
@@ -83,13 +97,15 @@ export function exposedNamesSeq(kind: CollectionSeqKind): number {
   switch (kind) {
     case "tree":
     case "name":
-      return (cs.childSeq + nameSeq) | 0;
+      return (cs.childSeq + idSeq + nameSeq) | 0;
     case "class":
-      return (cs.childSeq + classSeq + nameSeq) | 0;
+      return (cs.childSeq + classSeq + idSeq + nameSeq) | 0;
     case "form":
-      return (cs.childSeq + nameSeq + formSeq) | 0;
+      return (cs.childSeq + idSeq + nameSeq + formSeq) | 0;
+    case "label":
+      return (cs.childSeq + idSeq + nameSeq + formSeq + labelSeq) | 0;
     case "select":
-      return (cs.childSeq + selectSeq + nameSeq) | 0;
+      return (cs.childSeq + selectSeq + idSeq + nameSeq) | 0;
     default:
       return cs.mutationSeq | 0;
   }
@@ -136,7 +152,6 @@ export function bumpMutationSeq(hint?: MutationHint, attrsUnchanged = false): vo
   ) {
     inlineStyleInvalidator?.(-1);
   }
-  cs.lastMutationAt = Date.now();
   for (const h of postMutationHooks) {
     try {
       h(hint);

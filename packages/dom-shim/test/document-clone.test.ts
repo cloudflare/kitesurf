@@ -252,6 +252,30 @@ class FakeDom {
     if (inDetachedParent) flags |= 8;
     return flags;
   }
+  clearChildren(
+    parent: number,
+    wantNames: boolean,
+    forbidIframes: boolean,
+    checkDetached: boolean,
+  ): number[] {
+    const parentNode = this.nodes[parent];
+    if (!parentNode) return [];
+    if (parentNode.nodeType !== ELEMENT_NODE && parentNode.nodeType !== DOCUMENT_NODE) return [];
+    if (forbidIframes && this.nodes.some((node) => node.localName === "iframe")) return [];
+    const descendants = this.descendantsOf(parent);
+    const hasNames =
+      wantNames &&
+      descendants.some((id) =>
+        (this.nodes[id]?.attributes ?? []).some(
+          (entry, index) => index % 2 === 0 && entry === "id",
+        ),
+      );
+    const inDetachedParent = checkDetached && !this.isInclusiveAncestor(0, parent);
+    const detached = parentNode.childIds.slice();
+    for (const child of detached) this.detach(child);
+    const flags = (hasNames ? 1 : 0) | (inDetachedParent ? 8 : 0);
+    return [flags, ...detached];
+  }
   deepCloneNode(id: number): number {
     const source = this.nodes[id];
     if (!source) return 0;
@@ -268,6 +292,25 @@ class FakeDom {
       this.appendChildNode(copyId, this.deepCloneNode(child));
     }
     return copyId;
+  }
+  cloneSubtree(id: number): number {
+    const source = this.nodes[id];
+    if (!source) return 0;
+    const copyId = this.deepCloneNode(id);
+    let flags = source.childIds.length > 0 ? 1 : 0;
+    const scan = (nodeId: number): void => {
+      const node = this.nodes[nodeId];
+      if (node.nodeType === COMMENT_NODE) flags |= 2;
+      else if (node.nodeType === ELEMENT_NODE) {
+        const local = node.localName.toLowerCase();
+        if (local === "template") flags |= 16;
+        else if (local === "script") flags |= 4;
+        else if (local === "input" || local === "textarea") flags |= 8;
+      }
+      for (const child of node.childIds) scan(child);
+    };
+    scan(copyId);
+    return copyId * 256 + flags;
   }
   querySelectorInSubtree(): number {
     return -1;

@@ -722,6 +722,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (isShadowRootNode(node)) {
       throw new DOMException("importNode: cannot import a ShadowRoot", "NotSupportedError");
     }
+    const isDeep =
+      typeof deep === "object" && deep !== null ? !Reflect.get(deep, "selfOnly") : Boolean(deep);
     if (node.nodeType === ELEMENT_NODE) {
       // An element clones through createElementNS, which records its
       // namespace and qualified name; only attribute names and values are
@@ -739,12 +741,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       if (localName === "input" || localName === "textarea") copyControlState(el, clone);
       // The content of a template is not among its children. Reading it first also takes it out of
       // them in a template that the parser made.
-      const content = deep && localName === "template" ? el.content : undefined;
+      const content = isDeep && ns === HTML_NS && localName === "template" ? el.content : undefined;
       for (const child of content ? Array.from(content.childNodes) : []) {
         const childClone = this.importNode(child, true);
         if (childClone && "_id" in childClone) clone.content?.appendChild(childClone);
       }
-      if (deep && node.childNodes) {
+      if (isDeep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
           const childClone = this.importNode(child, true);
@@ -776,7 +778,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
       const frag = this.createDocumentFragment();
-      if (deep && node.childNodes) {
+      if (isDeep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const childClone = this.importNode(node.childNodes[i], true);
           // A child is never a document, so its import is a wrapper (with an _id).

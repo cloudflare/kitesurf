@@ -106,6 +106,19 @@ it("define and an insertion upgrade in tree order, along with other custom eleme
   expect(heard(() => body.append(tree))).toBe("i:made i:con a:made a:con i:made i:con");
 });
 
+it("cloning a customized built-in runs its constructor once", () => {
+  registry.define("x-btn", loggedClass("btn"), { extends: "button" });
+  const button = customized("button", "x-btn");
+  button.setAttribute("title", "v");
+  const container = make("div", make("span", "a"), button);
+  expect(heard(() => void button.cloneNode(false))).toBe("btn:made btn:title=v");
+  const copy = button.cloneNode(true) as Element;
+  expect(fake.isValue(copy._id)).toBe("x-btn");
+  expect(heard(() => body.append(container.cloneNode(true) as Element))).toBe(
+    "btn:made btn:title=v btn:con",
+  );
+});
+
 it("only an element with a name of its own has internals and joins forms", () => {
   registry.define("x-u", loggedClass("u"), { extends: "u" });
   const element = customized("u", "x-u");

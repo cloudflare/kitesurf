@@ -117,6 +117,9 @@ export class FakeDom {
   templateContents(): undefined {
     return undefined;
   }
+  setTemplateContents(_templateId: number, _contentsId: number): boolean {
+    return true;
+  }
   startupScan(): { namedIds: string; shadowTemplates: number[] } {
     return { namedIds: "", shadowTemplates: [] };
   }
@@ -134,7 +137,11 @@ export class FakeDom {
     return { attributes: this.nodes[id]?.attributes.slice() ?? [], attributeNamespaces: [] };
   }
   setAttribute(id: number, name: string, value: string): boolean {
-    this.removeAttribute(id, name);
+    const at = this.attributeIndex(id, name);
+    if (at >= 0) {
+      this.nodes[id].attributes[at + 1] = value;
+      return true;
+    }
     return this.nodes[id].attributes.push(name, value) > 0;
   }
   setNodeText(id: number, text: string): boolean {
@@ -147,7 +154,7 @@ export class FakeDom {
   getElementById(id: string): number {
     if (id === "") return -1;
     return (
-      this.withShadowTrees(0).find((nodeId) => {
+      this.descendantsOf(0).find((nodeId) => {
         if (this.nodes[nodeId].nodeType !== ELEMENT_NODE) return false;
         const at = this.attributeIndex(nodeId, "id");
         return at >= 0 && this.nodes[nodeId].attributes[at + 1] === id;
@@ -337,7 +344,7 @@ export class FakeDom {
   insertedResourceDescendants(): number[] {
     return [];
   }
-  // Simple comma-separated selectors: optional tag, `.class` tokens, and `[attr]` presence.
+  // Simple selectors: optional tag, .class tokens, and [attr] or [attr="value"].
   querySelectorAllInSubtree(root: number, selector: string): number[] {
     const selectors = selector
       .split(",")
@@ -361,9 +368,11 @@ export class FakeDom {
           if (!classes.includes(cls[1])) return false;
           rest = rest.slice(cls[0].length);
         } else if (rest.startsWith("[")) {
-          const attr = /^\[([a-zA-Z0-9_:-]+)\]/.exec(rest);
+          const attr = /^\[([a-zA-Z0-9_:-]+)(?:="([^"]*)")?\]/.exec(rest);
           if (!attr) return false;
-          if (this.attributeIndex(id, attr[1].toLowerCase()) < 0) return false;
+          const at = this.attributeIndex(id, attr[1].toLowerCase());
+          if (at < 0) return false;
+          if (attr[2] !== undefined && this.nodes[id].attributes[at + 1] !== attr[2]) return false;
           rest = rest.slice(attr[0].length);
         } else {
           return false;
@@ -389,11 +398,40 @@ export class FakeDom {
     for (const child of node.children) this.appendChildNode(copy, this.deepCloneNode(child));
     return copy;
   }
-  createElement(name: string): number {
-    return this.add(ELEMENT_NODE, name.toUpperCase(), name);
+  cloneSubtree(id: number): number {
+    const source = this.nodes[id];
+    if (!source || (source.nodeType === DOCUMENT_FRAGMENT_NODE && this.shadowHostId(id) >= 0)) {
+      return 0;
+    }
+    const copy = this.deepCloneNode(id);
+    let flags = source.children.length > 0 ? 1 : 0;
+    const scan = (nodeId: number): void => {
+      const node = this.nodes[nodeId];
+      if (node.nodeType === COMMENT_NODE) flags |= 2;
+      else if (node.nodeType === ELEMENT_NODE) {
+        const local = node.localName.toLowerCase();
+        if (local === "template") flags |= 16;
+        else if (local === "script") flags |= 4;
+        else if (local === "input" || local === "textarea") flags |= 8;
+      }
+      for (const child of node.children) scan(child);
+    };
+    scan(copy);
+    return copy * 256 + flags;
+  }
+  setCommentData(id: number, text: string): boolean {
+    const node = this.nodes[id];
+    if (!node || node.nodeType !== COMMENT_NODE) return false;
+    node.nodeValue = text;
+    return true;
   }
   createElementNS(_ns: string, name: string): number {
-    return this.createElement(name);
+    const colon = name.indexOf(":");
+    const local = colon >= 0 ? name.slice(colon + 1) : name;
+    return this.add(ELEMENT_NODE, name, local);
+  }
+  createElement(name: string): number {
+    return this.add(ELEMENT_NODE, name.toUpperCase(), name);
   }
   createTextNode(text: string): number {
     return this.add(TEXT_NODE, "#text", "", text);
@@ -478,6 +516,32 @@ export class FakeDom {
     let flags = content;
     if (inDetachedParent) flags |= 8;
     return flags;
+  }
+  clearChildren(
+    parent: number,
+    wantNames: boolean,
+    forbidIframes: boolean,
+    checkDetached: boolean,
+  ): number[] {
+    const parentNode = this.nodes[parent];
+    if (!parentNode) return [];
+    if (
+      parentNode.nodeType !== ELEMENT_NODE &&
+      parentNode.nodeType !== DOCUMENT_NODE &&
+      this.shadowHostId(parent) < 0
+    ) {
+      return [];
+    }
+    if (forbidIframes && this.nodes.some((node) => node.localName.toLowerCase() === "iframe")) {
+      return [];
+    }
+    const descendants = this.descendantsOf(parent);
+    const hasNames = wantNames && descendants.some((id) => this.attributeIndex(id, "id") >= 0);
+    const inDetachedParent = checkDetached && !this.isInclusiveAncestor(0, parent);
+    const detached = parentNode.children.slice();
+    for (const child of detached) this.detach(child);
+    const flags = (hasNames ? 1 : 0) | (inDetachedParent ? 8 : 0);
+    return [flags, ...detached];
   }
   dropNode(id: number): boolean {
     return this.removeNode(id);

@@ -15,6 +15,7 @@ mod font_face_unicode_range;
 mod id_map;
 mod lang_selector;
 mod node_handle;
+mod node_identity;
 mod noscript;
 mod outer_html;
 mod pending_images;

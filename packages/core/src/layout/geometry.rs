@@ -355,6 +355,7 @@ pub(crate) fn content_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     lines.map(|rect| rect_from_viewport(rect, page)).collect()
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn bounding_rect_for_node(doc: &WaveDoc, node: NodeId) -> Rect {
     bounding_rect_for_node_with_scroll(doc, node, doc.layout.scroll())
 }

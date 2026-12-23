@@ -40,6 +40,7 @@ import {
   pageUrl,
   activeElement,
   setActiveElement,
+  registerDocumentResetHook,
 } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
@@ -118,7 +119,7 @@ import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
 import {
-  mutationObserverCount,
+  wantsOldAttributeValues,
   recordAttributeMutation,
   hasChildListObserver,
   hasSubtreeObserver,
@@ -141,6 +142,7 @@ import {
   dropUnwrappedSubtrees,
   releaseAttr,
   stampOwnerDocument,
+  tryClearChildren,
 } from "../node-base.js";
 import type { DetachedDocument } from "../document.js";
 import type { HTMLFormElement } from "./forms/form.js";
@@ -166,6 +168,9 @@ const attrFlatCacheRing: (WeakRef<Element> | null)[] = new Array<WeakRef<Element
 ).fill(null);
 let attrFlatCacheCursor = 0;
 let attrFlatCacheEpoch = -1;
+// Empty attribute lists share one array per epoch so they stay cached without
+// evicting non-empty entries from the ring or adding a per-element slot.
+let emptyAttrFlat: string[] = [];
 
 function clearAttrFlatCacheRing(): void {
   for (let i = 0; i < ATTR_FLAT_CACHE_LIMIT; i++) {
@@ -176,6 +181,12 @@ function clearAttrFlatCacheRing(): void {
   attrFlatCacheCursor = 0;
 }
 
+registerDocumentResetHook(() => {
+  clearAttrFlatCacheRing();
+  emptyAttrFlat = [];
+  attrFlatCacheEpoch = -1;
+});
+
 function rememberAttrFlatCache(el: Element): void {
   const prev = attrFlatCacheRing[attrFlatCacheCursor]?.deref();
   if (prev !== undefined && prev !== el) prev._attrFlatCache = null;
@@ -183,14 +194,13 @@ function rememberAttrFlatCache(el: Element): void {
   attrFlatCacheCursor = (attrFlatCacheCursor + 1) % ATTR_FLAT_CACHE_LIMIT;
 }
 
-// Every read of `dataset` makes a new map, and pages read it once per write. All maps share one
-// handler, as a set of traps for each would be a dozen objects more.
-const datasetOwners = new WeakMap<object, Element>();
+// Weak refs keep dataset identity while held; expandos or prototype changes pin the map.
+const datasetCache = new WeakMap<object, WeakRef<Idl.DOMStringMap>>();
+const pinnedDatasets = new WeakMap<object, Idl.DOMStringMap>();
 
-function datasetOwner(backing: object): Element {
-  const owner = datasetOwners.get(backing);
-  if (!owner) throw new TypeError("Illegal invocation");
-  return owner;
+function defaultDatasetProto(): object {
+  const DSM = ksGlobal.DOMStringMap;
+  return DSM && DSM.prototype ? DSM.prototype : Object.prototype;
 }
 
 function dashToCamel(suffix: string): string | null {
@@ -200,15 +210,11 @@ function dashToCamel(suffix: string): string | null {
 
 function listDataAttrs(owner: Element): string[] {
   const names = new Set<string>();
-  try {
-    for (const a of owner.attributes || []) {
-      if (!a) continue;
-      const nm = a.name || a.nodeName;
-      if (typeof nm !== "string" || !nm.startsWith("data-")) continue;
-      const camel = dashToCamel(nm.slice(5));
-      if (camel !== null) names.add(camel);
-    }
-  } catch {}
+  for (const nm of owner._attrExposedNames()) {
+    if (!nm.startsWith("data-")) continue;
+    const camel = dashToCamel(nm.slice(5));
+    if (camel !== null) names.add(camel);
+  }
   return Array.from(names);
 }
 
@@ -218,52 +224,125 @@ function isInvalidDatasetName(name: string): boolean {
   return /-[a-z]/.test(name);
 }
 
-const datasetHandler: ProxyHandler<Record<string, string>> = {
-  get(t, prop, receiver) {
+function syncDatasetPin(owner: Element, target: Record<string, string>): void {
+  const needsPin =
+    Reflect.ownKeys(target).length > 0 || Object.getPrototypeOf(target) !== defaultDatasetProto();
+  if (!needsPin) {
+    pinnedDatasets.delete(owner);
+    return;
+  }
+  const proxy = datasetCache.get(owner)?.deref();
+  if (proxy) pinnedDatasets.set(owner, proxy);
+}
+
+class DatasetHandler implements ProxyHandler<Record<string, string>> {
+  readonly owner: Element;
+  constructor(owner: Element) {
+    this.owner = owner;
+  }
+  get(t: Record<string, string>, prop: string | symbol, receiver: unknown): unknown {
     if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-      const v = datasetOwner(t).getAttribute("data-" + camelToDash(prop));
+      const v = this.owner.getAttribute("data-" + camelToDash(prop));
       if (v !== null) return v;
     }
     return Reflect.get(t, prop, receiver);
-  },
-  set(t, prop, value) {
-    if (typeof prop !== "string") return false;
+  }
+  set(
+    t: Record<string, string>,
+    prop: string | symbol,
+    value: unknown,
+    receiver: unknown,
+  ): boolean {
+    if (typeof prop !== "string") {
+      const ok = Reflect.set(t, prop, value, receiver);
+      if (ok) syncDatasetPin(this.owner, t);
+      return ok;
+    }
+    const proxy = datasetCache.get(this.owner)?.deref();
+    if (proxy !== undefined && receiver !== proxy) {
+      return Reflect.set(t, prop, value, receiver);
+    }
     if (isInvalidDatasetName(prop)) {
       throw new DOMException(
         "dataset name contains '-' followed by a lowercase ASCII letter",
         "SyntaxError",
       );
     }
-    datasetOwner(t).setAttribute("data-" + camelToDash(prop), String(value));
+    this.owner.setAttribute("data-" + camelToDash(prop), String(value));
     return true;
-  },
-  has(t, prop) {
+  }
+  defineProperty(
+    t: Record<string, string>,
+    prop: string | symbol,
+    descriptor: PropertyDescriptor,
+  ): boolean {
+    if (typeof prop !== "string") {
+      const ok = Reflect.defineProperty(t, prop, descriptor);
+      if (ok) syncDatasetPin(this.owner, t);
+      return ok;
+    }
+    // Accessors are rejected per spec; non-configurable would violate Proxy invariants on t.
+    if ("get" in descriptor || "set" in descriptor || descriptor.configurable === false) {
+      return false;
+    }
+    if (isInvalidDatasetName(prop)) {
+      throw new DOMException(
+        "dataset name contains '-' followed by a lowercase ASCII letter",
+        "SyntaxError",
+      );
+    }
+    this.owner.setAttribute("data-" + camelToDash(prop), String(descriptor.value));
+    return true;
+  }
+  setPrototypeOf(t: Record<string, string>, proto: object | null): boolean {
+    const ok = Reflect.setPrototypeOf(t, proto);
+    if (ok) syncDatasetPin(this.owner, t);
+    return ok;
+  }
+  preventExtensions(): boolean {
+    // Platform objects with named properties reject preventExtensions so ownKeys stays valid.
+    return false;
+  }
+  has(t: Record<string, string>, prop: string | symbol): boolean {
     if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-      if (datasetOwner(t).hasAttribute("data-" + camelToDash(prop))) return true;
+      if (this.owner.hasAttribute("data-" + camelToDash(prop))) return true;
     }
     return Reflect.has(t, prop);
-  },
-  deleteProperty(t, prop) {
-    if (typeof prop !== "string") return false;
+  }
+  deleteProperty(t: Record<string, string>, prop: string | symbol): boolean {
+    if (typeof prop !== "string") {
+      const ok = Reflect.deleteProperty(t, prop);
+      if (ok) syncDatasetPin(this.owner, t);
+      return ok;
+    }
     if (isInvalidDatasetName(prop)) return true;
-    datasetOwner(t).removeAttribute("data-" + camelToDash(prop));
+    this.owner.removeAttribute("data-" + camelToDash(prop));
     return true;
-  },
-  ownKeys(t) {
-    return listDataAttrs(datasetOwner(t));
-  },
-  getOwnPropertyDescriptor(t, prop) {
-    if (typeof prop !== "string") return undefined;
-    const owner = datasetOwner(t);
-    if (!listDataAttrs(owner).includes(prop)) return undefined;
-    return {
-      value: owner.getAttribute("data-" + camelToDash(prop)),
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    };
-  },
-};
+  }
+  ownKeys(t: Record<string, string>): Array<string | symbol> {
+    const keys: Array<string | symbol> = listDataAttrs(this.owner);
+    const own = Reflect.ownKeys(t);
+    for (let i = 0; i < own.length; i++) keys.push(own[i]);
+    return keys;
+  }
+  getOwnPropertyDescriptor(
+    t: Record<string, string>,
+    prop: string | symbol,
+  ): PropertyDescriptor | undefined {
+    if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
+      const value = this.owner.getAttribute("data-" + camelToDash(prop));
+      if (value !== null) {
+        return {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        };
+      }
+    }
+    return Reflect.getOwnPropertyDescriptor(t, prop);
+  }
+}
 type PseudoElementStub = { readonly type: string; readonly element: Element };
 type OffsetMetrics = {
   parent?: unknown;
@@ -1218,17 +1297,21 @@ class Element extends NodeBase implements Idl.Element {
     const curSeqEarly = ksState().attrSeq | 0;
     if (curSeqEarly !== attrFlatCacheEpoch) {
       clearAttrFlatCacheRing();
+      emptyAttrFlat = [];
       attrFlatCacheEpoch = curSeqEarly;
     }
-    if (this._attrFlatCache !== null) {
-      return this._attrFlatCache;
+    const cached = this._attrFlatCache;
+    if (cached !== null) {
+      if (cached.length > 0 || cached === emptyAttrFlat) return cached;
+      this._attrFlatCache = null;
     }
     // attributeList, not nodeInfo: _info stays the identity record shared by elements of one name.
     try {
       const fresh = dom.attributeList(this._id);
-      const arr = fresh?.attributes ?? NO_ATTRIBUTES;
+      const raw = fresh?.attributes;
+      const arr = raw && raw.length > 0 ? raw : emptyAttrFlat;
       this._attrFlatCache = arr;
-      rememberAttrFlatCache(this);
+      if (arr.length > 0) rememberAttrFlatCache(this);
       if (fresh) syncParsedAttributeNamespaces(this, fresh.attributeNamespaces);
       return arr;
     } catch {
@@ -1332,7 +1415,7 @@ class Element extends NodeBase implements Idl.Element {
         ? ksInternals.notifyCustomElementAttributeChanged
         : null;
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook ? null : this.getAttribute(finalName);
+      !wantsOldAttributeValues() && !customAttributeHook ? null : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
     this._attrFlatCache = null;
@@ -1437,7 +1520,7 @@ class Element extends NodeBase implements Idl.Element {
     releaseCachedAttr(this, wasmKey);
     const removingNs = nsMap && nsMap.get(wasmKey);
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook
+      !wantsOldAttributeValues() && !customAttributeHook
         ? null
         : (() => {
             const flat2 = this._attrFlat();
@@ -1986,6 +2069,10 @@ class Element extends NodeBase implements Idl.Element {
   }
   __setInnerHTML(htmlText: string, scriptingOff = inScriptlessDocument(this)): void {
     maybeScheduleSlotchange(this._id);
+    if (htmlText.length === 0 && !isTemplateElement(this._id) && tryClearChildren(this, false)) {
+      bumpMutationSeq(undefined, true);
+      return;
+    }
     const parse = { html: htmlText, ...(scriptingOff && { scriptingOff }) };
     // Keep old child wrappers for childList records that expose them in removedNodes.
     if (isTemplateElement(this._id)) {
@@ -2807,8 +2894,7 @@ class Element extends NodeBase implements Idl.Element {
   select(): void {}
   setSelectionRange(_start: number, _end: number, _dir?: string): void {}
 
-  // HTML, SVG and MathML elements expose dataset. Names with an ASCII uppercase
-  // letter after data- are not exposed.
+  // HTML, SVG and MathML elements expose dataset; names with uppercase after data- are skipped.
   // https://html.spec.whatwg.org/#concept-domstringmap-pairs
   get dataset(): Idl.DOMStringMap | undefined {
     const ns = this.namespaceURI;
@@ -2816,12 +2902,13 @@ class Element extends NodeBase implements Idl.Element {
       // Other namespaces share this wrapper but have no dataset property.
       return undefined;
     }
-    const DSM = ksGlobal.DOMStringMap;
-    const backing: Record<string, string> = Object.create(
-      DSM && DSM.prototype ? DSM.prototype : Object.prototype,
-    );
-    datasetOwners.set(backing, this);
-    return new Proxy(backing, datasetHandler);
+    let cached = datasetCache.get(this)?.deref();
+    if (!cached) {
+      const backing: Record<string, string> = Object.create(defaultDatasetProto());
+      cached = new Proxy(backing, new DatasetHandler(this));
+      datasetCache.set(this, new WeakRef(cached));
+    }
+    return cached;
   }
   // Fires blur, focusout, focus, then focusin. Boxless and skipped elements do not take focus,
   // except a display: contents element whose ancestors are rendered.
