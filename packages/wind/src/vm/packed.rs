@@ -9,7 +9,7 @@ use crate::compiler::bytecode::{BinaryConstOp, Opcode};
 use crate::host::HostHooks;
 use crate::value::{TAG_SPECIAL, Value};
 
-use super::{OpResult, Vm, arguments, cold_ops, dispatch_cold, ic, ops};
+use super::{CallOutcome, OpResult, Vm, arguments, cold_ops, dispatch_cold, ic, ops};
 
 /// An `OpResult` in eight bytes. No value has either of the two numbers below, because the bits
 /// under this tag only tell `undefined`, `null`, booleans and `EMPTY` apart.
@@ -31,6 +31,25 @@ impl From<OpResult> for Packed {
 }
 
 impl Packed {
+    #[inline(always)]
+    pub(super) fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    #[inline(always)]
+    pub(super) fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(super) fn from_call(outcome: CallOutcome) -> Self {
+        Self(match outcome {
+            CallOutcome::Value(value) => value.to_bits(),
+            CallOutcome::Pushed | CallOutcome::Caught => CAUGHT,
+            CallOutcome::Unhandled => UNHANDLED,
+        })
+    }
+
     #[inline(always)]
     pub(super) fn is_value(self) -> bool {
         (self.0 | 1) != UNHANDLED

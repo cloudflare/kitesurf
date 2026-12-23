@@ -3,40 +3,61 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::builtins::date::cache as date_cache;
-use crate::builtins::string_ops;
+use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
+use crate::builtins::typed_array_ops::TypedArrayKind;
+use crate::builtins::{math_ops, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::Text;
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
+use crate::vm::ops;
+
+use super::{bool_value, number, weak_map_value};
+
 #[inline(never)]
-pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Option<Value> {
-    let id = this.as_string()?;
-    let Text::Latin1(bytes) = vm.heap.strings.text(id)? else {
-        return None;
+pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
+    let Some(id) = this.as_string() else {
+        return Value::EMPTY;
     };
-    let mapped = string_ops::case_ascii_short(bytes, to_upper)?;
-    vm.charge_work(bytes.len() as u64).ok()?;
+    let Some(Text::Latin1(bytes)) = vm.heap.strings.text(id) else {
+        return Value::EMPTY;
+    };
+    let Some(mapped) = string_ops::case_ascii_short(bytes, to_upper) else {
+        return Value::EMPTY;
+    };
+    if vm.charge_work(bytes.len() as u64).is_err() {
+        return Value::EMPTY;
+    }
     let result = match mapped {
         None => id,
         Some((buf, len)) => vm.heap.strings.alloc_short_ascii(buf, len),
     };
-    Some(Value::from_string(result))
+    Value::from_string(result)
 }
 
 #[inline(never)]
-pub(super) fn string_replace(
-    vm: &mut Vm,
-    this: Value,
-    search: Value,
-    with: Value,
-) -> Option<Value> {
-    let ids = [this.as_string()?, search.as_string()?, with.as_string()?];
-    let (result, work) =
-        crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)?;
-    vm.charge_work(work).ok()?;
-    Some(Value::from_string(result))
+pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Value) -> Value {
+    let Some(this) = this.as_string() else {
+        return Value::EMPTY;
+    };
+    let Some(search) = search.as_string() else {
+        return Value::EMPTY;
+    };
+    let Some(with) = with.as_string() else {
+        return Value::EMPTY;
+    };
+    let ids = [this, search, with];
+    let Some((result, work)) =
+        crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)
+    else {
+        return Value::EMPTY;
+    };
+    if vm.charge_work(work).is_err() {
+        return Value::EMPTY;
+    }
+    Value::from_string(result)
 }
 
 #[inline]
@@ -46,16 +67,210 @@ pub(super) fn date_time(vm: &Vm, this: Value) -> Option<f64> {
     (header.kind == ObjectKind::Date).then(|| f64::from_bits(header.payload))
 }
 
-#[inline]
-pub(super) fn date_local_parts(
-    vm: &Vm,
-    host: &dyn HostHooks<Vm>,
-    this: Value,
-) -> Option<Option<date_cache::DateParts>> {
-    let t = date_time(vm, this)?;
+#[inline(never)]
+pub(super) fn date_part(vm: &Vm, host: &dyn HostHooks<Vm>, field: u8, this: Value) -> Value {
+    let Some(t) = date_time(vm, this) else {
+        return Value::EMPTY;
+    };
     if !t.is_finite() {
-        return Some(None);
+        return Value::from_f64(f64::NAN);
     }
     let local = t + f64::from(host.local_tz_offset_ms(t));
-    Some(local.is_finite().then(|| date_cache::parts(local as i64)))
+    if !local.is_finite() {
+        return Value::from_f64(f64::NAN);
+    }
+    let parts = date_cache::parts(local as i64);
+    let value = match field {
+        0 => parts.year,
+        1 => i32::from(parts.month),
+        2 => i32::from(parts.date),
+        3 => i32::from(parts.week_day),
+        4 => i32::from(parts.hours),
+        5 => i32::from(parts.minutes),
+        6 => i32::from(parts.seconds),
+        _ => i32::from(parts.millis),
+    };
+    Value::from_i32(value)
+}
+
+#[inline(never)]
+pub(super) fn weak_map_get(vm: &Vm, this: Value, key: Value, has_only: bool) -> Value {
+    let Some(value) = weak_map_value(vm, this, key) else {
+        return Value::EMPTY;
+    };
+    if has_only {
+        bool_value(value.is_some())
+    } else {
+        value.unwrap_or(Value::UNDEFINED)
+    }
+}
+
+#[inline(never)]
+pub(super) fn extreme_f64(a: f64, b: f64, smaller: bool) -> Value {
+    let pair = [a, b];
+    number(if smaller {
+        math_ops::min(&pair)
+    } else {
+        math_ops::max(&pair)
+    })
+}
+
+/// Returns the buffer, byte offset, and length of an ordinary in-bounds DataView. `None` leaves
+/// detached, external, resizable, shared, tracking, or out-of-bounds views to the generic path.
+#[inline]
+pub(super) fn fast_data_view(vm: &Vm, this: Value) -> Option<(ObjectId, usize, usize)> {
+    let id = this.as_object()?;
+    let parts = view_parts(vm, id)?;
+    if TypedArrayKind::from_code(parts.kind).is_some() || parts.tracking {
+        return None;
+    }
+    let info = buffer_info(vm, parts.buffer)?;
+    if info.detached || info.external.is_some() || info.resizable || info.growable || info.shared {
+        return None;
+    }
+    let start = parts.byte_offset as usize;
+    let length = parts.length as usize;
+    if start.checked_add(length)? > info.len as usize {
+        return None;
+    }
+    Some((parts.buffer, start, length))
+}
+
+/// Converts an offset that is already a number without calling any conversion code. Non-numbers
+/// and offsets outside the range of `u32` return `None` so the function handles them itself.
+#[inline]
+pub(super) fn fast_dv_offset(value: Value) -> Option<u32> {
+    if let Some(int) = value.as_i32() {
+        return u32::try_from(int).ok();
+    }
+    let number = value.as_f64()?;
+    if number.is_nan() {
+        return Some(0);
+    }
+    let trunc = number.trunc();
+    if !(0.0..=f64::from(u32::MAX)).contains(&trunc) {
+        return None;
+    }
+    Some(trunc as u32)
+}
+
+/// Reads a float64 from an ordinary in-bounds DataView without the generic wrappers.
+/// `Value::EMPTY` leaves every other case to the built-in function.
+#[inline(never)]
+pub(super) fn dv_get_f64(vm: &Vm, this: Value, first: Value, second: Value, count: usize) -> Value {
+    let Some((buffer, start, length)) = fast_data_view(vm, this) else {
+        return Value::EMPTY;
+    };
+    let Some(offset) = fast_dv_offset(first) else {
+        return Value::EMPTY;
+    };
+    let offset = offset as usize;
+    if offset.checked_add(8).is_none_or(|end| end > length) {
+        return Value::EMPTY;
+    }
+    let Some(at) = start.checked_add(offset) else {
+        return Value::EMPTY;
+    };
+    let Some(end) = at.checked_add(8) else {
+        return Value::EMPTY;
+    };
+    let little = count > 1 && ops::to_boolean(vm, second);
+    let payload = vm.heap.header(buffer).payload as u32;
+    let Some(data) = vm.heap.array_buffers.get_raw(payload) else {
+        return Value::EMPTY;
+    };
+    let Some(bytes) = data
+        .owned()
+        .and_then(|bytes| bytes.get(at..end))
+        .and_then(|bytes| bytes.try_into().ok())
+    else {
+        return Value::EMPTY;
+    };
+    let raw = if little {
+        u64::from_le_bytes(bytes)
+    } else {
+        u64::from_be_bytes(bytes)
+    };
+    Value::from_number(f64::from_bits(raw))
+}
+
+/// Writes a float64 to an ordinary in-bounds DataView without the generic wrappers.
+/// `Value::EMPTY` leaves every other case to the built-in function.
+#[inline(never)]
+pub(super) fn dv_set_f64(
+    vm: &mut Vm,
+    window: usize,
+    this: Value,
+    first: Value,
+    second: Value,
+    count: usize,
+) -> Value {
+    let Some((buffer, start, length)) = fast_data_view(vm, this) else {
+        return Value::EMPTY;
+    };
+    if buffer_is_immutable(vm, buffer) {
+        return Value::EMPTY;
+    }
+    let Some(offset) = fast_dv_offset(first) else {
+        return Value::EMPTY;
+    };
+    let offset = offset as usize;
+    if offset.checked_add(8).is_none_or(|end| end > length) || !second.is_number() {
+        return Value::EMPTY;
+    }
+    let Some(value) = second.as_f64() else {
+        return Value::EMPTY;
+    };
+    let little = if count > 2 {
+        let third = vm.regs.get(window + 4).copied().unwrap_or_default();
+        ops::to_boolean(vm, third)
+    } else {
+        false
+    };
+    let Some(at) = start.checked_add(offset) else {
+        return Value::EMPTY;
+    };
+    let Some(end) = at.checked_add(8) else {
+        return Value::EMPTY;
+    };
+    let raw = value.to_bits();
+    let bytes = if little {
+        raw.to_le_bytes()
+    } else {
+        raw.to_be_bytes()
+    };
+    let payload = vm.heap.header(buffer).payload as u32;
+    let Some(mut data) = vm.heap.array_buffers.get_raw_mut_same_bytes(payload) else {
+        return Value::EMPTY;
+    };
+    let Some(slot) = data.owned_mut().and_then(|bytes| bytes.get_mut(at..end)) else {
+        return Value::EMPTY;
+    };
+    slot.copy_from_slice(&bytes);
+    Value::UNDEFINED
+}
+
+/// Formats primitive numbers with small integer digit counts without a full
+/// builtin call, leaving boxing, large magnitudes and errors to `number_to_fixed`.
+#[inline(never)]
+pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
+    let Some(value) = this.as_f64() else {
+        return Value::EMPTY;
+    };
+    let digits = if digits.is_undefined() {
+        0
+    } else {
+        let Some(int) = digits.as_i32() else {
+            return Value::EMPTY;
+        };
+        let Ok(digits) = u32::try_from(int) else {
+            return Value::EMPTY;
+        };
+        digits
+    };
+    let mut buffer = [0; number_ops::FIXED_DIGITS];
+    let Some(text) = number_ops::short_fixed(value, digits, &mut buffer) else {
+        return Value::EMPTY;
+    };
+    Value::from_string(vm.heap.strings.intern_ascii(text))
 }

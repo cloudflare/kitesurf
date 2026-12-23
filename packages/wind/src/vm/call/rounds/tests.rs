@@ -806,3 +806,17 @@ fn inline_round_fuel_and_sparse_fallback_match_builtin() {
         "20|3|0:1,1:2,2:3,3:4",
     )]);
 }
+
+#[test]
+fn rewound_rounds_stay_exact_across_tier_up_boundary() {
+    check(&[(
+        "const list = Array.from({ length: 4200 }, (_, i) => i + 1);
+         let sum = 0;
+         list.forEach((v) => { sum += v });
+         const total = list.reduce((a, v) => a + v, 0);
+         const found = list.find((v) => v === 4150);
+         const evens = list.filter((v) => (v & 1) === 0).length;
+         [sum, total, found, evens].join('|')",
+        "8822100|8822100|4150|2100",
+    )]);
+}

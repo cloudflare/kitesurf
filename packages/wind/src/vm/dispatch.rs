@@ -743,6 +743,10 @@ impl Vm {
                     match super::call::return_value(self, host, value) {
                         ReturnOutcome::Finished(value) => return Some(RunStep::Return(value)),
                         ReturnOutcome::Invoked(value) => return Some(RunStep::Return(value)),
+                        ReturnOutcome::Rewound => {
+                            pc = pin.address(0);
+                            continue;
+                        }
                         ReturnOutcome::Resumed => return None,
                         ReturnOutcome::Yield => return Some(RunStep::TierUpYield),
                     }

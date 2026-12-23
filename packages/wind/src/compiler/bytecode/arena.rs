@@ -142,7 +142,12 @@ impl ChunkArena {
         while self.recent.len() > mark.0
             && let Some(id) = self.recent.pop()
         {
-            let bytes = self.get(id).map_or(0, Chunk::bytes);
+            let chunk = self.get(id);
+            let bytes = chunk.map_or(0, Chunk::bytes);
+            let resident = chunk.is_some_and(|chunk| chunk.as_resident().is_some());
+            if resident {
+                self.note_eviction();
+            }
             self.body_bytes = self.body_bytes.saturating_sub(bytes);
             self.give_back(id);
         }
