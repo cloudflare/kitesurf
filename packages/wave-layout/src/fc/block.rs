@@ -461,7 +461,7 @@ mod inner {
         };
         let cb_dir = if is_root_box { box_dir } else { space.direction };
         // A margin that leaves the box moves it only along the block axis of its container.
-        let has_same_axis = is_root_box || space.writing_mode == mode;
+        let has_same_axis = is_root_box || space.cb_writing_mode == mode;
         let mut local_space;
         let space = if space.writing_mode != mode || space.direction != cb_dir {
             local_space = reproject_space(space, mode, cb_dir);
@@ -1121,11 +1121,14 @@ mod inner {
         fn child_space(&self, child_style: &BoxStyle) -> ConstraintSpace {
             let mut space = self.space.clone();
             space.writing_mode = self.mode;
+            space.cb_writing_mode = self.mode;
             space.direction = self.dir;
             space.stretch_collapses = self.stretch_collapses;
             space.quirk_pct_block = self.quirk_pct_block;
             space.grown_box = None;
             space.pct_block_from_cell = self.pct_block_from_cell;
+            let holds_items = matches!(child_style.display, DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table);
+            space.replaced_block = space.replaced_block.filter(|_| self.pct_block_from_cell && !holds_items);
             space.orthogonal = false;
             space.ignore_preferred_inline = false;
             space.available.inline = self.content_inline;

@@ -831,7 +831,12 @@ mod helpers {
             let mut content_space = measure.clone();
             content_space.ignore_preferred_inline = true;
             let intrinsic_min = if ortho { ortho_main.max(0.0) } else if has_content {
-                if node.kind == BoxKind::Replaced && pct_main && boxes.meta_of(node).is_form_control {
+                if node.kind == BoxKind::Replaced && pct_main && !boxes.meta_of(node).is_form_control {
+                    // A cyclic percentage leaves the content size suggestion at the natural size.
+                    let size = crate::fc::replaced_oof::natural_size_in(style, boxes.meta_of(node), &content_space);
+                    let main = if mode.is_vertical() { size.height } else { size.width };
+                    (main - main_pb).max(0.0)
+                } else if node.kind == BoxKind::Replaced && pct_main && boxes.meta_of(node).is_form_control {
                     content_space.pct_inline = None;
                     content_space.fixed_inline = None;
                     ctx.measure_intrinsic(child, &content_space).min_content.max(0.0)

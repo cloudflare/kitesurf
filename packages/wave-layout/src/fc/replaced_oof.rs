@@ -14,7 +14,7 @@ use crate::fragment::{FragmentInit, FragmentPayload, StickyConstraint};
 use crate::geometry::{
     Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode,
 };
-use crate::style_extract::{AlignValue, BorderCollapse, BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, PositionKind};
+use crate::style_extract::{AlignValue, BoxSizing, BoxStyle, LengthPctAuto, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -74,10 +74,11 @@ fn resolve_replaced_size_inner(
     let ratio = effective_ratio(style, meta);
     let natural = natural_replaced_size(meta.natural_width, meta.natural_height, ratio);
     let (extra_w, extra_h) = padding_border_extents(style, space.pct_inline);
+    let block = space.replaced_block.or(space.pct_block);
     let (wb, hb) = if space.writing_mode.is_vertical() {
-        (space.pct_block, space.pct_inline)
+        (block, space.pct_inline)
     } else {
-        (space.pct_inline, space.pct_block)
+        (space.pct_inline, block)
     };
     let sizing = style.box_sizing;
     let border_box = ratio_border_box(style);
@@ -549,8 +550,13 @@ pub(crate) fn place_oof_candidates(
         let cb_mode = boxes
             .style(cb_box)
             .map_or(WritingMode::HorizontalTb, |style| style.writing_mode);
-        let sides = PhysicalEdges { top: 0.0, right: 1.0, bottom: 2.0, left: 3.0 }
-            .to_logical(cb_mode, cb_direction);
+        let sides = PhysicalEdges {
+            top: 0.0,
+            right: 1.0,
+            bottom: 2.0,
+            left: 3.0,
+        }
+        .to_logical(cb_mode, cb_direction);
         let x_reversed = sides.inline_start == 1.0 || sides.block_start == 1.0;
         let y_reversed = sides.inline_start == 2.0 || sides.block_start == 2.0;
         let anchors = anchor::Anchors::resolve(
@@ -844,14 +850,13 @@ pub(crate) fn place_oof_candidates(
             pending.extend(ctx.oof_candidates.drain(oof_before..));
         }
         let frag = ctx.fragments.get(frag_id);
-        let collapse_table = is_table
-            && style.border_collapse == BorderCollapse::Collapse
-            && frag.is_some();
+        // A table is laid out at its own size, including its outer collapsed border.
+        let use_laid = is_table && frag.is_some();
         let laid = frag.map_or(PhysicalSize::default(), |f| PhysicalSize {
             width: f.border_rect.width,
             height: f.border_rect.height,
         });
-        let width = if collapse_table {
+        let width = if use_laid {
             laid.width
         } else {
             border_w.unwrap_or_else(|| {
@@ -863,7 +868,7 @@ pub(crate) fn place_oof_candidates(
                 }
             })
         };
-        let height = if collapse_table {
+        let height = if use_laid {
             laid.height
         } else if ratio_auto_block {
             laid.height
@@ -872,11 +877,11 @@ pub(crate) fn place_oof_candidates(
         };
         horizontal.size = horizontal
             .size
-            .or(if collapse_table { Some(width) } else { border_w })
+            .or(if use_laid { Some(width) } else { border_w })
             .or(Some(width));
         vertical.size = vertical
             .size
-            .or(if ratio_auto_block || collapse_table {
+            .or(if ratio_auto_block || use_laid {
                 Some(height)
             } else {
                 border_h

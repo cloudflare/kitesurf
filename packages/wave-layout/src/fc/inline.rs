@@ -906,6 +906,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     child_space.pct_block = definite_block.or(quirks_block);
     child_space.fixed_block = definite_block.or(quirks_block);
     child_space.pct_block_from_cell = false;
+    if !matches!(root.kind, BoxKind::TableCell | BoxKind::AnonymousBlock) {
+        child_space.replaced_block = None;
+    }
     child_space.used_inline = None;
     child_space.used_block = None;
     child_space.definite_block = false;
@@ -1075,6 +1078,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         atom_space.used_block = if block_definite { Some(content_block_child) } else { None };
         atom_space.pct_block = child_space.pct_block;
         atom_space.definite_block = block_definite;
+        if !is_replaced {
+            atom_space.replaced_block = None;
+        }
         atom_space.annotation_space = 0.0;
         if let Some(ruby) = &ruby {
             atom_space.tab_origin = ruby.tab_origin;
@@ -4006,7 +4012,8 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
                 }
                 if !is_empty {
                     last_space_starts = item.starts_space() && item.trailing_space() > 0.0;
-                    last_space_nonhang = if last_space_starts { (item.trailing_space() - item.trailing()).max(0.0) } else { 0.0 };
+                    let stays = (item.trailing_space() - item.trailing()).max(0.0);
+                    last_space_nonhang = Some(stays).filter(|_| last_space_starts).unwrap_or(0.0);
                 }
                 // After the last space only end edges may follow, and none of them starts a line.
                 let last = after_end_edges(items, parts_pool, index + 1).0;

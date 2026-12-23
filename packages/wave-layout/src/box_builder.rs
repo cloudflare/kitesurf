@@ -893,7 +893,10 @@ impl Builder<'_> {
         };
         if kind == BoxKind::TableCell {
             meta.col_span = parse_table_span(self.doc, node, "colspan");
-            meta.row_span = parse_table_span(self.doc, node, "rowspan");
+            // Zero reaches to the end of the section; `place_cell` cuts it there.
+            let rows = self.doc.attr(node, &LocalName::from("rowspan"));
+            let is_rest = rows.is_some_and(|rows| rows.trim().parse::<i64>() == Ok(0));
+            meta.row_span = if is_rest { u16::MAX } else { parse_table_span(self.doc, node, "rowspan") };
         } else {
             let style_data = self.tree.style_by_id(style).clone();
             populate_replaced_metadata(self.doc, node, el, &mut meta, &style_data, self.fonts);
@@ -1078,6 +1081,41 @@ impl Builder<'_> {
         }
         if is_block_container(kind) {
             out = self.wrap_mixed_children(out, style);
+        }
+        if matches!(kind, BoxKind::Flex | BoxKind::Grid) {
+            out = self.merge_adjacent_text_items(out, style);
+        }
+        out
+    }
+
+    fn merge_adjacent_text_items(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
+        if !children
+            .iter()
+            .any(|&id| self.box_kind(id) == Some(BoxKind::Text))
+        {
+            return children;
+        }
+        let mut out = Vec::with_capacity(children.len());
+        let mut read = 0usize;
+        while read < children.len() {
+            if self.box_kind(children[read]) != Some(BoxKind::Text) {
+                out.push(children[read]);
+                read += 1;
+                continue;
+            }
+            let start = read;
+            while read < children.len() && self.box_kind(children[read]) == Some(BoxKind::Text) {
+                read += 1;
+            }
+            if read - start == 1 {
+                out.push(children[start]);
+                continue;
+            }
+            let wrapper = self.alloc_anonymous(BoxKind::Block, style);
+            for &child in &children[start..read] {
+                self.tree.append_child(wrapper, child);
+            }
+            out.push(wrapper);
         }
         out
     }
@@ -3123,6 +3161,18 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_text_nodes_are_one_grid_item() {
+        let doc = parse_resolved(
+            "<div id=\"host\" style=\"display:grid\">two <!--gap-->words</div>",
+        );
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "host");
+        assert_eq!(child_kinds(&tree, host), [BoxKind::Block]);
+        let wrapper = tree.children(host).next().expect("wrapper");
+        assert_eq!(child_kinds(&tree, wrapper), [BoxKind::Text, BoxKind::Text]);
+    }
+
+    #[test]
     fn display_none_omits_subtree_and_contents_hoists_children() {
         let doc = parse_resolved(
             "<div id=\"host\" style=\"display:block\">\
@@ -3228,7 +3278,8 @@ mod tests {
         let row = expect_child(&tree, table, BoxKind::TableRow);
         let cell_box = expect_child(&tree, row, BoxKind::TableCell);
         let meta = *tree.meta(cell_box);
-        assert_eq!((meta.col_span, meta.row_span), (1000, 1));
+        // A row span of zero goes on to the end of the section.
+        assert_eq!((meta.col_span, meta.row_span), (1000, u16::MAX));
         let table_box = box_for(&tree, &doc, "table");
         let kinds = child_kinds(&tree, table_box);
         assert_eq!(kinds, [BoxKind::TableRowGroup, BoxKind::TableRow]);

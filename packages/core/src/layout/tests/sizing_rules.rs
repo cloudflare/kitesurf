@@ -576,6 +576,24 @@ fn a_subgrid_baseline_group_holds_the_frame_of_its_items() {
 }
 
 #[test]
+fn a_percent_row_stays_out_of_the_remaining_height() {
+    assert_boxes(
+        "<table id=t1 style='border-spacing:0;height:100px'>\
+         <tr id=r1 style='height:20%'><td id=a1><div id=f1 style='height:24px'></div></td>\
+         <tr id=r2><td id=a2></td>\
+         <tr id=r3 style='height:30px'><td id=a3></td></table>",
+        "t1: 0 0 2 100
+         r1: 0 0 2 26
+         a1: 0 0 2 26
+         f1: 1 1 0 24
+         r2: 0 26 2 44
+         a2: 0 26 2 44
+         r3: 0 70 2 30
+         a3: 0 70 2 30",
+    );
+}
+
+#[test]
 fn a_percentage_column_of_a_subgrid_uses_its_content_width() {
     assert_boxes(
         "<style>.grid{display:grid;width:260px;border:1px solid;grid-template-columns:100px}\
@@ -592,6 +610,26 @@ fn a_percentage_column_of_a_subgrid_uses_its_content_width() {
          c5: 20 16 29 50
          s6: 6 96 84 56
          c6: 20 104 40 30",
+    );
+}
+
+#[test]
+fn collapsed_tracks_have_no_spacing_and_rowspan_zero_reaches_the_section_end() {
+    assert_boxes(
+        "<table id=t2><tr style='visibility:collapse'><td id=b0></td>\
+         <tr><td id=b1 style='height:20px'></td></table>\
+         <table id=t3 style='border-spacing:0'>\
+         <tr><td id=c0 style='height:20px'></td><td id=c1 rowspan=0 style='height:20px'></td>\
+         <tr><td id=c2 style='height:20px'></td>\
+         <tr><td id=c3 style='height:20px'></td></table>",
+        "t2: 0 0 6 26
+         b0: 2 2 2 0
+         b1: 2 2 2 22
+         t3: 0 26 4 66
+         c0: 0 26 2 22
+         c1: 2 26 2 66
+         c2: 0 48 2 22
+         c3: 0 70 2 22",
     );
 }
 
@@ -617,6 +655,17 @@ fn an_orthogonal_child_of_an_auto_block_fits_the_screen() {
 }
 
 #[test]
+fn a_positioned_table_keeps_the_width_its_table_layout_gave_it() {
+    assert_boxes(
+        "<table id=t4 style='position:absolute;left:0;top:0;border-collapse:separate;border:10px solid;max-width:40px'>\
+         <tr><td id=e0 style='padding:0'><div id=f0 style='width:20px;height:20px'></div></td></tr></table>",
+        "t4: 0 0 44 44
+         e0: 12 12 20 20
+         f0: 12 12 20 20",
+    );
+}
+
+#[test]
 fn a_block_that_avoids_floats_keeps_its_justify_offset() {
     assert_boxes(
         "<div id=w style='display:flow-root;width:200px'>\
@@ -632,5 +681,113 @@ fn a_block_that_avoids_floats_keeps_its_justify_offset() {
          w2: 0 40 200 40
          c: 75 40 50 20
          d: 75 60 50 20",
+    );
+}
+
+#[test]
+fn only_images_in_a_cell_ignore_that_the_row_made_it_taller() {
+    assert_boxes(
+        "<style>table{border-spacing:0}td{padding:0;line-height:0}</style>\
+         <table><tr><td id=a style='height:100px'>\
+         <canvas id=x width=10 height=10 style='height:100%'></canvas>\
+         <td style='height:150px'></table>\
+         <table><tr><td id=b style='height:100px'>\
+         <div id=y style='width:10px;height:100%'></div><td style='height:150px'></table>",
+        "a: 0 0 100 150
+         x: 0 25 100 100
+         b: 0 150 10 150
+         y: 0 150 10 150",
+    );
+}
+
+#[test]
+fn a_replaced_flex_item_keeps_its_natural_minimum_with_a_percent_size() {
+    assert_boxes(
+        "<div id=f1 style='display:flex;width:60px'>\
+         <canvas id=a width=50 height=50 style='width:100%'></canvas>\
+         <canvas id=b width=50 height=50 style='width:100%'></canvas></div>\
+         <div id=f2 style='display:flex;width:60px'>\
+         <canvas id=c width=50 height=50 style='width:50%'></canvas>\
+         <canvas id=d width=50 height=50 style='flex:1'></canvas></div>",
+        "f1: 0 0 60 50
+         a: 0 0 50 50
+         b: 50 0 50 50
+         f2: 0 50 60 50
+         c: 0 50 30 50
+         d: 30 50 50 50",
+    );
+}
+
+#[test]
+fn webkit_alignment_moves_block_level_children() {
+    assert_boxes(
+        "<div style='text-align:-moz-center'>\
+         <div id=a style='width:100px;height:20px'></div>\
+         <i id=ib style='width:40px;height:10px'></i></div>\
+         <div style='text-align:-webkit-center'>\
+         <div id=b style='width:100px;height:20px'></div>\
+         <i id=ic style='width:40px;height:10px'></i></div>\
+         <center><div id=c style='width:100px;height:20px'></div></center>\
+         <div style='text-align:-webkit-left'><div id=d style='width:100px;height:20px'></div></div>\
+         <div style='text-align:-webkit-right'><div id=e style='width:100px;height:20px'></div></div>",
+        "a: 0 0 100 20
+         ib: 0 20 40 10
+         b: 350 40 100 20
+         ic: 380 60 40 10
+         c: 350 80 100 20
+         d: 0 100 100 20
+         e: 700 120 100 20",
+    );
+}
+
+#[test]
+fn a_positioned_cell_places_its_out_of_flow_box_at_its_final_size() {
+    assert_boxes(
+        "<table style='border-spacing:0'><tr>\
+         <td id=c1 style='position:relative;border:1px solid;padding:2px'>\
+         <div id=a1 style='position:absolute;left:0;bottom:0;width:10px;height:10px'></div></td>\
+         <td style='height:100px;padding:0;border:0'></td></tr></table>\
+         <div style='height:10px'></div>\
+         <table style='border-spacing:0'><tr>\
+         <td id=c2 style='position:relative;border:1px solid;padding:2px'>\
+         <div id=a2 style='position:absolute;left:0;top:0;width:10px;height:10px'></div></td>\
+         <td style='height:100px;padding:0;border:0'></td></tr></table>\
+         <div style='height:10px'></div>\
+         <table style='border-spacing:0'><tr>\
+         <td id=c3 style='position:relative;top:7px;border:1px solid;padding:2px'>\
+         <div id=a3 style='position:absolute;left:0;bottom:0;width:10px;height:10px'></div></td>\
+         <td style='height:20px;padding:0;border:0'></td></tr></table>",
+        "c1: 0 0 6 100
+         a1: 1 89 10 10
+         c2: 0 110 6 100
+         a2: 1 111 10 10
+         c3: 0 227 6 20
+         a3: 1 236 10 10",
+    );
+}
+
+#[test]
+fn vertical_block_margin_stays_inside_across_writing_modes() {
+    assert_boxes(
+        "<div style='width:300px;height:100px'>\
+         <div id=p style='writing-mode:vertical-rl;width:40px;height:100px'>\
+         <div id=c style='width:20px;height:30px;margin-right:10px'></div></div></div>\
+         <div style='width:300px;height:100px'>\
+         <div id=pa style='writing-mode:vertical-rl;width:auto;height:100px'>\
+         <div id=ca style='width:20px;height:30px;margin-right:10px'></div></div></div>\
+         <div style='width:300px;height:100px;writing-mode:vertical-lr'>\
+         <div id=pb style='writing-mode:vertical-rl;width:40px;height:100px'>\
+         <div id=cb style='width:20px;height:30px;margin-right:10px'></div></div></div>\
+         <div style='width:300px;height:100px;writing-mode:vertical-rl'>\
+         <div id=pc style='writing-mode:vertical-rl;width:40px;height:100px'>\
+         <div id=cc style='width:20px;height:30px;margin-right:10px'></div></div></div>",
+        "p: 0 0 40 100
+         c: 10 0 20 30
+         pa: 0 100 30 100
+         ca: 0 100 20 30
+         pb: 0 200 40 100
+         cb: 10 200 20 30
+         pc: 250 300 40 100
+         cc: 270 300 20 30",
     );
 }

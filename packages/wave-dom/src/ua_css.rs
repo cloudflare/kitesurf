@@ -61,7 +61,7 @@ body { display: block; margin: 8px; }
 p, blockquote, figure, ul, ol, dir, menu, dl, pre, listing, plaintext, xmp { margin-block: 1em; }
 :is(ul, ol, dir, menu, dl) :is(ul, ol, dir, menu, dl) { margin-block: 0; }
 blockquote, figure { margin-inline: 40px; }
-center { text-align: -moz-center; }
+center { text-align: -webkit-center; }
 dd { margin-inline-start: 40px; }
 h1 { font-size: 2em; font-weight: bold; margin-block: 0.67em; }
 h2 { font-size: 1.5em; font-weight: bold; margin-block: 0.83em; }
@@ -127,7 +127,7 @@ meter, progress { display: inline-block; box-sizing: border-box; vertical-align:
 meter { width: 5em; }
 progress { width: 10em; }
 table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; text-indent: 0; }
-caption { display: table-caption; text-align: -moz-center; }
+caption { display: table-caption; text-align: -webkit-center; }
 colgroup { display: table-column-group; }
 col { display: table-column; }
 thead { display: table-header-group; }

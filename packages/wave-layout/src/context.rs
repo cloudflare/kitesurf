@@ -408,6 +408,8 @@ pub struct ConstraintSpace {
     pub fixed_inline: Option<f32>,
     pub fixed_block: Option<f32>,
     pub writing_mode: WritingMode,
+    /// The writing mode of the containing block, before this space was reprojected.
+    pub cb_writing_mode: WritingMode,
     pub direction: Direction,
     pub is_new_bfc: bool,
     pub quirks_mode: bool,
@@ -438,6 +440,9 @@ pub struct ConstraintSpace {
     pub(crate) grown_box: Option<BoxId>,
     /// `pct_block` came from a table cell's own height and stops at this box's children.
     pub pct_block_from_cell: bool,
+    /// What percentage heights of images and other replaced children of a table cell refer to: the
+    /// height that is set on the cell, even when the row makes it taller.
+    pub replaced_block: Option<f32>,
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
@@ -477,6 +482,7 @@ impl ConstraintSpace {
             fixed_inline: Some(available.inline),
             fixed_block: Some(available.block),
             writing_mode,
+            cb_writing_mode: writing_mode,
             direction,
             is_new_bfc: true,
             quirks_mode,
@@ -497,6 +503,7 @@ impl ConstraintSpace {
             quirk_pct_block: false,
             grown_box: None,
             pct_block_from_cell: false,
+            replaced_block: None,
             orthogonal: false,
             ignore_preferred_inline: false,
             content_sized: None,
@@ -576,12 +583,14 @@ impl ConstraintSpace {
         hasher.write_option_f32(self.fixed_block);
         hasher.write_option_f32(self.span_inline);
         hasher.write_byte(self.writing_mode as u8);
+        hasher.write_byte(self.cb_writing_mode as u8);
         hasher.write_byte(self.direction as u8);
         hasher.write_bool(self.is_new_bfc);
         hasher.write_bool(self.quirks_mode);
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.pct_block_from_cell);
+        hasher.write_option_f32(self.replaced_block);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
         hasher.write_bool(self.content_sized.is_some());

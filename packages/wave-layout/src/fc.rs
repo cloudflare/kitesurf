@@ -36,9 +36,7 @@ use crate::geometry::{
     Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::round_grid::LAYOUT_UNIT;
-use crate::style_extract::{
-    BoxStyle, DisplayMode, ListStyleType, OverflowMode, PositionKind,
-};
+use crate::style_extract::{BoxStyle, DisplayMode, ListStyleType, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
 
@@ -429,7 +427,8 @@ impl<'a> LayoutCtx<'a> {
         if self.boxes.has_split_inlines() && self.oof_candidates.len() > oof_mark {
             self.resolve_split_inline_oofs(box_id, frag_id, oof_mark, space);
         }
-        if is_cb && self.oof_candidates.len() > oof_mark {
+        // A positioned cell places its out-of-flow boxes once the row has given it its size.
+        if is_cb && kind != BoxKind::TableCell && self.oof_candidates.len() > oof_mark {
             self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
         }
         let marker_style = self.boxes.style_by_id(style_id);
@@ -510,7 +509,10 @@ impl<'a> LayoutCtx<'a> {
     fn is_clean(&self, doc: &wave_dom::Document, box_id: BoxId) -> bool {
         match self.boxes.get(box_id).and_then(|node| node.node_id) {
             Some(node) => !doc.is_layout_dirty(node) && !doc.has_dirty_layout_descendants(node),
-            None => self.boxes.children(box_id).all(|child| self.is_clean(doc, child)),
+            None => self
+                .boxes
+                .children(box_id)
+                .all(|child| self.is_clean(doc, child)),
         }
     }
 
@@ -1253,7 +1255,8 @@ impl ScrollEnd {
             padding_x,
             padding_y,
             include_margins: overflow_establishes_bfc(style.overflow_x)
-                || overflow_establishes_bfc(style.overflow_y),
+                || overflow_establishes_bfc(style.overflow_y)
+                || style.has_contain_cb(),
         }
     }
 
