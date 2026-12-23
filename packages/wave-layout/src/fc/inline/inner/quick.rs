@@ -735,14 +735,33 @@ fn measure_segment(
         },
     };
     let features = &qs.features;
-    let (width, trailing) = text.shaper.measure_run_advance_in_context_with_features(
+    let glyph_mark = quick.shaped.glyphs.len();
+    let run_mark = quick.shaped.runs.len();
+    text.shaper.shape_run_in_context_with_features(
         params,
         ShapeContext::default(),
-        trim,
-        segment.is_ascii(),
         features,
         &mut quick.shaped,
     );
+    let width: f32 = quick.shaped.runs[run_mark..]
+        .iter()
+        .map(|run| run.advance)
+        .sum();
+    let len = segment.len();
+    let trailing = if trim < len {
+        quick.shaped.glyphs[glyph_mark..]
+            .iter()
+            .filter(|glyph| {
+                let cluster = glyph.cluster as usize;
+                cluster >= trim && cluster < len
+            })
+            .map(|glyph| glyph.x_advance)
+            .sum()
+    } else {
+        0.0
+    };
+    quick.shaped.glyphs.truncate(glyph_mark);
+    quick.shaped.runs.truncate(run_mark);
     quick.table.insert(key, width, trailing);
     Some((width, trailing, over, under, line_height))
 }
@@ -1308,7 +1327,7 @@ pub(super) fn segment_events(
                                 width,
                                 trailing,
                                 visible: keep,
-                                break_after: true,
+                                break_after: wrap,
                                 base,
                                 over,
                                 under,
@@ -1345,7 +1364,7 @@ pub(super) fn segment_events(
                             width,
                             trailing,
                             visible: true,
-                            break_after: true,
+                            break_after: wrap,
                             base,
                             over,
                             under,
@@ -1395,7 +1414,7 @@ pub(super) fn segment_events(
                             } else if br_index == last_break {
                                 boundary
                             } else {
-                                true
+                                wrap && !br.soft_hyphen
                             };
                             let (width, trailing, over, under, line_height) = measure_segment(
                                 quick,

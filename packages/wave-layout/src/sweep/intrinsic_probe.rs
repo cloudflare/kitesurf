@@ -107,6 +107,7 @@ impl IntrinsicProbe {
     pub fn new(engine: &mut LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
         let targets = gather(engine, doc);
         let mut results = Vec::with_capacity(targets.len());
+        let quick_stats;
         {
             let mut styles = Styles::new(doc);
             let mut finder = LineFinder::new(text);
@@ -121,6 +122,7 @@ impl IntrinsicProbe {
                     &target.space,
                 ));
             }
+            quick_stats = finder.stats_json();
         }
         let mut fragments = FragmentTree::new();
         let mut cache = LayoutCache::new();
@@ -142,35 +144,10 @@ impl IntrinsicProbe {
                     if bits(ours) == bits(old) {
                         equal += 1;
                     } else if differences.len() < MAX_LISTED {
-                        let style = engine
-                            .boxes
-                            .style(target.box_id)
-                            .expect("target box has a style");
-                        let tag = doc
-                            .element(target.node)
-                            .map_or_else(String::new, |el| el.local_name.to_string());
-                        let mut kids = String::new();
-                        let mut next = doc.links(target.node).and_then(|links| links.first_child());
-                        while let Some(child) = next {
-                            if doc.text(child).is_some() {
-                                let text = doc.text(child).unwrap_or("");
-                                kids.push_str(&format!("t({:?}) ", &text[..text.len().min(12)]));
-                            } else if let Some(el) = doc.element(child) {
-                                kids.push_str(&format!("<{}> ", el.local_name));
-                            }
-                            next = doc.links(child).and_then(|links| links.next_sibling);
-                        }
                         differences.push(format!(
-                            "box {} node {:?} <{tag}> display {:?} ws {:?} w {:?} minw {:?} maxw {:?} dir {:?} kids [{}]: min {:?} max {:?} instead of min {:?} max {:?}",
+                            "box {} node {:?}: min {:?} max {:?} instead of min {:?} max {:?}",
                             target.box_id.raw(),
                             target.node,
-                            style.display,
-                            style.white_space,
-                            style.width,
-                            style.min_width,
-                            style.max_width,
-                            style.direction,
-                            kids,
                             ours.min_content,
                             ours.max_content,
                             old.min_content,
@@ -187,11 +164,14 @@ impl IntrinsicProbe {
             .map(|(index, (_, name))| format!("\"{name}\":{}", counts[index]))
             .collect::<Vec<_>>()
             .join(",");
-        let report = format!(
+        let mut report = format!(
             "{{\"containers\":{},\"handled\":{handled},\"equal\":{equal},\"refusals\":{{{refused}}},\"differences\":{:?}}}",
             targets.len(),
             differences,
         );
+        report.pop();
+        report.push_str(&quick_stats);
+        report.push('}');
         Self { report }
     }
 

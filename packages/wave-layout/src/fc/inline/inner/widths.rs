@@ -24,7 +24,7 @@ pub(super) fn widths(
         nodes,
         inline,
     } = para;
-    let block_qs = match quick::ensure_style(
+    if let Err(reason) = quick::ensure_style(
         quick,
         boxes,
         style_addr,
@@ -32,12 +32,9 @@ pub(super) fn widths(
         &text.fonts,
         quick::R_BLOCK_STYLE,
     ) {
-        Ok(index) => index,
-        Err(reason) => {
-            quick.fail(doc, nodes, reason);
-            return None;
-        }
-    };
+        quick.fail(doc, nodes, reason);
+        return None;
+    }
     let text_qs = match quick::ensure_style(
         quick,
         boxes,
@@ -62,28 +59,21 @@ pub(super) fn widths(
         text_qs,
         inline,
     };
-    let collected = quick::collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
-    let bytes = match collected {
+    let outcome = (|| -> Result<u64, u8> {
+        let bytes = quick::collect_events(quick, text, boxes, &walk, &mut flow, &mut events)?;
+        quick::segment_events(quick, text, boxes, &flow, &events, &mut breaks)?;
+        Ok(bytes)
+    })();
+    quick.flow = flow;
+    quick.events = events;
+    quick.breaks = breaks;
+    let bytes = match outcome {
         Ok(bytes) => bytes,
         Err(reason) => {
-            quick.flow = flow;
-            quick.events = events;
-            quick.breaks = breaks;
             quick.fail(doc, nodes, reason);
             return None;
         }
     };
-    if let Err(reason) = quick::segment_events(quick, text, boxes, &flow, &events, &mut breaks) {
-        quick.flow = flow;
-        quick.events = events;
-        quick.breaks = breaks;
-        quick.fail(doc, nodes, reason);
-        return None;
-    }
-    quick.flow = flow;
-    quick.events = events;
-    quick.breaks = breaks;
-    let _ = block_qs;
     if matches!(style.overflow_wrap, OverflowWrap::BreakWord)
         && quick
             .items
@@ -99,28 +89,50 @@ pub(super) fn widths(
         LengthPct::Px(px) => px,
         _ => 0.0,
     };
-    let wrap = style.white_space.allows_wrap();
-    let mut min = 0.0f32;
-    let mut segment = 0.0f32;
-    let mut line = indent;
-    let mut trailing = 0.0f32;
+    let prewrap = style.white_space == WhiteSpaceMode::PreWrap;
+    let (mut min, mut max) = (0.0f32, 0.0f32);
+    let (mut segment, mut line) = (0.0f32, indent);
+    let (mut trailing, mut kept) = (0.0f32, 0.0f32);
     let mut first = true;
     for item in &quick.items {
-        let width = item.width;
+        if item.kind == Kind::Break {
+            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+            (segment, kept) = (0.0, 0.0);
+            max = max.max((line - trailing).max(0.0));
+            (line, trailing) = (0.0, 0.0);
+            first = false;
+            continue;
+        }
+        let width = if item.kind == Kind::Text {
+            (line + item.width) - line
+        } else {
+            item.width
+        };
         line += width;
         segment += width;
-        if item.kind == Kind::Text {
-            trailing = item.trailing;
+        if item.kind != Kind::Text {
+            continue;
         }
-        if wrap && item.break_after {
-            min = min.max((segment + if first { indent } else { 0.0 } - trailing).max(0.0));
-            segment = 0.0;
+        let kept_space = if prewrap { item.trailing } else { 0.0 };
+        trailing = item.trailing;
+        let before = if width > 0.0 && kept_space >= width {
+            kept
+        } else {
+            0.0
+        };
+        kept = before + kept_space;
+        if kept > 0.0 {
+            trailing = 0.0;
+        }
+        if item.break_after {
+            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+            (segment, kept) = (0.0, 0.0);
             first = false;
         }
     }
-    min = min.max((segment + if first { indent } else { 0.0 } - trailing).max(0.0));
+    min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
     let line = (line - trailing).max(0.0);
-    let max = line.max(min);
+    let max = max.max(line).max(min);
     Some(IntrinsicSizes {
         min_content: ceil_to_layout_unit(min),
         max_content: ceil_to_layout_unit(max),
