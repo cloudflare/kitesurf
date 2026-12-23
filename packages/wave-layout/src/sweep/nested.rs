@@ -114,6 +114,7 @@ impl Records {
     }
 
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
+        self.discard_ranges(mark.block);
         self.blocks.truncate(mark.block);
         self.paragraphs.truncate(mark.paragraph);
         self.atomics.truncate(mark.atomics);
@@ -1260,7 +1261,7 @@ impl<'a> Sweep<'a, '_> {
         if blocked {
             return None;
         }
-        let result = self.container(id, parent_record, used, &space);
+        let result = self.flow_layout(id, node, style, parent_record, used, &space);
         if self.work.depth == 0 {
             self.records.stats.finish();
             self.work.memo.clear();

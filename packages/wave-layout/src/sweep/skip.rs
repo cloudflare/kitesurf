@@ -4,7 +4,11 @@
 
 //! Completed flow ranges. A miss uses the normal walk, including for shifted indices.
 
-use super::{Mark, Records, Sweep};
+use super::{Mark, Records, Sweep, Used};
+use crate::context::ConstraintSpace;
+use crate::sweep::record::BlockRecord;
+use crate::BoxId;
+use wave_dom::NodeId;
 use crate::sweep::dirty::Marks;
 use crate::sweep::flow::{Ending, Strut, FRAME_BFC, FRAME_MARKER, FRAME_PLACED};
 use crate::sweep::record::{RecordList, RECORD_FLOATS_IN};
@@ -21,6 +25,7 @@ pub enum Since<'a> {
 struct Inputs {
     start: Mark,
     address: usize,
+    depth: usize,
     basis: u32,
     height: Option<u32>,
     quirks: bool,
@@ -39,6 +44,7 @@ struct Saved {
 #[derive(Debug, Default)]
 pub(in crate::sweep) struct Ranges {
     saved: RecordList<Saved>,
+    hits: RecordList<u32>,
     open: Vec<(Inputs, usize, u32)>,
 }
 
@@ -60,18 +66,72 @@ impl Sweep<'_, '_> {
         let inputs = Inputs {
             start: self.records.mark(),
             address: style.address,
+            depth: self.depth,
             basis: basis.to_bits(),
             height: height.map(f32::to_bits),
             quirks: self.doc.is_quirks_mode(),
             open: frame.open.bits(),
             islands: self.islands.used,
         };
+        let node = frame.node;
+        let hides = style.style.hides_baselines();
+        let parent = self.state.frames[index - 1].record;
+        self.state.frames[index].flags |= crate::sweep::flow::FRAME_SAVING;
+        let block = self.replay(inputs, node, parent)?;
+        let frame = &mut self.state.frames[index];
+        frame.first_baseline = block.first_baseline;
+        frame.last_baseline = block.last_baseline;
+        frame.reach = (block.reach_top, block.reach_bottom);
+        let ending = Ending {
+            height: block.height,
+            margin_bottom: block.margin_bottom,
+            through: None,
+        };
+        frame.collapsed_top = Strut::of(block.margin_top);
+        self.settle(index, None);
+        self.finish(index, ending, hides, block.flags & RECORD_FLOATS_IN != 0);
+        Some(())
+    }
+
+    // Unlike a nested item, a flow container derives its entire constraint space
+    // from its parent's percentage bases, its style and the document. Grid builds
+    // its own space, table replaces the room and flex sizes each child explicitly.
+    pub(super) fn flow_layout(
+        &mut self,
+        id: BoxId,
+        node: NodeId,
+        style: u32,
+        parent: u32,
+        used: Used,
+        space: &ConstraintSpace,
+    ) -> Result<u32, String> {
+        let mut start = self.records.mark();
+        let record = start.block;
+        start.block += 1;
+        let inputs = Inputs {
+            start,
+            address: self.styles.get(style).address,
+            depth: self.depth,
+            basis: space.pct_inline.unwrap_or_default().to_bits(),
+            height: space.pct_block.map(f32::to_bits),
+            quirks: space.quirks_mode,
+            open: Strut::default().bits(),
+            islands: self.islands.used,
+        };
+        let result = if self.replay(inputs, node, parent).is_some() {
+            Ok(record)
+        } else {
+            self.container(id, parent, used, space)
+        };
+        self.save_range(record, result.is_err() || self.work.incomplete);
+        result
+    }
+
+    fn replay(&mut self, inputs: Inputs, node: NodeId, parent: u32) -> Option<BlockRecord> {
+        let id = inputs.start.block - 1;
         let reads = self.state.viewport_reads.get();
         let counters = self.records.counter_pieces.len();
         self.records.reuse.open.push((inputs, counters, reads));
-        let id = frame.record;
-        let node = frame.node;
-        self.state.frames[index].flags |= crate::sweep::flow::FRAME_SAVING;
         let old = &self.kept.as_ref()?.records;
         let saved = old.reuse.saved.get(id)?;
         let block = *old.blocks.get(id)?;
@@ -87,31 +147,24 @@ impl Sweep<'_, '_> {
         {
             return None;
         }
-        if saved.end.positioned != inputs.start.positioned && !self.records.same_ancestors(old, id)
+        if saved.end.positioned != inputs.start.positioned
+            && (self.work.trial
+                || block.parent != parent
+                || !self.records.same_ancestors(old, parent))
         {
             return None;
         }
-        let root = self.records.blocks.get_mut(id)?;
-        if root.key != block.key || root.width.to_bits() != block.width.to_bits() {
+        if let Some(root) = self.records.blocks.get_mut(id) {
+            if root.key != block.key || root.width.to_bits() != block.width.to_bits() {
+                return None;
+            }
+            root.flags = block.flags;
+        } else if parent != block.parent {
             return None;
         }
-        root.flags = block.flags;
         self.records.copy_range(old, saved);
         self.islands.used = saved.islands;
-        let frame = &mut self.state.frames[index];
-        frame.first_baseline = block.first_baseline;
-        frame.last_baseline = block.last_baseline;
-        frame.reach = (block.reach_top, block.reach_bottom);
-        let ending = Ending {
-            height: block.height,
-            margin_bottom: block.margin_bottom,
-            through: None,
-        };
-        let hides = style.style.hides_baselines();
-        frame.collapsed_top = Strut::of(block.margin_top);
-        self.settle(index, None);
-        self.finish(index, ending, hides, block.flags & RECORD_FLOATS_IN != 0);
-        Some(())
+        Some(block)
     }
 
     pub(in crate::sweep) fn save_range(&mut self, id: u32, blocked: bool) {
@@ -137,6 +190,17 @@ impl Sweep<'_, '_> {
 }
 
 impl Records {
+    pub(super) fn discard_ranges(&mut self, start: u32) {
+        self.reuse.saved.truncate_from(start);
+        if self.skipped == 0 {
+            return;
+        }
+        for (_, count) in self.reuse.hits.range(start, self.blocks.len()) {
+            self.skipped -= count;
+        }
+        self.reuse.hits.truncate_from(start);
+    }
+
     /// Compare completed candidates outside the timed walk. Count the outermost
     /// equal-input ranges, including ones we refused because indices shifted.
     pub(in crate::sweep) fn equal_inputs(&self, old: &Self) -> u32 {
@@ -201,8 +265,7 @@ impl Records {
             .extend_from_slice(&old.exclusions[start.exclusions..end.exclusions]);
         self.exclusion_ranges
             .extend_from_slice(&old.exclusion_ranges[start.exclusion_ranges..end.exclusion_ranges]);
-        // The root was already pushed before the start mark. Its own positioned
-        // children were copied too; only an outer containing block must place again.
+        // Only an outer containing block must place its positioned children again.
         for mut position in old.positioned[start.positioned..end.positioned]
             .iter()
             .copied()
@@ -213,14 +276,16 @@ impl Records {
             self.push_positioned(position);
         }
         self.margins
-            .copy_range(&old.margins, start.block, end.block);
+            .copy_range(&old.margins, start.block - 1, end.block);
         self.captions
-            .copy_range(&old.captions, start.block, end.block);
+            .copy_range(&old.captions, start.block - 1, end.block);
         self.borders
-            .copy_range(&old.borders, start.block, end.block);
+            .copy_range(&old.borders, start.block - 1, end.block);
         self.reuse
             .saved
             .copy_range(&old.reuse.saved, start.block, end.block);
-        self.skipped += end.block - start.block + 1;
+        let count = end.block - start.block + 1;
+        self.reuse.hits.insert(start.block - 1, count);
+        self.skipped += count;
     }
 }
