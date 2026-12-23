@@ -789,14 +789,10 @@ pub fn own_enumerable_keys(
         Vec::new()
     };
     let mut present: Vec<u32> = mapped;
-    if let Some(elements_id) = header.elements {
-        for index in 0..vm.heap.elements.len(elements_id) {
-            if let Some(value) = vm.heap.elements.get_elem(elements_id, index)
-                && !value.is_empty()
-            {
-                present.push(index);
-            }
-        }
+    if let Some(elements_id) = header.elements
+        && let Some(kind) = vm.heap.elements.get(elements_id)
+    {
+        crate::builtins::reflect::extend_present_indices(kind, &mut present);
     }
     present.sort_unstable();
     present.dedup();

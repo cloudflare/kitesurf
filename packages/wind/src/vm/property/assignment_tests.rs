@@ -206,3 +206,23 @@ fn global_writes_go_to_the_window_and_heir_writes_stay_on_the_heir() {
     assert!(write(vm, &mut host, child, true).expect("heir"));
     assert_eq!(host.writes.len(), 4);
 }
+
+#[test]
+fn sparse_element_keys_visit_only_present_indices() {
+    let adjacent = "var o = { b: 2 }; var k = 2; o[k] = 3; JSON.stringify(o)";
+    assert_eq!(
+        crate::eval_fresh(adjacent).expect(adjacent),
+        r#"{"2":3,"b":2}"#
+    );
+    let source = "var o = {}; var k = 400000000; o[k] = 1; JSON.stringify(o)";
+    let start = std::time::Instant::now();
+    assert_eq!(
+        crate::eval_fresh(source).expect(source),
+        r#"{"400000000":1}"#
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(100),
+        "sparse key enumeration took {:?}",
+        start.elapsed()
+    );
+}

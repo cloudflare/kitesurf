@@ -686,7 +686,7 @@ fn own_indices(
         None => (0, Vec::new()),
     }
 }
-fn extend_present_indices(kind: &ElementsKind, present: &mut Vec<u32>) {
+pub(crate) fn extend_present_indices(kind: &ElementsKind, present: &mut Vec<u32>) {
     match kind {
         ElementsKind::PackedI32(data) => present.extend(0..data.len() as u32),
         ElementsKind::PackedF64(data) => present.extend(0..data.len() as u32),
