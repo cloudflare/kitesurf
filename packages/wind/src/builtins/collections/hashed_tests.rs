@@ -452,3 +452,53 @@ fn returning(body: &str) -> String {
     let split = body.rfind(';').map_or(0, |at| at + 1);
     format!("{} return {};", &body[..split], &body[split..])
 }
+
+#[test]
+fn old_map_updates_preserve_young_values_across_collections() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var map = new Map(), set = new Set();
+        for (let i = 0; i < 600; i++) { map.set(i, i); set.add(i); }";
+    engine.eval_value(setup).expect("setup");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let updates = "map.set(5, { tag: 'low' });
+        map.set(550, { tag: 'high' });
+        map.set(10, 999);
+        set.add({ tag: 'setObj' });
+        var garbage = [];
+        for (let i = 0; i < 64; i++) garbage.push({ temp: i });
+        garbage = null;";
+    engine.eval_value(updates).expect("updates");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let probe = "[map.get(5).tag, map.get(550).tag, map.get(10), map.size, set.size,
+        [...set].filter((v) => typeof v === 'object')[0].tag].join('|')";
+    assert_eq!(
+        engine.eval_script(probe).expect("probe"),
+        "low|high|999|600|601|setObj"
+    );
+}
+
+#[test]
+fn integer_keys_compare_a_bounded_number_of_times() {
+    COMPARISONS.set(0);
+    let source = "const m = new Map();
+        for (let i = 0; i < 1000; i++) m.set(i, i);
+        let sum = 0;
+        for (let i = 0; i < 1000; i++) sum += m.get(i);
+        sum";
+    assert_eq!(run(source), "499500");
+    assert!(
+        COMPARISONS.get() <= 4000,
+        "comparisons: {}",
+        COMPARISONS.get()
+    );
+}

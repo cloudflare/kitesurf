@@ -265,6 +265,25 @@ impl<T: BufferBytes> Arena<T> {
         })
     }
 
+    /// Mutates slot `raw`; `change` returns `Some((before, after))` only if buffer bytes changed.
+    /// In-place entry updates return `None` and skip capacity accounting altogether.
+    #[inline]
+    pub(crate) fn mutate_bytes<R>(
+        &mut self,
+        raw: u32,
+        change: impl FnOnce(&mut T) -> (R, Option<(usize, usize)>),
+    ) -> Option<R> {
+        let Self { slots, bytes, .. } = self;
+        let slot = slots.get_mut(raw as usize)?.as_mut()?;
+        let (result, delta) = change(slot);
+        if let Some((before, after)) = delta
+            && after != before
+        {
+            *bytes = bytes.saturating_sub(before) + after;
+        }
+        Some(result)
+    }
+
     /// Mutably borrows a live slot whose buffer bytes stay the same.
     #[inline(always)]
     pub fn get_raw_mut_same_bytes(&mut self, raw: u32) -> Option<ArenaMutFixed<'_, T>> {
@@ -298,7 +317,7 @@ impl<T: BufferBytes> Arena<T> {
     /// As `note_write`, when nothing but the entry `at` is written. The check is the same, so this
     /// costs a write to a young or small container nothing.
     #[inline(always)]
-    pub(super) fn note_write_at(&mut self, raw: u32, at: usize) {
+    pub(crate) fn note_write_at(&mut self, raw: u32, at: usize) {
         if T::HOLDS_VALUES && self.clean.contains(raw) {
             self.record_write_at(raw, at);
         }

@@ -21,8 +21,17 @@ pub(crate) trait Entry: Copy + Default {
     const HOLE: Self;
     fn key(self) -> Value;
     fn update(&mut self, newer: Self);
+    fn has_gc_ref(self) -> bool;
+    fn update_writes_gc_ref(self) -> bool;
     fn arena(heap: &Heap) -> &Arena<OrderedTable<Self>>;
     fn arena_mut(heap: &mut Heap) -> &mut Arena<OrderedTable<Self>>;
+    fn split_mut(
+        heap: &mut Heap,
+    ) -> (
+        &mut Arena<OrderedTable<Self>>,
+        &mut crate::string::StringArena,
+        &Arena<num_bigint::BigInt>,
+    );
 }
 
 impl Entry for (Value, Value) {
@@ -36,12 +45,30 @@ impl Entry for (Value, Value) {
         self.1 = newer.1;
     }
 
+    fn has_gc_ref(self) -> bool {
+        self.0.is_gc_managed() || self.1.is_gc_managed()
+    }
+
+    fn update_writes_gc_ref(self) -> bool {
+        self.1.is_gc_managed()
+    }
+
     fn arena(heap: &Heap) -> &Arena<MapData> {
         &heap.maps
     }
 
     fn arena_mut(heap: &mut Heap) -> &mut Arena<MapData> {
         &mut heap.maps
+    }
+
+    fn split_mut(
+        heap: &mut Heap,
+    ) -> (
+        &mut Arena<OrderedTable<Self>>,
+        &mut crate::string::StringArena,
+        &Arena<num_bigint::BigInt>,
+    ) {
+        (&mut heap.maps, &mut heap.strings, &heap.bigints)
     }
 }
 
@@ -54,12 +81,30 @@ impl Entry for Value {
 
     fn update(&mut self, _newer: Self) {}
 
+    fn has_gc_ref(self) -> bool {
+        self.is_gc_managed()
+    }
+
+    fn update_writes_gc_ref(self) -> bool {
+        false
+    }
+
     fn arena(heap: &Heap) -> &Arena<SetData> {
         &heap.sets
     }
 
     fn arena_mut(heap: &mut Heap) -> &mut Arena<SetData> {
         &mut heap.sets
+    }
+
+    fn split_mut(
+        heap: &mut Heap,
+    ) -> (
+        &mut Arena<OrderedTable<Self>>,
+        &mut crate::string::StringArena,
+        &Arena<num_bigint::BigInt>,
+    ) {
+        (&mut heap.sets, &mut heap.strings, &heap.bigints)
     }
 }
 
@@ -121,26 +166,31 @@ impl<E: Entry> OrderedTable<E> {
         &self.entries
     }
 
+    #[inline]
     pub(crate) fn get(&self, at: usize) -> Option<E> {
         self.entries.get(at).copied()
     }
 
+    #[inline]
     pub(crate) fn is_indexed(&self) -> bool {
         self.side
             .as_ref()
             .is_some_and(|side| !side.index.is_empty())
     }
 
+    #[inline]
     pub(crate) fn needs_index(&self) -> bool {
         self.len() == SCAN_LIMIT && !self.is_indexed()
     }
 
+    #[inline]
     pub(crate) fn scan(&self, same: impl Fn(Value) -> bool) -> Option<usize> {
         self.entries
             .iter()
             .position(|entry| !entry.key().is_empty() && same(entry.key()))
     }
 
+    #[inline]
     pub(crate) fn probe(&self, hash: u32, same: impl Fn(Value) -> bool) -> Option<usize> {
         let index = &self.side.as_ref()?.index;
         let slot = index.find(spread(hash), |slot| {
@@ -159,12 +209,14 @@ impl<E: Entry> OrderedTable<E> {
         self.side.get_or_insert_default().index = index;
     }
 
+    #[inline]
     pub(crate) fn update(&mut self, at: usize, entry: E) {
         self.entries[at].update(entry);
     }
 
     /// The caller has looked the key up, so it knows that it is absent and whether it needed
     /// a hash. An indexed table must always be given one.
+    #[inline]
     pub(crate) fn push(&mut self, entry: E, hash: Option<u32>) {
         if let Some(hash) = hash
             && let Some(side) = &mut self.side

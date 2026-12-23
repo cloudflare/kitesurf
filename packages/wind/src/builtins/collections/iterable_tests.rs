@@ -175,3 +175,28 @@ fn collection_iterators_keep_their_state_to_themselves() {
         assert_eq!(&eval_fresh_text(script), expected, "{script}");
     }
 }
+
+#[test]
+fn set_and_map_constructors_respect_overrides_subclasses_and_holes() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){var log=[],o=Set.prototype.add;Set.prototype.add=function(v){log.push(v);return o.call(this,v)};var first=new Set([10,20]);Set.prototype.add=o;var gCalls=0;Object.defineProperty(Set.prototype,'add',{configurable:true,get:function(){gCalls++;return o}});var second=new Set([30]);delete Set.prototype.add;Set.prototype.add=o;Set.prototype.add=42;var threw='';try{new Set([1])}catch(e){threw=e.name}var empty=new Set().size===0&&new Set(null).size===0;Set.prototype.add=o;return [log.join(','),first.size,gCalls,empty,threw,second.has(30)].join('|')})()"#,
+            "10,20|2|1|true|TypeError|true",
+        ),
+        (
+            r#"(function(){var log=[],o=Map.prototype.set;Map.prototype.set=function(k,v){log.push(k+':'+v);return o.call(this,k,v)};var first=new Map([['a',1],['b',2]]);Map.prototype.set=o;class SubMap extends Map{set(k,v){return super.set(k,v*10)}}var sub=new SubMap([['x',3]]);var emptySub=new SubMap();Map.prototype.set=null;var threw='';try{new Map([['a',1]])}catch(e){threw=e.name}var empty=new Map().size===0&&new Map(undefined).size===0;Map.prototype.set=o;return [log.join(','),first.size,sub.get('x'),sub instanceof SubMap,emptySub instanceof SubMap&&emptySub.size===0,threw,empty].join('|')})()"#,
+            "a:1,b:2|2|30|true|true|TypeError|true",
+        ),
+        (
+            r#"(function(){var hits=0;Object.defineProperty(Array.prototype,1,{configurable:true,get:function(){hits++;return 99}});var s=new Set([1,,3]);var m=new Map([[1,2],[3,,]]);delete Array.prototype[1];var listed=[...s].join(',');var pHits=0;var proxy=new Proxy(Set.prototype,{get:function(target,key){if(key==='add')pHits++;return target[key]}});var nt=function(){};nt.prototype=proxy;var rs=Reflect.construct(Set,[[7]],nt);return [listed,m.size,m.get(3),hits,pHits,rs.has(7)].join('|')})()"#,
+            "1,99,3|2|99|2|1|true",
+        ),
+        (
+            r#"(function(){var sum=0;for(var x of [1,2,3])sum+=x;var calls=0,o=Array.prototype[Symbol.iterator];Array.prototype[Symbol.iterator]=function(){calls++;return o.call(this)};var first=new Set([4,5]);Array.prototype[Symbol.iterator]=o;var second=new Set([6,7]);return [sum,calls,first.size,second.size].join('|')})()"#,
+            "6|1|2|2",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval_fresh_text(script), expected, "{script}");
+    }
+}
