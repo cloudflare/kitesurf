@@ -623,24 +623,17 @@ pub(super) fn ta_copyin(
     let target = norm_rel(vm, host, arg(args, 0), len, 0)?;
     let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 2), len, len)?;
-    ta_checked(vm, this)?;
-    if start < end && target < len {
-        let count = (end - start).min(len - target);
-        let reverse = start < target && target < start + count;
-        with_roots(vm, |vm| {
-            vm.root_temp(this);
-            for step in 0..count {
-                let k = if reverse { count - 1 - step } else { step };
-                let from = start + k;
-                if !has_iter_index(vm, this, from)? {
-                    continue;
-                }
-                let value = get_iter_value(vm, host, this, from)?;
-                let element = value_to_element(vm, host, parts.kind, value)?;
-                store_current(vm, this, target + k, element)?;
-            }
-            Ok(())
-        })?;
+    let current = ta_checked_write(vm, this)?;
+    let view_len = current.view.length;
+    if start < end && target < view_len {
+        let count = (end - start)
+            .min(len - target)
+            .min(view_len.saturating_sub(start))
+            .min(view_len - target);
+        if count > 0 {
+            let mut data = buffer_mut(vm, current.buf)?;
+            typed_array_ops::copy_within(&mut data, &current.view, start, target, count)?;
+        }
     }
     Ok(this)
 }
@@ -771,17 +764,41 @@ pub(super) fn ta_with(
     })
 }
 
-fn values_equal(vm: &Vm, left: Value, right: Value, same_zero: bool) -> bool {
-    if left.is_undefined() || right.is_undefined() {
-        return left.is_undefined() && right.is_undefined();
+fn search_element(vm: &Vm, kind: Kind, search: Value, same_zero: bool) -> Option<TypedElement> {
+    if kind.is_bigint() {
+        let id = search.as_bigint()?;
+        return bigint_search_element(kind, vm.heap.bigint(id)?);
     }
-    if let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) {
-        return a == b || (same_zero && a.is_nan() && b.is_nan());
+    let value = search.as_f64()?;
+    if value.is_nan() && !same_zero {
+        return None;
     }
-    if let (Some(la), Some(lb)) = (left.as_bigint(), right.as_bigint()) {
-        return vm.heap.bigint(la) == vm.heap.bigint(lb);
+    Some(TypedElement::Number(value))
+}
+
+fn bigint_search_element(kind: Kind, big: &num_bigint::BigInt) -> Option<TypedElement> {
+    use num_bigint::Sign;
+    let (sign, digits) = big.to_u64_digits();
+    if digits.len() > 1 {
+        return None;
     }
-    false
+    let magnitude = digits.first().copied().unwrap_or(0);
+    if kind == Kind::BigInt64 {
+        return match sign {
+            Sign::NoSign => Some(TypedElement::BigInt(0)),
+            Sign::Minus if magnitude <= i64::MAX as u64 + 1 => {
+                Some(TypedElement::BigInt((magnitude as i64).wrapping_neg()))
+            }
+            Sign::Plus if magnitude <= i64::MAX as u64 => {
+                Some(TypedElement::BigInt(magnitude as i64))
+            }
+            _ => None,
+        };
+    }
+    if sign == Sign::Minus {
+        return None;
+    }
+    Some(TypedElement::BigUint(magnitude))
 }
 
 pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
@@ -803,16 +820,15 @@ pub(super) fn ta_index_of(
         return Ok(Value::from_i32(-1));
     }
     let from = from_start(vm, host, arg(args, 1), len)?;
-    let search = arg(args, 0);
-    for index in from..len {
-        if has_iter_index(vm, this, index)? {
-            let value = get_iter_value(vm, host, this, index)?;
-            if values_equal(vm, value, search, false) {
-                return Ok(Value::from_number(f64::from(index)));
-            }
-        }
-    }
-    Ok(Value::from_i32(-1))
+    let parts = ta_checked(vm, this)?;
+    let Some(target) = search_element(vm, parts.kind, arg(args, 0), false) else {
+        return Ok(Value::from_i32(-1));
+    };
+    let data = buffer_ref(vm, parts.buf)?;
+    let found = typed_array_ops::index_of(data, &parts.view, target, from)?;
+    Ok(found.map_or(Value::from_i32(-1), |index| {
+        Value::from_number(f64::from(index))
+    }))
 }
 
 pub(super) fn ta_rindex(
@@ -833,16 +849,15 @@ pub(super) fn ta_rindex(
             None => return Ok(Value::from_i32(-1)),
         }
     };
-    let search = arg(args, 0);
-    for index in (0..=start).rev() {
-        if has_iter_index(vm, this, index)? {
-            let value = get_iter_value(vm, host, this, index)?;
-            if values_equal(vm, value, search, false) {
-                return Ok(Value::from_number(f64::from(index)));
-            }
-        }
-    }
-    Ok(Value::from_i32(-1))
+    let parts = ta_checked(vm, this)?;
+    let Some(target) = search_element(vm, parts.kind, arg(args, 0), false) else {
+        return Ok(Value::from_i32(-1));
+    };
+    let data = buffer_ref(vm, parts.buf)?;
+    let found = typed_array_ops::last_index_of(data, &parts.view, target, start)?;
+    Ok(found.map_or(Value::from_i32(-1), |index| {
+        Value::from_number(f64::from(index))
+    }))
 }
 
 pub(super) fn ta_includes(
@@ -856,14 +871,13 @@ pub(super) fn ta_includes(
         return Ok(FALSE);
     }
     let from = from_start(vm, host, arg(args, 1), len)?;
-    let search = arg(args, 0);
-    for index in from..len {
-        let value = get_iter_value(vm, host, this, index)?;
-        if values_equal(vm, value, search, true) {
-            return Ok(TRUE);
-        }
-    }
-    Ok(FALSE)
+    let parts = ta_checked(vm, this)?;
+    let Some(target) = search_element(vm, parts.kind, arg(args, 0), true) else {
+        return Ok(FALSE);
+    };
+    let data = buffer_ref(vm, parts.buf)?;
+    let found = typed_array_ops::includes(data, &parts.view, target, from)?;
+    Ok(if found.is_some() { TRUE } else { FALSE })
 }
 
 pub(super) fn ta_join(

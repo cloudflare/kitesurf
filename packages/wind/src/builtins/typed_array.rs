@@ -924,5 +924,9 @@ mod tests {
 mod extra_tests;
 
 #[cfg(test)]
+#[path = "typed_array/bulk_tests.rs"]
+mod bulk_tests;
+
+#[cfg(test)]
 #[path = "typed_array/immutable_write_tests.rs"]
 mod immutable_write_tests;
