@@ -263,9 +263,14 @@ impl<'a> LayoutCtx<'a> {
     /// Measure the content of a table cell. Every layout of the table does that again, but an edit
     /// in the cell compares its new content with what the last one found.
     pub(crate) fn measure_cell(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let Some(node) = self.boxes.get(id) else {
+            return IntrinsicSizes::default();
+        };
+        let hash = self.cache_hash(id, node.style_id, space) ^ CELL_SIZES;
+        if let Some(sizes) = self.cache.measures.get_intrinsic(id, hash) {
+            return sizes;
+        }
         let sizes = table::measure_cell_content(self, id, space);
-        let style = self.boxes.get(id).map(|node| node.style_id);
-        let hash = self.cache_hash(id, style.unwrap_or_default(), space) ^ CELL_SIZES;
         self.note_sizes(id, Question::CellSizes(hash), space, sizes);
         sizes
     }
