@@ -4493,7 +4493,9 @@ fn gopd_data_value(
     if bind_fn && value.is_function() {
         let mut ascii_buf = [0u8; 24];
         let key_str = key.and_then(|k| k.as_string());
-        let ascii = key_str.as_ref().and_then(|s| short_ascii_key(s, &mut ascii_buf));
+        let ascii = key_str
+            .as_ref()
+            .and_then(|s| short_ascii_key(s, &mut ascii_buf));
         return v8_property_to_boa(value, ascii, (handle, target), ctx);
     }
     v8_to_boa(value, ctx)
