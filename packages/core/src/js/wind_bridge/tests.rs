@@ -18,6 +18,7 @@ struct FakeBackend {
     value: Rc<Cell<f64>>,
     leaseable: bool,
     ran_js: bool,
+    runs_traps: bool,
     method_slot: Rc<Cell<u32>>,
     called: Rc<RefCell<Vec<u32>>>,
     snapshot: Rc<RefCell<Option<IndexSnapshot>>>,
@@ -171,6 +172,9 @@ impl V8HostCallbacks for FakeBackend {
     fn has_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
         self.has_reads.set(self.has_reads.get() + 1);
         Ok(false)
+    }
+    fn has_runs_traps(&mut self, _slot: u32) -> bool {
+        self.runs_traps
     }
     fn delete_key(&mut self, _vm: &mut Vm, _slot: u32, _key: Value) -> Result<bool, JsError> {
         Ok(false)
@@ -370,6 +374,28 @@ fn string_membership_answers_cache_until_v8_code_may_run() {
         .host_has_prop(&mut vm, handle, Value::from_i32(7))
         .unwrap());
     assert_eq!(host.backend().has_reads.get(), 4);
+}
+
+#[test]
+fn string_membership_is_cached_only_when_no_page_trap_can_run() {
+    let mut host = WindBridgeHost::new(FakeBackend::default());
+    let mut vm = Vm::new();
+    let key = Value::from_string(vm.heap.alloc_latin1(b"x"));
+    let handle = HostHandle::new(4);
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert_eq!(host.backend().has_reads.get(), 1);
+
+    let mut host = WindBridgeHost::new(FakeBackend {
+        runs_traps: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let key = Value::from_string(vm.heap.alloc_latin1(b"x"));
+    let handle = HostHandle::new(4);
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert!(!host.host_has_prop(&mut vm, handle, key).unwrap());
+    assert_eq!(host.backend().has_reads.get(), 2);
 }
 
 #[test]

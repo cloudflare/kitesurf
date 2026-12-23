@@ -40,6 +40,7 @@ extern "C" {
         get: &JsValue,
         set: &JsValue,
     ) -> JsValue;
+    fn __ks_bridge_runs_traps(target: &JsValue, inherited: bool) -> bool;
     #[wasm_bindgen(catch)]
     fn __ks_bridge_call(
         method: &JsValue,
@@ -96,6 +97,12 @@ pub(super) fn classify(
             _ => V8Kind::Object,
         },
     }
+}
+
+/// Tells if a look-up of a key can run a trap of the page, in the object or in what it
+/// inherits.
+pub(super) fn runs_traps(target: &JsValue, inherited: bool) -> bool {
+    __ks_bridge_runs_traps(target, inherited)
 }
 
 /// Reads a property. `receiver` is what a getter gets as `this`, if it is not `target`.
