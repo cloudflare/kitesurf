@@ -48,7 +48,7 @@ fn has_plain_rows(style: &BoxStyle) -> bool {
 impl LayoutCtx<'_> {
     /// Whether the room below a box can change its layout. Lines of vertical text are as long as
     /// that, and in quirks mode heights go through any box.
-    pub(super) fn reads_free_height(&self, space: &ConstraintSpace) -> bool {
+    pub(crate) fn reads_free_height(&self, space: &ConstraintSpace) -> bool {
         space.quirks_mode || self.boxes.has_vertical_text()
     }
 
@@ -124,7 +124,7 @@ impl LayoutCtx<'_> {
 
     /// Whether the height that percentages in the box count from can change its layout. All boxes
     /// but blocks and the like hand it on to what is in them.
-    fn reads_outer_height(&self, id: BoxId) -> bool {
+    pub(crate) fn reads_outer_height(&self, id: BoxId) -> bool {
         let Some(node) = self.boxes.get(id) else {
             return true;
         };

@@ -2,15 +2,18 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::borrow::Cow;
+
 use crate::fc::grid::shared_baselines::inline_baseline_group;
 use crate::fc::grid::{
     add, apply_auto_fit_collapse, area_extent, auto_count, auto_margins, auto_repeat_iterations,
     auto_tracks, axis_line_names, axis_max, axis_min, axis_value, clamp, collapsed_auto_fit,
-    content_align_offset, content_size, effective_safe, expanded_tracks, fit_content_inline,
-    is_flexible, item_row_tracks, logical, logical_margins, offsets, place, positions_aligned,
-    relative_offset, resolve_axis, resolve_non_pct, row_span_basis, rows_are_fixed, size_tracks,
-    span_size, track_count, track_pct, tracks_from_defs, Axis, Contribution, Item, ItemSet,
-    OptMargins, Placement, Sizing, Track, MAX_TRACKS,
+    content_align_offset, content_size, covered, effective_safe, expanded_tracks,
+    fit_content_inline, is_flexible, item_row_tracks, logical, logical_margins, offsets, place,
+    positions_aligned, relative_offset, resolve_axis, resolve_non_pct, row_span_basis,
+    rows_are_fixed, run_starts, size_tracks, span_size, track_count, track_pct, tracks_from_defs,
+    tracks_of_runs, Axis, Contribution, Item, ItemSet, OptMargins, Placement, Sizing, Track,
+    MAX_TRACKS,
 };
 use crate::geometry::{Direction, LogicalEdges, PhysicalEdges, PhysicalRect, WritingMode};
 use crate::style_extract::{
@@ -451,15 +454,18 @@ fn area_span(sizes: &[f32], positions: &[f32], start: usize, span: usize, gap: f
 }
 
 /// Values the layout steps hand to each other.
-struct State {
+struct State<'s> {
     mode: WritingMode,
     dir: Direction,
     width: f32,
     height: Option<f32>,
     cg: f32,
     rg: f32,
-    col_defs: Vec<TrackSize>,
-    row_defs: Vec<TrackSize>,
+    col_defs: Cow<'s, [TrackSize]>,
+    row_defs: Cow<'s, [TrackSize]>,
+    /// Where each run of equal columns or rows starts.
+    col_runs: Vec<usize>,
+    row_runs: Vec<usize>,
     fixed_rows: Vec<Option<f32>>,
     ro: usize,
     co: usize,
@@ -471,6 +477,49 @@ struct State {
     ys: Vec<f32>,
     content_b: f32,
     final_gap_r: f32,
+}
+
+/// Below this many tracks, finding the runs costs more than sizing each track.
+const MIN_RUN_TRACKS: usize = 16;
+
+impl State<'_> {
+    /// Find the runs of equal tracks, once the items have their final places.
+    fn find_runs(&mut self, s: &BoxStyle, items: &[Item]) {
+        let runs = |defs, count, offset, axis| {
+            if count < MIN_RUN_TRACKS {
+                return Vec::new();
+            }
+            run_starts(defs, auto_tracks(s, axis), count, offset, items, axis)
+        };
+        self.col_runs = runs(&self.col_defs, self.cols_n, self.co, Axis::Columns);
+        self.row_runs = runs(&self.row_defs, self.rows_n, self.ro, Axis::Rows);
+    }
+
+    fn tracks(&self, s: &BoxStyle, axis: Axis, basis: Option<f32>) -> Vec<Track> {
+        let (defs, count, offset, runs) = match axis {
+            Axis::Columns => (&self.col_defs, self.cols_n, self.co, &self.col_runs),
+            Axis::Rows => (&self.row_defs, self.rows_n, self.ro, &self.row_runs),
+        };
+        let auto = auto_tracks(s, axis);
+        if runs.is_empty() {
+            return tracks_from_defs(defs, auto, count, offset, basis);
+        }
+        tracks_of_runs(defs, auto, count, offset, basis, runs)
+    }
+}
+
+/// The track list with its repeats written out. A plain list is borrowed.
+fn track_defs<'s>(
+    list: &'s GridTrackList,
+    basis: Option<f32>,
+    max_basis: Option<f32>,
+    min_basis: Option<f32>,
+    gap: f32,
+) -> Cow<'s, [TrackSize]> {
+    match list {
+        GridTrackList::Tracks(tracks) => Cow::Borrowed(tracks),
+        _ => Cow::Owned(expanded_tracks(list, basis, max_basis, min_basis, gap)),
+    }
 }
 
 /// Resolved sizes and alignment of one item inside its grid area.
@@ -656,12 +705,12 @@ fn collapse_auto_fit(
     list: &GridTrackList,
     axis: Axis,
     offset: usize,
-    defs: &mut Vec<TrackSize>,
+    defs: &mut Cow<'_, [TrackSize]>,
 ) -> Option<usize> {
     let keep = collapsed_auto_fit(list, offset, items, axis, defs.len())?;
     let max_end = apply_auto_fit_collapse(&keep, offset, items, axis);
     let mut index = 0;
-    defs.retain(|_| {
+    defs.to_mut().retain(|_| {
         let kept = keep.get(index).copied().unwrap_or(true);
         index += 1;
         kept
@@ -774,14 +823,14 @@ impl Grid {
         Ok(st.content_b)
     }
 
-    fn place_items(
+    fn place_items<'s>(
         &mut self,
-        s: &BoxStyle,
+        s: &'s BoxStyle,
         width: f32,
         height: Option<f32>,
         count: usize,
         q: &mut impl ItemSizes,
-    ) -> Result<State, Refusal> {
+    ) -> Result<State<'s>, Refusal> {
         check(s)?;
         let bases = Bases {
             inline: Some(width),
@@ -810,17 +859,18 @@ impl Grid {
         ) {
             st.rows_n = n;
         }
+        st.find_runs(s, &self.items);
         Ok(st)
     }
 
     /// Check the container, place its items and build its track definitions.
-    fn place(
+    fn place<'s>(
         &mut self,
-        s: &BoxStyle,
+        s: &'s BoxStyle,
         count: usize,
         q: &mut impl ItemSizes,
         bases: &Bases,
-    ) -> Result<State, Refusal> {
+    ) -> Result<State<'s>, Refusal> {
         self.items.clear();
         self.bases.clear();
         self.trials.clear();
@@ -832,7 +882,7 @@ impl Grid {
         let (mode, dir) = (s.writing_mode, s.direction);
         let cg = s.column_gap.resolve(bases.inline.unwrap_or(0.0)).max(0.0);
         let rg = s.row_gap.resolve(bases.block.unwrap_or(0.0)).max(0.0);
-        let col_defs = expanded_tracks(
+        let col_defs = track_defs(
             &s.grid_template_columns,
             bases.inline,
             bases.col_max,
@@ -848,7 +898,7 @@ impl Grid {
             cg,
         )
         .max(area_extent(s, Axis::Columns));
-        let row_defs = expanded_tracks(
+        let row_defs = track_defs(
             &s.grid_template_rows,
             bases.block,
             bases.row_max,
@@ -864,10 +914,22 @@ impl Grid {
             rg,
         )
         .max(area_extent(s, Axis::Rows));
-        let col_auto = auto_repeat_iterations(s, Axis::Columns, col_defs.len());
-        let row_auto = auto_repeat_iterations(s, Axis::Rows, row_defs.len());
-        let col_names = axis_line_names(s, Axis::Columns, col_defs.len(), col_auto);
-        let row_names = axis_line_names(s, Axis::Rows, row_defs.len(), row_auto);
+        // Line names matter only to an item that names a line.
+        let is_named = (0..count).any(|n| {
+            q.style(n).grid_rare().is_some_and(|g| {
+                [&g.col_start, &g.col_end, &g.row_start, &g.row_end]
+                    .into_iter()
+                    .any(Option::is_some)
+            })
+        });
+        let names = |axis, len| {
+            if !is_named {
+                return Vec::new();
+            }
+            axis_line_names(s, axis, len, auto_repeat_iterations(s, axis, len))
+        };
+        let col_names = names(Axis::Columns, col_defs.len());
+        let row_names = names(Axis::Rows, row_defs.len());
         let fixed_rows = item_row_tracks(&row_defs, nr, rg, bases.block);
         for n in 0..count {
             let c = q.style(n);
@@ -890,6 +952,8 @@ impl Grid {
             rg,
             col_defs,
             row_defs,
+            col_runs: Vec::new(),
+            row_runs: Vec::new(),
             fixed_rows,
             ro,
             co,
@@ -913,17 +977,17 @@ impl Grid {
     ) -> Result<(f32, f32), Refusal> {
         check(s)?;
         let ib = intrinsic_bases(s);
-        let st = self.place(s, count, q, &ib.bases)?;
+        let mut st = self.place(s, count, q, &ib.bases)?;
+        st.find_runs(s, &self.items);
         for n in 0..self.items.len() {
             let (ja, _, _, _) = align_of(q.style(n), s);
             if matches!(ja, AlignValue::Baseline | AlignValue::LastBaseline) {
                 return Err(Refusal::Baseline);
             }
         }
-        let auto = auto_tracks(s, Axis::Columns);
-        let ctracks = tracks_from_defs(&st.col_defs, auto, st.cols_n, st.co, None);
+        let ctracks = st.tracks(s, Axis::Columns, None);
         self.column_contributions(&st, s, q, &ctracks);
-        let min_tracks = tracks_from_defs(&st.col_defs, auto, st.cols_n, st.co, None);
+        let min_tracks = ctracks.clone();
         let set = ItemSet {
             items: &self.items,
             extra: &[],
@@ -985,10 +1049,9 @@ impl Grid {
                 .is_some();
             let fixed_tracks = {
                 let i = &self.items[n];
-                let start = i.x;
-                let end = start.saturating_add(i.col.span).min(ctracks.len());
-                start < end
-                    && ctracks[start..end].iter().all(|t| {
+                let columns = covered(ctracks, i.x, i.x.saturating_add(i.col.span));
+                !columns.is_empty()
+                    && ctracks[columns].iter().all(|t| {
                         matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_))
                     })
             };
@@ -1014,13 +1077,7 @@ impl Grid {
 
     /// Size the columns from the item contributions and inline baselines.
     fn size_columns(&mut self, st: &mut State, s: &BoxStyle, q: &mut impl ItemSizes) {
-        let ctracks = tracks_from_defs(
-            &st.col_defs,
-            auto_tracks(s, Axis::Columns),
-            st.cols_n,
-            st.co,
-            Some(st.width),
-        );
+        let ctracks = st.tracks(s, Axis::Columns, Some(st.width));
         self.column_contributions(st, s, q, &ctracks);
         self.trials.clear();
         self.trials.resize(self.items.len(), None);
@@ -1081,13 +1138,7 @@ impl Grid {
         s: &BoxStyle,
         q: &mut impl ItemSizes,
     ) -> Result<(), Refusal> {
-        let rtracks = tracks_from_defs(
-            &st.row_defs,
-            auto_tracks(s, Axis::Rows),
-            st.rows_n,
-            st.ro,
-            st.height,
-        );
+        let rtracks = st.tracks(s, Axis::Rows, st.height);
         let row_used = self.try_items(st, s, q, &rtracks)?;
         if row_used {
             self.row_baselines(st, s, q, &rtracks);
@@ -1113,13 +1164,7 @@ impl Grid {
         };
         if st.height.is_none() && rows_have_pct {
             let basis = Some(content_b);
-            let pct_tracks = tracks_from_defs(
-                &st.row_defs,
-                auto_tracks(s, Axis::Rows),
-                st.rows_n,
-                st.ro,
-                basis,
-            );
+            let pct_tracks = st.tracks(s, Axis::Rows, basis);
             rows = size_tracks(
                 pct_tracks,
                 ItemSet {
@@ -1168,13 +1213,7 @@ impl Grid {
         else {
             return rows;
         };
-        let tracks = tracks_from_defs(
-            &st.row_defs,
-            auto_tracks(s, Axis::Rows),
-            st.rows_n,
-            st.ro,
-            st.height,
-        );
+        let tracks = st.tracks(s, Axis::Rows, st.height);
         size_tracks(
             tracks,
             ItemSet {

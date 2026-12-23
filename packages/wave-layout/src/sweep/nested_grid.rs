@@ -9,8 +9,9 @@ use super::{children, Adapter, Child, ItemSize, Items, Sweep};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::{ConstraintSpace, OofStaticPosition};
 use crate::fc::block::style_uses_room;
+use crate::fc::grid::track_pct;
 use crate::geometry::{Direction, IntrinsicSizes, LogicalSize, WritingMode};
-use crate::style_extract::{AlignValue, BoxStyle, PositionKind};
+use crate::style_extract::{AlignValue, BoxStyle, GridTrackList, LengthPctAuto, PositionKind};
 use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
 use crate::sweep::table::TableScratch;
 use crate::sweep::{intrinsic, replaced, width_store};
@@ -303,6 +304,17 @@ fn widths_for<'a, 'r>(
     None
 }
 
+/// Whether a percentage in the grid's own height, limits or rows takes the height around it.
+fn reads_block_basis(style: &BoxStyle) -> bool {
+    [style.height, style.min_height, style.max_height]
+        .into_iter()
+        .any(LengthPctAuto::has_percentage)
+        || match &style.grid_template_rows {
+            GridTrackList::Tracks(rows) => rows.iter().any(track_pct),
+            _ => true,
+        }
+}
+
 fn grid_intrinsic<'a, 'r>(
     sweep: &mut Sweep<'a, 'r>,
     child: Child<'a>,
@@ -343,8 +355,10 @@ fn intrinsic_widths<'a, 'r>(
         }
     }
     sweep.records.stats.intrinsic += 1;
-    let widths = if child.node.kind == BoxKind::Grid && block.is_none() {
-        grid_intrinsic(sweep, child, &space, grids)
+    let widths = if child.node.kind == BoxKind::Grid
+        && (block.is_none() || !reads_block_basis(child.style))
+    {
+        grid_intrinsic(sweep, child, &intrinsic_space(parent, None), grids)
     } else {
         None
     };

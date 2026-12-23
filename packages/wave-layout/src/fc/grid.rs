@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
@@ -104,6 +105,9 @@ pub(crate) struct Track {
     pub(crate) max: Sizing,
     fr: f32,
     stretch: bool,
+    /// The grid track where this entry starts, and how many equal tracks it stands for.
+    start: usize,
+    count: usize,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Placement {
@@ -3696,7 +3700,11 @@ pub(crate) fn tracks(
                 .track_sizes
                 .iter()
                 .take(MAX_TRACKS)
-                .map(|v| inherited_track(*v))
+                .enumerate()
+                .map(|(start, v)| Track {
+                    start,
+                    ..inherited_track(*v)
+                })
                 .collect();
         }
     }
@@ -3709,10 +3717,67 @@ pub(crate) fn tracks(
                 .filter(|n| *n < explicit)
                 .and_then(|n| defs.get(n))
                 .unwrap_or_else(|| auto_def(auto, i, offset, defs.len()));
-            Track::new(def, basis)
+            Track::new(def, basis, i)
         })
         .collect()
 }
+
+fn def_at<'d>(
+    defs: &'d [TrackSize],
+    auto: &'d [TrackSize],
+    offset: usize,
+    i: usize,
+) -> &'d TrackSize {
+    i.checked_sub(offset)
+        .and_then(|n| defs.get(n))
+        .unwrap_or_else(|| auto_def(auto, i, offset, defs.len()))
+}
+
+/// Where each run of equal tracks starts. Item edges split runs, so an item covers whole runs.
+pub(crate) fn run_starts(
+    defs: &[TrackSize],
+    auto: &[TrackSize],
+    count: usize,
+    offset: usize,
+    items: &[Item],
+    axis: Axis,
+) -> Vec<usize> {
+    let count = count.min(MAX_TRACKS);
+    let mut edges = vec![false; count + 1];
+    for item in items {
+        let start = start_of(item, axis);
+        for line in [start, start.saturating_add(span_of(item, axis))] {
+            if let Some(edge) = edges.get_mut(line) {
+                *edge = true;
+            }
+        }
+    }
+    let def = |i| def_at(defs, auto, offset, i);
+    (0..count)
+        .filter(|&i| i == 0 || edges[i] || def(i) != def(i - 1))
+        .collect()
+}
+
+/// The tracks of an axis with one entry for each run.
+pub(crate) fn tracks_of_runs(
+    defs: &[TrackSize],
+    auto: &[TrackSize],
+    count: usize,
+    offset: usize,
+    basis: Option<f32>,
+    starts: &[usize],
+) -> Vec<Track> {
+    let ends = starts.iter().skip(1).copied();
+    starts
+        .iter()
+        .zip(ends.chain([count.min(MAX_TRACKS)]))
+        .map(|(&start, end)| Track {
+            count: end - start,
+            ..Track::new(def_at(defs, auto, offset, start), basis, start)
+        })
+        .collect()
+}
+
 pub(crate) fn tracks_from_defs(
     defs: &[TrackSize],
     auto: &[TrackSize],
@@ -3721,20 +3786,14 @@ pub(crate) fn tracks_from_defs(
     basis: Option<f32>,
 ) -> Vec<Track> {
     (0..count.min(MAX_TRACKS))
-        .map(|i| {
-            let def = i
-                .checked_sub(offset)
-                .and_then(|n| defs.get(n))
-                .unwrap_or_else(|| auto_def(auto, i, offset, defs.len()));
-            Track::new(def, basis)
-        })
+        .map(|i| Track::new(def_at(defs, auto, offset, i), basis, i))
         .collect()
 }
 pub(crate) fn is_flexible(t: &Track) -> bool {
     matches!(t.max, Sizing::Fr(_))
 }
 impl Track {
-    fn new(size: &TrackSize, basis: Option<f32>) -> Self {
+    fn new(size: &TrackSize, basis: Option<f32>, start: usize) -> Self {
         let min = min_func(size, basis);
         let max = max_func(size, basis);
         let base = if let Sizing::Fixed(v) = min { v } else { 0.0 };
@@ -3758,8 +3817,33 @@ impl Track {
             max,
             fr,
             stretch: matches!(max, Sizing::Auto),
+            start,
+            count: 1,
         }
     }
+
+    /// The total of a value that each of the equal tracks has.
+    fn times(&self, value: f32) -> f32 {
+        value * self.count as f32
+    }
+}
+
+fn track_total(tracks: &[Track]) -> usize {
+    tracks.iter().map(|t| t.count).sum()
+}
+
+fn base_total(tracks: &[Track]) -> f32 {
+    tracks.iter().map(|t| t.times(t.base)).sum()
+}
+
+/// The entries that hold the grid tracks from `start` to `end`. An item edge always starts an entry.
+pub(crate) fn covered(tracks: &[Track], start: usize, end: usize) -> Range<usize> {
+    let entry = |line: usize| match tracks.get(line) {
+        Some(track) if track.start == line => line,
+        _ => tracks.partition_point(|track| track.start < line),
+    };
+    let first = entry(start);
+    first..entry(end).max(first)
 }
 fn fixed(value: f32) -> Track {
     let v = finite(value);
@@ -3771,6 +3855,8 @@ fn fixed(value: f32) -> Track {
         max: Sizing::Fixed(v),
         fr: 0.0,
         stretch: false,
+        start: 0,
+        count: 1,
     }
 }
 /// A subgrid's edge insets may exceed its edge track. The negative remainder keeps the tracks
@@ -3881,21 +3967,26 @@ pub(crate) fn size_tracks(
         .filter(|i| span_of(i, axis) == 1 && !skipped_axis(i, axis))
     {
         let start = start_of(i, axis);
-        if let Some(t) = tracks.get_mut(start) {
+        let entry = covered(&tracks, start, start + 1).start;
+        if let Some(t) = tracks.get_mut(entry) {
             update_single(t, i, axis, intrinsic_max, available.is_some());
         }
     }
-    let max_span = items
-        .items
-        .iter()
-        .chain(items.extra.iter())
-        .filter(|i| !skipped_axis(i, axis))
-        .map(|i| span_of(i, axis))
-        .max()
-        .unwrap_or(1)
-        .min(tracks.len());
-    for span in 2..=max_span {
-        let mut spans: Vec<(usize, usize, f32, f32, bool)> = Vec::new();
+    let total = track_total(&tracks);
+    let next_span = |last: usize| {
+        items
+            .items
+            .iter()
+            .chain(items.extra.iter())
+            .filter(|i| !skipped_axis(i, axis))
+            .map(|i| span_of(i, axis))
+            .filter(|&span| span > last && span <= total)
+            .min()
+    };
+    let mut last_span = 1;
+    while let Some(span) = next_span(last_span) {
+        last_span = span;
+        let mut spans: Vec<(Range<usize>, f32, f32, bool)> = Vec::new();
         for i in items
             .items
             .iter()
@@ -3903,65 +3994,64 @@ pub(crate) fn size_tracks(
             .filter(|i| span_of(i, axis) == span && !skipped_axis(i, axis))
         {
             let start = start_of(i, axis);
-            let end = start.saturating_add(span).min(tracks.len());
+            let end = start.saturating_add(span).min(total);
             if start >= end {
                 continue;
             }
+            let range = covered(&tracks, start, end);
+            let own = &tracks[range.clone()];
             let (mut min, max) = contribution_of(i, axis);
             let gaps = gap * (end - start - 1) as f32;
-            let has_flex = tracks[start..end].iter().any(is_flexible);
-            let fixed_max = tracks[start..end]
-                .iter()
-                .all(|t| matches!(t.max, Sizing::Fixed(_)));
+            let has_flex = own.iter().any(is_flexible);
+            let fixed_max = own.iter().all(|t| matches!(t.max, Sizing::Fixed(_)));
             if let (Some(edges), true) = (automatic_minimum(i, axis), fixed_max) {
-                let maxima = tracks[start..end]
+                let maxima = own
                     .iter()
                     .map(|t| match t.max {
-                        Sizing::Fixed(v) => v,
+                        Sizing::Fixed(v) => t.times(v),
                         _ => 0.0,
                     })
                     .sum::<f32>();
                 min = min.min(maxima + gaps).max(edges);
             }
             let zero = automatic_minimum(i, axis);
-            let floor = item_floor(i, axis, &tracks[start..end]);
+            let floor = item_floor(i, axis, own);
             let min_contrib = match floor {
                 Some(floor) if available.is_some() => floor.min(min),
                 _ if has_flex && available.is_some() => zero.unwrap_or(min),
                 _ => min,
             };
             spans.push((
-                start,
-                end,
+                range,
                 (min_contrib - gaps).max(0.0),
                 (max - gaps).max(0.0),
                 has_flex,
             ));
         }
         // One distribution step across every item of the span, in spec order.
-        for &(start, end, required_min, _, has_flex) in &spans {
+        for (range, required_min, _, has_flex) in spans.iter().cloned() {
             if has_flex {
-                grow_flex_base(&mut tracks[start..end], required_min);
+                grow_flex_base(&mut tracks[range], required_min);
             } else {
-                grow_base(&mut tracks[start..end], required_min, |t| {
+                grow_base(&mut tracks[range], required_min, |t| {
                     !matches!(t.min, Sizing::Fixed(_))
                 });
             }
         }
-        for &(start, end, _, required_max, has_flex) in &spans {
+        for (range, _, required_max, has_flex) in spans.iter().cloned() {
             if has_flex {
                 if intrinsic_max {
-                    grow_flex_limit(&mut tracks[start..end], required_max);
+                    grow_flex_limit(&mut tracks[range], required_max);
                 }
             } else {
-                grow_base(&mut tracks[start..end], required_max, |t| {
+                grow_base(&mut tracks[range], required_max, |t| {
                     matches!(t.min, Sizing::MaxContent)
                 });
             }
         }
-        for &(start, end, required_min, _, has_flex) in &spans {
+        for (range, required_min, _, has_flex) in spans.iter().cloned() {
             if !has_flex {
-                grow_limit(&mut tracks[start..end], required_min, intrinsic_max, |t| {
+                grow_limit(&mut tracks[range], required_min, intrinsic_max, |t| {
                     matches!(
                         t.max,
                         Sizing::MinContent
@@ -3972,9 +4062,9 @@ pub(crate) fn size_tracks(
                 });
             }
         }
-        for &(start, end, _, required_max, has_flex) in &spans {
+        for (range, _, required_max, has_flex) in spans {
             if !has_flex {
-                grow_limit(&mut tracks[start..end], required_max, intrinsic_max, |t| {
+                grow_limit(&mut tracks[range], required_max, intrinsic_max, |t| {
                     matches!(
                         t.max,
                         Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
@@ -4006,14 +4096,22 @@ pub(crate) fn size_tracks(
                 }
             }
         }
-        return tracks.into_iter().map(|t| t.base).collect();
+        return base_sizes(&tracks, total);
     };
     maximize(&mut tracks, gap, available);
     expand_fr(&mut tracks, gap, available);
     if matches!(align, AlignValue::Normal | AlignValue::Stretch) {
         stretch(&mut tracks, gap, available);
     }
-    tracks.into_iter().map(|t| t.base).collect()
+    base_sizes(&tracks, total)
+}
+
+fn base_sizes(tracks: &[Track], total: usize) -> Vec<f32> {
+    let mut sizes = Vec::with_capacity(total);
+    for track in tracks {
+        sizes.resize(sizes.len() + track.count, track.base);
+    }
+    sizes
 }
 /// The item's least size over tracks that all take an automatic minimum.
 fn item_floor(item: &Item, axis: Axis, tracks: &[Track]) -> Option<f32> {
@@ -4090,21 +4188,23 @@ fn unfreeze_room(t: &Track) -> f32 {
     }
 }
 fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool) {
-    let mut extra = required - ts.iter().map(|t| t.base).sum::<f32>();
+    let mut extra = required - base_total(ts);
     for _ in 0..ts.len() {
         if extra <= EPSILON {
             return;
         }
-        let mut n = ts
+        let mut n: usize = ts
             .iter()
             .filter(|t| eligible(t) && base_room(t) > EPSILON)
-            .count();
+            .map(|t| t.count)
+            .sum();
         let unfreeze = n == 0;
         if unfreeze {
             n = ts
                 .iter()
                 .filter(|t| eligible(t) && unfreeze_room(t) > EPSILON)
-                .count();
+                .map(|t| t.count)
+                .sum();
         }
         if n == 0 {
             return;
@@ -4126,7 +4226,7 @@ fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool)
             let amount = share.min(room);
             t.base += amount;
             t.limit = t.limit.max(t.base);
-            distributed += amount;
+            distributed += t.times(amount);
         }
         if distributed <= EPSILON {
             return;
@@ -4137,14 +4237,15 @@ fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool)
 fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl Fn(&Track) -> bool) {
     let used = ts
         .iter()
-        .map(|t| if t.open_limit { t.base } else { t.limit })
+        .map(|t| t.times(if t.open_limit { t.base } else { t.limit }))
         .sum::<f32>();
     let mut extra = required - used;
     if extra > EPSILON {
-        let open = ts
+        let open: usize = ts
             .iter()
             .filter(|t| eligible(t) && t.open_limit && growth_cap(t, intrinsic) > t.base)
-            .count();
+            .map(|t| t.count)
+            .sum();
         if open > 0 {
             let share = extra / open as f32;
             let mut distributed = 0.0;
@@ -4156,7 +4257,7 @@ fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl F
                 let amount = share.min((cap - t.base).max(0.0));
                 t.limit = t.base + amount;
                 t.open_limit = false;
-                distributed += amount;
+                distributed += t.times(amount);
             }
             extra = (extra - distributed).max(0.0);
         }
@@ -4165,10 +4266,11 @@ fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl F
         if extra <= EPSILON {
             return;
         }
-        let n = ts
+        let n: usize = ts
             .iter()
             .filter(|t| eligible(t) && growth_cap(t, intrinsic) > t.limit)
-            .count();
+            .map(|t| t.count)
+            .sum();
         if n == 0 {
             return;
         }
@@ -4184,7 +4286,7 @@ fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl F
             }
             let amount = share.min((cap - t.limit).max(0.0));
             t.limit += amount;
-            distributed += amount;
+            distributed += t.times(amount);
         }
         if distributed <= EPSILON {
             return;
@@ -4193,8 +4295,7 @@ fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl F
     }
 }
 fn grow_flex_base(ts: &mut [Track], required: f32) {
-    let used = ts.iter().map(|t| t.base).sum::<f32>();
-    let extra = required - used;
+    let extra = required - base_total(ts);
     if extra <= EPSILON {
         return;
     }
@@ -4207,7 +4308,7 @@ fn grow_flex_base(ts: &mut [Track], required: f32) {
     if eligible.is_empty() {
         return;
     }
-    let factors = eligible.iter().map(|&i| ts[i].fr).sum::<f32>();
+    let factors = eligible.iter().map(|&i| ts[i].times(ts[i].fr)).sum::<f32>();
     if factors > 0.0 {
         for &i in &eligible {
             let share = extra * ts[i].fr / factors;
@@ -4217,7 +4318,7 @@ fn grow_flex_base(ts: &mut [Track], required: f32) {
             }
         }
     } else {
-        let share = extra / eligible.len() as f32;
+        let share = extra / eligible.iter().map(|&i| ts[i].count).sum::<usize>() as f32;
         for &i in &eligible {
             ts[i].base += share;
             if !ts[i].open_limit {
@@ -4230,11 +4331,11 @@ fn grow_flex_limit(ts: &mut [Track], required: f32) {
     let used = ts
         .iter()
         .map(|t| {
-            if matches!(t.max, Sizing::Fr(_)) && !t.open_limit {
+            t.times(if matches!(t.max, Sizing::Fr(_)) && !t.open_limit {
                 t.limit
             } else {
                 t.base
-            }
+            })
         })
         .sum::<f32>();
     let extra = required - used;
@@ -4250,13 +4351,14 @@ fn grow_flex_limit(ts: &mut [Track], required: f32) {
     if eligible.is_empty() {
         return;
     }
-    let factors = eligible.iter().map(|&i| ts[i].fr).sum::<f32>();
+    let factors = eligible.iter().map(|&i| ts[i].times(ts[i].fr)).sum::<f32>();
+    let count: usize = eligible.iter().map(|&i| ts[i].count).sum();
     for &i in &eligible {
         let cap = growth_cap(&ts[i], true);
         let weight = if factors > 0.0 {
             ts[i].fr / factors
         } else {
-            1.0 / eligible.len() as f32
+            1.0 / count as f32
         };
         let amount = (extra * weight).min((cap - ts[i].limit).max(0.0));
         ts[i].limit += amount;
@@ -4272,16 +4374,16 @@ fn growth_cap(t: &Track, intrinsic: bool) -> f32 {
     }
 }
 fn maximize(ts: &mut [Track], gap: f32, avail: f32) {
-    let mut extra =
-        avail - ts.iter().map(|t| t.base).sum::<f32>() - gap * ts.len().saturating_sub(1) as f32;
+    let mut extra = avail - base_total(ts) - gap * track_total(ts).saturating_sub(1) as f32;
     for _ in 0..ts.len() {
         if extra <= EPSILON {
             return;
         }
-        let n = ts
+        let n: usize = ts
             .iter()
             .filter(|t| !is_flexible(t) && t.limit > t.base)
-            .count();
+            .map(|t| t.count)
+            .sum();
         if n == 0 {
             return;
         }
@@ -4293,7 +4395,7 @@ fn maximize(ts: &mut [Track], gap: f32, avail: f32) {
         {
             let d = share.min(t.limit - t.base);
             t.base += d;
-            used += d;
+            used += t.times(d);
         }
         if used <= EPSILON {
             return;
@@ -4302,13 +4404,14 @@ fn maximize(ts: &mut [Track], gap: f32, avail: f32) {
     }
 }
 fn expand_fr(ts: &mut [Track], gap: f32, avail: f32) {
+    let gaps = gap * track_total(ts).saturating_sub(1) as f32;
     let mut frozen = vec![false; ts.len()];
     for _ in 0..ts.len() {
         let factors = ts
             .iter()
             .enumerate()
             .filter(|(i, t)| !frozen[*i] && is_flexible(t) && t.fr > 0.0)
-            .map(|(_, t)| t.fr)
+            .map(|(_, t)| t.times(t.fr))
             .sum::<f32>();
         if factors <= 0.0 {
             return;
@@ -4317,10 +4420,9 @@ fn expand_fr(ts: &mut [Track], gap: f32, avail: f32) {
             .iter()
             .enumerate()
             .filter(|(i, t)| frozen[*i] || !is_flexible(t) || t.fr <= 0.0)
-            .map(|(_, t)| t.base)
+            .map(|(_, t)| t.times(t.base))
             .sum::<f32>();
-        let unit =
-            (avail - gap * ts.len().saturating_sub(1) as f32 - fixed).max(0.0) / factors.max(1.0);
+        let unit = (avail - gaps - fixed).max(0.0) / factors.max(1.0);
         let mut changed = false;
         for (i, t) in ts.iter_mut().enumerate() {
             if frozen[i] || !is_flexible(t) || t.fr <= 0.0 {
@@ -4344,8 +4446,8 @@ fn expand_fr(ts: &mut [Track], gap: f32, avail: f32) {
     }
 }
 fn stretch(ts: &mut [Track], gap: f32, avail: f32) {
-    let used = ts.iter().map(|t| t.base).sum::<f32>() + gap * ts.len().saturating_sub(1) as f32;
-    let n = ts.iter().filter(|t| t.stretch).count();
+    let used = base_total(ts) + gap * track_total(ts).saturating_sub(1) as f32;
+    let n: usize = ts.iter().filter(|t| t.stretch).map(|t| t.count).sum();
     if n > 0 && avail > used {
         let share = (avail - used) / n as f32;
         for t in ts.iter_mut().filter(|t| t.stretch) {
@@ -4355,9 +4457,9 @@ fn stretch(ts: &mut [Track], gap: f32, avail: f32) {
 }
 pub(crate) fn rows_are_fixed(item: &Item, tracks: &[Track]) -> bool {
     let start = item.y;
-    let end = start.saturating_add(item.row.span).min(tracks.len());
-    start < end
-        && tracks[start..end]
+    let rows = covered(tracks, start, start.saturating_add(item.row.span));
+    !rows.is_empty()
+        && tracks[rows]
             .iter()
             .all(|t| matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_)))
 }
@@ -8015,7 +8117,10 @@ mod tests {
                 tried: None,
             },
         ];
-        let tracks = vec![Track::new(&TrackSize::Auto, None); 2];
+        let tracks = vec![
+            Track::new(&TrackSize::Auto, None, 0),
+            Track::new(&TrackSize::Auto, None, 1),
+        ];
         let sizes = size_tracks(
             tracks,
             ItemSet {
