@@ -17,48 +17,51 @@ test("DOMParser XML MIME types parse strictly and emit parsererror on malformed 
   page,
 }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
-  const result = await page.evaluate((types) => {
-    const parser = new DOMParser();
-    const docUrl = document.URL;
-    return types.map((type) => {
-      const ok = parser.parseFromString("<foo/>", type);
-      const err = parser.parseFromString("<foo>", type);
-      const scriptDoc = parser.parseFromString(
-        `<html><head></head><body><script>document.x = 5;</script>` +
-          `<noscript><p>test1</p><p>test2</p></noscript></body></html>`,
-        type,
-      );
-      const body = scriptDoc.documentElement?.children[1];
-      return {
-        type,
-        okIsDoc: ok instanceof Document,
-        okIsXmlDoc: ok instanceof XMLDocument,
-        okUrlMatches: ok.URL === docUrl && ok.documentURI === docUrl && ok.baseURI === docUrl,
-        okMeta: [ok.contentType, ok.characterSet, ok.charset, ok.inputEncoding, ok.location],
-        okRoot: [
-          ok.documentElement?.namespaceURI,
-          ok.documentElement?.localName,
-          ok.documentElement?.tagName,
-        ],
-        errIsDoc: err instanceof Document,
-        errIsXmlDoc: err instanceof XMLDocument,
-        errUrlMatches: err.URL === docUrl && err.baseURI === docUrl,
-        errContentType: err.contentType,
-        errRoot: [
-          err.documentElement?.namespaceURI,
-          err.documentElement?.localName,
-          err.documentElement?.tagName,
-        ],
-        errCount: err.getElementsByTagName("parsererror").length,
-        scriptRan:
-          (scriptDoc as Document & { x?: unknown }).x !== undefined ||
-          (document as Document & { x?: unknown }).x !== undefined,
-        noscriptChildren: body?.children[1]
-          ? Array.from(body.children[1].children, (el) => el.localName)
-          : [],
-      };
-    });
-  }, [...XML_TYPES]);
+  const result = await page.evaluate(
+    (types) => {
+      const parser = new DOMParser();
+      const docUrl = document.URL;
+      return types.map((type) => {
+        const ok = parser.parseFromString("<foo/>", type);
+        const err = parser.parseFromString("<foo>", type);
+        const scriptDoc = parser.parseFromString(
+          `<html><head></head><body><script>document.x = 5;</script>` +
+            `<noscript><p>test1</p><p>test2</p></noscript></body></html>`,
+          type,
+        );
+        const body = scriptDoc.documentElement?.children[1];
+        return {
+          type,
+          okIsDoc: ok instanceof Document,
+          okIsXmlDoc: ok instanceof XMLDocument,
+          okUrlMatches: ok.URL === docUrl && ok.documentURI === docUrl && ok.baseURI === docUrl,
+          okMeta: [ok.contentType, ok.characterSet, ok.charset, ok.inputEncoding, ok.location],
+          okRoot: [
+            ok.documentElement?.namespaceURI,
+            ok.documentElement?.localName,
+            ok.documentElement?.tagName,
+          ],
+          errIsDoc: err instanceof Document,
+          errIsXmlDoc: err instanceof XMLDocument,
+          errUrlMatches: err.URL === docUrl && err.baseURI === docUrl,
+          errContentType: err.contentType,
+          errRoot: [
+            err.documentElement?.namespaceURI,
+            err.documentElement?.localName,
+            err.documentElement?.tagName,
+          ],
+          errCount: err.getElementsByTagName("parsererror").length,
+          scriptRan:
+            (scriptDoc as Document & { x?: unknown }).x !== undefined ||
+            (document as Document & { x?: unknown }).x !== undefined,
+          noscriptChildren: body?.children[1]
+            ? Array.from(body.children[1].children, (el) => el.localName)
+            : [],
+        };
+      });
+    },
+    [...XML_TYPES],
+  );
 
   for (const row of result) {
     expect(row).toEqual({
