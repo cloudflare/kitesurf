@@ -297,28 +297,32 @@ pub(crate) fn percent_of(basis: f32, pct: f32) -> f32 {
 }
 
 impl LengthPct {
-    /// Resolve against a percentage basis in pixels.
+    /// Resolve against a percentage basis in pixels. Pixels are stored rounded to 1/64.
     pub fn resolve(self, basis: f32) -> f32 {
-        layout_length(match self {
+        match self {
             Self::Px(px) => px,
+            value => value.resolve_computed(basis),
+        }
+    }
+
+    #[inline(never)]
+    fn resolve_computed(self, basis: f32) -> f32 {
+        layout_length(match self {
             Self::Percent(pct) => percent_of(basis, pct),
             Self::Calc { px, pct } => px + percent_of(basis, pct),
             Self::MinConstPct { px, pct } => px.min(percent_of(basis, pct)),
             Self::MaxConstPct { px, pct } => px.max(percent_of(basis, pct)),
             Self::CalcExpr(index) => resolve_calc_expr(index, basis),
+            Self::Px(px) => px,
         })
     }
 
     /// Resolve against an optional basis, treating percentages as zero when absent.
     pub fn resolve_or_zero(self, basis: Option<f32>) -> f32 {
-        layout_length(match self {
+        match self {
             Self::Px(px) => px,
-            Self::Percent(pct) => basis.map_or(0.0, |value| percent_of(value, pct)),
-            Self::Calc { px, pct } => basis.map_or(0.0, |value| px + percent_of(value, pct)),
-            Self::MinConstPct { .. } | Self::MaxConstPct { .. } | Self::CalcExpr(_) => {
-                basis.map_or(0.0, |value| self.resolve(value))
-            }
-        })
+            value => basis.map_or(0.0, |basis| value.resolve_computed(basis)),
+        }
     }
 }
 
@@ -402,13 +406,20 @@ impl LengthPctAuto {
             | Self::FitContent
             | Self::CalcSize { .. } => None,
             Self::Px(px) => Some(px),
-            Self::Percent(pct) => basis.map(|value| percent_of(value, pct)),
-            Self::Calc { px, pct } => basis.map(|value| px + percent_of(value, pct)),
-            Self::MinConstPct { px, pct } => basis.map(|value| px.min(percent_of(value, pct))),
-            Self::MaxConstPct { px, pct } => basis.map(|value| px.max(percent_of(value, pct))),
-            Self::CalcExpr(index) => basis.map(|value| resolve_calc_expr(index, value)),
+            value => basis.map(|basis| value.resolve_computed(basis)),
         }
-        .map(layout_length)
+    }
+
+    #[inline(never)]
+    fn resolve_computed(self, basis: f32) -> f32 {
+        layout_length(match self {
+            Self::Percent(pct) => percent_of(basis, pct),
+            Self::Calc { px, pct } => px + percent_of(basis, pct),
+            Self::MinConstPct { px, pct } => px.min(percent_of(basis, pct)),
+            Self::MaxConstPct { px, pct } => px.max(percent_of(basis, pct)),
+            Self::CalcExpr(index) => resolve_calc_expr(index, basis),
+            _ => 0.0,
+        })
     }
 
     /// Resolve a `calc-size()` sum against an already resolved basis value.

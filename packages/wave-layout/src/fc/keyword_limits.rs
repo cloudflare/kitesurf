@@ -9,7 +9,7 @@ use super::LayoutCtx;
 use crate::box_tree::BoxKind;
 use crate::context::ConstraintSpace;
 use crate::geometry::IntrinsicSizes;
-use crate::style_extract::{BoxSizing, BoxStyle, LengthPct, LengthPctAuto};
+use crate::style_extract::{layout_length, BoxSizing, BoxStyle, LengthPct, LengthPctAuto};
 use crate::BoxId;
 
 pub(crate) fn is_content_size(value: LengthPctAuto) -> bool {
@@ -80,10 +80,10 @@ fn inline_margins(style: &BoxStyle, basis: Option<f32>) -> f32 {
 
 /// A size of the content box as the length that the style has to give for it.
 fn length(style: &BoxStyle, content: f32, edges: f32) -> LengthPctAuto {
-    LengthPctAuto::Px(match style.box_sizing {
+    LengthPctAuto::Px(layout_length(match style.box_sizing {
         BoxSizing::BorderBox => content + edges,
         BoxSizing::ContentBox => content,
-    })
+    }))
 }
 
 impl LayoutCtx<'_> {
