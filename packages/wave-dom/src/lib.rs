@@ -665,6 +665,13 @@ impl Default for Viewport {
     }
 }
 
+/// How a new sheet enters the cascade. A disabled or replaced sheet needs the full restyle.
+#[derive(Clone, Copy)]
+struct SheetArrival {
+    disabled: bool,
+    replaced: bool,
+}
+
 /// An author stylesheet entry with its owning DOM node and media list.
 pub(crate) struct AuthorSheetEntry {
     pub sheet: ServoArc<Stylesheet>,
@@ -2642,7 +2649,10 @@ impl Document {
 
     /// Layout reads some attributes itself, such as spans and labels, so a restyle without any
     /// effect does not show that it can be left out. These names only reach it through styles.
-    fn note_layout_attr_change(&mut self, local: &LocalName, ns: NamespaceId) {
+    fn note_layout_attr_change(&mut self, node: NodeId, local: &LocalName, ns: NamespaceId) {
+        if !self.is_in_document(node) {
+            return;
+        }
         if !Self::attr_only_reaches_layout_through_style(local, ns) {
             self.rare_doc_mut().has_unstyled_change = true;
             self.rare_doc_mut().has_unplaced_change = true;
@@ -3182,7 +3192,7 @@ impl Document {
                 damage.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
             }
             self.mark_attr_damage(node, damage, changes_boxes);
-            self.note_layout_attr_change(&local, ns);
+            self.note_layout_attr_change(node, &local, ns);
         }
         if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
@@ -3319,7 +3329,7 @@ impl Document {
                 damage.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
             }
             self.mark_attr_damage(node, damage, changes_boxes);
-            self.note_layout_attr_change(local, ns);
+            self.note_layout_attr_change(node, local, ns);
         }
         if ns == NamespaceId::None
             && (local == &local_name!("media") || local == &local_name!("type"))
@@ -5166,23 +5176,29 @@ impl Document {
         media: Option<&str>,
         index: usize,
         base_url: Option<&Url>,
+        arrival: SheetArrival,
     ) -> bool {
         self.note_stylesheet_attr_references(css);
         let sheet = self.build_stylesheet(css, media, base_url);
         let features = self.selector_features(&sheet);
         self.note_end_reach(features);
+        let rule_texts = KnownRules::hashed(css, &sheet);
         let entry = AuthorSheetEntry {
             sheet,
             owner: Some(node),
             media: media.map(str::to_owned),
-            disabled: false,
+            disabled: arrival.disabled,
             has_has_selector: features.has_relative,
             has_sibling_selector: features.has_sibling,
-            rule_texts: None,
+            rule_texts,
             load: 0,
         };
+        let is_local = !arrival.disabled
+            && !arrival.replaced
+            && media.is_none()
+            && self.is_local_sheet(&entry);
         self.insert_parsed_stylesheet(node, entry, index);
-        self.restyle_for_new_sheet();
+        self.restyle_for_rules(is_local);
         true
     }
 
@@ -5216,8 +5232,12 @@ impl Document {
             return false;
         }
         self.settle_style_elements();
-        self.remove_stylesheet_for_node(node);
-        self.insert_stylesheet_entry(node, css, media, index, None)
+        let replaced = self.remove_stylesheet_for_node(node);
+        let arrival = SheetArrival {
+            disabled: false,
+            replaced,
+        };
+        self.insert_stylesheet_entry(node, css, media, index, None, arrival)
     }
 
     /// Collect every `@font-face` rule from the document's author stylesheets.
@@ -5268,7 +5288,7 @@ impl Document {
             return;
         }
         self.settle_style_elements();
-        self.remove_stylesheet_for_node(node);
+        let replaced = self.remove_stylesheet_for_node(node);
         let base = self
             .linked_stylesheet_url(node)
             .and_then(|url| Url::parse(url).ok());
@@ -5276,7 +5296,11 @@ impl Document {
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
-        self.insert_stylesheet_entry(node, css, media, insert_at, base.as_ref());
+        let arrival = SheetArrival {
+            disabled: is_disabled,
+            replaced,
+        };
+        self.insert_stylesheet_entry(node, css, media, insert_at, base.as_ref(), arrival);
         let rare = self.rare_doc_mut();
         rare.linked_loads = rare.linked_loads.wrapping_add(1).max(1);
         let load = rare.linked_loads;
@@ -5698,7 +5722,7 @@ impl Document {
         let features = self.selector_features(&sheet);
         let is_page_text = self.full_restyle_needed && load == 0;
         let rule_texts = match shadow {
-            Some(_) => None,
+            Some(_) => KnownRules::hashed(&css, &sheet),
             None if is_page_text => Some(KnownRules::Written(self.style_text_spans(node))),
             None => KnownRules::hashed(&css, &sheet),
         };
@@ -5707,11 +5731,23 @@ impl Document {
         self.note_attr_references(references);
         self.trim_style_text(node);
         if let Some(shadow) = shadow {
-            self.remove_shadow_sheet_for_node(shadow, node);
+            let replaced = self.remove_shadow_sheet_for_node(shadow, node);
+            let entry = AuthorSheetEntry {
+                sheet: sheet.clone(),
+                owner: Some(node),
+                media: None,
+                disabled: is_disabled,
+                has_has_selector: features.has_relative,
+                has_sibling_selector: features.has_sibling,
+                rule_texts,
+                load,
+            };
+            let is_local =
+                !is_disabled && !replaced && media.is_none() && self.is_local_sheet(&entry);
             if self.insert_shadow_sheet_for_style(shadow, node, sheet, features) {
                 self.set_element_has_stylesheet(node, true);
             }
-            self.note_new_rules();
+            self.restyle_for_rules(is_local);
             return;
         }
         self.remove_parsed_stylesheet(node);
@@ -5725,7 +5761,7 @@ impl Document {
             rule_texts,
             load,
         };
-        let is_local = self.is_local_sheet(&entry);
+        let is_local = !is_disabled && entry.media.is_none() && self.is_local_sheet(&entry);
         let len = self.author_stylesheets.len();
         let insert_at =
             self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
@@ -5918,6 +5954,7 @@ impl Document {
         let old_place = self.gap_of_child(child);
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
+        let removed_boxes = old_parent.is_some() && !leaves_field && self.node_makes_boxes(child);
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
             self.drop_style_snapshots_in_subtree(child);
@@ -5953,7 +5990,6 @@ impl Document {
         }
         self.maybe_refresh_base_after_insert(child, true);
         if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            let removed_boxes = self.node_makes_boxes(child);
             self.note_child_change(old, old_place, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
@@ -6115,6 +6151,7 @@ impl Document {
         let old_place = self.gap_of_child(child);
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
+        let removed_boxes = old_parent.is_some() && !leaves_field && self.node_makes_boxes(child);
         if old_parent.is_some() {
             self.invalidate_relative_selectors_for_removal(child);
             self.drop_style_snapshots_in_subtree(child);
@@ -6150,7 +6187,6 @@ impl Document {
         }
         self.maybe_refresh_base_after_insert(child, false);
         if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            let removed_boxes = self.node_makes_boxes(child);
             self.note_child_change(old, old_place, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
@@ -6223,6 +6259,7 @@ impl Document {
         self.flush_pending_inline_style(node);
         let old_parent = self.links(node).and_then(|links| links.parent);
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, node));
+        let removed_boxes = !leaves_field && self.node_makes_boxes(node);
         let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
@@ -6245,7 +6282,6 @@ impl Document {
         }
         self.maybe_refresh_base_after_removal(node);
         if !leaves_field {
-            let removed_boxes = self.node_makes_boxes(node);
             self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
         }
         self.sync_url_target_after_move(node);
@@ -6301,6 +6337,7 @@ impl Document {
         }
         let old_parent = self.links(node).and_then(|links| links.parent);
         let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, node));
+        let removed_boxes = !leaves_field && self.node_makes_boxes(node);
         let (place, emptied) = (self.gap_of_child(node), self.emptied_by_removal(node));
         let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, node));
         self.invalidate_relative_selectors_for_removal(node);
@@ -6318,7 +6355,6 @@ impl Document {
             self.update_control_after_child_remove(parent, node);
         }
         self.maybe_refresh_base_after_removal(node);
-        let removed_boxes = self.node_makes_boxes(node);
         self.free_subtree(node, on_drop);
         if old_parent == Some(self.root)
             && self

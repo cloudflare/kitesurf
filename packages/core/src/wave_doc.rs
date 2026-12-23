@@ -2358,8 +2358,9 @@ impl WaveDoc {
         if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
             self.request_css_imports(url, css);
         }
-        self.dom
-            .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        // A local sheet restyles only what its rules match, and the restyle reports the layout,
+        // box and counter damage of what changed. Any other sheet sets the full damage itself.
+        self.dom.mark_damage(Damage::STYLE | Damage::PAINT);
     }
 
     /// Deliver decoded image bytes for a node or background URL.
