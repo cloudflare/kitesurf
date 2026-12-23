@@ -137,7 +137,7 @@ pub(crate) use callback::{
 pub(crate) use enter::{push_closure_fast, push_construct_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::fast_return;
-pub(crate) use native::mark_shortcuts;
+pub(crate) use native::{is_fast_getter, mark_shortcuts, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use start::{
     Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,

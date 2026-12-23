@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{STATIC_LATIN1, StringArena, StringKind};
+use super::{STATIC_LATIN1, StringArena, StringKind, ascii};
 use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_low_surrogate};
 use crate::value::StringId;
 
@@ -108,6 +108,53 @@ impl StringArena {
         stored.unwrap_or(Stored::Ascii(""))
     }
 
+    /// Fast path for slicing a flat string into a slice view or inline short ASCII copy.
+    /// Returns `None` for ropes, nested slices, full-string slices, or larger copies.
+    #[inline(always)]
+    pub(super) fn fast_flat_slice(
+        &mut self,
+        parent: StringId,
+        start: u32,
+        len: u32,
+    ) -> Option<StringId> {
+        let data = self.get(parent)?;
+        if matches!(
+            data.kind,
+            StringKind::Slice { .. } | StringKind::Rope { .. }
+        ) {
+            return None;
+        }
+        let parent_len = data.kind.len();
+        if start >= parent_len || len == 0 {
+            return None;
+        }
+        let clamped = len.min(parent_len - start);
+        let small = !matches!(data.kind, StringKind::Utf16(_))
+            && parent_len > 64
+            && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+        if !small && !(start == 0 && clamped == parent_len) {
+            let ascii = data.traits.is_ascii();
+            let kind = StringKind::Slice {
+                parent,
+                start,
+                len: clamped,
+            };
+            return Some(self.alloc_with_ascii(kind, ascii));
+        }
+        if small
+            && clamped > 1
+            && clamped as usize <= ascii::SHORT
+            && let StringKind::Ascii(text) = &data.kind
+            && let Some(bytes) = text
+                .as_bytes()
+                .get(start as usize..start as usize + clamped as usize)
+            && let Some(short) = ascii::AsciiText::short_ascii(bytes)
+        {
+            return Some(self.alloc_with_ascii(StringKind::Ascii(short), true));
+        }
+        None
+    }
+
     /// Lends `id` to a matcher, as UTF-16 if `wide` is set. Only Latin-1 text outside ASCII has
     /// to be converted without that, because UTF-8 and UTF-16 both store it differently.
     pub(crate) fn with_view<T>(
@@ -116,6 +163,13 @@ impl StringArena {
         wide: bool,
         read: impl FnOnce(TextView<'_>) -> T,
     ) -> T {
+        if let Some(data) = self.get(id) {
+            match &data.kind {
+                StringKind::Ascii(text) if !wide => return read(TextView::Ascii(text.as_str())),
+                StringKind::Utf16(units) => return read(TextView::Wide(units)),
+                _ => {}
+            }
+        }
         let widened = self.view.id == id;
         let bytes = match self.stored(id) {
             Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),

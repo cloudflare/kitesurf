@@ -574,6 +574,14 @@ fn probe<T: Copy, const N: usize>(
     probe_entry::<T, N>(vm, entries, start, atom).map(|entry| entry.value)
 }
 
+/// Returns the cached getter for `(start, atom)` when its prototype epoch still matches.
+/// A miss leaves the read to `read_prop_ic`, which refills the table or runs the new accessor.
+#[inline(always)]
+pub(crate) fn probe_getter(vm: &Vm, start: ObjectId, atom: Atom) -> Option<Value> {
+    let found = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)?;
+    (found.getter.to_bits() != found.setter.to_bits()).then_some(found.getter)
+}
+
 pub(crate) fn note_getter_miss(vm: &mut Vm) {
     vm.proto_cache.getter_misses = vm.proto_cache.getter_misses.wrapping_add(1);
 }

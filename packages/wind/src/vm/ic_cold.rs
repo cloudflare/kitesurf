@@ -260,7 +260,15 @@ fn describe_get(
     if creates_on_first_use(vm, header, atom) {
         return None;
     }
-    let (kind, holder, offset) = describe(vm, header.proto?, atom)?;
+    let proto = header.proto?;
+    let (kind, holder, offset) = describe(vm, proto, atom)?;
+    if kind == IcKind::Accessor && super::ic::fast_native_getter_ready(vm, proto, atom) {
+        return Some(make_entry(
+            header.shape,
+            0,
+            pack_kind(IcKind::TypedLength) | (1 << 8),
+        ));
+    }
     // A function shares its shape with other objects until something asks for one of these. The
     // site would then find the property of a prototype, or none, where the function has its own.
     let created_later = atom == Atom::NAME || atom == Atom::PROTOTYPE;
