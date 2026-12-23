@@ -222,6 +222,10 @@ pub(crate) fn spread_value(
     flatten_values(vm, host, &[value])
 }
 
+/// Minimum plain-array spread length that checks for a due collection before cloning. Prevents a
+/// quiet loop's long check stride from delaying collection across repeated megabyte copies.
+const LARGE_SPREAD_ELEMENTS: u32 = 16_384;
+
 /// Creates an array from what the registers iterate over. The copy of a single plain array
 /// keeps the compact form of its elements.
 pub(crate) fn array_from_spread(
@@ -234,10 +238,22 @@ pub(crate) fn array_from_spread(
     let only = (count == 1).then(|| vm.regs.get(base + usize::from(start)));
     let source = only.flatten().and_then(|value| value.as_object());
     if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
-        let len = kind.len() as usize;
-        let kind = kind.clone();
-        charge_dense_spread(vm, len)?;
-        return Ok(new_array(vm, kind));
+        let len = kind.len();
+        if len < LARGE_SPREAD_ELEMENTS {
+            let kind = kind.clone();
+            charge_dense_spread(vm, len as usize)?;
+            return Ok(new_array(vm, kind));
+        }
+        charge_dense_spread(vm, len as usize)?;
+        vm.safe_point(host);
+        let source = vm
+            .regs
+            .get(base + usize::from(start))
+            .and_then(|value| value.as_object());
+        if let Some(kind) = source.and_then(|id| complete_elements(vm, id)) {
+            let kind = kind.clone();
+            return Ok(new_array(vm, kind));
+        }
     }
     let values = spread_arguments(vm, host, base, start, count)?;
     Ok(array_from_values(vm, &values))
