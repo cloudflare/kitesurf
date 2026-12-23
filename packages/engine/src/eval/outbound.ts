@@ -105,6 +105,8 @@ export interface OutboundProps {
   pixelFree?: boolean;
   /** Set on the page isolate's channels: page script chose the request headers. */
   pageRealm?: boolean;
+  /** Holds this request's Network events until the navigation releases the group. */
+  networkHoldKey?: string;
 }
 
 const ASSET_SENTINEL_HOST = "kitesurf-fonts";
@@ -517,6 +519,9 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     if (parsedUrl && parsedUrl.hostname === ASSET_SENTINEL_HOST) {
       return SandboxOutbound.fetchAsset(env, parsedUrl);
     }
+    if (request.signal.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
 
     const sealed = !!props;
     const pageRealm = sealed && props.pageRealm === true;
@@ -711,6 +716,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           loaderId: networkLoaderId,
           frameId: networkFrameId,
           sessionIds: networkSessionIds,
+          deferKey: props?.networkHoldKey,
         });
         tracker.failRequest(requestId, "net::ERR_BLOCKED_BY_CLIENT", "subresource-filter");
       }
@@ -825,6 +831,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
         loaderId: networkLoaderId,
         frameId: networkFrameId,
         sessionIds: networkSessionIds,
+        deferKey: props?.networkHoldKey,
       });
     }
 

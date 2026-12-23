@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use markup5ever::LocalName;
+use markup5ever::{local_name, LocalName};
 use style::color::AbsoluteColor;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
@@ -52,7 +52,7 @@ fn elements_in_order(doc: &Document) -> Vec<NodeId> {
         if links.kind == NodeKind::Element {
             out.push(node);
         }
-        let mut child = links.first_child;
+        let mut child = links.first_child();
         while let Some(id) = child {
             child = doc.links(id).and_then(|item| item.next_sibling);
             walk(doc, id, out);
@@ -76,7 +76,7 @@ fn text_nodes_in_order(doc: &Document) -> Vec<NodeId> {
         if links.kind == NodeKind::Text {
             out.push(node);
         }
-        let mut child = links.first_child;
+        let mut child = links.first_child();
         while let Some(id) = child {
             child = doc.links(id).and_then(|item| item.next_sibling);
             walk(doc, id, out);
@@ -93,7 +93,7 @@ fn text_nodes_in_order(doc: &Document) -> Vec<NodeId> {
 }
 
 fn direct_text_child(doc: &Document, node: NodeId) -> Option<NodeId> {
-    let mut child = doc.links(node)?.first_child;
+    let mut child = doc.links(node)?.first_child();
     while let Some(id) = child {
         let links = doc.links(id)?;
         if links.kind == NodeKind::Text {
@@ -517,7 +517,7 @@ fn random_change(rng: &mut Rng, doc: &Document) -> Change {
 }
 
 fn is_checkbox_like(doc: &Document, node: NodeId) -> bool {
-    if !doc.is_html_tag(node, "input") {
+    if !doc.is_html_tag(node, &local_name!("input")) {
         return false;
     }
     matches!(

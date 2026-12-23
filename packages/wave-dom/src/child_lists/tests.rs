@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use markup5ever::LocalName;
+use markup5ever::{local_name, LocalName};
 use style::color::AbsoluteColor;
 use stylo_dom::ElementState;
 
@@ -91,11 +91,11 @@ fn many_changes_before_a_flush_count_the_rows_once() {
     let appends: Change = |doc, list, _| append(doc, list);
     let prepends: Change = |doc, list, _| {
         let row = create(doc, "li");
-        let first = doc.links(list).and_then(|links| links.first_child);
+        let first = doc.links(list).and_then(|links| links.first_child());
         assert!(doc.insert_before(first.expect("a row"), row));
     };
     let removals: Change = |doc, list, _| {
-        let first = doc.links(list).and_then(|links| links.first_child);
+        let first = doc.links(list).and_then(|links| links.first_child());
         doc.remove_node(first.expect("a row"));
     };
     let scattered: Change = |doc, list, step| {
@@ -195,7 +195,7 @@ fn removing_the_selected_option_looks_at_no_other_state() {
         assert!(snapshots <= 4, "{snapshots} elements changed");
         let checked = [1, 2, 3].map(|index: usize| {
             let option = doc.element(options[index]).expect("an option");
-            option.state.contains(ElementState::CHECKED)
+            option.state().contains(ElementState::CHECKED)
         });
         assert_eq!(checked, [false, true, false]);
     }
@@ -324,7 +324,7 @@ fn random_step(doc: &Document, top: NodeId, detached: &mut Vec<NodeId>, state: &
     let taken = all[random(state, all.len())];
     // Whether what is around a slot can move into something that the slot takes depends on when the
     // slots were last filled, and that differs between the two pages.
-    let has_slot = |&node: &NodeId| doc.is_html_tag(node, "slot");
+    let has_slot = |&node: &NodeId| doc.is_html_tag(node, &local_name!("slot"));
     let op = match random(state, 16) {
         0 => Op::Text,
         1 | 2 if taken != top && !elements(doc, taken).iter().any(has_slot) => Op::Move(taken),

@@ -45,6 +45,9 @@ const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
 /// Tells the key of what a table measures in a cell apart from the one of the intrinsic sizes of
 /// the cell. The two have the same constraints.
 const CELL_SIZES: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Keys of answers that did not read the room around the box.
+const FREE_SIZES: u64 = 0xd1b5_4a32_d192_ed03;
+const FREE_CELL_SIZES: u64 = 0x94d0_49bb_1331_11eb;
 const SYMBOL_MARKER_GAP: f32 = 8.0; // A 7px marker padding plus one.
 const DISCLOSURE_MARKER_EM: f32 = 0.66;
 pub(crate) const CACHE_FLAG_EVICTED: u32 = 1;
@@ -98,6 +101,11 @@ pub struct LayoutCtx<'a> {
     pub(crate) column_trial: Option<(BoxId, f32)>,
     /// Whether that layout balanced columns that ask to be filled one after the other.
     pub(crate) ignored_column_fill: bool,
+    /// Columns of tables measured or laid out in this pass, by table and inputs.
+    pub(crate) table_columns: rustc_hash::FxHashMap<(BoxId, u64), table::Columns>,
+    /// Whether the measurement being taken read a size of its space. Sticky until the caller
+    /// saves and clears it.
+    pub(crate) reads_room: bool,
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -136,6 +144,8 @@ impl<'a> LayoutCtx<'a> {
             anchors: std::cell::OnceCell::new(),
             column_trial: None,
             ignored_column_fill: false,
+            table_columns: rustc_hash::FxHashMap::default(),
+            reads_room: false,
         }
     }
 
@@ -236,6 +246,27 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
+    /// A key for an answer that did not read the room around the box. Only what the measurement
+    /// still depends on goes in: style, writing mode, direction, quirks and cell borders.
+    fn room_free_hash(&self, box_id: BoxId, style_id: StyleId, space: &ConstraintSpace) -> u64 {
+        let style_hash = self.boxes.style_hash(style_id);
+        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
+            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
+        });
+        let mut bits = (space.writing_mode as u8 as u64)
+            | ((space.direction as u8 as u64) << 8)
+            | ((space.quirks_mode as u64) << 16)
+            | ((space.ignore_preferred_inline as u64) << 17);
+        if let Some(border) = space.border_override {
+            bits = combine_cache_hash(bits, 1);
+            for (i, value) in border.iter().enumerate() {
+                bits = combine_cache_hash(bits, value.to_bits() as u64 ^ i as u64);
+            }
+        }
+        let mut hash = combine_cache_hash(style_hash, first_line_hash);
+        combine_cache_hash(hash, bits)
+    }
+
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
@@ -245,26 +276,52 @@ impl<'a> LayoutCtx<'a> {
         if matches!(node.kind, BoxKind::Text | BoxKind::Replaced) {
             return self.measure_intrinsic_uncached(box_id, space);
         }
+        let free_hash = self.room_free_hash(box_id, node.style_id, space) ^ FREE_SIZES;
+        if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, free_hash) {
+            return sizes;
+        }
         let hash = self.cache_hash(box_id, node.style_id, space);
         if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, hash) {
+            // Only an answer that read the room is kept under this key.
+            self.reads_room = true;
             return sizes;
         }
         #[cfg(test)]
         {
             self.cache.measures.misses += 1;
         }
+        let saved = self.reads_room;
+        self.reads_room = false;
         let sizes = self.measure_intrinsic_uncached(box_id, space);
-        self.note_sizes(box_id, Question::Sizes(hash), space, sizes);
+        let read = self.reads_room;
+        self.reads_room = saved || read;
+        let key = if read { hash } else { free_hash };
+        self.note_sizes(box_id, Question::Sizes(key), space, sizes);
         sizes
     }
 
     /// Measure the content of a table cell. Every layout of the table does that again, but an edit
     /// in the cell compares its new content with what the last one found.
     pub(crate) fn measure_cell(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let Some(node) = self.boxes.get(id) else {
+            return IntrinsicSizes::default();
+        };
+        let free_hash = self.room_free_hash(id, node.style_id, space) ^ FREE_CELL_SIZES;
+        if let Some(sizes) = self.cache.measures.get_intrinsic(id, free_hash) {
+            return sizes;
+        }
+        let hash = self.cache_hash(id, node.style_id, space) ^ CELL_SIZES;
+        if let Some(sizes) = self.cache.measures.get_intrinsic(id, hash) {
+            self.reads_room = true;
+            return sizes;
+        }
+        let saved = self.reads_room;
+        self.reads_room = false;
         let sizes = table::measure_cell_content(self, id, space);
-        let style = self.boxes.get(id).map(|node| node.style_id);
-        let hash = self.cache_hash(id, style.unwrap_or_default(), space) ^ CELL_SIZES;
-        self.note_sizes(id, Question::CellSizes(hash), space, sizes);
+        let read = self.reads_room;
+        self.reads_room = saved || read;
+        let key = if read { hash } else { free_hash };
+        self.note_sizes(id, Question::CellSizes(key), space, sizes);
         sizes
     }
 
@@ -318,14 +375,27 @@ impl<'a> LayoutCtx<'a> {
                 }
             }
             BoxKind::Inline | BoxKind::Text => inline::measure_inline(self, box_id, space),
-            BoxKind::Ruby => ruby::measure_ruby(self, box_id, space),
-            BoxKind::Flex => flex::measure_flex(self, box_id, space),
-            BoxKind::Grid => grid::measure_grid(self, box_id, space),
+            BoxKind::Ruby => {
+                self.reads_room = true;
+                ruby::measure_ruby(self, box_id, space)
+            }
+            BoxKind::Flex => {
+                self.reads_room = true;
+                flex::measure_flex(self, box_id, space)
+            }
+            BoxKind::Grid => {
+                self.reads_room = true;
+                grid::measure_grid(self, box_id, space)
+            }
             BoxKind::Table | BoxKind::AnonymousTableWrapper => {
+                self.reads_room = true;
                 table::measure_table(self, box_id, space)
             }
             BoxKind::TableColumn | BoxKind::TableColumnGroup => IntrinsicSizes::default(),
-            BoxKind::Replaced => replaced_oof::measure_replaced(self, box_id, space),
+            BoxKind::Replaced => {
+                self.reads_room = true;
+                replaced_oof::measure_replaced(self, box_id, space)
+            }
             BoxKind::TableCell
             | BoxKind::TableCaption
             | BoxKind::TableRow

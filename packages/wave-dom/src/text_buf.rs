@@ -15,6 +15,11 @@ use crate::inline_style::DeferredText;
 /// Target byte budget for each text chunk (fits in `u16` offset).
 pub const TEXT_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Whether more than an eighth of a container's capacity is unused.
+pub(crate) fn more_than_eighth_spare(capacity: usize, len: usize) -> bool {
+    capacity.saturating_sub(len) > capacity / 8
+}
+
 const _: () = assert!(size_of::<TextSpan>() == 8);
 const _: () = assert!(size_of::<InternedStr>() == 4);
 
@@ -134,6 +139,19 @@ impl TextBuffer {
         let len = span.len as usize;
         let owns = len > TEXT_CHUNK_BYTES && self.chunks.get(index)?.len() == len;
         owns.then_some(index)
+    }
+
+    /// Give back spare chunk capacity after a parse when more than an eighth is unused.
+    pub fn shrink_to_fit(&mut self) {
+        if !more_than_eighth_spare(self.reserved_bytes(), self.total_bytes()) {
+            return;
+        }
+        for chunk in &mut self.chunks {
+            chunk.shrink_to_fit();
+        }
+        if more_than_eighth_spare(self.chunks.capacity(), self.chunks.len()) {
+            self.chunks.shrink_to_fit();
+        }
     }
 
     /// Drop all chunks and stored text.
@@ -268,6 +286,14 @@ impl InternedStr {
         Self(NonZeroU32::new(raw).expect("interned string id is non-zero"))
     }
 
+    fn from_raw(raw: u32) -> Self {
+        Self(NonZeroU32::new(raw).expect("bucket slot is non-zero"))
+    }
+
+    fn raw(self) -> u32 {
+        self.0.get()
+    }
+
     /// Return the zero-based slot index of this interned string.
     pub fn index(self) -> u32 {
         self.0.get() - 1
@@ -288,6 +314,19 @@ struct DeferredTexts {
     texts: FxHashMap<u32, DeferredText>,
 }
 
+/// The slots a new bucket table starts with.
+const INITIAL_BUCKETS: usize = 8;
+
+/// Bucket slots pack the top hash bits above the string id while ids fit in 20 bits.
+const ID_BITS: u32 = 20;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+const TAG_BITS: u32 = 32 - ID_BITS;
+
+#[inline]
+fn hash_tag(hash: u64) -> u32 {
+    (hash >> (64 - TAG_BITS)) as u32
+}
+
 /// Per-document deduplicated string pool backed by a [`TextBuffer`].
 #[derive(Debug, Default)]
 pub struct StringInterner {
@@ -296,12 +335,20 @@ pub struct StringInterner {
     /// Strings that are only made when something reads them, by index. No two attributes share
     /// one.
     deferred: Box<DeferredTexts>,
-    buckets: FxHashMap<u64, u32>,
-    collisions: Vec<(u64, u32)>,
+    /// Open-addressed slots of interned strings by the hash of their text. A slot holds the id
+    /// of the string, and while ids fit in 20 bits also the top 12 bits of its hash, which are
+    /// compared before the text is read. A string is never removed before `clear`, which empties
+    /// the slots too. `rehash` picks the form from the string count.
+    buckets: Vec<u32>,
+    tagged: bool,
+    used: usize,
 }
 
 /// Threshold above which attribute values bypass hash-table deduplication.
 const MAX_INTERN_BYTES: usize = 32;
+
+const _: () = assert!(size_of::<Option<InternedStr>>() == 4);
+const _: () = assert!(size_of::<u32>() == 4);
 
 impl StringInterner {
     /// Create an empty interner.
@@ -312,15 +359,13 @@ impl StringInterner {
     /// Intern `value`, returning its stable identifier within this interner.
     pub fn intern(&mut self, value: &str) -> InternedStr {
         let hash = hash_str(value);
-        if let Some(index) = self.find_existing(hash, value) {
-            return InternedStr::new(index);
+        if let Some(existing) = self.find_existing(hash, value) {
+            return existing;
         }
         let index = self.push_raw(value);
-        if let Some(&first) = self.buckets.get(&hash) {
-            self.collisions.push((hash, first));
-        }
-        self.buckets.insert(hash, index);
-        InternedStr::new(index)
+        let interned = InternedStr::new(index);
+        self.insert_bucket(hash, interned);
+        interned
     }
 
     /// Intern short attribute tokens and store long unique values directly.
@@ -413,7 +458,9 @@ impl StringInterner {
     /// Bytes reserved for the strings and their spans, including strings that nothing refers to
     /// any more.
     pub fn reserved_bytes(&self) -> usize {
-        self.buffer.reserved_bytes() + size_of_val(self.spans.as_slice())
+        self.buffer.reserved_bytes()
+            + size_of_val(self.spans.as_slice())
+            + size_of_val(self.buckets.as_slice())
     }
 
     /// Whether no strings are currently interned.
@@ -422,30 +469,118 @@ impl StringInterner {
         self.spans.is_empty()
     }
 
+    /// Give back spare capacity after a parse when more than an eighth is unused.
+    pub fn shrink_to_fit(&mut self) {
+        self.buffer.shrink_to_fit();
+        if more_than_eighth_spare(self.spans.capacity(), self.spans.len()) {
+            self.spans.shrink_to_fit();
+        }
+        let needed = (self.used * 4 / 3 + 1)
+            .next_power_of_two()
+            .max(INITIAL_BUCKETS);
+        if self.buckets.len() > needed {
+            self.rehash(needed);
+        }
+        if more_than_eighth_spare(self.deferred.texts.capacity(), self.deferred.texts.len()) {
+            self.deferred.texts.shrink_to_fit();
+        }
+    }
+
     /// Drop all interned strings and reset the arena.
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.spans.clear();
         self.deferred.texts.clear();
         self.buckets.clear();
-        self.collisions.clear();
+        self.tagged = false;
+        self.used = 0;
     }
 
-    fn find_existing(&self, hash: u64, value: &str) -> Option<u32> {
-        let first = *self.buckets.get(&hash)?;
-        if self.buffer.get(self.spans[first as usize]) == value {
-            return Some(first);
+    fn find_existing(&self, hash: u64, value: &str) -> Option<InternedStr> {
+        if self.buckets.is_empty() {
+            return None;
         }
-        for &(entry_hash, index) in &self.collisions {
-            if entry_hash == hash && self.buffer.get(self.spans[index as usize]) == value {
-                return Some(index);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        let tag = hash_tag(hash);
+        let tagged = self.tagged;
+        for _ in 0..self.buckets.len() {
+            let raw = self.buckets[slot];
+            if raw == 0 {
+                return None;
             }
+            if tagged && raw >> ID_BITS != tag {
+                slot = (slot + 1) & mask;
+                continue;
+            }
+            let interned = InternedStr::from_raw(if tagged { raw & ID_MASK } else { raw });
+            if self.text_of(interned) == value {
+                return Some(interned);
+            }
+            slot = (slot + 1) & mask;
         }
         None
     }
+
+    /// The text an indexed string holds. A deferred one has no text in the buffer.
+    fn text_of(&self, interned: InternedStr) -> &str {
+        self.buffer.get(self.spans[interned.index() as usize])
+    }
+
+    fn insert_bucket(&mut self, hash: u64, interned: InternedStr) {
+        if self.buckets.is_empty() || (self.used + 1) * 4 > self.buckets.len() * 3 {
+            let capacity = if self.buckets.is_empty() {
+                INITIAL_BUCKETS
+            } else {
+                self.buckets.len() * 2
+            };
+            self.rehash(capacity);
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.buckets[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.buckets[slot] = self.pack_slot(hash, interned);
+        self.used += 1;
+    }
+
+    #[inline]
+    fn pack_slot(&self, hash: u64, interned: InternedStr) -> u32 {
+        if self.tagged {
+            (hash_tag(hash) << ID_BITS) | interned.raw()
+        } else {
+            interned.raw()
+        }
+    }
+
+    /// Place every indexed string again in a table of `capacity` slots, by the hash of its text.
+    /// The old slots carry only 12 hash bits, so this hashes each text again; that is one hash
+    /// per string per doubling, the same cost as before.
+    fn rehash(&mut self, capacity: usize) {
+        let old_tagged = self.tagged;
+        self.tagged = self.spans.len() <= ID_MASK as usize;
+        let old = std::mem::replace(&mut self.buckets, vec![0; capacity]);
+        self.used = 0;
+        let mask = capacity - 1;
+        for raw in old {
+            if raw == 0 {
+                continue;
+            }
+            let id = if old_tagged { raw & ID_MASK } else { raw };
+            let interned = InternedStr::from_raw(id);
+            let hash = hash_str(self.text_of(interned));
+            let mut slot = (hash as usize) & mask;
+            while self.buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.buckets[slot] = self.pack_slot(hash, interned);
+            self.used += 1;
+        }
+    }
 }
 
-fn hash_str(value: &str) -> u64 {
+pub(crate) fn hash_str(value: &str) -> u64 {
     let mut hasher = FxHasher::default();
     value.hash(&mut hasher);
     hasher.finish()

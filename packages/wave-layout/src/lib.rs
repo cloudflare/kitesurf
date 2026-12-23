@@ -453,8 +453,8 @@ impl LayoutEngine {
         let needs_other_boxes = dirty.have_form_control(&self.boxes)
             || dirty.may_move_first_letter()
             || metadata_changed;
-        let viewport_changed =
-            !self.has_laid_out || self.last_viewport != viewport_key || self.last_quirks != quirks;
+        let viewport_size_changed = self.has_laid_out && self.last_viewport != viewport_key;
+        let quirks_changed = self.has_laid_out && self.last_quirks != quirks;
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
         let font_generation = text.fonts.generation();
@@ -462,7 +462,8 @@ impl LayoutEngine {
             self.has_laid_out && font_generation != self.last_font_generation;
         let auto_changed = self.auto_skipped != self.auto_skipped_applied;
         let mut needs_boxes = needs_other_boxes
-            || viewport_changed
+            || quirks_changed
+            || !self.has_laid_out
             || style_epoch_changed
             || auto_changed
             || self.boxes.root().is_none();
@@ -491,11 +492,16 @@ impl LayoutEngine {
         self.round_backup.restore(&mut prev_fragments);
         self.cache.begin_pass();
         let mut reuse_allowed = self.has_laid_out
-            && !viewport_changed
+            && !quirks_changed
             && !style_epoch_changed
             && !font_generation_changed;
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
+        }
+        if reuse_allowed && viewport_size_changed && prev_fragments.sticky(0).is_some() {
+            // Sticky constraints resolve their insets against the viewport scrollport, and a
+            // copied subtree does not re-stick a box that clips inside of it.
+            self.forget_layouts_around_sticky_boxes();
         }
         if !needs_boxes && reuse_allowed {
             needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
@@ -682,6 +688,26 @@ impl LayoutEngine {
         let copy_of = |id: FragmentId| copies.get(id.index() as usize).copied().flatten();
         self.cache.finish_pass(copy_of);
         self.fragments.keep_copied_layouts(old, copy_of);
+    }
+
+    /// A sticky box moves with the viewport, so nothing around it can be a copy of its last layout.
+    #[inline(never)]
+    fn forget_layouts_around_sticky_boxes(&mut self) {
+        let mut stack: Vec<_> = self.boxes.root().into_iter().collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.boxes.get(id) else {
+                continue;
+            };
+            let position = self.boxes.style_by_id(node.style_id).position;
+            if position == crate::style_extract::PositionKind::Sticky {
+                let mut current = Some(id);
+                while let Some(ancestor) = current {
+                    self.cache.forget_layout(ancestor);
+                    current = self.boxes.get(ancestor).and_then(|node| node.parent);
+                }
+            }
+            stack.extend(self.boxes.children(id));
+        }
     }
 
     /// Keep the offsets by node, because a layout gives the fragments other ids. Only a box that
@@ -1069,7 +1095,7 @@ impl LayoutEngine {
         let fragment = self.fragments.get(id)?;
         let rect = self
             .round_backup
-            .unrounded_rect(id)
+            .unrounded_rect(&self.fragments, id)
             .unwrap_or(fragment.border_rect);
         let (border, padding) = self.round_backup.unrounded_edges(id).unwrap_or((
             fragment.border(&self.fragments),
@@ -1100,7 +1126,7 @@ impl LayoutEngine {
             };
             let rect = self
                 .round_backup
-                .unrounded_rect(fragment_id)
+                .unrounded_rect(&self.fragments, fragment_id)
                 .unwrap_or(fragment.border_rect);
             ux += rect.x;
             uy += rect.y;
@@ -1126,7 +1152,7 @@ impl LayoutEngine {
         };
         let backup = &self.round_backup;
         let mut rect = backup
-            .unrounded_rect(old_id)
+            .unrounded_rect(&self.fragments, old_id)
             .unwrap_or(fragment.border_rect);
         let edges = backup.unrounded_edges(old_id);
         let parent_origin = fragment.parent.map_or((0.0, 0.0, 0.0, 0.0), |parent| {
@@ -1694,7 +1720,7 @@ mod tests {
         let leaf = node_id(&doc, "b50");
         let text_node = doc
             .links(leaf)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text child");
         let long = "word ".repeat(40);
         assert!(doc.set_text(text_node, &long));
@@ -2018,7 +2044,7 @@ mod tests {
         html.push_str("</ul></body></html>");
         let (mut doc, mut text, mut engine) = incremental_layout(&html);
         let item = node_id(&doc, "i30");
-        let child = doc.links(item).and_then(|links| links.first_child);
+        let child = doc.links(item).and_then(|links| links.first_child());
         assert!(doc.set_text(child.expect("text child"), "word"));
         doc.resolve_styles();
         crate::fc::MARKER_STRUTS.with(|count| count.set(0));
@@ -2044,7 +2070,7 @@ mod tests {
         };
         let item = node_id(&doc, "line");
         close(height(&engine, item), 47.0);
-        let child = doc.links(item).and_then(|links| links.first_child);
+        let child = doc.links(item).and_then(|links| links.first_child());
         assert!(doc.set_text(child.expect("text child"), ""));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
@@ -2472,7 +2498,7 @@ mod tests {
         let item = node_id(&doc, "i50");
         let text_node = doc
             .links(item)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text child");
         assert!(doc.set_text(text_node, &"word ".repeat(40)));
         doc.resolve_styles();
@@ -2930,7 +2956,7 @@ mod tests {
              #grid{display:grid;grid-template-columns:100px;width:200px} \
              #spacer{height:5000px} #item{width:50%} \
              #inner{display:inline-block;width:100%;height:10px}</style></head><body>\
-             <div id='grid'><div id='spacer'></div>\
+             <div id='grid'><div id='spacer'><p></p><p></p><p></p><p></p></div>\
              <div id='item'><span id='inner'></span>text</div></div></body></html>",
         );
         doc.resolve_styles();

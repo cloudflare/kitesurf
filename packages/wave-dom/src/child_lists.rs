@@ -324,7 +324,7 @@ impl Document {
     }
 
     fn first_child_of(&self, parent: NodeId) -> Option<NodeId> {
-        self.links(parent)?.first_child
+        self.links(parent)?.first_child()
     }
 
     fn elements_from(&self, start: Option<NodeId>) -> Vec<NodeId> {

@@ -203,6 +203,58 @@ impl Deref for NodeLog {
     }
 }
 
+/// The URL a document resolves its relative resources against, or the stand-in when `base_url`
+/// cannot serve as one.
+fn resolve_document_url(base_url: &str) -> Url {
+    Url::parse(base_url)
+        .ok()
+        .filter(|url| !url.cannot_be_a_base())
+        .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("static URL must parse"))
+}
+
+/// A document parse fed in pieces of UTF-8, so that the source never has to be in wasm memory
+/// whole. It becomes a [`WaveDoc`] when the last piece has been fed.
+pub struct DocumentStream {
+    stream: wave_dom::parse::ParseStream,
+    dark: bool,
+}
+
+impl DocumentStream {
+    /// Open a parse of a document served from `base_url`, in the given viewport and color scheme.
+    pub fn open(base_url: &str, scripting: bool, width: u32, height: u32, dark: bool) -> Self {
+        let viewport = Viewport {
+            width: width.max(1) as f32,
+            height: height.max(1) as f32,
+            hidpi_scale: 1.0,
+        };
+        let stream =
+            wave_dom::parse::ParseStream::new(resolve_document_url(base_url), viewport, scripting);
+        Self { stream, dark }
+    }
+
+    /// Feed the next bytes of the source, which may end inside a character.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.stream.feed(bytes);
+    }
+
+    /// Finish the parse, set the viewport, and enqueue initial subresources.
+    pub fn finish(
+        self,
+        fonts: FontRegistry,
+        net_provider: Arc<KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        dims_only_images: bool,
+    ) -> WaveDoc {
+        let dom = self.stream.finish();
+        let mut doc =
+            WaveDoc::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
+        doc.dom.set_color_scheme(self.dark);
+        doc.scan_initial_resources();
+        doc.handle_messages();
+        doc
+    }
+}
+
 /// Engine container bridging the wave crates to the recording paint scene.
 pub struct WaveDoc {
     pub dom: Document,
@@ -690,10 +742,7 @@ impl WaveDoc {
         pending_redraw: Arc<AtomicBool>,
         dims_only_images: bool,
     ) -> Self {
-        let resolved = Url::parse(base_url)
-            .ok()
-            .filter(|url| !url.cannot_be_a_base())
-            .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("static URL must parse"));
+        let resolved = resolve_document_url(base_url);
         let viewport = Viewport {
             width: width.max(1) as f32,
             height: height.max(1) as f32,
@@ -1604,7 +1653,7 @@ impl WaveDoc {
         if !is_picture {
             return;
         }
-        let mut child = self.dom.links(parent).and_then(|links| links.first_child);
+        let mut child = self.dom.links(parent).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = self.dom.links(id).and_then(|links| links.next_sibling);
             let is_img = self
@@ -1729,7 +1778,7 @@ impl WaveDoc {
         if !is_picture {
             return None;
         }
-        let mut child = self.dom.links(parent).and_then(|links| links.first_child);
+        let mut child = self.dom.links(parent).and_then(|links| links.first_child());
         while let Some(id) = child {
             if id == target {
                 break;
@@ -2349,8 +2398,9 @@ impl WaveDoc {
         if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
             self.request_css_imports(url, css);
         }
-        self.dom
-            .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        // A local sheet restyles only what its rules match, and the restyle reports the layout,
+        // box and counter damage of what changed. Any other sheet sets the full damage itself.
+        self.dom.mark_damage(Damage::STYLE | Damage::PAINT);
     }
 
     /// Deliver decoded image bytes for a node or background URL.
@@ -2910,7 +2960,7 @@ impl WaveDoc {
 
     fn child_nodes(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut child = self.dom.links(id).and_then(|links| links.first_child);
+        let mut child = self.dom.links(id).and_then(|links| links.first_child());
         while let Some(cid) = child {
             out.push(cid);
             child = self.dom.links(cid).and_then(|links| links.next_sibling);
@@ -4142,7 +4192,7 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
         // Inherited values reach slotted nodes through their slot, so a restyled subtree takes
         // them from there. Taking them from the host as well would double the walk per host.
         let follow_slots = has_shadow_roots && descend_all;
-        let mut child = links.first_child;
+        let mut child = links.first_child();
         while let Some(child_id) = child {
             let Some(child_links) = dom.links(child_id) else {
                 break;

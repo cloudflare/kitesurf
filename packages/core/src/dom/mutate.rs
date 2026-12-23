@@ -109,7 +109,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
 }
 
 fn remove_all_children(doc: &mut WaveDoc, node: NodeId) {
-    while let Some(child) = doc.links(node).and_then(|links| links.first_child) {
+    while let Some(child) = doc.links(node).and_then(|links| links.first_child()) {
         doc.detach_node(child);
     }
 }
@@ -221,7 +221,7 @@ fn set_inner_html_detaching(
         ),
         _ => return Err("setInnerHtml: invalid target".to_string()),
     };
-    while let Some(child) = doc.links(target).and_then(|links| links.first_child) {
+    while let Some(child) = doc.links(target).and_then(|links| links.first_child()) {
         doc.detach_node(child);
     }
     wave_dom::parse::parse_fragment_into(doc, target, html, context_local, context_ns, scripting);
@@ -875,7 +875,7 @@ impl DomHandle {
             return true;
         }
 
-        while let Some(child) = doc.links(nid).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(nid).and_then(|links| links.first_child()) {
             doc.remove_node(child);
         }
         if !text.is_empty() && can_have_children(&doc, nid) {

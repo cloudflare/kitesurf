@@ -8,7 +8,8 @@
 /// A preferred width no table reaches, for one whose percentages leave its other columns no room.
 const UNBOUNDED: f32 = 1_000_000.0;
 
-pub(super) struct Columns {
+#[derive(Clone)]
+pub(crate) struct Columns {
     pub min: Vec<f32>,
     pub max: Vec<f32>,
     /// Columns with a set length.

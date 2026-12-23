@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::ops::DerefMut;
 
 use html5ever::interface::{Attribute, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -105,11 +106,11 @@ fn parse_html_parts_with_scripting(
 ) -> Document {
     let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_scripting(scripting_enabled);
-    let sink = WaveTreeSink::new(&mut doc);
+    let sink = WaveTreeSink::new(Box::new(doc));
     let mut opts = ParseOpts::default();
     opts.tokenizer.discard_bom = false;
     opts.tree_builder.scripting_enabled = scripting_enabled;
-    feed_str_parts(html5ever::parse_document(sink, opts), parts);
+    let mut doc = *feed_str_parts(html5ever::parse_document(sink, opts), parts);
     doc.settle_style_elements();
     doc.sync_url_target();
     doc
@@ -138,10 +139,10 @@ fn parse_xml_parts_with_scripting(
     let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_xml(true);
     doc.set_scripting(scripting_enabled);
-    let sink = WaveTreeSink::new(&mut doc);
+    let sink = WaveTreeSink::new(Box::new(doc));
     let mut opts = XmlParseOpts::default();
     opts.tokenizer.discard_bom = false;
-    feed_str_parts(xml5ever::driver::parse_document(sink, opts), parts);
+    let mut doc = *feed_str_parts(xml5ever::driver::parse_document(sink, opts), parts);
     doc.settle_style_elements();
     doc.sync_url_target();
     doc
@@ -158,6 +159,217 @@ pub fn parse_html_parts_deferred(
         parse_xml_parts_with_scripting(parts, base_url, viewport, scripting)
     } else {
         parse_html_parts_with_scripting(parts, base_url, viewport, scripting)
+    }
+}
+
+/// A document parse fed in UTF-8 pieces, so the whole source never has to be in memory at once.
+/// A piece may end inside a character: its bytes wait for the next piece, so the parser sees the
+/// same text as for the whole source, lossy decoding included.
+pub struct ParseStream {
+    base_url: Url,
+    viewport: Viewport,
+    scripting: bool,
+    /// The bytes of a character cut at the end of the previous piece.
+    carry: Vec<u8>,
+    /// Reused buffer for a piece that needs the carried bytes in front of it.
+    scratch: Vec<u8>,
+    stripped_bom: bool,
+    /// Decoded text held while the HTML or XML sniff can still go either way.
+    prefix: String,
+    parser: Option<StreamParser>,
+}
+
+/// The parser the sniff chose once it decided. The parsers are boxed: the XML one is much
+/// smaller than the HTML one.
+enum StreamParser {
+    Html(Box<html5ever::Parser<WaveTreeSink<Box<Document>>>>),
+    Xml(Box<xml5ever::driver::XmlParser<WaveTreeSink<Box<Document>>>>),
+}
+
+impl StreamParser {
+    fn process(&mut self, text: StrTendril) {
+        match self {
+            StreamParser::Html(parser) => parser.process(text),
+            StreamParser::Xml(parser) => parser.process(text),
+        }
+    }
+
+    fn finish(self) -> Document {
+        match self {
+            StreamParser::Html(parser) => *parser.finish(),
+            StreamParser::Xml(parser) => *parser.finish(),
+        }
+    }
+}
+
+impl ParseStream {
+    /// Open a parse of a document served from `base_url` in the given viewport.
+    pub fn new(base_url: Url, viewport: Viewport, scripting_enabled: bool) -> Self {
+        Self {
+            base_url,
+            viewport,
+            scripting: scripting_enabled,
+            carry: Vec::new(),
+            scratch: Vec::new(),
+            stripped_bom: false,
+            prefix: String::new(),
+            parser: None,
+        }
+    }
+
+    /// Feed the next bytes of the source, which may end inside a character.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.carry.is_empty() {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                self.push_text(text);
+                return;
+            }
+        }
+        let mut buffer = std::mem::take(&mut self.scratch);
+        buffer.clear();
+        buffer.extend_from_slice(&self.carry);
+        buffer.extend_from_slice(bytes);
+        self.carry.clear();
+        let end = complete_end(&buffer);
+        self.carry = buffer[end..].to_vec();
+        let complete = &buffer[..end];
+        match std::str::from_utf8(complete) {
+            Ok(text) => self.push_text(text),
+            Err(_) => {
+                let text = String::from_utf8_lossy(complete);
+                self.push_text(&text);
+            }
+        }
+        self.scratch = buffer;
+    }
+
+    /// Finish the parse and return the document.
+    pub fn finish(mut self) -> Document {
+        if !self.carry.is_empty() {
+            let tail = String::from_utf8_lossy(&self.carry).into_owned();
+            self.carry.clear();
+            self.push_text(&tail);
+        }
+        let parser = match self.parser.take() {
+            Some(parser) => parser,
+            None => {
+                let is_xml = is_xhtml_document(&self.prefix);
+                open_parser(
+                    is_xml,
+                    self.new_document(is_xml),
+                    self.scripting,
+                    &self.prefix,
+                )
+            }
+        };
+        let mut doc = parser.finish();
+        doc.settle_style_elements();
+        doc.sync_url_target();
+        doc
+    }
+
+    fn new_document(&self, is_xml: bool) -> Document {
+        let mut doc = Document::with_base_url(self.base_url.clone(), self.viewport);
+        doc.set_xml(is_xml);
+        doc.set_scripting(self.scripting);
+        doc
+    }
+
+    /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let text = if self.stripped_bom {
+            text
+        } else {
+            self.stripped_bom = true;
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        };
+        if !text.is_empty() {
+            self.feed_decoded(text);
+        }
+    }
+
+    fn feed_decoded(&mut self, text: &str) {
+        if self.process(text) {
+            return;
+        }
+        self.prefix.push_str(text);
+        if let Some(is_xml) = is_xhtml_document_prefix(&self.prefix) {
+            self.start_parser(is_xml);
+        }
+    }
+
+    /// Feed `text` to the open parser, or answer false while the sniff has chosen none yet.
+    fn process(&mut self, text: &str) -> bool {
+        match self.parser.as_mut() {
+            Some(parser) => {
+                parser.process(StrTendril::from_slice(text));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Open the parser the sniff chose and feed it the text held so far.
+    fn start_parser(&mut self, is_xml: bool) {
+        let parser = open_parser(
+            is_xml,
+            self.new_document(is_xml),
+            self.scripting,
+            &self.prefix,
+        );
+        self.prefix = String::new();
+        self.parser = Some(parser);
+    }
+}
+
+/// Open a parser for `doc` and feed it `prefix`, the text decoded before the sniff decided.
+fn open_parser(is_xml: bool, doc: Document, scripting: bool, prefix: &str) -> StreamParser {
+    let sink = WaveTreeSink::new(Box::new(doc));
+    let mut stripped_bom = true;
+    if is_xml {
+        let mut opts = XmlParseOpts::default();
+        opts.tokenizer.discard_bom = false;
+        let mut parser = xml5ever::driver::parse_document(sink, opts);
+        feed_parts(&mut parser, &[prefix], &mut stripped_bom);
+        StreamParser::Xml(Box::new(parser))
+    } else {
+        let mut opts = ParseOpts::default();
+        opts.tokenizer.discard_bom = false;
+        opts.tree_builder.scripting_enabled = scripting;
+        let mut parser = html5ever::parse_document(sink, opts);
+        feed_parts(&mut parser, &[prefix], &mut stripped_bom);
+        StreamParser::Html(Box::new(parser))
+    }
+}
+
+/// The length of the part of `bytes` that no later byte can change: a character cut at the end
+/// stays out of it and its bytes wait for the next piece.
+fn complete_end(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut continuation = 0usize;
+    while continuation < 3 && continuation < len && bytes[len - 1 - continuation] & 0xC0 == 0x80 {
+        continuation += 1;
+    }
+    let start = len - continuation;
+    let Some(&lead) = start.checked_sub(1).and_then(|index| bytes.get(index)) else {
+        return len;
+    };
+    let needed = match lead {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return len,
+    };
+    if needed > continuation + 1 {
+        start - 1
+    } else {
+        len
     }
 }
 
@@ -193,9 +405,9 @@ pub fn parse_fragment(
             html,
         );
     }
-    let root_html = doc.links(temp_root).and_then(|links| links.first_child);
+    let root_html = doc.links(temp_root).and_then(|links| links.first_child());
     if let Some(root_html) = root_html {
-        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
             doc.append_child(fragment, child);
         }
         doc.remove_node(root_html);
@@ -216,7 +428,7 @@ pub fn parse_fragment_into(
     scripting_enabled: bool,
 ) {
     let root = doc.fragment_scratch_node();
-    while let Some(child) = doc.links(root).and_then(|links| links.first_child) {
+    while let Some(child) = doc.links(root).and_then(|links| links.first_child()) {
         doc.remove_node(child);
     }
     let context_handle = WaveHandle {
@@ -240,34 +452,48 @@ pub fn parse_fragment_into(
             html,
         );
     }
-    let root_html = doc.links(root).and_then(|links| links.first_child);
+    let root_html = doc.links(root).and_then(|links| links.first_child());
     if let Some(root_html) = root_html {
-        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
             doc.append_child(target, child);
         }
         doc.remove_node(root_html);
     }
-    while let Some(child) = doc.links(root).and_then(|links| links.first_child) {
+    while let Some(child) = doc.links(root).and_then(|links| links.first_child()) {
         doc.remove_node(child);
     }
     doc.flush_dirty_controls();
 }
 
-fn feed_str<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(sink: S, input: &str) {
-    feed_str_parts(sink, &[input]);
+fn feed_str<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(sink: S, input: &str) -> S::Output {
+    feed_str_parts(sink, &[input])
 }
 
-fn feed_str_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(mut sink: S, parts: &[&str]) {
+fn feed_str_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(
+    mut sink: S,
+    parts: &[&str],
+) -> S::Output {
     let mut stripped_bom = false;
+    feed_parts(&mut sink, parts, &mut stripped_bom);
+    sink.finish()
+}
+
+/// Feed `parts` to `sink` in pieces of at most [`PARSE_CHUNK_BYTES`] without ending it. Only the
+/// first non-empty text loses a leading U+FEFF.
+fn feed_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(
+    sink: &mut S,
+    parts: &[&str],
+    stripped_bom: &mut bool,
+) {
     for &part in parts {
         if part.is_empty() {
             continue;
         }
-        let mut rest = if !stripped_bom {
-            stripped_bom = true;
-            part.strip_prefix('\u{feff}').unwrap_or(part)
-        } else {
+        let mut rest = if *stripped_bom {
             part
+        } else {
+            *stripped_bom = true;
+            part.strip_prefix('\u{feff}').unwrap_or(part)
         };
         while !rest.is_empty() {
             let mut end = PARSE_CHUNK_BYTES.min(rest.len());
@@ -279,7 +505,6 @@ fn feed_str_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(mut sink: S, pa
             rest = tail;
         }
     }
-    let _ = sink.finish();
 }
 
 /// Set when the sniff reads past the end of its input.
@@ -578,17 +803,18 @@ impl ElemName for &WaveHandle {
     }
 }
 
-/// `html5ever` and `xml5ever` tree sink writing directly into a [`Document`].
-pub struct WaveTreeSink<'a> {
-    doc: RefCell<&'a mut Document>,
+/// `html5ever` and `xml5ever` tree sink writing directly into a [`Document`]. The sink owns the
+/// document, or borrows it for a fragment parse, so a document parse can be opened and fed later.
+pub struct WaveTreeSink<D: DerefMut<Target = Document>> {
+    doc: RefCell<D>,
     root_override: Option<NodeId>,
     declarative_templates: RefCell<Vec<NodeId>>,
     has_templates: Cell<bool>,
 }
 
-impl<'a> WaveTreeSink<'a> {
-    /// Create a sink borrowing `doc` for the duration of parsing.
-    pub fn new(doc: &'a mut Document) -> Self {
+impl<D: DerefMut<Target = Document>> WaveTreeSink<D> {
+    /// Create a sink holding `doc` for the duration of parsing.
+    pub fn new(doc: D) -> Self {
         Self {
             doc: RefCell::new(doc),
             root_override: None,
@@ -596,7 +822,9 @@ impl<'a> WaveTreeSink<'a> {
             has_templates: Cell::new(false),
         }
     }
+}
 
+impl<'a> WaveTreeSink<&'a mut Document> {
     /// Create a sink that reports `root` as the document handle for fragment parsing.
     pub fn with_root(doc: &'a mut Document, root: NodeId) -> Self {
         Self {
@@ -707,7 +935,7 @@ fn has_exact_attr(doc: &Document, node: NodeId, name: &QualName) -> bool {
         return false;
     };
     let start = el.attr_start as usize;
-    let len = el.attr_len as usize;
+    let len = el.attr_len() as usize;
     doc.attr_pool.attrs[start..start + len]
         .iter()
         .enumerate()
@@ -766,7 +994,7 @@ fn insert_text_before(doc: &mut Document, sibling: NodeId, text: &str) {
 fn finish_style(doc: &mut Document, node: NodeId) {
     let is_style = doc
         .element(node)
-        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "style");
+        .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("style"));
     if !is_style {
         return;
     }
@@ -814,7 +1042,7 @@ fn try_attach_declarative_shadow(doc: &mut Document, node: NodeId, parent: NodeI
     };
     doc.set_shadow_root_options(shadow, options);
     if let Some(contents) = doc.element(node).and_then(|el| el.template_contents()) {
-        while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(contents).and_then(|links| links.first_child()) {
             doc.append_child(shadow, child);
         }
         doc.set_template_contents(node, None);
@@ -834,11 +1062,11 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         if links.kind == NodeKind::Element
             && doc
                 .element(id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template")
+                .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("template"))
         {
             templates.push(id);
         }
-        let mut child = links.first_child;
+        let mut child = links.first_child();
         while let Some(child_id) = child {
             child = doc.links(child_id).and_then(|links| links.next_sibling);
             stack.push(child_id);
@@ -860,7 +1088,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         };
         doc.set_shadow_root_options(shadow, options);
         if let Some(contents) = doc.element(template).and_then(|el| el.template_contents()) {
-            while let Some(child) = doc.links(contents).and_then(|links| links.first_child) {
+            while let Some(child) = doc.links(contents).and_then(|links| links.first_child()) {
                 doc.append_child(shadow, child);
             }
             doc.set_template_contents(template, None);
@@ -870,8 +1098,8 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
     }
 }
 
-impl TreeSink for WaveTreeSink<'_> {
-    type Output = ();
+impl<D: DerefMut<Target = Document>> TreeSink for WaveTreeSink<D> {
+    type Output = D;
     type Handle = WaveHandle;
     type ElemName<'a>
         = &'a WaveHandle
@@ -880,7 +1108,7 @@ impl TreeSink for WaveTreeSink<'_> {
 
     fn finish(self) -> Self::Output {
         let fragment = self.root_override.is_some();
-        let doc = self.doc.into_inner();
+        let mut doc = self.doc.into_inner();
         let templates = self.declarative_templates.into_inner();
         for template in templates {
             let has_shadow_contents = doc
@@ -896,9 +1124,10 @@ impl TreeSink for WaveTreeSink<'_> {
             doc.remove_node(template);
         }
         if !fragment && doc.scripting() && self.has_templates.get() {
-            attach_pending_declarative_shadows(doc);
+            attach_pending_declarative_shadows(&mut doc);
         }
         doc.flush_dirty_controls();
+        doc
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -1014,7 +1243,7 @@ impl TreeSink for WaveTreeSink<'_> {
         if links.kind == NodeKind::Element && !doc.is_xml() {
             let is_template = doc
                 .element(node.id)
-                .is_some_and(|el| el.ns.is_html() && &*el.local_name == "template");
+                .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("template"));
             if is_template
                 && self.root_override.is_none()
                 && doc.scripting()
@@ -1041,7 +1270,7 @@ impl TreeSink for WaveTreeSink<'_> {
         }
         finish_style(doc, node.id);
         doc.finish_control_parse(node.id);
-        if doc.is_html_tag(node.id, "option") {
+        if doc.is_html_tag(node.id, &local_name!("option")) {
             on_option_closed(doc, node.id);
         }
     }
@@ -1144,13 +1373,13 @@ impl TreeSink for WaveTreeSink<'_> {
         }
         let mut guard = self.doc.borrow_mut();
         let doc = &mut **guard;
-        while let Some(child) = doc.links(node.id).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(node.id).and_then(|links| links.first_child()) {
             doc.append_child(new_parent.id, child);
         }
     }
 }
 
-impl FastTreeSink for WaveTreeSink<'_> {
+impl<D: DerefMut<Target = Document>> FastTreeSink for WaveTreeSink<D> {
     fn append_text_slice(&self, parent: &Self::Handle, text: &str, _known_ascii: bool) {
         append_text(&mut self.doc.borrow_mut(), parent.id, text);
     }
@@ -1236,11 +1465,11 @@ fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
             continue;
         };
         let is_html = el.ns.is_html();
-        if is_html && &*el.local_name == "selectedcontent" {
+        if is_html && el.local_name == local_name!("selectedcontent") {
             targets.push(id);
             continue;
         }
-        if is_html && &*el.local_name == "select" {
+        if is_html && el.local_name == local_name!("select") {
             continue;
         }
         let mut child = doc.last_child(id);
@@ -1257,26 +1486,26 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
         return false;
     };
     if root_el.ns.is_html() {
-        if &*root_el.local_name == "selectedcontent" {
+        if root_el.local_name == local_name!("selectedcontent") {
             return true;
         }
-        if &*root_el.local_name == "select" {
+        if root_el.local_name == local_name!("select") {
             return false;
         }
     }
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        let mut child = doc.links(id).and_then(|links| links.first_child);
+        let mut child = doc.links(id).and_then(|links| links.first_child());
         while let Some(child_id) = child {
             child = doc.links(child_id).and_then(|links| links.next_sibling);
             let Some(el) = doc.element(child_id) else {
                 continue;
             };
             if el.ns.is_html() {
-                if &*el.local_name == "selectedcontent" {
+                if el.local_name == local_name!("selectedcontent") {
                     return true;
                 }
-                if &*el.local_name == "select" {
+                if el.local_name == local_name!("select") {
                     continue;
                 }
             }
@@ -1301,12 +1530,12 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
         selected.filter(|&id| doc.links(id).is_some())
     };
     for content in targets {
-        while let Some(child) = doc.links(content).and_then(|links| links.first_child) {
+        while let Some(child) = doc.links(content).and_then(|links| links.first_child()) {
             doc.remove_node(child);
         }
         if let Some(option) = option {
             let mut children = Vec::new();
-            let mut child = doc.links(option).and_then(|links| links.first_child);
+            let mut child = doc.links(option).and_then(|links| links.first_child());
             while let Some(id) = child {
                 children.push(id);
                 child = doc.links(id).and_then(|links| links.next_sibling);
@@ -1336,7 +1565,7 @@ fn clone_node(doc: &mut Document, root: NodeId) -> Option<NodeId> {
     let mut stack = vec![(root, root_clone)];
     while let Some((source, target)) = stack.pop() {
         push_clone_containers(doc, source, target, &mut stack);
-        let mut child = doc.links(source).and_then(|links| links.first_child);
+        let mut child = doc.links(source).and_then(|links| links.first_child());
         while let Some(child_id) = child {
             child = doc.links(child_id).and_then(|links| links.next_sibling);
             let Some(cloned) = clone_shallow(doc, child_id) else {
@@ -1345,7 +1574,7 @@ fn clone_node(doc: &mut Document, root: NodeId) -> Option<NodeId> {
             doc.append_fresh_child(target, cloned);
             let has_children = doc
                 .links(child_id)
-                .is_some_and(|links| links.first_child.is_some());
+                .is_some_and(|links| links.first_child().is_some());
             let has_containers = doc
                 .element(child_id)
                 .is_some_and(|el| el.template_contents().is_some() || el.shadow_root().is_some());
@@ -1384,7 +1613,7 @@ fn clone_element_shallow(doc: &mut Document, node: NodeId) -> Option<NodeId> {
         let prefix = el.prefix().cloned();
         let custom_ns = el.custom_namespace().cloned();
         let start = el.attr_start as usize;
-        let len = el.attr_len as usize;
+        let len = el.attr_len() as usize;
         let mut attrs = Vec::with_capacity(len);
         for rel in 0..len {
             let slot = (start + rel) as u32;
@@ -1425,7 +1654,7 @@ fn push_clone_containers(
         let Some(el) = doc.element(source) else {
             return;
         };
-        let template_contents = if el.ns.is_html() && &*el.local_name == "template" {
+        let template_contents = if el.ns.is_html() && el.local_name == local_name!("template") {
             el.template_contents()
         } else {
             None
@@ -1487,7 +1716,7 @@ mod tests {
             if doc.element(id).is_some_and(|el| &*el.local_name == name) {
                 return Some(id);
             }
-            let mut child = doc.links(id).and_then(|l| l.first_child);
+            let mut child = doc.links(id).and_then(|l| l.first_child());
             while let Some(child_id) = child {
                 stack.push(child_id);
                 child = doc.links(child_id).and_then(|l| l.next_sibling);
@@ -1498,7 +1727,7 @@ mod tests {
 
     fn first_child(doc: &Document, node: NodeId) -> NodeId {
         doc.links(node)
-            .and_then(|l| l.first_child)
+            .and_then(|l| l.first_child())
             .expect("node has a child")
     }
 
@@ -1544,7 +1773,7 @@ mod tests {
         assert!(doc
             .links(contents)
             .is_some_and(|l| l.kind == NodeKind::Document));
-        assert_eq!(doc.links(template).and_then(|l| l.first_child), None);
+        assert_eq!(doc.links(template).and_then(|l| l.first_child()), None);
         assert!(find_element(&doc, "div").is_none());
     }
 
@@ -1659,10 +1888,10 @@ mod tests {
             .and_then(|el| el.shadow_root())
             .expect("shadow root attached");
         assert!(find_element(&doc, "template").is_none());
-        assert_eq!(doc.links(host).and_then(|l| l.first_child), None);
+        assert_eq!(doc.links(host).and_then(|l| l.first_child()), None);
         let inner = doc
             .links(shadow)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("shadow child exists");
         assert_eq!(doc.attr(inner, &local_name!("id")), Some("inner"));
         assert_eq!(doc.links(inner).and_then(|l| l.parent), Some(shadow));
@@ -1865,7 +2094,7 @@ mod tests {
         );
         let inside = doc
             .links(shadow)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("shadow child");
         assert_eq!(doc.attr(inside, &local_name!("id")), Some("inside"));
         assert_eq!(
@@ -2000,10 +2229,10 @@ mod tests {
         while let Some(id) = stack.pop() {
             if doc
                 .element(id)
-                .is_some_and(|el| &*el.local_name == "option")
+                .is_some_and(|el| el.local_name == local_name!("option"))
                 && doc
                     .element(id)
-                    .is_some_and(|el| el.state.contains(stylo_dom::ElementState::CHECKED))
+                    .is_some_and(|el| el.state().contains(stylo_dom::ElementState::CHECKED))
             {
                 checked += 1;
             }
@@ -2040,7 +2269,7 @@ mod tests {
         assert!(doc
             .element(deepest)
             .expect("div")
-            .state
+            .state()
             .contains(stylo_dom::ElementState::READWRITE));
         assert!(doc.links(body).is_some());
     }
@@ -2064,7 +2293,7 @@ mod tests {
         let head = find_element(&doc, "head").expect("head");
         let first = doc
             .links(head)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("first base");
         doc.remove_node(first);
         assert_eq!(doc.base_url().as_str(), "https://example.test/b1/");
@@ -2078,7 +2307,7 @@ mod tests {
         );
         let current_first = doc
             .links(head)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("current first base");
         assert!(doc.insert_before(current_first, inserted));
         assert_eq!(doc.base_url().as_str(), "https://example.test/before/");
@@ -2213,12 +2442,15 @@ mod tests {
         let doc = parse(&html);
         let sc = find_by_id(&doc, "selectedcontent", "sc").expect("sc");
         let mut depth = 0;
-        let mut current = doc.links(sc).and_then(|l| l.first_child);
+        let mut current = doc.links(sc).and_then(|l| l.first_child());
         while let Some(id) = current {
-            if doc.element(id).is_some_and(|el| &*el.local_name == "div") {
+            if doc
+                .element(id)
+                .is_some_and(|el| el.local_name == local_name!("div"))
+            {
                 depth += 1;
             }
-            current = doc.links(id).and_then(|l| l.first_child);
+            current = doc.links(id).and_then(|l| l.first_child());
         }
         assert_eq!(depth, DEPTH);
     }

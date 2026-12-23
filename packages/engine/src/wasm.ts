@@ -185,23 +185,7 @@ export interface DocScan {
 const SCAN_CHUNK_UNITS = 32 * 1024;
 const SCAN_CHUNK_BYTES = 64 * 1024;
 
-/**
- * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
- * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
- */
-export function scanDocument(html: string | Uint8Array): DocScan {
-  ensureInit();
-  const scanner = new DocScanner();
-  try {
-    if (typeof html === "string") {
-      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
-    } else {
-      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => scanner.push(bytes));
-    }
-  } catch (error) {
-    scanner.free();
-    throw error;
-  }
+function finishDocScanner(scanner: DocScanner): DocScan {
   // `finishParts` consumes the scanner: JSON with inline bodies blanked, plus those bodies.
   const [metaJson, bodies] = scanner.finishParts() as [string, Array<string | undefined>];
   const scan = JSON.parse(metaJson) as DocScan;
@@ -216,6 +200,129 @@ export function scanDocument(html: string | Uint8Array): DocScan {
     if (body !== undefined && script !== undefined) script.body = body;
   }
   return scan;
+}
+
+/** Bytes needed for a UTF-8 sequence led by `lead`, or 0 for a byte that cannot lead one. */
+function utf8SequenceLength(lead: number): number {
+  if ((lead & 0x80) === 0) return 1;
+  if ((lead & 0xe0) === 0xc0) return 2;
+  if ((lead & 0xf0) === 0xe0) return 3;
+  if ((lead & 0xf8) === 0xf0) return 4;
+  return 0;
+}
+
+/** Length of an incomplete UTF-8 sequence at the end of `bytes`, at most 3 bytes. */
+function incompleteUtf8TailLength(bytes: Uint8Array, start: number): number {
+  const len = bytes.length;
+  if (len <= start) return 0;
+  let i = len - 1;
+  let continuations = 0;
+  while (i >= start && continuations < 3 && (bytes[i]! & 0xc0) === 0x80) {
+    i--;
+    continuations++;
+  }
+  if (i < start) return len - start;
+  const need = utf8SequenceLength(bytes[i]!);
+  if (need === 0) return 0;
+  const available = continuations + 1;
+  return available < need ? available : 0;
+}
+
+/**
+ * Feeds a document scan in pieces as they arrive, holding back an unfinished trailing UTF-8
+ * sequence so the scanner never sees a cut character.
+ */
+export class DocumentScanStream {
+  private scanner: DocScanner | null;
+  private carry: Uint8Array | null = null;
+
+  constructor() {
+    ensureInit();
+    this.scanner = new DocScanner();
+  }
+
+  push(bytes: Uint8Array): void {
+    const scanner = this.scanner;
+    if (!scanner || bytes.byteLength === 0) return;
+    let offset = 0;
+    if (this.carry !== null) {
+      const carry = this.carry;
+      const need = utf8SequenceLength(carry[0]!);
+      if (need === 0 || carry.byteLength >= need) {
+        this.carry = null;
+        scanner.push(carry);
+      } else {
+        const take = Math.min(need - carry.byteLength, bytes.byteLength);
+        const combined = new Uint8Array(carry.byteLength + take);
+        combined.set(carry, 0);
+        combined.set(bytes.subarray(0, take), carry.byteLength);
+        if (take < need - carry.byteLength) {
+          this.carry = combined;
+          return;
+        }
+        this.carry = null;
+        scanner.push(combined);
+        offset = take;
+      }
+    }
+    if (offset >= bytes.byteLength) return;
+    const rest = bytes.subarray(offset);
+    const hold = incompleteUtf8TailLength(rest, 0);
+    if (hold === 0) {
+      scanner.push(rest);
+      return;
+    }
+    const complete = rest.byteLength - hold;
+    if (complete > 0) scanner.push(rest.subarray(0, complete));
+    this.carry = rest.subarray(complete).slice();
+  }
+
+  finish(): DocScan {
+    const scanner = this.scanner;
+    if (!scanner) throw new Error("DocumentScanStream already finished or cancelled");
+    this.scanner = null;
+    if (this.carry !== null) {
+      scanner.push(this.carry);
+      this.carry = null;
+    }
+    try {
+      return finishDocScanner(scanner);
+    } catch (error) {
+      try {
+        scanner.free();
+      } catch {}
+      throw error;
+    }
+  }
+
+  cancel(): void {
+    if (this.scanner) {
+      try {
+        this.scanner.free();
+      } catch {}
+      this.scanner = null;
+    }
+    this.carry = null;
+  }
+}
+
+/**
+ * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
+ * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
+ */
+export function scanDocument(html: string | Uint8Array): DocScan {
+  const stream = new DocumentScanStream();
+  try {
+    if (typeof html === "string") {
+      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => stream.push(bytes));
+    } else {
+      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => stream.push(bytes));
+    }
+    return stream.finish();
+  } catch (error) {
+    stream.cancel();
+    throw error;
+  }
 }
 
 export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];

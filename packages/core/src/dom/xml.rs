@@ -335,7 +335,7 @@ impl<'a> XmlWriter<'a> {
         let children =
             serialized_children(doc, self.templates, node, &mut self.entered).filter(|&parent| {
                 doc.links(parent)
-                    .is_some_and(|links| links.first_child.is_some())
+                    .is_some_and(|links| links.first_child().is_some())
             });
         let Some(children_parent) = children else {
             if ns != XHTML_NS {

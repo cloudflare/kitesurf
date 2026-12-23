@@ -452,7 +452,7 @@ fn walk_subtree(
         }
         stack.push(WalkFrame {
             step,
-            next_child: doc.links(step.id).and_then(|links| links.first_child),
+            next_child: doc.links(step.id).and_then(|links| links.first_child()),
             include_children: scope.include_children,
             shadow_pending: true,
         });
@@ -509,7 +509,7 @@ fn live_shadow_root(doc: &Document, id: NodeId) -> Option<NodeId> {
 
 fn live_child_count(doc: &Document, id: NodeId) -> usize {
     let mut count = 0;
-    let mut child = doc.links(id).and_then(|links| links.first_child);
+    let mut child = doc.links(id).and_then(|links| links.first_child());
     while let Some(child_id) = child {
         child = doc.links(child_id).and_then(|links| links.next_sibling);
         if doc.links(child_id).is_some() && !is_document_doctype_child(doc, id, child_id) {
@@ -521,7 +521,7 @@ fn live_child_count(doc: &Document, id: NodeId) -> usize {
 
 /// The node's only child, when it is a text node.
 fn lone_text_child(doc: &Document, id: NodeId) -> Option<NodeId> {
-    let only = doc.links(id)?.first_child?;
+    let only = doc.links(id)?.first_child()?;
     if doc.links(only)?.next_sibling.is_some() {
         return None;
     }

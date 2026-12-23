@@ -14,7 +14,9 @@ use std::ptr::NonNull;
 
 use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Namespace};
 use rustc_hash::FxHashMap;
-use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
+use selectors::attr::{
+    AttrSelectorOperation, AttrSelectorOperator, CaseSensitivity, NamespaceConstraint,
+};
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::context::SelectorCaches;
 use selectors::matching::{ElementSelectorFlags, MatchingContext, VisitedHandlingMode};
@@ -24,15 +26,16 @@ use selectors::OpaqueElement;
 use servo_arc::{Arc as ServoArc, ArcBorrow};
 use style::animation::{AnimationSetKey, AnimationState};
 use style::applicable_declarations::ApplicableDeclarationBlock;
-use style::bloom::each_relevant_element_hash;
+use style::bloom::{id_hash32, AtomExt};
 use style::context::{
     RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
     ThreadLocalStyleContext,
 };
 use style::data::{ElementDataMut, ElementDataRef, ElementStyles};
-use style::device::servo::{FontMetricsProvider, MediaData};
-use style::device::Device;
-use style::dom::{LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot};
+use style::device::servo::FontMetricsProvider;
+use style::dom::{
+    FastSharingPrep, LayoutIterator, NodeInfo, OpaqueNode, TDocument, TElement, TNode, TShadowRoot,
+};
 use style::dom_apis::{
     element_closest, element_matches, query_selector as stylo_query_selector, MayUseInvalidation,
     QueryAll, QueryFirst, QuerySelectorAllResult, SelectorQuery,
@@ -46,18 +49,18 @@ use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::media_queries::MediaType;
 use style::properties::style_structs::Font;
 use style::properties::{
     parse_style_attribute, CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclarationBlock,
     PropertyDeclarationId,
 };
-use style::queries::values::{
-    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
-};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
+use style::sharing::{
+    hash_sharing_key, CANDIDATE_HAS_PRES_HINTS, CANDIDATE_HAS_SHADOW_OR_SLOT,
+    CANDIDATE_HAS_STYLE_ATTR, CANDIDATE_IS_LINK, CANDIDATE_MAY_MATCH_ID_RULES,
+    REASONABLE_CLASS_LIST_SIZE,
+};
 use style::selector_parser::{NonTSPseudoClass, PseudoElement, SelectorParser, SnapshotMap};
-use style::servo::media_features::PointerCapabilities;
 use style::servo::restyle_damage::ServoRestyleDamage;
 use style::shared_lock::{Locked, StylesheetGuards};
 use style::stylesheets::layer_rule::LayerOrder;
@@ -75,8 +78,8 @@ use stylo_dom::ElementState;
 
 use crate::child_lists::LastIndex;
 use crate::element::{
-    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
-    EL_HAS_STYLE_ATTR, EL_IS_LINK,
+    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_ID, EL_HAS_PART,
+    EL_HAS_PRES_HINTS, EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
 use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
@@ -95,6 +98,11 @@ static NS_ALL: [M5Namespace; 7] = [
 thread_local! {
     static HINT_BLOCKS: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>> =
         const { RefCell::new(Vec::new()) };
+    static HINT_CACHE: RefCell<FxHashMap<Box<str>, (usize, bool)>> =
+        RefCell::new(FxHashMap::default());
+    static STYLE_PASS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static LAST_LANG_CACHE: Cell<Option<(NodeId, Option<crate::text_buf::InternedStr>)>> =
+        const { Cell::new(None) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
     static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
@@ -237,14 +245,17 @@ impl Drop for DocGuard {
 /// Pointer-sized Stylo node handle (required by Stylo's StyleSharingCandidate size check).
 #[derive(Clone, Copy)]
 pub struct WaveNode<'a> {
-    raw: usize,
+    id: NodeId,
+    /// Pads the handle to a pointer where those are larger than an id.
+    pointer_sized: [usize; 0],
     marker: PhantomData<&'a Document>,
 }
 
 #[inline(always)]
 fn handle<'a>(id: NodeId) -> WaveNode<'a> {
     WaveNode {
-        raw: id.raw() as usize,
+        id,
+        pointer_sized: [],
         marker: PhantomData,
     }
 }
@@ -252,7 +263,7 @@ fn handle<'a>(id: NodeId) -> WaveNode<'a> {
 impl PartialEq for WaveNode<'_> {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.id == other.id
     }
 }
 
@@ -261,7 +272,7 @@ impl Eq for WaveNode<'_> {}
 impl Hash for WaveNode<'_> {
     #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.raw.hash(state);
+        self.id.hash(state);
     }
 }
 
@@ -273,34 +284,53 @@ impl fmt::Debug for WaveNode<'_> {
     }
 }
 
+#[inline]
 pub(crate) fn local_name_matches(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
-    let stored: &str = &el.local_name;
-    let expected: &str = expected;
-    if doc.is_xml()
-        || !matches!(
-            el.ns,
-            NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
-        )
-    {
-        stored == expected
-    } else {
-        stored.eq_ignore_ascii_case(expected)
-    }
+    el.local_name == *expected || local_name_matches_slow(doc, el, expected)
 }
 
-fn attr_local_matches(
-    doc: &Document,
-    el: &ElementData,
-    stored: &M5LocalName,
-    expected: &M5LocalName,
-) -> bool {
+// An HTML document folds the names of its foreign elements, but not of its HTML elements.
+#[inline(never)]
+fn local_name_matches_slow(doc: &Document, el: &ElementData, expected: &M5LocalName) -> bool {
+    if doc.is_xml() || el.ns.is_html() {
+        return false;
+    }
+    let stored: &str = &el.local_name;
+    let expected: &str = expected;
+    stored.eq_ignore_ascii_case(expected)
+}
+
+#[inline(always)]
+fn attr_local_matches_fold(stored: &M5LocalName, expected: &M5LocalName, fold: bool) -> bool {
+    stored == expected || (fold && attr_name_fold_slow(stored, expected))
+}
+
+#[inline(never)]
+fn attr_name_fold_slow(stored: &M5LocalName, expected: &M5LocalName) -> bool {
     let stored: &str = stored;
     let expected: &str = expected;
-    if doc.is_xml() || !el.ns.is_html() {
-        stored == expected
-    } else {
-        stored.eq_ignore_ascii_case(expected)
-    }
+    stored.eq_ignore_ascii_case(expected)
+}
+
+#[inline(never)]
+fn has_class_fold_slow(classes: &[AtomIdent], search_name: &AtomIdent) -> bool {
+    classes
+        .iter()
+        .any(|class| class == search_name || class.0.eq_ignore_ascii_case(&search_name.0))
+}
+
+#[inline(never)]
+fn has_id_fold_slow(el_id: &str, expected: &str) -> bool {
+    el_id.eq_ignore_ascii_case(expected)
+}
+
+#[inline(never)]
+fn attr_value_matches_slow(
+    doc: &Document,
+    value: crate::text_buf::InternedStr,
+    operation: &AttrSelectorOperation<&AtomString>,
+) -> bool {
+    operation.eval_str(doc.strings.get(value))
 }
 
 fn has_fixed_background_attachment(style: &ComputedValues) -> bool {
@@ -393,7 +423,7 @@ impl<'a> WaveNode<'a> {
     /// Return this handle's node identifier.
     #[inline(always)]
     pub fn node_id(&self) -> NodeId {
-        NodeId::from_raw(self.raw as u32).expect("WaveNode raw id must be non-zero")
+        self.id
     }
 
     #[inline(always)]
@@ -459,29 +489,18 @@ impl<'a> WaveNode<'a> {
 
     fn element_lang(&self) -> Option<&'a str> {
         let doc = self.doc();
-        let mut cur = Some(self.node_id());
-        while let Some(id) = cur {
-            if let Some(el) = doc.element(id) {
-                if let Some(v) = el.attr_ns(
-                    &doc.attr_pool,
-                    &doc.strings,
-                    &local_name!("lang"),
-                    NamespaceId::Xml,
-                ) {
-                    return Some(v);
-                }
-                if matches!(
-                    el.ns,
-                    NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
-                ) {
-                    if let Some(v) = el.attr(&doc.attr_pool, &doc.strings, &local_name!("lang")) {
-                        return Some(v);
-                    }
+        if STYLE_PASS_ACTIVE.get() {
+            if let Some((id, cached)) = LAST_LANG_CACHE.get() {
+                if id == self.id {
+                    return cached.map(|value| doc.strings.get(value));
                 }
             }
-            cur = parent_or_host_element(doc, id);
         }
-        None
+        let found = element_lang_interned(doc, self.id);
+        if STYLE_PASS_ACTIVE.get() {
+            LAST_LANG_CACHE.set(Some((self.id, found)));
+        }
+        found.map(|value| doc.strings.get(value))
     }
 
     fn matches_lang(&self, arg: &str) -> bool {
@@ -498,8 +517,122 @@ impl<'a> WaveNode<'a> {
     }
 
     fn hint_css(&self) -> Option<String> {
-        crate::presentational_hints::hint_css(self.doc(), self.node_id(), self.element()?)
+        let doc = self.doc();
+        crate::presentational_hints::hint_css(doc, self.id, doc.element(self.id)?)
     }
+
+    #[inline]
+    fn may_have_presentational_hints_for(&self, doc: &Document, el: &ElementData) -> bool {
+        if !el.ns.is_html() {
+            return el.ns.is_svg() && el.flags & EL_HAS_PRES_HINTS != 0;
+        }
+        if el.flags & EL_HAS_PRES_HINTS != 0 {
+            return true;
+        }
+        if el.local_name == local_name!("bdi") {
+            return true;
+        }
+        if el.local_name == local_name!("input") {
+            return is_telephone_input(doc, self.id);
+        }
+        if el.local_name == local_name!("td") || el.local_name == local_name!("th") {
+            return crate::presentational_hints::table_cellpadding_for(doc, self.id).is_some();
+        }
+        false
+    }
+
+    #[inline]
+    fn sharing_flags(&self, doc: &Document, el: &ElementData, shared: &SharedStyleContext) -> u16 {
+        let mut flags = 0u16;
+        if el.flags & EL_IS_LINK != 0 {
+            flags |= CANDIDATE_IS_LINK;
+        }
+        if el.inline_style().is_some() {
+            flags |= CANDIDATE_HAS_STYLE_ATTR;
+        }
+        if self.may_have_presentational_hints_for(doc, el) {
+            flags |= CANDIDATE_HAS_PRES_HINTS;
+        }
+        if let Some(id) = el.id_str(&doc.attr_pool, &doc.strings) {
+            if shared.stylist.may_have_rules_for_id_str(id, *self) {
+                flags |= CANDIDATE_MAY_MATCH_ID_RULES;
+            }
+        }
+        if self.containing_shadow().is_some()
+            || el.shadow_root().is_some()
+            || (!doc.assigned_slot.is_empty() && doc.assigned_slot.contains_key(&self.id))
+        {
+            flags |= CANDIDATE_HAS_SHADOW_OR_SLOT;
+        }
+        flags
+    }
+
+    #[inline]
+    fn sharing_key_and_flags_from(
+        &self,
+        doc: &Document,
+        el: &ElementData,
+        parent_ptr: usize,
+        shared: &SharedStyleContext,
+    ) -> (u32, u16) {
+        let fast_key = hash_sharing_key(
+            parent_ptr,
+            el.local_name.get_hash() as u32,
+            element_namespace(el).get_hash() as u32,
+            el.state().bits(),
+            el.flags & EL_IS_LINK != 0,
+            el.classes(&doc.attr_pool),
+        );
+        (fast_key, self.sharing_flags(doc, el, shared))
+    }
+}
+
+fn element_lang_interned(doc: &Document, start: NodeId) -> Option<crate::text_buf::InternedStr> {
+    let lang_name = local_name!("lang");
+    let mut cur = Some(start);
+    let own_lang = |el: &ElementData| {
+        let accepts = matches!(
+            el.ns,
+            NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl
+        );
+        let mut plain = None;
+        for attr in el.attrs(&doc.attr_pool) {
+            if attr.local != lang_name {
+                continue;
+            }
+            if attr.ns == NamespaceId::Xml {
+                return Some(attr.value);
+            }
+            if attr.ns == NamespaceId::None && accepts {
+                plain = Some(attr.value);
+            }
+        }
+        plain
+    };
+    while let Some(id) = cur {
+        let Some(links) = doc.links(id) else {
+            break;
+        };
+        if links.kind == NodeKind::Element {
+            let own = doc.element(id).and_then(own_lang);
+            if own.is_some() {
+                return own;
+            }
+        }
+        let Some(parent) = links.parent else {
+            break;
+        };
+        if doc.has_shadow_roots() {
+            cur = match doc.links(parent).map(|links| links.kind) {
+                Some(NodeKind::ShadowRoot) => doc.shadow_root_data(parent).map(|data| data.host),
+                Some(NodeKind::Element) => Some(parent),
+                _ => None,
+            };
+        } else {
+            cur = Some(parent);
+        }
+    }
+    None
 }
 
 /// The element `dir` and `lang` inherit from: HTML follows the light tree and steps from a shadow
@@ -621,7 +754,7 @@ fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
     }
     AutoFrame {
         node,
-        next_child: doc.links(node).and_then(|links| links.first_child),
+        next_child: doc.links(node).and_then(|links| links.first_child()),
         assigned_index: 0,
         mode: AUTO_FRAME_LIGHT,
     }
@@ -767,7 +900,7 @@ pub(crate) fn dir_state(doc: &Document, node: NodeId) -> Option<DirState> {
 }
 
 fn is_telephone_input(doc: &Document, node: NodeId) -> bool {
-    doc.is_html_tag(node, "input")
+    doc.is_html_tag(node, &local_name!("input"))
         && crate::input_type_matches(doc.attr(node, &local_name!("type")), "tel")
 }
 
@@ -900,6 +1033,27 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<&'static str> {
     result
 }
 
+#[inline(always)]
+fn attr_value_matches(
+    doc: &Document,
+    value: crate::text_buf::InternedStr,
+    operation: &AttrSelectorOperation<&AtomString>,
+) -> bool {
+    match operation {
+        AttrSelectorOperation::Exists => true,
+        AttrSelectorOperation::WithValue {
+            operator: AttrSelectorOperator::Equal,
+            case_sensitivity: CaseSensitivity::CaseSensitive,
+            value: expected,
+        } => {
+            let expected: &str = expected.as_ref();
+            doc.strings.get(value) == expected
+        }
+        _ => attr_value_matches_slow(doc, value, operation),
+    }
+}
+
+#[inline]
 fn namespace_atom(ns: NamespaceId) -> &'static M5Namespace {
     match ns {
         NamespaceId::Html => &NS_ALL[0],
@@ -912,10 +1066,47 @@ fn namespace_atom(ns: NamespaceId) -> &'static M5Namespace {
     }
 }
 
-fn push_hint_block<'a, V>(doc: &Document, css: &str, hints: &mut V)
-where
-    V: Push<ApplicableDeclarationBlock<'a>>,
-{
+#[inline]
+fn element_namespace(el: &ElementData) -> &M5Namespace {
+    if el.ns == NamespaceId::Custom {
+        if let Some(ns) = el.custom_namespace() {
+            return ns;
+        }
+    }
+    namespace_atom(el.ns)
+}
+
+struct HintCacheGuard;
+
+impl HintCacheGuard {
+    fn enter() -> Self {
+        HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
+        HINT_CACHE.with(|cache| cache.borrow_mut().clear());
+        LAST_LANG_CACHE.set(None);
+        STYLE_PASS_ACTIVE.set(true);
+        Self
+    }
+}
+
+impl Drop for HintCacheGuard {
+    fn drop(&mut self) {
+        STYLE_PASS_ACTIVE.set(false);
+        HINT_CACHE.take();
+    }
+}
+
+/// Parse a style attribute or hint sheet once per pass; equal texts share one block.
+fn cached_style_block(
+    doc: &Document,
+    css: &str,
+) -> (ServoArc<Locked<PropertyDeclarationBlock>>, bool) {
+    if STYLE_PASS_ACTIVE.get() {
+        if let Some((index, empty)) = HINT_CACHE.with(|cache| cache.borrow().get(css).copied()) {
+            if let Some(arc) = HINT_BLOCKS.with(|blocks| blocks.borrow().get(index).cloned()) {
+                return (arc, empty);
+            }
+        }
+    }
     let block = parse_style_attribute(
         css,
         &doc.url_extra_data,
@@ -923,13 +1114,33 @@ where
         doc.quirks_mode(),
         CssRuleType::Style,
     );
-    if block.is_empty() {
+    let empty = block.is_empty();
+    let arc = ServoArc::new(doc.shared_lock.wrap(block));
+    if STYLE_PASS_ACTIVE.get() {
+        let index = HINT_BLOCKS.with(|blocks| {
+            let mut blocks = blocks.borrow_mut();
+            let index = blocks.len();
+            blocks.push(arc.clone());
+            index
+        });
+        HINT_CACHE.with(|cache| cache.borrow_mut().insert(Box::from(css), (index, empty)));
+    }
+    (arc, empty)
+}
+
+fn push_hint_block<'a, V>(doc: &Document, css: &str, hints: &mut V)
+where
+    V: Push<ApplicableDeclarationBlock<'a>>,
+{
+    let (arc, empty) = cached_style_block(doc, css);
+    if empty {
         return;
     }
-    let arc = ServoArc::new(doc.shared_lock.wrap(block));
+    if !STYLE_PASS_ACTIVE.get() {
+        HINT_BLOCKS.with(|blocks| blocks.borrow_mut().push(arc.clone()));
+    }
     let ptr: *const Locked<PropertyDeclarationBlock> = &*arc;
-    HINT_BLOCKS.with(|blocks| blocks.borrow_mut().push(arc));
-    // SAFETY: the arena owns the Arc until the next resolve_styles, which takes
+    // SAFETY: HINT_BLOCKS owns an Arc until the next resolve_styles, which takes
     // &mut Document and so cannot overlap a live ApplicableDeclarationBlock.
     let borrow = unsafe { ArcBorrow::from_ref(&*ptr) };
     hints.push(ApplicableDeclarationBlock::from_declarations(
@@ -1022,13 +1233,13 @@ impl<'a> TNode for WaveNode<'a> {
                         return self
                             .doc()
                             .links(contents)
-                            .and_then(|links| links.first_child)
+                            .and_then(|links| links.first_child())
                             .map(|id| self.node(id));
                     }
                 }
             }
         }
-        self.link(|l| l.first_child)
+        self.link(|l| l.first_child())
     }
     #[inline] fn last_child(&self) -> Option<Self> { self.doc().last_child(self.node_id()).map(|id| self.node(id)) }
     #[inline] fn prev_sibling(&self) -> Option<Self> { self.doc().prev_sibling(self.node_id()).map(|id| self.node(id)) }
@@ -1055,12 +1266,27 @@ impl<'a> TNode for WaveNode<'a> {
 impl<'a> selectors::Element for WaveNode<'a> {
     type Impl = SelectorImpl;
     fn opaque(&self) -> OpaqueElement {
-        let raw = self.node_id().raw() as usize;
+        let raw = self.id.raw() as usize;
         OpaqueElement::from_ptr(NonNull::new(raw as *mut ()).expect("node id is non-zero"))
     }
-    fn parent_element(&self) -> Option<Self> { self.parent_node().and_then(|node| node.as_element()) }
+    #[inline]
+    fn parent_element(&self) -> Option<Self> {
+        let doc = self.doc();
+        let id = self.id;
+        let parent = doc.links(id)?.parent?;
+        if doc.links(parent)?.kind == NodeKind::Element {
+            Some(self.node(parent))
+        } else {
+            None
+        }
+    }
+    #[inline]
     fn parent_node_is_shadow_root(&self) -> bool {
-        self.parent_node().is_some_and(|node| node.kind() == Some(NodeKind::ShadowRoot))
+        let doc = self.doc();
+        doc.links(self.id)
+            .and_then(|links| links.parent)
+            .and_then(|parent| doc.links(parent))
+            .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
     }
     fn assigned_slot(&self) -> Option<Self> {
         let doc = self.doc();
@@ -1073,52 +1299,82 @@ impl<'a> selectors::Element for WaveNode<'a> {
         TElement::containing_shadow(self).map(|root| TShadowRoot::host(&root))
     }
     fn is_pseudo_element(&self) -> bool { false }
+    #[inline(always)]
     fn prev_sibling_element(&self) -> Option<Self> {
-        let mut cur = self.prev_sibling();
-        while let Some(node) = cur {
-            if node.is_element() { return Some(node); }
-            cur = node.prev_sibling();
+        let doc = self.doc();
+        let mut after = self.id;
+        let mut cur = doc.links(after)?.prev_sibling_raw?;
+        loop {
+            let clinks = doc.links(cur)?;
+            if clinks.next_sibling != Some(after) {
+                return None;
+            }
+            if clinks.kind == NodeKind::Element {
+                return Some(self.node(cur));
+            }
+            after = cur;
+            cur = clinks.prev_sibling_raw?;
         }
-        None
     }
+    #[inline(always)]
     fn next_sibling_element(&self) -> Option<Self> {
-        let mut cur = self.next_sibling();
-        while let Some(node) = cur {
-            if node.is_element() { return Some(node); }
-            cur = node.next_sibling();
+        let doc = self.doc();
+        let mut cur = doc.links(self.id)?.next_sibling;
+        while let Some(cid) = cur {
+            let clinks = doc.links(cid)?;
+            if clinks.kind == NodeKind::Element {
+                return Some(self.node(cid));
+            }
+            cur = clinks.next_sibling;
         }
         None
     }
+    #[inline(always)]
     fn first_element_child(&self) -> Option<Self> {
-        let mut cur = self.first_child();
-        while let Some(node) = cur {
-            if node.is_element() { return Some(node); }
-            cur = node.next_sibling();
+        let doc = self.doc();
+        let id = self.id;
+        let mut cur = if QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get()) && doc.scripting() {
+            self.first_child().map(|node| node.id)
+        } else {
+            doc.links(id)?.first_child()
+        };
+        while let Some(cid) = cur {
+            let clinks = doc.links(cid)?;
+            if clinks.kind == NodeKind::Element {
+                return Some(self.node(cid));
+            }
+            cur = clinks.next_sibling;
         }
         None
     }
+    #[inline(always)]
     fn is_html_element_in_html_document(&self) -> bool {
-        self.element().is_some_and(|el| el.ns.is_html()) && !self.doc().is_xml()
+        let doc = self.doc();
+        !doc.is_xml() && doc.element(self.id).is_some_and(|el| el.ns.is_html())
     }
-    #[inline] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
-        self.element().is_some_and(|el| local_name_matches(self.doc(), el, local_name))
+    #[inline(always)] fn has_local_name(&self, local_name: &M5LocalName) -> bool {
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return false; };
+        el.local_name == *local_name || local_name_matches_slow(doc, el, local_name)
     }
-    #[inline] fn has_namespace(&self, ns: &M5Namespace) -> bool {
-        let Some(el) = self.element() else { return false; };
+    #[inline(always)] fn has_namespace(&self, ns: &M5Namespace) -> bool {
+        let Some(el) = self.doc().element(self.id) else { return false; };
         if el.ns == NamespaceId::Custom {
             return el.custom_namespace() == Some(ns);
         }
         namespace_atom(el.ns) == ns
     }
-    fn is_same_type(&self, other: &Self) -> bool {
-        let (Some(a), Some(b)) = (self.element(), other.element()) else { return false; };
-        if a.ns != b.ns { return false; }
-        if self.doc().is_xml() || !matches!(a.ns, NamespaceId::Html | NamespaceId::Svg | NamespaceId::MathMl) {
-            return a.local_name == b.local_name;
-        }
-        let name_a: &str = &a.local_name;
-        let name_b: &str = &b.local_name;
-        name_a.eq_ignore_ascii_case(name_b)
+    #[inline(always)] fn is_html_slot_element(&self) -> bool {
+        self.doc()
+            .element(self.id)
+            .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("slot"))
+    }
+    #[inline] fn is_same_type(&self, other: &Self) -> bool {
+        let doc = self.doc();
+        let (Some(a), Some(b)) = (doc.element(self.id), doc.element(other.id)) else {
+            return false;
+        };
+        a.ns == b.ns && a.local_name == b.local_name
     }
     fn attr_matches(
         &self,
@@ -1126,30 +1382,60 @@ impl<'a> selectors::Element for WaveNode<'a> {
         local_name: &style::LocalName,
         operation: &AttrSelectorOperation<&AtomString>,
     ) -> bool {
-        let Some(el) = self.element() else { return false; };
         let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return false; };
+        let fold = !doc.is_xml() && !el.ns.is_html();
         el.attrs(&doc.attr_pool).iter().enumerate().any(|(index, attr)| {
-            if !attr_local_matches(doc, el, &attr.local, &local_name.0) { return false; }
-            let slot = el.attr_start + index as u32;
+            if !attr_local_matches_fold(&attr.local, &local_name.0, fold) { return false; }
             let ns_matches = match ns {
                 NamespaceConstraint::Any => true,
                 NamespaceConstraint::Specific(expected) => {
                     if attr.ns == NamespaceId::Custom {
+                        let slot = el.attr_start + index as u32;
                         doc.attr_pool.custom_attr_ns(slot) == Some(&expected.0)
                     } else {
-                        attr.ns.to_markup5ever() == expected.0
+                        namespace_atom(attr.ns) == &expected.0
                     }
                 }
             };
-            ns_matches && operation.eval_str(doc.strings.get(attr.value))
+            ns_matches && attr_value_matches(doc, attr.value, operation)
         })
     }
+    #[inline(always)]
+    fn has_attr_in_no_namespace(&self, local_name: &style::LocalName) -> bool {
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return false; };
+        let fold = !doc.is_xml() && !el.ns.is_html();
+        el.attrs(&doc.attr_pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && attr_local_matches_fold(&attr.local, &local_name.0, fold)
+        })
+    }
+    #[inline(always)]
+    fn attr_matches_in_no_namespace(
+        &self,
+        local_name: &style::LocalName,
+        operation: &AttrSelectorOperation<&AtomString>,
+    ) -> bool {
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return false; };
+        let fold = !doc.is_xml() && !el.ns.is_html();
+        el.attrs(&doc.attr_pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && attr_local_matches_fold(&attr.local, &local_name.0, fold)
+                && attr_value_matches(doc, attr.value, operation)
+        })
+    }
+    #[inline(always)]
     fn match_non_ts_pseudo_class(
         &self,
         pseudo_class: &NonTSPseudoClass,
         _context: &mut MatchingContext<SelectorImpl>,
     ) -> bool {
-        let state = self.element().map_or(ElementState::empty(), |el| el.state);
+        let state = self
+            .doc()
+            .element(self.id)
+            .map_or(ElementState::empty(), |el| el.state());
         match pseudo_class {
             NonTSPseudoClass::Lang(lang) => self.matches_lang(lang),
             NonTSPseudoClass::Dir(dir) => self.matches_dir(dir),
@@ -1177,33 +1463,42 @@ impl<'a> selectors::Element for WaveNode<'a> {
             parent.or_selector_flags(parent_flags);
         }
     }
-    #[inline] fn is_link(&self) -> bool {
+    #[inline(always)] fn is_link(&self) -> bool {
         self.element().is_some_and(|el| el.flags & EL_IS_LINK != 0)
     }
-    fn is_html_slot_element(&self) -> bool {
-        self.element().is_some_and(|el| el.ns.is_html() && &*el.local_name == "slot")
-    }
+    #[inline(always)]
     fn has_id(&self, id: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let doc = self.doc();
-        let Some(el_id) = self
-            .element()
-            .and_then(|el| el.id_str(&doc.attr_pool, &doc.strings))
+        let Some(el) = doc.element(self.id) else { return false; };
+        if el.flags & EL_HAS_ID == 0 {
+            return false;
+        }
+        let Some(attr) = el
+            .attrs(&doc.attr_pool)
+            .iter()
+            .find(|a| a.ns == NamespaceId::None && a.local == local_name!("id"))
         else {
             return false;
         };
+        let el_id = doc.strings.get(attr.value);
+        if el_id.is_empty() {
+            return false;
+        }
         let expected: &str = &id.0;
-        case_sensitivity.eq(el_id.as_bytes(), expected.as_bytes())
+        match case_sensitivity {
+            CaseSensitivity::CaseSensitive => el_id == expected,
+            CaseSensitivity::AsciiCaseInsensitive => has_id_fold_slow(el_id, expected),
+        }
     }
+    #[inline(always)]
     fn has_class(&self, search_name: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
-        let Some(el) = self.element() else { return false; };
-        let expected: &str = &search_name.0;
-        el.classes(&self.doc().attr_pool).iter().any(|class| {
-            let class_str: &str = &class.0;
-            match case_sensitivity {
-                CaseSensitivity::CaseSensitive => class_str == expected,
-                CaseSensitivity::AsciiCaseInsensitive => class_str.eq_ignore_ascii_case(expected),
-            }
-        })
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return false; };
+        let classes = el.classes(&doc.attr_pool);
+        match case_sensitivity {
+            CaseSensitivity::CaseSensitive => classes.iter().any(|class| class == search_name),
+            CaseSensitivity::AsciiCaseInsensitive => has_class_fold_slow(classes, search_name),
+        }
     }
     fn has_custom_state(&self, _name: &AtomIdent) -> bool { false }
     fn imported_part(&self, name: &AtomIdent) -> Option<AtomIdent> {
@@ -1228,7 +1523,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     }
     fn is_empty(&self) -> bool {
         let doc = self.doc();
-        let mut child = self.links().and_then(|links| links.first_child);
+        let mut child = self.links().and_then(|links| links.first_child());
         while let Some(id) = child {
             let Some(links) = doc.links(id) else { return true; };
             let content = links.kind == NodeKind::Element
@@ -1238,11 +1533,17 @@ impl<'a> selectors::Element for WaveNode<'a> {
         }
         true
     }
+    #[inline(always)]
     fn is_root(&self) -> bool {
-        self.parent_node().is_some_and(|parent| parent.node_id() == self.doc().root())
+        let doc = self.doc();
+        doc.links(self.id)
+            .and_then(|links| links.parent)
+            .is_some_and(|parent| parent == doc.root())
     }
     fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
-        each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
+        TElement::each_relevant_bloom_hash(self, |hash| {
+            filter.insert_hash(hash & BLOOM_HASH_MASK);
+        });
         true
     }
 }
@@ -1263,20 +1564,20 @@ impl<'doc> TElement for WaveNode<'doc> {
             && &*el.local_name == "template"
         {
             if let Some(contents) = el.template_contents() {
-                let next = doc.links(contents).and_then(|links| links.first_child);
+                let next = doc.links(contents).and_then(|links| links.first_child());
                 return LayoutIterator(TraversalChildren { doc, next, assigned: None });
             }
         }
         if QUERY_LIGHT_TREE.with(|flag| flag.get()) {
-            let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+            let next = doc.links(self.node_id()).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
         if !doc.has_shadow_roots() && doc.slot_assignments.is_empty() {
-            let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+            let next = doc.links(self.node_id()).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
         if let Some(shadow) = el.shadow_root() {
-            let next = doc.links(shadow).and_then(|links| links.first_child);
+            let next = doc.links(shadow).and_then(|links| links.first_child());
             return LayoutIterator(TraversalChildren { doc, next, assigned: None });
         }
         if el.ns.is_html() && &*el.local_name == "slot" {
@@ -1285,7 +1586,7 @@ impl<'doc> TElement for WaveNode<'doc> {
                 return LayoutIterator(TraversalChildren { doc, next: None, assigned });
             }
         }
-        let next = doc.links(self.node_id()).and_then(|links| links.first_child);
+        let next = doc.links(self.node_id()).and_then(|links| links.first_child());
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
     }
     fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
@@ -1299,12 +1600,91 @@ impl<'doc> TElement for WaveNode<'doc> {
         // SAFETY: the box stays until the guard drops, and that outlives the pass which asks.
         unsafe { &*nodes }
     }
-    #[inline] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
-    #[inline] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
-    #[inline] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
+    fn for_each_traversal_child_element<F>(&self, mut f: F)
+    where
+        F: FnMut(Self),
+    {
+        let doc = self.doc();
+        if !QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get())
+            && !QUERY_LIGHT_TREE.with(|flag| flag.get())
+            && !doc.has_shadow_roots()
+            && doc.slot_assignments.is_empty()
+        {
+            let mut cur = doc.links(self.id).and_then(|links| links.first_child());
+            while let Some(cid) = cur {
+                let Some(links) = doc.links(cid) else { break; };
+                if links.kind == NodeKind::Element {
+                    f(self.node(cid));
+                }
+                cur = links.next_sibling;
+            }
+            return;
+        }
+        for child_node in self.traversal_children() {
+            if let Some(child) = child_node.as_element() {
+                f(child);
+            }
+        }
+    }
+    #[inline(always)] fn is_html_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_html()) }
+    #[inline(always)] fn is_mathml_element(&self) -> bool { self.element().is_some_and(|el| el.ns == NamespaceId::MathMl) }
+    #[inline(always)] fn is_svg_element(&self) -> bool { self.element().is_some_and(|el| el.ns.is_svg()) }
     fn inheritance_parent(&self) -> Option<Self> { TNode::traversal_parent(self) }
-    #[inline] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
+    #[inline(always)] fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
         self.element()?.inline_style().map(|arc| arc.borrow_arc())
+    }
+    #[inline] fn fast_sharing_flags(&self, shared: &SharedStyleContext) -> Option<u16> {
+        let doc = self.doc();
+        Some(doc.element(self.id).map_or(0, |el| self.sharing_flags(doc, el, shared)))
+    }
+    #[inline] fn fast_sharing_key_and_flags(
+        &self,
+        parent_ptr: usize,
+        shared: &SharedStyleContext,
+    ) -> Option<(u32, u16)> {
+        let doc = self.doc();
+        let el = doc.element(self.id)?;
+        Some(self.sharing_key_and_flags_from(doc, el, parent_ptr, shared))
+    }
+    #[inline] fn fast_prepare_sharing(
+        &self,
+        parent_ptr: usize,
+        shared: &SharedStyleContext,
+    ) -> FastSharingPrep {
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return FastSharingPrep::Fallback; };
+        if el.may_have_animations() && self.has_animations(shared) {
+            return FastSharingPrep::Unshareable;
+        }
+        let (key, flags) = self.sharing_key_and_flags_from(doc, el, parent_ptr, shared);
+        FastSharingPrep::Shareable(key, flags)
+    }
+    #[inline] fn fast_same_sharing_basics(&self, other: Self, shared: &SharedStyleContext) -> Option<bool> {
+        let doc = self.doc();
+        let (Some(a), Some(b)) = (doc.element(self.id), doc.element(other.id)) else {
+            return None;
+        };
+        if a.local_name != b.local_name
+            || element_namespace(a) != element_namespace(b)
+            || a.state() != b.state()
+        {
+            return Some(false);
+        }
+        let classes_a = a.classes(&doc.attr_pool);
+        let classes_b = b.classes(&doc.attr_pool);
+        if classes_a.len() != classes_b.len() {
+            return Some(false);
+        }
+        if b.may_have_animations() && other.has_animations(shared) {
+            return Some(false);
+        }
+        if classes_a == classes_b {
+            return Some(true);
+        }
+        if classes_a.len() <= 1 || classes_a.len() > REASONABLE_CLASS_LIST_SIZE {
+            return Some(false);
+        }
+        None
     }
     fn animation_rule(&self, context: &SharedStyleContext) -> Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
         if !self.may_have_animations() { return None; }
@@ -1324,11 +1704,11 @@ impl<'doc> TElement for WaveNode<'doc> {
             &self.doc().shared_lock,
         )
     }
-    #[inline] fn state(&self) -> ElementState {
-        self.element().map_or(ElementState::empty(), |el| el.state)
+    #[inline(always)] fn state(&self) -> ElementState {
+        self.element().map_or(ElementState::empty(), |el| el.state())
     }
-    #[inline] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
-    #[inline] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
+    #[inline(always)] fn has_part_attr(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_PART != 0) }
+    #[inline(always)] fn exports_any_part(&self) -> bool { self.element().is_some_and(|el| el.flags & EL_HAS_EXPORTPARTS != 0) }
     #[inline] fn id(&self) -> Option<&Atom> { None }
     #[inline] fn id_str(&self) -> Option<&str> {
         let el = self.element()?;
@@ -1340,8 +1720,31 @@ impl<'doc> TElement for WaveNode<'doc> {
         Some(el.classes(&self.doc().attr_pool))
     }
     fn each_class<F>(&self, mut callback: F) where F: FnMut(&AtomIdent) {
-        if let Some(el) = self.element() {
-            for class in el.classes(&self.doc().attr_pool) { callback(class); }
+        let doc = self.doc();
+        if let Some(el) = doc.element(self.id) {
+            for class in el.classes(&doc.attr_pool) { callback(class); }
+        }
+    }
+    #[inline]
+    fn each_relevant_bloom_hash<F: FnMut(u32)>(&self, mut f: F) {
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return; };
+        f(el.local_name.get_hash32());
+        f(element_namespace(el).get_hash32());
+        if let Some(id) = el.id_str(&doc.attr_pool, &doc.strings) {
+            f(id_hash32(id));
+        }
+        for class in el.classes(&doc.attr_pool) {
+            f(class.get_hash32());
+        }
+        for attr in el.attrs(&doc.attr_pool) {
+            let name = &attr.local;
+            if *name != local_name!("class")
+                && *name != local_name!("id")
+                && *name != local_name!("style")
+            {
+                f(name.get_hash32());
+            }
         }
     }
     fn each_part<F>(&self, mut callback: F) where F: FnMut(&AtomIdent) {
@@ -1371,8 +1774,9 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     fn each_custom_state<F>(&self, _callback: F) where F: FnMut(&AtomIdent) {}
     fn each_attr_name<F>(&self, mut callback: F) where F: FnMut(&style::LocalName) {
-        if let Some(el) = self.element() {
-            for attr in el.attrs(&self.doc().attr_pool) { callback(style::LocalName::cast(&attr.local)); }
+        let doc = self.doc();
+        if let Some(el) = doc.element(self.id) {
+            for attr in el.attrs(&doc.attr_pool) { callback(style::LocalName::cast(&attr.local)); }
         }
     }
     fn has_dirty_descendants(&self) -> bool {
@@ -1421,15 +1825,21 @@ impl<'doc> TElement for WaveNode<'doc> {
             *el.stylo_data.borrow_mut() = style::data::ElementData::default();
         }
     }
-    #[inline] fn has_data(&self) -> bool { true }
+    #[inline] fn has_data(&self) -> bool {
+        self.element().is_some_and(|el| el.stylo_data.borrow().has_styles())
+    }
     #[inline] fn borrow_data(&self) -> Option<ElementDataRef<'_>> {
         Some(self.element()?.stylo_data.borrow())
     }
     #[inline] fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
-        Some(self.element()?.stylo_data.borrow_mut())
+        let el = self.element()?;
+        if !el.stylo_data.borrow().has_styles() {
+            return None;
+        }
+        Some(el.stylo_data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
-    fn may_have_animations(&self) -> bool {
+    #[inline(always)] fn may_have_animations(&self) -> bool {
         self.element().is_some_and(|el| el.may_have_animations())
     }
     fn set_may_have_animations(&self) {
@@ -1457,15 +1867,18 @@ impl<'doc> TElement for WaveNode<'doc> {
         let key = AnimationSetKey::new(self.opaque(), pseudo_element);
         context.animations.has_active_transitions(&key)
     }
-    #[inline] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
-        self.element().and_then(|el| el.shadow_root()).map(|id| self.node(id))
+    #[inline(always)] fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
+        self.doc()
+            .element(self.id)
+            .and_then(|el| el.shadow_root())
+            .map(|id| self.node(id))
     }
     #[inline] fn containing_shadow(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
         let doc = self.doc();
         if !doc.has_shadow_roots() {
             return None;
         }
-        let mut cur = self.links().and_then(|links| links.parent);
+        let mut cur = doc.links(self.id).and_then(|links| links.parent);
         while let Some(id) = cur {
             let links = doc.links(id)?;
             if links.kind == NodeKind::ShadowRoot { return Some(self.node(id)); }
@@ -1474,8 +1887,8 @@ impl<'doc> TElement for WaveNode<'doc> {
         None
     }
     fn get_attr(&self, attr: &style::LocalName, namespace: &style::Namespace) -> Option<String> {
-        let el = self.element()?;
         let doc = self.doc();
+        let el = doc.element(self.id)?;
         let ns = NamespaceId::from_markup5ever(&namespace.0);
         // On an HTML element attr() looks up the lowercased name, so it must not find an
         // attribute that setAttributeNS stored with capitals.
@@ -1515,26 +1928,21 @@ impl<'doc> TElement for WaveNode<'doc> {
         self.matches_lang(value)
     }
     fn is_html_document_body_element(&self) -> bool {
-        self.local_name() == &local_name!("body")
-            && self.parent_node().and_then(|parent| parent.as_element())
-                .is_some_and(|parent| parent.local_name().as_str() == "html")
+        let doc = self.doc();
+        let id = self.id;
+        let Some(el) = doc.element(id) else { return false; };
+        if el.local_name != local_name!("body") {
+            return false;
+        }
+        doc.links(id)
+            .and_then(|links| links.parent)
+            .and_then(|parent| doc.element(parent))
+            .is_some_and(|parent| parent.local_name == local_name!("html"))
     }
     #[inline] fn may_have_presentational_hints(&self) -> bool {
-        let Some(el) = self.element() else { return false; };
-        if !el.ns.is_html() {
-            return el.ns.is_svg() && el.flags & EL_HAS_PRES_HINTS != 0;
-        }
-        if el.flags & EL_HAS_PRES_HINTS != 0 {
-            return true;
-        }
-        match &*el.local_name {
-            "bdi" => true,
-            "input" => is_telephone_input(self.doc(), self.node_id()),
-            "td" | "th" => {
-                crate::presentational_hints::table_cellpadding_for(self.doc(), self.node_id()).is_some()
-            },
-            _ => false,
-        }
+        let doc = self.doc();
+        let Some(el) = doc.element(self.id) else { return false; };
+        self.may_have_presentational_hints_for(doc, el)
     }
     fn synthesize_presentational_hints_for_legacy_attributes<'a, V>(
         &self,
@@ -1548,17 +1956,15 @@ impl<'doc> TElement for WaveNode<'doc> {
             push_hint_block(self.doc(), &css, hints);
         }
     }
+    #[inline] fn may_have_shadow_context(&self) -> bool {
+        self.doc().has_shadow_roots()
+    }
     #[inline] fn local_name(&self) -> &M5LocalName {
         &self.element().expect("local_name on non-element").local_name
     }
     #[inline] fn namespace(&self) -> &M5Namespace {
         let el = self.element().expect("namespace on non-element");
-        if el.ns == NamespaceId::Custom {
-            if let Some(ns) = el.custom_namespace() {
-                return ns;
-            }
-        }
-        namespace_atom(el.ns)
+        element_namespace(el)
     }
     fn query_container_size(
         &self,
@@ -1900,7 +2306,7 @@ fn handle_snapshots(shared: &SharedStyleContext<'_>) {
 }
 
 fn document_element(doc: &Document) -> Option<NodeId> {
-    let mut cur = doc.links(doc.root()).and_then(|links| links.first_child);
+    let mut cur = doc.links(doc.root()).and_then(|links| links.first_child());
     while let Some(id) = cur {
         let links = doc.links(id)?;
         if links.kind == NodeKind::Element {
@@ -1941,9 +2347,7 @@ pub(crate) fn flush_pending_inline_style(doc: &mut Document, node: NodeId) {
     let Some(css) = css else {
         return;
     };
-    let quirks = doc.quirks_mode();
-    let block = parse_style_attribute(css, &doc.url_extra_data, None, quirks, CssRuleType::Style);
-    let style = ServoArc::new(doc.shared_lock.wrap(block));
+    let (style, _) = cached_style_block(doc, css);
     if let Some(el) = doc.element_mut(node) {
         el.set_inline_style(Some(style));
     }
@@ -2007,7 +2411,7 @@ pub fn query_font_metrics(
 }
 
 #[derive(Debug)]
-struct WaveFontMetricsProvider;
+pub(crate) struct WaveFontMetricsProvider;
 
 impl FontMetricsProvider for WaveFontMetricsProvider {
     fn query_font_metrics(
@@ -2055,55 +2459,6 @@ impl FontMetricsProvider for WaveFontMetricsProvider {
     }
 }
 
-fn install_font_metrics_provider(doc: &mut Document) {
-    if !doc.full_restyle_needed {
-        return;
-    }
-    let viewport = doc.viewport;
-    let media_type = if doc.is_print_media() {
-        MediaType::print()
-    } else {
-        MediaType::screen()
-    };
-    let prefers_color_scheme = if doc.is_dark_color_scheme() {
-        PrefersColorScheme::Dark
-    } else {
-        PrefersColorScheme::Light
-    };
-    let media_data = MediaData {
-        media_type,
-        viewport_size: euclid::Size2D::new(viewport.width, viewport.height),
-        device_size: euclid::Size2D::new(
-            viewport.width * viewport.hidpi_scale,
-            viewport.height * viewport.hidpi_scale,
-        ),
-        device_pixel_ratio: euclid::Scale::new(viewport.hidpi_scale),
-        quirks_mode: doc.quirks_mode,
-        prefers_color_scheme,
-        prefers_contrast: PrefersContrast::NoPreference,
-        prefers_reduced_motion: PrefersReducedMotion::NoPreference,
-        prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
-        primary_pointer_capabilities: PointerCapabilities::FINE | PointerCapabilities::HOVER,
-        all_pointer_capabilities: PointerCapabilities::FINE | PointerCapabilities::HOVER,
-    };
-    let initial = style::properties::ComputedValues::initial_values_with_font_override(
-        style::properties::style_structs::Font::initial_values(),
-    );
-    let device = Device::new(
-        initial,
-        Box::new(WaveFontMetricsProvider),
-        Box::from("Submit"),
-        (0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9),
-        media_data,
-    );
-    let guard = doc.shared_lock.read();
-    let guards = StylesheetGuards::same(&guard);
-    let origins = doc.stylist.set_device(device, &guards);
-    if !origins.is_empty() {
-        doc.stylist.force_stylesheet_origins_dirty(origins);
-    }
-}
-
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
     resolve_styles_at(doc, 0.0);
@@ -2114,10 +2469,9 @@ pub fn resolve_styles(doc: &mut Document) {
 pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     crate::init_style_prefs();
     init_extra_style_prefs();
-    install_font_metrics_provider(doc);
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
-    HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
+    let _hint_cache_guard = HintCacheGuard::enter();
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
     REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
     LAST_INDEXES.with_borrow_mut(Vec::clear);
@@ -2260,8 +2614,11 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         let guards = StylesheetGuards::same(&guard);
         let root = handle(root_id);
         if full_restyle {
-            if let Some(mut data) = root.mutate_data() {
-                data.hint.insert(RestyleHint::restyle_subtree());
+            if let Some(el) = doc_ref.element(root_id) {
+                el.stylo_data
+                    .borrow_mut()
+                    .hint
+                    .insert(RestyleHint::restyle_subtree());
             }
         }
         let shared = SharedStyleContext {
@@ -3090,7 +3447,7 @@ mod tests {
     use super::{computed_style, matches_selector, query_selector, query_selector_all, resolve_styles};
     use crate::element::{NamespaceId, ShadowRootMode};
     use crate::{Damage, Document, NodeId, NodeKind, Viewport};
-    use markup5ever::LocalName;
+    use markup5ever::{local_name, LocalName};
     use servo_arc::Arc as ServoArc;
     use style::color::AbsoluteColor;
     use style::properties::PropertyDeclarationBlock;
@@ -3199,7 +3556,7 @@ mod tests {
         );
         assert_eq!(id_query(&doc, "outer", false), Some(outer));
         let second = id_query(&doc, "dup", true).expect("second");
-        assert!(doc.is_html_tag(second, "div"));
+        assert!(doc.is_html_tag(second, &local_name!("div")));
         doc.append_child(outer, detached);
         assert_eq!(id_query(&doc, "detached", true), Some(detached));
         doc.detach_node(outer);
@@ -3979,9 +4336,9 @@ mod tests {
         );
         assert_eq!(
             matches_selector(&doc, grad, "[viewbox=\"0 0 10 10\"]"),
-            Ok(false)
+            Ok(true)
         );
-        assert_eq!(matches_selector(&doc, grad, "[VIEWBOX]"), Ok(false));
+        assert_eq!(matches_selector(&doc, grad, "[VIEWBOX]"), Ok(true));
 
         let mut xml = Document::new();
         xml.set_xml(true);
@@ -4323,7 +4680,7 @@ mod tests {
         assert!(doc
             .element(div)
             .expect("div")
-            .state
+            .state()
             .contains(ElementState::CHECKED));
         assert_eq!(matches_selector(&doc, div, ":checked"), Ok(true));
 
@@ -5119,7 +5476,7 @@ mod tests {
         doc.resolve_styles();
         let bdi = by_selector(&doc, "bdi");
         assert_direction(&doc, bdi, false, "before");
-        let text = doc.links(bdi).expect("bdi").first_child.expect("text");
+        let text = doc.links(bdi).expect("bdi").first_child().expect("text");
         assert!(doc.set_text(text, "שלום"));
         doc.resolve_styles();
         assert_direction(&doc, bdi, true, "after");
@@ -5208,7 +5565,11 @@ mod tests {
         doc.resolve_styles();
 
         let paragraph = by_selector(&doc, "p");
-        let text = doc.links(paragraph).expect("p").first_child.expect("text");
+        let text = doc
+            .links(paragraph)
+            .expect("p")
+            .first_child()
+            .expect("text");
         assert!(doc.set_text(text, "שלום"));
         let edited = doc.collect_style_dirty_elements();
         assert!(edited.contains(&paragraph));

@@ -13,11 +13,71 @@ use crate::FragmentId;
 /// The unit layout is stored in, so edges that should meet are exactly equal.
 pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
 
+/// Words per growth block of the id bitset.
+const BLOCK_WORDS: usize = 8;
+
+/// A bit per fragment id, sized to the ids given out so far.
+#[derive(Debug, Default)]
+struct IdBits {
+    words: Vec<u64>,
+}
+
+impl IdBits {
+    fn ensure(&mut self, slots: usize) {
+        let needed = slots.div_ceil(64);
+        if self.words.len() < needed {
+            let target = needed.div_ceil(BLOCK_WORDS) * BLOCK_WORDS;
+            self.words.reserve_exact(target - self.words.len());
+            self.words.resize(target, 0);
+        }
+    }
+
+    fn contains(&self, index: u32) -> bool {
+        let word = index as usize / 64;
+        self.words
+            .get(word)
+            .is_some_and(|bits| bits & (1u64 << (index % 64)) != 0)
+    }
+
+    fn set(&mut self, index: u32) {
+        let word = index as usize / 64;
+        if self.words.len() <= word {
+            self.ensure((word + 1) * 64);
+        }
+        self.words[word] |= 1u64 << (index % 64);
+    }
+
+    fn clear_bit(&mut self, index: u32) {
+        let word = index as usize / 64;
+        if let Some(bits) = self.words.get_mut(word) {
+            *bits &= !(1u64 << (index % 64));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.words.clear();
+    }
+}
+
+fn same_bits(a: PhysicalRect, b: PhysicalRect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.width.to_bits() == b.width.to_bits()
+        && a.height.to_bits() == b.height.to_bits()
+}
+
 /// Saved pre-rounding state so incremental cache reuse sees unrounded geometry. The fragment
 /// index is the slot, because every flex item and inline image looks up its own rect.
 #[derive(Debug, Default)]
 pub(crate) struct RoundBackup {
-    rects: Vec<Option<PhysicalRect>>,
+    /// Ids that were rounded in the last pass. A freed id has no bit, so it gives `None`.
+    present: IdBits,
+    /// One more than the slot in `rects` for ids whose unrounded rect differs, or zero.
+    slots: Vec<u32>,
+    /// Unrounded rects of the differing ids, packed in slot order.
+    rects: Vec<PhysicalRect>,
+    /// Ids owning each slot of `rects`.
+    ids: Vec<FragmentId>,
     cells: Vec<Option<CellBackup>>,
 }
 
@@ -43,9 +103,46 @@ fn saved<T: Copy>(slots: &[Option<T>]) -> impl Iterator<Item = (FragmentId, T)> 
 }
 
 impl RoundBackup {
+    /// Size the id tables to the fragments given out so far, without doubling.
+    pub(crate) fn prepare(&mut self, slots: usize) {
+        self.present.ensure(slots);
+        if self.slots.len() < slots {
+            self.slots.reserve_exact(slots - self.slots.len());
+            self.slots.resize(slots, 0);
+        }
+    }
+
+    fn grow_slots(&mut self, len: usize) {
+        if self.slots.len() < len {
+            let target = len.max(self.slots.len() + self.slots.len() / 8 + 16);
+            self.slots.reserve_exact(target - self.slots.len());
+            self.slots.resize(target, 0);
+        }
+    }
+
+    /// Give back room when there is much of it. Each list moves for that, and grows by an eighth.
+    fn trim(&mut self) {
+        if self.rects.capacity() - self.rects.len() > self.rects.len() / 4 {
+            self.rects.shrink_to_fit();
+            self.ids.shrink_to_fit();
+        }
+    }
+
+    fn remove_slot(&mut self, at: usize) {
+        let Some(last_id) = self.ids.pop() else {
+            return;
+        };
+        let last_rect = self.rects.pop().expect("slot rect");
+        if at < self.rects.len() {
+            self.rects[at] = last_rect;
+            self.ids[at] = last_id;
+            self.slots[last_id.index() as usize] = at as u32 + 1;
+        }
+    }
+
     /// Restore the previous pass's unrounded fragment geometry.
     pub(crate) fn restore(&mut self, tree: &mut FragmentTree) {
-        for (id, rect) in saved(&self.rects) {
+        for (&id, &rect) in self.ids.iter().zip(&self.rects) {
             #[cfg(test)]
             crate::fragment_visits::visit();
             if let Some(fragment) = tree.get_mut(id) {
@@ -64,6 +161,12 @@ impl RoundBackup {
 
     /// Drop any saved state without applying it.
     pub(crate) fn clear(&mut self) {
+        self.present.clear();
+        for id in self.ids.drain(..) {
+            if let Some(slot) = self.slots.get_mut(id.index() as usize) {
+                *slot = 0;
+            }
+        }
         self.rects.clear();
         self.cells.clear();
     }
@@ -87,19 +190,68 @@ impl RoundBackup {
     /// the next pass would give it this one.
     pub(crate) fn forget(&mut self, id: FragmentId) {
         let index = id.index() as usize;
-        if let Some(rect) = self.rects.get_mut(index) {
-            *rect = None;
+        self.present.clear_bit(id.index());
+        if let Some(slot) = self.slots.get_mut(index) {
+            if *slot != 0 {
+                let at = (*slot - 1) as usize;
+                *slot = 0;
+                self.remove_slot(at);
+            }
         }
         if let Some(cell) = self.cells.get_mut(index) {
             *cell = None;
         }
     }
 
-    /// Unrounded border rect recorded for `id`, when present.
-    pub(crate) fn unrounded_rect(&self, id: FragmentId) -> Option<PhysicalRect> {
+    /// Record the unrounded rect of `id`, comparing with what rounding left in the tree. A rect
+    /// that is the same in both directions takes no space.
+    pub(crate) fn save_rect(&mut self, tree: &FragmentTree, id: FragmentId, rect: PhysicalRect) {
+        let index = id.index();
+        let Some(rounded) = tree.get(id).map(|fragment| fragment.border_rect) else {
+            self.forget(id);
+            return;
+        };
+        self.present.set(index);
+        let slot = self.slots.get(index as usize).copied().unwrap_or(0);
+        if !same_bits(rounded, rect) {
+            if slot != 0 {
+                self.rects[(slot - 1) as usize] = rect;
+            } else {
+                self.grow_slots(index as usize + 1);
+                self.slots[index as usize] = self.rects.len() as u32 + 1;
+                if self.rects.len() == self.rects.capacity() {
+                    let extra = (self.rects.len() / 8).max(16);
+                    self.rects.reserve_exact(extra);
+                    self.ids.reserve_exact(extra);
+                }
+                self.rects.push(rect);
+                self.ids.push(id);
+            }
+        } else if slot != 0 {
+            self.slots[index as usize] = 0;
+            self.remove_slot((slot - 1) as usize);
+        }
+    }
+
+    /// Unrounded border rect recorded for `id`, when present. A fragment whose rect did not
+    /// change keeps the one in the tree.
+    pub(crate) fn unrounded_rect(
+        &self,
+        tree: &FragmentTree,
+        id: FragmentId,
+    ) -> Option<PhysicalRect> {
         #[cfg(test)]
         crate::lookup_steps::record();
-        self.rects.get(id.index() as usize).copied().flatten()
+        let index = id.index();
+        if !self.present.contains(index) {
+            return None;
+        }
+        let slot = self.slots.get(index as usize).copied().unwrap_or(0);
+        if slot != 0 {
+            Some(self.rects[(slot - 1) as usize])
+        } else {
+            Some(tree.get(id)?.border_rect)
+        }
     }
 
     /// Unrounded border and padding edges recorded for `id`.
@@ -299,7 +451,6 @@ fn round_fragment(
         width: (rounded_far.0 - rounded_pos.0).max(0.0),
         height: (rounded_far.1 - rounded_pos.1).max(0.0),
     };
-    save(&mut backup.rects, id, rect);
     if use_cell_grid {
         let border = fragment.border(tree);
         let padding = fragment.padding(tree);
@@ -315,6 +466,7 @@ fn round_fragment(
     if let Some(target) = tree.get_mut(id) {
         target.border_rect = new_rect;
     }
+    backup.save_rect(tree, id, rect);
     Some((pos.0, pos.1, rounded_pos.0, rounded_pos.1))
 }
 
@@ -344,6 +496,7 @@ pub(crate) fn round_tree(
     let Some(root) = tree.root() else {
         return;
     };
+    backup.prepare(tree.slot_count());
     let use_cell_grid = grid.0 > 1.0 || grid.1 > 1.0;
     let mut stack = vec![(root, (0.0f32, 0.0f32, 0.0f32, 0.0f32), None)];
     while let Some((id, parent, rect_override)) = stack.pop() {
@@ -361,6 +514,7 @@ pub(crate) fn round_tree(
         };
         push_children(tree, id, (pos_x, pos_y, rounded_x, rounded_y), &mut stack);
     }
+    backup.trim();
 }
 
 /// Snap one fragment, and return the origins for what is in it. That stays as it is unless the
@@ -400,9 +554,10 @@ pub(crate) fn round_moved(
         let Some(origins) = round_box(tree, boxes, backup, id, rect, parent) else {
             continue;
         };
-        let children = tree.children(id).filter_map(|child| {
-            let own = tree.get(child)?.border_rect;
-            let rect = backup.unrounded_rect(child).unwrap_or(own);
+        let view: &FragmentTree = tree;
+        let children = view.children(id).filter_map(|child| {
+            let own = view.get(child)?.border_rect;
+            let rect = backup.unrounded_rect(view, child).unwrap_or(own);
             Some((child, rect, origins))
         });
         stack.extend(children);

@@ -61,6 +61,7 @@ import {
   scanDocument,
   type DomHandle,
 } from "../wasm.ts";
+import { EarlyDocumentScan } from "../eval/early-document-scan.ts";
 import { prefetchExternalScripts } from "../eval/prefetch-scripts.ts";
 import {
   applyImportMapGate,
@@ -101,10 +102,16 @@ import { nextRouteChunkUrls } from "../eval/next-route-chunks.ts";
 import { maySpeculate, prefetchBestEffort } from "../eval/speculative-prefetch.ts";
 import { scriptGateIsNoop } from "@kitesurf/script-gate";
 import {
+  LinkPrefetchCollector,
+  LinkTagScanner,
+  createEarlyStylesheetPrefetch,
+  cspMayRestrictStyles,
   scanLinkPrefetches,
   startStylesheetPrefetch,
+  type EarlyStylesheetPrefetch,
   type PrefetchedStylesheets,
 } from "../eval/prefetch-stylesheets.ts";
+import { getTracker } from "./network-events-registry.ts";
 import {
   scanForWasmUrls,
   scanForInlineWasm,
@@ -189,6 +196,7 @@ import {
   cappedErrorText,
   readCappedBytes,
   readCappedText,
+  type CappedBody,
 } from "../read-capped.ts";
 import {
   clearToolsForNavigate,
@@ -1817,6 +1825,17 @@ async function navigatePage(
   if (traversal) emitHistoryNavigationStarted(ctx, target, url, req.sessionId);
   emitFrameStartedLoading(ctx, target, mainFrame(target), req.sessionId);
 
+  let earlyStylesheetPrefetch: EarlyStylesheetPrefetch | null = null;
+  let earlyHoldKey: string | null = null;
+  const abortEarlyPrefetch = (): void => {
+    earlyStylesheetPrefetch?.cancel();
+    earlyStylesheetPrefetch = null;
+    if (earlyHoldKey !== null) {
+      getTracker(ctx.connectionId)?.discardHeld(earlyHoldKey);
+      earlyHoldKey = null;
+    }
+  };
+
   try {
     const reqHeaders: Record<string, string> = {
       "user-agent":
@@ -2047,17 +2066,81 @@ async function navigatePage(
     let pageUtf8: Uint8Array | undefined;
     let networkBody: { body: string; length: number } | null = null;
     if (docKind === "html") {
-      const read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
-        readCappedBytes(resp, MAX_DOCUMENT_BYTES, ctx.connectionId),
-      );
+      const headerCsp = target.docCsp ? [target.docCsp] : [];
+      if (!cspMayRestrictStyles(headerCsp)) {
+        earlyHoldKey = `early-stylesheet-${target.loaderId}`;
+        getTracker(ctx.connectionId)?.beginHold(earlyHoldKey);
+        earlyStylesheetPrefetch = createEarlyStylesheetPrefetch({
+          pageUrl: finalUrl,
+          pageOrigin: pageScriptOriginOf(finalUrl),
+          connectionId: ctx.connectionId,
+          mainFrameId: target.frameId,
+          mainLoaderId: target.loaderId,
+          extraHeaders: effectiveExtraHeaders(target),
+          cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+          referrerPolicy: target.docReferrerPolicy ?? undefined,
+          cspHeaders: headerCsp,
+          sandboxOutbound: ctx.browser.sandboxOutbound,
+          networkHoldKey: earlyHoldKey,
+        });
+      }
+      let earlyLinkScanner: LinkTagScanner | null = null;
+      let earlyTextDecoder: TextDecoder | null = null;
+      const earlyScanner = (): LinkTagScanner => {
+        if (earlyLinkScanner) return earlyLinkScanner;
+        const collector = new LinkPrefetchCollector(finalUrl, (link) => {
+          earlyStylesheetPrefetch?.addLinks([link]);
+        });
+        const scanner: LinkTagScanner = new LinkTagScanner(
+          (attrs) => collector.visit(attrs),
+          () => {
+            scanner.stop();
+            return false;
+          },
+        );
+        earlyLinkScanner = scanner;
+        return scanner;
+      };
+      const earlyScan = new EarlyDocumentScan(ct, (chunk) => {
+        if (!earlyStylesheetPrefetch || earlyLinkScanner?.isStopped) return;
+        earlyTextDecoder ??= new TextDecoder("utf-8");
+        const text = earlyTextDecoder.decode(chunk, { stream: true });
+        if (text.length > 0) earlyScanner().push(text);
+      });
+      let read: CappedBody;
+      try {
+        read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
+          readCappedBytes(
+            resp,
+            MAX_DOCUMENT_BYTES,
+            ctx.connectionId,
+            undefined,
+            undefined,
+            (chunk) => earlyScan.push(chunk),
+          ),
+        );
+      } catch (err) {
+        earlyScan.cancel();
+        abortEarlyPrefetch();
+        throw err;
+      }
       if (!read.ok) {
+        earlyScan.cancel();
+        abortEarlyPrefetch();
         const errorText = cappedErrorText(read.failure);
         ctx.browser.networkEvents.failRequest(requestId, errorText);
         clearPendingNavAbort(target, navAbort);
         return navigateReply(target.frameId, loaderId, errorText);
       }
       const buf = read.bytes;
-      const decoded = decodeHtmlBytes(buf, ct);
+      let decoded: ReturnType<typeof decodeHtmlBytes>;
+      try {
+        decoded = decodeHtmlBytes(buf, ct);
+      } catch (err) {
+        earlyScan.cancel();
+        abortEarlyPrefetch();
+        throw err;
+      }
       let html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
@@ -2079,12 +2162,32 @@ async function navigatePage(
         decoded.charset === "utf-8" && !xhtmlPrologAdded && decoded.utf8Bytes !== undefined
           ? decoded.utf8Bytes
           : html;
-      target.docScan = traceSpan(
-        ctx.env.HOST_TRACER,
-        "navigate.scan_document",
-        () => scanDocument(scanInput),
-        { bytes: html.length },
-      );
+      let earlyDocScan: DocScan | null = null;
+      if (
+        earlyScan.isScanning &&
+        decoded.charset === "utf-8" &&
+        decoded.utf8Bytes === buf &&
+        !xhtmlPrologAdded
+      ) {
+        try {
+          earlyDocScan = traceSpan(
+            ctx.env.HOST_TRACER,
+            "navigate.scan_document",
+            () => earlyScan.finish(),
+            { bytes: html.length },
+          );
+        } catch (err) {
+          earlyScan.cancel();
+          throw err;
+        }
+      } else {
+        earlyScan.cancel();
+      }
+      target.docScan =
+        earlyDocScan ??
+        traceSpan(ctx.env.HOST_TRACER, "navigate.scan_document", () => scanDocument(scanInput), {
+          bytes: html.length,
+        });
       target.title = target.docScan.title;
       pageHtml = html;
       if (
@@ -2141,7 +2244,10 @@ async function navigatePage(
     ctx.browser.networkEvents.drain();
     // The tab can close as the last bytes arrive, too late for its abort to fail the read. The
     // frames found from here on would each start an isolate.
-    if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+    if (!isOpen(ctx, target)) {
+      abortEarlyPrefetch();
+      return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
+    }
 
     {
       const mf = mainFrame(target);
@@ -2149,6 +2255,10 @@ async function navigatePage(
       mf.securityOrigin = originOf(finalUrl);
     }
     emitFrameNavigated(ctx, target, mainFrame(target), req.sessionId);
+    if (earlyHoldKey !== null) {
+      getTracker(ctx.connectionId)?.releaseHeld(earlyHoldKey);
+      earlyHoldKey = null;
+    }
 
     // One admission owner for every child frame and child DOM this navigation retains,
     // shared by discovery and every load branch.
@@ -2187,7 +2297,16 @@ async function navigatePage(
       cdpMutations,
       exceptions,
       sameDocumentNavigations,
-    } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate, pageUtf8);
+    } = await pushNavigateToPageScript(
+      ctx,
+      target,
+      pageHtml,
+      finalUrl,
+      armedIframeGate,
+      pageUtf8,
+      earlyStylesheetPrefetch,
+    );
+    earlyStylesheetPrefetch = null;
     if (!isOpen(ctx, target)) return navigateReply(target.frameId, loaderId, "net::ERR_ABORTED");
     replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
@@ -2207,6 +2326,7 @@ async function navigatePage(
     if (target.historyNavigation) await restoreHistoryScroll(target);
     return navigateReply(target.frameId, loaderId);
   } catch (err) {
+    abortEarlyPrefetch();
     const errorText = err instanceof Error ? err.message : String(err);
     return navigateReply(target.frameId, loaderId, errorText);
   }
@@ -2275,8 +2395,12 @@ async function pushNavigateToPageScript(
   url: string,
   owesIframeInstalls = false,
   htmlUtf8?: Uint8Array,
+  earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
-  if (target.type !== "page") return { console: [] };
+  if (target.type !== "page") {
+    earlyStylesheetPrefetch?.cancel();
+    return { console: [] };
+  }
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   target.blankReady = gate;
@@ -2288,6 +2412,7 @@ async function pushNavigateToPageScript(
       url,
       owesIframeInstalls,
       htmlUtf8,
+      earlyStylesheetPrefetch,
     );
   } finally {
     if (target.blankReady === gate) target.blankReady = null;
@@ -2329,6 +2454,7 @@ async function pushNavigateToPageScriptInner(
   url: string,
   owesIframeInstalls = false,
   htmlUtf8?: Uint8Array,
+  earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
   const docScan = target.docScan ?? scanDocument(html);
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
@@ -2397,7 +2523,10 @@ async function pushNavigateToPageScriptInner(
 
   // The tab can close while the old document unloads. The checks below would miss it: they
   // compare the generation, which the next line makes this navigation's own.
-  if (!isOpen(ctx, target)) return { console: consoleAcc };
+  if (!isOpen(ctx, target)) {
+    earlyStylesheetPrefetch?.cancel();
+    return { console: consoleAcc };
+  }
   // Invalidate late-result checks before clearing per-document state.
   target.navigateGeneration += 1;
   const generation = target.navigateGeneration;
@@ -2426,19 +2555,32 @@ async function pushNavigateToPageScriptInner(
   let prefetchedResourceTimings: NonNullable<NavigateOptions["resourceTimings"]> = [];
   scriptPrep: try {
     const linkPrefetches = scanLinkPrefetches(html, scriptBaseUrl);
-    stylesheetPrefetch = startStylesheetPrefetch({
-      scannedLinks: linkPrefetches.stylesheets,
-      pageUrl: url,
-      pageOrigin: pageScriptOriginOf(url),
-      connectionId: ctx.connectionId,
-      mainFrameId: target.frameId,
-      mainLoaderId: target.loaderId,
-      extraHeaders: effectiveExtraHeaders(target),
-      cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
-      referrerPolicy: target.docReferrerPolicy ?? undefined,
-      cspHeaders: [...(target.docCsp ? [target.docCsp] : []), ...(docScan.metaCsp ?? [])],
-      sandboxOutbound: ctx.browser.sandboxOutbound,
-    });
+    const stylesheetCspHeaders = [
+      ...(target.docCsp ? [target.docCsp] : []),
+      ...(docScan.metaCsp ?? []),
+    ];
+    if (earlyStylesheetPrefetch) {
+      stylesheetPrefetch = earlyStylesheetPrefetch.finalize(
+        linkPrefetches.stylesheets,
+        stylesheetCspHeaders,
+      )
+        ? earlyStylesheetPrefetch
+        : null;
+    } else {
+      stylesheetPrefetch = startStylesheetPrefetch({
+        scannedLinks: linkPrefetches.stylesheets,
+        pageUrl: url,
+        pageOrigin: pageScriptOriginOf(url),
+        connectionId: ctx.connectionId,
+        mainFrameId: target.frameId,
+        mainLoaderId: target.loaderId,
+        extraHeaders: effectiveExtraHeaders(target),
+        cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+        referrerPolicy: target.docReferrerPolicy ?? undefined,
+        cspHeaders: stylesheetCspHeaders,
+        sandboxOutbound: ctx.browser.sandboxOutbound,
+      });
+    }
     const preNav: ParentScriptDescriptor[] = [];
     if (ctx.browser.preNavScripts.size > 0 || target.preNavScripts.size > 0) {
       for (const source of [
@@ -2815,6 +2957,9 @@ async function pushNavigateToPageScriptInner(
     );
     scriptDescriptors = [];
     scriptBundle = null;
+    if (earlyStylesheetPrefetch && stylesheetPrefetch !== earlyStylesheetPrefetch) {
+      earlyStylesheetPrefetch.cancel();
+    }
   }
 
   try {

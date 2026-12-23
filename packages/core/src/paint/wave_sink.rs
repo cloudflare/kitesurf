@@ -195,6 +195,11 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         Some((metrics.ascent, metrics.descent))
     }
 
+    fn font_ink_bounds(&self, font_id: u32, font_size_px: f32) -> Option<[f32; 4]> {
+        let id = FontId::from_index(font_id)?;
+        face_ink_bounds(self.doc, id, font_size_px)
+    }
+
     fn generating_pseudo(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().generating_pseudo(box_id)
     }
@@ -202,6 +207,27 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
     fn pseudo_box(&self, box_id: BoxId) -> Option<PseudoSource> {
         self.doc.layout.boxes().pseudo_box(box_id)
     }
+}
+
+/// The face's own glyph box at `font_size_px` and one em around it, relative to a glyph origin
+/// with y up. Bold and variable outlines pass the box, and a bitmap font can leave it empty.
+fn face_ink_bounds(doc: &WaveDoc, font_id: FontId, font_size_px: f32) -> Option<[f32; 4]> {
+    use skrifa::raw::{FontRef, TableProvider};
+    let (blob, face_index) = doc.text.fonts.font_blob(font_id)?;
+    let font = FontRef::from_index(blob.data(), face_index).ok()?;
+    let head = font.head().ok()?;
+    let upem = f32::from(head.units_per_em());
+    if upem <= 0.0 || !font_size_px.is_finite() {
+        return None;
+    }
+    let scale = font_size_px / upem;
+    let em = font_size_px.abs();
+    Some([
+        f32::from(head.x_min()) * scale - em,
+        f32::from(head.y_min()) * scale - em,
+        f32::from(head.x_max()) * scale + em,
+        f32::from(head.y_max()) * scale + em,
+    ])
 }
 
 fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) -> Option<FontId> {
@@ -336,6 +362,7 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// How deep in the scene each open layer with a filter is. These can move what is drawn into
     /// the frame.
     filter_depths: Vec<u32>,
+    font_bounds: FxHashMap<(u32, u32), Option<[f32; 4]>>,
 }
 
 impl<'a> WaveRecordingSink<'a> {
@@ -360,6 +387,7 @@ impl<'a> WaveRecordingSink<'a> {
             images_by_hash: FxHashMap::default(),
             frame: None,
             filter_depths: Vec::new(),
+            font_bounds: FxHashMap::default(),
         }
     }
 
@@ -1196,6 +1224,45 @@ impl<'a> WaveRecordingSink<'a> {
         self.paint_gradient_rect(rect, gradient, None);
     }
 
+    /// The ink bounds of a run in its own coordinates, or `None` when the face bounds are unknown.
+    fn glyph_run_ink_bounds(
+        &mut self,
+        run: &PaintGlyphRun<'_>,
+        font_id: FontId,
+        style: GlyphRunStyle,
+    ) -> Option<Rect> {
+        let key = (run.font_id, run.font_size_px.to_bits());
+        let bounds = *self
+            .font_bounds
+            .entry(key)
+            .or_insert_with(|| face_ink_bounds(self.doc, font_id, run.font_size_px));
+        let [fx0, fy0, fx1, fy1] = bounds?;
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for g in run.glyphs {
+            let x = f64::from(g.x);
+            let y = f64::from(g.y);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        if !min_x.is_finite() {
+            return None;
+        }
+        let lean = if style.synthetic_oblique {
+            SYNTHETIC_OBLIQUE_SKEW * f64::from(fy1.max(-fy0).max(0.0))
+        } else {
+            0.0
+        };
+        Some(Rect::new(
+            min_x + f64::from(fx0) - lean,
+            min_y - f64::from(fy1),
+            max_x + f64::from(fx1) + lean,
+            max_y - f64::from(fy0),
+        ))
+    }
+
     fn draw_glyph_run_inner(&mut self, run: PaintGlyphRun<'_>) {
         if run.glyphs.is_empty() {
             return;
@@ -1208,7 +1275,6 @@ impl<'a> WaveRecordingSink<'a> {
         let Some((blob, face_index)) = doc.text.fonts.font_blob(font_id) else {
             return;
         };
-        let font = FontData::new(blob.clone(), face_index);
         let transform = self.current_transform();
         let style = self.glyph_run_style.unwrap_or_default();
         let weight = if style.weight.is_finite() && style.weight > 0.0 {
@@ -1217,6 +1283,12 @@ impl<'a> WaveRecordingSink<'a> {
             400.0
         };
         let normalized = doc.text.fonts.normalized_coords(font_id, weight, None);
+        if let Some(bounds) = self.glyph_run_ink_bounds(&run, font_id, style) {
+            if self.is_outside(bounds, transform) {
+                return;
+            }
+        }
+        let font = FontData::new(blob.clone(), face_index);
         let glyph_transform = style
             .synthetic_oblique
             .then(|| Affine::skew(SYNTHETIC_OBLIQUE_SKEW, 0.0));
@@ -1446,6 +1518,23 @@ impl PaintSink for WaveRecordingSink<'_> {
 
     fn draw_glyph_run(&mut self, run: PaintGlyphRun<'_>) {
         self.draw_glyph_run_inner(run);
+    }
+
+    fn bounds_outside(&self, bounds: PhysicalRect) -> bool {
+        let finite = bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite();
+        if !finite {
+            return false;
+        }
+        let rect = Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        );
+        self.is_outside(rect, self.current_transform())
     }
 
     fn set_gradient_space(&mut self, space: GradientSpace) {

@@ -163,7 +163,7 @@ fn a_match_that_arrives_or_leaves_with_its_parent_moves_the_target() {
 }
 
 #[test]
-fn attribute_selectors_keep_svg_case_but_lower_html_case() {
+fn attribute_selectors_fold_the_case_of_svg_names() {
     let dom = DomHandle::new(
         r#"<!DOCTYPE html><html><body><div id="html" viewBox="1"></div><svg id="svg" viewBox="2"></svg></body></html>"#,
         PAGE,
@@ -184,12 +184,12 @@ fn attribute_selectors_keep_svg_case_but_lower_html_case() {
     assert!(matches(&dom, html, "[viewBox]"));
     assert!(matches(&dom, svg, "[viewBox]"));
 
-    // Lowercase only matches the HTML element: the SVG attribute keeps its case.
+    let both: Vec<i32> = both.iter().map(|&id| i32::try_from(id).unwrap()).collect();
     assert_eq!(
         dom.query_selector_all("[viewbox]").expect("query parses"),
-        vec![i32::try_from(html).unwrap()]
+        both
     );
-    assert!(!matches(&dom, svg, "[viewbox]"));
+    assert!(matches(&dom, svg, "[viewbox]"));
 }
 
 #[test]

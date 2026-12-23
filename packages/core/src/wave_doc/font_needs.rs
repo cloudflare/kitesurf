@@ -109,7 +109,7 @@ fn sheets_of(dom: &Document) -> (u32, u32) {
 }
 
 fn children(dom: &Document, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    let first = dom.links(node).and_then(|links| links.first_child);
+    let first = dom.links(node).and_then(|links| links.first_child());
     std::iter::successors(first, move |&id| dom.links(id)?.next_sibling)
 }
 

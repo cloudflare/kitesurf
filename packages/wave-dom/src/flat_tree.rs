@@ -84,7 +84,7 @@ fn clear_assignments(
         }
         previous.push(assigned);
     }
-    let mut child = doc.links(host).and_then(|links| links.first_child);
+    let mut child = doc.links(host).and_then(|links| links.first_child());
     while let Some(id) = child {
         child = doc.links(id).and_then(|links| links.next_sibling);
         doc.assigned_slot.remove(&id);
@@ -94,7 +94,7 @@ fn clear_assignments(
 
 fn assign_host_children(doc: &mut Document, host: NodeId, slots: &FxHashMap<String, NodeId>) {
     let slot_attr = local_name!("slot");
-    let mut child = doc.links(host).and_then(|links| links.first_child);
+    let mut child = doc.links(host).and_then(|links| links.first_child());
     while let Some(id) = child {
         child = doc.links(id).and_then(|links| links.next_sibling);
         let Some(slot) = matching_slot(doc, id, &slot_attr, slots) else {
@@ -123,7 +123,7 @@ fn matching_slot(
 }
 
 fn mark_slots_clean(doc: &mut Document, shadow_root: NodeId) {
-    let Some(payload_idx) = doc.links(shadow_root).map(|links| links.payload_idx) else {
+    let Some(payload_idx) = doc.links(shadow_root).map(|links| links.payload_idx()) else {
         return;
     };
     if let Some(data) = doc.shadows.get_mut(payload_idx) {
@@ -162,7 +162,7 @@ pub fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
 #[inline]
 pub fn for_each_flat_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeId)) {
     if !doc.has_shadow_roots() {
-        let mut child = doc.links(node).and_then(|links| links.first_child);
+        let mut child = doc.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = doc.links(id).and_then(|links| links.next_sibling);
             f(id);
@@ -186,7 +186,7 @@ pub fn for_each_flat_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeI
 
 #[inline]
 fn for_each_light_child(doc: &Document, node: NodeId, mut f: impl FnMut(NodeId)) {
-    let mut child = doc.links(node).and_then(|links| links.first_child);
+    let mut child = doc.links(node).and_then(|links| links.first_child());
     while let Some(id) = child {
         child = doc.links(id).and_then(|links| links.next_sibling);
         f(id);
@@ -227,7 +227,7 @@ pub struct LightChildren<'a> {
 pub fn light_children(doc: &Document, node: NodeId) -> LightChildren<'_> {
     LightChildren {
         doc,
-        front: doc.links(node).and_then(|links| links.first_child),
+        front: doc.links(node).and_then(|links| links.first_child()),
         back: doc.last_child(node),
     }
 }
@@ -286,15 +286,15 @@ pub fn text_content(doc: &Document, node: NodeId) -> String {
         _ => {}
     }
     let mut out = String::new();
-    let mut current = links.first_child;
+    let mut current = links.first_child();
     while let Some(id) = current {
         let Some(links) = doc.links(id) else {
             break;
         };
         match links.kind {
             NodeKind::Text => out.push_str(doc.text(id).unwrap_or_default()),
-            kind if is_text_container(kind) && links.first_child.is_some() => {
-                current = links.first_child;
+            kind if is_text_container(kind) && links.first_child().is_some() => {
+                current = links.first_child();
                 continue;
             }
             _ => {}
@@ -548,7 +548,7 @@ fn write_element_open(
     let children_parent = serialization_children_parent(doc, node);
     let has_children = doc
         .links(children_parent)
-        .and_then(|links| links.first_child)
+        .and_then(|links| links.first_child())
         .is_some();
     if xml {
         if !has_children {
@@ -1119,7 +1119,7 @@ mod tests {
         );
         assert_eq!(
             doc.links(doc.root())
-                .and_then(|l| l.first_child)
+                .and_then(|l| l.first_child())
                 .and_then(|id| doc.links(id))
                 .map(|l| l.kind),
             Some(NodeKind::DocumentType)
@@ -1148,7 +1148,7 @@ mod tests {
                     foo_bar = Some(node);
                 }
             }
-            let mut child = links.first_child;
+            let mut child = links.first_child();
             while let Some(id) = child {
                 stack.push(id);
                 child = doc.links(id).and_then(|l| l.next_sibling);

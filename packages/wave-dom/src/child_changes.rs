@@ -69,17 +69,45 @@ impl ChildChanges {
 
     /// Whether the new or removed children of these changes can make a box.
     fn makes_boxes(&self, doc: &Document) -> bool {
-        self.removed_boxes
-            || self.changes.iter().any(|change| match change.place {
-                ChildPlace::New(node) => node_makes_boxes(doc, node),
-                _ => false,
-            })
+        if self.removed_boxes {
+            return true;
+        }
+        let mut parents: Vec<(NodeId, bool)> = Vec::new();
+        self.changes.iter().any(|change| match change.place {
+            ChildPlace::New(node) => {
+                let hidden = parents
+                    .iter()
+                    .find(|(parent, _)| *parent == change.parent)
+                    .map(|(_, hidden)| *hidden)
+                    .unwrap_or_else(|| {
+                        let hidden = is_hidden(doc, change.parent);
+                        parents.push((change.parent, hidden));
+                        hidden
+                    });
+                !hidden && makes_box_itself(doc, node)
+            }
+            _ => false,
+        })
     }
 }
 
-/// Whether `node` makes a box: an element with a computed display other than none, or non-empty
-/// text. Comments and the elements of a document head have none.
-fn node_makes_boxes(doc: &Document, node: NodeId) -> bool {
+/// Whether `node` or an ancestor has a computed display of none.
+fn is_hidden(doc: &Document, node: NodeId) -> bool {
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if let Some(is_none) = doc.with_computed_style(id, |cv| cv.get_box().display.is_none()) {
+            if is_none {
+                return true;
+            }
+        }
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    false
+}
+
+/// Whether `node` itself makes a box: an element with a computed display other than none, or
+/// non-empty text. An element without a style counts as making one.
+fn makes_box_itself(doc: &Document, node: NodeId) -> bool {
     let Some(links) = doc.links(node) else {
         return false;
     };
@@ -90,6 +118,11 @@ fn node_makes_boxes(doc: &Document, node: NodeId) -> bool {
         NodeKind::Text => doc.text(node).is_some_and(|text| !text.is_empty()),
         _ => false,
     }
+}
+
+/// Whether `node` makes a box: it is not hidden and makes one itself.
+fn node_makes_boxes(doc: &Document, node: NodeId) -> bool {
+    !is_hidden(doc, node) && makes_box_itself(doc, node)
 }
 
 impl Document {

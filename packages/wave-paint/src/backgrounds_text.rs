@@ -18,6 +18,7 @@ use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
     PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
+use rustc_hash::FxHashMap;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -726,6 +727,368 @@ fn decoration_depth(
     })
 }
 
+/// How far a blur carries past the box it blurs, as the damage walk measures it.
+const LINE_CULL_SHADOW_REACH: f32 = 2.5;
+/// Synthetic oblique leans this share of a glyph's height to the right.
+const LINE_CULL_SLANT: f32 = 0.25;
+
+#[derive(Default)]
+struct LineCullCache {
+    fonts: FxHashMap<(u32, u32), Option<[f32; 4]>>,
+    runs: FxHashMap<(Option<NodeId>, Option<BoxId>, u32), Option<f32>>,
+    filters: FxHashMap<NodeId, bool>,
+}
+
+fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    rect(x0, y0, x1 - x0, y1 - y0)
+}
+
+fn inflate_rect(bounds: PhysicalRect, reach: f32) -> PhysicalRect {
+    if !reach.is_finite() || reach <= 0.0 {
+        return bounds;
+    }
+    rect(
+        bounds.x - reach,
+        bounds.y - reach,
+        bounds.width + 2.0 * reach,
+        bounds.height + 2.0 * reach,
+    )
+}
+
+fn finite_rect(rect: PhysicalRect) -> Option<PhysicalRect> {
+    let finite = rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite();
+    finite.then_some(rect)
+}
+
+fn has_effects_filter(cv: &ComputedValues) -> bool {
+    let effects = cv.get_effects();
+    !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
+}
+
+fn inline_chain_has_filter(
+    ctx: &LinePaintContext<'_>,
+    doc: &Document,
+    start: NodeId,
+    cache: &mut LineCullCache,
+) -> Option<bool> {
+    if let Some(&has) = cache.filters.get(&start) {
+        return Some(has);
+    }
+    let mut current = Some(start);
+    let mut has = false;
+    while let Some(id) = current {
+        if Some(id) == ctx.frag_node {
+            break;
+        }
+        let (inline_level, filter) = doc.with_computed_style(id, |cv| {
+            if cv.get_box().display.is_contents() {
+                return (true, false);
+            }
+            if !is_inline_level_style(cv) {
+                return (false, false);
+            }
+            (true, has_effects_filter(cv))
+        })?;
+        has |= filter;
+        if !inline_level {
+            break;
+        }
+        current = flat_parent(doc, id);
+    }
+    cache.filters.insert(start, has);
+    Some(has)
+}
+
+fn run_cull_reach(
+    ctx: &LinePaintContext<'_>,
+    doc: &Document,
+    item: &LineItem,
+    cache: &mut LineCullCache,
+) -> Option<f32> {
+    let LineItem::TextRun {
+        node_id,
+        generated_by,
+        font_size_px,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let key = (*node_id, *generated_by, font_size_px.to_bits());
+    if let Some(&reach) = cache.runs.get(&key) {
+        return reach;
+    }
+    let reach = compute_run_cull_reach(ctx, doc, *node_id, *generated_by, *font_size_px, cache);
+    cache.runs.insert(key, reach);
+    reach
+}
+
+fn compute_run_cull_reach(
+    ctx: &LinePaintContext<'_>,
+    doc: &Document,
+    node_id: Option<NodeId>,
+    generated_by: Option<BoxId>,
+    font_size_px: f32,
+    cache: &mut LineCullCache,
+) -> Option<f32> {
+    let pseudo = generated_by.and_then(|box_id| {
+        let source = ctx.provider?.generating_pseudo(box_id)?;
+        Some((source.origin, source.style(doc)))
+    });
+    let start = node_id
+        .or_else(|| pseudo.as_ref().map(|(origin, _)| *origin))
+        .or(ctx.frag_node)?;
+    let pseudo_style = pseudo.as_ref().and_then(|(_, style)| style.clone());
+    if pseudo_style.as_deref().is_some_and(has_effects_filter) {
+        return None;
+    }
+    let element = resolve_element_node(doc, start)?;
+    if inline_chain_has_filter(ctx, doc, element, cache)? {
+        return None;
+    }
+    let reach_for = |cv: &ComputedValues| {
+        let mut reach = 0.0_f32;
+        for shadow in extract_text_shadows(cv) {
+            reach = reach
+                .max(shadow.dx.hypot(shadow.dy) + LINE_CULL_SHADOW_REACH * shadow.blur.max(0.0));
+        }
+        if let Some(spec) = extract_text_decoration(cv, font_size_px) {
+            reach = reach.max(font_size_px + 2.0 * spec.thickness);
+        }
+        reach
+    };
+    match pseudo_style.as_deref() {
+        Some(cv) => Some(reach_for(cv)),
+        None => doc.with_computed_style(element, reach_for),
+    }
+}
+
+fn font_bounds_cached(
+    ctx: &LinePaintContext<'_>,
+    cache: &mut LineCullCache,
+    font_id: u32,
+    font_size_px: f32,
+) -> Option<[f32; 4]> {
+    let key = (font_id, font_size_px.to_bits());
+    if let Some(bounds) = cache.fonts.get(&key) {
+        return *bounds;
+    }
+    let bounds = ctx.provider?.font_ink_bounds(font_id, font_size_px);
+    cache.fonts.insert(key, bounds);
+    bounds
+}
+
+fn text_run_geometry_bounds(
+    ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    line: &LineBox,
+    item: &LineItem,
+    cache: &mut LineCullCache,
+) -> Option<PhysicalRect> {
+    let LineItem::TextRun {
+        font_id,
+        font_size_px,
+        glyph_start,
+        glyph_len,
+        x,
+        y,
+        width,
+        is_vertical,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let mut bounds = text_run_rect(ctx, line, item);
+    let start = *glyph_start as usize;
+    let end = start.checked_add(*glyph_len as usize)?;
+    let glyphs = tree.glyphs().get(start..end).unwrap_or(&[]);
+    if !glyphs.is_empty() {
+        let (mut total, mut min_x, mut max_x) = (0.0_f32, f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        for glyph in glyphs {
+            if !glyph.advance.is_finite() || glyph.advance < 0.0 {
+                return None;
+            }
+            total += glyph.advance;
+            min_x = min_x.min(glyph.x_offset);
+            max_x = max_x.max(glyph.x_offset);
+            min_y = min_y.min(glyph.y_offset);
+            max_y = max_y.max(glyph.y_offset);
+        }
+        if !total.is_finite() || !min_x.is_finite() || !min_y.is_finite() {
+            return None;
+        }
+        let [fx0, fy0, fx1, fy1] = font_bounds_cached(ctx, cache, *font_id, *font_size_px)?;
+        let span = total.max(width.max(0.0));
+        let lean = LINE_CULL_SLANT * fy1.max(-fy0).max(0.0);
+        let ink = if *is_vertical {
+            let bx = snap_to_pixel(
+                ctx.abs_origin.x + vertical_baseline_x(ctx, line, *font_id, *font_size_px),
+            );
+            let by = ctx.abs_origin.y + *y;
+            let x0 = bx - max_y + fy0;
+            let x1 = bx - min_y + fy1;
+            let y0 = by + min_x + fx0 - lean;
+            let y1 = by + span + max_x + fx1 + lean;
+            rect(x0, y0, x1 - x0, y1 - y0)
+        } else {
+            let baseline = snap_to_pixel(ctx.abs_origin.y + line.rect.y + line.baseline);
+            let run_x = ctx.abs_origin.x + *x;
+            let x0 = run_x + min_x + fx0 - lean;
+            let x1 = run_x + span + max_x + fx1 + lean;
+            let y0 = baseline + min_y - fy1;
+            let y1 = baseline + max_y - fy0;
+            rect(x0, y0, x1 - x0, y1 - y0)
+        };
+        bounds = union_rect(bounds, ink);
+    }
+    finite_rect(bounds)
+}
+
+fn decoration_geometry_bounds(ctx: &LinePaintContext<'_>, item: &LineItem) -> Option<PhysicalRect> {
+    let LineItem::InlineBoxDecoration {
+        rect: local,
+        margin_offset_x,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    finite_rect(decoration_target(ctx, *local, *margin_offset_x))
+}
+
+fn decoration_cull_reach(
+    ctx: &LinePaintContext<'_>,
+    doc: &Document,
+    item: &LineItem,
+    cache: &mut LineCullCache,
+) -> Option<f32> {
+    let LineItem::InlineBoxDecoration {
+        rect: local,
+        margin_offset_x,
+        node_id,
+        generated_by,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let target = decoration_target(ctx, *local, *margin_offset_x);
+    let pseudo = generated_by.and_then(|id| ctx.pseudo_box(Some(id)));
+    let (origin, pseudo_style) = match pseudo {
+        Some(pseudo) => (pseudo.origin, Some(pseudo.style)),
+        None => (resolve_element_node(doc, (*node_id)?)?, None),
+    };
+    if pseudo_style.as_deref().is_some_and(has_effects_filter) {
+        return None;
+    }
+    if inline_chain_has_filter(ctx, doc, origin, cache)? {
+        return None;
+    }
+    let reach_for = |cv: &ComputedValues| {
+        let mut reach = 0.0_f32;
+        let radii = [CornerRadius::ZERO; 4];
+        for shadow in crate::style_extract::extract_box_shadows(cv, target, radii) {
+            if !shadow.inset {
+                reach = reach.max(
+                    shadow.offset_x.hypot(shadow.offset_y)
+                        + shadow.spread_radius.max(0.0)
+                        + LINE_CULL_SHADOW_REACH * shadow.blur_radius.max(0.0),
+                );
+            }
+        }
+        if let Some(outline) = crate::style_extract::extract_outline(cv) {
+            reach = reach.max(outline.width + outline.offset.abs());
+        }
+        let border = computed_border_widths(cv);
+        reach.max(
+            border
+                .top
+                .max(border.right)
+                .max(border.bottom)
+                .max(border.left),
+        )
+    };
+    match pseudo_style.as_deref() {
+        Some(cv) => Some(reach_for(cv)),
+        None => doc.with_computed_style(origin, reach_for),
+    }
+}
+
+fn line_is_outside<S: PaintSink>(
+    sink: &S,
+    ctx: &LinePaintContext<'_>,
+    tree: &FragmentTree,
+    line: &LineBox,
+    items: &[LineItem],
+    cache: &mut LineCullCache,
+) -> bool {
+    let Some(doc) = ctx.doc else {
+        return false;
+    };
+    let line_rect = rect(
+        ctx.abs_origin.x + line.rect.x,
+        ctx.abs_origin.y + line.rect.y,
+        line.rect.width,
+        line.rect.height,
+    );
+    if !sink.bounds_outside(line_rect) {
+        return false;
+    }
+    let mut geometry = line_rect;
+    for item in items {
+        match item {
+            LineItem::TextRun { .. } if !item.is_newline() => {
+                let Some(bounds) = text_run_geometry_bounds(ctx, tree, line, item, cache) else {
+                    return false;
+                };
+                geometry = union_rect(geometry, bounds);
+            }
+            LineItem::InlineBoxDecoration { .. } => {
+                let Some(bounds) = decoration_geometry_bounds(ctx, item) else {
+                    return false;
+                };
+                geometry = union_rect(geometry, bounds);
+            }
+            _ => {}
+        }
+    }
+    let Some(geometry) = finite_rect(geometry) else {
+        return false;
+    };
+    if !sink.bounds_outside(geometry) {
+        return false;
+    }
+    let mut reach = 0.0_f32;
+    for item in items {
+        let item_reach = match item {
+            LineItem::TextRun { .. } if !item.is_newline() => run_cull_reach(ctx, doc, item, cache),
+            LineItem::TextRun { .. } => Some(0.0),
+            LineItem::InlineBoxDecoration { .. } => decoration_cull_reach(ctx, doc, item, cache),
+            LineItem::AtomicBox { .. } => Some(0.0),
+        };
+        let Some(item_reach) = item_reach else {
+            return false;
+        };
+        reach = reach.max(item_reach);
+    }
+    if reach <= 0.0 {
+        return true;
+    }
+    let Some(expanded) = finite_rect(inflate_rect(geometry, reach)) else {
+        return false;
+    };
+    sink.bounds_outside(expanded)
+}
+
 pub fn paint_line_boxes_with_context<S: PaintSink>(
     sink: &mut S,
     tree: &FragmentTree,
@@ -738,8 +1101,12 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     let mut last_generated = None;
     let (wants_text, mut last_source) = (sink.wants_text_run_hint(), None);
     let mut decorations: Vec<(usize, usize)> = Vec::new();
+    let mut cull_cache = LineCullCache::default();
     for line in tree.lines_for(frag) {
         let items = tree.line_items(line);
+        if line_is_outside(sink, ctx, tree, line, items, &mut cull_cache) {
+            continue;
+        }
         decorations.clear();
         for (index, item) in items.iter().enumerate() {
             if let LineItem::InlineBoxDecoration {

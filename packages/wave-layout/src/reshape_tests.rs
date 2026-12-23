@@ -91,7 +91,7 @@ impl Page {
     }
 
     fn rects(&self, node: NodeId) -> [Vec<PhysicalRect>; 2] {
-        let content = self.doc.links(node).and_then(|links| links.first_child);
+        let content = self.doc.links(node).and_then(|links| links.first_child());
         let content = content.expect("content");
         [node, content].map(|node| self.engine.client_rects(node))
     }

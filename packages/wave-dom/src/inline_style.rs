@@ -157,7 +157,7 @@ impl Document {
         }
         el.set_inline_style(Some(block));
         let start = el.attr_start as usize;
-        let end = start + el.attr_len as usize;
+        let end = start + el.attr_len() as usize;
         let mut attrs = self.attr_pool.attrs[start..end].iter_mut();
         let Some(attr) = attrs.find(|attr| is_style(attr)) else {
             return;

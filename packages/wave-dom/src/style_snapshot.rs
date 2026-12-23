@@ -82,21 +82,23 @@ impl Document {
             return Some("exportparts changes what is a part");
         }
         if local == &local_name!("disabled")
-            && (self.is_html_tag(node, "fieldset") || self.is_html_tag(node, "optgroup"))
+            && (self.is_html_tag(node, &local_name!("fieldset"))
+                || self.is_html_tag(node, &local_name!("optgroup")))
         {
             return Some("disabled container changes descendant state");
         }
-        if local == &local_name!("cellpadding") && self.is_html_tag(node, "table") {
+        if local == &local_name!("cellpadding") && self.is_html_tag(node, &local_name!("table")) {
             return Some("cells take their padding from the table");
         }
-        if self.is_html_tag(node, "select")
+        if self.is_html_tag(node, &local_name!("select"))
             && (local == &local_name!("multiple")
                 || local == &local_name!("disabled")
                 || local == &local_name!("required"))
         {
             return Some("select state changes options");
         }
-        if (self.is_html_tag(node, "optgroup") || self.is_html_tag(node, "option"))
+        if (self.is_html_tag(node, &local_name!("optgroup"))
+            || self.is_html_tag(node, &local_name!("option")))
             && (local == &local_name!("selected") || local == &local_name!("disabled"))
         {
             return Some("option state changes select");
@@ -237,7 +239,7 @@ impl Document {
         let Some(element) = self.element(node) else {
             return false;
         };
-        let state = element.state;
+        let state = element.state();
         let opaque = OpaqueNode(node.raw() as usize);
         let existing_attrs = self
             .style_snapshots
@@ -289,7 +291,7 @@ impl Document {
             return Vec::new();
         };
         let start = element.attr_start as usize;
-        let len = element.attr_len as usize;
+        let len = element.attr_len() as usize;
         let mut attrs = Vec::with_capacity(len);
         for index in 0..len {
             let slot = (start + index) as u32;
@@ -337,7 +339,7 @@ impl Document {
     ) -> Option<&'a str> {
         let element = self.element(node)?;
         let start = element.attr_start as usize;
-        let len = element.attr_len as usize;
+        let len = element.attr_len() as usize;
         for index in 0..len {
             let slot = (start + index) as u32;
             let attr = &self.attr_pool.attrs[start + index];
@@ -411,7 +413,7 @@ impl Document {
                 continue;
             };
             self.drop_style_snapshot(node);
-            let mut child = links.first_child;
+            let mut child = links.first_child();
             while let Some(id) = child {
                 child = self.links(id).and_then(|item| item.next_sibling);
                 stack.push(id);

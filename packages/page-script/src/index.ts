@@ -442,6 +442,7 @@ import { installNativeToString, markEngineFunctions } from "./native-functions.t
 
 import {
   DomHandle,
+  DomParse,
   setDimsOnlyImages,
   setDarkColorScheme,
   setTtyUaCss,
@@ -3960,6 +3961,30 @@ function cycleCollectStatsForLog(): unknown {
 
 const EMPTY_DOCUMENT = "<html><head></head><body></body></html>";
 
+// Bytes fed to the parser per call, so the page never sits in wasm memory whole.
+const PARSE_FEED_BYTES = 64 * 1024;
+
+/**
+ * Parses a scripted UTF-8 document by feeding it in pieces: wasm never holds the whole source
+ * beside the DOM. The parser also holds a character that a piece cuts in two.
+ */
+function parseScriptedUtf8(
+  bytes: Uint8Array,
+  baseUrl: string,
+  viewportWidth: number | undefined,
+  viewportHeight: number | undefined,
+): DomHandle {
+  const parse = new DomParse(baseUrl, true, viewportWidth, viewportHeight);
+  try {
+    for (let offset = 0; offset < bytes.byteLength; offset += PARSE_FEED_BYTES) {
+      parse.feed(bytes.subarray(offset, offset + PARSE_FEED_BYTES));
+    }
+    return parse.finish();
+  } finally {
+    parse.free();
+  }
+}
+
 /** The navigate source: the engine's, or a JS-scanned UTF-8 source for raw strings. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
   if (typeof html === "object" && html !== null && html.utf8.byteLength > 0) {
@@ -4226,14 +4251,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       navigateOptions.viewportHeight > 0
         ? Math.floor(navigateOptions.viewportHeight)
         : undefined;
-    const navigateDom = DomHandle.scriptedUtf8(
-      source.utf8,
-      0,
-      "",
-      safeUrl,
-      initialViewportW,
-      initialViewportH,
-    );
+    const navigateDom = parseScriptedUtf8(source.utf8, safeUrl, initialViewportW, initialViewportH);
     const hasScriptObservers = startupScriptDescriptors.length > 0 || source.eventHandlerAttributes;
     // Free the source before scripts and first layout so it does not count against the isolate
     // limit at the Wasm peak.

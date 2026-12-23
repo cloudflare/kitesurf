@@ -447,7 +447,7 @@ fn line_counts(page: &Page) -> Vec<usize> {
 
 fn assert_link_on_one_line(page: &Page, name: &str) {
     let link = page.select("a")[0];
-    let text = page.doc.links(link).and_then(|links| links.first_child);
+    let text = page.doc.links(link).and_then(|links| links.first_child());
     let text = text.and_then(|text| page.doc.text(text)).expect("text");
     let rects = page.engine.client_rects(link).into_iter();
     let widths: Vec<i32> = rects.map(|rect| units(rect)[2]).collect();

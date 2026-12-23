@@ -895,6 +895,82 @@ pub struct DomHandle {
 // style snapshots and rebuilds inline trees stranded by a panic.
 impl std::panic::RefUnwindSafe for DomHandle {}
 
+/// A document parse fed in pieces of UTF-8, so the source never sits in wasm memory whole. It
+/// becomes a [`DomHandle`] at `finish`, which consumes the parse.
+#[wasm_bindgen]
+pub struct DomParse {
+    stream: Option<crate::wave_doc::DocumentStream>,
+    resolved_base: String,
+    scripting: bool,
+}
+
+// wasm-bindgen requires this marker for exported receivers. The stream owns its document and
+// holds no borrows, so a panic cannot leave anything borrowed.
+impl std::panic::RefUnwindSafe for DomParse {}
+
+#[wasm_bindgen]
+impl DomParse {
+    /// Open a parse of a document served from `base_url`. Feed it bytes, then call `finish`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        base_url: &str,
+        scripting: bool,
+        viewport_width: Option<u32>,
+        viewport_height: Option<u32>,
+    ) -> DomParse {
+        let vw = viewport_width
+            .filter(|&w| w > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_WIDTH);
+        let vh = viewport_height
+            .filter(|&h| h > 0)
+            .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
+        let resolved_base = DomHandle::resolve_base_url(base_url);
+        let stream = crate::wave_doc::DocumentStream::open(
+            &resolved_base,
+            scripting,
+            vw,
+            vh,
+            emulated_color_scheme(),
+        );
+        DomParse {
+            stream: Some(stream),
+            resolved_base,
+            scripting,
+        }
+    }
+
+    /// Feed the next bytes of the source, which may end inside a character.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let Some(stream) = self.stream.as_mut() else {
+            panic!("[DomParse] feed called after finish");
+        };
+        stream.feed(bytes);
+    }
+
+    /// Finish the parse and return the document handle. The parse is consumed.
+    pub fn finish(&mut self) -> DomHandle {
+        let Some(stream) = self.stream.take() else {
+            panic!("[DomParse] finish called twice");
+        };
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let doc = stream.finish(
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            renderer_mode(),
+        );
+        DomHandle::finish_build_doc(
+            doc,
+            self.resolved_base.clone(),
+            net_provider,
+            pending_redraw,
+            self.scripting,
+        )
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[inline]

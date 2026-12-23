@@ -7,6 +7,7 @@
 
 use std::iter::successors;
 
+use markup5ever::local_name;
 use rustc_hash::FxHashSet;
 use style::stylesheets::CustomMediaMap;
 use style::stylist::CascadeDataDifference;
@@ -82,7 +83,7 @@ impl Document {
     }
 
     fn is_slot(&self, node: NodeId) -> bool {
-        self.is_html_tag(node, "slot")
+        self.is_html_tag(node, &local_name!("slot"))
     }
 
     fn holds_slot(&self, root: NodeId) -> bool {
@@ -91,7 +92,7 @@ impl Document {
             if self.is_slot(node) {
                 return true;
             }
-            let first = self.links(node).and_then(|links| links.first_child);
+            let first = self.links(node).and_then(|links| links.first_child());
             stack.extend(successors(first, |&id| self.links(id)?.next_sibling));
         }
         false
@@ -179,7 +180,7 @@ impl Document {
         {
             return false;
         }
-        let first = self.links(parent).and_then(|links| links.first_child);
+        let first = self.links(parent).and_then(|links| links.first_child());
         let mut children = successors(first, |&id| self.links(id)?.next_sibling);
         children.all(|id| id == child || self.is_blank(id))
     }

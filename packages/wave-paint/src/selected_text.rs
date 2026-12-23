@@ -261,7 +261,7 @@ fn next_node(doc: &Document, node: NodeId) -> Option<NodeId> {
     #[cfg(test)]
     VISITS.set(VISITS.get() + 1);
     let shadow = doc.element(node).and_then(|element| element.shadow_root());
-    let first = shadow.or_else(|| doc.links(node)?.first_child);
+    let first = shadow.or_else(|| doc.links(node)?.first_child());
     first.or_else(|| node_after(doc, node))
 }
 
@@ -272,7 +272,7 @@ fn node_after(doc: &Document, node: NodeId) -> Option<NodeId> {
         let links = doc.links(current)?;
         let shadow = doc.shadow_root_data(current);
         let next = match shadow {
-            Some(shadow) => doc.links(shadow.host)?.first_child,
+            Some(shadow) => doc.links(shadow.host)?.first_child(),
             None => links.next_sibling,
         };
         if next.is_some() {

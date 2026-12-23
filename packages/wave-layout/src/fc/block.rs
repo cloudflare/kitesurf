@@ -19,8 +19,8 @@ use crate::geometry::{
     PhysicalRect, PhysicalSize, WritingMode,
 };
 use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPctAuto,
-    OverflowMode, PositionKind, TextAlign,
+    AlignValue, BoxSizing, BoxStyle, ClearSide, ColumnFill, DisplayMode, FloatSide, LengthPct,
+    LengthPctAuto, OverflowMode, PositionKind, TextAlign,
 };
 use std::rc::Rc;
 
@@ -289,6 +289,21 @@ mod inner {
         explicit_block_size(style, space, pb_block, mode).or(from_space)
     }
 
+    fn style_uses_room(style: &BoxStyle) -> bool {
+        let room = |value: LengthPctAuto| {
+            value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+        };
+        style.writing_mode.is_vertical()
+            || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+            || style.margin.iter().any(|value| value.has_percentage())
+            || room(style.width)
+            || room(style.min_width)
+            || room(style.max_width)
+            || room(style.height)
+            || room(style.min_height)
+            || room(style.max_height)
+    }
+
     /// Measure the content-box min-content and max-content inline sizes of a block.
     pub fn measure_block(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
         let boxes = ctx.boxes;
@@ -296,6 +311,11 @@ mod inner {
         let node_style = boxes.style_by_id(node.style_id);
         let mode = node_style.writing_mode;
         let dir = node_style.direction;
+        if style_uses_room(node_style)
+            || (space.quirks_mode && crate::fc::given_height::follows_container(node_style))
+        {
+            ctx.reads_room = true;
+        }
         let local_space;
         let space = if space.writing_mode != mode || space.direction != dir {
             local_space = reproject_space(space, mode, dir); &local_space
@@ -320,6 +340,13 @@ mod inner {
                 let Some(child_node) = boxes.get(child) else { continue };
                 let child_style = boxes.style_by_id(child_node.style_id);
                 if is_oof(child_style) { continue; }
+                if matches!(child_style.float, FloatSide::Left | FloatSide::Right)
+                    || child_style.writing_mode.is_vertical() != mode.is_vertical()
+                    || child_style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+                    || child_style.margin.iter().any(|value| value.has_percentage())
+                {
+                    ctx.reads_room = true;
+                }
                 let child_edges = resolve_edges(child_style, basis, mode, dir);
                 let outer_pb = logical_inline_extent(&child_edges);
                 let margin = child_edges.logical.margin;

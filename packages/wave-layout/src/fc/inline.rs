@@ -634,11 +634,78 @@ pub fn measure_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Constraint
     measure_beside_floats(ctx, box_id, space, 0.0).0
 }
 
+fn style_reads_room(style: &BoxStyle) -> bool {
+    let room = |value: LengthPctAuto| {
+        value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
+    };
+    style.writing_mode.is_vertical()
+        || matches!(
+            style.display,
+            DisplayMode::RubyBase
+                | DisplayMode::RubyBaseContainer
+                | DisplayMode::RubyText
+                | DisplayMode::RubyTextContainer
+        )
+        || !matches!(style.text_indent, LengthPct::Px(_))
+        || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+        || style.margin.iter().any(|value| value.has_percentage())
+        || room(style.width)
+        || room(style.min_width)
+        || room(style.max_width)
+        || room(style.height)
+        || room(style.min_height)
+        || room(style.max_height)
+}
+
+fn atomic_reads_room(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> bool {
+    let boxes = ctx.boxes;
+    let Some(node) = boxes.get(id) else { return true };
+    let style = boxes.style_by_id(node.style_id);
+    matches!(node.kind, BoxKind::Ruby)
+        || style_reads_room(style)
+        || style.position == PositionKind::Relative
+        || (space.quirks_mode && crate::fc::given_height::follows_container(style))
+}
+
+/// Whether any box below `id` that the item loop does not visit can read the room.
+fn subtree_reads_room(boxes: &BoxTree, id: BoxId) -> bool {
+    let mut stack: Vec<BoxId> = boxes.children(id).collect();
+    while let Some(child) = stack.pop() {
+        let Some(node) = boxes.get(child) else { continue };
+        let style = boxes.style_by_id(node.style_id);
+        let inline_level = matches!(node.kind, BoxKind::Inline | BoxKind::Text);
+        let reads = if inline_level {
+            style.writing_mode.is_vertical()
+                || matches!(
+                    style.display,
+                    DisplayMode::RubyBase
+                        | DisplayMode::RubyBaseContainer
+                        | DisplayMode::RubyText
+                        | DisplayMode::RubyTextContainer
+                )
+                || style.position == PositionKind::Relative
+                || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+                || style.margin.iter().any(|value| value.has_percentage())
+        } else {
+            matches!(node.kind, BoxKind::Ruby) || style_reads_room(style)
+        };
+        if reads {
+            return true;
+        }
+        stack.extend(boxes.children(child));
+    }
+    false
+}
+
 /// Measure inline content on the lines of floats that are `float_run` wide. Also returns how wide
 /// the floats are that boxes after it share a line with.
 pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, float_run: f32) -> (IntrinsicSizes, f32) {
     let boxes = ctx.boxes;
     let Some(style) = boxes.style(box_id) else { return (IntrinsicSizes::default(), 0.0) };
+    let mut reads_room = style_reads_room(style)
+        || ctx.first_line_sources.contains_key(&box_id)
+        || (space.quirks_mode && crate::fc::given_height::follows_container(style))
+        || subtree_reads_room(boxes, box_id);
     let root_node = boxes.get(box_id).and_then(|b| b.node_id);
     let root_plaintext = matches!(computed_unicode_bidi(ctx.doc, root_node), UnicodeBidi::Plaintext);
     let (mode, direction) = (style.writing_mode, style.direction);
@@ -671,6 +738,8 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
         let key = ContentKey { mode: space.writing_mode, quirks: space.quirks_mode, plaintext: root_plaintext, base_rtl: direction == Direction::Rtl, central_baseline: s.central_baseline, ruby_keeps_space: space.ruby_keeps_space, ruby_ends_line: space.ruby_ends_line, basis: inner_basis, relative_block: None, available: None };
         prepare(ctx, box_id, space, key, &mut s);
     }
+    reads_room |= s.size_use.basis || s.size_use.split;
+    reads_room |= s.dom_styles.iter().any(style_reads_room);
     let mut atomic_space = space.clone();
     atomic_space.ignore_preferred_inline = false;
     if let Some(node) = boxes.get(box_id) {
@@ -680,8 +749,12 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     let (mut advance, mut seen) = (0.0f32, 0usize);
     for idx in 0..s.items.len() {
         let (id, owner, base, bidi_offset) = match s.items[idx] {
-            Item::Pending(id, owner, base, bidi_offset, ..) => (id, owner, base, bidi_offset),
+            Item::Pending(id, owner, base, bidi_offset, ..) => {
+                reads_room |= atomic_reads_room(ctx, id, space);
+                (id, owner, base, bidi_offset)
+            }
             Item::PendingFloat(id, ..) => {
+                reads_room |= atomic_reads_room(ctx, id, space);
                 let sizes = if matches!(
                     style.display,
                     DisplayMode::RubyBase
@@ -742,6 +815,9 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     max = max.max(min).max(min_w).min(max_w).max(min);
     result.min_content = min;
     result.max_content = max;
+    if reads_room {
+        ctx.reads_room = true;
+    }
     ctx.inline_scratch = Some(s);
     (result, float_run)
 }
@@ -6163,7 +6239,7 @@ mod tests {
         let span = query(&doc, "#sp");
         let before = engine.bounding_client_rect(span).expect("span before");
         assert!(before.height > 0.0, "height={}", before.height);
-        let text_node = doc.links(span).and_then(|links| links.first_child).expect("text child");
+        let text_node = doc.links(span).and_then(|links| links.first_child()).expect("text child");
         assert!(doc.set_text(text_node, "hello world"));
         doc.resolve_styles();
         engine.layout_document_incremental(&mut doc, &mut tx);
@@ -6393,7 +6469,7 @@ mod tests {
         doc.resolve_styles();
         assert!(lang_is_ja_zh(Some(&doc), Some(query(&doc, "#zh"))));
         assert!(!lang_is_ja_zh(Some(&doc), Some(query(&doc, "#en"))));
-        let body_text = doc.links(query(&doc, "#en")).and_then(|links| links.first_child);
+        let body_text = doc.links(query(&doc, "#en")).and_then(|links| links.first_child());
         assert!(!lang_is_ja_zh(Some(&doc), body_text));
         let html = query(&doc, "html");
         assert!(lang_is_ja_zh(Some(&doc), Some(html)));

@@ -3036,11 +3036,23 @@ pub fn sync_dirty_styles(
             } else if dirty && holds_fieldset_content(tree, id) {
                 return None;
             } else if dirty {
+                // Each piece of a split element has its own edges, and edges decide which pieces
+                // and lines exist at all.
+                if tree.is_split_inline(nid) {
+                    return None;
+                }
                 if let Some(sid) = computed_style_id(tree, doc, nid) {
                     updates.push((id, sid));
                 }
             }
         } else if ancestor_dirty || (dirty_subtree && is_anonymous_table_box(kind)) {
+            return None;
+        } else if tree
+            .split_block_node(id)
+            .is_some_and(|node| doc.is_layout_dirty(node))
+        {
+            // Pieces of a split element that show nothing have no box, so the element can be
+            // known by the box of its blocks alone.
             return None;
         }
         if descend {
@@ -3575,7 +3587,7 @@ mod tests {
         let span = find_by_id(&doc, "inline");
         let text_node = doc
             .links(span)
-            .and_then(|links| links.first_child)
+            .and_then(|links| links.first_child())
             .expect("text node");
         assert!(doc.set_attr(
             host,

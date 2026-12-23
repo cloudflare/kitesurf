@@ -6,7 +6,7 @@
 
 use crate::box_builder::parse_table_span;
 use crate::box_tree::{BoxKind, BoxNode, BoxTree};
-use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::context::{ConstraintSpace, ExclusionSpace, OuterHeights};
 use crate::fc::block::{cell_block_sizing, ratio_border_box, solve_auto_margins};
 use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
 use crate::fc::LayoutCtx;
@@ -21,11 +21,12 @@ use crate::style_extract::{
 };
 use crate::{BoxId, FragmentId};
 use rustc_hash::FxHashMap;
+use std::hash::{Hash, Hasher};
 use style::values::computed::{BorderSideWidth, BorderStyle as StyloBorderStyle, Visibility};
 use wave_dom::{Document, NodeId};
 
 mod columns;
-use columns::Columns;
+pub(crate) use columns::Columns;
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const MAX_SPAN: usize = 1000;
@@ -531,7 +532,18 @@ fn table_layout_space(
 #[rustfmt::skip]
 impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     fn basis(&self) -> f32 { self.space.pct_inline.unwrap_or(self.space.available.inline).max(0.0) }
-    fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, gap: f32) -> Columns {
+    fn columns(&mut self, st: &Structure, col: Option<&Collapsed>, gap: f32, table_id: BoxId, fixed_layout: bool) -> Columns {
+        let heights = if self.ctx.reads_free_height(self.space) { OuterHeights::All } else { OuterHeights::Percentages };
+        let mut hasher = rustc_hash::FxHasher::default();
+        table_id.hash(&mut hasher);
+        fixed_layout.hash(&mut hasher);
+        col.is_some().hash(&mut hasher);
+        gap.to_bits().hash(&mut hasher);
+        (self.table_mode as u8).hash(&mut hasher);
+        (self.table_dir as u8).hash(&mut hasher);
+        self.space.layout_cache_hash(heights).hash(&mut hasher);
+        let key = (table_id, hasher.finish());
+        if let Some(cached) = self.ctx.table_columns.get(&key) { return cached.clone(); }
         let boxes = self.boxes;
         let vertical = self.table_mode.is_vertical();
         let mut out = Columns::new(st.cols);
@@ -602,6 +614,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             }
         }
         out.finish();
+        self.ctx.table_columns.insert(key, out.clone());
         out
     }
     fn fixed(&self, st: &Structure, col: Option<&Collapsed>, grid_avail: f32, content_width: f32, basis: f32, sx: f32) -> Vec<f32> {
@@ -910,6 +923,7 @@ fn cell_child_contribution(
 ) -> (f32, f32) {
     let margin = margin_edges(style.margin, basis);
     if style.writing_mode.is_vertical() != space.writing_mode.is_vertical() {
+        ctx.reads_room = true;
         let child_space =
             crate::fc::block::reproject_space(space, style.writing_mode, style.direction);
         let block = crate::fc::block::measure_orthogonal_block(ctx, child, style, &child_space);
@@ -937,8 +951,13 @@ fn measure_inline_unclamped(ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, 
     box_node.flags = crate::box_tree::BOX_FLAG_INLINE_DOM_DIRECT;
     let id = temp.alloc_box(box_node);
     let mut cache = LayoutCache::new();
-    let mut temp_ctx = LayoutCtx::new(ctx.doc, &temp, &mut *ctx.text, ctx.fragments, &mut cache);
-    crate::fc::inline::measure_inline(&mut temp_ctx, id, space)
+    let (sizes, read) = {
+        let mut temp_ctx = LayoutCtx::new(ctx.doc, &temp, &mut *ctx.text, ctx.fragments, &mut cache);
+        let sizes = crate::fc::inline::measure_inline(&mut temp_ctx, id, space);
+        (sizes, temp_ctx.reads_room)
+    };
+    ctx.reads_room |= read;
+    sizes
 }
 #[rustfmt::skip]
 fn collect_fixed_cols(boxes: &BoxTree, st: &Structure, slots: &mut [Option<FixedColumn>]) {
@@ -1060,6 +1079,7 @@ fn resolve_fixed_columns(slots: &[Option<FixedColumn>], grid_avail: f32) -> Vec<
 /// Measure the table's content-box min-content and max-content inline sizes.
 #[rustfmt::skip]
 pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+    ctx.reads_room = true;
     let boxes = ctx.boxes;
     let doc = ctx.doc;
     let table_id = effective_table(boxes, box_id);
@@ -1101,7 +1121,7 @@ pub fn measure_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) 
         let sum = widths.iter().sum::<f32>() + spacing;
         (sum, sum)
     } else {
-        let cols = run.columns(&st, collapsed.as_ref(), sx);
+        let cols = run.columns(&st, collapsed.as_ref(), sx, table_id, fixed_layout);
         let widest = if percentages_widen(boxes, box_id) { cols.max_sum() } else { cols.content_sum() };
         (cols.min_sum() + spacing, widest + spacing)
     };
@@ -1247,7 +1267,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         None => block_basis.map(|v| box_border_size(style, v.max(0.0), pb_block)).map(|v| v.max(min_h).min(max_h)),
     };
     let avail = space.fixed_inline.unwrap_or(space.available.inline).max(0.0);
-    let probe_cols = run.columns(&st, collapsed.as_ref(), sx);
+    let probe_cols = run.columns(&st, collapsed.as_ref(), sx, table_id, fixed_layout);
     let spacing = track_spacing(sx, visible_tracks(&st.collapsed_cols, st.cols));
     let grid_min = probe_cols.min_sum() + spacing;
     let grid_max_probe = probe_cols.max_sum() + spacing;
