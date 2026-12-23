@@ -125,6 +125,7 @@ js_library(
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
         "wasm-opt.mjs",
+        "wasm-str-glue.mjs",
     ],
     visibility = [
         "//packages/core/pkg:__pkg__",
