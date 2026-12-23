@@ -233,6 +233,20 @@ impl Plain {
         Ok(matched)
     }
 
+    pub(super) fn test(&self, vm: &mut Vm, input: Sid) -> R<bool> {
+        if self.flags.0 & (Flags::GLOBAL | Flags::STICKY) == 0 {
+            let compiled = self.compiled(vm)?;
+            let answer = compiled.test_heap(vm, input);
+            if let Some(answer) = answer {
+                if answer {
+                    legacy::record_later(vm, input, compiled);
+                }
+                return Ok(answer);
+            }
+        }
+        Ok(self.exec(vm, input)?.is_some())
+    }
+
     /// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match
     /// that resets it, and records only the last match for `RegExp.$1` since no script runs in
     /// between.

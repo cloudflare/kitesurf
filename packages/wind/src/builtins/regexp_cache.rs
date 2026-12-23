@@ -140,6 +140,11 @@ impl CompiledRegExp {
         compile_regexp(pattern, validate_regexp_flags(flags)?)
     }
 
+    /// A table that tells whether an ASCII text has a match.
+    pub(crate) fn dfa(&self) -> Option<regress::dfa::Dfa> {
+        self.regex.dfa()
+    }
+
     /// Returns the flags this pattern was compiled with.
     #[inline]
     pub fn flags(&self) -> RegExpFlags {

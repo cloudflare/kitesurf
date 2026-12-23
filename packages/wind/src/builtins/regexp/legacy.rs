@@ -107,6 +107,8 @@ fn set_slot(vm: &mut Vm, ctor: Oid, slot: usize, value: V) {
 }
 
 fn get_span(vm: &mut Vm, this: V, span: &Span) -> R<V> {
+    receiver_ctor(vm, this)?;
+    search_last(vm, this)?;
     let subject = get_slot(vm, this, SLOT_SUBJECT)?;
     let subject = subject.as_string().unwrap_or(Sid::EMPTY);
     let mut edge = |slot| -> R<u32> {
@@ -249,8 +251,44 @@ pub(super) fn record_match(vm: &mut Vm, rx: V, input: Sid, matched: &RegExpMatch
     write_match(vm, input, matched);
 }
 
+thread_local! {
+    /// The pattern of the last match, if nobody has asked yet where that match is.
+    static UNSEARCHED: std::cell::RefCell<Option<Rc<CompiledPattern>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records that `compiled` matches `input` without knowing where.
+pub(super) fn record_later(vm: &mut Vm, input: Sid, compiled: Rc<CompiledPattern>) {
+    let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
+        return;
+    };
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+        return;
+    };
+    if let ElementsKind::PackedValues(slots) = &mut *kind
+        && let Some(slots) = slots.get_mut(..SLOT_COUNT)
+    {
+        slots[SLOT_INPUT] = sv(input);
+        slots[SLOT_SUBJECT] = sv(input);
+        UNSEARCHED.with(|cell| *cell.borrow_mut() = Some(compiled));
+    }
+}
+
+/// Searches again for the last match, now that a script asks about it.
+fn search_last(vm: &mut Vm, this: V) -> R<()> {
+    let Some(compiled) = UNSEARCHED.with(|cell| cell.borrow_mut().take()) else {
+        return Ok(());
+    };
+    let subject = get_slot(vm, this, SLOT_SUBJECT)?;
+    let subject = subject.as_string().unwrap_or(Sid::EMPTY);
+    if let Some(matched) = compiled.exec_heap_fuel(vm, subject, 0)? {
+        write_match(vm, subject, &matched);
+    }
+    Ok(())
+}
+
 /// The same for a RegExp that is known to be one of this realm.
 pub(super) fn write_match(vm: &mut Vm, input: Sid, matched: &RegExpMatch) {
+    UNSEARCHED.with(|cell| cell.borrow_mut().take());
     let Some(elements) = state_of_realm(vm).and_then(|state| vm.heap.elements_of(state)) else {
         return;
     };

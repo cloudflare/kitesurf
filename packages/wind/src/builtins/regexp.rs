@@ -35,7 +35,7 @@ use crate::value::{ObjectId as Oid, ShapeId, StringId as Sid, SymbolId, Value as
 use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, set_property};
 
 mod backtrack;
-mod engine;
+pub mod engine;
 mod iterator;
 mod legacy;
 mod plain;
@@ -535,12 +535,12 @@ fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
 
 #[rustfmt::skip]
 fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
-    if let Some(input) = arg(args, 0).as_string() && let Some(rx) = plain::look(vm, this) { return Ok(vb(rx.exec(vm, input)?.is_some())); }
+    if let Some(input) = arg(args, 0).as_string() && let Some(rx) = plain::look(vm, this) { return Ok(vb(rx.test(vm, input)?)); }
     this.as_object().ok_or_else(|| type_err("RegExp test called on non-RegExp"))?;
     let input = to_str(vm, host, arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(this); vm.root_temp(sv(input));
-        if let Some(rx) = plain::look(vm, this) { return Ok(vb(rx.exec(vm, input)?.is_some())); }
+        if let Some(rx) = plain::look(vm, this) { return Ok(vb(rx.test(vm, input)?)); }
         let result = exec_abstract(vm, host, this, input)?;
         Ok(if result.is_nullish() { FALSE } else { TRUE })
     })

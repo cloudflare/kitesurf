@@ -4,7 +4,7 @@
 
 //! RegExp compilation with duplicate named capture group backreferences.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,6 +38,28 @@ thread_local! {
 pub struct CompiledPattern {
     regress: CompiledRegExp,
     own: Option<OwnRegex>,
+    table: RefCell<Table>,
+    hits: Cell<u32>,
+    misses: Cell<u32>,
+}
+
+/// A table that tells whether a text has a match. Making one only pays off for a pattern that is
+/// used often.
+#[derive(Debug)]
+enum Table {
+    Unused(u32),
+    Impossible,
+    Ready(Box<regress::dfa::Dfa>),
+}
+
+const USES_BEFORE_TABLE: u32 = 8;
+/// In longer text the search for the first character is faster than going through all of it.
+const TABLE_TEXT: usize = 128;
+
+static mut TABLES: bool = false;
+/// Whether to answer `test` and failed matches from a table, to measure both ways.
+pub fn use_tables(on: bool) {
+    unsafe { TABLES = on };
 }
 
 impl CompiledPattern {
@@ -48,6 +70,61 @@ impl CompiledPattern {
     }
 
     fn exec_view(&self, text: TextView<'_>, start: u32, steps: &mut Steps) -> Option<RegExpMatch> {
+        if start == 0 && self.misses.get() > self.hits.get() && self.has_match(text) == Some(false)
+        {
+            return None;
+        }
+        let found = self.exec_regress(text, start, steps);
+        let count = if found.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
+        count.set(count.get().saturating_add(1));
+        found
+    }
+
+    /// Whether the text has a match, if a table can tell.
+    fn has_match(&self, text: TextView<'_>) -> Option<bool> {
+        let TextView::Ascii(text) = text else {
+            return None;
+        };
+        if text.len() > TABLE_TEXT || self.own.is_some() {
+            return None;
+        }
+        let mut table = self.table.borrow_mut();
+        if let Table::Unused(uses) = &mut *table {
+            *uses += 1;
+            if *uses < USES_BEFORE_TABLE {
+                return None;
+            }
+            let made = unsafe { TABLES }.then(|| self.regress.dfa());
+            *table = made
+                .flatten()
+                .map_or(Table::Impossible, |dfa| Table::Ready(Box::new(dfa)));
+        }
+        let Table::Ready(dfa) = &mut *table else {
+            return None;
+        };
+        let answer = dfa.is_match(text.as_bytes());
+        if answer.is_none() {
+            *table = Table::Impossible;
+        }
+        answer
+    }
+
+    /// Whether a text has a match from index zero on, when nobody asks where it is.
+    pub fn test_heap(&self, vm: &mut Vm, input: StringId) -> Option<bool> {
+        let strings = &mut vm.heap.strings;
+        strings.with_view(input, false, |text| self.has_match(text))
+    }
+
+    fn exec_regress(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+    ) -> Option<RegExpMatch> {
         match (&self.own, text) {
             (Some(own), TextView::Wide(units)) => {
                 steps.run(|budget| own.exec_units(units, start, budget))
@@ -246,7 +323,13 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     } else {
         None
     };
-    Ok(CompiledPattern { regress, own })
+    Ok(CompiledPattern {
+        regress,
+        own,
+        table: RefCell::new(Table::Unused(0)),
+        hits: Cell::new(0),
+        misses: Cell::new(0),
+    })
 }
 
 fn is_high_surrogate(unit: u16) -> bool {

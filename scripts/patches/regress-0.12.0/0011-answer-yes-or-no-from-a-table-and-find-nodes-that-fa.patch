@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Tue, 22 Dec 2026 22:15:15 +0000
+Subject: [PATCH] answer yes or no from a table, and find nodes that fail
+ faster (prototype)
+
+---
+ src/api.rs       |   6 +
+ src/dfa.rs       | 283 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs       |   2 +
+ src/optimizer.rs |   9 +-
+ 4 files changed, 299 insertions(+), 1 deletion(-)
+ create mode 100644 src/dfa.rs
+
+diff --git a/src/api.rs b/src/api.rs
+index b0ff542..6d1aba8 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -511,6 +511,12 @@ impl Regex {
+         Ok(Regex { cr })
+     }
+ 
++    /// A table that tells whether a text has a match, if this pattern can have one.
++    #[cfg(feature = "utf16")]
++    pub fn dfa(&self) -> Option<crate::dfa::Dfa> {
++        crate::dfa::Dfa::new(&self.cr)
++    }
++
+     /// Forgets what this regex knows about its pattern and about being sticky, so that it tries
+     /// every position. Tests compare the result with the regex itself.
+     #[doc(hidden)]
+diff --git a/src/dfa.rs b/src/dfa.rs
+new file mode 100644
+index 0000000..5ada1f6
+--- /dev/null
++++ b/src/dfa.rs
+@@ -0,0 +1,283 @@
++//! Answers whether an ASCII text has a match, without saying where, by a table that is filled in as
++//! texts need it. Each character takes one step, whatever the pattern tried before.
++
++use crate::bytesearch::ByteSet;
++use crate::insn::{CompiledRegex, Insn, LoopFields};
++use crate::types::IP;
++use std::collections::HashMap;
++
++/// More states than this are not worth their memory.
++const MAX_STATES: usize = 512;
++const MAX_COPIES: usize = 32;
++const MAX_STEPS: usize = 2000;
++
++const UNKNOWN: u16 = 0;
++const MATCHED: u16 = 1;
++const DEAD: u16 = 2;
++
++#[derive(Clone, Copy, Debug)]
++enum Step {
++    /// Takes one of these characters.
++    Take(u128, u32),
++    Split(u32, u32),
++    Go(u32),
++    Start(u32),
++    End(u32),
++    Goal,
++    Fail,
++}
++
++#[derive(Clone, Debug)]
++pub struct Dfa {
++    steps: Vec<Step>,
++    class_of: [u8; 128],
++    /// One character of each class.
++    examples: Vec<u8>,
++    sets: Vec<Box<[u32]>>,
++    ids: HashMap<Box<[u32]>, u16>,
++    next: Vec<u16>,
++    /// Whether the text may end in this state: not known, no, yes.
++    ends: Vec<u8>,
++    first: u16,
++    /// What a match that starts after index zero starts with.
++    later: Box<[u32]>,
++    anchored: bool,
++    full: bool,
++}
++
++fn chars(re: &CompiledRegex, insn: &Insn) -> Option<u128> {
++    let bit = |c: u32| if c < 128 { 1u128 << c } else { 0 };
++    Some(match insn {
++        &Insn::Char(c) => bit(c),
++        Insn::CharSet(chars) => chars.iter().fold(0, |all, &c| all | bit(c)),
++        &Insn::Bracket(idx) => {
++            let bc = &re.brackets[idx];
++            let contains = |c: u32| bc.cps.contains(c) != bc.invert;
++            (0..128).filter(|&c| contains(c)).fold(0, |all, c| all | bit(c))
++        }
++        Insn::AsciiBracket(bitmap) => (0..128u8)
++            .filter(|&c| bitmap.contains(c))
++            .fold(0, |all, c| all | bit(u32::from(c))),
++        Insn::MatchAny => u128::MAX,
++        Insn::MatchAnyExceptLineTerminator => !(bit(10) | bit(13)),
++        _ => return None,
++    })
++}
++
++fn translate(re: &CompiledRegex) -> Option<Vec<Step>> {
++    let mut steps = vec![Step::Fail; re.insns.len()];
++    for (ip, insn) in re.insns.iter().enumerate() {
++        let after = ip as u32 + 1;
++        steps[ip] = match insn {
++            Insn::Goal => Step::Goal,
++            Insn::JustFail => Step::Fail,
++            Insn::StartOfLine { multiline: false } => Step::Start(after),
++            Insn::EndOfLine { multiline: false } => Step::End(after),
++            &Insn::Jump { target } => Step::Go(target),
++            &Insn::Alt { secondary } => Step::Split(after, secondary),
++            Insn::BeginCaptureGroup(_)
++            | Insn::EndCaptureGroup(_)
++            | Insn::ResetCaptureGroup(_) => Step::Go(after),
++            Insn::EnterLoop(fields) => match (fields.min_iters, fields.max_iters) {
++                (0, 1 | usize::MAX) => Step::Split(after, fields.exit),
++                (1, 1 | usize::MAX) => Step::Go(after),
++                _ => return None,
++            },
++            &Insn::LoopAgain { begin } => match &re.insns[begin as IP] {
++                &Insn::EnterLoop(LoopFields {
++                    max_iters, exit, ..
++                }) => match max_iters {
++                    1 => Step::Go(exit),
++                    _ => Step::Split(begin + 1, exit),
++                },
++                _ => return None,
++            },
++            &Insn::Loop1CharBody {
++                min_iters,
++                max_iters,
++                ..
++            } => {
++                let set = chars(re, &re.insns[ip + 1])?;
++                let exit = ip as u32 + 2;
++                let unbounded = max_iters == usize::MAX;
++                let copies = if unbounded { min_iters } else { max_iters };
++                if copies > MAX_COPIES {
++                    return None;
++                }
++                // From the end to the start, because each copy has to know the one after it.
++                let mut to = exit;
++                if unbounded {
++                    let at = steps.len() as u32;
++                    steps.extend([Step::Split(at + 1, exit), Step::Take(set, at)]);
++                    to = at;
++                }
++                for copy in (0..copies).rev() {
++                    let at = steps.len() as u32;
++                    if copy >= min_iters {
++                        steps.extend([Step::Split(at + 1, exit), Step::Take(set, to)]);
++                    } else {
++                        steps.push(Step::Take(set, to));
++                    }
++                    to = at;
++                }
++                Step::Go(to)
++            }
++            insn => Step::Take(chars(re, insn)?, after),
++        };
++        if steps.len() > MAX_STEPS {
++            return None;
++        }
++    }
++    Some(steps)
++}
++
++impl Dfa {
++    pub fn new(re: &CompiledRegex) -> Option<Self> {
++        if re.flags.sticky {
++            return None;
++        }
++        let steps = translate(re)?;
++        let mut classes: HashMap<Vec<bool>, u8> = HashMap::new();
++        let (mut class_of, mut examples) = ([0; 128], Vec::new());
++        for c in 0..128u8 {
++            let mut key = Vec::new();
++            for step in &steps {
++                if let Step::Take(set, _) = step {
++                    key.push(set >> c & 1 != 0);
++                }
++            }
++            class_of[c as usize] = *classes.entry(key).or_insert_with(|| {
++                examples.push(c);
++                examples.len() as u8 - 1
++            });
++        }
++        let mut dfa = Self {
++            steps,
++            class_of,
++            examples,
++            sets: vec![Box::default(); 3],
++            ids: HashMap::new(),
++            next: Vec::new(),
++            ends: vec![1, 2, 1],
++            first: 0,
++            later: Box::default(),
++            anchored: false,
++            full: false,
++        };
++        dfa.next.resize(3 * dfa.examples.len(), UNKNOWN);
++        let mut later = Vec::new();
++        let later_matches = dfa.follow(0, false, false, &mut later);
++        dfa.anchored = !later_matches && later.is_empty();
++        dfa.later = later.into();
++        let mut first = Vec::new();
++        dfa.first = match dfa.follow(0, true, false, &mut first) {
++            true => MATCHED,
++            false => dfa.state(first),
++        };
++        // A pattern that matches nothing at every place has nothing to look for.
++        (!later_matches).then_some(dfa)
++    }
++
++    /// Adds the steps that wait for a character or the end. \return whether the goal is reached.
++    fn follow(&self, from: u32, at_start: bool, at_end: bool, set: &mut Vec<u32>) -> bool {
++        let (mut todo, mut seen) = (vec![from], vec![false; self.steps.len()]);
++        for &at in set.iter() {
++            seen[at as usize] = true;
++        }
++        while let Some(at) = todo.pop() {
++            if std::mem::replace(&mut seen[at as usize], true) {
++                continue;
++            }
++            match self.steps[at as usize] {
++                Step::Take(..) => set.push(at),
++                Step::Split(a, b) => todo.extend([a, b]),
++                Step::Go(to) => todo.push(to),
++                Step::Start(to) if at_start => todo.push(to),
++                Step::End(to) if at_end => todo.push(to),
++                Step::End(_) => set.push(at),
++                Step::Goal => return true,
++                Step::Start(_) | Step::Fail => {}
++            }
++        }
++        false
++    }
++
++    fn state(&mut self, mut set: Vec<u32>) -> u16 {
++        if set.is_empty() {
++            return DEAD;
++        }
++        set.sort_unstable();
++        set.dedup();
++        let set: Box<[u32]> = set.into();
++        if let Some(&id) = self.ids.get(&set) {
++            return id;
++        }
++        if self.sets.len() >= MAX_STATES {
++            self.full = true;
++            return DEAD;
++        }
++        let id = self.sets.len() as u16;
++        self.ids.insert(set.clone(), id);
++        self.sets.push(set);
++        self.ends.push(0);
++        self.next.resize(self.next.len() + self.examples.len(), UNKNOWN);
++        id
++    }
++
++    #[cold]
++    fn advance(&mut self, state: u16, class: usize) -> u16 {
++        let c = self.examples[class];
++        let mut set = self.later.to_vec();
++        let mut matched = false;
++        for &at in self.sets[state as usize].clone().iter() {
++            if let Step::Take(chars, to) = self.steps[at as usize]
++                && chars >> c & 1 != 0
++            {
++                matched |= self.follow(to, false, false, &mut set);
++            }
++        }
++        let next = if matched { MATCHED } else { self.state(set) };
++        self.next[state as usize * self.examples.len() + class] = next;
++        next
++    }
++
++    #[cold]
++    fn may_end(&self, state: u16, at_start: bool) -> bool {
++        self.sets[state as usize].iter().any(|&at| {
++            matches!(self.steps[at as usize], Step::End(to)
++                if self.follow(to, at_start, true, &mut Vec::new()))
++        })
++    }
++
++    /// Whether every match starts at index zero.
++    pub fn is_anchored(&self) -> bool {
++        self.anchored
++    }
++
++    /// \return whether `text` has a match, or None if the table got too large.
++    #[inline]
++    pub fn is_match(&mut self, text: &[u8]) -> Option<bool> {
++        let (classes, mut state) = (self.examples.len(), self.first);
++        for &byte in text {
++            if state <= DEAD {
++                break;
++            }
++            let class = self.class_of[(byte & 127) as usize] as usize;
++            let mut next = self.next[state as usize * classes + class];
++            if next == UNKNOWN {
++                next = self.advance(state, class);
++                if self.full {
++                    return None;
++                }
++            }
++            state = next;
++        }
++        if text.is_empty() {
++            return Some(state == MATCHED || self.may_end(state, true));
++        }
++        if self.ends[state as usize] == 0 {
++            self.ends[state as usize] = 1 + u8::from(self.may_end(state, false));
++        }
++        Some(self.ends[state as usize] == 2)
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 35e9473..d7a235d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -173,6 +173,8 @@ mod charclasses;
+ mod classicalbacktrack;
+ mod codepointset;
+ mod cursor;
++#[cfg(feature = "utf16")]
++pub mod dfa;
+ mod emit;
+ mod exec;
+ // Only UTF-16 builds use the hints. Other builds find their starts with a StartPredicate.
+diff --git a/src/optimizer.rs b/src/optimizer.rs
+index ced6a86..41ef85c 100644
+--- a/src/optimizer.rs
++++ b/src/optimizer.rs
+@@ -209,8 +209,15 @@ fn contains_capture_groups(node: &Node) -> bool {
+ 
+ // If a node can never match, replace it with an always fails node.
+ fn propagate_early_fails(n: &mut Node, _w: &Walk) -> PassAction {
++    // Looking for groups takes time for each level of nesting, and most nodes have no such child.
++    let fails = match n {
++        Node::Cat(nodes) => nodes.iter().any(|nn| nn.match_always_fails()),
++        Node::Alt(left, right) => left.match_always_fails() || right.match_always_fails(),
++        Node::Loop { loopee, .. } => loopee.match_always_fails(),
++        _ => false,
++    };
+     // Don't optimize nodes containing capture groups to preserve user-visible group numbers
+-    if contains_capture_groups(n) {
++    if !fails || contains_capture_groups(n) {
+         return PassAction::Keep;
+     }
+ 
+-- 
+2.56.1
+

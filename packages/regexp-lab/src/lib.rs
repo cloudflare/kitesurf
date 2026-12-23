@@ -58,6 +58,12 @@ pub extern "C" fn js_new() -> i32 {
     }
 }
 
+/// Whether to answer `test` and failed matches from a table.
+#[unsafe(no_mangle)]
+pub extern "C" fn re_tables(on: u32) {
+    wind::builtins::regexp::engine::use_tables(on != 0);
+}
+
 /// Runs a script and its microtasks. A completion value that is a string lands in the reply.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_eval(ptr: *const u8, len: usize) -> i32 {
