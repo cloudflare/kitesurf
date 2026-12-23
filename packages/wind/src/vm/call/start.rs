@@ -25,9 +25,10 @@ pub(crate) struct Target {
     pub(crate) chunk: ChunkId,
     pub(crate) closure: ObjectId,
     pub(super) entry: Entry,
-    body: usize,
-    upvals: usize,
-    upvals_len: u32,
+    pub(super) body: usize,
+    pub(super) code: usize,
+    pub(super) upvals: usize,
+    pub(super) upvals_len: u32,
 }
 
 /// Where a frame starts and what its caller wants from it.
@@ -94,6 +95,7 @@ pub(super) fn find(
     flags: u64,
 ) -> Option<Target> {
     let (entry, body) = vm.chunks.get_mut(chunk)?.enter(flags)?;
+    let code = body.code.as_ptr().expose_provenance();
     let body = core::ptr::from_ref(body).expose_provenance();
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
@@ -106,6 +108,32 @@ pub(super) fn find(
         closure,
         entry,
         body,
+        code,
+        upvals,
+        upvals_len,
+    })
+}
+
+#[inline(always)]
+pub(super) fn target_cached(
+    vm: &mut Vm,
+    closure: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+) -> Option<Target> {
+    let cached = super::cache::lookup(vm, chunk)?;
+    let (mut upvals, mut upvals_len) = (0, 0);
+    if cached.entry.has(Entry::CAPTURES) {
+        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
+        upvals = captured.as_ptr().expose_provenance();
+        upvals_len = captured.len() as u32;
+    }
+    Some(Target {
+        chunk,
+        closure,
+        entry: cached.entry,
+        body: cached.body,
+        code: cached.code,
         upvals,
         upvals_len,
     })
@@ -265,6 +293,7 @@ fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
         closure,
         entry: Entry::default(),
         body: 0,
+        code: 0,
         upvals: 0,
         upvals_len: 0,
     })

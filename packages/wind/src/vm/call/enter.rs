@@ -6,6 +6,7 @@
 //! what it found, because a short function costs less than finding its parts again.
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::Entry;
 use crate::heap::FLAG_CTOR;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -14,7 +15,7 @@ use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED};
 use super::super::instance_of::constructor_prototype;
-use super::start::{Place, Target, closure_parts, find, find_plain, push};
+use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
 use super::{CallSite, instance};
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -33,16 +34,46 @@ pub(crate) fn push_closure_fast(
     if depth >= caller.call_depth(limit) {
         return None;
     }
+    let caller_base = caller.reg_base as usize;
+    let window = caller_base + usize::from(a);
+    let is_call = Some(callee) == vm.intrinsics.function_call && argc <= 2;
+    let (callee, new_argc) = if is_call {
+        (
+            vm.regs.get(window + 1)?.as_object()?,
+            argc.saturating_sub(1),
+        )
+    } else {
+        (callee, argc)
+    };
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    let target = target_cached(vm, callee, index, chunk)?;
+    if is_call {
+        let this = if argc == 0 {
+            Value::UNDEFINED
+        } else {
+            *vm.regs.get(window + 2)?
+        };
+        if target.entry.has(Entry::CONVERTS_THIS) && !this.is_nullish() && !this.is_object() {
+            return None;
+        }
+        if argc == 2 {
+            let arg0 = *vm.regs.get(window + 3)?;
+            vm.regs[window + 2] = arg0;
+        }
+        vm.regs[window + 1] = this;
+    }
     let site = CallSite {
-        caller_base: caller.reg_base as usize,
+        caller_base,
         a,
-        argc,
+        argc: new_argc,
         instr_pc: 0,
         resume_pc,
     };
-    let target = find_plain(vm, callee)?;
     let frame = push_target(vm, &target, site)?;
-    Some(Resume::at(vm, &frame))
+    Some(Resume::at_code(vm, &frame, target.code))
 }
 
 /// The same for callers outside the loop. `limit` is `Heap::call_limit` in the loop, and the real
@@ -94,7 +125,8 @@ pub(super) fn push_known(
     if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
-    let target = find(vm, callee, index, chunk, Entry::CALLS)?;
+    let target = target_cached(vm, callee, index, chunk)
+        .or_else(|| find(vm, callee, index, chunk, Entry::CALLS))?;
     push_target(vm, &target, site)
 }
 

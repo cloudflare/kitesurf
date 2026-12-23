@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 mod accessor;
+mod cache;
 mod callback;
 mod enter;
 mod forward;
@@ -13,6 +14,7 @@ mod start;
 pub(crate) mod instance;
 mod super_call;
 mod trap;
+pub(crate) use cache::CallCache;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
@@ -197,17 +199,17 @@ pub(super) fn is_host_callable(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0
 }
 #[derive(Clone, Copy)]
-struct CallSite {
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    instr_pc: u32,
-    resume_pc: u32,
+pub(super) struct CallSite {
+    pub(super) caller_base: usize,
+    pub(super) a: u8,
+    pub(super) argc: u8,
+    pub(super) instr_pc: u32,
+    pub(super) resume_pc: u32,
 }
 impl CallSite {
     /// The register of the callee. The receiver and the arguments come after it.
     #[inline(always)]
-    fn window(self) -> usize {
+    pub(super) fn window(self) -> usize {
         self.caller_base + usize::from(self.a)
     }
 }
@@ -340,7 +342,7 @@ fn push_js_frame(
     vm.regs[base] = this;
     CallOutcome::Pushed
 }
-fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
+pub(super) fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => CallOutcome::Caught,
         _ => CallOutcome::Unhandled,
@@ -349,7 +351,7 @@ fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
 fn fail_kind(vm: &mut Vm, instr_pc: u32, kind: ErrorKind, message: &str) -> CallOutcome {
     fail_call(vm, instr_pc, JsError::new(kind, message))
 }
-fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
+pub(super) fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
     let error = match iterated_value(vm, instr_pc) {
         Some(value) => known_error::not_iterable(vm, instr_pc, value),
         None => call_text::not_a_function(vm, instr_pc, callee),
@@ -401,7 +403,7 @@ fn current_site(
     ))
 }
 #[inline(always)]
-fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
+pub(super) fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
     let end = (start + usize::from(argc)).min(vm.regs.len());
     let mut args = SmallVec::new();
     if let Some(slice) = vm.regs.get(start..end) {
@@ -411,12 +413,18 @@ fn read_call_args(vm: &Vm, start: usize, argc: u8) -> SmallVec<[Value; 8]> {
     }
     args
 }
-/// What `call_other` leaves to its caller: nothing, or the call of a built-in that was reached
-/// through another function. Its shortcuts are too much code to have them in two places.
-enum Other {
-    Done(CallOutcome),
-    BuiltIn(Native, CallSite),
+#[inline(always)]
+pub(super) fn settle_code(vm: &mut Vm, slot: usize, outcome: CallOutcome) -> u32 {
+    match outcome {
+        CallOutcome::Value(value) => {
+            set_reg(vm, slot, value);
+            0
+        }
+        CallOutcome::Pushed | CallOutcome::Caught => 1,
+        CallOutcome::Unhandled => 2,
+    }
 }
+
 /// Calls everything that is not simply a built-in, and reports what cannot be called at all.
 /// Methods that the inline cache did not know come here too.
 #[inline(never)]
@@ -424,10 +432,20 @@ fn call_other(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: ObjectId,
-    site: CallSite,
-) -> Other {
+    caller_base: usize,
+    a_argc: u32,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> u32 {
     let called = Value::from_object(callee);
-    let (mut callee, mut site) = (callee, site);
+    let mut site = CallSite {
+        caller_base,
+        a: a_argc as u8,
+        argc: (a_argc >> 8) as u8,
+        instr_pc,
+        resume_pc,
+    };
+    let mut callee = callee;
     // `apply` can be given itself and its own arguments, so this stops early and leaves the rest to
     // the native functions. Forwarding runs first because plain closures tried the fast path.
     for _ in 0..8 {
@@ -438,22 +456,23 @@ fn call_other(
         match target {
             forward::Target::Closure { id, index, chunk } => {
                 if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, site).is_some() {
-                    return Other::Done(CallOutcome::Pushed);
+                    return 1;
                 }
-                return Other::Done(push_js_frame(vm, host, id, site, false));
+                let outcome = push_js_frame(vm, host, id, site, false);
+                return settle_code(vm, site.window(), outcome);
             }
             forward::Target::Native(native) if !native.forwards() => {
-                return Other::BuiltIn(native, site);
+                return 3 | (u32::from(site.argc) << 8);
             }
             forward::Target::Native(native) => callee = native.callee(),
             forward::Target::Other(id) => callee = id,
         }
     }
-    if let Some(native) = Native::find(vm, callee) {
-        return Other::BuiltIn(native, site);
+    if Native::find(vm, callee).is_some() {
+        return 3 | (u32::from(site.argc) << 8);
     }
     if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() {
-        return Other::Done(CallOutcome::Pushed);
+        return 1;
     }
     let header = vm.heap.header(callee);
     if header.kind == ObjectKind::Closure {
@@ -462,25 +481,12 @@ fn call_other(
         if called.as_object() == Some(callee) {
             crate::counters::count(crate::counters::Event::SlowCall);
         }
-        return Other::Done(push_js_frame(vm, host, callee, site, false));
+        let outcome = push_js_frame(vm, host, callee, site, false);
+        return settle_code(vm, site.window(), outcome);
     }
-    store_pc(vm, site.resume_pc);
-    let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
-    let args = read_call_args(vm, site.window() + 2, site.argc);
-    let result = match header.kind {
-        ObjectKind::Host if is_host_callable(&header) => {
-            host.host_call(vm, header.host_handle(), this, &args)
-        }
-        ObjectKind::Proxy if header.flags & FLAG_CALLABLE != 0 => {
-            crate::builtins::proxy::proxy_apply(vm, host, callee, this, &args)
-        }
-        _ => return Other::Done(fail_callee(vm, site.instr_pc, called)),
-    };
-    Other::Done(match result {
-        Ok(value) => CallOutcome::Value(value),
-        Err(error) => fail_call(vm, site.instr_pc, error),
-    })
+    super::call_cold::call_unusual(vm, host, callee, called, site)
 }
+
 /// Puts the result of a call where its callee was. All calls of the loop want it there, and what
 /// is left to tell then fits in a machine register.
 #[inline(always)]
@@ -494,6 +500,16 @@ fn settle(vm: &mut Vm, slot: usize, outcome: CallOutcome) -> Ran {
         CallOutcome::Unhandled => Ran::Unhandled,
     }
 }
+
+#[cold]
+#[inline(never)]
+fn fail_callee_ran(vm: &mut Vm, instr_pc: u32, callee: Value) -> Ran {
+    match fail_callee(vm, instr_pc, callee) {
+        CallOutcome::Caught | CallOutcome::Pushed => Ran::Caught,
+        _ => Ran::Unhandled,
+    }
+}
+
 /// Calls whatever `callee` is, with the arguments in the caller's window. Built-ins come first,
 /// as the loop has already called every function that only needs a frame.
 #[inline(never)]
@@ -506,36 +522,46 @@ pub(crate) fn call_known(
     instr_pc: u32,
     resume_pc: u32,
 ) -> Ran {
-    let slot = vm.top_reg_base() + usize::from(a);
-    let outcome = call_any(vm, host, callee, a, argc, instr_pc, resume_pc);
-    settle(vm, slot, outcome)
-}
-#[inline(always)]
-fn call_any(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: Value,
-    a: u8,
-    argc: u8,
-    instr_pc: u32,
-    resume_pc: u32,
-) -> CallOutcome {
-    let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
+    let Some(caller) = vm.frames.last() else {
+        return Ran::Unhandled;
     };
-    let Some(callee) = callee.as_object() else {
-        return fail_callee(vm, instr_pc, callee);
+    let caller_base = caller.reg_base as usize;
+    let slot = caller_base + usize::from(a);
+    let Some(callee_id) = callee.as_object() else {
+        return fail_callee_ran(vm, instr_pc, callee);
     };
     vm.safe_point(host);
-    let (native, site) = match Native::find(vm, callee) {
-        Some(native) if !native.forwards() => (native, site),
-        _ => match call_other(vm, host, callee, site) {
-            Other::Done(outcome) => return outcome,
-            Other::BuiltIn(native, site) => (native, site),
-        },
+    let (native, argc) = match Native::find(vm, callee_id) {
+        Some(native) if !native.forwards() => (native, argc),
+        _ => {
+            let other = call_other(
+                vm,
+                host,
+                callee_id,
+                caller_base,
+                u32::from(a) | (u32::from(argc) << 8),
+                instr_pc,
+                resume_pc,
+            );
+            if other <= 2 {
+                return match other {
+                    0 => Ran::Done,
+                    1 => Ran::Caught,
+                    _ => Ran::Unhandled,
+                };
+            }
+            let Some(id) = vm.regs[slot].as_object() else {
+                return Ran::Unhandled;
+            };
+            let Some(native) = Native::find(vm, id) else {
+                return Ran::Unhandled;
+            };
+            (native, (other >> 8) as u8)
+        }
     };
-    native::call(vm, host, native, site)
+    native::call(vm, host, native, caller_base, a, argc, instr_pc, resume_pc)
 }
+
 /// Executes `Call` against the caller's overlapping window, for callers that have not read the
 /// callee yet.
 pub(crate) fn call_ic(

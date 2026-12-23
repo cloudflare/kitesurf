@@ -261,6 +261,9 @@ pub(crate) enum ReturnOutcome {
     Finished(Value),
     Invoked(Value),
     Resumed,
+    /// The top frame continues in place after a round callback returned, without leaving the
+    /// loop; `Opcode::Return` restarts it at its first instruction.
+    Rewound,
     /// The top frame goes on, but in a new run of the interpreter. A built-in that calls a
     /// function many times has no jump back that could see to this.
     Yield,
@@ -273,6 +276,7 @@ pub type NativeFnPtr =
 /// Owned VM state for one isolate.
 #[derive(Clone)]
 pub struct Vm {
+    pub(crate) call_cache: call::CallCache,
     pub heap: Heap,
     pub atoms: AtomTable,
     pub(crate) pinned_atoms_end: usize,
@@ -356,6 +360,7 @@ impl Vm {
     /// Creates an empty VM.
     pub fn new() -> Self {
         Self {
+            call_cache: call::CallCache::new(),
             heap: Heap::new(),
             atoms: AtomTable::with_known_names(),
             pinned_atoms_end: 0,
