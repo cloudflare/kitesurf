@@ -224,10 +224,18 @@ impl Vm {
             pc = ipc.wrapping_add(1);
             match word as u8 {
                 number::Mov => {
-                    let a = decode_a(word);
-                    let source = usize::from(decode_bx(word));
-                    let value = pin.reg(source);
-                    pin.set_reg(usize::from(a), value);
+                    // Moves often come in rows, so the next one runs without a new dispatch.
+                    let mut word = word;
+                    loop {
+                        let value = pin.reg(usize::from(decode_bx(word)));
+                        pin.set_reg(usize::from(decode_a(word)), value);
+                        // SAFETY: a move is never the last instruction, so `pc` is inside code.
+                        word = unsafe { *pc };
+                        if word as u8 != number::Mov {
+                            break;
+                        }
+                        pc = pc.wrapping_add(1);
+                    }
                 }
                 number::LoadConst => {
                     let a = decode_a(word);
