@@ -80,7 +80,7 @@ impl Drop for ProbeGuard {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Axis {
+pub(crate) enum Axis {
     Columns,
     Rows,
 }
@@ -94,7 +94,7 @@ enum Sizing {
     Fr(f32),
 }
 #[derive(Clone, Copy)]
-struct Track {
+pub(crate) struct Track {
     base: f32,
     limit: f32,
     open_limit: bool,
@@ -104,19 +104,19 @@ struct Track {
     stretch: bool,
 }
 #[derive(Clone, Copy, Default)]
-struct Placement {
+pub(crate) struct Placement {
     start: Option<isize>,
-    span: usize,
+    pub(crate) span: usize,
 }
 #[derive(Clone, Copy, Default)]
-struct Contribution {
-    min_i: f32,
-    max_i: f32,
-    min_b: f32,
-    max_b: f32,
-    natural_b: Option<f32>,
-    inline_auto: bool,
-    block_auto: bool,
+pub(crate) struct Contribution {
+    pub(crate) min_i: f32,
+    pub(crate) max_i: f32,
+    pub(crate) min_b: f32,
+    pub(crate) max_b: f32,
+    pub(crate) natural_b: Option<f32>,
+    pub(crate) inline_auto: bool,
+    pub(crate) block_auto: bool,
     zero_min_i: Option<f32>,
     zero_min_b: Option<f32>,
     /// The least size the item needs on each axis when that does not depend on its content.
@@ -126,30 +126,30 @@ struct Contribution {
     baseline_i: f32,
 }
 #[derive(Clone)]
-struct Item {
-    id: BoxId,
-    col: Placement,
-    row: Placement,
-    x: usize,
-    y: usize,
-    contribution: Contribution,
-    skip_cols: bool,
-    skip_rows: bool,
-    overflow_line: Option<isize>,
-    inset_i: f32,
-    extra_b: f32,
-    frame_b: f32,
-    frame_i: f32,
-    inherited_rows: bool,
+pub(crate) struct Item {
+    pub(crate) id: BoxId,
+    pub(crate) col: Placement,
+    pub(crate) row: Placement,
+    pub(crate) x: usize,
+    pub(crate) y: usize,
+    pub(crate) contribution: Contribution,
+    pub(crate) skip_cols: bool,
+    pub(crate) skip_rows: bool,
+    pub(crate) overflow_line: Option<isize>,
+    pub(crate) inset_i: f32,
+    pub(crate) extra_b: f32,
+    pub(crate) frame_b: f32,
+    pub(crate) frame_i: f32,
+    pub(crate) inherited_rows: bool,
     /// Sizes of the column that the item has in its subgrid, and its own smallest and largest
     /// width, if that column is not one of the root grid.
-    own_col: Option<OwnColumn>,
-    tried: Option<Tried>,
+    pub(crate) own_col: Option<OwnColumn>,
+    pub(crate) tried: Option<Tried>,
 }
 /// The layout of an item at the height of its content, which is there to size its rows. The trial
 /// is only here if it can become the layout of the item.
 #[derive(Clone, Copy)]
-struct Tried {
+pub(crate) struct Tried {
     area_inline: f32,
     inline: f32,
     outer: f32, // The height with the margins.
@@ -165,13 +165,13 @@ struct AutoRowCols<'a> {
     origin_b: f32,
 }
 #[derive(Clone, Copy)]
-struct ItemSet<'a> {
-    items: &'a [Item],
-    extra: &'a [Item],
+pub(crate) struct ItemSet<'a> {
+    pub(crate) items: &'a [Item],
+    pub(crate) extra: &'a [Item],
 }
-struct GridSize {
-    rows: usize,
-    cols: usize,
+pub(crate) struct GridSize {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
 }
 struct Occupancy {
     bits: Vec<u64>,
@@ -2399,7 +2399,7 @@ enum AxisLine {
     Span { count: usize, name: Option<String> },
 }
 
-fn resolve_axis(
+pub(crate) fn resolve_axis(
     lines: (GridLine, GridLine),
     rare: Option<&GridRareStyle>,
     axis: Axis,
@@ -2572,7 +2572,7 @@ fn line_index(line: GridLine, count: usize) -> Option<isize> {
     }
 }
 
-fn auto_tracks<'a>(style: &'a BoxStyle, axis: Axis) -> &'a [TrackSize] {
+pub(crate) fn auto_tracks<'a>(style: &'a BoxStyle, axis: Axis) -> &'a [TrackSize] {
     let single = match axis {
         Axis::Columns => &style.grid_auto_columns,
         Axis::Rows => &style.grid_auto_rows,
@@ -2881,7 +2881,7 @@ fn expanded_tracks(
         GridTrackList::Subgrid => Vec::new(),
     }
 }
-fn track_count(
+pub(crate) fn track_count(
     list: &GridTrackList,
     parent: Option<&SubgridTracks>,
     basis: Option<f32>,
@@ -2944,7 +2944,7 @@ fn subgrid_content_tracks(
     }
 }
 
-fn offsets(items: &[Item]) -> (usize, usize) {
+pub(crate) fn offsets(items: &[Item]) -> (usize, usize) {
     let least = |axis: Axis| {
         items
             .iter()
@@ -2965,7 +2965,7 @@ fn offsets(items: &[Item]) -> (usize, usize) {
     )
 }
 
-fn place(
+pub(crate) fn place(
     items: &mut [Item],
     style: &BoxStyle,
     nr: usize,
@@ -3441,7 +3441,7 @@ fn auto_def(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tracks(
+pub(crate) fn tracks(
     list: &GridTrackList,
     auto: &[TrackSize],
     count: usize,
@@ -3550,7 +3550,7 @@ fn inherited_track(value: f32) -> Track {
 }
 /// The column of an item in a subgrid that only takes over the rows of its grid.
 #[derive(Clone, Copy)]
-struct OwnColumn {
+pub(crate) struct OwnColumn {
     min: Sizing,
     max: Sizing,
     /// The smallest and the largest width of the item.
@@ -3624,7 +3624,7 @@ fn skipped_axis(i: &Item, axis: Axis) -> bool {
         Axis::Rows => i.skip_rows,
     }
 }
-fn size_tracks(
+pub(crate) fn size_tracks(
     mut tracks: Vec<Track>,
     items: ItemSet<'_>,
     axis: Axis,
@@ -5990,7 +5990,7 @@ fn reverse_subgrid(slice: SubgridTracks, reversed: bool) -> SubgridTracks {
         slice
     }
 }
-fn positions_aligned(
+pub(crate) fn positions_aligned(
     v: &[f32],
     gap: f32,
     origin: f32,
@@ -6156,7 +6156,7 @@ fn apply_auto_fit_collapse(keep: &[bool], offset: usize, items: &mut [Item], axi
 fn at(v: &[f32], i: usize, fallback: f32) -> f32 {
     v.get(i).copied().unwrap_or(fallback)
 }
-fn span_size(v: &[f32], start: usize, span: usize, gap: f32) -> f32 {
+pub(crate) fn span_size(v: &[f32], start: usize, span: usize, gap: f32) -> f32 {
     let end = start.saturating_add(span).min(v.len());
     if start >= end {
         0.0

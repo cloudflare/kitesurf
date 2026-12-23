@@ -10,6 +10,8 @@ mod content;
 mod flex;
 mod flex_probe;
 mod flow;
+mod grid;
+mod grid_probe;
 mod island;
 mod probe;
 mod record;
@@ -19,5 +21,6 @@ mod table_probe;
 mod walk;
 
 pub use flex_probe::flex_probe;
+pub use grid_probe::grid_report;
 pub use probe::SweepProbe;
 pub use table_probe::TableProbe;
