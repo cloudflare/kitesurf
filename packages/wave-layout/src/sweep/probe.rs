@@ -13,6 +13,7 @@ use wave_text::TextContext;
 
 use super::flow::Frame;
 use super::island::{Island, Islands, OldLayout};
+use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
     RECORD_POSITIONED,
@@ -31,10 +32,12 @@ const MAX_LISTED: usize = 12;
 pub struct SweepProbe {
     islands: Vec<Island>,
     records: Records,
+    kept: Kept,
     widths: WordWidths,
     report: String,
     stops: u32,
     state_bytes: usize,
+    generation: u32,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -51,6 +54,7 @@ impl SweepProbe {
         };
         let mut islands = Islands::record(old);
         let (mut records, mut state) = (Records::default(), State::default());
+        let generation = text.fonts.generation();
         let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
         records.stats.enable();
         Sweep::new(
@@ -77,6 +81,7 @@ impl SweepProbe {
             records,
             widths: finder.into_widths(),
             report,
+            generation,
             ..Self::default()
         }
     }
@@ -104,8 +109,10 @@ impl SweepProbe {
         text: &mut TextContext,
         step: f32,
         stops: u32,
+        root_width: Option<f32>,
     ) {
-        self.records = Records::default();
+        let last = std::mem::take(&mut self.records);
+        self.kept.start(last, self.generation);
         (self.stops, self.state_bytes) = (0, 0);
         let old = OldLayout {
             boxes: &engine.boxes,
@@ -125,6 +132,8 @@ impl SweepProbe {
                 &mut self.records,
                 &mut state,
             );
+            sweep.root_width = root_width;
+            sweep.kept = Some(&mut self.kept);
             if sweep.run(bottom) {
                 break;
             }
@@ -134,6 +143,7 @@ impl SweepProbe {
         }
         self.islands = islands.into_list();
         self.widths = finder.into_widths();
+        self.generation = text.fonts.generation();
     }
 
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.
@@ -191,13 +201,15 @@ impl SweepProbe {
         let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
+             \"paragraphBytes\":{},\"keptHits\":{},\"keptAsked\":{},\"stops\":{},\"stateBytes\":{},\"islandBytes\":{},\
              \"sizes\":[{},{},{}]}}",
             hash,
             self.records.blocks.len(),
             self.records.paragraphs.len(),
             self.records.blocks.bytes(),
             self.records.paragraphs.bytes(),
+            self.kept.hits,
+            self.kept.asked,
             self.stops,
             self.state_bytes,
             self.islands.capacity() * size_of::<Island>(),

@@ -83,7 +83,7 @@ impl Sweep<'_, '_> {
         height_basis: Option<f32>,
     ) -> ConstraintSpace {
         let mut space = ConstraintSpace::for_viewport(
-            self.doc.viewport().width,
+            self.viewport_width(),
             self.doc.viewport().height,
             style.writing_mode,
             style.direction,

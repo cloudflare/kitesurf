@@ -432,7 +432,7 @@ impl Sweep<'_, '_> {
             PhysicalRect {
                 x: -rounded.x,
                 y: -rounded.y,
-                width: viewport.width,
+                width: self.viewport_width(),
                 height: viewport.height,
             }
         };

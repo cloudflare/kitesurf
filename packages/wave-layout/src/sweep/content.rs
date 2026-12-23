@@ -16,6 +16,7 @@ use super::flow::{
     FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
 use super::island::{Island, Reason};
+use super::kept::Ask;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
@@ -396,6 +397,31 @@ impl Sweep<'_, '_> {
         } else {
             frame.used.pct_height
         };
+        let first_node = run.first.unwrap_or(container);
+        let clean = atomics.is_empty()
+            && run.atomics.is_empty()
+            && run.positioned.is_empty()
+            && !run.has_float
+            && run.pieces.is_empty()
+            && !self.has_floats();
+        let ask = Ask {
+            first: first_node,
+            block: container,
+            width,
+            edges_x,
+            hash: self.styles.get(style).hash,
+            generation: self.finder.text.fonts.generation(),
+            clean,
+            all: is_all,
+            marks: self.marks,
+        };
+        let kept = self
+            .kept
+            .as_deref_mut()
+            .and_then(|kept| kept.paragraph(&ask));
+        if let Some(old) = kept {
+            return self.kept_lines(index, run, first_node, old);
+        }
         let mut specs = Vec::new();
         if !atomics.is_empty() {
             specs.extend(atomics.iter().map(|&(_, spec)| spec));
@@ -604,6 +630,28 @@ impl Sweep<'_, '_> {
             }
         }
         self.position_run(run, paragraph, &oofs);
+        true
+    }
+
+    /// Place the lines of a kept paragraph and write its record with the new y.
+    fn kept_lines(&mut self, index: usize, run: &Run, first: NodeId, old: ParagraphRecord) -> bool {
+        let placed = self.place_lines(index);
+        let frame = &mut self.state.frames[index];
+        let y = frame.used.edge_top + placed;
+        frame.cursor = placed + old.height;
+        frame.note_baselines(y + old.first_baseline, y + old.last_baseline);
+        frame.note_reach(y, y + old.height);
+        let paragraph = self.records.paragraphs.push(ParagraphRecord {
+            block: frame.record,
+            first,
+            lines: old.lines,
+            y,
+            height: old.height,
+            first_baseline: old.first_baseline,
+            last_baseline: old.last_baseline,
+            widths: old.widths,
+        });
+        self.position_run(run, paragraph, &[]);
         true
     }
 
@@ -1031,7 +1079,7 @@ impl Sweep<'_, '_> {
             Some(width) => width,
             None => {
                 let mut space = ConstraintSpace::for_viewport(
-                    self.doc.viewport().width,
+                    self.viewport_width(),
                     self.doc.viewport().height,
                     mode,
                     dir,

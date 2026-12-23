@@ -307,7 +307,7 @@ impl Sweep<'_, '_> {
         let viewport = self.doc.viewport();
         let direction = self.styles.get(style).style.direction;
         let mut space = ConstraintSpace::for_viewport(
-            viewport.width,
+            self.viewport_width(),
             viewport.height,
             WritingMode::HorizontalTb,
             direction,
@@ -1188,7 +1188,7 @@ impl<'a> Sweep<'a, '_> {
             align,
         );
         let mut space = ConstraintSpace::for_viewport(
-            self.doc.viewport().width,
+            self.viewport_width(),
             self.doc.viewport().height,
             WritingMode::HorizontalTb,
             own.direction,

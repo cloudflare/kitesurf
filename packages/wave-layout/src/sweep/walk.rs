@@ -17,7 +17,9 @@ use super::flow::{
     resolve_in, Ending, Frame, Strut, FRAME_AUTO_HEIGHT, FRAME_BFC, FRAME_END_TAKEN, FRAME_FLAT,
     FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID, FRAME_TOP_OPEN,
 };
+use super::dirty::Marks;
 use super::island::{Islands, Reason};
+use super::kept::Kept;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
     BlockRecord, Chunks, CounterPieces, ParagraphRecord, PositionedRecord, RecordList, NO_BASELINE,
@@ -106,6 +108,9 @@ pub(super) struct Sweep<'a, 'r> {
     float_pool: Vec<Vec<Option<Floats>>>,
     pub(super) intrinsic: super::intrinsic::Cache,
     pub(super) work: nested::Work<'a>,
+    pub(super) kept: Option<&'r mut Kept>,
+    pub(super) marks: Option<&'r Marks>,
+    pub(super) root_width: Option<f32>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -139,8 +144,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
             float_pool: Vec::new(),
             intrinsic: super::intrinsic::Cache::default(),
             work: nested::Work::default(),
+            kept: None,
+            marks: None,
+            root_width: None,
             state,
         }
+    }
+
+    /// The width of the root containing block, or the viewport's when it is not overridden.
+    pub(super) fn viewport_width(&self) -> f32 {
+        self.root_width.unwrap_or_else(|| self.doc.viewport().width)
     }
 
     /// Lay out blocks until one starts below `bottom`. Returns whether the page is done.
@@ -283,7 +296,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let parent = self.state.frames.last();
         let parent_style = parent.map(|parent| parent.style);
         let (basis, height_basis) = parent
-            .map_or((viewport.width, Some(viewport.height)), |parent| {
+            .map_or((self.viewport_width(), Some(viewport.height)), |parent| {
                 (parent.used.width, parent.used.pct_height)
             });
         // The containing block decides the inline start edge; the root box is its own container.

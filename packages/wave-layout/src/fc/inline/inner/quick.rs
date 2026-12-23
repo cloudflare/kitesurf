@@ -382,6 +382,15 @@ fn count_bytes(doc: &Document, nodes: &[NodeId]) -> u64 {
     total
 }
 
+/// Whether the inline edges of a style resolve to the same width at every paragraph width.
+fn fixed_inline_edges(style: &BoxStyle) -> bool {
+    style.padding.iter().all(|v| matches!(v, LengthPct::Px(_)))
+        && style
+            .margin
+            .iter()
+            .all(|v| matches!(v, LengthPctAuto::Px(_) | LengthPctAuto::Auto))
+}
+
 fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8> {
     let fail = |fails: &mut [u32; STYLE_CHECKS], check: usize| {
         fails[check] += 1;
@@ -1245,6 +1254,10 @@ pub(super) fn collect_events(
                                 });
                         let style = boxes.style_by_id(style_id);
                         let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
+                        if !skip_edges && !fixed_inline_edges(style) {
+                            quick.stack = stack;
+                            return Err(R_INLINE_STYLE);
+                        }
                         if !skip_edges {
                             let edge = inline_edge(
                                 Some(node),
@@ -1769,6 +1782,7 @@ fn break_lines(
     indent: f32,
     strut_height: f32,
     wrap: bool,
+    break_word: bool,
     base: (f32, f32, f32),
 ) -> Lines {
     let mut lines = Lines {
@@ -1891,6 +1905,14 @@ fn break_lines(
     lines.height = block.max(0.0);
     lines.count = count;
     lines.widths = if wrap { [lo, hi] } else { [inline, inline] };
+    if wrap && break_word {
+        let widest = items
+            .iter()
+            .filter(|item| item.kind == Kind::Text)
+            .map(|item| item.width)
+            .fold(0.0f32, f32::max);
+        lines.widths[0] = lines.widths[0].max(widest);
+    }
     lines
 }
 
@@ -1925,6 +1947,7 @@ pub(super) fn line_from_items(
         indent,
         strut_height,
         style.white_space.allows_wrap(),
+        matches!(style.overflow_wrap, OverflowWrap::BreakWord),
         (extents.over, extents.under, extents.line_height),
     )
 }
@@ -1975,6 +1998,7 @@ pub(super) fn saved_lines(
         indent,
         strut_height,
         style.white_space.allows_wrap(),
+        matches!(style.overflow_wrap, OverflowWrap::BreakWord),
         (extents.over, extents.under, extents.line_height),
     ))
 }
@@ -2087,6 +2111,7 @@ pub(super) fn find(
         indent,
         strut_height,
         style.white_space.allows_wrap(),
+        matches!(style.overflow_wrap, OverflowWrap::BreakWord),
         (extents.over, extents.under, extents.line_height),
     );
     Some(lines)
