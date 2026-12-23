@@ -383,6 +383,9 @@ impl Builder<'_> {
 
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
+        if doc.element(node).is_some_and(shows_no_children) {
+            return;
+        }
         let is_details = doc
             .element(node)
             .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
@@ -2115,6 +2118,12 @@ fn box_kind_for_element(
         return Some(BoxKind::Replaced);
     }
     BoxKind::from_display(display)
+}
+
+/// Whether the children of an element are only for browsers that do not know it.
+fn shows_no_children(el: &ElementData) -> bool {
+    el.ns.is_html()
+        && (el.local_name == local_name!("meter") || el.local_name == local_name!("progress"))
 }
 
 fn is_replaced_tag(el: &ElementData) -> bool {
