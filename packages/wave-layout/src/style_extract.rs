@@ -3152,6 +3152,15 @@ fn font_feature_settings(
         .collect()
 }
 
+/// Whether a computed style is inline, and whether its position is static.
+pub(crate) fn inline_position(cv: &ComputedValues) -> (bool, bool) {
+    let b = cv.get_box();
+    (
+        display_mode(b.display) == DisplayMode::Inline,
+        position_kind(b.position) == PositionKind::Static,
+    )
+}
+
 /// Whether an atomic box can be placed by the quick line breaker: static position and baseline.
 pub(crate) fn atomic_quick_ok(cv: &ComputedValues) -> bool {
     let b = cv.get_box();

@@ -1747,17 +1747,6 @@ pub(super) fn collect_events(
                         {
                             let spec = &atomics[next_atomic];
                             next_atomic += 1;
-                            let Some((style_id, _)) = element_style(boxes, doc, node) else {
-                                quick.stack = stack;
-                                return Err(R_ELEMENT);
-                            };
-                            let style = boxes.style_by_id(style_id);
-                            if style.vertical_align != VerticalAlign::Baseline
-                                || style.position != crate::style_extract::PositionKind::Static
-                            {
-                                quick.stack = stack;
-                                return Err(R_ATOMIC);
-                            }
                             let (width, over, under, line_height) =
                                 super::quick_boxes::atomic_metrics(spec);
                             let break_after = quick.style_list[parent_qs as usize]
@@ -2775,9 +2764,7 @@ pub(super) fn find(
     if !atomics.is_empty() {
         let align_bad = !matches!(
             style.text_align,
-            crate::style_extract::TextAlign::Start
-                | crate::style_extract::TextAlign::Left
-                | crate::style_extract::TextAlign::Justify
+            crate::style_extract::TextAlign::Start | crate::style_extract::TextAlign::Left
         ) || matches!(
             style.text_align_last,
             Some(
@@ -2793,6 +2780,25 @@ pub(super) fn find(
                 .unwrap_or(false);
             if !ok {
                 bad = true;
+                break;
+            }
+            let mut parent = doc.links(spec.node).and_then(|links| links.parent);
+            while let Some(node) = parent {
+                let Some((inline, static_pos)) =
+                    doc.with_computed_style(node, crate::style_extract::inline_position)
+                else {
+                    break;
+                };
+                if !inline {
+                    break;
+                }
+                if !static_pos {
+                    bad = true;
+                    break;
+                }
+                parent = doc.links(node).and_then(|links| links.parent);
+            }
+            if bad {
                 break;
             }
         }
