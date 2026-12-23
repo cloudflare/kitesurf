@@ -5,7 +5,7 @@
 //! Where lists of children changed since the last layout. Damage alone would only say that some
 //! boxes of the page are not right any more, and all of them would have to be built again.
 
-use crate::{Damage, Document, NodeId};
+use crate::{Damage, Document, NodeId, NodeKind};
 
 /// A script that changes more places than this at once mostly fills a page.
 /// Building all of its boxes is not much more work then.
@@ -45,21 +45,50 @@ impl ChildPlace {
 /// The changes in the order in which they were made. There can be several for one place, and some
 /// are out of date once a later one moved the child again.
 #[derive(Clone, Debug, Default)]
-pub struct ChildChanges(Vec<ChildChange>);
+pub struct ChildChanges {
+    changes: Vec<ChildChange>,
+    /// A removed child that made boxes leaves boxes to drop.
+    removed_boxes: bool,
+}
 
 impl ChildChanges {
-    fn note(&mut self, change: ChildChange) -> bool {
-        if !self.0.contains(&change) {
-            if self.0.len() == MAX_CHANGES {
+    fn note(&mut self, change: ChildChange, removed_boxes: bool) -> bool {
+        self.removed_boxes |= removed_boxes;
+        if !self.changes.contains(&change) {
+            if self.changes.len() == MAX_CHANGES {
                 return false;
             }
-            self.0.push(change);
+            self.changes.push(change);
         }
         true
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.changes.is_empty()
+    }
+
+    /// Whether the new or removed children of these changes can make a box.
+    fn makes_boxes(&self, doc: &Document) -> bool {
+        self.removed_boxes
+            || self.changes.iter().any(|change| match change.place {
+                ChildPlace::New(node) => node_makes_boxes(doc, node),
+                _ => false,
+            })
+    }
+}
+
+/// Whether `node` makes a box: an element with a computed display other than none, or non-empty
+/// text. Comments and the elements of a document head have none.
+fn node_makes_boxes(doc: &Document, node: NodeId) -> bool {
+    let Some(links) = doc.links(node) else {
+        return false;
+    };
+    match links.kind {
+        NodeKind::Element => doc
+            .with_computed_style(node, |cv| !cv.get_box().display.is_none())
+            .unwrap_or(true),
+        NodeKind::Text => doc.text(node).is_some_and(|text| !text.is_empty()),
+        _ => false,
     }
 }
 
@@ -73,7 +102,15 @@ impl Document {
             && !asks_for_all
                 .into_iter()
                 .any(|damage| self.damage.contains(damage));
-        (!changes.is_empty() && is_known).then_some(changes.0.as_slice())
+        (!changes.is_empty() && is_known).then_some(changes.changes.as_slice())
+    }
+
+    /// Whether the changed child lists of this pass can make or drop a box.
+    pub fn child_changes_make_boxes(&self) -> bool {
+        let Some(rare) = self.rare_doc.as_deref() else {
+            return false;
+        };
+        rare.child_changes.makes_boxes(self)
     }
 
     /// Take the changes out while something else uses the damage, which counts them as well. They
@@ -100,6 +137,10 @@ impl Document {
         }
     }
 
+    pub(crate) fn node_makes_boxes(&self, node: NodeId) -> bool {
+        node_makes_boxes(self, node)
+    }
+
     /// Put back the changes that a restyle has seen. If it found out that other elements need new
     /// boxes too, there is no use in knowing where some of them go.
     pub(crate) fn settle_child_changes(&mut self, changes: ChildChanges, needs_others: bool) {
@@ -114,7 +155,7 @@ impl Document {
     }
 
     pub(crate) fn note_new_child(&mut self, parent: NodeId, child: NodeId) {
-        self.note_child_change(parent, Some(ChildPlace::New(child)));
+        self.note_child_change(parent, Some(ChildPlace::New(child)), false);
     }
 
     /// Where `child` is among its siblings, to name the gap once it is gone. An only child has no
@@ -127,14 +168,23 @@ impl Document {
 
     /// Damage what the page shows of the children of `parent`. Without a place, the list is empty
     /// now, and then the element itself can get another box.
-    pub(crate) fn note_child_change(&mut self, parent: NodeId, place: Option<ChildPlace>) {
+    pub(crate) fn note_child_change(
+        &mut self,
+        parent: NodeId,
+        place: Option<ChildPlace>,
+        removed_boxes: bool,
+    ) {
         if !self.is_in_document(parent) {
             self.damage.insert(Damage::TEXT);
             return;
         }
         let change = place.map(|place| ChildChange { parent, place });
         let is_noted = !self.has_emptied_element()
-            && change.is_some_and(|change| self.rare_doc_mut().child_changes.note(change));
+            && change.is_some_and(|change| {
+                self.rare_doc_mut()
+                    .child_changes
+                    .note(change, removed_boxes)
+            });
         if is_noted {
             self.damage.insert(Damage::TEXT);
         } else {

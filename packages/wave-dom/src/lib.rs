@@ -5563,7 +5563,8 @@ impl Document {
         }
         self.maybe_refresh_base_after_insert(child, true);
         if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            self.note_child_change(old, old_place);
+            let removed_boxes = self.node_makes_boxes(child);
+            self.note_child_change(old, old_place, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
             self.mark_append_damage(parent, child, old_parent.is_none());
@@ -5598,10 +5599,11 @@ impl Document {
         parent: Option<NodeId>,
         place: Option<ChildPlace>,
         emptied: Option<Emptied>,
+        removed_boxes: bool,
     ) {
         if emptied.is_none() || self.emptied().is_some() {
             if let Some(parent) = parent {
-                self.note_child_change(parent, place);
+                self.note_child_change(parent, place, removed_boxes);
             }
             return;
         }
@@ -5758,7 +5760,8 @@ impl Document {
         }
         self.maybe_refresh_base_after_insert(child, false);
         if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            self.note_child_change(old, old_place);
+            let removed_boxes = self.node_makes_boxes(child);
+            self.note_child_change(old, old_place, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
             self.note_new_child(parent, child);
@@ -5852,7 +5855,8 @@ impl Document {
         }
         self.maybe_refresh_base_after_removal(node);
         if !leaves_field {
-            self.mark_removal_damage(old_parent, place, emptied);
+            let removed_boxes = self.node_makes_boxes(node);
+            self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
         }
         self.sync_url_target_after_move(node);
     }
@@ -5924,6 +5928,7 @@ impl Document {
             self.update_control_after_child_remove(parent, node);
         }
         self.maybe_refresh_base_after_removal(node);
+        let removed_boxes = self.node_makes_boxes(node);
         self.free_subtree(node, on_drop);
         if old_parent == Some(self.root)
             && self
@@ -5939,7 +5944,7 @@ impl Document {
             }
         }
         if !leaves_field {
-            self.mark_removal_damage(old_parent, place, emptied);
+            self.mark_removal_damage(old_parent, place, emptied, removed_boxes);
         }
         self.sync_url_target_if_dirty();
         true
