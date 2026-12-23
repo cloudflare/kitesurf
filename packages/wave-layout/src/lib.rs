@@ -47,7 +47,9 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 
-use crate::box_builder::{build_box_tree_with_skips, form_control_metadata_changed, sync_dirty_styles};
+use crate::box_builder::{
+    build_box_tree_with_skips, element_box_style, form_control_metadata_changed, sync_dirty_styles,
+};
 use crate::box_tree::kept_boxes::KeptBoxes;
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::context::{ConstraintSpace, ExclusionSpace};
@@ -476,11 +478,24 @@ impl LayoutEngine {
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
         let auto_changed = self.auto_skipped != self.auto_skipped_applied;
+        // A scroll that only flips which `auto` boxes skip their contents needs no new boxes:
+        // their styles change in place, and layout reuses every cached subtree around them.
+        let auto_in_place = auto_changed
+            && self.has_laid_out
+            && !quirks_changed
+            && !style_epoch_changed
+            && !font_generation_changed
+            && !needs_other_boxes
+            && self.boxes.root().is_some()
+            && dirty.nodes().is_empty()
+            && doc.child_changes().is_none()
+            && !doc.damage().contains(Damage::CONSTRUCT_BOX)
+            && !doc.damage().contains(Damage::COUNTERS);
         let mut needs_boxes = needs_other_boxes
             || quirks_changed
             || !self.has_laid_out
             || style_epoch_changed
-            || auto_changed
+            || (auto_changed && !auto_in_place)
             || self.boxes.root().is_none();
         // New children ask for new boxes too, but it is known where those go. All other damage of
         // that kind can be anywhere.
@@ -492,7 +507,8 @@ impl LayoutEngine {
         }
         if !needs_boxes || has_known_changes {
             self.boxes.rename_texts(doc.replaced_texts());
-            let can_stay = incremental && has_same_inputs && !font_generation_changed;
+            let can_stay =
+                incremental && has_same_inputs && !font_generation_changed && !auto_changed;
             let changes = changes.unwrap_or(&[]);
             if can_stay && self.lay_out_in_place(doc, text, &dirty, changes) {
                 return &self.fragments;
@@ -519,7 +535,7 @@ impl LayoutEngine {
             self.forget_layouts_around_sticky_boxes();
         }
         if !needs_boxes && reuse_allowed {
-            needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts);
+            needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts, auto_changed);
         }
         if needs_boxes {
             reuse_allowed &= !metadata_changed;
@@ -569,7 +585,10 @@ impl LayoutEngine {
             self.last_quirks = quirks;
             return &self.fragments;
         };
-        if !self.record_layout_off {
+        // The sweep lays out the whole page from its records, so it cannot reuse the cached
+        // subtrees that an in-place `auto` change just kept.
+        let use_records = !self.record_layout_off && !(auto_in_place && self.records.is_none());
+        if use_records {
             let viewport_size = PhysicalSize {
                 width: viewport.width,
                 height: viewport.height,
@@ -677,7 +696,11 @@ impl LayoutEngine {
         doc: &Document,
         dirty: &DirtyNodes<'_>,
         fonts: &FontRegistry,
+        auto_changed: bool,
     ) -> bool {
+        if auto_changed {
+            self.restyle_auto_boxes(doc);
+        }
         if dirty.are_only_texts() {
             // An element around the text can have an equal style at another address by now, and
             // a new style can get the address of its old one.
@@ -694,6 +717,66 @@ impl LayoutEngine {
             self.cache.invalidate_box(id);
         }
         true
+    }
+
+    /// Give the `auto` boxes whose visibility flipped their new styles in place. Their cached
+    /// layouts and those of their ancestors are dropped; everything else keeps its layout.
+    fn restyle_auto_boxes(&mut self, doc: &Document) {
+        if self.auto_skipped == self.auto_skipped_applied {
+            return;
+        }
+        let flipped: Vec<NodeId> = self
+            .auto_skipped
+            .symmetric_difference(&self.auto_skipped_applied)
+            .copied()
+            .collect();
+        let mut boxes: Vec<BoxId> = Vec::new();
+        for node in flipped {
+            for &frag in self.fragments.fragments_for_node(node) {
+                if let Some(box_id) = self.fragments.get(frag).map(|fragment| fragment.box_id) {
+                    if !boxes.contains(&box_id) {
+                        boxes.push(box_id);
+                    }
+                }
+            }
+        }
+        let mut updates = Vec::new();
+        for box_id in boxes {
+            let Some(node) = self.boxes.get(box_id).and_then(|node| node.node_id) else {
+                continue;
+            };
+            let Some(el) = doc.element(node) else {
+                continue;
+            };
+            let Some(style) = doc.with_computed_style(node, |computed| {
+                let mut style = element_box_style(doc, node, el, computed);
+                if self.auto_skipped.contains(&node) {
+                    style.skip_auto_contents();
+                    if let Some(size) = self.auto_sizes.get(&node).copied() {
+                        style.apply_remembered_size(size);
+                    }
+                }
+                style
+            }) else {
+                continue;
+            };
+            let hash = style.hash64();
+            let sid = self
+                .boxes
+                .find_style_with_hash(&style, hash)
+                .unwrap_or_else(|| self.boxes.push_style_hashed(style, hash));
+            updates.push((box_id, sid));
+        }
+        self.boxes.set_auto_skipped(self.auto_skipped.clone());
+        self.auto_skipped_applied = self.auto_skipped.clone();
+        for id in self.boxes.restyle_boxes(updates) {
+            self.cache.prepared.forget_around(&self.boxes, id);
+            let mut current = Some(id);
+            while let Some(ancestor) = current {
+                self.cache.invalidate_box(ancestor);
+                current = self.boxes.get(ancestor).and_then(|node| node.parent);
+            }
+        }
     }
 
     /// Carry the cached layouts of unchanged boxes over to their ids in `new_boxes`. A subgrid has

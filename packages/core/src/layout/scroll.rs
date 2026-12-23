@@ -550,7 +550,7 @@ impl DomHandle {
             auto_changed = doc.layout.set_page_scroll(next.x, next.y);
             doc.enqueue_visible_lazy_images();
             if auto_changed {
-                doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+                doc.mark_damage(Damage::LAYOUT | Damage::PAINT);
             }
         }
         if auto_changed {
@@ -630,7 +630,7 @@ impl DomHandle {
             if changed {
                 doc.enqueue_visible_lazy_images();
                 doc.mark_damage(if auto_changed {
-                    Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT
+                    Damage::LAYOUT | Damage::PAINT
                 } else {
                     Damage::PAINT
                 });
@@ -702,7 +702,7 @@ impl DomHandle {
                 let auto_changed = doc.layout.recheck_auto_visibility();
                 doc.enqueue_visible_lazy_images();
                 doc.mark_damage(if auto_changed {
-                    Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT
+                    Damage::LAYOUT | Damage::PAINT
                 } else {
                     Damage::PAINT
                 });
