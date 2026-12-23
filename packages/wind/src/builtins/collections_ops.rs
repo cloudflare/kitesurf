@@ -26,45 +26,99 @@ thread_local! {
 /// Every pair that `same_value_zero` accepts must hash alike, whatever its representation.
 /// Objects and symbols hash their id, which is stable because the collector never moves them.
 pub fn hash_value(value: Value, heap: &mut Heap) -> u32 {
-    let mut hasher = FxHasher::default();
+    hash_parts(value, &mut heap.strings, &heap.bigints)
+}
+
+/// Fold high IEEE-754 exponent and mantissa bits into the low half before multiplying.
+/// Small integers stored as doubles have 45+ trailing zero bits and would otherwise cluster.
+#[inline(always)]
+fn mix64(domain: u8, bits: u64) -> u32 {
+    let folded = (bits ^ (bits >> 32)).wrapping_add(u64::from(domain));
+    let mixed = folded.wrapping_mul(0x517c_c1b7_2722_0a95);
+    (mixed ^ (mixed >> 32)) as u32
+}
+
+#[inline]
+pub(crate) fn hash_parts(
+    value: Value,
+    strings: &mut crate::string::StringArena,
+    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+) -> u32 {
     if value.is_number() {
-        hasher.write_u8(DOMAIN_NUMBER);
-        hasher.write_u64(number_bits(value));
-    } else if let Some(id) = value.as_string() {
-        hasher.write_u8(DOMAIN_STRING);
-        hasher.write_u32(heap.strings.hash_of(id));
-    } else if let Some(id) = value.as_bigint() {
-        hasher.write_u8(DOMAIN_BIGINT);
-        hash_bigint(&mut hasher, heap, id);
-    } else {
-        hasher.write_u8(DOMAIN_RAW);
-        hasher.write_u64(value.to_bits());
+        return mix64(DOMAIN_NUMBER, number_bits(value));
     }
-    let hash = hasher.finish();
-    (hash ^ (hash >> 32)) as u32
+    if let Some(id) = value.as_string() {
+        return mix64(DOMAIN_STRING, u64::from(strings.hash_of(id)));
+    }
+    if let Some(id) = value.as_bigint() {
+        let mut hasher = FxHasher::default();
+        hasher.write_u8(DOMAIN_BIGINT);
+        hash_bigint_in(&mut hasher, bigints, id);
+        let hash = hasher.finish();
+        return (hash ^ (hash >> 32)) as u32;
+    }
+    mix64(DOMAIN_RAW, value.to_bits())
+}
+
+/// Objects, symbols, booleans, `null`, and `undefined` only match identical bit patterns.
+/// Knowing this lets scans reject mismatches inline without calling the slow path.
+#[inline(always)]
+fn is_bit_unique(key: Value) -> bool {
+    key.is_object() || key.is_symbol() || key.is_bool() || key.is_nullish()
 }
 
 /// Compares `left` and `right` with ECMAScript `SameValueZero`.
 pub fn same_value_zero(left: Value, right: Value, heap: &Heap) -> bool {
+    same_value_zero_parts(left, right, &heap.strings, &heap.bigints)
+}
+
+#[inline(always)]
+pub(crate) fn same_value_zero_parts(
+    left: Value,
+    right: Value,
+    strings: &crate::string::StringArena,
+    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+) -> bool {
     #[cfg(test)]
     COMPARISONS.set(COMPARISONS.get() + 1);
     if left.to_bits() == right.to_bits() {
         return true;
     }
+    if is_bit_unique(right) || Value::both_i32(left, right) {
+        return false;
+    }
+    same_value_zero_slow(left, right, strings, bigints)
+}
+
+#[inline(never)]
+fn same_value_zero_slow(
+    left: Value,
+    right: Value,
+    strings: &crate::string::StringArena,
+    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+) -> bool {
     if Value::both_number(left, right) {
         return Value::same_value_zero(left, right);
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return string_eq(heap, a, b);
+        return string_eq_in(strings, a, b);
     }
     if let (Some(a), Some(b)) = (left.as_bigint(), right.as_bigint()) {
-        return bigint_eq(heap, a, b);
+        return bigint_eq_in(bigints, a, b);
     }
     false
 }
 
+#[inline(always)]
 fn number_bits(value: Value) -> u64 {
-    let number = value.as_f64().unwrap_or(f64::NAN);
+    if let Some(int) = value.as_i32() {
+        return if int == 0 {
+            0
+        } else {
+            f64::from(int).to_bits()
+        };
+    }
+    let number = value.as_f64_unchecked();
     if number.is_nan() {
         return CANON_NAN;
     }
@@ -74,25 +128,32 @@ fn number_bits(value: Value) -> u64 {
     number.to_bits()
 }
 
-fn hash_bigint(hasher: &mut FxHasher, heap: &Heap, id: BigIntId) {
-    match heap.bigint(id) {
+fn hash_bigint_in(
+    hasher: &mut FxHasher,
+    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    id: BigIntId,
+) {
+    match bigints.get_raw(id.raw()) {
         Some(value) => value.hash(hasher),
         None => hasher.write_u32(id.raw()),
     }
 }
 
-fn bigint_eq(heap: &Heap, left: BigIntId, right: BigIntId) -> bool {
-    match (heap.bigint(left), heap.bigint(right)) {
+fn bigint_eq_in(
+    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    left: BigIntId,
+    right: BigIntId,
+) -> bool {
+    match (bigints.get_raw(left.raw()), bigints.get_raw(right.raw())) {
         (Some(a), Some(b)) => a == b,
         _ => left == right,
     }
 }
 
-fn string_eq(heap: &Heap, left: StringId, right: StringId) -> bool {
+fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: StringId) -> bool {
     if left == right {
         return true;
     }
-    let strings = &heap.strings;
     let len = strings.len(left);
     if len != strings.len(right) {
         return false;

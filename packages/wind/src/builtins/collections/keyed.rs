@@ -6,86 +6,109 @@
 //! `(Value, Value)` entries select a `Map` and `Value` entries a `Set`.
 
 use crate::atom::Atom;
-use crate::builtins::collections_ops::{hash_value, same_value_zero};
-use crate::heap::{Entry, Heap, ObjHeader, ObjectKind, SlabClass};
+use crate::builtins::collections_ops::{hash_parts, same_value_zero_parts};
+use crate::heap::{Arena, BufferBytes, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
+use crate::string::StringArena;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
-struct Place {
-    at: Option<usize>,
-    hash: Option<u32>,
-}
-
-/// A scanned table never needs a hash, so a lookup in a small collection does not read the
-/// whole text of a long string key.
-fn locate<E: Entry>(heap: &mut Heap, payload: u32, key: Value) -> Option<Place> {
-    let table = E::arena(heap).get_raw(payload)?;
+#[inline]
+fn locate_in<E: Entry>(
+    table: &OrderedTable<E>,
+    key: Value,
+    strings: &mut StringArena,
+    bigints: &Arena<num_bigint::BigInt>,
+) -> (Option<usize>, Option<u32>) {
     if !table.is_indexed() {
-        let at = table.scan(|stored| same_value_zero(stored, key, heap));
-        return Some(Place { at, hash: None });
+        let at = table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints));
+        return (at, None);
     }
-    let hash = hash_value(key, heap);
-    let table = E::arena(heap).get_raw(payload)?;
-    let at = table.probe(hash, |stored| same_value_zero(stored, key, heap));
-    Some(Place {
-        at,
-        hash: Some(hash),
-    })
+    let hash = hash_parts(key, strings, bigints);
+    let at = table.probe(hash, |stored| {
+        same_value_zero_parts(stored, key, strings, bigints)
+    });
+    (at, Some(hash))
 }
 
-fn build_index<E: Entry>(heap: &mut Heap, payload: u32) {
-    let mut table = {
-        let Some(mut slot) = E::arena_mut(heap).get_raw_mut(payload) else {
-            return;
-        };
-        core::mem::take(&mut *slot)
-    };
-    table.build_index(|key| hash_value(key, heap));
-    if let Some(mut slot) = E::arena_mut(heap).get_raw_mut(payload) {
-        *slot = table;
+/// Inserts or updates `entry` inside an already-borrowed table without re-indexing the arena.
+/// Returns the entry slot only when a GC-managed reference was written there.
+#[inline]
+pub(super) fn store_in_table<E: Entry>(
+    table: &mut OrderedTable<E>,
+    entry: E,
+    strings: &mut StringArena,
+    bigints: &Arena<num_bigint::BigInt>,
+) -> Option<usize> {
+    let key = entry.key();
+    let (at, mut hash) = locate_in(table, key, strings, bigints);
+    if let Some(at) = at {
+        table.update(at, entry);
+        return entry.update_writes_gc_ref().then_some(at);
     }
-}
-
-pub(super) fn canonical_key(key: Value) -> Value {
-    match key.as_f64() {
-        Some(number) if number == 0.0 && number.is_sign_negative() => Value::from_i32(0),
-        _ => key,
+    if table.needs_index() {
+        table.build_index(|stored| hash_parts(stored, strings, bigints));
+        hash = Some(hash_parts(key, strings, bigints));
     }
+    let end = table.entries().len();
+    table.push(entry, hash);
+    entry.has_gc_ref().then_some(end)
 }
 
 pub(crate) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<E> {
-    let at = locate::<E>(&mut vm.heap, payload, key)?.at?;
-    E::arena(&vm.heap).get_raw(payload)?.get(at)
+    let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
+    let table = arena.get_raw(payload)?;
+    let (at, _) = locate_in(table, key, strings, bigints);
+    table.get(at?)
 }
 
 fn store<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
-    let heap = &mut vm.heap;
-    let Some(Place { at, mut hash }) = locate::<E>(heap, payload, entry.key()) else {
-        return;
-    };
-    let full = E::arena(heap)
-        .get_raw(payload)
-        .is_some_and(|table| table.needs_index());
-    if at.is_none() && full {
-        build_index::<E>(heap, payload);
-        hash = Some(hash_value(entry.key(), heap));
-    }
-    match at {
-        Some(at) => {
-            let Some(mut table) = E::arena_mut(heap).get_raw_mut_at(payload, at) else {
-                return;
-            };
+    let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
+    let write_at = arena.mutate_bytes(payload, |table| {
+        let key = entry.key();
+        let (at, mut hash) = locate_in(table, key, strings, bigints);
+        if let Some(at) = at {
             table.update(at, entry);
+            return (entry.update_writes_gc_ref().then_some(at), None);
         }
-        None => {
-            let table = E::arena(heap).get_raw(payload);
-            let end = table.map_or(0, |table| table.entries().len());
-            let Some(mut table) = E::arena_mut(heap).get_raw_mut_at(payload, end) else {
-                return;
-            };
-            table.push(entry, hash);
+        let before = table.buffer_bytes();
+        if table.needs_index() {
+            table.build_index(|stored| hash_parts(stored, strings, bigints));
+            hash = Some(hash_parts(key, strings, bigints));
         }
+        let end = table.entries().len();
+        table.push(entry, hash);
+        let after = table.buffer_bytes();
+        (entry.has_gc_ref().then_some(end), Some((before, after)))
+    });
+    if let Some(Some(at)) = write_at {
+        arena.note_write_at(payload, at);
+    }
+}
+
+pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
+    let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
+    let compacted = {
+        let Some(mut table) = arena.get_raw_mut_removing(payload) else {
+            return false;
+        };
+        let (Some(at), hash) = locate_in(&table, key, strings, bigints) else {
+            return false;
+        };
+        table.remove(at, hash)
+    };
+    if compacted {
+        arena.note_write(payload);
+    }
+    true
+}
+
+#[inline(always)]
+pub(super) fn canonical_key(key: Value) -> Value {
+    if key.to_bits() == (-0.0_f64).to_bits() {
+        Value::ZERO
+    } else {
+        key
     }
 }
 
@@ -95,19 +118,6 @@ pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
 
 pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     store(vm, payload, canonical_key(value));
-}
-
-pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
-    let heap = &mut vm.heap;
-    let Some(Place { at: Some(at), hash }) = locate::<E>(heap, payload, key) else {
-        return false;
-    };
-    let arena = E::arena_mut(heap);
-    let table = arena.get_raw_mut_removing(payload);
-    if table.is_some_and(|mut table| table.remove(at, hash)) {
-        arena.note_write(payload);
-    }
-    true
 }
 
 pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {

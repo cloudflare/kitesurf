@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 43] = [
+const KNOWN_NAMES: [&str; 44] = [
     "prototype",
     "length",
     "name",
@@ -59,6 +59,7 @@ const KNOWN_NAMES: [&str; 43] = [
     "stack",
     "stackTraceLimit",
     "cause",
+    "add",
 ];
 /// Marks a symbol that no script can reach, whose text is the atom in the lower bits.
 /// Built-ins keep their state in properties with such names.
@@ -113,6 +114,7 @@ impl Atom {
     pub(crate) const STACK: Self = Self(40);
     pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
     pub(crate) const CAUSE: Self = Self(42);
+    pub(crate) const ADD: Self = Self(43);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -581,6 +583,7 @@ mod tests {
             (Atom::STACK, "stack"),
             (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
             (Atom::CAUSE, "cause"),
+            (Atom::ADD, "add"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());

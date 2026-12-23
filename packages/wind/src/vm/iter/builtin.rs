@@ -179,7 +179,7 @@ fn iteration_flags(vm: &mut Vm) -> u8 {
 }
 
 #[inline]
-fn is_intact(vm: &mut Vm) -> bool {
+pub(crate) fn is_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & ARRAY_INTACT != 0
 }
 
