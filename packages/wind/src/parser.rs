@@ -434,6 +434,16 @@ impl<'a> Parser<'a> {
 
     fn parse_script_program(&mut self) -> PResult<Program> {
         let (stmts, _) = self.parse_statement_list(false)?;
+        let single_expr = match stmts.as_slice() {
+            [stmt] => match self.arena.stmt(*stmt).kind {
+                StmtKind::Expr { expr } => Some(expr),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(expr) = single_expr {
+            self.mark_immediate_callee(expr);
+        }
         let body = self.arena.append_stmts(&stmts);
         let program = Program {
             arena: std::mem::take(&mut self.arena),

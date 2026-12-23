@@ -411,6 +411,74 @@ fn lazy_function_with_three_hundred_locals_sums() {
 }
 
 #[test]
+fn immediate_call_arguments_and_single_function_scripts_compile_at_once() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(0);
+    assert_eq!(
+        engine
+            .eval_script(
+                "(function (root, factory) { return factory(4) })(this, function (v) { return v + 3 })"
+            )
+            .expect("umd"),
+        "7"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (0, 0));
+
+    let mut realm = Realm::new().expect("realm");
+    realm.vm.enable_lazy_compilation(0);
+    let value = realm
+        .vm
+        .eval_source("(function (a, b) { return a + b })", &mut DefaultHost)
+        .expect("single function");
+    let object = value.as_object().expect("closure");
+    let out = realm
+        .vm
+        .call_value(
+            Value::from_object(object),
+            Value::UNDEFINED,
+            &[Value::from_i32(1), Value::from_i32(2)],
+            &mut DefaultHost,
+        )
+        .expect("call");
+    assert_eq!(out.as_i32(), Some(3));
+    let (created, compiled, _) = realm.vm.lazy_run_stats();
+    assert_eq!((created, compiled), (0, 0));
+}
+
+#[test]
+fn functions_in_array_named_and_constructed_arguments_stay_deferred() {
+    for source in [
+        "(function (f) { return f })([function () { return 1 }])",
+        "Boolean(function () { return 1 })",
+        "new Boolean(function () { return 1 })",
+    ] {
+        let mut engine = Engine::new().expect("engine");
+        engine.realm_mut().vm.enable_lazy_compilation(0);
+        engine.eval_script(source).expect("eval");
+        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+        assert_eq!(created, 1, "source {source}");
+        assert_eq!(compiled, 0, "source {source}");
+    }
+}
+
+#[test]
+fn immediate_marked_functions_keep_metadata() {
+    let cases = [
+        "(function (root, factory) { return [factory.name, factory.length, String(factory)].join('|') })(this, function named(a, b) { return a + b })",
+        "(function named(a, b) { return a + b })",
+    ];
+    for source in cases {
+        let mut eager = Engine::new().expect("eager");
+        let expected = eager.eval_script(source).expect("eager eval");
+        let mut lazy = Engine::new().expect("lazy");
+        lazy.realm_mut().vm.enable_lazy_compilation(0);
+        let actual = lazy.eval_script(source).expect("lazy eval");
+        assert_eq!(actual, expected, "source {source}");
+    }
+}
+
+#[test]
 fn a_function_inside_a_late_one_has_its_own_text() {
     let source = "/* first */ function outer() { function inner() { return () => 1 } return inner }
         const inner = outer(); [String(inner), String(inner())].join('|')";
