@@ -67,29 +67,6 @@ impl ScrollView<'_> {
         Some((id, tree))
     }
 
-    fn paragraph_ink(
-        &self,
-        content_x: f32,
-        content_w: f32,
-        index: u32,
-        paragraph: &ParagraphRecord,
-    ) -> PhysicalRect {
-        match self.records.paragraph_overflow(index) {
-            Some(overflow) => PhysicalRect {
-                x: content_x + overflow.ink.x,
-                y: paragraph.y + overflow.ink.y,
-                width: overflow.ink.width,
-                height: overflow.ink.height,
-            },
-            None => PhysicalRect {
-                x: content_x,
-                y: paragraph.y,
-                width: content_w,
-                height: paragraph.height,
-            },
-        }
-    }
-
 }
 
 fn has_percent_inset(style: &BoxStyle) -> bool {
@@ -370,41 +347,28 @@ impl<'a> ScrollView<'a> {
                 height: block.height,
             });
         }
-        let facts = self.facts(id)?;
-        if self.is_scroll_container(id, &block, &facts) {
-            return Some(PhysicalRect {
-                x: 0.0,
-                y: 0.0,
-                width: block.width,
-                height: block.height,
-            });
+        let _facts = self.facts(id)?;
+        let style = self.view.style(id)?.clone();
+        if matches!(
+            style.display,
+            DisplayMode::Inline
+                | DisplayMode::Ruby
+                | DisplayMode::Contents
+                | DisplayMode::None
+        ) || !self.paragraphs(id).is_empty()
+        {
+            return None;
         }
-        let border_local = PhysicalRect {
+        let (children, positioned) = self.direct_children(id)?;
+        if !children.is_empty() || !positioned.is_empty() {
+            return None;
+        }
+        Some(PhysicalRect {
             x: 0.0,
             y: 0.0,
             width: block.width,
             height: block.height,
-        };
-        let mut ink = border_local;
-        let (content_x, content_w) = self.content_rect(&block, &facts);
-        let paragraphs = self.paragraphs(id);
-        for (index, paragraph) in paragraphs {
-            let rect = self.paragraph_ink(content_x, content_w, index, &paragraph);
-            ink = union_rect(ink, rect);
-        }
-        let (children, _) = self.direct_children(id)?;
-        for child in children {
-            let child_block = *self.records.blocks.get(child)?;
-            let child_ink = self.ink_unrounded(RecordPiece(child))?;
-            let rect = PhysicalRect {
-                x: child_block.x + child_ink.x,
-                y: child_block.y + child_ink.y,
-                width: child_ink.width,
-                height: child_ink.height,
-            };
-            ink = union_rect(ink, rect);
-        }
-        Some(ink)
+        })
     }
 
     fn parent_height_basis(&mut self, id: u32, facts: &Facts) -> Option<f32> {
