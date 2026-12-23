@@ -2071,7 +2071,6 @@ class Element extends NodeBase implements Idl.Element {
     maybeScheduleSlotchange(this._id);
     if (htmlText.length === 0 && !isTemplateElement(this._id) && tryClearChildren(this, false)) {
       bumpMutationSeq(undefined, true);
-      syncCheckedFromAttrs(this);
       return;
     }
     const parse = { html: htmlText, ...(scriptingOff && { scriptingOff }) };

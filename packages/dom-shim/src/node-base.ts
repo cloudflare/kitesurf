@@ -1474,10 +1474,14 @@ function assertCanHaveChildren(
 function isTemplateElement(id: unknown): boolean {
   if (typeof id !== "number" || id < 0) return false;
   let info;
-  try {
-    info = dom.nodeInfo(id);
-  } catch {
-    return false;
+  const cached = liveWrapper(id);
+  if (cached) info = cached._info;
+  else {
+    try {
+      info = dom.nodeInfo(id);
+    } catch {
+      return false;
+    }
   }
   if (!info || info.nodeType !== ELEMENT_NODE) return false;
   const tag = info.nodeName;
