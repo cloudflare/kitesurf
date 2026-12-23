@@ -2142,15 +2142,14 @@ const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 const DATA_URL_PATTERN = /^data:/i;
 const BLOB_URL_PATTERN = /^blob:/i;
 
-// One request's referrer decision: the source URL, the init policy, and the policy a redirect
-// response added. Fetch combines the two policies for each hop.
+// One request's referrer state across hops: source URL and active Referrer-Policy. Each hop
+// updates source to the referrer it actually sent; a redirect Referrer-Policy replaces policy.
 interface RequestReferrer {
   source: string;
   policy: string;
-  redirectPolicy: string;
   none: boolean;
   // False when neither `referrer` nor `referrerPolicy` came from the page, so the gateway's
-  // document policy decides and no carrier is sent.
+  // document policy decides and no carrier is sent until a redirect overrides it.
   explicit: boolean;
 }
 
@@ -2270,10 +2269,13 @@ async function followRedirects(
     cancelResponseBody(response);
     if (rawLocation === "") throw new TypeError("Failed to fetch");
     const location = rawLocation;
-    // Fetch §http-redirect-fetch: a redirect response's Referrer-Policy applies to the next hop,
-    // combined with the init policy.
+    // Fetch §http-redirect-fetch: a redirect response's Referrer-Policy replaces the request's
+    // policy for subsequent hops.
     const hopPolicy = parseReferrerPolicy(responseHeaderGet(response, "referrer-policy"));
-    if (hopPolicy !== "") referrer.redirectPolicy = hopPolicy;
+    if (hopPolicy !== "") {
+      referrer.policy = hopPolicy;
+      referrer.explicit = true;
+    }
     if (hops >= MAX_REDIRECTS) throw new TypeError("Failed to fetch");
     signal?.throwIfAborted?.();
 
@@ -2383,45 +2385,46 @@ function resolveRequestReferrer(
     inputState?.explicitReferrer === true ||
     inputState?.explicitPolicy === true;
   if (raw === undefined || raw === null) {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: state.pageUrl, policy, none: false, explicit };
   }
   const value = String(raw);
-  if (value === "") return { source: "", policy, redirectPolicy: "", none: true, explicit };
+  if (value === "") return { source: "", policy, none: true, explicit };
   let parsed: URL;
   try {
     parsed = new URL(value, state.pageUrl || undefined);
   } catch {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: state.pageUrl, policy, none: false, explicit };
   }
   if (parsed.href === "about:client" || pageOrigin === "" || parsed.origin !== pageOrigin) {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: state.pageUrl, policy, none: false, explicit };
   }
-  return { source: parsed.href, policy, redirectPolicy: "", none: false, explicit };
+  return { source: parsed.href, policy, none: false, explicit };
 }
 
-// Fetch combines a redirect's policy with the init policy by taking the stricter of the two
-// serialized referrers, which is the shorter one.
-function mostRestrictiveReferrer(first: string, second: string): string {
-  if (first === "" || second === "") return "";
-  return first.length <= second.length ? first : second;
-}
-
-function referrerCarrier(referrer: RequestReferrer, targetUrl: string): string {
-  if (referrer.none || !referrer.source) return "no-referrer";
+// Fetch §http-network-or-cache-fetch: compute the referrer for this hop from the current source
+// and active policy, then persist the resulting stripped value for later redirect hops.
+function advanceRequestReferrer(referrer: RequestReferrer, targetUrl: string): string {
+  if (referrer.none || !referrer.source) {
+    referrer.none = true;
+    referrer.source = "";
+    return "no-referrer";
+  }
   let target: string;
   try {
     target = new URL(targetUrl, state.pageUrl || undefined).href;
   } catch {
+    referrer.none = true;
+    referrer.source = "";
     return "no-referrer";
   }
-  const initValue = determineReferrer(referrer.source, target, referrer.policy);
-  const value = (() => {
-    if (referrer.redirectPolicy === "") return initValue;
-    const redirectValue = determineReferrer(referrer.source, target, referrer.redirectPolicy);
-    if (referrer.policy === "") return redirectValue;
-    return mostRestrictiveReferrer(initValue, redirectValue);
-  })();
-  return value === "" ? "no-referrer" : value;
+  const value = determineReferrer(referrer.source, target, referrer.policy);
+  if (value === "") {
+    referrer.none = true;
+    referrer.source = "";
+    return "no-referrer";
+  }
+  referrer.source = value;
+  return value;
 }
 
 function applyReferrerCarrier(
@@ -2429,9 +2432,10 @@ function applyReferrerCarrier(
   referrer: RequestReferrer,
   targetUrl: string,
 ): void {
+  const carrier = advanceRequestReferrer(referrer, targetUrl);
   // Without a page-supplied referrer or policy the gateway applies the document's policy itself.
   if (!referrer.explicit) return;
-  hdrSet(headers, "x-kitesurf-referrer", referrerCarrier(referrer, targetUrl));
+  hdrSet(headers, "x-kitesurf-referrer", carrier);
 }
 
 // data: URL Fetch §6: the MIME type before the first comma and the body after it, percent-decoded
