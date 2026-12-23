@@ -341,80 +341,50 @@ impl<'a, 't> ScrollView<'a, 't> {
                 height: block.height,
             });
         }
-        if refused(&block) {
-            return None;
-        }
-        if self.is_form_tag(id) {
-            return None;
-        }
-        if self.replaced(id)? {
-            return Some(PhysicalRect {
-                x: 0.0,
-                y: 0.0,
-                width: block.width,
-                height: block.height,
-            });
-        }
-        let facts = self.facts(id)?;
-        let style = self.view.style(id)?.clone();
-        if matches!(
-            style.display,
-            DisplayMode::Inline
-                | DisplayMode::Ruby
-                | DisplayMode::Contents
-                | DisplayMode::None
-        ) {
-            return None;
-        }
-        let border = PhysicalRect {
+        let mut ink = PhysicalRect {
             x: 0.0,
             y: 0.0,
             width: block.width,
             height: block.height,
         };
-        let inline = self.inline_mode(id)?;
-        let boxed = matches!(
-            style.display,
-            DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
-        );
-        if !inline && !boxed && self.is_scroll_container(id, &block, &facts) {
-            return Some(border);
-        }
-        let mut ink = border;
+        let facts = match self.facts(id) {
+            Some(facts) => facts,
+            None => return Some(ink),
+        };
         for (index, paragraph) in self.paragraphs(id) {
-            let (_, rect) = self.paragraph_extent(index, &paragraph, &block, &facts)?;
-            ink = union_rect(ink, rect);
-        }
-        let (children, positioned) = self.direct_children(id)?;
-        if children.is_empty() && !positioned.is_empty() {
-            return None;
-        }
-        let mut last = None;
-        for child in children {
-            let child_block = *self.records.blocks.get(child)?;
-            let child_ink = self.ink_unrounded(RecordPiece(child))?;
-            ink = union_rect(
-                ink,
-                PhysicalRect {
-                    x: child_block.x + child_ink.x,
-                    y: child_block.y + child_ink.y,
-                    width: child_ink.width,
-                    height: child_ink.height,
-                },
-            );
-            last = Some((child, child_block));
-        }
-        if !inline && !boxed {
-            if let Some((child, child_block)) = last {
-                let margin = self.view.margin(RecordPiece(child))?;
-                let bottom = child_block.y + child_block.height + margin.bottom;
+            if let Some((_, rect)) = self.paragraph_extent(index, &paragraph, &block, &facts) {
+                ink = union_rect(ink, rect);
+            } else {
+                let (content_x, content_w) = self.content_rect(&block, &facts);
                 ink = union_rect(
                     ink,
                     PhysicalRect {
-                        x: 0.0,
-                        y: bottom,
-                        width: block.width,
-                        height: 0.0,
+                        x: content_x,
+                        y: paragraph.y,
+                        width: content_w,
+                        height: paragraph.height,
+                    },
+                );
+            }
+        }
+        if let Some((children, positioned)) = self.direct_children(id) {
+            for child in children.into_iter().chain(positioned) {
+                let Some(child_block) = self.records.blocks.get(child) else {
+                    continue;
+                };
+                let child_ink = self.ink_unrounded(RecordPiece(child)).unwrap_or(PhysicalRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: child_block.width,
+                    height: child_block.height,
+                });
+                ink = union_rect(
+                    ink,
+                    PhysicalRect {
+                        x: child_block.x + child_ink.x,
+                        y: child_block.y + child_ink.y,
+                        width: child_ink.width,
+                        height: child_ink.height,
                     },
                 );
             }
@@ -503,7 +473,6 @@ impl<'a, 't> ScrollView<'a, 't> {
             && paragraph.y + paragraph.height <= block.height
             && !excluded
             && self.records.paragraph_overflow(index).is_none()
-            && self.paragraph_plain(block.node, paragraph.first)
         {
             return Some((PhysicalSize { width: block.width, height: block.height }, border));
         }
@@ -552,9 +521,6 @@ impl<'a, 't> ScrollView<'a, 't> {
     ) -> Option<()> {
         let is_root = self.records.blocks.get(id)?.parent == NO_RECORD;
         for &child in positioned {
-            if self.live_fragment(RecordPiece(child)).is_none() {
-                return None;
-            }
             let block = *self.records.blocks.get(child)?;
             let facts = self.facts(child)?;
             let viewport_fixed = facts.position == PositionKind::Fixed && is_root;
@@ -744,14 +710,11 @@ impl<'a, 't> ScrollView<'a, 't> {
             return None;
         }
         let (content_x, content_w) = self.content_rect(block, facts);
-        if !paragraphs.is_empty()
-            && (style.display == DisplayMode::ListItem
-                && style.position == PositionKind::Relative
-                || self
-                    .doc
-                    .element(block.node)
-                    .is_some_and(|el| &*el.local_name == "pre"))
-        {
+        let pre = self
+            .doc
+            .element(block.node)
+            .is_some_and(|el| &*el.local_name == "pre");
+        if pre && !paragraphs.is_empty() {
             return None;
         }
         let mut scroll = PhysicalSize { width: block.width, height: block.height };

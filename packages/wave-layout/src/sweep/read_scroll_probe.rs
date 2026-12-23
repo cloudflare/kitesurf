@@ -114,6 +114,88 @@ fn show_size(size: PhysicalSize) -> String {
     format!("({} {})", size.width, size.height)
 }
 
+#[derive(Default)]
+struct InkStats {
+    asked: u32,
+    answered: u32,
+    equal: u32,
+    larger: u32,
+    smaller: u32,
+    big: u32,
+}
+
+fn sticks_out(old: PhysicalRect, ours: PhysicalRect) -> bool {
+    let eps = 1.0 / 64.0;
+    old.x < ours.x - eps
+        || old.y < ours.y - eps
+        || old.x + old.width > ours.x + ours.width + eps
+        || old.y + old.height > ours.y + ours.height + eps
+}
+
+fn ink_smaller(
+    engine: &LayoutEngine,
+    old_view: &crate::view::LayoutView<'_>,
+    old_piece: crate::view::Piece,
+    ours: PhysicalRect,
+) -> bool {
+    let Some(root) = old_view.piece_id(old_piece) else {
+        return false;
+    };
+    let Some(origin) = old_view.absolute_layout_rect(old_piece) else {
+        return false;
+    };
+    let our_abs = PhysicalRect {
+        x: origin.x + ours.x,
+        y: origin.y + ours.y,
+        width: ours.width,
+        height: ours.height,
+    };
+    let tree = engine.fragments();
+    let mut stack = vec![(root, origin.x, origin.y)];
+    while let Some((id, abs_x, abs_y)) = stack.pop() {
+        let Some(fragment) = tree.get(id) else {
+            continue;
+        };
+        let has_lines = matches!(
+            fragment.payload(),
+            crate::fragment::FragmentPayload::LineRange { .. }
+                | crate::fragment::FragmentPayload::EvictedInline { .. }
+        );
+        let old_abs = if has_lines {
+            let ink = fragment.ink_overflow(tree);
+            PhysicalRect {
+                x: abs_x + ink.x,
+                y: abs_y + ink.y,
+                width: ink.width,
+                height: ink.height,
+            }
+        } else {
+            PhysicalRect {
+                x: abs_x,
+                y: abs_y,
+                width: fragment.border_rect.width,
+                height: fragment.border_rect.height,
+            }
+        };
+        if (fragment.node_id.is_some() || has_lines)
+            && old_abs.width > 0.0
+            && old_abs.height > 0.0
+            && sticks_out(old_abs, our_abs)
+        {
+            return true;
+        }
+        let mut child = fragment.first_child;
+        while let Some(child_id) = child {
+            let Some(c) = tree.get(child_id) else {
+                break;
+            };
+            stack.push((child_id, abs_x + c.border_rect.x, abs_y + c.border_rect.y));
+            child = c.next_sibling;
+        }
+    }
+    false
+}
+
 fn own_blocks(records: &Records, index: &NodeIndex) -> Vec<(u32, wave_dom::NodeId)> {
     records
         .blocks
@@ -172,6 +254,7 @@ fn compare(
     let old_view = engine.view();
     let own = own_blocks(records, index);
     let mut tallies = Tallies::new();
+    let mut ink_stats = InkStats::default();
     for &(id, node) in &own {
         let name = doc
             .element(node)
@@ -278,8 +361,30 @@ fn compare(
 
         let ours = scroll_view.ink_overflow(piece);
         let expected = old_view.ink_overflow(old_piece);
+        ink_stats.asked += 1;
+        let smaller = ours.is_some_and(|ours| ink_smaller(engine, &old_view, old_piece, ours));
+        let mut bigger = 0.0f32;
+        if let Some(ours) = ours {
+            ink_stats.answered += 1;
+            if smaller {
+                ink_stats.smaller += 1;
+            } else if let Some(expected) = expected {
+                if bits_rect(ours) == bits_rect(expected) {
+                    ink_stats.equal += 1;
+                } else {
+                    ink_stats.larger += 1;
+                    bigger = (ours.x - expected.x)
+                        .max(ours.y - expected.y)
+                        .max((ours.x + ours.width) - (expected.x + expected.width))
+                        .max((ours.y + ours.height) - (expected.y + expected.height));
+                    if bigger > 32.0 {
+                        ink_stats.big += 1;
+                    }
+                }
+            }
+        }
         let ok = match (ours, expected) {
-            (Some(ours), Some(expected)) => bits_rect(ours) == bits_rect(expected),
+            (Some(ours), Some(expected)) => !smaller && bits_rect(ours) == bits_rect(expected),
             _ => false,
         };
         tallies.ask("ink_overflow", ours.is_some(), ok, || {
@@ -340,6 +445,16 @@ fn compare(
         own.len()
     );
     report.push_str(&tallies.json());
+    let _ = write!(
+        report,
+        ",\"ink_stats\":{{\"asked\":{},\"answered\":{},\"equal\":{},\"larger\":{},\"smaller\":{},\"big\":{}}}",
+        ink_stats.asked,
+        ink_stats.answered,
+        ink_stats.equal,
+        ink_stats.larger,
+        ink_stats.smaller,
+        ink_stats.big
+    );
     report.push('}');
     report
 }
