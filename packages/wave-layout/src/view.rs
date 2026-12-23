@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use crate::box_tree::BoxTree;
-use crate::fragment::{FragmentTree, LineItem};
+use crate::fragment::{FragmentPayload, FragmentTree, LineItem};
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use crate::query::{self, ScrollState};
 use crate::round_grid::RoundBackup;
@@ -254,6 +254,39 @@ impl<'a> LayoutView<'a> {
             shift.y += offset.y;
         }
         shift
+    }
+
+    #[inline]
+    pub fn sticky_nodes(self) -> Vec<(Piece, Option<NodeId>)> {
+        query::sticky_nodes(self.fragments)
+            .into_iter()
+            .map(|(id, node)| (Piece(id), node))
+            .collect()
+    }
+
+    #[inline]
+    pub fn sticky_insets(self, piece: Piece) -> Option<[Option<f32>; 4]> {
+        let fragment = self.fragments.get(piece.0)?;
+        let FragmentPayload::Sticky(index) = fragment.payload() else {
+            return None;
+        };
+        let constraint = self.fragments.sticky(index)?;
+        Some([
+            constraint.top,
+            constraint.right,
+            constraint.bottom,
+            constraint.left,
+        ])
+    }
+
+    #[inline]
+    pub fn sticky_resolved_insets(self, node: NodeId) -> Option<[Option<f32>; 4]> {
+        query::sticky_resolved_insets(self.fragments, node)
+    }
+
+    #[inline]
+    pub fn sticky_shift_for_node(self, node: NodeId, scroll: &ScrollState) -> PhysicalPoint {
+        query::sticky_shift_for_node(self.fragments, node, scroll)
     }
 
     #[inline]

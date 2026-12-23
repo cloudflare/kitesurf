@@ -7,9 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use wave_dom::NodeId;
-use wave_layout::fragment::FragmentPayload;
 use wave_layout::geometry::PhysicalPoint;
-use wave_layout::query;
 
 use crate::wave_doc::WaveDoc;
 
@@ -24,34 +22,20 @@ pub(crate) fn collect_sticky_nodes_and_insets(
     doc: &WaveDoc,
     insets_out: &mut HashMap<NodeId, [Option<f32>; 4]>,
 ) -> Vec<NodeId> {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
-    for (fragment_id, node_id) in query::sticky_nodes(tree) {
+    for (piece, node_id) in view.sticky_nodes() {
         let Some(node_id) = node_id else {
             continue;
         };
         if seen.insert(node_id) {
             nodes.push(node_id);
         }
-        let Some(fragment) = tree.get(fragment_id) else {
+        let Some(insets) = view.sticky_insets(piece) else {
             continue;
         };
-        let FragmentPayload::Sticky(index) = fragment.payload() else {
-            continue;
-        };
-        let Some(constraint) = tree.sticky(index) else {
-            continue;
-        };
-        insets_out.insert(
-            node_id,
-            [
-                constraint.top,
-                constraint.right,
-                constraint.bottom,
-                constraint.left,
-            ],
-        );
+        insets_out.insert(node_id, insets);
     }
     nodes
 }
@@ -63,9 +47,9 @@ pub(crate) fn apply_sticky_offsets(
     sticky_ids: &[NodeId],
     insets_out: &mut HashMap<NodeId, [Option<f32>; 4]>,
 ) {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     for &id in sticky_ids {
-        if let Some(insets) = query::sticky_resolved_insets(tree, id) {
+        if let Some(insets) = view.sticky_resolved_insets(id) {
             insets_out.insert(id, insets);
         }
     }
@@ -73,5 +57,7 @@ pub(crate) fn apply_sticky_offsets(
 
 /// Sticky pin shift for a node under the current scroll state.
 pub(crate) fn sticky_shift_for_node(doc: &WaveDoc, node: NodeId) -> PhysicalPoint {
-    query::sticky_shift_for_node(doc.layout.fragments(), node, doc.layout.scroll())
+    doc.layout
+        .view()
+        .sticky_shift_for_node(node, doc.layout.scroll())
 }
