@@ -20,6 +20,7 @@ import {
   isDisabledInFormContext,
   selectOptions,
 } from "./element/index.js";
+import { HTMLDataListElement } from "./element/html-classes.js";
 import type { Element, HTMLOptionElement } from "./element/index.js";
 import {
   beginFormDataConstruction,
@@ -85,9 +86,18 @@ function requireBlobWithFilename(value: unknown, method: string): void {
   }
 }
 
+function hasDatalistAncestor(el: Element): boolean {
+  let ancestor = el.parentNode;
+  while (ancestor) {
+    if (ancestor instanceof HTMLDataListElement) return true;
+    ancestor = ancestor.parentNode;
+  }
+  return false;
+}
+
 function appendFileEntries(entries: FormDataEntry[], name: string, files: File[]) {
   if (files.length === 0) {
-    entries.push({ name, value: new FileCtor([], "") });
+    entries.push({ name, value: new FileCtor([], "", { type: "application/octet-stream" }) });
     return;
   }
   for (const file of files) entries.push({ name, value: file });
@@ -136,6 +146,7 @@ class FormData implements Idl.FormData {
       const rawName = el.getAttribute && el.getAttribute("name");
       const name = rawName ? toUsvString(rawName) : "";
       if (isDisabledInFormContext(el)) continue;
+      if (hasDatalistAncestor(el)) continue;
       if (el instanceof HTMLFieldSetElement) continue;
       if (el instanceof HTMLObjectElement) continue;
       // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
@@ -224,6 +235,7 @@ class FormData implements Idl.FormData {
     if (entry) this.#entries.push({ name: toUsvString(entry[0]), value: entry[1] });
   }
   #pushFormAssociatedEntries(control: Element): void {
+    if (hasDatalistAncestor(control)) return;
     for (const [entryName, associatedValue] of formAssociatedEntriesFor(control)) {
       this.#entries.push({
         name: toUsvString(entryName),
