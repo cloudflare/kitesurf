@@ -10,6 +10,7 @@ use style::selector_parser::PseudoElement;
 use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
+use super::generated::{GeneratedText, PieceText};
 use crate::box_tree::StyleId;
 use crate::geometry::WritingMode;
 use crate::style_extract::{
@@ -67,6 +68,8 @@ pub(super) struct Styles<'a> {
     list: Vec<SweepStyle>,
     /// Role of a `::before` or `::after` box, by the address of that pseudo's computed style.
     pseudo_roles: FxHashMap<usize, Option<Role>>,
+    /// The generated text walker, made on the first pseudo that needs its text.
+    generated: Option<GeneratedText<'a>>,
 }
 
 impl<'a> Styles<'a> {
@@ -76,7 +79,23 @@ impl<'a> Styles<'a> {
             ids: FxHashMap::default(),
             list: Vec::new(),
             pseudo_roles: FxHashMap::default(),
+            generated: None,
         }
+    }
+
+    /// The generated text piece of `node`'s `::before` or `::after`, and the style of its text.
+    pub(super) fn piece(&mut self, node: NodeId, before: bool) -> Option<(PieceText, BoxStyle)> {
+        let doc = self.doc;
+        let generated = self
+            .generated
+            .get_or_insert_with(|| GeneratedText::new(doc));
+        let piece = generated.piece(node, before)?;
+        Some((piece, generated.style(piece.style).clone()))
+    }
+
+    /// The caller's buffer that the generated text pieces point into.
+    pub(super) fn generated_buffer(&self) -> &str {
+        self.generated.as_ref().map_or("", GeneratedText::buffer)
     }
 
     pub(super) fn get(&self, id: u32) -> &SweepStyle {

@@ -203,10 +203,20 @@ impl Sweep<'_, '_> {
 
     /// Take the generated text piece of `node`'s `::before` or `::after` for the lines.
     fn add_piece(&mut self, node: NodeId, before: bool, pieces: &mut Vec<Piece>) -> bool {
-        let Some(piece) = self.finder.piece(self.doc, node, before) else {
+        let Some((piece, style)) = self.styles.piece(node, before) else {
             return false;
         };
-        pieces.push(piece);
+        if style.display != DisplayMode::Inline {
+            return false;
+        }
+        self.finder.note_style(piece.address, &style);
+        pieces.push(Piece {
+            node,
+            after: !before,
+            start: piece.start,
+            end: piece.end,
+            style: piece.address,
+        });
         true
     }
 
@@ -229,11 +239,15 @@ impl Sweep<'_, '_> {
             }
             next = self.after(container, node);
         }
-        let entry = self.styles.get_mut(style);
-        let text = *entry
-            .text
-            .get_or_insert_with(|| self.finder.text_style(&entry.style));
+        let (text, role) = {
+            let entry = self.styles.get_mut(style);
+            let text = *entry
+                .text
+                .get_or_insert_with(|| self.finder.text_style(&entry.style));
+            (text, entry.role)
+        };
         let lines = if run.pieces.is_empty() {
+            let entry = self.styles.get(style);
             self.finder.find(
                 self.doc,
                 &entry.style,
@@ -243,6 +257,7 @@ impl Sweep<'_, '_> {
                 width,
             )
         } else {
+            let entry = self.styles.get(style);
             let Some(lines) = self.finder.find_pieces(Pieces {
                 doc: self.doc,
                 style: &entry.style,
@@ -252,13 +267,14 @@ impl Sweep<'_, '_> {
                 inline: width,
                 container: Some(container),
                 pieces: &run.pieces,
+                buffer: self.styles.generated_buffer(),
             }) else {
                 return false;
             };
             lines
         };
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
-        if self.depth != 0 && lines.count > 1 && entry.role == Role::Float {
+        if self.depth != 0 && lines.count > 1 && role == Role::Float {
             self.refusal = Some(Reason::Lines);
             return false;
         }
@@ -376,13 +392,12 @@ impl Sweep<'_, '_> {
         if let Some(split) = run.split.filter(|_| has_blocks) {
             run.next = Some(split);
         }
-        if run.next.is_none() {
-            let after = self.styles.pseudo(container, PseudoElement::After);
-            if after == Some(Role::Inline) {
-                run.has_content = true;
-                if !self.add_piece(container, false, &mut run.pieces) {
-                    run.obstacle = run.obstacle.or(Some(Reason::Generated));
-                }
+        let after = self.styles.pseudo(container, PseudoElement::After);
+        if after == Some(Role::Inline) {
+            run.has_content = true;
+            // Behind blocks the ::after comes after them, which the sweep does not lay out.
+            if run.next.is_some() || !self.add_piece(container, false, &mut run.pieces) {
+                run.obstacle = run.obstacle.or(Some(Reason::Generated));
             }
         }
         run

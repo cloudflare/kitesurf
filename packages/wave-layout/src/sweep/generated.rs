@@ -663,15 +663,49 @@ struct Entry {
     after: Option<PieceText>,
 }
 
-/// The generated text of every pseudo in a document, in document order and in one buffer.
-pub(crate) struct GeneratedText {
-    pub(crate) buffer: String,
-    styles: Vec<BoxStyle>,
-    entries: FxHashMap<u32, Entry>,
+/// What one step of the walk did to the node that was asked for.
+enum Step {
+    /// Entered the node; true when it still has children to visit.
+    Entered(bool),
+    Left,
+    Other,
 }
 
-impl GeneratedText {
-    pub(crate) fn piece(&self, node: NodeId, before: bool) -> Option<PieceText> {
+/// One open node of the walk, with the next flat child to visit.
+struct Open {
+    node: NodeId,
+    next: Option<NodeId>,
+}
+
+/// The generated text walker at its place in the document, with the texts it has made so far.
+/// It goes on in document order as the sweep asks for pieces, so a stopped sweep needs only
+/// this position to go on, and a page without generated text never walks.
+pub(crate) struct GeneratedText<'a> {
+    walker: Walker<'a>,
+    buffer: String,
+    entries: FxHashMap<u32, Entry>,
+    open: Vec<Open>,
+    started: bool,
+    done: bool,
+}
+
+impl<'a> GeneratedText<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        let asks = |pseudo: PseudoElement| doc.may_have_pseudo_rules(&pseudo);
+        let walks = asks(PseudoElement::Before) || asks(PseudoElement::After);
+        Self {
+            walker: Walker::new(doc),
+            buffer: String::new(),
+            entries: FxHashMap::default(),
+            open: Vec::new(),
+            started: false,
+            done: !walks,
+        }
+    }
+
+    /// The text piece of `node`'s `::before` or `::after`, walking up to it if needed.
+    pub(crate) fn piece(&mut self, node: NodeId, before: bool) -> Option<PieceText> {
+        self.advance_to(node, before);
         let entry = self.entries.get(&node.raw())?;
         if before {
             entry.before
@@ -681,95 +715,126 @@ impl GeneratedText {
     }
 
     pub(crate) fn style(&self, id: u32) -> &BoxStyle {
-        &self.styles[id as usize]
-    }
-}
-
-impl<'a> Walker<'a> {
-    /// Walk the whole document in document order and keep the text of every pseudo. Without a
-    /// rule for `::before` or `::after` there is nothing to take and the walk is skipped.
-    pub(crate) fn all(doc: &'a Document) -> GeneratedText {
-        let mut walker = Walker::new(doc);
-        let mut buffer = String::new();
-        let mut entries = FxHashMap::default();
-        let asks = |pseudo: PseudoElement| doc.may_have_pseudo_rules(&pseudo);
-        if asks(PseudoElement::Before) || asks(PseudoElement::After) {
-            walker.visit(doc.root(), 0, &mut buffer, &mut entries);
-        }
-        GeneratedText {
-            buffer,
-            styles: walker.styles,
-            entries,
-        }
+        &self.walker.styles[id as usize]
     }
 
-    fn visit(
-        &mut self,
-        node: NodeId,
-        depth: usize,
-        buffer: &mut String,
-        entries: &mut FxHashMap<u32, Entry>,
-    ) {
-        if depth > 512 {
+    pub(crate) fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    /// Walk on in document order until `node` is entered (before) or left (after).
+    fn advance_to(&mut self, node: NodeId, before: bool) {
+        if self.done {
             return;
         }
-        if self.doc.element(node).is_none() {
-            self.children(node, depth, buffer, entries);
+        if !self.started {
+            self.started = true;
+            let doc = self.walker.doc;
+            let root = doc.root();
+            self.open.push(Open {
+                node: root,
+                next: first_flat_child(doc, root),
+            });
+        }
+        let mut is_open = self.open.iter().any(|frame| frame.node == node);
+        let mut visited = is_open || self.entries.contains_key(&node.raw());
+        while !self.done {
+            if before {
+                if is_open || visited {
+                    return;
+                }
+            } else if visited && !is_open {
+                return;
+            }
+            match self.step(node) {
+                Step::Entered(open) => {
+                    visited = true;
+                    is_open = open;
+                }
+                Step::Left => is_open = false,
+                Step::Other => {}
+            }
+        }
+    }
+
+    /// Enter the next node or leave the finished one, saying whether it was `node`.
+    fn step(&mut self, node: NodeId) -> Step {
+        let Some(top) = self.open.last() else {
+            self.done = true;
+            return Step::Other;
+        };
+        let (parent, child) = (top.node, top.next);
+        if let Some(child) = child {
+            let next = sibling_after(self.walker.doc, parent, child);
+            if let Some(frame) = self.open.last_mut() {
+                frame.next = next;
+            }
+            self.enter(child);
+            let open = self.open.last().is_some_and(|frame| frame.node == child);
+            return if child == node {
+                Step::Entered(open)
+            } else {
+                Step::Other
+            };
+        }
+        if self.walker.doc.element(parent).is_some() {
+            self.take_pseudo(parent, PseudoElement::After);
+            self.walker.leave(parent);
+        }
+        self.open.pop();
+        if self.open.is_empty() {
+            self.done = true;
+        }
+        if parent == node {
+            Step::Left
+        } else {
+            Step::Other
+        }
+    }
+
+    /// Enter `node`: its `::before`, then its children unless it has none to visit.
+    fn enter(&mut self, node: NodeId) {
+        let doc = self.walker.doc;
+        if doc.element(node).is_none() {
+            let next = first_flat_child(doc, node);
+            self.open.push(Open { node, next });
             return;
         }
-        let flags = self.enter(node);
-        let display_none = self
-            .doc
+        let flags = self.walker.enter(node);
+        let display_none = doc
             .with_computed_style(node, |cv| {
                 matches!(*cv.get_box().get_display(), StyloDisplay::None)
             })
             .unwrap_or(false);
+        // Only nodes that can have a piece need a place in the table.
+        if display_none || flags & (HAS_BEFORE | HAS_AFTER) != 0 {
+            self.entries.entry(node.raw()).or_default();
+        }
         if display_none {
-            self.leave(node);
+            self.walker.leave(node);
             return;
         }
         if flags & HAS_BEFORE != 0 {
-            self.take_pseudo(node, PseudoElement::Before, buffer, entries);
+            self.take_pseudo(node, PseudoElement::Before);
         }
-        let is_textarea = self
-            .doc
+        let is_textarea = doc
             .element(node)
             .is_some_and(|el| &*el.local_name == "textarea");
-        if !is_textarea {
-            self.children(node, depth, buffer, entries);
-        }
-        if flags & HAS_AFTER != 0 {
-            self.take_pseudo(node, PseudoElement::After, buffer, entries);
-        }
-        self.leave(node);
+        let next = if is_textarea {
+            None
+        } else {
+            first_flat_child(doc, node)
+        };
+        self.open.push(Open { node, next });
     }
 
-    fn children(
-        &mut self,
-        node: NodeId,
-        depth: usize,
-        buffer: &mut String,
-        entries: &mut FxHashMap<u32, Entry>,
-    ) {
-        let mut kids = Vec::new();
-        for_each_flat_child(self.doc, node, |child| kids.push(child));
-        for child in kids {
-            self.visit(child, depth + 1, buffer, entries);
-        }
-    }
-
-    fn take_pseudo(
-        &mut self,
-        node: NodeId,
-        pseudo: PseudoElement,
-        buffer: &mut String,
-        entries: &mut FxHashMap<u32, Entry>,
-    ) {
-        let address = self
-            .doc
+    fn take_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
+        let doc = self.walker.doc;
+        let address = doc
             .probe_pseudo_style(node, pseudo)
             .map(|cv| &*cv as *const _ as usize);
-        let Pseudo::Text { text, style } = self.pseudo(node, pseudo, buffer).content else {
+        let out = self.walker.pseudo(node, pseudo, &mut self.buffer);
+        let Pseudo::Text { text, style } = out.content else {
             return;
         };
         let Some(address) = address else {
@@ -781,13 +846,43 @@ impl<'a> Walker<'a> {
             style,
             address,
         };
-        let entry = entries.entry(node.raw()).or_default();
+        let entry = self.entries.entry(node.raw()).or_default();
         if pseudo == PseudoElement::Before {
             entry.before = Some(piece);
         } else {
             entry.after = Some(piece);
         }
     }
+}
+
+fn first_flat_child(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_roots() {
+        return doc.links(node).and_then(|links| links.first_child());
+    }
+    let mut first = None;
+    for_each_flat_child(doc, node, |child| {
+        if first.is_none() {
+            first = Some(child);
+        }
+    });
+    first
+}
+
+fn sibling_after(doc: &Document, parent: NodeId, node: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_roots() {
+        return doc.links(node).and_then(|links| links.next_sibling);
+    }
+    let mut next = None;
+    let mut seen = false;
+    for_each_flat_child(doc, parent, |child| {
+        if seen && next.is_none() {
+            next = Some(child);
+        }
+        if child == node {
+            seen = true;
+        }
+    });
+    next
 }
 
 fn push_quote(out: &mut String, open: bool, quotes: &Quotes, depth: &mut u32) {
