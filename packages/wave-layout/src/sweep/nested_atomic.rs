@@ -33,13 +33,22 @@ fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
     }
 }
 
-fn baseline_of(height: f32, first: f32, last: f32, style: &BoxStyle, margin_bottom: f32) -> f32 {
+fn baseline_of(
+    height: f32,
+    first: f32,
+    last: f32,
+    style: &BoxStyle,
+    margin_bottom: f32,
+    content_bottom: Option<f32>,
+) -> f32 {
     let clips = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
     let overflow_visible = !clips(style.overflow_x) && !clips(style.overflow_y);
     if overflow_visible && !last.is_nan() {
         last
     } else if overflow_visible && !first.is_nan() {
         first
+    } else if overflow_visible {
+        content_bottom.unwrap_or(height + margin_bottom)
     } else {
         height + margin_bottom
     }
@@ -52,10 +61,11 @@ fn container_baseline(
     display: DisplayMode,
     style: &BoxStyle,
     margin_bottom: f32,
+    content_bottom: Option<f32>,
 ) -> f32 {
     let fallback = height + margin_bottom;
     if display == DisplayMode::InlineBlock {
-        baseline_of(height, first, last, style, margin_bottom)
+        baseline_of(height, first, last, style, margin_bottom, content_bottom)
     } else if !first.is_nan() {
         first
     } else if !last.is_nan() {
@@ -162,6 +172,7 @@ impl Sweep<'_, '_> {
     ) -> Result<(u32, AtomicSpec), String> {
         let style = self.styles.get(style_id).style.clone();
         let el = self.doc.element(node).ok_or("missing".to_string())?;
+        let control = el.ns.is_html() && &*el.local_name == "button";
         if is_replaced_tag(el) && !shows_alt_text(self.doc, node, el) {
             return self.replaced_atomic(node, style_id, parent, inline, height_basis);
         }
@@ -196,6 +207,11 @@ impl Sweep<'_, '_> {
             .copied()
             .ok_or("missing".to_string())?;
         let margins = margins_of(&style, inline);
+        let content_bottom = control.then(|| {
+            root.height
+                - style.padding[2].resolve_or_zero(Some(inline)).max(0.0)
+                - style.border[2].max(0.0)
+        });
         let baseline = container_baseline(
             root.height,
             root.first_baseline,
@@ -203,6 +219,7 @@ impl Sweep<'_, '_> {
             style.display,
             &style,
             margins.bottom,
+            content_bottom,
         );
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.flags |= RECORD_ATOMIC;
