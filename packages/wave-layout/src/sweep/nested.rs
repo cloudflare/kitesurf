@@ -126,7 +126,6 @@ impl Sweep<'_, '_> {
             DisplayMode::Block | DisplayMode::FlowRoot | DisplayMode::InlineBlock
         ) || own.is_multicol()
             || own.writing_mode.is_vertical()
-            || own.direction == Direction::Rtl
             || own.has_size_containment()
             || own.skips_contents()
             || own.aspect_ratio.is_some()
