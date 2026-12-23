@@ -25,7 +25,7 @@ const ACCESSORS: usize = ENTRIES / 4;
 const GETTERS: usize = 256;
 pub(crate) const GETTER_SLOTS: u32 = GETTERS as u32;
 const TYPED_LENGTHS: usize = 256;
-const INDEX_CHAINS: usize = 4;
+const INDEX_CHAINS: usize = 16;
 /// Stands for "not in the first prototype's shape"; no object can ever have this shape.
 /// The reserved shapes would not do, because a prototype can be a dictionary or empty.
 pub(crate) const NO_HOLDER: ShapeId = ShapeId(u32::MAX);
@@ -81,13 +81,13 @@ pub(crate) enum Found {
 
 /// What an entry is about, as one number, so that finding it takes a single comparison. No
 /// object and no shape that is looked up here has the number zero, which marks empty entries.
-fn subject(id: u32, atom: Atom) -> u64 {
+pub(super) fn subject(id: u32, atom: Atom) -> u64 {
     (u64::from(id) << 32) | u64::from(atom.0)
 }
 
 #[derive(Clone, Copy)]
-struct Key {
-    subject: u64,
+pub(super) struct Key {
+    pub(super) subject: u64,
     epoch: u32,
     /// A value held further up depends on every object below it, and those can be in any epoch
     /// bucket. Values on the first prototype use its own bucket, so unrelated writes spare them.
@@ -95,8 +95,8 @@ struct Key {
 }
 
 #[derive(Clone, Copy)]
-struct Entry<T> {
-    key: Key,
+pub(super) struct Entry<T> {
+    pub(super) key: Key,
     value: T,
 }
 
@@ -116,8 +116,8 @@ impl Addition {
 /// Where a shape has a property, if at all. A shape never changes and no other one gets its
 /// number, so unlike everything else here this never becomes wrong.
 #[derive(Clone, Copy)]
-struct Place {
-    subject: u64,
+pub(super) struct Place {
+    pub(super) subject: u64,
     slot: Option<PropSlot>,
 }
 
@@ -158,7 +158,6 @@ struct Indices {
     start: u32,
     epoch: u32,
     names: Names,
-    plain_array: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -173,18 +172,18 @@ impl Indices {
         start: 0,
         epoch: 0,
         names: Names::Unknown,
-        plain_array: false,
     };
 }
 
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time.
 pub(crate) struct ProtoCache {
-    entries: Box<[Entry<Value>; ENTRIES]>,
+    pub(super) entries: Box<[Entry<Value>; ENTRIES]>,
     accessors: Box<[Entry<Accessor>; ACCESSORS]>,
     additions: Box<[Addition; ENTRIES]>,
-    places: Box<[Place; ENTRIES]>,
+    pub(super) places: Box<[Place; ENTRIES]>,
     indices: [Indices; INDEX_CHAINS],
+    pub(super) plain_array_epoch: Option<u32>,
     getters: Box<[GetterEntry; GETTERS]>,
     typed_lengths: Box<[TypedLengthEntry; TYPED_LENGTHS]>,
     getter_misses: u64,
@@ -198,6 +197,7 @@ impl ProtoCache {
             additions: Box::new([Addition::EMPTY; ENTRIES]),
             places: Box::new([Place::EMPTY; ENTRIES]),
             indices: [Indices::EMPTY; INDEX_CHAINS],
+            plain_array_epoch: None,
             getters: Box::new([GetterEntry::EMPTY; GETTERS]),
             typed_lengths: Box::new([TypedLengthEntry::EMPTY; TYPED_LENGTHS]),
             getter_misses: 0,
@@ -210,6 +210,7 @@ impl ProtoCache {
         self.additions.fill(Addition::EMPTY);
         self.places.fill(Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
+        self.plain_array_epoch = None;
         self.getters.fill(GetterEntry::EMPTY);
         self.typed_lengths.fill(TypedLengthEntry::EMPTY);
         self.getter_misses = 0;
@@ -231,6 +232,7 @@ impl Clone for ProtoCache {
             additions: self.additions.clone(),
             places: self.places.clone(),
             indices: self.indices,
+            plain_array_epoch: self.plain_array_epoch,
             getters: Box::new([GetterEntry::EMPTY; GETTERS]),
             typed_lengths: self.typed_lengths.clone(),
             getter_misses: 0,
@@ -241,10 +243,9 @@ impl Clone for ProtoCache {
 /// Whether no object from `start` up has an index of its own, so that adding any index to an
 /// object that inherits from it needs no lookup. A setter or read-only index would interfere.
 pub(crate) fn inherits_no_index(vm: &mut Vm, start: Option<ObjectId>) -> bool {
-    let Some(start) = start else {
-        return true;
-    };
-    !stores_indices(vm, start) && names_no_index(vm, start)
+    start.is_none_or(|start| {
+        fast_chain_clear(vm, start) || (!stores_indices(vm, start) && names_no_index(vm, start))
+    })
 }
 
 /// The same for one index. This has an answer also right after a collection or a change of any
@@ -270,21 +271,15 @@ fn has_no_elements(vm: &Vm, id: ObjectId) -> bool {
 /// subsequent appends only check that neither prototype has elements.
 #[inline(always)]
 fn fast_chain_clear(vm: &Vm, start: ObjectId) -> bool {
-    let slot = start.raw() as usize % INDEX_CHAINS;
-    let known = vm.proto_cache.indices[slot];
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    if known.start != start.raw()
-        || known.epoch != epoch
-        || !matches!(known.names, Names::Clear)
-        || !known.plain_array
-    {
-        return false;
-    }
-    has_no_elements(vm, start)
+    let plain =
+        Some(start) == vm.intrinsics.array_proto && vm.proto_cache.plain_array_epoch == Some(epoch);
+    plain
+        && has_no_elements(vm, start)
         && vm
             .intrinsics
             .object_proto
-            .is_none_or(|proto| has_no_elements(vm, proto))
+            .is_none_or(|p| has_no_elements(vm, p))
 }
 
 /// Fast path for `push` that skips reading the array length when the prototype chain is known
@@ -352,30 +347,38 @@ fn names_index(vm: &Vm, start: ObjectId, index: u32) -> bool {
 }
 
 fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
-    let slot = start.raw() as usize % INDEX_CHAINS;
+    let shift = u32::BITS - INDEX_CHAINS.trailing_zeros();
+    let base = ((start.raw().wrapping_mul(0x9E37_79B1) >> shift) as usize) & !1;
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let known = vm.proto_cache.indices[slot];
-    let mut next = Indices {
-        start: start.raw(),
-        epoch,
-        names: Names::Unknown,
-        plain_array: false,
-    };
-    if known.start == next.start && known.epoch == epoch {
-        match known.names {
-            Names::Clear => return true,
-            Names::Some => return false,
-            // Reading every name costs more than one lookup, so it has to be worth it. Code that
-            // changes prototypes between its writes never gets this far.
-            Names::Unknown => {
-                let (names, plain_array) = read_names(vm, start);
-                next.names = names;
-                next.plain_array = plain_array;
-            }
+    let raw = start.raw();
+    let indices = &mut vm.proto_cache.indices;
+    let hit = [base, base + 1]
+        .into_iter()
+        .find(|&w| indices[w].start == raw && indices[w].epoch == epoch);
+    let Some(way) = hit else {
+        if indices[base].epoch == epoch && indices[base].start != 0 {
+            indices[base + 1] = indices[base];
         }
+        indices[base].start = raw;
+        indices[base].epoch = epoch;
+        indices[base].names = Names::Unknown;
+        return false;
+    };
+    let names = indices[way].names;
+    if way != base {
+        indices.swap(base, way);
     }
-    vm.proto_cache.indices[slot] = next;
-    matches!(next.names, Names::Clear)
+    if !matches!(names, Names::Unknown) {
+        return matches!(names, Names::Clear);
+    }
+    // Reading every name costs more than one lookup, so it has to be worth it. Code that
+    // changes prototypes between its writes never gets this far.
+    let (names, plain) = read_names(vm, start);
+    vm.proto_cache.indices[base].names = names;
+    if plain {
+        vm.proto_cache.plain_array_epoch = Some(epoch);
+    }
+    matches!(names, Names::Clear)
 }
 
 fn read_names(vm: &mut Vm, start: ObjectId) -> (Names, bool) {
@@ -442,7 +445,7 @@ pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom
 }
 
 #[inline]
-fn index_of(id: u32, atom: Atom) -> usize {
+pub(super) fn index_of(id: u32, atom: Atom) -> usize {
     let mixed = (id ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
     (mixed >> (u32::BITS - INDEX_BITS)) as usize
 }
@@ -455,7 +458,7 @@ pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot>
         return None;
     }
     let subject = subject(shape.0, atom);
-    let index = index_of(shape.0, atom);
+    let index = index_of(shape.0, atom) & !1;
     for way in [index, index ^ 1] {
         let known = vm.proto_cache.places[way];
         if known.subject == subject {
@@ -536,7 +539,7 @@ fn probe_entry<T: Copy, const N: usize>(
     atom: Atom,
 ) -> Option<Entry<T>> {
     let subject = subject(start.raw(), atom);
-    let index = index_of(start.raw(), atom) % N;
+    let index = (index_of(start.raw(), atom) % N) & !1;
     for way in [index, index ^ 1] {
         let Entry { key, value } = &entries[way];
         if key.subject == subject && key.epoch == epoch(vm, start, key.above) {
@@ -655,7 +658,7 @@ pub(crate) fn record_accessor(
             | if found.key.above { ACCESSOR_ABOVE } else { 0 };
         (start, found.key.epoch, flags)
     };
-    let pair_base = index_of(holder.raw(), atom) % GETTERS;
+    let pair_base = (index_of(holder.raw(), atom) % GETTERS) & !1;
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
     vm.proto_cache.getters[slot] = GetterEntry {
         subject: subject(holder.raw(), atom),
@@ -673,8 +676,9 @@ fn insert<T: Copy, const N: usize>(
     atom: Atom,
     entry: Entry<T>,
 ) {
-    let index = index_of(start.raw(), atom) % N;
-    if entries[index].key.subject != subject(start.raw(), atom) {
+    let index = (index_of(start.raw(), atom) % N) & !1;
+    let prev = entries[index].key.subject;
+    if prev != 0 && prev != entry.key.subject {
         entries[index ^ 1] = entries[index];
     }
     entries[index] = entry;
@@ -758,7 +762,7 @@ pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectI
         proto: proto.raw(),
         epoch: vm.heap.shapes.global_proto_epoch() as u32,
     };
-    let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
+    let index = (index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS) & !1;
     let entries = &mut vm.proto_cache.typed_lengths;
     for slot in [index, index ^ 1] {
         if entries[slot].proto == proto.raw() || entries[slot].proto == 0 {
@@ -777,7 +781,7 @@ pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
     let Some(proto) = proto else {
         return false;
     };
-    let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
+    let index = (index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS) & !1;
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     [index, index ^ 1].into_iter().any(|slot| {
         let entry = vm.proto_cache.typed_lengths[slot];

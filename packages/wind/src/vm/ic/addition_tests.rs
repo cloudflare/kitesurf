@@ -347,3 +347,164 @@ fn polymorphic_addition_keeps_lazy_closure_prototype_attributes() {
     })()"#;
     assert_eq!(eval(source), "true,false,false,true");
 }
+
+#[test]
+fn index_cache_respects_array_and_subclass_prototype_mutations() {
+    let source = r#"(() => {
+        const out = [];
+        class Sub extends Array {}
+        const a = [], s = new Sub();
+        for (let i = 0; i < 6; i++) { a.push(i); s.push(i * 10); }
+        out.push(a.length + ":" + s.length);
+
+        let subSet = 0;
+        Object.defineProperty(Sub.prototype, 0, {
+            configurable: true,
+            set(v) { subSet += v },
+        });
+        const s2 = new Sub(), a2 = [];
+        s2[0] = 7; a2[0] = 5;
+        out.push([subSet, Object.hasOwn(s2, 0), a2[0]].join(","));
+        delete Sub.prototype[0];
+
+        const a3 = new Array(2);
+        Array.prototype[1] = 99;
+        out.push(a3[1]);
+        delete Array.prototype[1];
+        Array.prototype.length = 0;
+
+        Object.defineProperty(Array.prototype, 2, {
+            value: 10, writable: false, configurable: true,
+        });
+        const a4 = new Array(3);
+        const strictRes = (() => {
+            "use strict";
+            try { a4[2] = 20; return "ok" } catch (e) { return e.name }
+        })();
+        a4[2] = 20;
+        out.push([strictRes, Object.hasOwn(a4, 2), a4[2]].join(","));
+        delete Array.prototype[2];
+
+        let objSet = 0;
+        Object.defineProperty(Object.prototype, 3, {
+            configurable: true,
+            set(v) { objSet = v },
+        });
+        const a5 = [];
+        a5[3] = 30;
+        out.push([objSet, Object.hasOwn(a5, 3)].join(","));
+        delete Object.prototype[3];
+
+        const custom = {};
+        Object.defineProperty(custom, 4, { value: 44, writable: false, configurable: true });
+        const a6 = [];
+        for (let i = 0; i < 4; i++) a6.push(i);
+        Object.setPrototypeOf(Array.prototype, custom);
+        const a7 = new Array(5);
+        a7[4] = 99;
+        out.push([Object.hasOwn(a7, 4), a7[4]].join(","));
+
+        return out.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "6:6|7,false,5|99|TypeError,false,10|30,false|false,44"
+    );
+}
+
+#[test]
+fn plain_array_epoch_survives_alternating_chains() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = r#"
+        class Sub extends Array {}
+        const chains = [];
+        for (let i = 0; i < 20; i++) chains.push(Object.create({ ["p" + i]: i }));
+        const arr = [], sub = new Sub();
+        for (let i = 0; i < 4; i++) arr.push(i);
+        for (let i = 0; i < 4; i++) sub.push(i);
+        for (let i = 0; i < chains.length; i++) {
+            chains[i][0] = i;
+            chains[i][1] = i;
+        }
+        arr.length + ":" + sub.length
+    "#;
+    assert_eq!(engine.eval_script(script).expect("chains"), "4:4");
+    if !cfg!(feature = "gc_zeal") {
+        let vm = &engine.realm().vm;
+        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        assert_eq!(vm.proto_cache.plain_array_epoch, Some(epoch));
+    }
+}
+
+#[test]
+fn two_way_pair_alignment_keeps_even_and_odd_hash_neighbors() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.eval_script("var p = {}").expect("setup");
+    let vm = &mut engine.realm_mut().vm;
+    let p_atom = vm.atoms.intern("p");
+    let proto_id = vm
+        .global_binding(p_atom)
+        .and_then(|b| b.value.as_object())
+        .expect("p object");
+    let mut seen = [const { None }; 4096];
+    let (mut pair, mut i) = (None, 0u32);
+    while pair.is_none() {
+        let name = format!("k{i}");
+        let atom = vm.atoms.intern(&name);
+        let idx = super::proto_cache::index_of(proto_id.raw(), atom);
+        if let Some((other_name, other_atom)) = seen[idx ^ 1].take() {
+            pair = Some((other_name, other_atom, name, atom));
+        } else {
+            seen[idx] = Some((name, atom));
+        }
+        i += 1;
+    }
+    let (n1, a1, n2, a2) = pair.expect("colliding entry pair");
+    engine
+        .eval_script(&format!("p.{n1} = 11; p.{n2} = 22"))
+        .expect("define");
+    let vm = &mut engine.realm_mut().vm;
+    let v1 = super::inherited(vm, proto_id, a1);
+    let v2 = super::inherited(vm, proto_id, a2);
+    assert_eq!(
+        (v1, v2),
+        (
+            crate::value::Value::from_i32(11),
+            crate::value::Value::from_i32(22)
+        )
+    );
+    let base = super::proto_cache::index_of(proto_id.raw(), a1) & !1;
+    let kept = [
+        vm.proto_cache.entries[base].key.subject,
+        vm.proto_cache.entries[base + 1].key.subject,
+    ];
+    let s1 = super::proto_cache::subject(proto_id.raw(), a1);
+    let s2 = super::proto_cache::subject(proto_id.raw(), a2);
+    assert!(kept.contains(&s1) && kept.contains(&s2));
+
+    let shape = vm.heap.shape_of(proto_id);
+    assert!(shape.is_dynamic());
+    let mut pseen = [None; 4096];
+    let (mut ppair, mut j) = (None, 0u32);
+    while ppair.is_none() {
+        let atom = vm.atoms.intern(&format!("q{j}"));
+        let idx = super::proto_cache::index_of(shape.0, atom);
+        if let Some(other) = pseen[idx ^ 1] {
+            ppair = Some((other, atom));
+        } else {
+            pseen[idx] = Some(atom);
+        }
+        j += 1;
+    }
+    let (pa1, pa2) = ppair.expect("colliding place pair");
+    assert_eq!(super::place(vm, shape, pa1), None);
+    assert_eq!(super::place(vm, shape, pa2), None);
+    let pbase = super::proto_cache::index_of(shape.0, pa1) & !1;
+    let pkept = [
+        vm.proto_cache.places[pbase].subject,
+        vm.proto_cache.places[pbase + 1].subject,
+    ];
+    let ps1 = super::proto_cache::subject(shape.0, pa1);
+    let ps2 = super::proto_cache::subject(shape.0, pa2);
+    assert!(pkept.contains(&ps1) && pkept.contains(&ps2));
+}
