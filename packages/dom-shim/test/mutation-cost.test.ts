@@ -164,6 +164,35 @@ const prepareControlLabels: Prepare = (list, size) => {
   };
 };
 
+function makeRowTemplate(): Element {
+  const template = make("tr");
+  const td1 = make("td");
+  td1.append(liveDocument().createTextNode(""));
+  const td2 = make("td");
+  const a2 = make("a");
+  a2.append(liveDocument().createTextNode(""));
+  td2.append(a2);
+  const td3 = make("td");
+  const a3 = make("a");
+  a3.append(make("span"));
+  td3.append(a3);
+  template.append(td1, td2, td3, make("td"));
+  return template;
+}
+
+const prepareCloneRow: Prepare = (_list, size) => {
+  const template = makeRowTemplate();
+  return () => {
+    for (let i = 0; i < size; i++) {
+      const row = template.cloneNode(true) as Element;
+      const firstTd = row.firstChild as Element;
+      const anchor = firstTd.nextSibling!.firstChild as Element;
+      firstTd.firstChild!.nodeValue = "1";
+      anchor.firstChild!.nodeValue = "a";
+    }
+  };
+};
+
 const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["creating and appending rows", 2, appendRows],
   [
@@ -269,6 +298,7 @@ const cases: Array<[name: string, callsPerRow: number, prepare: Prepare]> = [
   ["setting selectedIndex on a long select", 4, prepareSelectSelectedIndex],
   ["setting value on a long select", 4, prepareSelectValue],
   ["reading labels of every form control by its index", 4, prepareControlLabels],
+  ["cloning a ten-node row template and filling two texts", 13, prepareCloneRow],
   // The range lives until it is collected, and every later removal would have to look at it. So no
   // case may come after this one.
   [
@@ -299,6 +329,57 @@ function callsOf(run: () => void): number {
   run();
   return cost.calls;
 }
+
+it("cloning a plain row template makes one wasm call even with comments and dirty inputs elsewhere", () => {
+  const fake = new PageDom("<div></div>");
+  page = fake;
+  const names: string[] = [];
+  const methods: Record<string, unknown> = {};
+  for (const proto of [FakeDom.prototype, PageDom.prototype]) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const method: unknown = Reflect.get(fake, name);
+      if (name === "constructor" || typeof method !== "function") continue;
+      methods[name] = (...args: unknown[]): unknown => {
+        const result: unknown = Reflect.apply(method, fake, args);
+        names.push(name);
+        cost.calls++;
+        if (Array.isArray(result)) cost.ids += result.length;
+        return result;
+      };
+    }
+  }
+  // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- partial DomHandle fixture.
+  const handle = Object.create(methods) as unknown as Parameters<typeof buildDocument>[0];
+  buildDocument(handle, { pageUrl: "https://example.test/", initialCookieString: "" });
+  vi.stubGlobal("document", liveDocument());
+  const doc = liveDocument();
+  const body = doc.body;
+  if (!body) throw new Error("the page has no body");
+  const template = makeRowTemplate();
+  body.append(doc.createComment("other"));
+  const dirty = doc.createElement("input");
+  dirty.value = "edited";
+  body.append(dirty);
+
+  cost = { calls: 0, ids: 0 };
+  names.length = 0;
+  const tr = template.cloneNode(true) as Element;
+  expect(cost.calls).toBe(1);
+  expect(cost.ids).toBe(0);
+
+  cost = { calls: 0, ids: 0 };
+  names.length = 0;
+  const td1 = tr.firstChild as Element;
+  const a2 = td1.nextSibling!.firstChild as Element;
+  const t1 = td1.firstChild!;
+  const t2 = a2.firstChild!;
+  t1.nodeValue = "1";
+  t2.nodeValue = "a";
+  expect(names.filter((name) => name === "nodeInfo").length).toBe(0);
+  expect(names.filter((name) => name === "parentId").length).toBe(0);
+  expect(t1.nodeValue).toBe("1");
+  expect(t2.nodeValue).toBe("a");
+});
 
 it.each(cases)("%s costs each row the same in a longer list", (_name, callsPerRow, prepare) => {
   const small = measure(prepare, SMALL);

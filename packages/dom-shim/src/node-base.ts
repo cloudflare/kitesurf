@@ -503,9 +503,16 @@ function ownChildArray(parent: NodeBase | DetachedDocument): ArrayLike<NodeBase>
 
 function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
   if (node instanceof NodeBase && node._id >= 0 && node.nodeType !== DOCUMENT_NODE) {
-    return edge === "first"
-      ? wrapperFrom(dom.childIdAt(node._id, 0), true)
-      : wrapperFrom(dom.lastChildId(node._id), false);
+    const child =
+      edge === "first"
+        ? wrapperFrom(dom.childIdAt(node._id, 0), true)
+        : wrapperFrom(dom.lastChildId(node._id), false);
+    // Template children may live under its parsed contents node, not the template id.
+    if (child && child._id >= 0 && node._info?.localName !== "template") {
+      child._parentIdCache = node._id;
+      child._parentIdSeq = ksState().childSeq | 0;
+    }
+    return child;
   }
   const kids = ownChildArray(node);
   if (kids.length === 0) return null;
@@ -513,14 +520,33 @@ function edgeChild(node: NodeBase, edge: "first" | "last"): NodeBase | null {
 }
 
 function adjacentSibling(node: NodeBase, side: "next" | "previous"): NodeBase | null {
+  const forward = side === "next";
+  if (node._id >= 0 && !isShadowRootNode(node)) {
+    const curSeq = ksState().childSeq | 0;
+    let p: number;
+    if (node._parentIdSeq === curSeq && node._parentIdCache !== -2) {
+      p = node._parentIdCache;
+    } else {
+      try {
+        p = dom.parentId(node._id);
+      } catch {
+        return null;
+      }
+      node._parentIdCache = p;
+      node._parentIdSeq = curSeq;
+    }
+    if (p < 0) return null;
+    if (p !== DOCUMENT_ID && (hostIdToDoc.size === 0 || !hostIdToDoc.has(p))) {
+      const sib = wrapperFrom(dom.adjacentSiblingId(node._id, forward), forward);
+      if (sib && sib._id >= 0) {
+        sib._parentIdCache = p;
+        sib._parentIdSeq = curSeq;
+      }
+      return sib;
+    }
+  }
   const parent = node.parentNode;
   if (!parent) return null;
-
-  const forward = side === "next";
-  if (node._id >= 0 && parent.nodeType !== DOCUMENT_NODE) {
-    return wrapperFrom(dom.adjacentSiblingId(node._id, forward), forward);
-  }
-
   const kids = ownChildArray(parent);
   const index = indexById(kids, node._id);
   if (index < 0) return null;
@@ -872,59 +898,54 @@ export function parsedAttrs(handle: DomHandle, id: number): ParsedAttr[] {
   return out;
 }
 
-function copyCommentDataToClone(sourceId: number, cloneId: number): void {
-  if (typeof sourceId !== "number" || typeof cloneId !== "number") return;
-  let srcInfo: KsNodeInfo | null, cloneInfo: KsNodeInfo | null;
-  try {
-    srcInfo = dom.nodeInfo(sourceId);
-  } catch {
-    return;
+const CLONE_HAS_CHILDREN = 1;
+const CLONE_HAS_COMMENT = 2;
+const CLONE_HAS_SCRIPT = 4;
+const CLONE_HAS_CONTROL = 8;
+const CLONE_ALL_FLAGS =
+  CLONE_HAS_CHILDREN | CLONE_HAS_COMMENT | CLONE_HAS_SCRIPT | CLONE_HAS_CONTROL;
+
+function copyNodeRegistries(
+  sourceId: number,
+  cloneId: number,
+  copyComments: boolean,
+  copyNs: boolean,
+): void {
+  if (copyComments) {
+    // Core deep_clone_node already copies comment text; only JS-side entries need carrying.
+    const text = commentData.get(sourceId);
+    if (text !== undefined) {
+      commentData.set(cloneId, text);
+      try {
+        dom.setCommentData(cloneId, text);
+      } catch {}
+    }
   }
-  try {
-    cloneInfo = dom.nodeInfo(cloneId);
-  } catch {
-    return;
-  }
-  if (!srcInfo || !cloneInfo) return;
-  if (srcInfo.nodeType === COMMENT_NODE) {
-    // Only createComment and data writes fill commentData: a parsed comment's text lives in the
-    // tree alone, so falling back to "" erased what deepCloneNode had copied.
-    const text = commentData.get(sourceId) ?? srcInfo.nodeValue;
-    commentData.set(cloneId, text);
-    try {
-      dom.setCommentData(cloneId, text);
-    } catch {}
-  }
-  let srcChildren: ArrayLike<number> = [];
-  let cloneChildren: ArrayLike<number> = [];
-  try {
-    srcChildren = dom.childIds(sourceId);
-  } catch {}
-  try {
-    cloneChildren = dom.childIds(cloneId);
-  } catch {}
-  const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
-  for (let i = 0; i < n; i++) {
-    copyCommentDataToClone(srcChildren[i], cloneChildren[i]);
-  }
-}
-function copyElemNsToClone(sourceId: number, cloneId: number): void {
-  if (typeof sourceId !== "number" || typeof cloneId !== "number") return;
+  if (!copyNs) return;
   const entry = elemNs.get(sourceId);
   if (entry) {
     elemNs.set(cloneId, { qname: entry.qname, ns: entry.ns, viaNS: entry.viaNS });
-    if (entry.viaNS !== false) {
-      fastpathMarkSpecial(cloneId);
-    }
+    if (entry.viaNS !== false) fastpathMarkSpecial(cloneId);
   }
-  // XML tagName casing lives in xmlOwned and the collection mode in
-  // elementOwnerIsHtml, so a deep clone has to carry both to its subtree.
+  // XML tagName casing lives in xmlOwned and collection mode in elementOwnerIsHtml.
   if (xmlOwned.has(sourceId)) {
     xmlOwned.add(cloneId);
     fastpathMarkSpecial(cloneId);
   }
   const ownerIsHtml = elementOwnerIsHtml.get(sourceId);
   if (ownerIsHtml !== undefined) elementOwnerIsHtml.set(cloneId, ownerIsHtml);
+}
+
+function copySubtreeRegistries(
+  sourceId: number,
+  cloneId: number,
+  copyComments: boolean,
+  copyNs: boolean,
+  hasChildren: boolean,
+): void {
+  if (typeof sourceId !== "number" || typeof cloneId !== "number") return;
+  copyNodeRegistries(sourceId, cloneId, copyComments, copyNs);
+  if (!hasChildren) return;
   let srcChildren: ArrayLike<number> = [];
   let cloneChildren: ArrayLike<number> = [];
   try {
@@ -935,7 +956,17 @@ function copyElemNsToClone(sourceId: number, cloneId: number): void {
   } catch {}
   const n = Math.min(srcChildren?.length || 0, cloneChildren?.length || 0);
   for (let i = 0; i < n; i++) {
-    copyElemNsToClone(srcChildren[i], cloneChildren[i]);
+    copySubtreeRegistries(srcChildren[i], cloneChildren[i], copyComments, copyNs, true);
+  }
+}
+
+function copyCommentDataToClone(sourceId: number, cloneId: number): void {
+  if (commentData.size > 0) copySubtreeRegistries(sourceId, cloneId, true, false, true);
+}
+
+function copyElemNsToClone(sourceId: number, cloneId: number): void {
+  if (elemNs.size > 0 || xmlOwned.size > 0 || elementOwnerIsHtml.size > 0) {
+    copySubtreeRegistries(sourceId, cloneId, false, true, true);
   }
 }
 
@@ -1520,15 +1551,41 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     let cloneNode;
     if (deep === true) {
-      const id = dom.deepCloneNode(this._id);
+      let id: number;
+      let flags: number;
+      if (typeof dom.cloneSubtree === "function") {
+        const packed = dom.cloneSubtree(this._id);
+        id = Math.floor(packed / 16);
+        flags = packed & 15;
+      } else {
+        id = dom.deepCloneNode(this._id);
+        flags = CLONE_ALL_FLAGS;
+      }
       if (id === 0) return null;
-      try {
-        copyCommentDataToClone(this._id, id);
-      } catch {}
-      try {
-        copyElemNsToClone(this._id, id);
-      } catch {}
-      cloneNode = nodeFor(id);
+      const hasChildren = (flags & CLONE_HAS_CHILDREN) !== 0;
+      const copyComments = (flags & CLONE_HAS_COMMENT) !== 0 && commentData.size > 0;
+      const copyNs = elemNs.size > 0 || xmlOwned.size > 0 || elementOwnerIsHtml.size > 0;
+      if (copyComments || copyNs) {
+        try {
+          copySubtreeRegistries(this._id, id, copyComments, copyNs, hasChildren);
+        } catch {}
+      }
+      const nt = this._info && this._info.nodeType;
+      // An element clone keeps the source's frozen identity, skipping a nodeIdentity round-trip.
+      const copy =
+        nt === ELEMENT_NODE && !fragmentIds.has(this._id)
+          ? mintedNode(id, ELEMENT_NODE, this._info)
+          : nodeFor(id);
+      const needCloneSteps =
+        (flags & CLONE_HAS_SCRIPT) !== 0 ||
+        ((flags & CLONE_HAS_CONTROL) !== 0 && inputState.size > 0);
+      if (copy && needCloneSteps) {
+        try {
+          runCloneSteps(this, copy);
+          if (hasChildren) runCloneStepsDeep(this, copy);
+        } catch {}
+      }
+      return copy;
     } else {
       const nt = this._info && this._info.nodeType;
       if (nt === TEXT_NODE) {
@@ -1584,9 +1641,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (cloneNode) {
       try {
         runCloneSteps(this, cloneNode);
-        if (deep === true) {
-          runCloneStepsDeep(this, cloneNode);
-        }
       } catch {}
     }
     return cloneNode;
@@ -2972,10 +3026,10 @@ class CharacterDataNode extends NodeBase implements Idl.CharacterData {
 
 let suppressRangeUpdate = false;
 
-function writeCharacterData(node: CharacterDataNode, value: unknown) {
+function writeCharacterData(node: CharacterDataNode, value: unknown): void {
   if (!node) return;
   const next = value === null ? "" : String(value);
-  if (!suppressRangeUpdate) {
+  if (!suppressRangeUpdate && hasLiveRanges()) {
     const oldLen =
       typeof node.data === "string"
         ? node.data.length
@@ -2984,18 +3038,21 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
           : 0;
     rangeBeforeReplaceData(node, 0, oldLen, next.length);
   }
-  let oldValue: string;
-  if (node.nodeType === COMMENT_NODE) {
-    oldValue = commentData.get(node._id) ?? (node._info && node._info.nodeValue) ?? "";
-  } else if (typeof node.data === "string") {
-    oldValue = node.data;
-  } else {
-    oldValue = (node._info && node._info.nodeValue) || "";
+  const observed = mutationObserverCount() > 0;
+  let oldValue = "";
+  if (observed) {
+    if (node.nodeType === COMMENT_NODE) {
+      oldValue = commentData.get(node._id) ?? (node._info && node._info.nodeValue) ?? "";
+    } else if (typeof node.data === "string") {
+      oldValue = node.data;
+    } else {
+      oldValue = (node._info && node._info.nodeValue) || "";
+    }
   }
   if (node instanceof TextNode) node._textData = next;
   else if (node._info) node._info.nodeValue = next;
   if (node._id < 0) {
-    recordCharacterDataMutation(node, oldValue);
+    if (observed) recordCharacterDataMutation(node, oldValue);
     return;
   }
   if (node.nodeType === COMMENT_NODE) {
@@ -3003,22 +3060,25 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
     try {
       dom.setCommentData(node._id, next);
     } catch {}
-    recordCharacterDataMutation(node, oldValue);
+    if (observed) recordCharacterDataMutation(node, oldValue);
     return;
   }
   try {
     dom.setNodeText(node._id, next);
     bumpMutationSeq("data");
-    recordCdpMutation({
-      kind: "characterDataModified",
-      nodeId: node._id,
-      characterData: next,
-    });
-    recordCharacterDataMutation(node, oldValue);
+    if (node instanceof TextNode) node._typeCheckSeq = ksState().mutationSeq | 0;
+    if (ksInternals.cdpDomActive) {
+      recordCdpMutation({
+        kind: "characterDataModified",
+        nodeId: node._id,
+        characterData: next,
+      });
+    }
+    if (observed) recordCharacterDataMutation(node, oldValue);
     return;
   } catch {}
   recordOp({ kind: "setNodeText", node: node._id, text: next });
-  recordCharacterDataMutation(node, oldValue);
+  if (observed) recordCharacterDataMutation(node, oldValue);
 }
 
 const SHARED_TEXT_INFO: WrapperInfo = Object.freeze({

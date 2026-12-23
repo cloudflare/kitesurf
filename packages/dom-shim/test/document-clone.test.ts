@@ -269,6 +269,24 @@ class FakeDom {
     }
     return copyId;
   }
+  cloneSubtree(id: number): number {
+    const source = this.nodes[id];
+    if (!source) return 0;
+    const copyId = this.deepCloneNode(id);
+    let flags = source.childIds.length > 0 ? 1 : 0;
+    const scan = (nodeId: number): void => {
+      const node = this.nodes[nodeId];
+      if (node.nodeType === COMMENT_NODE) flags |= 2;
+      else if (node.nodeType === ELEMENT_NODE) {
+        const local = node.localName.toLowerCase();
+        if (local === "script") flags |= 4;
+        else if (local === "input" || local === "textarea") flags |= 8;
+      }
+      for (const child of node.childIds) scan(child);
+    };
+    scan(copyId);
+    return copyId * 16 + flags;
+  }
   querySelectorInSubtree(): number {
     return -1;
   }

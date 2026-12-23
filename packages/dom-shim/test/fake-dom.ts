@@ -395,11 +395,39 @@ export class FakeDom {
     for (const child of node.children) this.appendChildNode(copy, this.deepCloneNode(child));
     return copy;
   }
-  createElement(name: string): number {
-    return this.add(ELEMENT_NODE, name.toUpperCase(), name);
+  cloneSubtree(id: number): number {
+    const source = this.nodes[id];
+    if (!source || (source.nodeType === DOCUMENT_FRAGMENT_NODE && this.shadowHostId(id) >= 0)) {
+      return 0;
+    }
+    const copy = this.deepCloneNode(id);
+    let flags = source.children.length > 0 ? 1 : 0;
+    const scan = (nodeId: number): void => {
+      const node = this.nodes[nodeId];
+      if (node.nodeType === COMMENT_NODE) flags |= 2;
+      else if (node.nodeType === ELEMENT_NODE) {
+        const local = node.localName.toLowerCase();
+        if (local === "script") flags |= 4;
+        else if (local === "input" || local === "textarea") flags |= 8;
+      }
+      for (const child of node.children) scan(child);
+    };
+    scan(copy);
+    return copy * 16 + flags;
+  }
+  setCommentData(id: number, text: string): boolean {
+    const node = this.nodes[id];
+    if (!node || node.nodeType !== COMMENT_NODE) return false;
+    node.nodeValue = text;
+    return true;
   }
   createElementNS(_ns: string, name: string): number {
-    return this.createElement(name);
+    const colon = name.indexOf(":");
+    const local = colon >= 0 ? name.slice(colon + 1) : name;
+    return this.add(ELEMENT_NODE, name, local);
+  }
+  createElement(name: string): number {
+    return this.add(ELEMENT_NODE, name.toUpperCase(), name);
   }
   createTextNode(text: string): number {
     return this.add(TEXT_NODE, "#text", "", text);

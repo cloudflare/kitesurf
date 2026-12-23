@@ -362,6 +362,64 @@ fn attr_name_for_key(doc: &Document, node_id: NodeId, key: &str) -> QualName {
     attr_qname(key)
 }
 
+// Bit flags packed into `cloneSubtree`'s return value so JS skips post-clone walks.
+const CLONE_HAS_CHILDREN: u32 = 1 << 0;
+const CLONE_HAS_COMMENT: u32 = 1 << 1;
+const CLONE_HAS_SCRIPT: u32 = 1 << 2;
+const CLONE_HAS_CONTROL: u32 = 1 << 3;
+
+fn clone_node_flags(doc: &Document, id: NodeId) -> u32 {
+    let Some(links) = doc.links(id) else {
+        return 0;
+    };
+    match links.kind {
+        NodeKind::Comment => CLONE_HAS_COMMENT,
+        NodeKind::Element => {
+            let Some(el) = doc.element(id) else {
+                return 0;
+            };
+            let local = &*el.local_name;
+            if local.eq_ignore_ascii_case("script") {
+                CLONE_HAS_SCRIPT
+            } else if local.eq_ignore_ascii_case("input") || local.eq_ignore_ascii_case("textarea")
+            {
+                CLONE_HAS_CONTROL
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn clone_subtree_flags(doc: &Document, root: NodeId) -> u32 {
+    let mut flags = clone_node_flags(doc, root);
+    let Some(first) = doc
+        .links(children_parent(doc, root))
+        .and_then(|links| links.first_child())
+    else {
+        return flags;
+    };
+    flags |= CLONE_HAS_CHILDREN;
+    let all = CLONE_HAS_CHILDREN | CLONE_HAS_COMMENT | CLONE_HAS_SCRIPT | CLONE_HAS_CONTROL;
+    let mut stack = Vec::new();
+    let mut current = Some(first);
+    while let Some(id) = current {
+        if let Some(next) = doc.links(id).and_then(|links| links.next_sibling) {
+            stack.push(next);
+        }
+        flags |= clone_node_flags(doc, id);
+        if flags == all {
+            break;
+        }
+        let child = doc
+            .links(children_parent(doc, id))
+            .and_then(|links| links.first_child());
+        current = child.or_else(|| stack.pop());
+    }
+    flags
+}
+
 fn can_have_children(doc: &Document, node: NodeId) -> bool {
     doc.links(node).is_some_and(|links| {
         matches!(
@@ -706,6 +764,30 @@ impl DomHandle {
         }
         let id = doc.deep_clone_node(source_id);
         self.external_node_id(id)
+    }
+
+    /// Deep-clones `node_id` and packs `(clone_id << 4) | flags` into an exact f64, or 0 on error.
+    #[wasm_bindgen(js_name = "cloneSubtree")]
+    pub fn clone_subtree(&self, node_id: u32) -> f64 {
+        let Some(source_id) = self.resolve_node_id(node_id) else {
+            return 0.0;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return 0.0,
+        };
+        if doc
+            .links(source_id)
+            .is_none_or(|links| links.kind == NodeKind::ShadowRoot)
+        {
+            drop(doc);
+            return 0.0;
+        }
+        let id = doc.deep_clone_node(source_id);
+        let flags = clone_subtree_flags(&doc, id);
+        drop(doc);
+        let ext = self.external_node_id(id);
+        ((u64::from(ext) << 4) | u64::from(flags)) as f64
     }
 
     #[wasm_bindgen(js_name = "appendChildNode")]

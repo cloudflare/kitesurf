@@ -309,3 +309,71 @@ fn a_template_has_one_content_node_whoever_made_it() {
     let copy = page.import_subtree(&dom, parsed)[0];
     assert_eq!(page.outer_html(copy), markup);
 }
+
+fn clone_subtree_parts(dom: &DomHandle, node: u32) -> (u32, u32) {
+    let packed = dom.clone_subtree(node) as u64;
+    (
+        u32::try_from(packed >> 4).expect("clone id"),
+        u32::try_from(packed & 15).expect("clone flags"),
+    )
+}
+
+#[test]
+fn clone_subtree_packs_id_and_subtree_flags() {
+    let leaf = DomHandle::new("<span id=s></span>", "https://example.test/");
+    let (clone_id, flags) = clone_subtree_parts(&leaf, id(&leaf, "#s"));
+    assert!(clone_id > 0);
+    assert_eq!(flags, 0);
+
+    let row = DomHandle::new(
+        "<table><tr id=r><td> </td></tr></table>",
+        "https://example.test/",
+    );
+    assert_eq!(clone_subtree_parts(&row, id(&row, "#r")).1, 1);
+
+    let comment = DomHandle::new("", "https://example.test/");
+    let comment_id = comment.create_comment(" hi ");
+    let (comment_clone, flags) = clone_subtree_parts(&comment, comment_id);
+    assert!(comment_clone > 0);
+    assert_eq!(flags, 2);
+
+    let comment_in_div = DomHandle::new("<div id=d><!-- hi --></div>", "https://example.test/");
+    let (div_clone, flags) = clone_subtree_parts(&comment_in_div, id(&comment_in_div, "#d"));
+    assert_eq!(flags, 3);
+    let cloned_comment = comment_in_div.child_ids(div_clone)[0];
+    assert_eq!(
+        comment_in_div.get_comment_data(cloned_comment),
+        " hi ",
+        "cloned comment keeps its text"
+    );
+
+    let script = DomHandle::new("<script id=s></script>", "https://example.test/");
+    assert_eq!(clone_subtree_parts(&script, id(&script, "#s")).1, 4);
+    let div_script = DomHandle::new("<div id=d><script></script></div>", "https://example.test/");
+    assert_eq!(clone_subtree_parts(&div_script, id(&div_script, "#d")).1, 5);
+
+    let input = DomHandle::new("<input id=i>", "https://example.test/");
+    assert_eq!(clone_subtree_parts(&input, id(&input, "#i")).1, 8);
+    let textarea = DomHandle::new("<textarea id=t></textarea>", "https://example.test/");
+    assert_eq!(clone_subtree_parts(&textarea, id(&textarea, "#t")).1, 8);
+    let div_input = DomHandle::new("<div id=d><input></div>", "https://example.test/");
+    assert_eq!(clone_subtree_parts(&div_input, id(&div_input, "#d")).1, 9);
+
+    let template = DomHandle::new(
+        "<template id=t><script>1</script><template><!-- c --><input></template></template>",
+        "https://example.test/",
+    );
+    let template_id = id(&template, "#t");
+    let (clone_id, flags) = clone_subtree_parts(&template, template_id);
+    assert_eq!(flags, 15);
+    assert_eq!(
+        template.outer_html(clone_id),
+        template.outer_html(template_id)
+    );
+
+    let missing = DomHandle::new("<div id=d></div>", "https://example.test/");
+    assert_eq!(missing.clone_subtree(999_999), 0.0);
+    let host = id(&missing, "#d");
+    let shadow = u32::try_from(missing.attach_shadow(host, "open")).expect("shadow root");
+    assert_eq!(missing.clone_subtree(shadow), 0.0);
+}
