@@ -549,7 +549,7 @@ pub(super) fn layout(
         + if rows.is_empty() {
             0.0
         } else {
-            axis_positions(&rows, &[], 0.0, sy, |_| false).1 + 2.0 * sy
+            axis_positions(rows, &[], 0.0, sy, |_| false).1 + 2.0 * sy
         };
     // A height or a maximum height never makes a table shorter than its rows.
     let desired_grid = explicit_border_h.unwrap_or(base_grid_border);

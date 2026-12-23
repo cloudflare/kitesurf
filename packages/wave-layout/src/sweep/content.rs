@@ -113,8 +113,14 @@ impl Sweep<'_, '_> {
                     };
                     if bad
                         || self.styles.has_first_styles(parent)
-                        || self.styles.pseudo_of(id, parent, PseudoElement::Before).is_some()
-                        || self.styles.pseudo_of(id, parent, PseudoElement::After).is_some()
+                        || self
+                            .styles
+                            .pseudo_of(id, parent, PseudoElement::Before)
+                            .is_some()
+                        || self
+                            .styles
+                            .pseudo_of(id, parent, PseudoElement::After)
+                            .is_some()
                     {
                         return Err(());
                     }
@@ -370,7 +376,9 @@ impl Sweep<'_, '_> {
         }
         let why = why.unwrap_or(Reason::Generated);
         let old = if let Some(first) = split {
-            let Some(first) = first else { return; };
+            let Some(first) = first else {
+                return;
+            };
             if self.split_wrapper(container, &run, first).is_none() {
                 return;
             }
@@ -729,93 +737,91 @@ impl Sweep<'_, '_> {
             (text, entry.role)
         };
         let mut seen = None;
-        let lines = if run.pieces.is_empty()
-            || !run.positioned.is_empty()
-            || !run.atomics.is_empty()
-        {
-            let placed = placed_early.unwrap_or(0.0);
-            let frame = &self.state.frames[index];
-            let block_origin = frame.bfc_top + placed;
-            let inline_origin = frame.bfc_inline;
-            let context = frame.context as usize;
-            let needs = floats_end.is_some_and(|end| block_origin < end);
-            let entry = self.styles.get(style);
-            let pieces: &[Piece] = &run.pieces;
-            let container_node = (!pieces.is_empty()).then_some(container);
-            let buffer = if pieces.is_empty() {
-                ""
+        let lines =
+            if run.pieces.is_empty() || !run.positioned.is_empty() || !run.atomics.is_empty() {
+                let placed = placed_early.unwrap_or(0.0);
+                let frame = &self.state.frames[index];
+                let block_origin = frame.bfc_top + placed;
+                let inline_origin = frame.bfc_inline;
+                let context = frame.context as usize;
+                let needs = floats_end.is_some_and(|end| block_origin < end);
+                let entry = self.styles.get(style);
+                let pieces: &[Piece] = &run.pieces;
+                let container_node = (!pieces.is_empty()).then_some(container);
+                let buffer = if pieces.is_empty() {
+                    ""
+                } else {
+                    self.styles.generated_buffer()
+                };
+                if needs {
+                    let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut())
+                    else {
+                        return false;
+                    };
+                    seen = Some((context, inline_origin, block_origin));
+                    self.finder.find(
+                        self.doc,
+                        &entry.style,
+                        entry.address,
+                        text,
+                        &self.nodes,
+                        width,
+                        Some((floats.space_mut(), inline_origin, block_origin)),
+                        (!atomics.is_empty()).then(|| AtomicLayout {
+                            specs: &specs,
+                            origin: layout_origin,
+                            border_inline,
+                            positions: &mut positions,
+                            block_basis,
+                        }),
+                        &run.positioned,
+                        box_edges,
+                        &mut oofs,
+                        container_node,
+                        pieces,
+                        buffer,
+                    )
+                } else {
+                    self.finder.find(
+                        self.doc,
+                        &entry.style,
+                        entry.address,
+                        text,
+                        &self.nodes,
+                        width,
+                        None,
+                        (!atomics.is_empty()).then(|| AtomicLayout {
+                            specs: &specs,
+                            origin: layout_origin,
+                            border_inline,
+                            positions: &mut positions,
+                            block_basis,
+                        }),
+                        &run.positioned,
+                        box_edges,
+                        &mut oofs,
+                        container_node,
+                        pieces,
+                        buffer,
+                    )
+                }
             } else {
-                self.styles.generated_buffer()
-            };
-            if needs {
-                let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut())
-                else {
+                let entry = self.styles.get(style);
+                let Some(lines) = self.finder.find_pieces(Pieces {
+                    doc: self.doc,
+                    style: &entry.style,
+                    style_addr: entry.address,
+                    text_style: text,
+                    nodes: &self.nodes,
+                    inline: width,
+                    container: Some(container),
+                    pieces: &run.pieces,
+                    buffer: self.styles.generated_buffer(),
+                }) else {
                     return false;
                 };
-                seen = Some((context, inline_origin, block_origin));
-                self.finder.find(
-                    self.doc,
-                    &entry.style,
-                    entry.address,
-                    text,
-                    &self.nodes,
-                    width,
-                    Some((floats.space_mut(), inline_origin, block_origin)),
-                    (!atomics.is_empty()).then(|| AtomicLayout {
-                        specs: &specs,
-                        origin: layout_origin,
-                        border_inline,
-                        positions: &mut positions,
-                        block_basis,
-                    }),
-                    &run.positioned,
-                    box_edges,
-                    &mut oofs,
-                    container_node,
-                    pieces,
-                    buffer,
-                )
-            } else {
-                self.finder.find(
-                    self.doc,
-                    &entry.style,
-                    entry.address,
-                    text,
-                    &self.nodes,
-                    width,
-                    None,
-                    (!atomics.is_empty()).then(|| AtomicLayout {
-                        specs: &specs,
-                        origin: layout_origin,
-                        border_inline,
-                        positions: &mut positions,
-                        block_basis,
-                    }),
-                    &run.positioned,
-                    box_edges,
-                    &mut oofs,
-                    container_node,
-                    pieces,
-                    buffer,
-                )
-            }
-        } else {
-            let entry = self.styles.get(style);
-            let Some(lines) = self.finder.find_pieces(Pieces {
-                doc: self.doc,
-                style: &entry.style,
-                style_addr: entry.address,
-                text_style: text,
-                nodes: &self.nodes,
-                inline: width,
-                container: Some(container),
-                pieces: &run.pieces,
-                buffer: self.styles.generated_buffer(),
-            }) else {
-                return false;
+                lines
             };
-            lines
-        };
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
         if self.depth != 0 && lines.count > 1 && role == Role::Float {
             self.refusal = Some(Reason::Lines);

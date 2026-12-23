@@ -263,7 +263,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                         {
                             Some(record)
                         } else {
-                            let record = self.records.blocks.len() as u32;
+                            let record = self.records.blocks.len();
                             self.records.blocks.push(BlockRecord {
                                 node,
                                 parent,
@@ -1297,10 +1297,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
             let host_record = host.map_or(NO_RECORD, |parent| parent.record);
             let shift = frame.used.shift.1;
-            let Some(record) = self.records.blocks.get_mut(frame.record) else { return };
+            let Some(record) = self.records.blocks.get_mut(frame.record) else {
+                return;
+            };
             let (x, y, width, height, end) =
                 (record.x, record.y, record.width, record.height, record.end);
-            let Some(wrapper) = self.records.blocks.get_mut(w) else { return };
+            let Some(wrapper) = self.records.blocks.get_mut(w) else {
+                return;
+            };
             if wrapper.end == u32::MAX {
                 wrapper.x = host_left;
                 wrapper.y = y - shift;

@@ -89,7 +89,11 @@ impl Sweep<'_, '_> {
                 continue;
             };
             if block.flags
-                & (RECORD_POSITIONED | RECORD_DEAD | RECORD_ISLAND | RECORD_FLOATED | RECORD_ANONYMOUS)
+                & (RECORD_POSITIONED
+                    | RECORD_DEAD
+                    | RECORD_ISLAND
+                    | RECORD_FLOATED
+                    | RECORD_ANONYMOUS)
                 != 0
             {
                 continue;
@@ -105,8 +109,7 @@ impl Sweep<'_, '_> {
                 let Some(parent) = self.records.blocks.get(at) else {
                     break;
                 };
-                if parent.flags
-                    & (RECORD_POSITIONED | RECORD_DEAD | RECORD_ISLAND | RECORD_FLOATED)
+                if parent.flags & (RECORD_POSITIONED | RECORD_DEAD | RECORD_ISLAND | RECORD_FLOATED)
                     != 0
                 {
                     break;
@@ -124,12 +127,7 @@ impl Sweep<'_, '_> {
                 continue;
             };
             let style = &self.styles.get(id).style;
-            let scrolls = |mode| {
-                !matches!(
-                    mode,
-                    OverflowMode::Visible | OverflowMode::Clip
-                )
-            };
+            let scrolls = |mode| !matches!(mode, OverflowMode::Visible | OverflowMode::Clip);
             if scrolls(style.overflow_x) || scrolls(style.overflow_y) {
                 best = Some(y + block.height + block.margin_bottom);
             }
