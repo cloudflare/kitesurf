@@ -12,12 +12,13 @@ pub(crate) mod slots;
 mod async_tests;
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::FLAG_DYNAMIC_CTOR;
+use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::value::Value;
+use crate::shape::PropertyFlags;
+use crate::value::{ShapeId, Value};
 use crate::vm::Vm;
 
-use super::err;
+use super::{err, fresh_object, with_roots};
 
 pub use crate::heap::GeneratorState;
 
@@ -198,6 +199,64 @@ fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
     }
 }
 
+fn async_from_sync_create(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    with_roots(vm, |vm| {
+        let iterator = args.first().copied().unwrap_or(Value::UNDEFINED);
+        let next = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+        vm.root_temp(iterator);
+        vm.root_temp(next);
+        let proto = crate::builtins::object::get_global(vm, "__ks_async_from_sync_proto")
+            .and_then(|value| value.as_object())
+            .ok_or_else(|| err(ErrorKind::InternalError, "async from sync proto missing"))?;
+        let wrapper = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class3,
+            ShapeId::EMPTY,
+            Some(proto),
+        );
+        let value = Value::from_object(wrapper);
+        vm.root_temp(value);
+        let record = fresh_object(
+            vm,
+            ObjectKind::Ordinary,
+            SlabClass::Class3,
+            ShapeId::EMPTY,
+            vm.intrinsics.object_proto,
+        );
+        let record_value = Value::from_object(record);
+        vm.root_temp(record_value);
+        for (name, field) in [
+            ("iterator", iterator),
+            ("next", next),
+            ("done", Value::FALSE),
+        ] {
+            let atom = vm.atoms.intern(name);
+            let _ = crate::builtins::object::define_data(
+                vm,
+                record,
+                atom,
+                field,
+                PropertyFlags::DEFAULT,
+            )?;
+        }
+        slots::write_slot(vm, wrapper, 2, record_value)?;
+        Ok(value)
+    })
+}
+
+pub(crate) fn capture_iterator_helpers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<(), JsError> {
+    helpers::capture_helpers(vm, host)
+}
+
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
@@ -214,6 +273,9 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let source_atom = vm.atoms.intern("__ks_set_function_source");
     let source_fn = vm.register_native(source_atom, native_set_function_source);
     vm.declare_global(source_atom, source_fn, true);
+    let build_atom = vm.atoms.intern("__ks_build_dynamic_generator_function");
+    let build_fn = vm.register_native(build_atom, helpers::native_build_dynamic_generator_function);
+    vm.declare_global(build_atom, build_fn, true);
     let proposals_atom = vm.atoms.intern("__ks_proposals");
     let proposals = if vm.proposals {
         Value::TRUE
@@ -228,7 +290,6 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     vm.remove_global(mark_atom);
     vm.remove_global(slot_get_atom);
     vm.remove_global(slot_set_atom);
-    vm.remove_global(source_atom);
     vm.root_temp(result);
     let iterator = prelude_entry(vm, &mut host, result, 0, "Iterator");
     let proto = prelude_entry(vm, &mut host, result, 1, "iterator proto");
@@ -255,8 +316,11 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let _async_gen_ctor = prelude_entry(vm, &mut host, result, 5, "AsyncGeneratorFunction");
     let try_get = prelude_entry(vm, &mut host, result, 6, "try get helper");
     let meta_fn = prelude_entry(vm, &mut host, result, 7, "meta helper");
-    let async_from_sync_create = prelude_entry(vm, &mut host, result, 8, "async from sync create");
+    let current_record = prelude_entry(vm, &mut host, result, 8, "current record");
     let shared = prelude_entry(vm, &mut host, result, 9, "values shared with the methods");
+    let create_atom = vm.atoms.intern("\0ks_async_from_sync_create");
+    let create_fn = vm.register_native(create_atom, async_from_sync_create);
+    vm.root_temp(create_fn);
     let iterator_atom = vm.atoms.intern("Iterator");
     vm.declare_global(iterator_atom, iterator, true);
     let hidden = [
@@ -266,9 +330,10 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
         ("__ks_async_gen_func_proto", async_gen_func_proto),
         ("__ks_async_func_proto", async_func_proto),
         ("__ks_async_from_sync_proto", async_from_sync_proto),
-        ("\0ks_async_from_sync_create", async_from_sync_create),
+        ("\0ks_async_from_sync_create", create_fn),
         ("__ks_try_get", try_get),
         (helpers::SHARED_VALUES, shared),
+        (helpers::CURRENT_RECORD, current_record),
     ];
     for (name, value) in hidden {
         let atom = vm.atoms.intern(name);
@@ -1019,5 +1084,119 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn iterator_prelude_object_graph() {
+        let mut engine = crate::Engine::new().expect("engine");
+        {
+            let vm = &mut engine.realm_mut().vm;
+            let values = [
+                ("dumpIterator", "Iterator"),
+                ("dumpIteratorProto", "\0ks_iterator_proto"),
+                ("dumpGeneratorProto", "__ksGeneratorProto"),
+                ("dumpGeneratorFuncProto", "__ks_generator_func_proto"),
+                ("dumpAsyncGenProto", "__ks_async_gen_proto"),
+                ("dumpAsyncGenFuncProto", "__ks_async_gen_func_proto"),
+                ("dumpAsyncFuncProto", "__ks_async_func_proto"),
+                ("dumpAsyncFromSyncProto", "__ks_async_from_sync_proto"),
+            ];
+            for (temp, hidden) in values {
+                let source = vm.atoms.intern(hidden);
+                let value = vm
+                    .global_binding(source)
+                    .map_or(Value::UNDEFINED, |binding| binding.value);
+                let target = vm.atoms.intern(temp);
+                vm.declare_global(target, value, true);
+            }
+        }
+        let source = r#"(function () {
+            var objects = [
+              ["Iterator", dumpIterator],
+              ["Iterator.prototype", dumpIteratorProto],
+              ["GeneratorFunction", dumpGeneratorFuncProto.constructor],
+              ["generatorFuncProto", dumpGeneratorFuncProto],
+              ["generatorProto", dumpGeneratorProto],
+              ["AsyncGeneratorFunction", dumpAsyncGenFuncProto.constructor],
+              ["asyncGenFuncProto", dumpAsyncGenFuncProto],
+              ["asyncGenProto", dumpAsyncGenProto],
+              ["asyncIterProto", Object.getPrototypeOf(dumpAsyncGenProto)],
+              ["AsyncFunction", dumpAsyncFuncProto.constructor],
+              ["asyncFuncProto", dumpAsyncFuncProto],
+              ["asyncFromSyncProto", dumpAsyncFromSyncProto],
+              ["arrayIteratorProto", Object.getPrototypeOf([][Symbol.iterator]())]
+            ];
+            function labelOf(value) {
+              for (var i = 0; i < objects.length; i++) {
+                if (objects[i][1] === value) return objects[i][0];
+              }
+              return null;
+            }
+            function protoText(value) {
+              var label = labelOf(value);
+              if (label !== null) return label;
+              if (value === Object.prototype) return "Object.prototype";
+              if (value === Function.prototype) return "Function.prototype";
+              return value === null ? "null" : typeof value;
+            }
+            function valueText(value) {
+              var label = labelOf(value);
+              if (label !== null) return "obj:" + label;
+              if (typeof value === "function") return "fn:" + value.name + "/" + value.length;
+              if (typeof value === "string") return "str:" + value;
+              if (value === undefined) return "undefined";
+              if (value === null) return "null";
+              return typeof value + ":" + value;
+            }
+            function descriptorText(d) {
+              if (d === undefined) return "missing";
+              var e = d.enumerable ? "1" : "0";
+              var c = d.configurable ? "1" : "0";
+              if ("value" in d) {
+                return "data:w" + (d.writable ? "1" : "0") + "e" + e + "c" + c + "=" + valueText(d.value);
+              }
+              return "acc:e" + e + "c" + c + ":get=" + valueText(d.get) + ";set=" + valueText(d.set);
+            }
+            function keyText(key) {
+              return typeof key === "symbol" ? "[" + String(key) + "]" : key;
+            }
+            function dumpObject(entry) {
+              var label = entry[0], object = entry[1];
+              var names = Object.getOwnPropertyNames(object);
+              var symbols = Object.getOwnPropertySymbols(object);
+              var nameParts = [];
+              for (var i = 0; i < names.length; i++) {
+                var name = names[i];
+                nameParts.push(name + ":" + descriptorText(Object.getOwnPropertyDescriptor(object, name)));
+              }
+              var symbolParts = [];
+              for (var j = 0; j < symbols.length; j++) {
+                var symbol = symbols[j];
+                symbolParts.push(keyText(symbol) + ":" + descriptorText(Object.getOwnPropertyDescriptor(object, symbol)));
+              }
+              return label + "|proto=" + protoText(Object.getPrototypeOf(object))
+                + "|extensible=" + Object.isExtensible(object)
+                + "|names=" + nameParts.join(",")
+                + "|symbols=" + symbolParts.join(",");
+            }
+            var lines = [];
+            for (var k = 0; k < objects.length; k++) lines.push(dumpObject(objects[k]));
+            return lines.join("\n");
+          })()"#;
+        let dump = engine.eval_script(source).expect("dump");
+        let expected = r#"Iterator|proto=Function.prototype|extensible=true|names=length:data:w0e0c1=number:0,name:data:w0e0c1=str:Iterator,prototype:data:w0e0c0=obj:Iterator.prototype,from:data:w1e0c1=fn:from/1,concat:data:w1e0c1=fn:concat/0,zip:data:w1e0c1=fn:zip/1,zipKeyed:data:w1e0c1=fn:zipKeyed/1|symbols=
+Iterator.prototype|proto=Object.prototype|extensible=true|names=constructor:acc:e0c1:get=fn:get constructor/0;set=fn:set constructor/1,map:data:w1e0c1=fn:map/1,filter:data:w1e0c1=fn:filter/1,take:data:w1e0c1=fn:take/1,drop:data:w1e0c1=fn:drop/1,flatMap:data:w1e0c1=fn:flatMap/1,reduce:data:w1e0c1=fn:reduce/1,toArray:data:w1e0c1=fn:toArray/0,forEach:data:w1e0c1=fn:forEach/1,some:data:w1e0c1=fn:some/1,every:data:w1e0c1=fn:every/1,find:data:w1e0c1=fn:find/1,includes:data:w1e0c1=fn:includes/1,join:data:w1e0c1=fn:join/1|symbols=[Symbol(Symbol.toStringTag)]:acc:e0c1:get=fn:get [Symbol.toStringTag]/0;set=fn:set [Symbol.toStringTag]/1,[Symbol(Symbol.iterator)]:data:w1e0c1=fn:[Symbol.iterator]/0,[Symbol(Symbol.dispose)]:data:w1e0c1=fn:[Symbol.dispose]/0
+GeneratorFunction|proto=function|extensible=true|names=length:data:w0e0c1=number:1,name:data:w0e0c1=str:GeneratorFunction,prototype:data:w0e0c0=obj:generatorFuncProto|symbols=
+generatorFuncProto|proto=Function.prototype|extensible=true|names=constructor:data:w0e0c1=obj:GeneratorFunction,prototype:data:w0e0c1=obj:generatorProto|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:GeneratorFunction
+generatorProto|proto=Iterator.prototype|extensible=true|names=constructor:data:w0e0c1=obj:generatorFuncProto,next:data:w1e0c1=fn:next/1,return:data:w1e0c1=fn:return/1,throw:data:w1e0c1=fn:throw/1|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:Generator
+AsyncGeneratorFunction|proto=function|extensible=true|names=length:data:w0e0c1=number:1,name:data:w0e0c1=str:AsyncGeneratorFunction,prototype:data:w0e0c0=obj:asyncGenFuncProto|symbols=
+asyncGenFuncProto|proto=Function.prototype|extensible=true|names=constructor:data:w0e0c1=obj:AsyncGeneratorFunction,prototype:data:w0e0c1=obj:asyncGenProto|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:AsyncGeneratorFunction
+asyncGenProto|proto=asyncIterProto|extensible=true|names=constructor:data:w0e0c1=obj:asyncGenFuncProto,next:data:w1e0c1=fn:next/1,return:data:w1e0c1=fn:return/1,throw:data:w1e0c1=fn:throw/1|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:AsyncGenerator
+asyncIterProto|proto=Object.prototype|extensible=true|names=|symbols=[Symbol(Symbol.asyncIterator)]:data:w1e0c1=fn:[Symbol.asyncIterator]/0,[Symbol(Symbol.asyncDispose)]:data:w1e0c1=fn:[Symbol.asyncDispose]/0
+AsyncFunction|proto=function|extensible=true|names=length:data:w0e0c1=number:1,name:data:w0e0c1=str:AsyncFunction,prototype:data:w0e0c0=obj:asyncFuncProto|symbols=
+asyncFuncProto|proto=Function.prototype|extensible=true|names=constructor:data:w0e0c1=obj:AsyncFunction|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:AsyncFunction
+asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=fn:next/1,return:data:w1e0c1=fn:return/1,throw:data:w1e0c1=fn:throw/1|symbols=
+arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0c1=fn:next/0|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:Array Iterator,[Symbol(Symbol.iterator)]:data:w1e0c1=fn:[Symbol.iterator]/0"#;
+        assert_eq!(dump, expected);
     }
 }
