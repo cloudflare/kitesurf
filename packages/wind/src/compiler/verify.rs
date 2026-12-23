@@ -450,6 +450,7 @@ fn verify_ext(
         ExtOp::GetNewTarget
         | ExtOp::GetImportMeta
         | ExtOp::CreateArguments
+        | ExtOp::GetArgumentsLength
         | ExtOp::GetSuperBase => {
             check_reg(arg0 as u8, max)?;
         }

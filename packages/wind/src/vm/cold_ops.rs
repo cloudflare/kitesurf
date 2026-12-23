@@ -800,6 +800,11 @@ fn run_ext(
             set_dest(vm, base + usize::from(args.reg0()), value);
             ExtOutcome::Continue
         }
+        ExtOp::GetArgumentsLength => {
+            let argc = vm.frames.last().map_or(0, |frame| i32::from(frame.argc));
+            set_dest(vm, base + usize::from(args.reg0()), Value::from_i32(argc));
+            ExtOutcome::Continue
+        }
         ExtOp::GetImportMeta => error_outcome(
             vm,
             instr_pc,

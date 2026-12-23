@@ -66,6 +66,7 @@ impl StringArena {
 
     /// Whether two dynamic strings are known to differ without reading them. Names of the same
     /// length are common, and each comparison of their texts leaves the compiled code.
+    #[cfg(test)]
     #[inline]
     pub(super) fn hashes_differ(&self, left: StringId, right: StringId) -> bool {
         let hash = |id| self.get(id).map_or(0, |data| data.hash);

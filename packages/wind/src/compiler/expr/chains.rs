@@ -96,7 +96,9 @@ impl<'a> Compiler<'a> {
             else {
                 break;
             };
-            if matches!(self.arena.expr(object).kind, ExprKind::Super) {
+            if matches!(self.arena.expr(object).kind, ExprKind::Super)
+                || self.is_arguments_length(cur)
+            {
                 break;
             }
             count += 1;
@@ -212,7 +214,9 @@ impl<'a> Compiler<'a> {
             optional: false,
         } = self.arena.expr(cur).kind
         {
-            if matches!(self.arena.expr(object).kind, ExprKind::Super) {
+            if matches!(self.arena.expr(object).kind, ExprKind::Super)
+                || self.is_arguments_length(cur)
+            {
                 break;
             }
             let node_span = self.arena.expr(cur).span;

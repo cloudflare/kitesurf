@@ -656,6 +656,23 @@ impl<'a> Compiler<'a> {
         Ok((dst, mark))
     }
 
+    pub(crate) fn is_arguments_length(&self, expr: ExprId) -> bool {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(atom),
+            optional: false,
+        } = self.arena.expr(expr).kind
+        else {
+            return false;
+        };
+        self.ctx().arguments_length_reg.is_some()
+            && atom == Atom::LENGTH
+            && matches!(
+                self.arena.expr(unwrap_paren(self.arena, object)).kind,
+                ExprKind::Identifier(name) if name == self.atom_arguments
+            )
+    }
+
     pub(crate) fn try_direct_local(&mut self, expr: ExprId) -> Result<Option<u8>, JsError> {
         let mut id = expr;
         while let ExprKind::Paren { inner } = self.arena.expr(id).kind {
@@ -682,6 +699,9 @@ impl<'a> Compiler<'a> {
                 }
                 _ => Ok(None),
             },
+            ExprKind::Member { .. } if self.is_arguments_length(id) => {
+                Ok(self.ctx().arguments_length_reg)
+            }
             ExprKind::This => {
                 if self.ctx().checks_uninitialized_this && !self.ctx().this_initialized {
                     return Ok(None);
@@ -878,6 +898,19 @@ impl<'a> Compiler<'a> {
         property: MemberProp,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Some(reg) = self.ctx().arguments_length_reg
+            && let MemberProp::Ident(atom) = property
+            && atom == Atom::LENGTH
+            && matches!(
+                self.arena.expr(unwrap_paren(self.arena, object)).kind,
+                ExprKind::Identifier(name) if name == self.atom_arguments
+            )
+        {
+            if dst != reg {
+                self.emit_mov(dst, reg, span);
+            }
+            return Ok(());
+        }
         if matches!(self.arena.expr(object).kind, ExprKind::Super) {
             return self.emit_super_member_expr(dst, property, span);
         }
