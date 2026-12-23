@@ -31,6 +31,11 @@ vi.mock("../../page-script/src/intersection-observer.ts", () => ({
   recheckIntersectionObservers: () => {},
 }));
 
+vi.mock("../../page-script/src/resize-observer.ts", () => ({
+  installResizeObserver: () => {},
+  recheckResizeObservers: () => {},
+}));
+
 vi.mock("../../page-script/src/native-scheduling.ts", async (importOriginal) => {
   const actual = (await importOriginal()) as any;
   return {

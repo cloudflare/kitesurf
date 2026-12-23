@@ -25,6 +25,25 @@ export interface InterfaceMeta {
 
 export const BRAND_WRAPPED = Symbol("ks-brand-wrapped");
 
+// WebIDL constants live on both the interface object and its prototype object,
+// with [[Enumerable]] true. https://webidl.spec.whatwg.org/#idl-constants
+export function defineWebidlConstants(
+  ctor: object,
+  proto: object,
+  constants: Readonly<Record<string, number>>,
+): void {
+  for (const name of Object.keys(constants)) {
+    const desc: PropertyDescriptor = {
+      value: constants[name],
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    };
+    Object.defineProperty(ctor, name, desc);
+    Object.defineProperty(proto, name, desc);
+  }
+}
+
 export function markBrandWrapped(fn: object): void {
   Reflect.set(fn, BRAND_WRAPPED, true);
 }

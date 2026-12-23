@@ -17,7 +17,13 @@ import {
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
 } from "./constants.js";
-import { dispatchTrustedEvent } from "./events/dispatch.js";
+import { dispatchTrustedEvent, setPointerDispatchHook } from "./events/dispatch.js";
+import {
+  CloseWatcher,
+  notifyCloseWatcherUserActivation,
+  processCloseWatcherCloseRequest,
+  resetCloseWatcherManager,
+} from "./close-watcher.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
 import { installFastpath } from "./fastpath.js";
@@ -30,6 +36,9 @@ import {
   setReadyState,
   setCookieString,
   fastpathMarkSpecial,
+  ksGlobal,
+  ksGlobalByKey,
+  registerNamedDocumentResetHook,
 } from "./state.js";
 import { elementAttributes } from "./element/element.js";
 import {
@@ -54,6 +63,7 @@ import {
 } from "./state.js";
 import { MutationRecord, MutationObserverImpl } from "./mutations/observer.js";
 import {
+  registerTreeMutationHooks,
   KsEventTarget,
   NodeBase,
   CharacterDataNode,
@@ -83,7 +93,41 @@ import {
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
   ValidityStateImpl,
+  HTMLInputElement,
+  HTMLSelectElement,
+  HTMLButtonElement,
+  HTMLOutputElement,
+  HTMLFormElement,
+  HTMLAnchorElement,
+  HTMLAreaElement,
+  HTMLImageElement,
+  HTMLScriptElement,
+  HTMLLinkElement,
+  HTMLStyleElement,
+  HTMLBaseElement,
+  HTMLDialogElement,
+  HTMLObjectElement,
+  HTMLTemplateElement,
+  HTMLDataListElement,
+  HTMLMapElement,
+  HTMLEmbedElement,
+  HTMLIFrameElement,
+  HTMLFrameElement,
+  HTMLMarqueeElement,
+  MEDIA_IDL_INTERFACES,
+  installShadowRootIdlGaps,
+  installTemplateIdlGaps,
+  resolvedAssignedSlotFor,
+  installSvgGeometryMethods,
+  getTopModalDialog,
+  setFocusContextHooks,
+  computeAccessibleName,
+  computeAccessibleRole,
+  computeImplicitRole,
+  installHtmlElementIdlGaps,
+  wrapHtmlElementConstructor,
   resolveElementClass,
+  declaredElementNamespace,
   runCloneSteps,
   runCloneStepsDeep,
   parseFragmentInContext,
@@ -91,11 +135,28 @@ import {
   InternalElementCtorToken,
   notifyImageResults,
   notifyStylesheetResults,
+  onImageInserted,
   applyDeclarativeShadowRoots,
+  setToggleEventConstructor,
+  setFormDataEventConstructor,
+  markSelectPresent,
+  onSelectTreeMutation,
+  onDetailsInserted,
+  onNodeDisconnectedForPopover,
+  onNodeDisconnectedForDialog,
+  pruneDisconnectedPopovers,
+  pruneDisconnectedDialogs,
+  flushCanvasCtx,
+  canvasPngBytes,
+  ensureCanvasOriginClean,
+  registerElementClickHook,
   DOMRect,
   DOMRectReadOnly,
   DOMRectList,
+  SVG_ELEMENT_INTERFACES,
+  SVG_TYPES,
 } from "./element/index.js";
+import { installTextEncodingShims } from "./text-encoding.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import {
   AbstractRangeImpl,
@@ -175,7 +236,86 @@ import {
   CanvasPatternShim,
   CanvasRenderingContext2DImpl,
   Path2D,
+  TextMetricsImpl,
+  ImageDataImpl,
+  makeImageBitmapFromPixels,
+  registerOffscreenCanvasBacking,
+  finalizeCanvasInterfaces,
 } from "./canvas2d.js";
+import {
+  DOMPointReadOnly,
+  DOMPoint,
+  DOMQuad,
+  DOMMatrixReadOnly,
+  DOMMatrix,
+  finalizeGeometryInterfaces,
+} from "./geometry.js";
+import {
+  OffscreenCanvas,
+  OffscreenCanvasRenderingContext2D,
+  ImageBitmapRenderingContext,
+  setOffscreenImageBitmapFactory,
+  setOffscreenBackingRegistrar,
+  finalizeOffscreenCanvasInterfaces,
+} from "./offscreen-canvas.js";
+import {
+  ElementInternals,
+  CustomStateSet,
+  finalizeElementInternalsInterfaces,
+  attachElementInternals,
+  createElementInternals,
+} from "./internals.js";
+import {
+  CustomElementRegistry,
+  finalizeCustomElementRegistryInterface,
+  createGlobalCustomElementRegistry,
+  isValidCustomElementName,
+  getNodeCustomElementRegistry,
+  setNodeCustomElementRegistry,
+} from "./custom-element-registry-idl.js";
+import { NAVIGATION_INTERFACES, createNavigation } from "./navigation.js";
+import {
+  MEDIA_QUERY_CSSOM_INTERFACES,
+  createMatchMedia,
+  evaluateMediaQueryList,
+} from "./media-query-cssom.js";
+import { installModernEventIdlGaps } from "./events/web-events.js";
+import {
+  installPointerCaptureOnElement,
+  installPointerInputCompat,
+} from "./events/pointer-input-compat.js";
+import { createLivePointerCaptureController } from "./events/pointer-capture-live.js";
+import { installTouchDataTransferCompat } from "./events/touch-datatransfer-compat.js";
+import {
+  installDeviceEventHandlers,
+  installModernLifecycleEvents,
+  invokeButtonCommand,
+} from "./events/modern-lifecycle-events.js";
+import {
+  VIEW_TRANSITIONS_INTERFACES,
+  installViewTransitionsCompat,
+} from "./view-transitions-compat.js";
+import {
+  CSS_ANIMATIONS_INTERFACES,
+  collectAnimations,
+  createCssAnimationTracker,
+} from "./css-animations-compat.js";
+import { linkModernCssRuleParents } from "./cssom-rules-compat.js";
+import { installMediaPlaybackCompat } from "./media-playback-compat.js";
+import { installAllCanvas2DCompat } from "./canvas2d-compat.js";
+import { installFocusManagement } from "./focus-management.js";
+import { installSelectionCompat } from "./selection-compat.js";
+import { installWebIdlBindingPatches } from "./webidl-binding.js";
+import {
+  cssEscape,
+  installCssNamespace,
+  patchDOMQuadCompat,
+  patchStyleSheetProperties,
+} from "./cssom-compat.js";
+import { installHtmlDomCompat, type HtmlDomElementLike } from "./html-dom-compat.js";
+import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
+import { installSanitizerApi, sanitizeTree } from "./sanitizer.js";
+import { installMiscWebApiIdlGaps, createCaretPosition, queueReport } from "./misc-web-apis.js";
 import {
   cache,
   liveWrapper,
@@ -184,7 +324,6 @@ import {
   optionSelected,
   selectionState,
   customValidity,
-  elemNs,
   fragmentIds,
   registerFormProxy,
 } from "./registries.js";
@@ -208,6 +347,7 @@ import {
   KsAnimationTimeline,
   KsDocumentTimeline,
   KsKeyframeEffect,
+  setAnimationsCollectorHook,
 } from "./animations.js";
 
 // nodePeek bypasses fastpath revalidation, so capture its intrinsics before page scripts run.
@@ -286,8 +426,12 @@ const isFormOwnMember = (name: string): boolean => {
 const isArrayIndex = (name: string): boolean =>
   /^(?:0|[1-9]\d*)$/.test(name) && Number(name) < 4294967295;
 
+let buttonCommandHookRegistered = false;
+let currentCommandEventCtor: typeof import("./events/web-events.js").KsCommandEvent | undefined;
+
 const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocumentOpts) {
   initState(dom, opts.pageUrl, opts.initialCookieString, opts);
+  resetCloseWatcherManager();
   installDetachedWrapperHooks(dom);
   installCurrentScriptHook();
   const getCurrentUrl =
@@ -467,8 +611,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       if (fragmentIds.has(nodeId)) {
         node = new DocumentFragmentImpl(nodeId, info);
       } else {
-        const elemNsEntry = elemNs.get(nodeId);
-        const elemNsValue = elemNsEntry ? elemNsEntry.ns : HTML_NS;
+        // An HTML-parsed <svg> subtree has no namespace entry, so the identity's namespace is
+        // the only record that it is not HTML. `declaredElementNamespace` owns that rule.
+        const elemNsValue = declaredElementNamespace(nodeId, info);
         const Cls = resolveElementClass(info.localName, elemNsValue);
         node = new Cls(nodeId, info, InternalElementCtorToken);
         if (elemNsValue === HTML_NS && (info.localName === "form" || info.localName === "select")) {
@@ -546,7 +691,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   cache.set(DOCUMENT_ID, document);
   setDocumentImpl(document);
 
-  const { window, Window } = installWindow(document);
+  const { window, Window } = installWindow(document, createNavigation);
   installNamedPropertiesObject();
   const startupScan: KsStartupScan = dom.startupScan();
   installInitialNamedGlobals(startupScan.namedIds);
@@ -563,6 +708,226 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
   });
 
+  setOffscreenImageBitmapFactory(makeImageBitmapFromPixels);
+  setOffscreenBackingRegistrar(registerOffscreenCanvasBacking);
+  installShadowRootIdlGaps(ShadowRootImpl.prototype);
+  installTemplateIdlGaps(HTMLTemplateElement.prototype);
+  installHtmlElementIdlGaps({
+    NodeBase,
+    Element,
+    HTMLElement,
+    HTMLDialogElement,
+    HTMLSelectElement,
+    HTMLObjectElement,
+    HTMLLinkElement,
+    HTMLScriptElement,
+    HTMLStyleElement,
+    HTMLDataListElement,
+    HTMLMapElement,
+    HTMLAnchorElement,
+    HTMLAreaElement,
+    HTMLBaseElement,
+    HTMLFormElement,
+    HTMLOutputElement,
+    HTMLEmbedElement,
+    HTMLIFrameElement,
+    HTMLFrameElement,
+    HTMLInputElement,
+    HTMLImageElement,
+    HTMLMarqueeElement,
+  });
+  const coreDomInterfaces = installCoreDomIdlGaps({
+    Node: NodeBase,
+    CharacterData: CharacterDataNode,
+    Text: TextNode,
+    DocumentType: DocumentTypeNode,
+    DocumentFragment: DocumentFragmentImpl,
+    Element,
+    Document: DetachedDocument,
+    DocumentImpl,
+    ShadowRoot: ShadowRootImpl,
+    createCaretPosition: (offsetNode, offset) => {
+      if (!(offsetNode instanceof NodeBase)) {
+        throw new TypeError("CaretPosition offsetNode must be a Node");
+      }
+      return createCaretPosition(offsetNode, offset);
+    },
+    createDocumentTimeline: () => new KsDocumentTimeline(),
+  });
+  const sanitizerApi = installSanitizerApi({
+    Element,
+    Document: DetachedDocument,
+    DocumentImpl,
+    ShadowRoot: ShadowRootImpl,
+    CharacterData: CharacterDataNode,
+    hooks: {
+      parseFragment: (contextNode, html, scriptingOff) => {
+        const frag = document.createDocumentFragment();
+        const ctxEl =
+          contextNode instanceof Element
+            ? contextNode
+            : contextNode instanceof ShadowRootImpl && contextNode.host instanceof Element
+              ? contextNode.host
+              : null;
+        const ns = ctxEl ? (ctxEl.namespaceURI ?? HTML_NS) : HTML_NS;
+        const localName = ctxEl ? ctxEl.localName || "div" : "div";
+        parseFragmentInContext(frag, ns, localName, html, scriptingOff);
+        return frag;
+      },
+      parseDocument: (html) => new DOMParser().parseFromString(html, "text/html"),
+      applyDeclarativeShadowRoots: (root) => {
+        if (root instanceof DocumentFragmentImpl || root instanceof Element) {
+          applyDeclarativeShadowRoots(root);
+        }
+      },
+    },
+  });
+  const modernEvents = installModernEventIdlGaps({
+    Event: KsEvent,
+    MouseEvent: KsMouseEvent,
+    DeviceMotionEvent: KsDeviceMotionEvent,
+    DeviceOrientationEvent: KsDeviceOrientationEvent,
+  });
+  const pointerCompat = installPointerInputCompat({
+    PointerEvent: KsPointerEvent,
+    InputEvent: KsInputEvent,
+    isSecureContext: true,
+    registerResetHook: (reset) => registerNamedDocumentResetHook("pointerInputCompat", reset),
+  });
+  const livePointerCapture = createLivePointerCaptureController({
+    dispatchTrusted: dispatchTrustedEvent,
+    PointerEvent: pointerCompat.PointerEvent,
+    registerResetHook: (reset) => registerNamedDocumentResetHook("livePointerCapture", reset),
+  });
+  setPointerDispatchHook(livePointerCapture.hook);
+  installPointerCaptureOnElement(Element.prototype, livePointerCapture.manager);
+  const viewTransitionsCompat = installViewTransitionsCompat({
+    DocumentPrototype: DocumentImpl.prototype,
+    DetachedDocumentPrototype: DetachedDocument.prototype,
+    ElementPrototype: Element.prototype,
+    CSSRuleConstructor: CSSRuleInterface,
+    getDocumentElement: () => document.documentElement,
+    isDocumentHidden: () => document.hidden,
+    createDOMException: (message, name) => new DOMException(message, name),
+  });
+  const cssAnimationTracker = createCssAnimationTracker();
+  registerNamedDocumentResetHook("cssAnimationTracker", () => cssAnimationTracker.clear());
+  setAnimationsCollectorHook((root, subtree, webAnimations) =>
+    collectAnimations(root, subtree, cssAnimationTracker, webAnimations),
+  );
+  linkModernCssRuleParents({
+    CSSRule: CSSRuleInterface,
+    CSSGroupingRule: CSSOM_GLOBALS.CSSGroupingRule,
+  });
+  const modernLifecycleCompat = installModernLifecycleEvents({
+    ButtonPrototype: HTMLButtonElement.prototype,
+    PageTransitionEvent: KsPageTransitionEvent,
+    BeforeUnloadEvent: KsBeforeUnloadEvent,
+    DeviceMotionEvent: KsDeviceMotionEvent,
+    DeviceOrientationEvent: KsDeviceOrientationEvent,
+    commandHooks: { CommandEvent: modernEvents.CommandEvent },
+  });
+  currentCommandEventCtor = modernEvents.CommandEvent;
+  if (!buttonCommandHookRegistered) {
+    buttonCommandHookRegistered = true;
+    registerElementClickHook((el) => {
+      invokeButtonCommand(el, { CommandEvent: currentCommandEventCtor });
+    });
+  }
+  const mediaPlaybackCompat = installMediaPlaybackCompat();
+  const HTMLCanvasElementCtor = HTML_ELEMENT_INTERFACES.HTMLCanvasElement;
+  installAllCanvas2DCompat({
+    Context2DPrototype: CanvasRenderingContext2DImpl.prototype,
+    OffscreenContext2DPrototype: OffscreenCanvasRenderingContext2D.prototype,
+    HTMLCanvasElementPrototype: HTMLCanvasElementCtor.prototype,
+    exportHooks: {
+      flushCanvas: (canvas) => {
+        if (canvas instanceof HTMLCanvasElementCtor) flushCanvasCtx(canvas);
+      },
+      ensureOriginClean: (canvas) => {
+        if (canvas instanceof HTMLCanvasElementCtor) ensureCanvasOriginClean(canvas);
+      },
+      encodePng: (canvas) =>
+        canvas instanceof HTMLCanvasElementCtor ? canvasPngBytes(canvas) : null,
+      BlobCtor: ksGlobal.Blob,
+    },
+  });
+  const focusHooks = { getActiveModalDialog: () => getTopModalDialog() };
+  setFocusContextHooks(focusHooks);
+  installFocusManagement({
+    HTMLElementProto: HTMLElement.prototype,
+    SVGElementProto: SVG_ELEMENT_INTERFACES.SVGElement.prototype,
+    DocumentProto: DocumentImpl.prototype,
+    ShadowRootProto: ShadowRootImpl.prototype,
+    getActiveElement: () => activeElement,
+    hooks: focusHooks,
+  });
+  Object.defineProperty(NodeBase.prototype, "assignedSlot", {
+    configurable: true,
+    enumerable: true,
+    get(this: NodeBase) {
+      return resolvedAssignedSlotFor(this._id);
+    },
+  });
+  installSelectionCompat(SelectionImpl.prototype, {
+    getDocument: () => document,
+  });
+  patchStyleSheetProperties({
+    styleElementPrototype: HTMLStyleElement.prototype,
+    styleSheetPrototype: CSSOM_GLOBALS.StyleSheet.prototype,
+  });
+  patchDOMQuadCompat(DOMQuad.prototype);
+  installSvgGeometryMethods({
+    SVGGraphicsElement: SVG_ELEMENT_INTERFACES.SVGGraphicsElement,
+    SVGGeometryElement: SVG_ELEMENT_INTERFACES.SVGGeometryElement,
+    SVGPathElement: SVG_ELEMENT_INTERFACES.SVGPathElement,
+    SVGSVGElement: SVG_ELEMENT_INTERFACES.SVGSVGElement,
+  });
+  installHtmlDomCompat({
+    DocumentPrototype: DocumentImpl.prototype,
+    DetachedDocumentPrototype: DetachedDocument.prototype,
+    ElementPrototype: Element.prototype,
+    HTMLElementPrototype: HTMLElement.prototype,
+    SVGElementPrototype: SVG_ELEMENT_INTERFACES.SVGElement.prototype,
+    makeHtmlCollection: (getItems) =>
+      makeHtmlCollection(() => getItems().filter((el): el is Element => el instanceof Element)),
+    isHtmlElement: (value): value is HtmlDomElementLike =>
+      value instanceof Element && value.namespaceURI === HTML_NS,
+  });
+  setFormDataEventConstructor(modernEvents.FormDataEvent);
+  setToggleEventConstructor(modernEvents.ToggleEvent);
+  const onChildElementInserted = (child: NodeBase) => {
+    if (!(child instanceof Element)) return;
+    const tag = child.localName;
+    if (tag === "details") onDetailsInserted(child);
+    else if (tag === "img") onImageInserted(child);
+  };
+  registerTreeMutationHooks({
+    onInsert: (parent, child) => {
+      onChildElementInserted(child);
+      onSelectTreeMutation(parent, child);
+    },
+    onInsertBatch: (parent, children) => {
+      for (const child of children) onChildElementInserted(child);
+      onSelectTreeMutation(parent, children);
+    },
+    onRemove: (parent, child) => {
+      onNodeDisconnectedForPopover(child);
+      onNodeDisconnectedForDialog(child);
+      livePointerCapture.manager.onNodeDisconnected(child);
+      onSelectTreeMutation(parent);
+    },
+    onAdopt: (node) => {
+      if (node instanceof Element && node.localName === "img") {
+        onImageInserted(node);
+      }
+    },
+    onChildrenReplaced: (_parent, htmlText) => {
+      pruneDisconnectedPopovers();
+      pruneDisconnectedDialogs();
+      if (/select/i.test(htmlText)) markSelectPresent();
+    },
+  });
   installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
@@ -709,6 +1074,33 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       brandAttrs: true,
     }),
   );
+  finalizeGeometryInterfaces();
+  finalizeCanvasInterfaces();
+  finalizeOffscreenCanvasInterfaces();
+  finalizeElementInternalsInterfaces();
+  finalizeCustomElementRegistryInterface();
+  const miscApis = installMiscWebApiIdlGaps({
+    AbstractRange: AbstractRangeImpl,
+    Range: RangeImpl,
+    StaticRange: StaticRangeImpl,
+  });
+  const touchDataTransferCompat = installTouchDataTransferCompat({
+    TouchEvent: KsTouchEvent,
+    Touch: miscApis.Touch,
+    DragEvent: KsDragEvent,
+  });
+  finalizeInterface(
+    touchDataTransferCompat.DataTransfer,
+    idlInterfaceMeta("DataTransfer", { brandOps: true }),
+  );
+  finalizeInterface(
+    touchDataTransferCompat.DataTransferItem,
+    idlInterfaceMeta("DataTransferItem", { brandOps: true }),
+  );
+  finalizeInterface(
+    touchDataTransferCompat.DataTransferItemList,
+    idlInterfaceMeta("DataTransferItemList", { brandOps: true }),
+  );
 
   const bag = {
     document,
@@ -727,16 +1119,17 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     FocusEvent: KsFocusEvent,
     WheelEvent: KsWheelEvent,
     CompositionEvent: KsCompositionEvent,
-    InputEvent: KsInputEvent,
+    InputEvent: pointerCompat.InputEvent,
     MouseEvent: KsMouseEvent,
-    PointerEvent: KsPointerEvent,
+    PointerEvent: pointerCompat.PointerEvent,
     KeyboardEvent: KsKeyboardEvent,
     HashChangeEvent: KsHashChangeEvent,
     PopStateEvent: KsPopStateEvent,
-    PageTransitionEvent: KsPageTransitionEvent,
+    PageTransitionEvent: modernLifecycleCompat.PageTransitionEvent,
     TransitionEvent: KsTransitionEvent,
     AnimationEvent: KsAnimationEvent,
     Animation: KsAnimation,
+    ...CSS_ANIMATIONS_INTERFACES,
     AnimationEffect: KsAnimationEffect,
     KeyframeEffect: KsKeyframeEffect,
     AnimationTimeline: KsAnimationTimeline,
@@ -744,31 +1137,47 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     AnimationPlaybackEvent: KsAnimationPlaybackEvent,
     ErrorEvent: KsErrorEvent,
     PromiseRejectionEvent: KsPromiseRejectionEvent,
-    BeforeUnloadEvent: KsBeforeUnloadEvent,
-    DeviceMotionEvent: KsDeviceMotionEvent,
+    BeforeUnloadEvent: modernLifecycleCompat.BeforeUnloadEvent,
+    DeviceMotionEvent: modernLifecycleCompat.DeviceMotionEvent,
     DeviceMotionEventAcceleration: KsDeviceMotionEventAcceleration,
     DeviceMotionEventRotationRate: KsDeviceMotionEventRotationRate,
-    DeviceOrientationEvent: KsDeviceOrientationEvent,
-    DragEvent: KsDragEvent,
+    DeviceOrientationEvent: modernLifecycleCompat.DeviceOrientationEvent,
+    DragEvent: touchDataTransferCompat.DragEvent,
+    DataTransfer: touchDataTransferCompat.DataTransfer,
+    DataTransferItem: touchDataTransferCompat.DataTransferItem,
+    DataTransferItemList: touchDataTransferCompat.DataTransferItemList,
+    ClipboardEvent: touchDataTransferCompat.ClipboardEvent,
     MessageEvent: KsMessageEvent,
     StorageEvent: KsStorageEvent,
     ToolActivatedEvent: KsToolActivatedEvent,
     ToolCancelEvent: KsToolCancelEvent,
     TextEvent: KsTextEvent,
-    TouchEvent: KsTouchEvent,
+    TouchEvent: touchDataTransferCompat.TouchEvent,
+    ...modernEvents,
     Element,
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
+    ...SVG_ELEMENT_INTERFACES,
+    svgElementInterfaces: SVG_ELEMENT_INTERFACES,
+    svgTypes: SVG_TYPES,
+    ...MEDIA_IDL_INTERFACES,
+    VTTCue: mediaPlaybackCompat.VTTCue,
+    ...NAVIGATION_INTERFACES,
+    ...MEDIA_QUERY_CSSOM_INTERFACES,
+    ...VIEW_TRANSITIONS_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
+    CloseWatcher,
     Observable,
     Subscriber,
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,
-    ProcessingInstruction: TextNode,
-    CDATASection: TextNode,
+    ProcessingInstruction: coreDomInterfaces.ProcessingInstruction,
+    CDATASection: coreDomInterfaces.CDATASection,
+    DOMStringList: coreDomInterfaces.DOMStringList,
+    HTMLAllCollection: coreDomInterfaces.HTMLAllCollection,
     Document: DetachedDocument,
     XMLDocument,
     DocumentType: DocumentTypeNode,
@@ -788,6 +1197,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     MutationRecord,
     DOMParser,
     XMLSerializer,
+    Sanitizer: sanitizerApi.Sanitizer,
+    sanitizeTree,
+    installTextEncodingShims,
     CSSStyleSheet: CSSStyleSheetCtor,
     CSSRule: CSSRuleInterface,
     ...(CSSOM_GLOBALS as Omit<typeof CSSOM_GLOBALS, "CSSStyleSheet" | "CSSRule">),
@@ -796,6 +1208,31 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,
     CanvasPattern: CanvasPatternShim,
+    TextMetrics: TextMetricsImpl,
+    ImageData: ImageDataImpl,
+    OffscreenCanvas,
+    OffscreenCanvasRenderingContext2D,
+    ImageBitmapRenderingContext,
+    DOMPointReadOnly,
+    DOMPoint,
+    DOMQuad,
+    DOMMatrixReadOnly,
+    DOMMatrix,
+    WebKitCSSMatrix: DOMMatrix,
+    ElementInternals,
+    CustomStateSet,
+    attachElementInternals,
+    createElementInternals,
+    CustomElementRegistry,
+    createGlobalCustomElementRegistry,
+    isValidCustomElementName,
+    getNodeCustomElementRegistry,
+    setNodeCustomElementRegistry,
+    wrapHtmlElementConstructor,
+    createMatchMedia,
+    evaluateMediaQueryList,
+    ...miscApis,
+    queueReport,
     DOMRect,
     DOMRectReadOnly,
     DOMRectList,
@@ -838,6 +1275,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       return out;
     },
     __ks_dispatchTrustedEvent: dispatchTrustedEvent,
+    getEffectivePointerCaptureTarget: (pointerId: number) =>
+      livePointerCapture.manager.getPendingCaptureTarget(pointerId) ??
+      livePointerCapture.manager.getActiveCaptureTarget(pointerId),
+    __ks_notifyUserActivation: notifyCloseWatcherUserActivation,
+    __ks_processCloseRequest: processCloseWatcherCloseRequest,
     __ks_activateLabel: activateLabel,
     __ks_commitTextChange: (target: unknown) => {
       if (target instanceof Element) fireChangeOnFocusLoss(target);
@@ -848,6 +1290,14 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     // Its accessors print as native through their shared source (window.ts), so
     // markEngineFunctions skips it.
     namedPropertiesObject: namedPropertiesObject(),
+    installCssNamespace,
+    cssEscape,
+    registerProperty: viewTransitionsCompat.registerProperty,
+    installDeviceEventHandlers,
+    cssAnimationTracker,
+    computeAccessibleName,
+    computeAccessibleRole,
+    computeImplicitRole,
   };
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);
@@ -857,6 +1307,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   ) as (keyof typeof HTML_ELEMENT_INTERFACES)[]) {
     finalizeInterface(HTML_ELEMENT_INTERFACES[name], idlInterfaceMeta(name, BRANDED_NODE));
   }
+
+  installWebIdlBindingPatches(ksGlobalByKey, {
+    interfaces: bag,
+    namedPropertiesObject: Object.getPrototypeOf(ksGlobal),
+    patchDOMException: true,
+    patchAllowResizable: true,
+  });
 
   installFastpath(document);
   // DocumentImpl inherits a hasInstance that accepts any node, so page guards

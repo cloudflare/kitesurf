@@ -14,7 +14,7 @@ import {
   responseStatus,
   streamGetReader,
 } from "./native-http.ts";
-import { ksGlobal, ksGlobalByKey, shimEventCtor } from "./state.ts";
+import { ksGlobal, ksGlobalByKey, shimEventCtor, state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -173,6 +173,22 @@ function responseOrigin(response: Response, fallback: string): string {
   }
 }
 
+// The origin CORS checks the request against. A document with an opaque origin reports "", and
+// the caller then keeps the reconnect behavior rather than guessing that every load failed CORS.
+function pageOrigin(): string {
+  const documentOrigin = state.documentOrigin;
+  if (documentOrigin !== "") return documentOrigin;
+  try {
+    const origin = ksGlobal.location?.origin;
+    if (typeof origin === "string" && origin !== "" && origin !== "null") return origin;
+  } catch {}
+  try {
+    return new URL(state.pageUrl).origin;
+  } catch {
+    return "";
+  }
+}
+
 function mimeEssence(contentType: string | null): string {
   if (contentType === null) return "";
   const semicolon = contentType.indexOf(";");
@@ -190,10 +206,6 @@ export function installEventSource(): void {
   const nativeDispatchEvent = EventTargetBase.prototype.dispatchEvent;
 
   class KsEventSource extends EventTargetBase {
-    static CONNECTING = CONNECTING;
-    static OPEN = OPEN;
-    static CLOSED = CLOSED;
-
     #readyState: number = CONNECTING;
     #url: string;
     #withCredentials: boolean;
@@ -247,8 +259,22 @@ export function installEventSource(): void {
     }
 
     constructor(url: unknown, init: unknown = undefined) {
+      if (arguments.length === 0) {
+        throw new TypeError(
+          "Failed to construct 'EventSource': 1 argument required, but only 0 present.",
+        );
+      }
+      if (init !== undefined && init !== null && typeof init !== "object") {
+        // EventSourceInit is a dictionary: a non-object init is a conversion failure.
+        throw new TypeError(
+          "Failed to construct 'EventSource': The provided value is not of type " +
+            "'EventSourceInit'.",
+        );
+      }
       super();
-      const raw = String(url ?? "");
+      // USVString conversion: null and undefined stringify to "null" and "undefined", as the
+      // WPT stringify test requires.
+      const raw = String(url);
       let base: string | undefined;
       try {
         base = ksGlobal.document?.baseURI;
@@ -327,17 +353,27 @@ export function installEventSource(): void {
     }
 
     private async run(): Promise<void> {
+      const pageOriginUrl = pageOrigin();
+      const crossOrigin = pageOriginUrl !== "" && this.origin !== pageOriginUrl;
       while (!this.closed) {
         this.#readyState = CONNECTING;
         const controller = new NativeAbortController();
         this.controller = controller;
+        // Headers arriving proves the fetch got past the CORS check: only a rejection before
+        // them can be the check failing.
+        let receivedHeaders = false;
         try {
           const headers: Record<string, string> = { Accept: EVENT_STREAM_MIME_TYPE };
           if (this.lastEventId !== "") headers["Last-Event-ID"] = this.lastEventId;
           // Workerd's RequestInit omits `credentials`; the page fetch shim reads it from the init.
-          const init: RequestInit & { credentials?: "same-origin" | "include" } = {
+          const init: RequestInit & {
+            credentials?: "same-origin" | "include";
+            mode?: "cors";
+          } = {
             headers,
             cache: "no-store",
+            // An EventSource request always goes through CORS, even to the same origin.
+            mode: "cors",
             credentials: this.#withCredentials ? "include" : "same-origin",
             signal: controller.signal,
           };
@@ -345,9 +381,17 @@ export function installEventSource(): void {
             resourceType: "EventSource",
             initiator: "script",
           });
+          receivedHeaders = true;
           if (this.closed) {
             // close() ran while the fetch was in flight; nobody is left to read this body.
             cancelResponseBody(response);
+            return;
+          }
+          const type: string = response.type;
+          if (type === "opaque" || type === "error") {
+            // A CORS-filtered response is not an event stream, and its failure is final.
+            cancelResponseBody(response);
+            this.fail();
             return;
           }
           const contentType = responseHeaderGet(response, "content-type");
@@ -382,8 +426,14 @@ export function installEventSource(): void {
           }
         } catch {
           if (this.closed) return;
+          if (!receivedHeaders && crossOrigin) {
+            // A cross-origin fetch that rejects before any headers arrived failed its CORS
+            // check: the connection fails for good instead of reconnecting forever.
+            this.fail();
+            return;
+          }
         }
-        // A dropped connection or a failed CORS check reconnects, as the HTML spec requires.
+        // A dropped connection reconnects, as the HTML spec requires.
         this.#readyState = CONNECTING;
         this.dispatchInternal(mkEvent("error", {}));
         // close() in the error handler ran before the timer existed, so it cannot have cleared it.
@@ -447,8 +497,21 @@ export function installEventSource(): void {
     }
   }
 
-  for (const [k, v] of Object.entries({ CONNECTING, OPEN, CLOSED })) {
-    (KsEventSource.prototype as any)[k] = v;
+  // The IDL constants are data properties on both the interface object and its prototype, and
+  // WebIDL freezes them: a page cannot write or delete them.
+  for (const [key, value] of [
+    ["CONNECTING", CONNECTING],
+    ["OPEN", OPEN],
+    ["CLOSED", CLOSED],
+  ] as const) {
+    const descriptor: PropertyDescriptor = {
+      value,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    };
+    Object.defineProperty(KsEventSource, key, descriptor);
+    Object.defineProperty(KsEventSource.prototype, key, descriptor);
   }
   // Class members are non-enumerable; the IDL lists these as enumerable prototype members.
   for (const name of [
@@ -466,7 +529,18 @@ export function installEventSource(): void {
     }
   }
   try {
-    Object.defineProperty(KsEventSource, "name", { value: "EventSource" });
+    Object.defineProperty(KsEventSource, "name", {
+      value: "EventSource",
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(KsEventSource, "length", {
+      value: 1,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
     Object.defineProperty(KsEventSource.prototype, Symbol.toStringTag, {
       value: "EventSource",
       writable: false,

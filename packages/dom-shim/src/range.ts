@@ -44,6 +44,7 @@ import {
   DOCTYPE_NODE,
   ELEMENT_NODE,
   HTML_NS,
+  PROCESSING_INSTRUCTION_NODE,
   TEXT_NODE,
 } from "./constants.js";
 import type { DetachedDocument } from "./document.js";
@@ -101,6 +102,9 @@ function nodeLength(node: BoundaryNode | null | undefined): number {
     const d = node.data;
     return typeof d === "string" ? d.length : 0;
   }
+  // An Attr is not a CharacterData node and has no children, so its length is
+  // 0, never the length of its value. https://dom.spec.whatwg.org/#concept-node-length
+  if (t === ATTRIBUTE_NODE) return 0;
   if (t === DOCTYPE_NODE) return 0;
   const kids = node.childNodes;
   return kids ? kids.length : 0;
@@ -118,8 +122,13 @@ function childArray(node: NodeBase | DetachedDocument): ArrayLike<NodeBase> {
 }
 
 function rootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | undefined {
-  let cur: BoundaryNode | null | undefined = node;
-  while (cur && cur.parentNode) cur = cur.parentNode;
+  let cur = node;
+  while (cur) {
+    // An Attr answers undefined rather than null for parentNode, so normalize it.
+    const parent = cur.parentNode ?? null;
+    if (!parent) return cur;
+    cur = parent;
+  }
   return cur;
 }
 
@@ -163,7 +172,7 @@ function isInclusiveDescendant(
   let cur = node;
   while (cur) {
     if (cur === ancestor) return true;
-    cur = cur.parentNode;
+    cur = cur.parentNode ?? null;
   }
   return false;
 }
@@ -314,6 +323,40 @@ function makeTransientRange(
   return new AbstractRangeImpl(ABSTRACT_RANGE_TOKEN, sN, sO, eN, eO);
 }
 
+// The pre-insertion checks insertNode can make before it touches the tree.
+// insertBefore owns the rest of the hierarchy rules; these are the ones that
+// must throw without first detaching the node from its current parent.
+function rangeAssertInsertable(parent: BoundaryNode, node: BoundaryNode): void {
+  const nodeType = node.nodeType;
+  if (nodeType === ATTRIBUTE_NODE || nodeType === DOCUMENT_NODE) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      nodeType === ATTRIBUTE_NODE
+        ? "insertNode: cannot insert an Attr node"
+        : "insertNode: cannot insert a Document node",
+    );
+  }
+  if (isInclusiveDescendant(node, parent)) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      "insertNode: cannot insert a node into itself or its own descendant",
+    );
+  }
+  const parentType = parent.nodeType;
+  if (parentType === DOCUMENT_NODE && (nodeType === TEXT_NODE || nodeType === CDATA_SECTION_NODE)) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      "insertNode: a Document cannot have a Text node child",
+    );
+  }
+  if (nodeType === DOCTYPE_NODE && parentType !== DOCUMENT_NODE) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      "insertNode: a DocumentType can only be inserted into a Document",
+    );
+  }
+}
+
 function rangeCloneOrExtract(
   range: AbstractRangeImpl,
   mode: "clone" | "extract",
@@ -326,6 +369,11 @@ function rangeCloneOrExtract(
   const origEndN = rangeBounds(range).endContainer;
   const origEndO = rangeBounds(range).endOffset;
   const isCharData = isCharacterDataNode;
+
+  // Only a Selection can pair boundary points from two trees. Such a range has
+  // no content in either tree, so clone/extract report an empty fragment rather
+  // than failing on a missing common ancestor.
+  if (rootOf(origStartN) !== rootOf(origEndN)) return frag;
 
   if (origStartN === origEndN && isCharacterDataNode(origStartN)) {
     const clone = cloneWrapper(origStartN, false);
@@ -482,6 +530,11 @@ function rangeCloneOrExtract(
 
 function rangeExtractOrDelete(range: AbstractRangeImpl): void {
   if (range.collapsed) return;
+  // A cross-tree range (see rangeCloneOrExtract) has nothing to delete, and no
+  // common ancestor to delete it from.
+  if (rootOf(rangeBounds(range).startContainer) !== rootOf(rangeBounds(range).endContainer)) {
+    return;
+  }
   rangeCloneOrExtract(range, "extract");
 }
 
@@ -859,6 +912,8 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     const sO = rangeBounds(this).startOffset;
     const eN = rangeBounds(this).endContainer;
     const eO = rangeBounds(this).endOffset;
+    // A cross-tree range serializes no content; its common ancestor is unset.
+    if (rootOf(sN) !== rootOf(eN)) return "";
     if (sN === eN && isTextNode(sN)) {
       const d = sN.data || "";
       return d.slice(sO, eO);
@@ -872,20 +927,19 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
       const kids = root.childNodes;
       if (kids) for (let i = 0; i < kids.length; i++) yield* dfs(kids[i]);
     }
-    let startAnchor: BoundaryNode | null;
-    if (isText(sN)) {
-      startAnchor = sN;
-    } else {
-      const kids = sN.childNodes;
-      startAnchor = sO < kids.length ? kids[sO] : null;
-    }
-    let endAnchor: BoundaryNode | null;
-    if (isText(eN)) {
-      endAnchor = eN;
-    } else {
-      const kids = eN.childNodes;
-      endAnchor = eO < kids.length ? kids[eO] : null;
-    }
+    // An Attr has no children, so both anchors stay null and nothing is collected.
+    const startKids = sN.childNodes;
+    const startAnchor: BoundaryNode | null = isText(sN)
+      ? sN
+      : startKids && sO < startKids.length
+        ? startKids[sO]
+        : null;
+    const endKids = eN.childNodes;
+    const endAnchor: BoundaryNode | null = isText(eN)
+      ? eN
+      : endKids && eO < endKids.length
+        ? endKids[eO]
+        : null;
     let collecting = false;
     for (const n of dfs(ca)) {
       if (n === startAnchor) collecting = true;
@@ -921,14 +975,26 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     const sN = rangeBounds(this).startContainer;
     const sO = rangeBounds(this).startOffset;
     const startType = sN.nodeType;
-    if (startType === 7 || startType === 8) {
+    // DOM §5.5 insertNode step 1: the start container must be able to take children.
+    if (
+      startType === ATTRIBUTE_NODE ||
+      startType === PROCESSING_INSTRUCTION_NODE ||
+      startType === COMMENT_NODE ||
+      startType === DOCTYPE_NODE
+    ) {
       throw makeDOMException(
         "HierarchyRequestError",
-        "insertNode: start container is a ProcessingInstruction/Comment",
+        "insertNode: start container cannot have children",
       );
     }
-    let referenceChild: NodeBase | null = null;
-    let parent: NodeBase | DetachedDocument;
+    if (node === sN) {
+      throw makeDOMException(
+        "HierarchyRequestError",
+        "insertNode: cannot insert the start container",
+      );
+    }
+    let parent: BoundaryNode;
+    let referenceChild: NodeBase | null;
     if (isTextNode(sN)) {
       const textParent = sN.parentNode;
       if (!textParent) {
@@ -938,13 +1004,19 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
         );
       }
       parent = textParent;
-      // A DOMParser text node (nodeType 3, no splitText) can be the
-      // boundary too; it inserts before the next sibling instead.
-      referenceChild = typeof sN.splitText === "function" ? sN.splitText(sO) : sN.nextSibling;
+      referenceChild = sN;
     } else {
       parent = sN;
       const kids = sN.childNodes;
-      referenceChild = sO < kids.length ? kids[sO] : null;
+      referenceChild = kids && sO < kids.length ? kids[sO] : null;
+    }
+    // Validate before splitting the Text or detaching the node, so a rejected
+    // insert leaves both trees as they were.
+    rangeAssertInsertable(parent, node);
+    if (isTextNode(sN)) {
+      // A DOMParser text node (nodeType 3, no splitText) can be the boundary
+      // too; it inserts before the next sibling instead.
+      referenceChild = typeof sN.splitText === "function" ? sN.splitText(sO) : sN.nextSibling;
     }
     if (referenceChild === node) {
       referenceChild = node.nextSibling;
@@ -962,7 +1034,13 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     }
   }
   surroundContents(newParent: NodeBase) {
-    if (!newParent) throw new TypeError("surroundContents: argument is not a Node");
+    if (
+      !newParent ||
+      typeof newParent !== "object" ||
+      typeof Reflect.get(newParent, "nodeType") !== "number"
+    ) {
+      throw new TypeError("surroundContents: argument is not a Node");
+    }
     const range = this;
     const partial = rangePartiallyContainedNonTextNodes(range);
     if (partial) {
@@ -972,10 +1050,18 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
       );
     }
     const nt = newParent.nodeType;
-    if (nt === DOCUMENT_NODE || nt === DOCTYPE_NODE || nt === DOCUMENT_FRAGMENT_NODE) {
+    // DOM §5.5 surroundContents step 2 names Document, DocumentType and
+    // DocumentFragment; an Attr is not a valid parent either, and the shim has
+    // always reported these as a hierarchy failure.
+    if (
+      nt === ATTRIBUTE_NODE ||
+      nt === DOCUMENT_NODE ||
+      nt === DOCTYPE_NODE ||
+      nt === DOCUMENT_FRAGMENT_NODE
+    ) {
       throw makeDOMException(
         "HierarchyRequestError",
-        "surroundContents: newParent must not be Document/DocumentType/DocumentFragment",
+        "surroundContents: newParent must not be an Attr/Document/DocumentType/DocumentFragment",
       );
     }
     const contents = this.extractContents();
@@ -1092,6 +1178,71 @@ function selComposedRootIsDocument(node: BoundaryNode | null): boolean {
       continue;
     }
     cur = p;
+  }
+  return false;
+}
+
+// An element with a shadow root, open or closed: read from wasm so a closed
+// root reports the same as an open one.
+function hasAttachedShadowRoot(el: BoundaryNode): boolean {
+  const id = "_id" in el ? el._id : undefined;
+  if (typeof id !== "number" || id < 0) return false;
+  try {
+    return dom.shadowRootId(id) >= 0;
+  } catch {
+    return false;
+  }
+}
+
+// The slot a light-DOM node renders in, if any. The wasm lookup also covers
+// closed shadow roots, which the node cannot reach through its own properties.
+function assignedSlotOfNode(node: BoundaryNode): BoundaryNode | null {
+  const id = "_id" in node ? node._id : undefined;
+  if (typeof id !== "number" || id < 0) return null;
+  try {
+    const slotId = dom.assignedSlotOf(id);
+    return slotId >= 0 ? nodeFor(slotId) : null;
+  } catch {
+    return null;
+  }
+}
+
+// A <slot> whose assigned nodes replace its fallback children.
+function isSlotWithAssignedNodes(node: BoundaryNode): boolean {
+  if (!isElementNode(node)) return false;
+  if (node.localName !== "slot" && node.tagName !== "SLOT") return false;
+  const id = node._id;
+  if (typeof id !== "number" || id < 0) return false;
+  try {
+    return dom.assignedNodesOf(id).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Selection API works on DOM nodes, but a node only renders when its flattened
+// tree path reaches the document: a light child of a shadow host needs an
+// assigned slot, and a slot's fallback children are hidden by assigned nodes.
+function isInFlattenedTree(node: BoundaryNode): boolean {
+  let cur: BoundaryNode | null = node;
+  let hops = 0;
+  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+    const parent: BoundaryNode | null = cur.parentNode ?? null;
+    if (!parent) {
+      if (isHostedShadowRoot(cur)) {
+        cur = cur.host;
+        continue;
+      }
+      return cur === document;
+    }
+    if (parent.nodeType === ELEMENT_NODE && hasAttachedShadowRoot(parent)) {
+      const assignedSlot = assignedSlotOfNode(cur);
+      if (!assignedSlot) return false;
+      cur = assignedSlot;
+      continue;
+    }
+    if (isSlotWithAssignedNodes(parent)) return false;
+    cur = parent;
   }
   return false;
 }
@@ -2294,6 +2445,9 @@ class SelectionImpl implements Idl.Selection {
     const range = this.#live();
     if (!range) return false;
     if (!selComposedRootIsDocument(node)) return false;
+    // A node outside the flattened tree is not selected, even when the range
+    // covers it in DOM-tree order.
+    if (!isInFlattenedTree(node)) return false;
     const len = nodeLength(node);
     if (allowPartialContainment) {
       const beforeRangeEnd = compareBoundary(
@@ -2478,6 +2632,36 @@ function rangeAfterInsert(parent: BoundaryNode, refIndex: number, count: number)
   }
 }
 
+/**
+ * Remaps live Range endpoints before `Node.normalize()` removes `absorbed`,
+ * whose text moved onto `primary` at `offsetDelta` (DOM §4.4 steps 2.4–2.5).
+ */
+function rangeBeforeNormalizeAbsorb(
+  parent: BoundaryNode,
+  primary: BoundaryNode,
+  absorbed: BoundaryNode,
+  absorbedIndex: number,
+  offsetDelta: number,
+): void {
+  if (liveRanges.size === 0) return;
+  for (const range of liveRanges) {
+    if (range.startContainer === absorbed) {
+      range.startContainer = primary;
+      range.startOffset += offsetDelta;
+    } else if (range.startContainer === parent && range.startOffset === absorbedIndex) {
+      range.startContainer = primary;
+      range.startOffset = offsetDelta;
+    }
+    if (range.endContainer === absorbed) {
+      range.endContainer = primary;
+      range.endOffset += offsetDelta;
+    } else if (range.endContainer === parent && range.endOffset === absorbedIndex) {
+      range.endContainer = primary;
+      range.endOffset = offsetDelta;
+    }
+  }
+}
+
 // `child` is null when the removed node has no wrapper: no live endpoint can sit under it, so
 // only the offset shift of the parent's own endpoints applies.
 function rangeBeforeRemove(parent: BoundaryNode, index: number, child: BoundaryNode | null): void {
@@ -2603,6 +2787,7 @@ export {
   childArray,
   hasLiveRanges,
   rangeAfterInsert,
+  rangeBeforeNormalizeAbsorb,
   rangeBeforeRemove,
   rangeBeforeReplaceData,
   rangeAfterSplitText,

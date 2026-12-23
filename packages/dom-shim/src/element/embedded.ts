@@ -18,6 +18,7 @@ import {
 import { type Element, elementAttributes } from "./element.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 import { HTMLParamElement } from "./html-classes.js";
+import { SVG_NS } from "../constants.js";
 
 // Cross-origin frames already expose null through contentDocument.
 // https://html.spec.whatwg.org/#dom-media-getsvgdocument
@@ -27,10 +28,15 @@ function svgDocumentOf(
   const d = el.contentDocument ?? null;
   if (!d) return null;
   try {
-    const ct = String(d.contentType ?? "");
-    if (ct.includes("svg")) return d;
+    const ct = String(d.contentType ?? "")
+      .toLowerCase()
+      .split(";")[0]
+      .trim();
+    if (ct === "image/svg+xml") return d;
     const root = d.documentElement;
-    return root && String(root.localName ?? "").toLowerCase() === "svg" ? d : null;
+    return root && root.namespaceURI === SVG_NS && String(root.localName ?? "") === "svg"
+      ? d
+      : null;
   } catch {
     return null;
   }
@@ -68,9 +74,13 @@ class HTMLIFrameElement extends HTMLElement implements Idl.HTMLIFrameElement {
     checkInternalConstruct(token, "HTMLIFrameElement");
   }
   get contentDocument(): Idl.Document | null {
+    // A disconnected iframe has no content navigable.
+    // https://html.spec.whatwg.org/#dom-iframe-contentdocument
+    if (!this.isConnected) return null;
     return this.__ks_iframeContentDocument ?? null;
   }
   get contentWindow(): unknown {
+    if (!this.isConnected) return null;
     return this.__ks_iframeContentWindow ?? null;
   }
   getSVGDocument(): Idl.Document | null {

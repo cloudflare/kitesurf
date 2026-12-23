@@ -868,7 +868,9 @@ export function pageScriptResultToCdp(
       d === "DocumentType" ||
       d === "Attr" ||
       d === "Node" ||
-      /^HTML[A-Z][A-Za-z0-9]*Element$/.test(d)
+      d === "MathMLElement" ||
+      /^HTML[A-Z][A-Za-z0-9]*Element$/.test(d) ||
+      /^SVG[A-Z][A-Za-z0-9]*Element$/.test(d)
     ) {
       remote.subtype = "node";
     }

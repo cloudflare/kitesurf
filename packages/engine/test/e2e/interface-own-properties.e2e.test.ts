@@ -173,7 +173,7 @@ test("platform objects have no own properties", async ({ page, cdpSession }) => 
     // Only DataTransfer itself is constructible.
     dataTransfer: [
       "copy",
-      "uninitialized",
+      "none",
       1,
       "string",
       "text/plain",

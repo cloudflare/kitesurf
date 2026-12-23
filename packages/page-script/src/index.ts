@@ -131,10 +131,14 @@ import {
 } from "./resource-fetch.ts";
 import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.ts";
 import {
+  classifyScriptElement,
   drainWrittenScripts,
   evalInsertedOnBoa,
   isInShadowTree,
+  processInsertedImportMap,
   queueWrittenScript,
+  resetInsertedScriptTracking,
+  resetRuntimeImportMap,
   runInsertedExternalScript,
   setModulePreloadPins,
 } from "./inserted-scripts.ts";
@@ -391,6 +395,7 @@ import {
   intersectionObserverStats,
   recheckIntersectionObservers,
 } from "./intersection-observer.ts";
+import { recheckResizeObservers } from "./resize-observer.ts";
 import { reportEngineError } from "./engine-error.ts";
 import { setTailToken, writeIsolateKillLine } from "./tail-channel.ts";
 import { installWasmTerminatedHandler } from "./wasm-crash.ts";
@@ -544,8 +549,13 @@ function scrollToFragment(url: string): void {
 }
 
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
+let __ks_getEffectivePointerCaptureTarget: ((pointerId: number) => any) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
 let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
+
+// A keydown for one of these grants no user activation: it is a modifier alone, not an action.
+// https://html.spec.whatwg.org/multipage/interaction.html#activation-triggering-input-event
+const MODIFIER_KEY_VALUES = new Set(["Shift", "Control", "Alt", "AltGraph", "Meta"]);
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -1353,6 +1363,8 @@ function __decorateContentWindow(contentWindow: any) {
     "StaticRange",
     "MutationObserver",
     "ResizeObserver",
+    "ResizeObserverEntry",
+    "ResizeObserverSize",
     "IntersectionObserver",
     "XPathResult",
     "CSS",
@@ -2773,6 +2785,7 @@ function markFramePerformanceLoad(iframeElement: any): void {
 }
 
 function fireIframeLoad(iframeElement: any) {
+  if (!iframeElement || iframeElement.isConnected === false) return;
   markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
@@ -4086,7 +4099,7 @@ function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
 }
 
 export class PageScript extends WorkerEntrypoint implements PageScriptSession {
-  async fetch(_req: Request) {
+  async fetch(_req: Request): Promise<Response> {
     return new Response("PageScript", { status: 404 });
   }
 
@@ -4170,6 +4183,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "teardown");
 
     dispatchWindowUnload();
+    state.resetCompatState();
+    state.resetCompatState = () => {};
+    resetRuntimeImportMap();
+    resetInsertedScriptTracking();
     setModulePreloadPins(navigateOptions?.modulePreloadPins ?? []);
 
     if (state.dom) {
@@ -4180,6 +4197,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       // otherwise see a freed handle that still compares equal to itself.
       state.dom = null;
     }
+    // The hooks belong to the document just freed; nothing may answer for it before the next build.
+    state.notifyCloseWatcherUserActivation = () => {};
+    state.processCloseWatcherCloseRequest = () => {};
     state.pageUrl = safeUrl;
     state.documentUrl = safeUrl;
     // The engine carries the effective sandbox restrictions for this committed document. A
@@ -4629,9 +4649,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.getActiveElement = built.getActiveElement || (() => null);
     state.drainCdpMutationsRaw = built.drainCdpMutations || (() => []);
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
+    __ks_getEffectivePointerCaptureTarget = built.getEffectivePointerCaptureTarget || null;
     __ks_activateLabel = built.__ks_activateLabel;
     __ks_commitTextChange = built.__ks_commitTextChange;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
+    state.notifyCloseWatcherUserActivation = built.__ks_notifyUserActivation || (() => {});
+    state.processCloseWatcherCloseRequest = built.__ks_processCloseRequest || (() => {});
     const resourceTimings: ResourceTimingSeed[] = [];
     {
       const seenResourceNames = new Set<string>();
@@ -4750,11 +4773,25 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const source = typeof rec.source === "string" ? rec.source : "";
       const integrity = typeof rec.integrity === "string" ? rec.integrity : "";
       const nonce = typeof rec.nonce === "string" ? rec.nonce : "";
+      const type = typeof rec.type === "string" ? rec.type : "";
+      if (classifyScriptElement({ type }) === "importmap") {
+        processInsertedImportMap({
+          id: typeof rec.id === "number" ? rec.id : -1,
+          src,
+          source,
+          type,
+          integrity,
+          nonce,
+          crossOrigin: typeof rec.crossOrigin === "string" ? rec.crossOrigin : null,
+          written: rec.written === true,
+        });
+        return;
+      }
       if (src) {
         runInsertedExternalScript({
           id: typeof rec.id === "number" ? rec.id : -1,
           src,
-          type: typeof rec.type === "string" ? rec.type : "",
+          type,
           integrity,
           nonce,
           crossOrigin: typeof rec.crossOrigin === "string" ? rec.crossOrigin : null,
@@ -5640,7 +5677,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       if (DOMParserConstructor) {
         const parser = new DOMParserConstructor();
         const parserMime = pickDomParserMime(mimeType);
-        contentDoc = parser.parseFromString(sourceHtml, parserMime);
+        contentDoc = parser.parseFromString(sourceHtml, parserMime) as FrameDocument;
         if (contentDoc) (contentDoc as any)._mutable = true;
         // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
         // arrives separately for isEqualNode to compare.
@@ -6061,11 +6098,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         __ksFireBoundaryEvent(recomputed, "mouseover", null, true, eventInit);
       }
 
-      const targetChain = __ksAncestorChain(targetEl);
-      if (eventType === "mousemove" && __ksOverTarget !== targetEl) {
+      const effectiveOverTarget =
+        eventType === "mousemove"
+          ? (__ks_getEffectivePointerCaptureTarget?.(1) ?? targetEl)
+          : targetEl;
+      const targetChain = __ksAncestorChain(effectiveOverTarget);
+      if (eventType === "mousemove" && __ksOverTarget !== effectiveOverTarget) {
         const from = __ksOverTarget;
-        __ksSetOverTarget(targetEl, targetChain);
-        __ksDispatchBoundaryEvents(from, targetEl, eventInit);
+        __ksSetOverTarget(effectiveOverTarget, targetChain);
+        __ksDispatchBoundaryEvents(from, effectiveOverTarget, eventInit);
       }
 
       if (targetEl && !__ksIsConnected(targetEl)) {
@@ -6225,6 +6266,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         }
       }
 
+      // Only activation-triggering events grant close-watcher activation. `click`
+      // is not one of them, and a real click already dispatched mousedown above.
+      // https://html.spec.whatwg.org/multipage/interaction.html#activation-triggering-input-event
+      if (eventType === "mousedown") {
+        state.notifyCloseWatcherUserActivation();
+      }
       const allowed = compatibilityMouseAllowed ? __ks_dispatchTrusted(targetEl, event) : true;
       if (compatibilityMouseAllowed || eventType !== "mousedown") {
         defaultPrevented = !allowed;
@@ -6424,9 +6471,21 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const focused = state.getActiveElement();
       const targetEl =
         focused || state.document.body || state.document.documentElement || state.document;
+      const pressedKey = typeof init?.key === "string" ? init.key : "";
+      if (
+        eventType === "keydown" &&
+        pressedKey !== "Escape" &&
+        !MODIFIER_KEY_VALUES.has(pressedKey)
+      ) {
+        state.notifyCloseWatcherUserActivation();
+      }
       const allowed = __ks_dispatchTrusted(targetEl, event);
       defaultPrevented = !allowed;
       if (eventType === "keydown" && defaultPrevented) __ksSuppressChar = true;
+      // Esc is a close request, not user activation; a handler that prevented the keydown owns it.
+      if (eventType === "keydown" && pressedKey === "Escape" && !defaultPrevented) {
+        state.processCloseWatcherCloseRequest();
+      }
 
       let activated = false;
       // Chrome's Tab moves focus as keydown's default action and then drops the key's "\t", so
@@ -7511,6 +7570,7 @@ function finishQueryDomRecordScene(
   state.lastRecordScrollY = state.scrollY;
   state.lastRecordViewportW = state.paintViewportW;
   state.lastRecordViewportH = state.paintViewportH;
+  recheckResizeObservers("layout");
   recheckIntersectionObservers("layout");
   const resourceBatch = inlineQueryDomSceneResources(context, scene);
   return queryDomRecordSceneResponse(context, rendered, outSeq, resourceBatch);

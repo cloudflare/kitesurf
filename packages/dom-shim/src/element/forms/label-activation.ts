@@ -9,6 +9,7 @@ import { KsPointerEvent } from "../../events/event.js";
 import type { KsMouseEvent } from "../../events/event.js";
 import { isElementWrapper, isHtmlTag } from "../html-tag.js";
 import { inputTypeOf } from "./input-state.js";
+import { isDisabledInFormContext } from "./listed.js";
 import type { Element } from "../element.js";
 
 export type ForwardedClick = {
@@ -83,10 +84,15 @@ export function labelControlFor(target: unknown): Element | null {
   const control = n.control;
   // Both click paths pass the shim Element that received the click.
   if (!control || control === target || control.contains(target as Element)) return null;
+  // A disabled control is neither activated nor focused by its label.
+  if (isDisabledInFormContext(control)) return null;
   return control;
 }
 
+// Pointer activation of a label only moves programmatic focus to text-like controls;
+// calling focus() on checkboxes/radios/buttons triggers :focus-visible (CSS Selectors 4).
 export function focusForwardedTextControl(control: Element): void {
+  if (isDisabledInFormContext(control)) return;
   const kind = (control.nodeName || "").toUpperCase();
   const takesText =
     kind === "TEXTAREA" ||

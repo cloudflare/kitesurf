@@ -65,7 +65,12 @@ test("forms-realworld-demo", async ({ page }) => {
 
   await page.click("#submit-btn");
   let subs = await page.evaluate(() => window.__submissions);
-  expect(subs[0]?.validationFailed, "empty form rejected by checkValidity").toBeTruthy();
+  // HTML constraint validation blocks the submit event when required fields are empty.
+  expect(subs, "empty form blocked by HTML constraint validation").toEqual([]);
+  expect(
+    await page.evaluate(() => (document.getElementById("form") as HTMLFormElement).checkValidity()),
+    "empty form rejected by checkValidity",
+  ).toBe(false);
 
   await page.evaluate(() => {
     window.__submissions = [];

@@ -7,7 +7,9 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import type { Element } from "./element.js";
-import { makeHtmlCollection, elementDocument } from "../state.js";
+import { makeHtmlCollection, elementDocument, dom } from "../state.js";
+import { adoptIntoDom } from "../node-base.js";
+import { parsedHandle } from "../registries.js";
 import { HTML_NS } from "../constants.js";
 import { getInternalState } from "../internal-state.js";
 import {
@@ -76,6 +78,13 @@ function rangeError(method: string, index: number): DOMException {
 // TypeError for a BigInt where Number() would convert it.
 function toLong(index: number | undefined, dflt: number): number {
   return index === undefined ? dflt : (index as number) | 0;
+}
+// deleteRow and deleteCell take a required index, unlike insertRow and insertCell.
+function requireLong(method: string, argsLength: number, index: number): number {
+  if (argsLength < 1) {
+    throw new TypeError(`Failed to execute '${method}': 1 argument required, but only 0 present.`);
+  }
+  return (index as number) | 0;
 }
 
 const ROW = ["tr"] as const;
@@ -178,18 +187,39 @@ function insertChildAt<T extends Element>(
 }
 
 // The caption, tHead and tFoot setters: null, or an element of the given interface.
+// An element from another document or realm has a different prototype but is
+// still the right interface, so its node type, namespace and local name decide.
+function isCrossRealmHtmlElement(value: unknown, localNames: readonly string[]): value is Element {
+  if (typeof value !== "object" || value === null) return false;
+  if (Reflect.get(value, "nodeType") !== 1) return false;
+  if (Reflect.get(value, "namespaceURI") !== HTML_NS) return false;
+  const name = Reflect.get(value, "localName");
+  return typeof name === "string" && localNames.includes(name);
+}
+
 function checkSetterValue<T extends object>(
   attr: string,
   cls: { prototype: T },
   value: unknown,
+  fallbackLocalNames: readonly string[],
 ): T | null {
   if (value === null || value === undefined) return null;
-  if (!cls.prototype.isPrototypeOf(value)) {
-    throw new TypeError(
-      `Failed to set the '${attr}' property on 'HTMLTableElement': the value is not of the right type.`,
-    );
+  if (cls.prototype.isPrototypeOf(value) || isCrossRealmHtmlElement(value, fallbackLocalNames)) {
+    return value as T;
   }
-  return value as T;
+  throw new TypeError(
+    `Failed to set the '${attr}' property on 'HTMLTableElement': the value is not of the right type.`,
+  );
+}
+// A node parsed by another document's handle moves into this document first, so
+// the insertion keeps the node itself (and its identity) rather than a copy.
+function adoptForTableInsert(parent: Element, node: Element): Element {
+  const handle = parsedHandle(node);
+  if (!handle || handle === dom) return node;
+  try {
+    adoptIntoDom(dom, node, elementDocument(parent));
+  } catch {}
+  return node;
 }
 // A new thead goes before the first HTML child that is not a caption or colgroup.
 // Skipping foreign children matches Blink. https://html.spec.whatwg.org/#dom-table-createthead
@@ -212,9 +242,9 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
     return firstHtmlChild(this, "caption") as Caption | null;
   }
   set caption(value: Caption | null) {
-    const caption = checkSetterValue("caption", HTMLTableCaptionElement, value);
+    const caption = checkSetterValue("caption", HTMLTableCaptionElement, value, ["caption"]);
     this.deleteCaption();
-    if (caption) this.insertBefore(caption, this.firstChild);
+    if (caption) this.insertBefore(adoptForTableInsert(this, caption), this.firstChild);
   }
   createCaption(): Caption {
     const existing = this.caption;
@@ -232,7 +262,7 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
     return firstHtmlChild(this, "thead") as HTMLTableSectionElement | null;
   }
   set tHead(value: HTMLTableSectionElement | null) {
-    const thead = checkSetterValue("tHead", HTMLTableSectionElement, value);
+    const thead = checkSetterValue("tHead", HTMLTableSectionElement, value, SECTIONS);
     if (thead && !isHtml(thead, "thead")) {
       throw new DOMException(
         "tHead: the new value is not a thead element",
@@ -240,7 +270,7 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
       );
     }
     this.deleteTHead();
-    if (thead) this.insertBefore(thead, theadSlot(this));
+    if (thead) this.insertBefore(adoptForTableInsert(this, thead), theadSlot(this));
   }
   createTHead(): HTMLTableSectionElement {
     const existing = this.tHead;
@@ -258,7 +288,7 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
     return firstHtmlChild(this, "tfoot") as HTMLTableSectionElement | null;
   }
   set tFoot(value: HTMLTableSectionElement | null) {
-    const tfoot = checkSetterValue("tFoot", HTMLTableSectionElement, value);
+    const tfoot = checkSetterValue("tFoot", HTMLTableSectionElement, value, SECTIONS);
     if (tfoot && !isHtml(tfoot, "tfoot")) {
       throw new DOMException(
         "tFoot: the new value is not a tfoot element",
@@ -266,7 +296,7 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
       );
     }
     this.deleteTFoot();
-    if (tfoot) this.appendChild(tfoot);
+    if (tfoot) this.appendChild(adoptForTableInsert(this, tfoot));
   }
   createTFoot(): HTMLTableSectionElement {
     const existing = this.tFoot;
@@ -320,7 +350,7 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
     return tr;
   }
   deleteRow(index: number): void {
-    deleteAt("deleteRow", tableRows(this), toLong(index, 0));
+    deleteAt("deleteRow", tableRows(this), requireLong("deleteRow", arguments.length, index));
   }
 }
 
@@ -339,7 +369,7 @@ class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectio
     );
   }
   deleteRow(index: number): void {
-    deleteAt("deleteRow", sectionRows(this), toLong(index, 0));
+    deleteAt("deleteRow", sectionRows(this), requireLong("deleteRow", arguments.length, index));
   }
 }
 
@@ -381,7 +411,11 @@ class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement
     );
   }
   deleteCell(index: number): void {
-    deleteAt("deleteCell", htmlChildren(this, CELLS), toLong(index, 0));
+    deleteAt(
+      "deleteCell",
+      htmlChildren(this, CELLS),
+      requireLong("deleteCell", arguments.length, index),
+    );
   }
 }
 
@@ -394,16 +428,13 @@ class HTMLTableCellElement extends HTMLElement implements Idl.HTMLTableCellEleme
     // Only cells directly owned by an HTML tr have a cell index.
     // https://html.spec.whatwg.org/#dom-tdth-cellindex
     const parent = this.parentElement;
-    if (!parent) return -1;
-    if (parent.tagName !== "TR") return -1;
-    if (parent.namespaceURI !== HTML_NS) return -1;
+    if (!parent || !isHtml(parent, "tr")) return -1;
     const kids = parent.children;
     let idx = 0;
     for (let i = 0; i < kids.length; i++) {
       const c = kids[i];
       if (c === this) return idx;
-      const t = c.tagName;
-      if (t === "TD" || t === "TH") idx++;
+      if (isHtml(c, "td") || isHtml(c, "th")) idx++;
     }
     return -1;
   }

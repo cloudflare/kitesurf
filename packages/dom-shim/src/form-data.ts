@@ -5,6 +5,7 @@
 // Implements FormData storage and builds entries from a form's successful controls.
 
 import { KsEvent } from "./events/event.js";
+import { attachElementInternals } from "./internals.js";
 import { fileInputFiles } from "./file-input.js";
 import {
   HTMLFormElement,
@@ -14,24 +15,30 @@ import {
   HTMLSelectElement,
   HTMLFieldSetElement,
   HTMLObjectElement,
-  HTMLOutputElement,
   HTMLElement,
   inputTypeOf,
   isDisabledInFormContext,
   selectOptions,
 } from "./element/index.js";
-import type { Element, HTMLOptionElement } from "./element/index.js";
+import type { Element } from "./element/index.js";
 import {
   beginFormDataConstruction,
   dirnameEntry,
+  dispatchFormDataEventTo,
   endFormDataConstruction,
   formAssociatedControlsFor,
   formAssociatedEntriesFor,
+  imageSubmitterEntryPairs,
   setFormAssociatedValue,
   setFormDataFactory,
+  submissionControlsFor,
+  submitButtonOf,
+  toUsvString,
   type FormAssociatedValue,
+  type SubmitButton,
 } from "./element/forms/submission.js";
 import { compareTreeOrder } from "./element/forms/listed.js";
+import { isOptionEffectivelyDisabled } from "./element/forms/select-options.js";
 import { ksGlobal } from "./state.js";
 import { formBehindProxy } from "./registries.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -40,25 +47,6 @@ type FormDataEntry = { name: string; value: string | File };
 
 const BlobCtor: typeof Blob = ksGlobal.Blob;
 const FileCtor: typeof File = ksGlobal.File;
-
-// WebIDL USVString conversion: each unpaired surrogate becomes U+FFFD.
-// https://webidl.spec.whatwg.org/#idl-USVString
-function toUsvString(value: string): string {
-  let result = "";
-  for (let i = 0; i < value.length; i++) {
-    const unit = value.charCodeAt(i);
-    const next = value.charCodeAt(i + 1);
-    if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-      result += value.slice(i, i + 2);
-      i++;
-    } else if (unit >= 0xd800 && unit <= 0xdfff) {
-      result += "\uFFFD";
-    } else {
-      result += value[i];
-    }
-  }
-  return result;
-}
 
 function entryValue(value: unknown, filename: string | undefined): string | File {
   if (!(value instanceof BlobCtor)) return toUsvString(String(value));
@@ -87,148 +75,171 @@ function requireBlobWithFilename(value: unknown, method: string): void {
 
 function appendFileEntries(entries: FormDataEntry[], name: string, files: File[]) {
   if (files.length === 0) {
-    entries.push({ name, value: new FileCtor([], "") });
+    // HTML §4.10.21.4 step 5.8: an empty file input still contributes an empty File.
+    entries.push({ name, value: new FileCtor([], "", { type: "application/octet-stream" }) });
     return;
   }
   for (const file of files) entries.push({ name, value: file });
 }
 
+function pushDirnameEntry(entries: FormDataEntry[], control: Element): void {
+  const entry = dirnameEntry(control);
+  if (entry) entries.push({ name: toUsvString(entry[0]), value: entry[1] });
+}
+
+function pushFormAssociatedEntries(entries: FormDataEntry[], control: Element): void {
+  for (const [entryName, associatedValue] of formAssociatedEntriesFor(control)) {
+    entries.push({
+      name: toUsvString(entryName),
+      value: associatedValue instanceof FileCtor ? associatedValue : toUsvString(associatedValue),
+    });
+  }
+}
+
+function pushInputEntries(
+  entries: FormDataEntry[],
+  input: HTMLInputElement,
+  name: string,
+  submitter: SubmitButton | null,
+): void {
+  const type = inputTypeOf(input);
+  if (type === "checkbox" || type === "radio") {
+    if (input.checked) entries.push({ name, value: toUsvString(input.value) });
+    return;
+  }
+  if (type === "image") {
+    if (input !== submitter) return;
+    for (const [entryName, entryValue] of imageSubmitterEntryPairs(input)) {
+      entries.push({ name: entryName, value: entryValue });
+    }
+    return;
+  }
+  if (type === "submit" || type === "reset" || type === "button") {
+    if (input !== submitter) return;
+    entries.push({ name, value: toUsvString(input.value) });
+    if (type === "submit") pushDirnameEntry(entries, input);
+    return;
+  }
+  if (type === "hidden" && name.toLowerCase() === "_charset_") {
+    entries.push({ name, value: "UTF-8" });
+    pushDirnameEntry(entries, input);
+    return;
+  }
+  if (type === "file") {
+    appendFileEntries(entries, name, fileInputFiles.get(input._id) || []);
+    return;
+  }
+  entries.push({ name, value: toUsvString(input.value) });
+  pushDirnameEntry(entries, input);
+}
+
+// One successful control's entries. Fieldset and object are listed but never submit a value.
+function pushControlEntries(
+  entries: FormDataEntry[],
+  control: Element,
+  name: string,
+  submitter: SubmitButton | null,
+): void {
+  if (isDisabledInFormContext(control)) return;
+  if (control instanceof HTMLFieldSetElement || control instanceof HTMLObjectElement) return;
+  if (control instanceof HTMLInputElement) {
+    pushInputEntries(entries, control, name, submitter);
+    return;
+  }
+  if (control instanceof HTMLTextAreaElement) {
+    entries.push({ name, value: toUsvString(control.value) });
+    pushDirnameEntry(entries, control);
+    return;
+  }
+  if (control instanceof HTMLSelectElement) {
+    for (const option of selectOptions(control)) {
+      // The same <optgroup disabled> rule submission.ts applies.
+      if (option.selected && !isOptionEffectivelyDisabled(option)) {
+        entries.push({ name, value: toUsvString(option.value) });
+      }
+    }
+    return;
+  }
+  if (control instanceof HTMLButtonElement && control === submitter) {
+    entries.push({ name, value: toUsvString(control.value) });
+  }
+}
+
 class FormData implements Idl.FormData {
   #entries: FormDataEntry[] = [];
   /**
-   * Dispatches `formdata` before collecting fields.
-   * Invalid forms or submitters throw a DOMException named `TypeError`, or an Error fallback.
+   * Dispatches `formdata` before collecting fields. A non-form argument or a non-submitter throws
+   * a TypeError; a submitter owned by another form throws a DOMException named `NotFoundError`.
    */
   constructor(form?: Idl.HTMLFormElement, submitter?: Idl.HTMLElement | null) {
     if (form == null) return;
     if (!(form instanceof HTMLFormElement)) {
-      throw new (ksGlobal.DOMException || Error)(
-        "FormData constructor: argument must be an HTMLFormElement",
-        "TypeError",
-      );
+      throw new TypeError("Failed to construct 'FormData': argument must be an HTMLFormElement.");
     }
-    let submitterEl: HTMLInputElement | HTMLButtonElement | null = null;
+    let submitterEl: SubmitButton | null = null;
     if (submitter !== undefined && submitter !== null) {
-      const ok =
-        (submitter instanceof HTMLButtonElement && submitter.type === "submit") ||
-        (submitter instanceof HTMLInputElement &&
-          (inputTypeOf(submitter) === "submit" || inputTypeOf(submitter) === "image"));
-      if (!ok || submitter.form !== form) {
-        throw new (ksGlobal.DOMException || Error)("FormData: invalid submitter", "TypeError");
+      const button = submitButtonOf(submitter);
+      if (!button) {
+        throw new TypeError(
+          "Failed to construct 'FormData': The specified element is not a submit button.",
+        );
       }
-      submitterEl = submitter;
+      const owner = button.form;
+      if (!owner || formBehindProxy(owner) !== formBehindProxy(form)) {
+        throw new DOMException(
+          "Failed to construct 'FormData': The specified element is not owned by this form element.",
+          "NotFoundError",
+        );
+      }
+      submitterEl = button;
     }
-    const els = formBehindProxy(form).elements;
-    const associated = formAssociatedControlsFor(form);
-    let nextAssociated = 0;
-    // Emit each form-associated control before the next native control in tree order.
-    const appendAssociatedBefore = (control: Element) => {
-      while (nextAssociated < associated.length) {
-        const candidate = associated[nextAssociated];
-        if (compareTreeOrder(candidate, control) >= 0) return;
-        this.#pushFormAssociatedEntries(candidate);
-        nextAssociated++;
-      }
-    };
-    for (let i = 0; i < els.length; i++) {
-      const el = els[i];
-      appendAssociatedBefore(el);
-      const rawName = el.getAttribute && el.getAttribute("name");
-      const name = rawName ? toUsvString(rawName) : "";
-      if (isDisabledInFormContext(el)) continue;
-      if (el instanceof HTMLFieldSetElement) continue;
-      if (el instanceof HTMLObjectElement) continue;
-      // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
-      // and y with no name, and comes before the empty-name skip; HTML "Constructing the entry
-      // list". No click coordinate reaches this code, so both entries carry the initial 0.
-      if (el instanceof HTMLInputElement && inputTypeOf(el) === "image") {
-        if (el !== submitterEl) continue;
-        const prefix = name ? name + "." : "";
-        this.#entries.push({ name: prefix + "x", value: "0" });
-        this.#entries.push({ name: prefix + "y", value: "0" });
-        continue;
-      }
-      if (!name) continue;
-      if (el instanceof HTMLInputElement) {
-        const t = inputTypeOf(el);
-        if (t === "checkbox" || t === "radio") {
-          if (!el.checked) continue;
-          this.#entries.push({ name, value: toUsvString(el.value) });
-        } else if (t === "submit" || t === "reset" || t === "button") {
-          if (el !== submitterEl) continue;
-          this.#entries.push({ name, value: toUsvString(el.value) });
-          if (t === "submit") this.#pushDirnameEntry(el);
-        } else if (t === "hidden" && name.toLowerCase() === "_charset_") {
-          this.#entries.push({ name, value: "UTF-8" });
-          this.#pushDirnameEntry(el);
-        } else if (t === "file") {
-          appendFileEntries(this.#entries, name, fileInputFiles.get(el._id) || []);
-        } else {
-          this.#entries.push({ name, value: toUsvString(el.value) });
-          this.#pushDirnameEntry(el);
-        }
-        continue;
-      }
-      if (el instanceof HTMLTextAreaElement) {
-        this.#entries.push({ name, value: toUsvString(el.value) });
-        this.#pushDirnameEntry(el);
-        continue;
-      }
-      if (el instanceof HTMLSelectElement) {
-        const opts: HTMLOptionElement[] = selectOptions(el);
-        for (const o of opts) {
-          if (o.selected && !o.disabled) {
-            this.#entries.push({ name, value: toUsvString(o.value) });
-          }
-        }
-        continue;
-      }
-      if (el instanceof HTMLButtonElement) {
-        if (el !== submitterEl) continue;
-        this.#entries.push({ name, value: toUsvString(el.value) });
-        continue;
-      }
-      if (el instanceof HTMLOutputElement) {
-        continue;
-      }
-    }
-    while (nextAssociated < associated.length) {
-      this.#pushFormAssociatedEntries(associated[nextAssociated]);
-      nextAssociated++;
-    }
-
-    // Fire after collecting so handlers see the user-agent entries, and keep anything they append
-    // to event.formData. A listener that constructs another FormData for the same form re-enters
-    // a running construction, which HTML reports as InvalidStateError.
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
-    if (!beginFormDataConstruction(form)) {
-      throw new (ksGlobal.DOMException || Error)(
-        "FormData constructor: the form is already constructing an entry list",
+    const behind = formBehindProxy(form);
+    // HTML §4.10.21.4 step 1: the guard is held for the whole construction, event included.
+    if (!beginFormDataConstruction(behind)) {
+      throw new DOMException(
+        "Failed to construct 'FormData': the form is already constructing an entry list",
         "InvalidStateError",
       );
     }
     try {
-      // FormDataEvent's pinned IDL omits the shim's formData property.
-      const fdEv = new KsEvent("formdata", { bubbles: true, cancelable: false }) as KsEvent & {
-        formData: FormData;
+      const controls = submissionControlsFor(form, submitterEl);
+      const associated = formAssociatedControlsFor(form);
+      let nextAssociated = 0;
+      // Emit each form-associated control before the next native control in tree order.
+      const appendAssociatedBefore = (control: Element) => {
+        while (nextAssociated < associated.length) {
+          const candidate = associated[nextAssociated];
+          if (compareTreeOrder(candidate, control) >= 0) return;
+          pushFormAssociatedEntries(this.#entries, candidate);
+          nextAssociated++;
+        }
       };
-      fdEv.formData = this;
-      formBehindProxy(form).dispatchEvent.call(form, fdEv);
-    } catch {
+      for (const control of controls) {
+        appendAssociatedBefore(control);
+        // HTML §4.10.22.4: an image submitter emits x/y even when nameless.
+        if (
+          control instanceof HTMLInputElement &&
+          control === submitterEl &&
+          inputTypeOf(control) === "image"
+        ) {
+          pushControlEntries(this.#entries, control, "", submitterEl);
+          continue;
+        }
+        const rawName = control.getAttribute("name");
+        if (!rawName) continue;
+        pushControlEntries(this.#entries, control, toUsvString(rawName), submitterEl);
+      }
+      while (nextAssociated < associated.length) {
+        pushFormAssociatedEntries(this.#entries, associated[nextAssociated]);
+        nextAssociated++;
+      }
+      // Fire after collecting so handlers see the user-agent entries, and keep anything they
+      // append to event.formData. A listener that constructs another FormData for the same form
+      // re-enters a running construction, which HTML reports as InvalidStateError.
+      // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html
+      dispatchFormDataEventTo(form, this);
     } finally {
-      endFormDataConstruction(form);
-    }
-  }
-  #pushDirnameEntry(control: Element): void {
-    const entry = dirnameEntry(control);
-    if (entry) this.#entries.push({ name: toUsvString(entry[0]), value: entry[1] });
-  }
-  #pushFormAssociatedEntries(control: Element): void {
-    for (const [entryName, associatedValue] of formAssociatedEntriesFor(control)) {
-      this.#entries.push({
-        name: toUsvString(entryName),
-        value: associatedValue instanceof FileCtor ? associatedValue : toUsvString(associatedValue),
-      });
+      endFormDataConstruction(behind);
     }
   }
   append(name: string, value: string | Idl.Blob, filename?: string) {
@@ -318,22 +329,35 @@ function toFormAssociatedValue(value: unknown): FormAssociatedValue | null {
   );
 }
 
-// html-element.ts installs a no-op attachInternals until ElementInternals owns
-// submission values; keep the value here so form collection can read it.
-interface InternalsWithFormValue {
-  setFormValue?: (value: unknown, state?: unknown) => void;
-}
-const attachInternals = HTMLElement.prototype.attachInternals;
+// Attach real ElementInternals on HTMLElement.prototype and hook its form value
+// callback into form collection.
 HTMLElement.prototype.attachInternals = function (this: HTMLElement): object {
-  const internals = attachInternals.call(this) as InternalsWithFormValue;
-  internals.setFormValue = (value: unknown) => {
-    // Only a form-associated custom element (a static formAssociated) submits a value.
-    const ctor: unknown = Reflect.get(this, "constructor");
-    if (ctor === null || (typeof ctor !== "object" && typeof ctor !== "function")) return;
-    if (Reflect.get(ctor, "formAssociated") !== true) return;
-    setFormAssociatedValue(this, toFormAssociatedValue(value));
-  };
-  return internals;
+  return attachElementInternals(this, {
+    setFormValue: (host, value) => {
+      if (host instanceof HTMLElement) {
+        setFormAssociatedValue(host, toFormAssociatedValue(value));
+      }
+    },
+    getShadowRoot: (host) => {
+      const sr: unknown = Reflect.get(host, "shadowRoot");
+      return sr && typeof sr === "object" ? sr : null;
+    },
+    getForm: (host) => {
+      if (!(host instanceof HTMLElement)) return null;
+      let cur: unknown = host.parentNode;
+      while (cur && typeof cur === "object") {
+        if (cur instanceof HTMLFormElement) return cur;
+        cur = Reflect.get(cur, "parentNode");
+      }
+      return null;
+    },
+    dispatchInvalidEvent: (host) => {
+      const dispatch: unknown = Reflect.get(host, "dispatchEvent");
+      if (typeof dispatch === "function") {
+        Reflect.apply(dispatch, host, [new KsEvent("invalid", { cancelable: true })]);
+      }
+    },
+  });
 };
 
 // The submission path dispatches formdata through an empty FormData.

@@ -3,12 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Scripts feature-check the Navigation API with `"navigation" in window`,
-// then call navigation.addEventListener. A partial stub passed that check and
-// threw (radar.cloudflare.com's Web Analytics beacon), so there is none.
+// then call navigation.addEventListener and inspect currentEntry/entries().
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-test("a Navigation API feature check finds no partial stub", async ({ page }) => {
+test("window.navigation exposes Navigation and stays in sync with history", async ({ page }) => {
   await setContent(
     page,
     `<script>
@@ -20,6 +19,31 @@ test("a Navigation API feature check finds no partial stub", async ({ page }) =>
     </script>`,
     { waitUntil: "domcontentloaded" },
   );
-  const checked = await page.evaluate(() => Reflect.get(globalThis, "__checked"));
-  expect(checked).toBe("skipped");
+  const res = await page.evaluate(() => {
+    interface NavLike {
+      currentEntry?: { url?: string; getState(): unknown } | null;
+      entries(): unknown[];
+    }
+    const nav = Reflect.get(window, "navigation") as NavLike | undefined;
+    const checked = Reflect.get(globalThis, "__checked");
+    const beforeLen = nav ? nav.entries().length : -1;
+    history.pushState({ a: 1 }, "", "#pushed");
+    const afterLen = nav ? nav.entries().length : -1;
+    const pushedUrl = nav?.currentEntry?.url ?? "";
+    const navStateAfterHistoryPush = nav?.currentEntry?.getState();
+    return {
+      checked,
+      beforeLen,
+      afterLen,
+      hasHash: pushedUrl.endsWith("#pushed"),
+      navStateAfterHistoryPush,
+      historyStateA: history.state?.a ?? null,
+    };
+  });
+  expect(res.checked).toBe("listened");
+  expect(res.afterLen).toBe(res.beforeLen + 1);
+  expect(res.hasHash).toBe(true);
+  // HTML §7.4.2.1: history.state and navigation entry state are separate slots.
+  expect(res.navStateAfterHistoryPush).toBeUndefined();
+  expect(res.historyStateA).toBe(1);
 });

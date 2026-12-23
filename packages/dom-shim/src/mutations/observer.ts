@@ -9,7 +9,7 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
-import { isEventListenerAllowed } from "../events/dispatch.js";
+import { callbackRealmOf, isEventListenerAllowed, reportException } from "../events/dispatch.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
@@ -199,6 +199,11 @@ function scheduleMoDelivery() {
     // Clear before callbacks so callback mutations schedule a later delivery.
     const observers = Array.from(moPendingObservers);
     moPendingObservers.clear();
+    // Notify in observer creation order, not in whichever observer queued first.
+    // https://dom.spec.whatwg.org/#notify-mutation-observers
+    if (observers.length > 1) {
+      observers.sort((a, b) => observerCreationOrderOf(a) - observerCreationOrderOf(b));
+    }
     for (const obs of observers) {
       // Transient registrations survive until this batch's removal records are collected.
       const records = takeQueuedRecords(obs);
@@ -207,6 +212,10 @@ function scheduleMoDelivery() {
       try {
         invokeObserverCallback(obs, records);
       } catch (e) {
+        // A throwing callback is reported on its own realm, like a listener throw.
+        try {
+          reportException(e, callbackRealmOf(observerCallbackOf(obs)));
+        } catch {}
         try {
           (ksGlobal.console || console).error("MO callback threw:", e);
         } catch {}
@@ -323,6 +332,8 @@ export function hasSubtreeObserver(targetId: number): boolean {
 }
 
 export function registerTransientObservers(rootId: number): void {
+  // The zero-observer path must stay O(1) and allocate nothing.
+  if (mutationObservers.length === 0 && transientSourcesByTarget.size === 0) return;
   const sources = new Set<ObserverRegistration>();
   for (const entry of mutationObservers) {
     if (
@@ -611,7 +622,8 @@ function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): 
       type === "" ||
       type === "text/javascript" ||
       type === "application/javascript" ||
-      type === "module";
+      type === "module" ||
+      type === "importmap";
     if (!isJs) return;
     let src = "";
     try {
@@ -713,10 +725,17 @@ type MutationCallback = (records: MutationRecord[], observer: MutationObserverIm
 let queueObserverRecord!: (observer: MutationObserverImpl, record: MutationRecord) => void;
 let takeQueuedRecords!: (observer: MutationObserverImpl) => MutationRecord[];
 let invokeObserverCallback!: (observer: MutationObserverImpl, records: MutationRecord[]) => void;
+let observerCreationOrderOf!: (observer: MutationObserverImpl) => number;
+let observerCallbackOf!: (observer: MutationObserverImpl) => MutationCallback;
+
+// The unit-of-related-similar-origin-browsing-contexts observer list is ordered
+// by construction time, which decides callback order within one delivery.
+let nextObserverCreationOrder = 0;
 
 export class MutationObserverImpl implements Idl.MutationObserver {
   readonly #callback: MutationCallback;
   readonly #createdWhileDisabled: boolean;
+  readonly #creationOrder: number;
   #records: MutationRecord[] = [];
   static {
     queueObserverRecord = (observer, record) => {
@@ -731,6 +750,8 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       if (!observer.#createdWhileDisabled && !isEventListenerAllowed()) return;
       observer.#callback.call(observer, records, observer);
     };
+    observerCreationOrderOf = (observer) => observer.#creationOrder;
+    observerCallbackOf = (observer) => observer.#callback;
   }
   constructor(callback: MutationCallback) {
     if (typeof callback !== "function") {
@@ -738,6 +759,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     }
     this.#callback = callback;
     this.#createdWhileDisabled = !isEventListenerAllowed();
+    this.#creationOrder = ++nextObserverCreationOrder;
   }
   /**
    * Empty or contradictory options throw `TypeError`.

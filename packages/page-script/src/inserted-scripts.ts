@@ -100,10 +100,134 @@ export interface InsertedScriptInfo {
   id: number;
   src: string;
   type: string;
+  // Classification inputs from the element's attributes. `type` alone is not enough: the legacy
+  // `language` attribute decides a script with no type, and SVG ignores it entirely.
+  language?: string | null;
+  noModule?: boolean;
+  isSvg?: boolean;
   integrity?: string;
   nonce?: string;
   crossOrigin?: string | null;
   written?: boolean;
+}
+
+// The WHATWG JavaScript MIME type table. A `type` matches one of these after ASCII-only
+// whitespace stripping; `text/javascript1.6` and every non-ASCII space are not in it.
+export const JS_MIME_ESSENCES: ReadonlySet<string> = new Set([
+  "application/ecmascript",
+  "application/javascript",
+  "application/x-ecmascript",
+  "application/x-javascript",
+  "text/ecmascript",
+  "text/javascript",
+  "text/javascript1.0",
+  "text/javascript1.1",
+  "text/javascript1.2",
+  "text/javascript1.3",
+  "text/javascript1.4",
+  "text/javascript1.5",
+  "text/jscript",
+  "text/livescript",
+  "text/x-ecmascript",
+  "text/x-javascript",
+]);
+
+export type ScriptKind = "classic" | "module" | "importmap" | "ignore";
+
+// HTMLScriptElement.supports() answers only these, case-sensitively and without trimming.
+export const SUPPORTED_SCRIPT_TYPES: ReadonlySet<string> = new Set([
+  "classic",
+  "module",
+  "importmap",
+]);
+
+// The ASCII whitespace code units only. `String.prototype.trim` also strips \u00A0 and \u3000,
+// which HTML does not treat as whitespace here.
+const ASCII_WHITESPACE = new Set([0x09, 0x0a, 0x0c, 0x0d, 0x20]);
+
+export function stripAsciiWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && ASCII_WHITESPACE.has(value.charCodeAt(start))) start++;
+  while (end > start && ASCII_WHITESPACE.has(value.charCodeAt(end - 1))) end--;
+  if (start === 0 && end === value.length) return value;
+  return value.slice(start, end);
+}
+
+// ASCII-only lowercasing: `toLowerCase` folds non-ASCII code points, so "MODULE" and "module"
+// must compare while a Turkish dotless i or a Kelvin sign must not.
+function asciiLower(value: string): string {
+  let hasUpper = false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x41 && code <= 0x5a) {
+      hasUpper = true;
+      break;
+    }
+  }
+  if (!hasUpper) return value;
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 0x20) : value[i];
+  }
+  return out;
+}
+
+export function isJavaScriptMimeEssence(value: string): boolean {
+  return JS_MIME_ESSENCES.has(asciiLower(stripAsciiWhitespace(value)));
+}
+
+export function scriptSupportsType(type: unknown): boolean {
+  if (typeof type === "symbol") throw new TypeError("Cannot convert a Symbol value to a string");
+  return SUPPORTED_SCRIPT_TYPES.has(String(type));
+}
+
+// HTML §4.12.1.1 "prepare the script element", plus the import maps type rules. A `type` with
+// surrounding whitespace is stripped and may run; `importmap` is matched before stripping, so
+// `type="importmap "` is ignored as an unknown type.
+export function classifyScriptElement(attrs: {
+  readonly type: string | null | undefined;
+  readonly language?: string | null;
+  readonly isSvg?: boolean;
+}): ScriptKind {
+  const rawType = attrs.type ?? null;
+  const rawLanguage = attrs.language ?? null;
+  if (rawType === "") return "classic";
+  if (rawType === null) {
+    if (attrs.isSvg === true || rawLanguage === null || rawLanguage === "") return "classic";
+    // The legacy language attribute is not trimmed: " javascript" is an unknown type.
+    return JS_MIME_ESSENCES.has("text/" + asciiLower(rawLanguage)) ? "classic" : "ignore";
+  }
+  if (asciiLower(rawType) === "importmap") return "importmap";
+  const stripped = stripAsciiWhitespace(rawType);
+  if (stripped === "") return "ignore";
+  const lower = asciiLower(stripped);
+  if (lower === "module") return "module";
+  if (JS_MIME_ESSENCES.has(lower)) return "classic";
+  return "ignore";
+}
+
+// HTML's "already started" flag lives on the element, so a re-insert is inert while a second
+// element for the same URL still runs. A clone copies the flag from its source element.
+export function isScriptAlreadyStarted(nodeId: number): boolean {
+  return nodeId >= 0 && startedScriptIds.has(nodeId);
+}
+
+export function markScriptAlreadyStarted(nodeId: number): void {
+  if (nodeId >= 0) startedScriptIds.add(nodeId);
+}
+
+export function copyScriptAlreadyStarted(sourceId: number, cloneId: number): void {
+  if (sourceId >= 0 && cloneId >= 0 && startedScriptIds.has(sourceId)) {
+    startedScriptIds.add(cloneId);
+  }
+}
+
+export function resetInsertedScriptTracking(): void {
+  startedScriptIds.clear();
+  insertedBytes = 0;
+  insertedCount = 0;
 }
 
 // A document.write'd script is parser-inserted, so it runs in write order,
@@ -209,6 +333,14 @@ export async function drainWrittenScripts(timeoutMs: number): Promise<boolean> {
 // descendant script fetch options do, but not its integrity; a preload can supply its own pin.
 const moduleFetchNonces = new Map<string, string | null>();
 let modulePreloadIntegrity = new Map<string, string | null>();
+// The document's runtime import maps, merged in registration order. moduleGateAttributes reads
+// its integrity table, so a `<script type="importmap">` hash applies to every module fetch.
+let activeImportMap: RuntimeImportMap = createEmptyImportMap();
+let activeImportMapCount = 0;
+// HTML §8.1.6.5: resolved (referrer, normalizedSpecifier) pairs stay immutable across later maps.
+const resolvedImportRecords: Array<{ readonly referrer: string; readonly specifier: string }> = [];
+const resolvedImportKeys = new Set<string>();
+const resolvedImportSpecifiers = new Set<string>();
 
 export function setModulePreloadPins(pins: readonly ModulePreloadPin[]): void {
   modulePreloadIntegrity = new Map(pins.map(({ url, integrity }) => [url, integrity]));
@@ -226,7 +358,11 @@ function moduleGateAttributes(
       : (moduleFetchNonces.get(referrer) ?? null);
   return {
     nonce,
-    integrity: entry?.integrity || modulePreloadIntegrity.get(url) || null,
+    integrity:
+      entry?.integrity ||
+      modulePreloadIntegrity.get(url) ||
+      activeImportMap.integrity.get(url) ||
+      null,
     parser: entry?.parser === true,
   };
 }
@@ -495,20 +631,47 @@ function runInsertedModuleScript(info: InsertedScriptInfo): void {
 
 export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const rawSrc = info.src;
-  if (info.type === "module") {
+  const kind = classifyScriptElement({
+    type: info.type,
+    language: info.language ?? null,
+    isSvg: info.isSvg,
+  });
+  // An unknown type returns before the element is marked: it never runs and never fetches.
+  if (kind === "ignore") return;
+  if (isScriptAlreadyStarted(info.id)) return;
+  if (kind === "importmap") {
+    markScriptAlreadyStarted(info.id);
+    if (rawSrc !== "") {
+      // HTML §4.12.1.1: an external import map is not allowed. The element fires error and its
+      // body is never run as a classic script.
+      nativeSetTimeout(() => {
+        try {
+          fireLifecycle(info.id, false);
+        } catch {}
+      }, 0);
+    }
+    return;
+  }
+  if (kind === "module") {
+    // A module script ignores nomodule, and the element's flag is set before the import starts.
+    markScriptAlreadyStarted(info.id);
     runInsertedModuleScript(info);
+    return;
+  }
+  if (info.noModule === true) {
+    // A classic script with nomodule never runs: no fetch, no load or error event.
+    markScriptAlreadyStarted(info.id);
     return;
   }
   const url = resolveUrl(rawSrc);
   if (!url) return;
-  if (info.id >= 0 && startedScriptIds.has(info.id)) return;
   if (insertedCount >= MAX_INSERTED_SCRIPTS) {
     console.warn(
       `[ks-inserted-script] budget: skipping ${url} (cap ${MAX_INSERTED_SCRIPTS} per navigate)`,
     );
     return;
   }
-  if (info.id >= 0) startedScriptIds.add(info.id);
+  markScriptAlreadyStarted(info.id);
   insertedCount++;
 
   const meta = {
@@ -582,9 +745,17 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
       });
 
       const cs = getInternalState();
+      // HTML §4.12.1.1 step 7: a shadow-tree script leaves currentScript null, and a nested insert
+      // restores the enclosing script's frame when it finishes instead of clearing it.
+      const prevSrc = cs.currentScriptSrc;
+      const prevDomIndex = cs.currentScriptDomIndex;
+      const prevBodyKey = cs.currentScriptBodyKey;
+      const prevRawSrc = cs.currentScriptRawSrc;
+      const prevNodeId = cs.currentScriptNodeId;
       if (info.written) writtenExecuting++;
       try {
-        if (!isInShadowTree(info.id)) cs.setCurrentScript?.(url, -1, "", rawSrc, info.id);
+        if (isInShadowTree(info.id)) cs.setCurrentScript?.(null);
+        else cs.setCurrentScript?.(url, -1, "", rawSrc, info.id);
         if (bakedModule) {
           await runBaked(bakedModule);
           sendUpstreamEvent({
@@ -603,7 +774,9 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
         outcome = "load";
       } finally {
         try {
-          if (cs.endClassicScript) await cs.endClassicScript();
+          if (prevSrc !== undefined) {
+            cs.setCurrentScript?.(prevSrc, prevDomIndex, prevBodyKey, prevRawSrc, prevNodeId);
+          } else if (cs.endClassicScript) await cs.endClassicScript();
           else cs.setCurrentScript?.(null);
         } catch {}
         if (info.written) writtenExecuting--;
@@ -631,4 +804,409 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
 
   if (info.written) queueWrittenScript(body, false);
   else void body();
+}
+
+// Runtime import maps. HTML §8.1.6.5: a `<script type="importmap">` registered after parsing
+// merges with the maps the bake already resolved. The first rule for a key persists, and a rule
+// that would cover a module already resolved is dropped.
+export interface RuntimeImportMap {
+  readonly imports: Map<string, string | null>;
+  readonly scopes: Map<string, Map<string, string | null>>;
+  readonly integrity: Map<string, string>;
+}
+
+export interface ImportMapParseResult {
+  readonly map: RuntimeImportMap;
+  readonly warnings: string[];
+}
+
+// One document's runtime import maps share this budget: pathological JSON cannot make resolution
+// super-linear in the document's lifetime.
+const MAX_IMPORT_MAP_ENTRIES = 10_000;
+// A prefix rule only applies to a bare specifier or one of these schemes, as in the bake's
+// resolver.
+const SPECIAL_SCHEMES = new Set(["ftp:", "file:", "http:", "https:", "ws:", "wss:"]);
+
+export function createEmptyImportMap(): RuntimeImportMap {
+  return { imports: new Map(), scopes: new Map(), integrity: new Map() };
+}
+
+interface ImportMapBudget {
+  entries: number;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function tryParseUrl(value: string, baseUrl?: string): URL | null {
+  try {
+    return baseUrl === undefined ? new URL(value) : new URL(value, baseUrl);
+  } catch {
+    return null;
+  }
+}
+
+function isUrlLike(value: string): boolean {
+  return value.startsWith("/") || value.startsWith("./") || value.startsWith("../");
+}
+
+// A URL-like value parses against the document base; anything else must parse as an absolute
+// URL. A bare specifier does not parse, so it stays verbatim and is never percent-normalized.
+function parseUrlLike(value: string, baseUrl: string): URL | null {
+  return isUrlLike(value) ? tryParseUrl(value, baseUrl) : tryParseUrl(value);
+}
+
+function normalizeUrlLike(value: string, baseUrl: string): string | null {
+  return parseUrlLike(value, baseUrl)?.href ?? null;
+}
+
+function byDescendingCodeUnits(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? 1 : -1;
+}
+
+// Most-specific prefix first, so the first matching key is the longest one.
+function sortKeysDescending<V>(map: Map<string, V>): Map<string, V> {
+  if (map.size < 2) return map;
+  const sorted = [...map.entries()].sort((a, b) => byDescendingCodeUnits(a[0], b[0]));
+  map.clear();
+  for (const [key, value] of sorted) map.set(key, value);
+  return map;
+}
+
+function parseSpecifierMap(
+  raw: unknown,
+  baseUrl: string,
+  budget: ImportMapBudget,
+  warnings: string[],
+): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  if (raw === undefined) return out;
+  if (!isPlainObject(raw)) throw new TypeError("Import map specifier map must be an object.");
+  const entries: Array<[string, string | null]> = [];
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    if (rawKey === "") {
+      warnings.push("An import map specifier key must not be empty.");
+      continue;
+    }
+    if (budget.entries >= MAX_IMPORT_MAP_ENTRIES) {
+      warnings.push("Import map entry limit reached; the remaining entries are ignored.");
+      break;
+    }
+    budget.entries++;
+    const key = normalizeUrlLike(rawKey, baseUrl) ?? rawKey;
+    let address: string | null = null;
+    if (typeof rawValue !== "string") {
+      warnings.push(`The import map value for "${rawKey}" is not a string.`);
+    } else {
+      address = normalizeUrlLike(rawValue, baseUrl);
+      if (address === null) warnings.push(`The import map address for "${rawKey}" is not a URL.`);
+    }
+    if (address !== null && key.endsWith("/") && !address.endsWith("/")) {
+      warnings.push(`The import map prefix "${rawKey}" must map to a URL ending in "/".`);
+      address = null;
+    }
+    entries.push([key, address]);
+  }
+  entries.sort((a, b) => byDescendingCodeUnits(a[0], b[0]));
+  for (const [key, address] of entries) {
+    // Two raw keys can normalize to one key; the first wins, as in HTML's normalize step.
+    if (!out.has(key)) out.set(key, address);
+  }
+  return out;
+}
+
+function parseScopes(
+  raw: unknown,
+  baseUrl: string,
+  budget: ImportMapBudget,
+  warnings: string[],
+): Map<string, Map<string, string | null>> {
+  const out = new Map<string, Map<string, string | null>>();
+  if (raw === undefined) return out;
+  if (!isPlainObject(raw)) throw new TypeError("Import map scopes must be an object.");
+  for (const [rawScope, rawMappings] of Object.entries(raw)) {
+    if (!isPlainObject(rawMappings)) {
+      throw new TypeError(`The import map scope "${rawScope}" must be an object.`);
+    }
+    const scope = tryParseUrl(rawScope, baseUrl)?.href ?? null;
+    if (scope === null) {
+      warnings.push(`The import map scope "${rawScope}" is not a URL.`);
+      continue;
+    }
+    out.set(scope, parseSpecifierMap(rawMappings, baseUrl, budget, warnings));
+  }
+  return sortKeysDescending(out);
+}
+
+function parseIntegrityMap(raw: unknown, baseUrl: string, warnings: string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  if (raw === undefined) return out;
+  if (!isPlainObject(raw)) throw new TypeError("Import map integrity must be an object.");
+  for (const [rawUrl, rawIntegrity] of Object.entries(raw)) {
+    const url = normalizeUrlLike(rawUrl, baseUrl);
+    if (url === null) {
+      warnings.push(`The import map integrity key "${rawUrl}" is not a URL.`);
+      continue;
+    }
+    if (typeof rawIntegrity !== "string") {
+      warnings.push(`The import map integrity value for "${rawUrl}" is not a string.`);
+      continue;
+    }
+    out.set(url, rawIntegrity);
+  }
+  return out;
+}
+
+export function parseImportMapJson(source: string, baseUrl: string): ImportMapParseResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch {
+    throw new TypeError("Import map JSON must be a JSON object.");
+  }
+  if (!isPlainObject(parsed)) throw new TypeError("Import map JSON must be a JSON object.");
+  const warnings: string[] = [];
+  for (const key of Object.keys(parsed)) {
+    if (key !== "imports" && key !== "scopes" && key !== "integrity") {
+      warnings.push(`The import map key "${key}" is not recognized.`);
+    }
+  }
+  const budget: ImportMapBudget = { entries: 0 };
+  const map: RuntimeImportMap = {
+    imports: parseSpecifierMap(parsed.imports, baseUrl, budget, warnings),
+    scopes: parseScopes(parsed.scopes, baseUrl, budget, warnings),
+    integrity: parseIntegrityMap(parsed.integrity, baseUrl, warnings),
+  };
+  return { map, warnings };
+}
+
+// A rule covers a specifier when it matches exactly or as a trailing-slash prefix.
+function claimedByResolvedRule(key: string, resolved: ReadonlySet<string> | undefined): boolean {
+  if (!resolved || resolved.size === 0) return false;
+  if (resolved.has(key)) return true;
+  if (!key.endsWith("/")) return false;
+  for (const specifier of resolved) {
+    if (specifier.startsWith(key)) return true;
+  }
+  return false;
+}
+
+function scopeMatchesReferrer(scope: string, referrer: string): boolean {
+  return scope === referrer || (scope.endsWith("/") && referrer.startsWith(scope));
+}
+
+function keyMatchesSpecifier(key: string, specifier: string): boolean {
+  return key === specifier || (key.endsWith("/") && specifier.startsWith(key));
+}
+
+function claimedByResolvedScopeRecord(
+  scope: string,
+  key: string,
+  records: readonly { readonly referrer: string; readonly specifier: string }[] | undefined,
+): boolean {
+  if (!records || records.length === 0) return false;
+  for (const record of records) {
+    if (
+      scopeMatchesReferrer(scope, record.referrer) &&
+      keyMatchesSpecifier(key, record.specifier)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function recordResolvedModuleSpecifier(specifier: string, referrerUrl: string): void {
+  const asUrl = parseUrlLike(specifier, referrerUrl);
+  const normalized = asUrl ? asUrl.href : specifier;
+  resolvedImportSpecifiers.add(normalized);
+  const pairKey = `${referrerUrl}\0${normalized}`;
+  if (resolvedImportKeys.has(pairKey) || resolvedImportRecords.length >= MAX_IMPORT_MAP_ENTRIES) {
+    return;
+  }
+  resolvedImportKeys.add(pairKey);
+  resolvedImportRecords.push({ referrer: referrerUrl, specifier: normalized });
+}
+
+export function mergeRuntimeImportMaps(
+  target: RuntimeImportMap,
+  incoming: RuntimeImportMap,
+  resolvedModuleSet?: ReadonlySet<string>,
+  resolvedRecords?: readonly { readonly referrer: string; readonly specifier: string }[],
+): void {
+  for (const [key, address] of incoming.imports) {
+    if (target.imports.has(key)) continue;
+    if (claimedByResolvedRule(key, resolvedModuleSet)) continue;
+    target.imports.set(key, address);
+  }
+  sortKeysDescending(target.imports);
+  for (const [scope, mappings] of incoming.scopes) {
+    let existing = target.scopes.get(scope);
+    if (!existing) {
+      existing = new Map();
+      target.scopes.set(scope, existing);
+    }
+    for (const [key, address] of mappings) {
+      if (existing.has(key)) continue;
+      if (claimedByResolvedRule(key, resolvedModuleSet)) continue;
+      if (claimedByResolvedScopeRecord(scope, key, resolvedRecords)) continue;
+      existing.set(key, address);
+    }
+    sortKeysDescending(existing);
+  }
+  sortKeysDescending(target.scopes);
+  for (const [url, integrity] of incoming.integrity) {
+    if (!target.integrity.has(url)) target.integrity.set(url, integrity);
+  }
+}
+
+function resolveInSpecifierMap(
+  normalized: string,
+  asUrl: URL | null,
+  mappings: ReadonlyMap<string, string | null>,
+): string | null | undefined {
+  // A key present with a null address blocks the specifier.
+  if (mappings.has(normalized)) return mappings.get(normalized) ?? null;
+  if (asUrl !== null && !SPECIAL_SCHEMES.has(asUrl.protocol)) return undefined;
+  for (const [key, address] of mappings) {
+    if (!key.endsWith("/") || !normalized.startsWith(key)) continue;
+    if (address === null) return null;
+    try {
+      const resolved = new URL(normalized.slice(key.length), address).href;
+      // A relative address must not backtrack past its mapped prefix: "safe/../secret.js" is
+      // blocked rather than resolved outside the prefix.
+      return resolved.startsWith(address) ? resolved : null;
+    } catch {
+      return null;
+    }
+  }
+  return undefined;
+}
+
+export function resolveRuntimeImportMapSpecifier(
+  specifier: string,
+  referrerUrl: string,
+  map: RuntimeImportMap,
+): string {
+  const asUrl = parseUrlLike(specifier, referrerUrl);
+  const normalized = asUrl ? asUrl.href : specifier;
+  for (const [scope, mappings] of map.scopes) {
+    if (scope !== referrerUrl && !(scope.endsWith("/") && referrerUrl.startsWith(scope))) continue;
+    const resolved = resolveInSpecifierMap(normalized, asUrl, mappings);
+    if (resolved === undefined) continue;
+    if (resolved === null) throw new TypeError("Import map blocked module specifier: " + specifier);
+    return resolved;
+  }
+  const mapped = resolveInSpecifierMap(normalized, asUrl, map.imports);
+  if (mapped !== undefined) {
+    if (mapped === null) throw new TypeError("Import map blocked module specifier: " + specifier);
+    return mapped;
+  }
+  if (asUrl !== null) return asUrl.href;
+  throw new TypeError("Bare module specifier requires an import map: " + specifier);
+}
+
+export function lookupImportMapIntegrity(url: string, map: RuntimeImportMap): string | null {
+  return map.integrity.get(url) ?? null;
+}
+
+function documentBaseUrl(): string {
+  return state.documentUrl || state.pageUrl || "about:blank";
+}
+
+export function registerRuntimeImportMap(source: string, baseUrl: string): ImportMapParseResult {
+  const result = parseImportMapJson(source, baseUrl);
+  mergeRuntimeImportMaps(
+    activeImportMap,
+    result.map,
+    resolvedImportSpecifiers,
+    resolvedImportRecords,
+  );
+  activeImportMapCount++;
+  return result;
+}
+
+// null means no runtime import map was registered, so the caller falls back to the bake-time map.
+export function resolveActiveRuntimeImportMap(
+  specifier: string,
+  referrerUrl: string,
+): string | null {
+  if (activeImportMapCount === 0) return null;
+  const asUrl = parseUrlLike(specifier, referrerUrl);
+  const normalized = asUrl ? asUrl.href : specifier;
+  for (const [scope, mappings] of activeImportMap.scopes) {
+    if (!scopeMatchesReferrer(scope, referrerUrl)) continue;
+    const resolved = resolveInSpecifierMap(normalized, asUrl, mappings);
+    if (resolved === undefined) continue;
+    if (resolved === null) throw new TypeError("Import map blocked module specifier: " + specifier);
+    return resolved;
+  }
+  const mapped = resolveInSpecifierMap(normalized, asUrl, activeImportMap.imports);
+  if (mapped !== undefined) {
+    if (mapped === null) throw new TypeError("Import map blocked module specifier: " + specifier);
+    return mapped;
+  }
+  return null;
+}
+
+export function getActiveImportMapIntegrity(url: string): string | null {
+  return lookupImportMapIntegrity(url, activeImportMap);
+}
+
+export function resetRuntimeImportMap(): void {
+  activeImportMap = createEmptyImportMap();
+  activeImportMapCount = 0;
+  resolvedImportRecords.length = 0;
+  resolvedImportKeys.clear();
+  resolvedImportSpecifiers.clear();
+}
+
+export interface InsertedImportMapInfo extends InsertedScriptInfo {
+  readonly source?: string;
+}
+
+// Registers an inline `<script type="importmap">` for the rest of the document, or fires error
+// for an external or unparseable one. The element is marked started either way, so changing its
+// type later cannot run it as a classic script.
+export function processInsertedImportMap(info: InsertedImportMapInfo): void {
+  const kind = classifyScriptElement({
+    type: info.type,
+    language: info.language ?? null,
+    isSvg: info.isSvg,
+  });
+  if (kind !== "importmap") return;
+  markScriptAlreadyStarted(info.id);
+  const fail = (reason: string): void => {
+    try {
+      console.warn("[ks-inserted-script] import map rejected: " + reason);
+    } catch {}
+    nativeSetTimeout(() => {
+      try {
+        fireLifecycle(info.id, false);
+      } catch {}
+    }, 0);
+  };
+  if (info.src !== "") {
+    fail("an import map cannot have a src attribute");
+    return;
+  }
+  let result: ImportMapParseResult;
+  try {
+    result = registerRuntimeImportMap(info.source ?? "", documentBaseUrl());
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+    return;
+  }
+  for (const warning of result.warnings) {
+    try {
+      console.warn("[ks-inserted-script] import map: " + warning);
+    } catch {}
+  }
+  nativeSetTimeout(() => {
+    try {
+      fireLifecycle(info.id, true);
+    } catch {}
+  }, 0);
 }

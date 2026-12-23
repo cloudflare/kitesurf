@@ -150,8 +150,8 @@ test("a form id with quotes and backslashes still associates external controls",
 
 // Negative control: controls without a form attribute keep the ancestor form as their owner,
 // including inside a detached tree, and the collection still feeds namedItem, length and
-// FormData. An image button stays in form.elements (form.length excludes it) because
-// submission and FormData find an image submitter through the collection.
+// FormData. Per HTML §4.10.3, <input type="image"> is excluded from both form.elements and
+// form.length.
 test("plain and detached form controls keep their owner and collection", async ({ page }) => {
   await setContent(
     page,
@@ -180,9 +180,9 @@ test("plain and detached form controls keep their owner and collection", async (
     };
   });
   expect(result).toEqual({
-    ids: ["n1", "n2", "n3"],
+    ids: ["n1", "n2"],
     length: 2,
-    elementsLength: 3,
+    elementsLength: 2,
     namedItem: true,
     formNamedItem: true,
     entries: ["a=1", "b=2"],

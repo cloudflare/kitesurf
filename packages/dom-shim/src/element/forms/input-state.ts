@@ -12,12 +12,30 @@ import { markRuntimeCreatedScript, copyScriptStartedFlag } from "../../mutations
 import { asciiLowercaseFast } from "../reflect.js";
 import { resolveFormOwner } from "./listed.js";
 import { isHtmlTag } from "../html-tag.js";
-import type { NodeBase } from "../../node-base.js";
+import { copyTemplateContent, isTemplateElement, type NodeBase } from "../../node-base.js";
 import type { Element } from "../element.js";
 import type { HTMLInputElement } from "./input.js";
 
+type ShadowCloneHook = (
+  source: NodeBase,
+  target: NodeBase,
+  cloneChild: (child: NodeBase) => NodeBase | null,
+) => boolean;
+
+let shadowCloneHook: ShadowCloneHook | null = null;
+
+export function setShadowCloneHook(hook: ShadowCloneHook): void {
+  shadowCloneHook = hook;
+}
+
 function runCloneStepsDeep(src: NodeBase | null, clone: NodeBase | null): void {
   if (!src || !clone) return;
+  // A settled <template> moved its children into templateContentFragment, so wasm deepCloneNode
+  // cloned an empty element; copy its content fragment into the clone's content per HTML §4.12.3.
+  if (isTemplateElement(src._id)) {
+    copyTemplateContent(src._id, clone._id, (child) => child.cloneNode(true), true);
+    return;
+  }
   const srcKids = src.childNodes;
   const cloneKids = clone.childNodes;
   if (!srcKids || !cloneKids) return;
@@ -33,6 +51,12 @@ function runCloneStepsDeep(src: NodeBase | null, clone: NodeBase | null): void {
 
 function runCloneSteps(src: NodeBase | null, clone: NodeBase | null): void {
   if (!src || !clone) return;
+  if (shadowCloneHook) {
+    shadowCloneHook(src, clone, (child) => {
+      const cloned = child.cloneNode(true);
+      return cloned instanceof Object && "_id" in cloned ? (cloned as NodeBase) : null;
+    });
+  }
   const tag = src.nodeName || src._info?.nodeName;
   if (tag === "SCRIPT") {
     try {

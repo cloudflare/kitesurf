@@ -40,7 +40,8 @@ export interface EventState {
   bubbles: boolean;
   cancelable: boolean;
   composed: boolean;
-  readonly timeStamp: number;
+  // Mutable so a cross-realm Event constructor can stamp its own realm's time origin.
+  timeStamp: number;
   target: Idl.EventTarget | null;
   currentTarget: Idl.EventTarget | null;
   relatedTarget: Idl.EventTarget | null;
@@ -90,6 +91,13 @@ export function setEventCurrentTarget(
   value: Idl.EventTarget | null | undefined,
 ): void {
   if (event) eventState(event).currentTarget = value ?? null;
+}
+
+// Stamps the event's own relevant global's high-resolution time, which a cross-realm Event
+// constructor reads from its realm's performance rather than the embedder's.
+export function setEventTimeStamp(event: object, timeStamp: number): void {
+  const state = maybeEventState(event);
+  if (state) state.timeStamp = timeStamp;
 }
 
 function domString(value: unknown, fallback: string): string {
@@ -201,6 +209,9 @@ export class KsEvent implements Idl.Event {
     s.initialized = true;
   }
   composedPath() {
+    // DOM §2.2: an event outside dispatch has no path, even mid-activation when the
+    // snapshot is still held for the finally block that clears it.
+    if (this.#state.currentTarget === null) return [];
     const full = this.#state.path ?? [];
     if (full.length === 0) return [];
     // The snapshot is fixed at dispatch start, so listeners that move nodes cannot change it.
@@ -1014,6 +1025,9 @@ export class KsTouchEvent
 }
 
 // Click-family events are PointerEvents by spec; PageScript emits the mouse compatibility stream.
+let pointerSubEventsOf!: (
+  event: object,
+) => { coalesced: readonly Idl.PointerEvent[]; predicted: readonly Idl.PointerEvent[] } | undefined;
 export class KsPointerEvent extends KsMouseEvent implements Idl.PointerEvent {
   readonly #pointerId: number;
   readonly #width: number;
@@ -1030,6 +1044,13 @@ export class KsPointerEvent extends KsMouseEvent implements Idl.PointerEvent {
   readonly #persistentDeviceId: number;
   readonly #coalesced: Idl.PointerEvent[];
   readonly #predicted: Idl.PointerEvent[];
+  static {
+    // A private-field brand, so the retargeting hook is O(1) for every other event type.
+    pointerSubEventsOf = (event) =>
+      #coalesced in event
+        ? { coalesced: event.#coalesced, predicted: event.#predicted }
+        : undefined;
+  }
   constructor(type: string, init?: (Idl.PointerEventInit & MouseEventShimInit) | null) {
     super(type, init);
     const i = init || {};
@@ -1094,6 +1115,20 @@ export class KsPointerEvent extends KsMouseEvent implements Idl.PointerEvent {
   getPredictedEvents() {
     return [...this.#predicted];
   }
+}
+
+function setSubEventTarget(subEvent: object, target: Idl.EventTarget | null): void {
+  const state = maybeEventState(subEvent);
+  if (state) state.target = target;
+}
+
+// DOM §2.9 retargets a PointerEvent's coalesced and predicted sub-events with their parent,
+// so a listener outside a closed shadow root cannot read the inner nodes through them.
+export function syncPointerSubEventTargets(event: object, target: Idl.EventTarget | null): void {
+  const subEvents = pointerSubEventsOf(event);
+  if (!subEvents) return;
+  for (const subEvent of subEvents.coalesced) setSubEventTarget(subEvent, target);
+  for (const subEvent of subEvents.predicted) setSubEventTarget(subEvent, target);
 }
 
 // finalizeInterface installs the DOM_DELTA_* constants from the IDL.

@@ -4,9 +4,8 @@
 
 // Implements text-control selection APIs and their range-change notifications.
 
-import type * as Idl from "../../idl/types.generated.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../../constants.js";
-import { documentImpl as document, dom } from "../../state.js";
+import { documentImpl as document, dom, registerDocumentResetHook } from "../../state.js";
 import { dispatchTrustedEvent } from "../../events/dispatch.js";
 import { selectionState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
@@ -48,6 +47,8 @@ function selectionStateOf(control: TextControl): SelectionState {
   const len = String(control.value).length;
   if (s.start > len) s.start = len;
   if (s.end > len) s.end = len;
+  // A shrink can invert the range; the selection is always start <= end.
+  if (s.start > s.end) s.start = s.end;
   return s;
 }
 
@@ -55,7 +56,7 @@ function ksToUint32(v: unknown): number {
   return Number(v) >>> 0;
 }
 
-const pendingSelectEvent = new Set();
+const pendingSelectEvent = new Set<number>();
 function ksSetSelectionRange(
   control: TextControl,
   start: number,
@@ -92,6 +93,11 @@ function ksSetSelectionRange(
 }
 
 const pendingSelectionchange = new Set<number>();
+// A navigation resets the document; notifications queued for the old page must not fire.
+registerDocumentResetHook(() => {
+  pendingSelectEvent.clear();
+  pendingSelectionchange.clear();
+});
 let suppressControlSelectionchange = 0;
 function ksFireControlSelectionchange(control: TextControl) {
   if (suppressControlSelectionchange > 0) return;
@@ -207,6 +213,13 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     end: number,
     direction?: string,
   ) {
+    if (arguments.length < 2) {
+      throw new TypeError(
+        "Failed to execute 'setSelectionRange': 2 arguments required, but only " +
+          arguments.length +
+          " present.",
+      );
+    }
     if (!supportsSelection(this)) {
       throw new DOMException(
         "setSelectionRange: not supported on this element",
@@ -227,13 +240,35 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     replacement: string,
     start?: number,
     end?: number,
-    selectMode?: Idl.SelectionMode,
+    selectMode?: string,
   ) {
+    // WebIDL overloads are (replacement) and (replacement, start, end[, selectMode]); two
+    // arguments match neither, so the arity check runs before any element state is inspected.
     if (arguments.length === 0) {
-      throw new TypeError("setRangeText: 1 argument required");
+      throw new TypeError(
+        "Failed to execute 'setRangeText': 1 argument required, but only 0 present.",
+      );
+    }
+    if (arguments.length === 2) {
+      throw new TypeError(
+        "Failed to execute 'setRangeText': Valid arities are: [1, 3, 4], but 2 arguments provided.",
+      );
     }
     if (!supportsSelection(this)) {
       throw new DOMException("setRangeText: not supported on this element", "InvalidStateError");
+    }
+    if (
+      selectMode !== undefined &&
+      selectMode !== "select" &&
+      selectMode !== "start" &&
+      selectMode !== "end" &&
+      selectMode !== "preserve"
+    ) {
+      throw new TypeError(
+        "Failed to execute 'setRangeText': The provided value '" +
+          selectMode +
+          "' is not a valid enum value of type SelectionMode.",
+      );
     }
     const value = this.value || "";
     const len = value.length;
@@ -253,7 +288,8 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
       a = Math.min(len, a);
       b = Math.min(len, b);
     }
-    const repl = replacement == null ? "" : String(replacement);
+    // WebIDL DOMString: null becomes "null" and undefined becomes "undefined".
+    const repl = String(replacement);
     const newValue = value.slice(0, a) + repl + value.slice(b);
     // Coalesce the value and range updates into one selectionchange after the final range is set.
     suppressControlSelectionchange++;
@@ -262,7 +298,7 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     } finally {
       suppressControlSelectionchange--;
     }
-    const mode = selectMode || "preserve";
+    const mode = selectMode ?? "preserve";
     let ns, ne;
     if (mode === "select") {
       ns = a;
@@ -279,7 +315,8 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     const finalChanged = ns !== oldStart || ne !== oldEnd;
     suppressControlSelectionchange++;
     try {
-      ksSetSelectionRange(this, ns, ne, s.direction);
+      // The final set has no direction argument, so the direction becomes "none".
+      ksSetSelectionRange(this, ns, ne, undefined);
     } finally {
       suppressControlSelectionchange--;
     }

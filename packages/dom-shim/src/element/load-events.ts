@@ -5,7 +5,8 @@
 // Converts image and stylesheet resource results into DOM load and error events.
 
 import { dom, pageUrl, elementFor, liveDocument } from "../state.js";
-import { linkLoadFired } from "../registries.js";
+import { linkLoadFired, templateOfContent } from "../registries.js";
+import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import { KsEvent } from "../events/event.js";
 import { installAttrEventHandler } from "./event-handlers.js";
 import type { Element } from "./element.js";
@@ -24,10 +25,75 @@ const pendingImageReloads = new Set<number>();
 
 // Advancing on every src/srcset write rejects queued results from older requests.
 const imageRequestGen = new Map<number, number>();
+export function currentImageRequestGen(id: number): number {
+  return imageRequestGen.get(id) || 0;
+}
 function bumpImageRequestGen(id: number) {
   const next = (imageRequestGen.get(id) || 0) + 1;
   imageRequestGen.set(id, next);
   return next;
+}
+
+// decode() promises still waiting on the current request. A new request settles
+// them with EncodingError instead of letting them see the new image's result.
+const pendingImageDecodes = new Map<number, Set<() => void>>();
+
+// Registers a decode rejector for the image's current request. The returned
+// function unregisters it and drops the key once nothing waits on it.
+export function registerPendingImageDecode(id: number, rejectFn: () => void): () => void {
+  let waiting = pendingImageDecodes.get(id);
+  if (!waiting) {
+    waiting = new Set();
+    pendingImageDecodes.set(id, waiting);
+  }
+  waiting.add(rejectFn);
+  return () => {
+    const current = pendingImageDecodes.get(id);
+    if (!current) return;
+    current.delete(rejectFn);
+    if (current.size === 0) pendingImageDecodes.delete(id);
+  };
+}
+
+// Rejects every decode waiting on the image's request. The key is cleared
+// before the rejectors run, so a settling promise cannot leave a stale entry.
+export function rejectPendingImageDecodes(id: number): void {
+  const waiting = pendingImageDecodes.get(id);
+  if (!waiting) return;
+  pendingImageDecodes.delete(id);
+  for (const reject of Array.from(waiting)) {
+    try {
+      reject();
+    } catch {}
+  }
+}
+
+// An image loads only in the active document. A DOMParser result, a
+// createHTMLDocument() document and a template's contents are all inert.
+// https://html.spec.whatwg.org/#update-the-image-data
+export function isActiveImageDocument(el: Element): boolean {
+  try {
+    if (el.ownerDocument !== liveDocument()) return false;
+    return !inTemplateContents(el);
+  } catch {
+    return true;
+  }
+}
+
+// Template contents live in their own inert document, which this shim models by
+// keeping them on the live handle; the fragment identifies them instead.
+const MAX_TEMPLATE_ANCESTOR_HOPS = 64;
+function inTemplateContents(el: Element): boolean {
+  let node: unknown = el.parentNode;
+  for (let hops = 0; hops < MAX_TEMPLATE_ANCESTOR_HOPS; hops++) {
+    if (typeof node !== "object" || node === null) return false;
+    if (Reflect.get(node, "nodeType") === DOCUMENT_FRAGMENT_NODE) {
+      const id = Reflect.get(node, "_id");
+      return typeof id === "number" && templateOfContent.has(id);
+    }
+    node = Reflect.get(node, "parentNode");
+  }
+  return false;
 }
 
 function queueImageTerminalEvent(id: number, gen: number, pumpDecodes = false) {
@@ -75,7 +141,12 @@ function srcsetHasNoFetchableCandidate(srcset: string, el: Element) {
 function invalidateImageLoadStateFor(el: HTMLImageElement): void {
   try {
     const id = el._id;
+    rejectPendingImageDecodes(id);
     imageLoadResults.delete(id);
+    if (!isActiveImageDocument(el)) {
+      pendingImageReloads.delete(id);
+      return;
+    }
     const gen = bumpImageRequestGen(id);
     let src: string | null = null;
     let srcset: string | null = null;
@@ -87,6 +158,20 @@ function invalidateImageLoadStateFor(el: HTMLImageElement): void {
     } catch {}
     if ((src === null || src === "") && (srcset === null || srcset === "")) {
       pendingImageReloads.delete(id);
+      return;
+    }
+    // A lazy image that is not connected defers its request until it is near
+    // the viewport, so it stays incomplete without scheduling an event.
+    let loadingAttr: string | null = null;
+    try {
+      loadingAttr = el.getAttribute("loading");
+    } catch {}
+    if (
+      typeof loadingAttr === "string" &&
+      loadingAttr.toLowerCase() === "lazy" &&
+      !el.isConnected
+    ) {
+      pendingImageReloads.add(id);
       return;
     }
     if (src !== null && src !== "" && (srcset === null || srcset === "")) {
@@ -165,6 +250,8 @@ export function notifyImageResults(
     const applied = ok && el ? imageNaturalSizeFor(el) !== null : ok;
     imageLoadResults.set(id, applied);
     if (!el) continue;
+    // An inert document's image never dispatches, even when a result arrives late.
+    if (!isActiveImageDocument(el)) continue;
     const type = applied ? "load" : "error";
     const attrName = applied ? "onload" : "onerror";
     try {
@@ -197,7 +284,13 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     try {
       rel = String(el.getAttribute("rel") || "");
     } catch {}
-    if (!rel.split(/\s+/).includes("stylesheet")) continue;
+    if (
+      !rel
+        .toLowerCase()
+        .split(/[\t\n\f\r ]+/)
+        .includes("stylesheet")
+    )
+      continue;
     let href = "";
     try {
       href = String(el.href || "");
@@ -220,6 +313,24 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     try {
       el.dispatchEvent(new KsEvent(type, { bubbles: false, cancelable: false }));
     } catch {}
+  }
+}
+
+// Called when an <img> is inserted into a tree: moving into an inert document aborts any
+// waiting decode(), and moving from an inert document into the active document starts the load
+// that the inert document deferred.
+export function onImageInserted(el: Element): void {
+  if (!isActiveImageDocument(el)) {
+    rejectPendingImageDecodes(el._id);
+    return;
+  }
+  if (
+    imageNaturalSizeFor(el) === null &&
+    !imageLoadResults.has(el._id) &&
+    !pendingImageReloads.has(el._id) &&
+    (el.hasAttribute("src") || el.hasAttribute("srcset"))
+  ) {
+    invalidateImageLoadStateFor(el as HTMLImageElement);
   }
 }
 

@@ -9,6 +9,11 @@ import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom } from "../state.js";
 import { canvas2dCache } from "../registries.js";
 import { makeCanvas2DContext } from "../canvas2d.js";
+import {
+  createImageBitmapRenderingContext,
+  hasTransferredControlToOffscreen,
+  transferControlToOffscreen,
+} from "../offscreen-canvas.js";
 import { defineReflectedUnsignedLong } from "./reflect.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 
@@ -61,10 +66,12 @@ function canvasPngBytes(canvas: HTMLCanvasElement): Uint8Array | null {
 // https://html.spec.whatwg.org/#concept-canvas-origin-clean
 function ensureCanvasOriginClean(canvas: HTMLCanvasElement): void {
   let clean = true;
-  try {
-    clean = !!dom.canvasIsOriginClean(canvas._id);
-  } catch {
-    clean = true;
+  if (typeof dom?.canvasIsOriginClean === "function") {
+    try {
+      clean = !!dom.canvasIsOriginClean(canvas._id);
+    } catch {
+      clean = false;
+    }
   }
   if (!clean) {
     throw new (ksGlobal.DOMException || Error)(
@@ -78,15 +85,33 @@ interface HTMLCanvasElement extends Pick<Idl.HTMLCanvasElement, "width" | "heigh
 
 // getContext() only knows "2d".
 class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
-  // The 2D context, cached on the element by its first getContext("2d").
+  // The 2D or bitmaprenderer context, cached on the element by its first getContext().
   declare __ks2dCtx?: ReturnType<typeof makeCanvas2DContext>;
+  declare __ksBitmapCtx?: ReturnType<typeof createImageBitmapRenderingContext>;
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLCanvasElement");
   }
-  getContext(contextType?: string, _attributes?: unknown): Idl.RenderingContext | null {
+  getContext(
+    contextType?: string,
+    attributes?: Idl.CanvasRenderingContext2DSettings,
+  ): Idl.RenderingContext | ReturnType<typeof createImageBitmapRenderingContext> | null {
+    if (hasTransferredControlToOffscreen(this)) {
+      throw new (ksGlobal.DOMException || Error)(
+        "Cannot get context from a canvas that has transferred its control to offscreen.",
+        "InvalidStateError",
+      );
+    }
     const kind = String(contextType ?? "").toLowerCase();
+    if (kind === "bitmaprenderer") {
+      if (this.__ks2dCtx) return null;
+      if (this.__ksBitmapCtx) return this.__ksBitmapCtx;
+      const ctx = createImageBitmapRenderingContext(this);
+      Object.defineProperty(this, "__ksBitmapCtx", { value: ctx, configurable: true });
+      return ctx;
+    }
     if (kind !== "2d") return null;
+    if (this.__ksBitmapCtx) return null;
     const id = this._id;
     const cached = canvas2dCache.get(id);
     const cachedWrapper = cached?.deref();
@@ -96,7 +121,7 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
         dom.clearCanvasPixels(id);
       } catch {}
     }
-    const ctx = makeCanvas2DContext(this);
+    const ctx = makeCanvas2DContext(this, attributes);
     Object.defineProperty(this, "__ks2dCtx", { value: ctx, configurable: true });
     const entry = canvasRef(this);
     canvas2dCache.set(id, entry);
@@ -104,6 +129,9 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
       canvasSurfaceReaper?.register(this, { id, entry });
     } catch {}
     return ctx;
+  }
+  transferControlToOffscreen(): ReturnType<typeof transferControlToOffscreen> {
+    return transferControlToOffscreen(this);
   }
   toDataURL(_type?: string, _quality?: unknown): string {
     flushCanvasCtx(this);
@@ -134,4 +162,4 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
 defineReflectedUnsignedLong(HTMLCanvasElement.prototype, "width", "width", 300);
 defineReflectedUnsignedLong(HTMLCanvasElement.prototype, "height", "height", 150);
 
-export { HTMLCanvasElement };
+export { HTMLCanvasElement, flushCanvasCtx, canvasPngBytes, ensureCanvasOriginClean };

@@ -5,6 +5,7 @@
 // CSSStyleDeclaration is a Proxy over a bare target: prototype members route
 // to the backend, while CSS property names route to the handler.
 import type * as Idl from "./idl/types.generated.js";
+import { toDOMString } from "./webidl-binding.js";
 
 export interface StyleDeclarationBackend {
   cssText(): string;
@@ -37,8 +38,10 @@ export class CSSStyleDeclarationCls implements Idl.CSSStyleDeclaration {
   get cssText() {
     return backendOf(this).cssText();
   }
+  // [LegacyNullToEmptyString]: null clears the block, while undefined reaches
+  // the parser as "undefined" and parses to no declarations.
   set cssText(text: string) {
-    backendOf(this).setCssText(text);
+    backendOf(this).setCssText(toDOMString(text, true));
   }
   get length() {
     return backendOf(this).length();

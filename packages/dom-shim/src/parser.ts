@@ -5,6 +5,10 @@
 // Builds parser-owned DOMParser documents and their limited wrapper and mutation surface.
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
+import {
+  markAdoptedIntoMutableDocument,
+  unmarkAdoptedIntoMutableDocument,
+} from "./focus-management.js";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
   parsedHandle,
@@ -21,13 +25,24 @@ import {
   ELEMENT_NODE,
   TEXT_NODE,
   COMMENT_NODE,
+  CDATA_SECTION_NODE,
+  PROCESSING_INSTRUCTION_NODE,
   DOCUMENT_NODE,
+  DOCTYPE_NODE,
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
   MATHML_NS,
   SVG_NS,
   notSupported,
 } from "./constants.js";
+import {
+  SUPPORTED_DOMPARSER_TYPES,
+  XML_MIME_TYPES as COMPAT_XML_MIME_TYPES,
+  parseXmlDocument,
+  type XmlDocumentNode,
+  type XmlElementNode,
+  type XmlNodeBase,
+} from "./dom-parsing-compat.js";
 import type * as Idl from "./idl/types.generated.js";
 import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
@@ -357,6 +372,9 @@ class ParsedElement {
   set id(v) {
     this.setAttribute("id", String(v));
   }
+  get rel(): string {
+    return this.getAttribute("rel") || "";
+  }
   get className(): string {
     return this.getAttribute("class") || "";
   }
@@ -586,6 +604,7 @@ class ParsedElement {
     try {
       handle.appendChildNode(this._id, candidate._id);
     } catch {}
+    markAdoptedIntoMutableDocument(candidate);
     try {
       candidate.parentNode = this;
     } catch {}
@@ -603,6 +622,7 @@ class ParsedElement {
     if (typeof childId !== "number") {
       throw notSupported("removeChild: invalid child");
     }
+    if (child && typeof child === "object") unmarkAdoptedIntoMutableDocument(child);
     try {
       requireParsedHandle(this).removeNode(childId);
     } catch {}
@@ -1380,18 +1400,104 @@ function makeParseErrorDocument(message: string, baseUrl: string): ParsedDocumen
   return new ParsedDocument(handle, baseUrl);
 }
 
-const XML_MIME_TYPES = new Set([
-  "text/xml",
-  "application/xml",
-  "application/xhtml+xml",
-  "image/svg+xml",
-]);
-
 const errorMessage = (err: unknown): string =>
   err && (err as Error).message ? (err as Error).message : String(err);
 
-function parseDocument(input: string, type: unknown): ParsedDocument {
-  const mime = (typeof type === "string" ? type : "text/html").toLowerCase().split(";")[0].trim();
+function materializeXmlChild(doc: Idl.XMLDocument, source: XmlNodeBase): Idl.Node | null {
+  switch (source.nodeType) {
+    case ELEMENT_NODE: {
+      const elSource = source as XmlElementNode;
+      const el =
+        elSource.namespaceURI !== null
+          ? doc.createElementNS(elSource.namespaceURI, elSource.tagName)
+          : doc.createElementNS(null, elSource.tagName);
+      for (let i = 0; i < elSource.attributes.length; i++) {
+        const attr = elSource.attributes[i];
+        if (!attr) continue;
+        try {
+          if (attr.namespaceURI !== null) {
+            el.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+          } else {
+            el.setAttributeNS(null, attr.name, attr.value);
+          }
+        } catch {
+          try {
+            el.setAttribute(attr.name, attr.value);
+          } catch {}
+        }
+      }
+      for (const child of elSource.childNodes) {
+        const mat = materializeXmlChild(doc, child);
+        if (mat) el.appendChild(mat);
+      }
+      return el;
+    }
+    case TEXT_NODE:
+      return doc.createTextNode(source.data ?? "");
+    case COMMENT_NODE:
+      return doc.createComment(source.data ?? "");
+    case CDATA_SECTION_NODE:
+      return doc.createCDATASection(source.data ?? "");
+    case PROCESSING_INSTRUCTION_NODE:
+      return doc.createProcessingInstruction(source.target ?? "", source.data ?? "");
+    case DOCTYPE_NODE:
+      try {
+        return doc.implementation.createDocumentType(
+          source.name ?? "",
+          source.publicId ?? "",
+          source.systemId ?? "",
+        );
+      } catch {
+        return null;
+      }
+    default:
+      return null;
+  }
+}
+
+function materializeXmlDocument(
+  parsed: XmlDocumentNode,
+  mime: string,
+  baseUrl: string,
+): Idl.XMLDocument | null {
+  let docImpl: DocumentImpl | null = null;
+  try {
+    docImpl = liveDocument();
+  } catch {
+    return null;
+  }
+  if (!docImpl || typeof docImpl.implementation?.createDocument !== "function") {
+    return null;
+  }
+  const docNs =
+    mime === "application/xhtml+xml" ? HTML_NS : mime === "image/svg+xml" ? SVG_NS : null;
+  const xmlDoc = docImpl.implementation.createDocument(docNs, "");
+  Object.defineProperty(xmlDoc, "_contentType", {
+    value: mime,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(xmlDoc, "_baseUrl", {
+    value: baseUrl,
+    writable: true,
+    configurable: true,
+  });
+  for (const child of parsed.childNodes) {
+    const mat = materializeXmlChild(xmlDoc, child);
+    if (mat) xmlDoc.appendChild(mat);
+  }
+  return xmlDoc;
+}
+
+function parseDocument(input: string, type: unknown): ParsedDocument | Idl.XMLDocument {
+  if (typeof type !== "string" || !SUPPORTED_DOMPARSER_TYPES.has(type)) {
+    throw new TypeError(
+      "Failed to execute 'parseFromString' on 'DOMParser': The provided value '" +
+        String(type) +
+        "' is not a valid enum value of type DOMParserSupportedType.",
+    );
+  }
+  const mime = type;
   const baseUrl = opts && typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl() : pageUrl;
   if (mime === "text/html") {
     let handle;
@@ -1416,43 +1522,42 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     doc._doctypeInfo = leadingDoctype(trimmed, true);
     return doc;
   }
-  if (XML_MIME_TYPES.has(mime)) {
-    // There is no XML parser, so XML, XHTML and SVG go through the
-    // forgiving HTML parser. The handle is tagged so its elements default
-    // to the null namespace. XML documents are always no-quirks.
-    try {
-      const handle = DomHandleCtor(input, baseUrl);
-      weakSetInsert(parsedHandleXml, handle);
-      const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
-      doc._doctypeInfo = leadingDoctype(
-        input
-          .replace(/^\uFEFF/, "")
-          .replace(/^\s*<\?xml[^>]*\?>/, "")
-          .trim(),
-        false,
-      );
-      return doc;
-    } catch (err) {
-      return makeParseErrorDocument(
-        "DOMParser: XML/SVG via HTML-parser fallback failed: " + errorMessage(err),
-        baseUrl,
-      );
-    }
+  if (COMPAT_XML_MIME_TYPES.has(mime)) {
+    const parsedXml = parseXmlDocument(input, mime, baseUrl);
+    const materialized = materializeXmlDocument(parsedXml, mime, baseUrl);
+    if (materialized) return materialized;
+    // Standalone unit-test fallback when buildDocument has not installed liveDocument.
+    const handle = DomHandleCtor(input, baseUrl);
+    weakSetInsert(parsedHandleXml, handle);
+    return new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
   }
   throw new TypeError(
     "Failed to execute 'parseFromString' on 'DOMParser': The provided value '" +
       mime +
-      "' is not a valid enum value of type SupportedType.",
+      "' is not a valid enum value of type DOMParserSupportedType.",
   );
 }
 
 class DOMParser implements Idl.DOMParser {
   /**
-   * Parses to a separate document; unsupported string MIME types throw `TypeError`.
-   * XML MIME types use the forgiving HTML parser, so malformed XML yields no parser error.
+   * Parses HTML via the wasm HTML5 parser and XML/XHTML/SVG via the strict XML parser.
+   * Unsupported MIME types throw `TypeError`.
    */
-  parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
-    const input = typeof str === "string" ? str : String(str ?? "");
+  parseFromString(str: Idl.TrustedHTML | string, type: "text/html"): ParsedDocument;
+  parseFromString(
+    str: Idl.TrustedHTML | string,
+    type: Idl.DOMParserSupportedType,
+  ): ParsedDocument | Idl.XMLDocument;
+  parseFromString(
+    str: Idl.TrustedHTML | string,
+    type: Idl.DOMParserSupportedType,
+  ): ParsedDocument | Idl.XMLDocument {
+    if (arguments.length < 2) {
+      throw new TypeError(
+        `Failed to execute 'parseFromString' on 'DOMParser': 2 arguments required, but only ${arguments.length} present.`,
+      );
+    }
+    const input = typeof str === "string" ? str : String(str);
     return ksSpan("dom.parseFromString", { html_bytes: input.length }, () =>
       parseDocument(input, type),
     );

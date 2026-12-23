@@ -41,12 +41,17 @@ test("forms-form-demo", async ({ page }) => {
     const f = el<HTMLFormElement>("f");
 
     const els = Array.from(f.elements);
-    add("elements has 11 (incl image, fieldset, external)", els.length >= 11, "got " + els.length);
+    add(
+      "elements has 11 (excl image, incl fieldset, external)",
+      els.length >= 11,
+      "got " + els.length,
+    );
     add("elements includes external (form=f)", els.includes(el("external")));
 
+    // HTML §4.10.3: <input type=image> is excluded from both form.elements and form.length.
     add(
-      "length excludes image input",
-      f.length === f.elements.length - 1,
+      "length matches elements (both exclude image input)",
+      f.length === f.elements.length,
       "len=" + f.length + " elements=" + f.elements.length,
     );
 
@@ -95,11 +100,10 @@ test("forms-form-demo", async ({ page }) => {
       e.preventDefault();
     });
     f.submit();
-    add("submit() fires submit event", submitFired === 1);
-    add("submit() submitter is null", lastSubmitter === "null");
+    add("submit() does not fire submit event", submitFired === 0);
 
     f.requestSubmit(el<HTMLButtonElement>("b1"));
-    add("requestSubmit fires", submitFired === 2);
+    add("requestSubmit fires", submitFired === 1);
     add("requestSubmit submitter wired", lastSubmitter === "b1");
 
     let threw = false;

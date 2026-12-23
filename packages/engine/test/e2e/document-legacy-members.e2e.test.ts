@@ -25,7 +25,7 @@ const html = `<script>
 test("the live document has the legacy Document members", async ({ page, cdpSession }) => {
   await setContent(page, html, { waitUntil: "domcontentloaded" });
   expect(await readJsonReport(cdpSession, "globalThis.__docReport")).toEqual({
-    designMode: "off",
+    designMode: "on",
     lastModified: true,
     fullscreen: [false, null, true],
     legacy: ["function", null, null, null],

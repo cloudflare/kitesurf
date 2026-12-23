@@ -29,6 +29,11 @@ import { Element, elementAttributes, renderedTextFragmentNodes } from "./element
 import "./aria.js";
 import "./svg.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
+import {
+  getElementContentEditable,
+  isElementContentEditable,
+  setElementContentEditable,
+} from "../editing/compat.js";
 
 // Install Element's remaining own mixins, finalize Element, and attach its IDL
 // handlers before HTMLElement and 74 HTML*Element subclasses extend it, avoiding
@@ -123,28 +128,13 @@ class HTMLElement extends Element implements Idl.HTMLElement {
     nonceSlots.set(this, String(value));
   }
   get contentEditable() {
-    const v = this.getAttribute("contenteditable");
-    if (v == null) return "inherit";
-    const lc = String(v).toLowerCase();
-    if (lc === "" || lc === "true") return "true";
-    if (lc === "false") return "false";
-    if (lc === "plaintext-only") return "plaintext-only";
-    if (lc === "inherit") return "inherit";
-    return "inherit";
+    return getElementContentEditable(this);
   }
   set contentEditable(v: string) {
-    this.setAttribute("contenteditable", String(v));
+    setElementContentEditable(this, v);
   }
-  // The nearest element that sets a state decides. Hotkey code checks
-  // this to tell typing from single-key shortcuts.
-  // designMode is always off.
   get isContentEditable() {
-    for (let el: Element | null = this; el; el = el.parentElement) {
-      const ce = Reflect.get(el, "contentEditable");
-      if (ce === "true" || ce === "plaintext-only") return true;
-      if (ce === "false") return false;
-    }
-    return false;
+    return isElementContentEditable(this);
   }
   get outerText(): string | undefined {
     return this.innerText;
@@ -373,11 +363,6 @@ HTMLElement.prototype.attachInternals = function () {
       return true;
     },
   };
-};
-HTMLElement.prototype.showPopover = function () {};
-HTMLElement.prototype.hidePopover = function () {};
-HTMLElement.prototype.togglePopover = function (_force) {
-  return false;
 };
 
 // The empty string takes the empty value default, the auto state.

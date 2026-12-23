@@ -16,6 +16,7 @@ import {
   installIntersectionObserver,
   recheckIntersectionObservers,
 } from "./intersection-observer.ts";
+import { installResizeObserver, recheckResizeObservers } from "./resize-observer.ts";
 import { ks_bridge_ever_minted, ks_run_page_jobs } from "./wasm-glue.js";
 import {
   drainSettleMicrotasks,
@@ -188,6 +189,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
       rafNextFrameAt = frameEndedAt < nextSelfFrame ? nextSelfFrame : frameEndedAt + RAF_FRAME_MS;
     }
   }
+  recheckResizeObservers("frame");
   recheckIntersectionObservers("frame");
   lastPumpMs = Date.now() - pumpStartedAt;
   scheduleRafBackstop();
@@ -802,6 +804,7 @@ export function installPageTaskGlobals(
   const clearTimer: NonNullable<typeof engineClearTimeout> = ksGlobal.clearTimeout.bind(globalThis);
   engineSetTimeout = setTimer;
   engineClearTimeout = clearTimer;
+  installResizeObserver(windowShim, setTimer, clearTimer, defineEnumerableProto);
   installIntersectionObserver(windowShim, setTimer, clearTimer, defineEnumerableProto);
   setModelContextTaskScheduler(setTimer);
   setWrapperSweepScheduler(setTimer);

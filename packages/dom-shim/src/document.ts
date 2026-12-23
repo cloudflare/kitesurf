@@ -37,7 +37,12 @@ import {
   opts,
   customElementIsValue,
 } from "./state.js";
-import { applyDeclarativeShadowRoots } from "./element/shadow.js";
+import { applyDeclarativeShadowRoots, resolveCurrentScriptForDocument } from "./element/shadow.js";
+import { coerceWriteMarkup } from "./dom-parsing-compat.js";
+import { documentHasFocus } from "./focus-management.js";
+import { handleDocumentOpenForSelection } from "./selection-compat.js";
+import { getSelection as selectionSingleton } from "./range.js";
+import { wrapCDATASection, wrapProcessingInstruction } from "./xml-dom-nodes.js";
 import {
   elemNs,
   xmlOwned,
@@ -73,6 +78,11 @@ import {
   notSupported,
 } from "./constants.js";
 import { createEditingEngine, type EditingEngine } from "./editing/implementation.js";
+import {
+  createCompatEditingEngine,
+  getDocumentDesignMode,
+  setDocumentDesignMode,
+} from "./editing/compat.js";
 import type { ParsedDocument } from "./parser.js";
 import type { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -142,6 +152,8 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  copyTemplateContent,
+  isTemplateElement,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
@@ -205,14 +217,17 @@ const NODE_CONSTANTS = {
 };
 
 function editingEngine(doc: DocumentImpl): EditingEngine {
-  doc.__editing ??= createEditingEngine(
-    doc,
-    getSelection,
-    // The untyped WPT engine also passes a parentNode that may not be an
-    // element; the shim's getComputedStyle answers an empty style for it.
-    (element) => liveWindow().getComputedStyle(element as Idl.Element),
-    NODE_CONSTANTS,
-  );
+  if (!doc.__editing) {
+    const base = createEditingEngine(
+      doc,
+      getSelection,
+      // The untyped WPT engine also passes a parentNode that may not be an
+      // element; the shim's getComputedStyle answers an empty style for it.
+      (element) => liveWindow().getComputedStyle(element as Idl.Element),
+      NODE_CONSTANTS,
+    );
+    doc.__editing = createCompatEditingEngine(doc, getSelection, base);
+  }
   return doc.__editing;
 }
 
@@ -722,7 +737,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       try {
         copyImportedAttributes(el, clone);
       } catch {}
-      if (deep && node.childNodes) {
+      if (deep && isTemplateElement(el._id)) {
+        copyTemplateContent(el._id, clone._id, (child) => this.importNode(child, true));
+      } else if (deep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
           const childClone = this.importNode(child, true);
@@ -1216,6 +1233,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // Element.textContent skips stamped PI ids. The id stays live because
     // setting textContent detaches nodes without dropping them.
     if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
+    wrapProcessingInstruction(t, String(target ?? ""));
     // The stamps above make the text node a processing instruction.
     return t as TextNode & Idl.ProcessingInstruction;
   }
@@ -1241,6 +1259,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       value: "#cdata-section",
       enumerable: false,
     });
+    wrapCDATASection(t);
     return t as Idl.CDATASection;
   }
   // The wasm node is a <div>; fragmentIds makes nodeFor wrap it as a
@@ -1315,8 +1334,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // parent (or body). It must not throw: a throw stops the rest of the
   // classic-script bucket.
   write(...args: Array<Idl.TrustedHTML | string>) {
+    const markup = coerceWriteMarkup(args, false);
     try {
-      const markup = args.join("");
       if (!markup) return;
       if (this._awaitingDoctype) this._applyWrittenDoctype(markup);
       const target = this._resolveWriteInsertionPoint();
@@ -1358,7 +1377,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     } catch {}
   }
   writeln(...args: Array<Idl.TrustedHTML | string>) {
-    this.write(args.join("") + "\n");
+    this.write(coerceWriteMarkup(args, true));
   }
   open() {
     this._reopened = true;
@@ -1381,6 +1400,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     this._doctypeMarker = null;
     this._writeAnchors.clear();
+    try {
+      handleDocumentOpenForSelection(selectionSingleton(), this);
+    } catch {}
     return this;
   }
   close() {
@@ -1398,7 +1420,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   _writeAnchors = new Map<number, NodeBase | null>();
 
   hasFocus() {
-    return true;
+    return documentHasFocus(this);
   }
 
   get fonts(): DocumentFontSet {
@@ -1578,7 +1600,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (typeof src !== "string") return null;
     if (typeof st.currentScriptNodeId === "number" && st.currentScriptNodeId >= 0) {
       const exact = elementFor(st.currentScriptNodeId);
-      if (exact) return exact;
+      if (exact) return resolveCurrentScriptForDocument(exact);
     }
     const bodyKey = st.currentScriptBodyKey;
     if (
@@ -1848,6 +1870,7 @@ class DetachedDocument implements Idl.Document {
   declare _cnList: NodeListCls<NodeBase> | undefined;
   declare _baseUrl: string;
   declare _contentType: string;
+  declare _characterSet?: string;
   declare _isHtml: boolean;
   declare _implementation: DOMImplementationCls | undefined;
   // The namespace createDocument() was given; null for createHTMLDocument
@@ -1871,13 +1894,13 @@ class DetachedDocument implements Idl.Document {
     return documentBaseURI(this._baseUrl || "about:blank");
   }
   get characterSet() {
-    return "UTF-8";
+    return this._characterSet || "UTF-8";
   }
   get charset() {
-    return "UTF-8";
+    return this._characterSet || "UTF-8";
   }
   get inputEncoding() {
-    return "UTF-8";
+    return this._characterSet || "UTF-8";
   }
   // A document is a tree root: no parent and no siblings.
   get nextSibling() {
@@ -1948,6 +1971,7 @@ class DetachedDocument implements Idl.Document {
     });
   }
   get contentType() {
+    if (this._contentType) return this._contentType;
     if (this._isHtml) return "text/html";
     const ns = this._createElementNs;
     if (ns === HTML_NS) return "application/xhtml+xml";
@@ -2624,6 +2648,7 @@ class DetachedDocument implements Idl.Document {
       value: "#cdata-section",
       enumerable: false,
     });
+    wrapCDATASection(t);
     nodeOwnerDoc.set(t, this);
     return t;
   }
@@ -2641,6 +2666,7 @@ class DetachedDocument implements Idl.Document {
     });
     // Mark id as a PI so Element.textContent skips its data.
     if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
+    wrapProcessingInstruction(t, String(target ?? ""));
     nodeOwnerDoc.set(t, this);
     // The stamps above make the text node a processing instruction.
     return t as TextNode & Idl.ProcessingInstruction;
@@ -2969,11 +2995,12 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   set bgColor(v: string) {
     setBodyColor(this.body, "bgcolor", v);
   },
-  // Editing a whole document is not supported, so designMode stays "off".
   get designMode() {
-    return "off";
+    return getDocumentDesignMode(this);
   },
-  set designMode(_v: string) {},
+  set designMode(v: string) {
+    setDocumentDesignMode(this, v);
+  },
   // The URL's host. github's Turbo cookie helpers throw when this is null.
   // The setter is a deprecated no-op.
   get domain() {

@@ -10,6 +10,7 @@ import { installIdlHandlersOn } from "./event-handlers.js";
 import {
   runCloneSteps,
   runCloneStepsDeep,
+  setShadowCloneHook,
   inputStateOf,
   inputTypeOf,
   inputValueMode,
@@ -34,9 +35,31 @@ import {
 } from "./forms/validity.js";
 import { isLabelable, labelsForControl } from "./forms/labelable.js";
 import "./forms/submission.js";
-import { notifyImageResults, notifyStylesheetResults } from "./load-events.js";
-import { Element, parseFragmentInContext } from "./element.js";
+import { setFormDataEventConstructor } from "./forms/submission.js";
+import { notifyImageResults, notifyStylesheetResults, onImageInserted } from "./load-events.js";
+import {
+  Element,
+  parseFragmentInContext,
+  registerElementClickHook,
+  setFocusContextHooks,
+} from "./element.js";
 import "./dialog.js";
+import { computeAccessibleName, computeAccessibleRole, computeImplicitRole } from "./aria.js";
+import {
+  getTopModalDialog,
+  onDialogLightDismissClick,
+  onNodeDisconnectedForDialog,
+  pruneDisconnectedDialogs,
+  setToggleEventConstructor,
+} from "./dialog.js";
+import {
+  invokePopoverTarget,
+  onNodeDisconnectedForPopover,
+  popoverLightDismissOnClick,
+  pruneDisconnectedPopovers,
+} from "./popover.js";
+import { activateSummaryIfNeeded, onDetailsInserted } from "./details.js";
+import { markSelectPresent, onSelectTreeMutation } from "./forms/select-options.js";
 import { HTMLElement, defineHTMLClass, InternalElementCtorToken } from "./html-element.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLTextAreaElement } from "./forms/textarea.js";
@@ -94,7 +117,39 @@ import {
   HTMLUnknownElement,
 } from "./html-classes.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
-import { HTMLMediaElement, HTMLAudioElement, HTMLVideoElement } from "./media.js";
+import { SVGElement, SVG_ELEMENT_INTERFACES, resolveSvgElementClass } from "./svg.js";
+import { installSvgGeometryMethods } from "./svg-geometry.js";
+import {
+  SVGAngle,
+  SVGAnimatedAngle,
+  SVGAnimatedBoolean,
+  SVGAnimatedEnumeration,
+  SVGAnimatedInteger,
+  SVGAnimatedLength,
+  SVGAnimatedLengthList,
+  SVGAnimatedNumber,
+  SVGAnimatedNumberList,
+  SVGAnimatedPreserveAspectRatio,
+  SVGAnimatedRect,
+  SVGAnimatedString,
+  SVGAnimatedTransformList,
+  SVGLength,
+  SVGLengthList,
+  SVGNumber,
+  SVGNumberList,
+  SVGPointList,
+  SVGPreserveAspectRatio,
+  SVGStringList,
+  SVGTransform,
+  SVGTransformList,
+  SVGUnitTypes,
+} from "./svg-types.js";
+import {
+  HTMLMediaElement,
+  HTMLAudioElement,
+  HTMLVideoElement,
+  MEDIA_IDL_INTERFACES,
+} from "./media.js";
 import { HTMLImageElement } from "./image.js";
 import {
   HTMLTableElement,
@@ -102,15 +157,61 @@ import {
   HTMLTableRowElement,
   HTMLTableCellElement,
 } from "./table.js";
-import { HTMLCanvasElement } from "./canvas.js";
+import {
+  HTMLCanvasElement,
+  flushCanvasCtx,
+  canvasPngBytes,
+  ensureCanvasOriginClean,
+} from "./canvas.js";
 import {
   applyDeclarativeShadowRoots,
+  cloneClonableShadowRoot,
   getHTMLOf,
   HTMLSlotElement,
-  setHTMLUnsafeOn,
+  installShadowRootIdlGaps,
+  installTemplateIdlGaps,
+  manualAssignedSlotFor,
+  resolveCurrentScriptForDocument,
+  resolvedAssignedSlotFor,
+  retargetHitTestElement,
+  retargetHitTestElements,
 } from "./shadow.js";
+import {
+  HTMLSelectedContentElement,
+  installHtmlElementIdlGaps,
+  wrapHtmlElementConstructor,
+} from "./html-idl-gaps.js";
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
+import { declaredElementNamespace } from "./html-tag.js";
+
+// The SVG animated and value interfaces page-script publishes as globals. SVGRect, SVGPoint
+// and SVGMatrix are aliases of the DOM types, not these value classes.
+export const SVG_TYPES = {
+  SVGNumber,
+  SVGLength,
+  SVGAngle,
+  SVGTransform,
+  SVGTransformList,
+  SVGLengthList,
+  SVGNumberList,
+  SVGPointList,
+  SVGStringList,
+  SVGPreserveAspectRatio,
+  SVGUnitTypes,
+  SVGAnimatedBoolean,
+  SVGAnimatedEnumeration,
+  SVGAnimatedInteger,
+  SVGAnimatedNumber,
+  SVGAnimatedString,
+  SVGAnimatedLength,
+  SVGAnimatedAngle,
+  SVGAnimatedRect,
+  SVGAnimatedPreserveAspectRatio,
+  SVGAnimatedLengthList,
+  SVGAnimatedNumberList,
+  SVGAnimatedTransformList,
+} as const;
 
 export const HTML_ELEMENT_INTERFACES = {
   HTMLInputElement,
@@ -182,6 +283,7 @@ export const HTML_ELEMENT_INTERFACES = {
   HTMLFrameElement,
   HTMLFrameSetElement,
   HTMLMarqueeElement,
+  HTMLSelectedContentElement,
   HTMLUnknownElement,
 } as const;
 
@@ -215,7 +317,37 @@ export {
   HTMLObjectElement,
   HTMLDetailsElement,
   HTMLDialogElement,
+  HTMLTemplateElement,
+  HTMLSlotElement,
+  HTMLDataListElement,
+  HTMLMapElement,
+  HTMLEmbedElement,
+  HTMLIFrameElement,
+  HTMLFrameElement,
+  HTMLMarqueeElement,
+  HTMLSelectedContentElement,
+  MEDIA_IDL_INTERFACES,
+  installShadowRootIdlGaps,
+  installTemplateIdlGaps,
+  manualAssignedSlotFor,
+  resolvedAssignedSlotFor,
+  resolveCurrentScriptForDocument,
+  retargetHitTestElement,
+  retargetHitTestElements,
+  cloneClonableShadowRoot,
+  installSvgGeometryMethods,
+  getTopModalDialog,
+  setFocusContextHooks,
+  computeAccessibleName,
+  computeAccessibleRole,
+  computeImplicitRole,
+  installHtmlElementIdlGaps,
+  wrapHtmlElementConstructor,
   resolveElementClass,
+  declaredElementNamespace,
+  resolveSvgElementClass,
+  SVGElement,
+  SVG_ELEMENT_INTERFACES,
   defineHTMLClass,
   runCloneSteps,
   runCloneStepsDeep,
@@ -248,8 +380,27 @@ export {
   DOMRectList,
   notifyImageResults,
   notifyStylesheetResults,
+  onImageInserted,
   applyDeclarativeShadowRoots,
   getHTMLOf,
-  setHTMLUnsafeOn,
   parseFragmentInContext,
+  setToggleEventConstructor,
+  setFormDataEventConstructor,
+  markSelectPresent,
+  onSelectTreeMutation,
+  onDetailsInserted,
+  onNodeDisconnectedForPopover,
+  onNodeDisconnectedForDialog,
+  pruneDisconnectedPopovers,
+  pruneDisconnectedDialogs,
+  flushCanvasCtx,
+  canvasPngBytes,
+  ensureCanvasOriginClean,
+  registerElementClickHook,
 };
+
+setShadowCloneHook(cloneClonableShadowRoot);
+registerElementClickHook(activateSummaryIfNeeded);
+registerElementClickHook(invokePopoverTarget);
+registerElementClickHook(popoverLightDismissOnClick);
+registerElementClickHook(onDialogLightDismissClick);

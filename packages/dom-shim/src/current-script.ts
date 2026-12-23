@@ -50,15 +50,115 @@ export function getOrMakeSyntheticScript(src: string, rawSrc?: string): Record<s
   return el;
 }
 
+// One frame per script that is executing, so a nested insert or document.write restores the
+// enclosing script's currentScript when it finishes. https://html.spec.whatwg.org/#concept-script
+export interface CurrentScriptFrame {
+  readonly src: string;
+  readonly domIndex: number | undefined;
+  readonly bodyKey: string | undefined;
+  readonly rawSrc: string | undefined;
+  readonly nodeId: number | undefined;
+  readonly inShadowTree: boolean;
+  readonly isModule: boolean;
+}
+
+export interface CurrentScriptFrameInput {
+  readonly src: string;
+  readonly domIndex?: number;
+  readonly bodyKey?: string;
+  readonly rawSrc?: string;
+  readonly nodeId?: number;
+  readonly inShadowTree?: boolean;
+  readonly isModule?: boolean;
+}
+
+const currentScriptStack: CurrentScriptFrame[] = [];
+
+// HTML §4.12.1.1 step 7: currentScript is null while a module script runs, and while a classic
+// script whose root is a shadow root runs.
+export function isCurrentScriptSuppressed(
+  frame: Pick<CurrentScriptFrame, "inShadowTree" | "isModule">,
+): boolean {
+  return frame.inShadowTree || frame.isModule;
+}
+
+// document.ts reads these five fields directly, so every stack change keeps them in step.
+function syncInternalStateFromTop(): void {
+  const cs = getInternalState();
+  const top = currentScriptStack[currentScriptStack.length - 1];
+  if (!top || isCurrentScriptSuppressed(top)) {
+    cs.currentScriptSrc = undefined;
+    cs.currentScriptDomIndex = undefined;
+    cs.currentScriptBodyKey = undefined;
+    cs.currentScriptRawSrc = undefined;
+    cs.currentScriptNodeId = undefined;
+    return;
+  }
+  cs.currentScriptSrc = top.src;
+  cs.currentScriptDomIndex = top.domIndex;
+  cs.currentScriptBodyKey = top.bodyKey;
+  cs.currentScriptRawSrc = top.rawSrc;
+  cs.currentScriptNodeId = top.nodeId;
+}
+
+export function pushCurrentScript(input: CurrentScriptFrameInput): CurrentScriptFrame {
+  const frame: CurrentScriptFrame = {
+    src: input.src,
+    domIndex:
+      typeof input.domIndex === "number" && input.domIndex >= 0 ? input.domIndex : undefined,
+    bodyKey:
+      typeof input.bodyKey === "string" && input.bodyKey.length > 0 ? input.bodyKey : undefined,
+    rawSrc: typeof input.rawSrc === "string" && input.rawSrc.length > 0 ? input.rawSrc : undefined,
+    nodeId: typeof input.nodeId === "number" && input.nodeId >= 0 ? input.nodeId : undefined,
+    inShadowTree: input.inShadowTree === true,
+    isModule: input.isModule === true,
+  };
+  currentScriptStack.push(frame);
+  syncInternalStateFromTop();
+  return frame;
+}
+
+export function popCurrentScript(): CurrentScriptFrame | undefined {
+  const frame = currentScriptStack.pop();
+  syncInternalStateFromTop();
+  return frame;
+}
+
+export function peekCurrentScript(): CurrentScriptFrame | null {
+  const top = currentScriptStack[currentScriptStack.length - 1];
+  if (!top || isCurrentScriptSuppressed(top)) return null;
+  return top;
+}
+
+export function currentScriptStackDepth(): number {
+  return currentScriptStack.length;
+}
+
+export function resetCurrentScriptStack(): void {
+  currentScriptStack.length = 0;
+  syncInternalStateFromTop();
+}
+
+export function withCurrentScript<T>(input: CurrentScriptFrameInput, run: () => T): T {
+  pushCurrentScript(input);
+  try {
+    return run();
+  } finally {
+    popCurrentScript();
+  }
+}
+
+// Legacy contract: PageScript's bundled classic runner writes the five fields directly through
+// this hook, so it must keep working without going through the stack.
 export function installCurrentScriptHook(): void {
   const cs = getInternalState();
   if (typeof cs.setCurrentScript === "function") return;
   cs.setCurrentScript = (
-    src: unknown,
-    domIndex?: unknown,
-    bodyKey?: unknown,
-    rawSrc?: unknown,
-    nodeId?: unknown,
+    src: string | null | undefined,
+    domIndex?: number,
+    bodyKey?: string,
+    rawSrc?: string,
+    nodeId?: number,
   ) => {
     if (src === null || src === undefined) {
       cs.currentScriptSrc = undefined;

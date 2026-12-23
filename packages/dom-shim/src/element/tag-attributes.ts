@@ -148,6 +148,11 @@ Object.defineProperty(HTMLScriptElement, "supports", {
   writable: true,
   enumerable: true,
   value: function supports(type: unknown) {
+    if (arguments.length < 1) {
+      throw new TypeError(
+        "Failed to execute 'supports' on 'HTMLScriptElement': 1 argument required, but only 0 present.",
+      );
+    }
     const t = String(type);
     return t === "classic" || t === "module" || t === "importmap";
   },

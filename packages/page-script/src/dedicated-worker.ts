@@ -83,6 +83,7 @@ function domException(message: string, name: string): Error {
 // Capture these before page code can replace URL or its prototype accessors: a worker's creator
 // origin and every redirect hop must be compared with an origin the page cannot forge.
 const NativeURL = URL;
+const nativeStructuredClone = structuredClone;
 const nativeApply = Reflect.apply;
 const nativeOriginGetter = Object.getOwnPropertyDescriptor(NativeURL.prototype, "origin")?.get;
 
@@ -148,6 +149,75 @@ function cloneForWorker(message: unknown, transferOrOptions: unknown): unknown {
       "Failed to execute 'postMessage' on 'Worker': SharedArrayBuffer transfer requires self.crossOriginIsolated.",
       "DataCloneError",
     );
+  }
+  // Workerd RPC strips WeakMap-backed getters when crossing isolates; materialize ImageData into
+  // plain data fields only when the payload actually contains an ImageData instance.
+  const ImageDataCtor = ksGlobal.ImageData;
+  if (typeof ImageDataCtor === "function") {
+    const hasImageData = (value: unknown, seen: WeakSet<object>): boolean => {
+      if (value === null || typeof value !== "object") return false;
+      if (value instanceof (ImageDataCtor as any)) return true;
+      if (seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+          if (hasImageData(value[i], seen)) return true;
+        }
+        return false;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return false;
+      for (const k of Object.keys(value as Record<string, unknown>)) {
+        if (hasImageData((value as Record<string, unknown>)[k], seen)) return true;
+      }
+      return false;
+    };
+    const plainifyImageData = (value: unknown, memo: WeakMap<object, unknown>): unknown => {
+      if (value === null || typeof value !== "object") return value;
+      if (memo.has(value)) return memo.get(value);
+      if (value instanceof (ImageDataCtor as any)) {
+        const img = value as {
+          data: Uint8ClampedArray;
+          width: number;
+          height: number;
+          colorSpace?: string;
+          pixelFormat?: string;
+        };
+        const plain = {
+          data: img.data,
+          width: img.width,
+          height: img.height,
+          colorSpace: img.colorSpace ?? "srgb",
+          pixelFormat: img.pixelFormat ?? "rgba-unorm8",
+        };
+        memo.set(value, plain);
+        return plain;
+      }
+      if (Array.isArray(value)) {
+        const out: unknown[] = new Array(value.length);
+        memo.set(value, out);
+        for (let i = 0; i < value.length; i++) out[i] = plainifyImageData(value[i], memo);
+        return out;
+      }
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return value;
+      const out: Record<string, unknown> = {};
+      memo.set(value, out);
+      for (const k of Object.keys(value as Record<string, unknown>)) {
+        out[k] = plainifyImageData((value as Record<string, unknown>)[k], memo);
+      }
+      return out;
+    };
+    const prepared = hasImageData(data, new WeakSet())
+      ? plainifyImageData(data, new WeakMap())
+      : data;
+    if (prepared !== null && (typeof prepared === "object" || typeof prepared === "function")) {
+      return nativeStructuredClone(prepared);
+    }
+    return prepared;
+  }
+  if (data !== null && (typeof data === "object" || typeof data === "function")) {
+    return nativeStructuredClone(data);
   }
   return data;
 }

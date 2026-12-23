@@ -10,13 +10,15 @@ import {
   HTMLOptionsCollectionCls,
   OPTIONS_OWNER_SYM,
   elementDocument,
-  ksGlobal,
+  isElementNode,
 } from "../../state.js";
+import { ELEMENT_NODE, HTML_NS, SVG_NS, TEXT_NODE } from "../../constants.js";
 import { optionSelected, optionsCache } from "../../registries.js";
 import { NodeBase } from "../../node-base.js";
 import { defineReflectedUnsignedLong } from "../reflect.js";
 import { resolveFormOwner } from "./listed.js";
 import {
+  MAX_DESCENDANT_NODES,
   selectOptions,
   resyncSelectLabel,
   selectedOptionsOf,
@@ -24,16 +26,26 @@ import {
   ownerSelectOf,
   cachedSingleSelectChoice,
   explicitlySelected,
+  isOptionEffectivelyDisabled,
+  markSelectPresent,
+  resetSelectSelectedness,
+  setOptionSelectedness,
+  deselectOtherOptions,
 } from "./select-options.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
 import { attributeChangeSteps } from "../element.js";
 import { HTMLElement } from "../html-element.js";
+import type { HtmlCollectionCls } from "../../collections.js";
 import type { HTMLOptionsCollectionCls as HTMLOptionsCollection } from "../../collections.js";
 import type { HTMLFormElement } from "./form.js";
 
 interface HTMLSelectElement extends Pick<Idl.HTMLSelectElement, ValidityMember> {}
 class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
+  constructor(nodeId: number, info: import("../../node-base.js").WrapperInfo) {
+    super(nodeId, info);
+    markSelectPresent();
+  }
   get type() {
     return this.hasAttribute("multiple") ? "select-multiple" : "select-one";
   }
@@ -127,17 +139,27 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     return first ? opts.indexOf(first) : -1;
   }
   set selectedIndex(n) {
-    const idx = Number(n);
+    const idx = Number(n) | 0;
     const opts = selectOptions(this);
+    let matched: HTMLOptionElement | null = null;
     for (let i = 0; i < opts.length; i++) {
-      opts[i].selected = i === idx;
+      const o = opts[i];
+      setOptionSelectedness(o, false);
+      if (!matched && i === idx) matched = o;
     }
-    if (idx >= 0 && idx < opts.length) selectClearedWith.delete(this);
+    // Only the option the setter selects becomes dirty, so later attribute changes still apply
+    // to the others. https://html.spec.whatwg.org/#dom-select-selectedindex
+    if (matched) setOptionSelectedness(matched, true, true);
+    if (matched) selectClearedWith.delete(this);
     else selectClearedWith.set(this, opts);
     resyncSelectLabel(this);
   }
   get selectedOptions() {
-    return makeHtmlCollection(() => selectedOptionsOf(this));
+    const cached = selectedOptionsCache.get(this);
+    if (cached) return cached;
+    const coll = makeHtmlCollection(() => selectedOptionsOf(this));
+    selectedOptionsCache.set(this, coll);
+    return coll;
   }
   get value() {
     const first = selectedOptionsOf(this)[0];
@@ -146,12 +168,12 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   set value(v) {
     const str = String(v);
     const opts = selectOptions(this);
-    let matched = false;
+    let matched: HTMLOptionElement | null = null;
     for (const o of opts) {
-      const match = !matched && o.value === str;
-      o.selected = match;
-      if (match) matched = true;
+      setOptionSelectedness(o, false);
+      if (!matched && o.value === str) matched = o;
     }
+    if (matched) setOptionSelectedness(matched, true, true);
     if (matched) selectClearedWith.delete(this);
     else selectClearedWith.set(this, opts);
     resyncSelectLabel(this);
@@ -161,23 +183,31 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
     before?: Idl.HTMLElement | number | null,
   ) {
     if (!(item instanceof HTMLOptionElement) && !(item instanceof HTMLOptGroupElement)) {
-      throw new (ksGlobal.DOMException || Error)(
-        "HTMLSelectElement.add: argument must be Option or OptGroup",
-        "TypeError",
-      );
+      throw new TypeError("HTMLSelectElement.add: argument must be an Option or OptGroup");
     }
-    let refNode: NodeBase | null = null;
-    if (before == null) {
-      refNode = null;
-    } else if (typeof before === "number") {
+    let reference: NodeBase | null = null;
+    if (typeof before === "number") {
       const opts = selectOptions(this);
-      refNode = before >= 0 && before < opts.length ? opts[before] : null;
-    } else if (before instanceof NodeBase) {
-      refNode = before;
-    } else {
-      throw new TypeError("insertBefore: second argument is not a Node");
+      const index = before | 0;
+      if (index >= 0 && index < opts.length) reference = opts[index];
+    } else if (before != null) {
+      if (!(before instanceof NodeBase)) {
+        throw new TypeError("HTMLSelectElement.add: before must be an element or an index");
+      }
+      if (!this.contains(before)) {
+        throw new DOMException(
+          "HTMLSelectElement.add: the reference node is not a descendant of the select",
+          "NotFoundError",
+        );
+      }
+      reference = before;
     }
-    this.insertBefore(item, refNode);
+    if (reference === item) return;
+    // An option inside an optgroup inserts into the optgroup, not into the select itself.
+    // https://html.spec.whatwg.org/#dom-htmloptionscollection-add
+    const parent = reference ? reference.parentNode : this;
+    if (parent instanceof NodeBase) parent.insertBefore(item, reference);
+    else this.appendChild(item);
     resyncSelectLabel(this);
   }
   remove(): void;
@@ -201,30 +231,89 @@ class HTMLSelectElement extends HTMLElement implements Idl.HTMLSelectElement {
   get labels() {
     return labelsForControl(this);
   }
+  [attributeChangeSteps](localName: string, value: string | null): void {
+    super[attributeChangeSteps](localName, value);
+    if (localName === "size") {
+      resetSelectSelectedness(this);
+      return;
+    }
+    if (localName !== "multiple" || value !== null) return;
+    // Removing multiple keeps the first selected option in tree order, then re-runs the
+    // selectedness setting algorithm. https://html.spec.whatwg.org/#the-select-element
+    let kept = false;
+    for (const o of selectOptions(this)) {
+      if (!explicitlySelected(o)) continue;
+      if (kept) setOptionSelectedness(o, false);
+      else kept = true;
+    }
+    resetSelectSelectedness(this);
+  }
+}
+
+// A select's selectedOptions is [SameObject] and live; one collection per select.
+const selectedOptionsCache = new WeakMap<object, HtmlCollectionCls>();
+
+// Whether each option's selected content attribute was present at its last change, so the steps
+// can tell an addition from a removal. A missing entry means the attribute was absent.
+const selectedAttributeHistory = new WeakMap<object, string | null>();
+
+// Get HTML-aware text content: text nodes in tree order, skipping HTML and SVG script subtrees.
+// https://html.spec.whatwg.org/#get-html-aware-text-content
+function pushTextWalkChildren(stack: NodeBase[], node: NodeBase): void {
+  const kids = node.childNodes;
+  for (let i = kids.length - 1; i >= 0; i--) {
+    const child = kids[i];
+    if (child) stack.push(child);
+  }
+}
+
+function collectOptionText(root: NodeBase): string {
+  let out = "";
+  const stack: NodeBase[] = [];
+  pushTextWalkChildren(stack, root);
+  let visited = 0;
+  while (stack.length > 0) {
+    if (++visited > MAX_DESCENDANT_NODES) break;
+    const node = stack.pop();
+    if (!node) break;
+    if (node.nodeType === TEXT_NODE) {
+      out += node.data || "";
+      continue;
+    }
+    if (node.nodeType !== ELEMENT_NODE) continue;
+    if (!isElementNode(node)) continue;
+    const local = String(node.localName || "").toLowerCase();
+    const ns = node.namespaceURI;
+    if (local === "script" && (ns === HTML_NS || ns === SVG_NS)) continue;
+    // Without alt text, an img contributes nothing and hides its descendants.
+    if (local === "img" && ns === HTML_NS) continue;
+    pushTextWalkChildren(stack, node);
+  }
+  return out;
+}
+
+// Strip and collapse ASCII whitespace only: NBSP and the other Unicode spaces survive.
+function stripAndCollapseAsciiWhitespace(text: string): string {
+  return text.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
 }
 
 class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
   get value() {
-    if (this.hasAttribute("value")) {
-      return this.getAttribute("value") || "";
-    }
-    return this.text;
+    const attr = this.getAttributeNS(null, "value");
+    return attr !== null ? attr : this.text;
   }
   set value(v) {
     this.setAttribute("value", String(v));
   }
   get text() {
-    const tc = (this.textContent || "").replace(/[\t\n\f\r ]+/g, " ").trim();
-    return tc;
+    return stripAndCollapseAsciiWhitespace(collectOptionText(this));
   }
   set text(v) {
     this.textContent = String(v);
   }
   get label() {
-    if (this.hasAttribute("label")) {
-      return this.getAttribute("label") || "";
-    }
-    return this.text;
+    const attr = this.getAttributeNS(null, "label");
+    return attr !== null ? attr : this.text;
   }
   set label(v) {
     this.setAttribute("label", String(v));
@@ -248,22 +337,12 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     const bool = !!v;
     const owner = ownerSelectOf(this);
     if (owner) selectClearedWith.delete(owner);
-    optionSelected.set(this._id, { selected: bool, dirty: true });
-    let p = this.parentNode;
-    while (p && !(p instanceof HTMLSelectElement)) {
-      p = p.parentNode;
+    setOptionSelectedness(this, bool, true);
+    if (owner && bool && !owner.multiple) {
+      // Sibling dirtiness is preserved: only the option this setter touched becomes dirty.
+      deselectOtherOptions(owner, this);
     }
-    if (p) {
-      if (bool && !p.multiple) {
-        const siblings = selectOptions(p);
-        for (const o of siblings) {
-          if (o !== this) {
-            optionSelected.set(o._id, { selected: false, dirty: true });
-          }
-        }
-      }
-      resyncSelectLabel(p);
-    }
+    if (owner) resyncSelectLabel(owner);
   }
   __ksSetSelectednessUndirty(bool: unknown): void {
     optionSelected.set(this._id, {
@@ -272,23 +351,16 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
     });
   }
   get disabled() {
-    if (this.hasAttribute("disabled")) return true;
-    const p = this.parentNode;
-    if (p && p instanceof HTMLOptGroupElement && p.disabled) return true;
-    return false;
+    return isOptionEffectivelyDisabled(this);
   }
   set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
   get index() {
-    let p = this.parentNode;
-    while (p && !(p instanceof HTMLSelectElement)) {
-      p = p.parentNode;
-    }
-    if (!p) return 0;
-    const opts = selectOptions(p);
-    const i = opts.indexOf(this);
+    const select = ownerSelectOf(this);
+    if (!select) return 0;
+    const i = selectOptions(select).indexOf(this);
     return i >= 0 ? i : 0;
   }
   get form(): HTMLFormElement | null {
@@ -296,23 +368,31 @@ class HTMLOptionElement extends HTMLElement implements Idl.HTMLOptionElement {
   }
   [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
-    if (localName !== "selected") return;
-    // An option's selected attribute updates its selected state until script changes it.
-    // https://html.spec.whatwg.org/#concept-option-dirtiness
-    const state = optionSelected.get(this._id);
-    if (state && state.dirty) return;
-    optionSelected.set(this._id, { selected: value !== null, dirty: false });
-    if (value === null) return;
-    // A select without multiple clears the other options.
-    // https://html.spec.whatwg.org/#the-select-element
-    const owner = ownerSelectOf(this);
-    if (owner && !owner.multiple) {
-      for (const o of selectOptions(owner)) {
-        if (o === this) continue;
-        const dirty = optionSelected.get(o._id)?.dirty ?? false;
-        optionSelected.set(o._id, { selected: false, dirty });
+    if (localName !== "selected" && localName !== "disabled") return;
+    let becameSelected = false;
+    if (localName === "selected") {
+      const previous = selectedAttributeHistory.get(this) ?? null;
+      selectedAttributeHistory.set(this, value);
+      // A value change on an already present boolean attribute has no effect.
+      // https://html.spec.whatwg.org/#the-option-element:html-element-attribute-change-steps
+      const state = optionSelected.get(this._id);
+      const dirty = state?.dirty ?? false;
+      if (value !== null && previous === null && !dirty) {
+        // Dirtiness freezes the selected content attribute's effect on selectedness.
+        if (!(state?.selected ?? false)) {
+          setOptionSelectedness(this, true);
+          becameSelected = true;
+        }
+      } else if (value === null && !dirty) {
+        if (state?.selected ?? previous !== null) setOptionSelectedness(this, false);
       }
     }
+    const owner = ownerSelectOf(this);
+    if (!owner) return;
+    // Whenever an option's selectedness becomes true, a single select clears the others.
+    // https://html.spec.whatwg.org/#the-select-element:the-option-element-6
+    if (becameSelected && !owner.multiple) deselectOtherOptions(owner, this);
+    resetSelectSelectedness(owner);
   }
 }
 
@@ -330,7 +410,14 @@ class HTMLOptGroupElement extends HTMLElement implements Idl.HTMLOptGroupElement
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
   }
+  [attributeChangeSteps](localName: string, value: string | null): void {
+    super[attributeChangeSteps](localName, value);
+    if (localName !== "disabled" || value !== null) return;
+    const select = ownerSelectOf(this);
+    if (select) resetSelectSelectedness(select);
+  }
 }
+
 installValidityMixin(HTMLSelectElement);
 
 defineReflectedUnsignedLong(HTMLSelectElement.prototype, "size", "size", 0);

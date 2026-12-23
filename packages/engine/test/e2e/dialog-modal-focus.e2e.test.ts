@@ -62,6 +62,8 @@ const html = `<!doctype html><html><body>
       return document.activeElement.id;
     })(),
     nonmodal: (function () {
+      // Close open modal dialogs first so the non-modal sibling is not inert.
+      document.querySelectorAll("dialog[open]").forEach(function (d) { d.close(); });
       document.getElementById("nonmodal").show();
       return document.activeElement.id;
     })(),

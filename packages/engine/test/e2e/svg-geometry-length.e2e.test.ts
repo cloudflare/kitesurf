@@ -51,6 +51,6 @@ test("getTotalLength measures the basic SVG shapes", async ({ page }) => {
   expect(lengths.rect).toBeCloseTo(60, 6);
   expect(lengths.polyline).toBeCloseTo(11, 6);
   expect(lengths.polygon).toBeCloseTo(12, 6);
-  expect(lengths.path).toBe(0);
+  expect(lengths.path).toBeCloseTo(10, 6);
   expect(lengths.htmlThrows).toBe(true);
 });

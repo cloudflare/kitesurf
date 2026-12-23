@@ -5,6 +5,7 @@
 // Selects an element wrapper class from its HTML tag and namespace.
 
 import type { WrapperInfo } from "../node-base.js";
+import { Element } from "./element.js";
 import { HTMLElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
@@ -64,6 +65,7 @@ import {
   HTMLUnknownElement,
 } from "./html-classes.js";
 import { HTMLSlotElement } from "./shadow.js";
+import { HTMLSelectedContentElement } from "./html-idl-gaps.js";
 import { HTMLCanvasElement } from "./canvas.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
 import { HTMLAudioElement, HTMLVideoElement } from "./media.js";
@@ -73,12 +75,14 @@ import {
   HTMLTableRowElement,
   HTMLTableCellElement,
 } from "./table.js";
+import { HTML_NS, MATHML_NS, SVG_NS } from "../constants.js";
+import { resolveSvgElementClass } from "./svg.js";
 
 type ElementClass = new (
   nodeId: number,
   info: WrapperInfo,
   token: typeof import("./html-element.js").InternalElementCtorToken,
-) => HTMLElement;
+) => Element;
 
 const TAG_TO_CLASS: Record<string, ElementClass> = Object.create(null);
 TAG_TO_CLASS["input"] = HTMLInputElement;
@@ -156,6 +160,7 @@ TAG_TO_CLASS["colgroup"] = HTMLTableColElement;
 TAG_TO_CLASS["iframe"] = HTMLIFrameElement;
 TAG_TO_CLASS["template"] = HTMLTemplateElement;
 TAG_TO_CLASS["slot"] = HTMLSlotElement;
+TAG_TO_CLASS["selectedcontent"] = HTMLSelectedContentElement;
 TAG_TO_CLASS["time"] = HTMLTimeElement;
 TAG_TO_CLASS["details"] = HTMLDetailsElement;
 TAG_TO_CLASS["dialog"] = HTMLDialogElement;
@@ -217,7 +222,10 @@ const KNOWN_PLAIN_TAGS = new Set([
   "search",
 ]);
 const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
+
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
+  if (namespaceURI === SVG_NS) return resolveSvgElementClass(localName);
+  if (namespaceURI !== HTML_NS && namespaceURI !== MATHML_NS) return Element;
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;
   const raw = String(localName || "");

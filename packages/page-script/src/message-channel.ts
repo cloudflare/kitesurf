@@ -10,6 +10,158 @@ type RealmGlobal = Record<PropertyKey, any>;
 
 type PageStructuredClone = (value: unknown, options?: { transfer: ArrayBuffer[] }) => unknown;
 
+// BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
+// ever-new names would grow the registry forever, so the constructor prunes dead buckets past
+// this cap before adding another.
+const MAX_BROADCAST_CHANNEL_BUCKETS = 64;
+
+export interface EventTargetCtorLike {
+  new (): {
+    addEventListener(type: any, listener: any, options?: any): void;
+    removeEventListener(type: any, listener: any, options?: any): void;
+    dispatchEvent(event: any): boolean;
+  };
+  readonly prototype: object;
+}
+
+export interface BroadcastChannelOptions {
+  /** The realm's final EventTarget constructor. */
+  EventTarget: EventTargetCtorLike;
+  /** The current document origin ("null" when opaque) and its opaque-origin id. */
+  getOrigin: () => { origin: string; opaqueOriginId: string };
+  /** The MessageEvent constructor that delivers broadcast messages. */
+  getMessageEventCtor: () => unknown;
+  /** DOMException constructor; defaults to the realm global. */
+  getDOMExceptionCtor?: () => typeof DOMException;
+  /** structuredClone; defaults to the realm global. */
+  structuredClone?: (value: unknown) => unknown;
+  /** Task scheduler for delivery; defaults to setTimeout(task, 0). */
+  queueTask?: (task: () => void) => void;
+}
+
+export type BroadcastChannelConstructor = new (name: string) => EventTarget & {
+  readonly name: string;
+  onmessage: ((event: Event) => void) | null;
+  onmessageerror: ((event: Event) => void) | null;
+  postMessage(message: unknown): void;
+  close(): void;
+};
+
+// BroadcastChannel keeps its own listener bookkeeping because the shim's MessageEvents are not
+// native events, so the host EventTarget would reject them at dispatch.
+type ShimEventListener = ((event: Event) => void) | { handleEvent(event: Event): void };
+
+interface ShimListenerEntry {
+  type: string;
+  listener: ShimEventListener;
+  capture: boolean;
+  once: boolean;
+}
+
+// WebIDL converts the listener to a callback interface: any non-null object is accepted, and a
+// missing handleEvent only fails when the event is dispatched (callShimListener).
+function isShimEventListener(value: unknown): value is ShimEventListener {
+  return typeof value === "function" || (typeof value === "object" && value !== null);
+}
+
+function listenerCapture(options: unknown): boolean {
+  if (typeof options === "boolean") return options;
+  if (typeof options === "object" && options !== null) {
+    return (options as { capture?: unknown }).capture === true;
+  }
+  return false;
+}
+
+function listenerOnce(options: unknown): boolean {
+  if (typeof options === "object" && options !== null) {
+    return (options as { once?: unknown }).once === true;
+  }
+  return false;
+}
+
+function addShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  if (
+    entries.some(
+      (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+    )
+  )
+    return;
+  entries.push({ type, listener, capture, once: listenerOnce(options) });
+}
+
+function removeShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  const index = entries.findIndex(
+    (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+  );
+  if (index !== -1) entries.splice(index, 1);
+}
+
+function setShimHandler(
+  entries: ShimListenerEntry[],
+  type: string,
+  previous: ((event: Event) => void) | null,
+  next: ((event: Event) => void) | null,
+): void {
+  if (previous) removeShimListener(entries, type, previous, false);
+  if (next) addShimListener(entries, type, next, false);
+}
+
+function callShimListener(entry: ShimListenerEntry, target: object, event: Event): void {
+  const listener = entry.listener;
+  if (typeof listener === "function") {
+    Reflect.apply(listener, target, [event]);
+    return;
+  }
+  const handler = listener.handleEvent;
+  if (typeof handler !== "function") throw new TypeError("handleEvent is not callable");
+  Reflect.apply(handler, listener, [event]);
+}
+
+function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: Event): boolean {
+  try {
+    Object.defineProperty(event, "target", { value: target, configurable: true });
+    Object.defineProperty(event, "currentTarget", { value: target, configurable: true });
+    Object.defineProperty(event, "srcElement", { value: target, configurable: true });
+  } catch {}
+  const type = event.type;
+  const captureListeners = entries.filter((entry) => entry.type === type && entry.capture);
+  const bubbleListeners = entries.filter((entry) => entry.type === type && !entry.capture);
+  for (const entry of [...captureListeners, ...bubbleListeners]) {
+    if (entry.once) {
+      const index = entries.indexOf(entry);
+      if (index !== -1) entries.splice(index, 1);
+    }
+    try {
+      callShimListener(entry, target, event);
+    } catch (error) {
+      try {
+        console.error(error);
+      } catch {}
+    }
+  }
+  return !event.defaultPrevented;
+}
+
+type IframeOwner = { isConnected?: boolean };
+
+// A frame channel whose owner iframe was removed must not observe or deliver messages.
+const ownerIframeDisconnected = (target: object): boolean =>
+  (target as { __ksOwnerIframe?: IframeOwner }).__ksOwnerIframe?.isConnected === false;
+
 export function installMessageChannel(
   ksGlobal: RealmGlobal,
   pageMessageEventCtor: () => unknown,
@@ -18,6 +170,7 @@ export function installMessageChannel(
   },
   canDispatch: () => boolean = () => true,
   isBridged: (value: unknown) => boolean = () => false,
+  eventTargetCtor?: EventTargetCtorLike,
 ): void {
   type QueuedMessage = { data: unknown; ports: KsMessagePort[]; userActivation: unknown };
   type PageMessageEventConstructor = new (
@@ -35,7 +188,7 @@ export function installMessageChannel(
       return error;
     }
   };
-  const EventTargetConstructor: typeof EventTarget = ksGlobal.EventTarget;
+  const EventTargetConstructor: EventTargetCtorLike = eventTargetCtor ?? ksGlobal.EventTarget;
   const MessageEventConstructor: unknown = ksGlobal.MessageEvent;
   const PORT_TOKEN = Symbol("kitesurf-port-token");
   // structuredClone cannot carry a MessagePort in either direction, so a transferred port is
@@ -204,6 +357,11 @@ export function installMessageChannel(
           if (peer) peer._peerCollected();
         })
       : null;
+  // WebIDL operations and accessors reject a receiver that is not a port.
+  function messagePortOf(receiver: unknown): KsMessagePort {
+    if (!(receiver instanceof KsMessagePort)) throw new TypeError("Illegal invocation");
+    return receiver;
+  }
   class KsMessagePort extends EventTargetConstructor {
     _peerRef: WeakRef<KsMessagePort> | null = null;
     _strongPeer: KsMessagePort | null = null;
@@ -218,9 +376,10 @@ export function installMessageChannel(
     _onmessageerror: any = null;
     _onclose: any = null;
     __ksOwnerIframe?: { isConnected?: boolean };
-    constructor(token?: any) {
+    // Rest parameters keep the interface's `.length` at 0; only the entangled peer token passes.
+    constructor(...args: unknown[]) {
       super();
-      if (token !== PORT_TOKEN) throw new TypeError("Illegal constructor");
+      if (args[0] !== PORT_TOKEN) throw new TypeError("Illegal constructor");
     }
     get _other(): KsMessagePort | null {
       return this._peerRef ? (this._peerRef.deref() ?? null) : this._strongPeer;
@@ -264,23 +423,24 @@ export function installMessageChannel(
       });
     }
     get onmessage(): any {
-      return this._onmessage;
+      return messagePortOf(this)._onmessage;
     }
     set onmessage(handler: any) {
-      this._onmessage = typeof handler === "function" ? handler : null;
-      this.start();
+      const port = messagePortOf(this);
+      port._onmessage = typeof handler === "function" ? handler : null;
+      port.start();
     }
     get onmessageerror(): any {
-      return this._onmessageerror;
+      return messagePortOf(this)._onmessageerror;
     }
     set onmessageerror(handler: any) {
-      this._onmessageerror = typeof handler === "function" ? handler : null;
+      messagePortOf(this)._onmessageerror = typeof handler === "function" ? handler : null;
     }
     get onclose(): any {
-      return this._onclose;
+      return messagePortOf(this)._onclose;
     }
     set onclose(handler: any) {
-      this._onclose = typeof handler === "function" ? handler : null;
+      messagePortOf(this)._onclose = typeof handler === "function" ? handler : null;
     }
     addEventListener(type: string, listener: any): void {
       if (
@@ -343,11 +503,13 @@ export function installMessageChannel(
       return !(event && event.defaultPrevented);
     }
     start(): void {
-      this._started = true;
-      livePorts.add(this);
-      while (this._queue.length) {
-        const queuedMessage = this._queue.shift()!;
-        this._deliver(queuedMessage.data, queuedMessage.ports, queuedMessage.userActivation);
+      const port = messagePortOf(this);
+      port._started = true;
+      livePorts.add(port);
+      const pending = port._queue;
+      port._queue = [];
+      for (const queuedMessage of pending) {
+        port._deliver(queuedMessage.data, queuedMessage.ports, queuedMessage.userActivation);
       }
     }
     _deliver(data: unknown, ports: KsMessagePort[] = [], userActivation: unknown = null): void {
@@ -368,21 +530,22 @@ export function installMessageChannel(
         const frozenPorts = Object.freeze(ports.slice());
         let event: object;
         try {
-          const createTrusted = MessageEventCtor?.__ksCreateTrusted;
-          event =
-            typeof createTrusted === "function"
-              ? createTrusted("message", {
-                  data,
-                  ports: frozenPorts,
-                  userActivation,
-                })
-              : new (MessageEventCtor as PageMessageEventConstructor)("message", {
-                  data,
-                  ports: frozenPorts,
-                  userActivation,
-                });
+          event = new (MessageEventCtor as PageMessageEventConstructor)("message", {
+            data,
+            ports: frozenPorts,
+            userActivation,
+          });
         } catch {
           event = { type: "message", data };
+        }
+        if (data === undefined) {
+          try {
+            Object.defineProperty(event, "data", {
+              value: undefined,
+              configurable: true,
+              enumerable: true,
+            });
+          } catch {}
         }
         for (const [propertyName, propertyValue] of [
           ["ports", frozenPorts],
@@ -404,7 +567,9 @@ export function installMessageChannel(
     _enqueue(data: unknown, ports: KsMessagePort[] = [], userActivation: unknown = null): void {
       if (this._closed) return;
       if (!this._started) {
-        this._queue.push({ data, ports, userActivation });
+        if (this._queue.length < 10_000) {
+          this._queue.push({ data, ports, userActivation });
+        }
         return;
       }
       this._deliver(data, ports, userActivation);
@@ -430,7 +595,8 @@ export function installMessageChannel(
       this._queue = [];
       return receivingPort;
     }
-    postMessage(data?: unknown, transferOrOptions?: unknown): void {
+    postMessage(message: unknown, transferOrOptions: unknown = undefined): void {
+      const sourcePort = messagePortOf(this);
       if (arguments.length === 0) {
         throw new TypeError(
           "Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.",
@@ -476,7 +642,8 @@ export function installMessageChannel(
         }
         if (seen.has(transferable)) throw dataCloneError("Duplicate transferable in transfer list");
         seen.add(transferable);
-        if (transferable === this) throw dataCloneError("The source port cannot be transferred");
+        if (transferable === sourcePort)
+          throw dataCloneError("The source port cannot be transferred");
         if (transferable instanceof KsMessagePort) {
           if (transferable._closed || transferable._detached)
             throw dataCloneError("MessagePort is already detached");
@@ -503,14 +670,14 @@ export function installMessageChannel(
       // A transferred port has no cloneable form, so every message that carries one is cloned
       // with placeholders that the delivery swaps back for the receiving ports.
       const hasPlaceholders = placeholders.size > 0;
-      let cloned: unknown = data;
+      let cloned: unknown = message;
       if (canStructuredClone) {
         const clone = (value: unknown): unknown =>
           buffers.length
             ? (ksGlobal.structuredClone as PageStructuredClone)(value, { transfer: buffers })
             : (ksGlobal.structuredClone as PageStructuredClone)(value);
         try {
-          cloned = clone(hasPlaceholders ? substitutePorts(data, placeholders) : data);
+          cloned = clone(hasPlaceholders ? substitutePorts(message, placeholders) : message);
         } catch (error) {
           throw cloneError(error);
         }
@@ -524,9 +691,9 @@ export function installMessageChannel(
         }
       }
       // Only now does a closed or detached port drop the message, so no port is neutered.
-      if (this._closed || this._detached) return;
+      if (sourcePort._closed || sourcePort._detached) return;
       const outputPorts = portsToTransfer.map((port) => port.__ksTransfer());
-      const peer = this._other;
+      const peer = sourcePort._other;
       if (!peer) return;
       const delivered =
         hasPlaceholders && canStructuredClone
@@ -538,38 +705,361 @@ export function installMessageChannel(
       peer._enqueue(delivered, outputPorts, userActivation);
     }
     close(): void {
-      if (this._closed) return;
-      this._closed = true;
-      livePorts.delete(this);
-      this.__ksTrackPeer(null);
-      const peer = this._other;
-      this._other = null;
+      const port = messagePortOf(this);
+      if (port._closed) return;
+      port._closed = true;
+      livePorts.delete(port);
+      port.__ksTrackPeer(null);
+      const peer = port._other;
+      port._other = null;
       if (!peer || peer._closed || peer._detached) return;
       peer._other = null;
       peer.__ksTrackPeer(null);
       peer._queueClose();
     }
   }
-  {
-    const desc = Object.getOwnPropertyDescriptor(KsMessagePort.prototype, "onmessageerror");
-    if (desc)
-      Object.defineProperty(KsMessagePort.prototype, "onmessageerror", {
-        ...desc,
-        enumerable: true,
-      });
-  }
-  class KsMessageChannel {
-    port1: KsMessagePort;
-    port2: KsMessagePort;
-    constructor() {
-      this.port1 = new KsMessagePort(PORT_TOKEN);
-      this.port2 = new KsMessagePort(PORT_TOKEN);
-      this.port1._other = this.port2;
-      this.port2._other = this.port1;
-      this.port1.__ksTrackPeer(this.port2);
-      this.port2.__ksTrackPeer(this.port1);
+  // WebIDL puts these members on the prototype as enumerable, and postMessage/start/close carry
+  // the interface's argument counts (postMessage.length is 1 because of its defaulted parameter).
+  for (const key of ["onmessage", "onmessageerror", "onclose", "postMessage", "start", "close"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(KsMessagePort.prototype, key);
+    if (descriptor) {
+      Object.defineProperty(KsMessagePort.prototype, key, { ...descriptor, enumerable: true });
     }
   }
-  ksGlobal.MessageChannel = KsMessageChannel;
-  ksGlobal.MessagePort = KsMessagePort;
+  Object.defineProperty(KsMessagePort, "name", {
+    value: "MessagePort",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(KsMessagePort, "length", {
+    value: 0,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(KsMessagePort.prototype, Symbol.toStringTag, {
+    value: "MessagePort",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  // The entangled ports live off-instance so a channel exposes port1/port2 only through its
+  // prototype accessors, as the interface does.
+  const channelPorts = new WeakMap<object, { port1: KsMessagePort; port2: KsMessagePort }>();
+  class KsMessageChannel {
+    constructor() {
+      const port1 = new KsMessagePort(PORT_TOKEN);
+      const port2 = new KsMessagePort(PORT_TOKEN);
+      port1._other = port2;
+      port2._other = port1;
+      port1.__ksTrackPeer(port2);
+      port2.__ksTrackPeer(port1);
+      channelPorts.set(this, { port1, port2 });
+    }
+    get port1(): KsMessagePort {
+      const pair = channelPorts.get(this);
+      if (!pair) throw new TypeError("Illegal invocation");
+      return pair.port1;
+    }
+    get port2(): KsMessagePort {
+      const pair = channelPorts.get(this);
+      if (!pair) throw new TypeError("Illegal invocation");
+      return pair.port2;
+    }
+  }
+  for (const key of ["port1", "port2"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(KsMessageChannel.prototype, key);
+    if (descriptor) {
+      Object.defineProperty(KsMessageChannel.prototype, key, { ...descriptor, enumerable: true });
+    }
+  }
+  Object.defineProperty(KsMessageChannel, "name", {
+    value: "MessageChannel",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(KsMessageChannel, "length", {
+    value: 0,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(KsMessageChannel.prototype, Symbol.toStringTag, {
+    value: "MessageChannel",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const installGlobal = (name: string, value: unknown): void => {
+    try {
+      Object.defineProperty(ksGlobal, name, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {
+      ksGlobal[name] = value;
+    }
+  };
+  installGlobal("MessageChannel", KsMessageChannel);
+  installGlobal("MessagePort", KsMessagePort);
+}
+
+type BroadcastMessageEventInit = { data: unknown; origin: string; ports: readonly unknown[] };
+
+type BroadcastMessageEventConstructor = new (
+  type: string,
+  init: BroadcastMessageEventInit,
+) => Event;
+
+// The MessageEvent constructor arrives from the realm as unknown; this is the boundary parse.
+function isBroadcastMessageEventConstructor(
+  value: unknown,
+): value is BroadcastMessageEventConstructor {
+  return typeof value === "function";
+}
+
+interface BroadcastChannelState {
+  name: string;
+  origin: string;
+  registryKey: string;
+  closed: boolean;
+  listeners: ShimListenerEntry[];
+  onmessage: ((event: Event) => void) | null;
+  onmessageerror: ((event: Event) => void) | null;
+}
+
+export function createBroadcastChannelClass(
+  options: BroadcastChannelOptions,
+): BroadcastChannelConstructor {
+  const EventTargetConstructor = options.EventTarget;
+  const queueTask =
+    options.queueTask ??
+    ((task: () => void): void => {
+      setTimeout(task, 0);
+    });
+  const cloneValue =
+    options.structuredClone ??
+    ((value: unknown): unknown => {
+      const clone = globalThis.structuredClone;
+      return typeof clone === "function" ? clone(value) : value;
+    });
+  const domExceptionCtor = (): typeof DOMException =>
+    options.getDOMExceptionCtor?.() ?? DOMException;
+  // Every channel in this realm that shares an origin and name receives a posted message. Opaque
+  // origins are keyed by their per-document id so sandboxed documents never hear each other.
+  // Peers are held weakly and pruned on register/post so a dropped channel leaves no bucket.
+  const peersByOriginAndName = new Map<string, Set<WeakRef<object>>>();
+  const stateByChannel = new WeakMap<object, BroadcastChannelState>();
+  const livePeers = (registryKey: string): Set<WeakRef<object>> | undefined => {
+    const peers = peersByOriginAndName.get(registryKey);
+    if (!peers) return undefined;
+    for (const peerRef of peers) {
+      if (peerRef.deref() === undefined) peers.delete(peerRef);
+    }
+    if (peers.size === 0) {
+      peersByOriginAndName.delete(registryKey);
+      return undefined;
+    }
+    return peers;
+  };
+  const stateOf = (receiver: unknown): BroadcastChannelState => {
+    if (typeof receiver !== "object" || receiver === null) {
+      throw new TypeError("Illegal invocation");
+    }
+    const state = stateByChannel.get(receiver);
+    if (!state) throw new TypeError("Illegal invocation");
+    return state;
+  };
+  const createMessageEvent = (data: unknown, origin: string): Event | null => {
+    const MessageEventCtor = options.getMessageEventCtor();
+    if (!isBroadcastMessageEventConstructor(MessageEventCtor)) return null;
+    const init: BroadcastMessageEventInit = { data, origin, ports: [] };
+    try {
+      const event = new MessageEventCtor("message", init);
+      if (data === undefined) {
+        try {
+          Object.defineProperty(event, "data", {
+            value: undefined,
+            configurable: true,
+            enumerable: true,
+          });
+        } catch {}
+      }
+      return event;
+    } catch {
+      return null;
+    }
+  };
+  const deliverMessage = (
+    channel: object,
+    state: BroadcastChannelState,
+    origin: string,
+    data: unknown,
+  ): void => {
+    if (state.closed || ownerIframeDisconnected(channel)) return;
+    // Each receiver gets its own clone of the serialized value.
+    const event = createMessageEvent(cloneValue(data), origin);
+    if (!event) return;
+    try {
+      Object.defineProperty(event, "ports", {
+        value: Object.freeze([]),
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {}
+    dispatchShimEvent(channel, state.listeners, event);
+  };
+  class BroadcastChannel extends EventTargetConstructor {
+    __ksOwnerIframe?: IframeOwner;
+    constructor(name: unknown) {
+      super();
+      if (arguments.length === 0) {
+        throw new TypeError(
+          "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
+        );
+      }
+      const channelName = String(name);
+      const { origin: rawOrigin, opaqueOriginId } = options.getOrigin();
+      const origin = rawOrigin === "" ? "null" : rawOrigin;
+      // Same origin and same name share a bucket. An opaque document also needs its per-document
+      // id so two sandboxed documents never hear each other.
+      const originKey = origin === "null" ? `null:${opaqueOriginId}` : origin;
+      const registryKey = `${originKey}\u0000${channelName}`;
+      stateByChannel.set(this, {
+        name: channelName,
+        origin,
+        registryKey,
+        closed: false,
+        listeners: [],
+        onmessage: null,
+        onmessageerror: null,
+      });
+      const registered = livePeers(registryKey);
+      const peers = registered ?? new Set<WeakRef<object>>();
+      if (!registered) {
+        // Past the cap, prune every dead bucket before adding another so the map stays bounded
+        // by live peers, not by history.
+        if (peersByOriginAndName.size > MAX_BROADCAST_CHANNEL_BUCKETS) {
+          for (const key of [...peersByOriginAndName.keys()]) livePeers(key);
+        }
+        peersByOriginAndName.set(registryKey, peers);
+      }
+      peers.add(new WeakRef(this));
+    }
+    get name(): string {
+      return stateOf(this).name;
+    }
+    get onmessage(): ((event: Event) => void) | null {
+      return stateOf(this).onmessage;
+    }
+    set onmessage(handler: ((event: Event) => void) | null) {
+      const state = stateOf(this);
+      const next = typeof handler === "function" ? handler : null;
+      setShimHandler(state.listeners, "message", state.onmessage, next);
+      state.onmessage = next;
+    }
+    get onmessageerror(): ((event: Event) => void) | null {
+      return stateOf(this).onmessageerror;
+    }
+    set onmessageerror(handler: ((event: Event) => void) | null) {
+      const state = stateOf(this);
+      const next = typeof handler === "function" ? handler : null;
+      setShimHandler(state.listeners, "messageerror", state.onmessageerror, next);
+      state.onmessageerror = next;
+    }
+    addEventListener(type: string, listener: unknown, options?: unknown): void {
+      addShimListener(stateOf(this).listeners, type, listener, options);
+    }
+    removeEventListener(type: string, listener: unknown, options?: unknown): void {
+      removeShimListener(stateOf(this).listeners, type, listener, options);
+    }
+    dispatchEvent(event: Event): boolean {
+      return dispatchShimEvent(this, stateOf(this).listeners, event);
+    }
+    postMessage(message: unknown): void {
+      const state = stateOf(this);
+      if (arguments.length === 0) {
+        throw new TypeError(
+          "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
+        );
+      }
+      if (state.closed) {
+        const DOMExceptionCtor = domExceptionCtor();
+        throw new DOMExceptionCtor("BroadcastChannel is closed", "InvalidStateError");
+      }
+      // Serialize once at post time so an uncloneable value throws DataCloneError synchronously.
+      const cloned = cloneValue(message);
+      if (ownerIframeDisconnected(this)) return;
+      const peers = livePeers(state.registryKey);
+      if (!peers) return;
+      for (const peerRef of [...peers]) {
+        const peer = peerRef.deref();
+        if (!peer || peer === this) continue;
+        const peerState = stateByChannel.get(peer);
+        if (!peerState || peerState.closed || ownerIframeDisconnected(peer)) continue;
+        queueTask(() => {
+          deliverMessage(peer, peerState, state.origin, cloned);
+        });
+      }
+    }
+    close(): void {
+      const state = stateOf(this);
+      if (state.closed) return;
+      state.closed = true;
+      const peers = peersByOriginAndName.get(state.registryKey);
+      if (!peers) return;
+      for (const peerRef of peers) {
+        if (peerRef.deref() === this) peers.delete(peerRef);
+      }
+      if (peers.size === 0) peersByOriginAndName.delete(state.registryKey);
+    }
+  }
+  // WebIDL members live on the prototype and are enumerable.
+  for (const key of ["name", "onmessage", "onmessageerror", "postMessage", "close"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(BroadcastChannel.prototype, key);
+    if (descriptor) {
+      Object.defineProperty(BroadcastChannel.prototype, key, { ...descriptor, enumerable: true });
+    }
+  }
+  Object.defineProperty(BroadcastChannel, "name", {
+    value: "BroadcastChannel",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(BroadcastChannel, "length", {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(BroadcastChannel.prototype, Symbol.toStringTag, {
+    value: "BroadcastChannel",
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  return BroadcastChannel;
+}
+
+export function installBroadcastChannel(
+  targetGlobal: RealmGlobal,
+  options: BroadcastChannelOptions,
+): BroadcastChannelConstructor {
+  const BroadcastChannelClass = createBroadcastChannelClass(options);
+  try {
+    Object.defineProperty(targetGlobal, "BroadcastChannel", {
+      value: BroadcastChannelClass,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch {
+    targetGlobal.BroadcastChannel = BroadcastChannelClass;
+  }
+  return BroadcastChannelClass;
 }

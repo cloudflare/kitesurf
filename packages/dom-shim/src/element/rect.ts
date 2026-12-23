@@ -13,6 +13,24 @@ function rectState(rect: object): RectState {
   if (!state) throw new TypeError("Illegal invocation");
   return state;
 }
+
+// WebIDL dictionary conversion for DOMRectInit: null/undefined is the empty dictionary, any
+// other primitive throws, and an absent member defaults to 0 without swallowing a NaN.
+function rectInitState(other: Idl.DOMRectInit | null | undefined): RectState {
+  if (other === undefined || other === null) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  if (typeof other !== "object" && typeof other !== "function") {
+    throw new TypeError("Failed to execute 'fromRect': parameter 1 is not of type 'DOMRectInit'.");
+  }
+  return {
+    x: other.x === undefined ? 0 : Number(other.x),
+    y: other.y === undefined ? 0 : Number(other.y),
+    width: other.width === undefined ? 0 : Number(other.width),
+    height: other.height === undefined ? 0 : Number(other.height),
+  };
+}
+
 export class DOMRectReadOnly implements Idl.DOMRectReadOnly {
   constructor(x: number = 0, y: number = 0, width: number = 0, height: number = 0) {
     rectStates.set(this, {
@@ -23,7 +41,8 @@ export class DOMRectReadOnly implements Idl.DOMRectReadOnly {
     });
   }
   static fromRect(other?: Idl.DOMRectInit | null): DOMRectReadOnly {
-    return new this(other?.x ?? 0, other?.y ?? 0, other?.width ?? 0, other?.height ?? 0);
+    const state = rectInitState(other);
+    return new this(state.x, state.y, state.width, state.height);
   }
   get x() {
     return rectState(this).x;
@@ -68,7 +87,8 @@ export class DOMRectReadOnly implements Idl.DOMRectReadOnly {
 }
 export class DOMRect extends DOMRectReadOnly implements Idl.DOMRect {
   static fromRect(other?: Idl.DOMRectInit | null): DOMRect {
-    return new this(other?.x ?? 0, other?.y ?? 0, other?.width ?? 0, other?.height ?? 0);
+    const state = rectInitState(other);
+    return new this(state.x, state.y, state.width, state.height);
   }
   get x() {
     return rectState(this).x;
@@ -100,6 +120,14 @@ function makeDomRect(x: number, y: number, w: number, h: number): DOMRect {
 }
 
 const DOMRectListToken = Symbol("kitesurfDOMRectList");
+
+// WebIDL unsigned long: negative, fractional, NaN, and out-of-range indexes all normalize.
+function toRectListIndex(value: number): number {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric === 0) return 0;
+  return Math.trunc(numeric) >>> 0;
+}
+
 export class DOMRectList implements Idl.DOMRectList {
   readonly [index: number]: Idl.DOMRect | null;
   readonly #rects: readonly Idl.DOMRect[];
@@ -115,11 +143,15 @@ export class DOMRectList implements Idl.DOMRectList {
       });
     }
   }
+  get [Symbol.toStringTag](): string {
+    return "DOMRectList";
+  }
   get length() {
     return this.#rects.length;
   }
-  item(index: number) {
-    return this.#rects[index] ?? null;
+  item(index: number): Idl.DOMRect | null {
+    const i = toRectListIndex(index);
+    return i < this.#rects.length ? (this.#rects[i] ?? null) : null;
   }
   *[Symbol.iterator](): IterableIterator<Idl.DOMRect> {
     yield* this.#rects;

@@ -291,6 +291,35 @@ export const TESTDRIVER_HOOK_SOURCE =
 
   const install = (v) => {
     if (!v || typeof v !== "object") return;
+    // The accname APIs take an element, which cannot cross the CDP boundary.
+    // Park it in a global map and send only a token; the runner resolves the
+    // token back to an objectId. Nothing is written to the DOM, so a test
+    // asserting on innerHTML or observing mutations sees no difference.
+    const refs = (globalThis.__ks_td_refs = globalThis.__ks_td_refs || Object.create(null));
+    // Keep the counter on the shared state so a second install() cannot reuse
+    // tokens and hand back a stale element.
+    td.refSeq = td.refSeq || 0;
+    const stampRef = (element, action) => {
+      if (!element || typeof element !== "object" || element.nodeType !== 1) {
+        return { error: action + " expected an Element" };
+      }
+      // The runner resolves a handle against the top frame's document, so a
+      // cross-document element would either miss or silently resolve to an
+      // unrelated node. Reject loudly instead.
+      if (element.ownerDocument && element.ownerDocument !== document) {
+        return { error: action + " does not support a cross-document element" };
+      }
+      const token = "r" + (++td.refSeq);
+      refs[token] = element;
+      return { ref: token };
+    };
+    const accname = (action) => function (element) {
+      const stamped = stampRef(element, action);
+      if (stamped.error) return Promise.reject(new Error(stamped.error));
+      return request(action, { ref: stamped.ref });
+    };
+    v.get_computed_label = accname("get_computed_label");
+    v.get_computed_role = accname("get_computed_role");
     v.click = function (element, coords) {
       return request("click", {
         x: coords ? coords.x : 0,
@@ -562,6 +591,63 @@ export function createTestdriverBridge({ page, session }) {
     }
   }
 
+  let accessibilityEnabled = false;
+
+  // The browser computes accname; do not reimplement it. `getPartialAXTree`
+  // returns the name and role the accessibility tree actually exposes, so the
+  // harness returns those verbatim.
+  async function accessibleField(ref, field) {
+    if (!accessibilityEnabled) {
+      try {
+        await session.send("Accessibility.enable");
+        accessibilityEnabled = true;
+      } catch {}
+    }
+    const token = JSON.stringify(ref ?? "");
+    // Pop and delete in one evaluation so the ref cannot leak when the handle
+    // is missing or a later CDP call throws.
+    const { result } = await session.send("Runtime.evaluate", {
+      expression: `(() => {
+        const m = globalThis.__ks_td_refs;
+        if (!m || !Object.prototype.hasOwnProperty.call(m, ${token})) return null;
+        const el = m[${token}];
+        delete m[${token}];
+        return el;
+      })()`,
+      objectGroup: "ks-testdriver",
+    });
+    if (!result || !result.objectId) throw new Error("element reference is not resolvable");
+    try {
+      // describeNode accepts the objectId directly. Going through
+      // DOM.requestNode first does not work here: it only understands "node:"
+      // handles and answers nodeId 0 for a page handle, which then yields an
+      // empty accessibility tree.
+      const { node } = await session.send("DOM.describeNode", {
+        objectId: result.objectId,
+        depth: 0,
+      });
+      const backendNodeId = node && node.backendNodeId;
+      if (typeof backendNodeId !== "number" || backendNodeId <= 0) {
+        throw new Error("element has no backendNodeId");
+      }
+      const { nodes } = await session.send("Accessibility.getPartialAXTree", {
+        backendNodeId,
+        fetchRelatives: false,
+      });
+      const ax = Array.isArray(nodes)
+        ? (nodes.find((n) => n.backendDOMNodeId === backendNodeId) ?? nodes[0])
+        : null;
+      // An empty tree is a real gap, not an empty label: never map it to "".
+      if (!ax) throw new Error("no accessibility node for element");
+      const value = field === "label" ? ax.name && ax.name.value : ax.role && ax.role.value;
+      return typeof value === "string" ? value : "";
+    } finally {
+      try {
+        await session.send("Runtime.releaseObject", { objectId: result.objectId });
+      } catch {}
+    }
+  }
+
   async function perform(item) {
     const args = item.args || {};
     switch (item.action) {
@@ -571,6 +657,10 @@ export function createTestdriverBridge({ page, session }) {
         return sendKeys(args.keys ?? "");
       case "actions":
         return runActions(args.sources || []);
+      case "get_computed_label":
+        return accessibleField(args.ref, "label");
+      case "get_computed_role":
+        return accessibleField(args.ref, "role");
       default:
         throw new Error(`unknown testdriver action: ${item.action}`);
     }
@@ -582,12 +672,18 @@ export function createTestdriverBridge({ page, session }) {
     return JSON.stringify(t.queue.splice(0));
   })()`;
 
-  function settleSource(id, error) {
-    const tail = error ? `p.reject(new Error(${JSON.stringify(error)}))` : "p.resolve()";
+  function settleSource(id, error, value) {
+    const tail = error
+      ? `p.reject(new Error(${JSON.stringify(error)}))`
+      : value === undefined
+        ? "p.resolve()"
+        : `p.resolve(${JSON.stringify(value)})`;
+    // The id comes from the page, so quote it rather than interpolating raw.
+    const key = JSON.stringify(id);
     return `(() => {
       const t = globalThis.__ks_td;
-      const p = t && t.pending[${id}];
-      if (p) { delete t.pending[${id}]; ${tail}; }
+      const p = t && t.pending[${key}];
+      if (p) { delete t.pending[${key}]; ${tail}; }
     })()`;
   }
 
@@ -616,8 +712,9 @@ export function createTestdriverBridge({ page, session }) {
         }
         for (const item of items) {
           let error = null;
+          let value;
           try {
-            await perform(item);
+            value = await perform(item);
           } catch (err) {
             error = `testdriver ${item.action} failed: ${String((err && err.message) || err).slice(
               0,
@@ -625,7 +722,7 @@ export function createTestdriverBridge({ page, session }) {
             )}`;
           }
           try {
-            await page.evaluate(settleSource(item.id, error));
+            await page.evaluate(settleSource(item.id, error, value));
           } catch {}
         }
       } while (pendingWake);

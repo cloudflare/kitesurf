@@ -110,9 +110,9 @@ test("FileReader reports an invalid Blob when DOMException is unavailable", asyn
   });
 
   expect(outcome.domExceptionUnset).toBe(true);
-  expect(outcome.synchronousErrorType).toBeNull();
-  expect(outcome.readyState).toBe(outcome.doneState);
-  expect(outcome.errorType).toBe("TypeError");
-  expect(outcome.events).toEqual(["error", "loadend"]);
+  // WebIDL requires readAsText(Blob) to reject a non-Blob argument synchronously with TypeError.
+  expect(outcome.synchronousErrorType).toBe("TypeError");
+  expect(outcome.readyState).toBe(0);
+  expect(outcome.events).toEqual([]);
   expect(outcome.constructorRestored).toBe(true);
 });

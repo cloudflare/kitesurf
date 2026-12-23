@@ -6,7 +6,9 @@
 
 import { dom } from "../state.js";
 
-const MAX_DOCUMENT_ATTACHMENT_ANCESTOR_HOPS = 64;
+// Bounded so a corrupt parent chain cannot loop, but high enough for the deep
+// trees pages and WPT build (the previous 64-hop cap reported them detached).
+const MAX_DOCUMENT_ATTACHMENT_ANCESTOR_HOPS = 4096;
 let cachedDocId: number = -1;
 
 export function getDocId(): number {
@@ -38,6 +40,34 @@ export function isAttachedToDocument(nodeId: number): boolean {
     if (parent < 0) return false;
     if (parent === docId) return true;
     cur = parent;
+  }
+  return false;
+}
+
+// isConnected is shadow-including: a node in a shadow tree is connected when its
+// host is. The walk crosses shadowHostId once the parent chain ends at a root.
+export function isShadowIncludingConnected(nodeId: number): boolean {
+  if (typeof nodeId !== "number" || nodeId < 0) return false;
+  const docId = getDocId();
+  if (docId < 0) return false;
+  if (nodeId === docId) return true;
+  let cur = nodeId;
+  for (let hops = 0; hops < MAX_DOCUMENT_ATTACHMENT_ANCESTOR_HOPS; hops++) {
+    let next = -1;
+    try {
+      const parent = dom.parentId(cur);
+      if (parent >= 0 && parent !== cur) {
+        next = parent;
+      } else {
+        const host = dom.shadowHostId(cur);
+        if (host >= 0 && host !== cur) next = host;
+      }
+    } catch {
+      return false;
+    }
+    if (next < 0) return false;
+    if (next === docId) return true;
+    cur = next;
   }
   return false;
 }

@@ -20,6 +20,7 @@ import {
 import {
   isSteppable,
   parseByType,
+  sanitizeValue,
   serializeByType,
   acceptsValueAsDate,
   valueAsDateFromString,
@@ -44,20 +45,38 @@ import {
   ksPushInputText,
   uncheckSiblingRadios,
 } from "./input-state.js";
-import { activateFormButton, resolveFormOwner } from "./listed.js";
+import { activateFormButton, isDisabledInFormContext, resolveFormOwner } from "./listed.js";
 import {
   supportsSelection,
   ksCollapseSelectionToEnd,
   installSelectionMixin,
   type SelectionMember,
 } from "./selection.js";
-import { installValidityMixin, type ValidityMember } from "./validity.js";
+import {
+  READONLY_APPLICABLE_TYPES,
+  installValidityMixin,
+  ksSetInputBadInput,
+  type ValidityMember,
+} from "./validity.js";
 import { labelsForControl } from "./labelable.js";
 import { elementWithIdInTree } from "../html-tag.js";
 import { activationBehavior, attributeChangeSteps, editedSinceFocus } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLDataListElement } from "../html-classes.js";
+import { getInternalState } from "../../internal-state.js";
 import type { HTMLFormElement } from "./form.js";
+
+// page-script installs the user-activation tracker on the shared internal state; a bare
+// harness never does, so a missing hook reads as "no activation".
+function callActivationHook(name: string): boolean {
+  const hook: unknown = Reflect.get(getInternalState(), name);
+  if (typeof hook !== "function") return false;
+  try {
+    return Reflect.apply(hook, undefined, []) === true;
+  } catch {
+    return false;
+  }
+}
 
 interface HTMLInputElement extends Pick<
   Idl.HTMLInputElement,
@@ -82,6 +101,19 @@ interface HTMLInputElement extends Pick<
   | "align"
 > {}
 
+// An alpha or colorspace change re-derives a dirty color value in the new representation.
+function ksResanitizeColorValue(input: HTMLInputElement): void {
+  const s = inputStateOf(input);
+  if (!s.valueDirty) return;
+  const next = sanitizeValue("color", s.value, {
+    alpha: input.hasAttribute("alpha"),
+    colorSpace: input.getAttribute("colorspace"),
+  });
+  if (next === s.value) return;
+  s.value = next;
+  ksPushInputText(input, next);
+}
+
 class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   stepUp(n?: number): void {
     ksApplyStep(this, ksStepArg(arguments.length ? n : 1));
@@ -89,23 +121,25 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   stepDown(n?: number): void {
     ksApplyStep(this, -ksStepArg(arguments.length ? n : 1));
   }
-  showPicker() {
-    const t = inputTypeOf(this);
-    const applicable = new Set([
-      "date",
-      "month",
-      "week",
-      "time",
-      "datetime-local",
-      "color",
-      "file",
-    ]);
-    if (!applicable.has(t)) {
+  showPicker(): void {
+    const type = inputTypeOf(this);
+    // The mutability check runs first, so an immutable control never consumes activation.
+    const mutable =
+      !isDisabledInFormContext(this) && !(READONLY_APPLICABLE_TYPES.has(type) && this.readOnly);
+    if (!mutable) {
       throw new DOMException(
-        "showPicker: not supported on input[type=" + t + "]",
+        "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() cannot be used on immutable controls.",
         "InvalidStateError",
       );
     }
+    if (!callActivationHook("hasTransientUserActivation")) {
+      throw new DOMException(
+        "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires a user gesture.",
+        "NotAllowedError",
+      );
+    }
+    callActivationHook("consumeTransientUserActivation");
+    // The picker is a no-op here, and it must not move focus.
   }
   get type() {
     return inputTypeOf(this);
@@ -142,35 +176,32 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
           "InvalidStateError",
         );
       }
+      // setInputFiles drops any assigned FileList, so .files reflects the cleared selection.
       setInputFiles(this._id, []);
       s.valueDirty = true;
       s.value = "";
+      ksSetInputBadInput(this, false);
       return;
     }
     if (mode === "default" || mode === "default/on") {
       this.setAttribute("value", str);
       return;
     }
-    if (s.defaultValueAttr === undefined) {
-      s.defaultValueAttr = this.getAttribute("value") ?? "";
-    }
     const beforeValue = this.value;
     s.valueDirty = true;
     s.value = ksSanitizeInputValue(this, str);
+    // A programmatic write never carries the user's unparsable text.
+    ksSetInputBadInput(this, false);
     ksPushInputText(this, s.value);
     if (supportsSelection(this) && s.value !== beforeValue) {
       ksCollapseSelectionToEnd(this);
     }
   }
-  get defaultValue() {
-    const s = inputState.get(this._id);
-    if (s && s.defaultValueAttr !== undefined) return s.defaultValueAttr;
-    return this.getAttribute("value") || "";
+  get defaultValue(): string {
+    return this.getAttribute("value") ?? "";
   }
-  set defaultValue(v) {
-    const str = String(v);
-    this.setAttribute("value", str);
-    inputStateOf(this).defaultValueAttr = str;
+  set defaultValue(v: string) {
+    this.setAttribute("value", String(v));
   }
   ksMarkUserEdited(): void {
     inputStateOf(this).userEdited = true;
@@ -179,6 +210,13 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   // PageScript calls this alias so user edits are visible to focus-loss change detection.
   __ksMarkUserEdited(): void {
     this.ksMarkUserEdited();
+  }
+  // PageScript records user-entered text that does not parse as a value, such as "1.e".
+  ksSetUserBadInput(flag: boolean): void {
+    ksSetInputBadInput(this, flag);
+  }
+  __ksSetBadInput(flag: boolean): void {
+    this.ksSetUserBadInput(flag);
   }
   get checked() {
     const s = inputStateOf(this);
@@ -405,6 +443,15 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   }
   [attributeChangeSteps](localName: string, value: string | null): void {
     super[attributeChangeSteps](localName, value);
+    if (localName === "type") {
+      // The user's text was typed for the old type, so it cannot stay bad input.
+      ksSetInputBadInput(this, false);
+      return;
+    }
+    if (localName === "alpha" || localName === "colorspace") {
+      if (inputTypeOf(this) === "color") ksResanitizeColorValue(this);
+      return;
+    }
     if (localName !== "checked") return;
     // If script has not changed the checked state, the checked attribute sets it.
     // https://html.spec.whatwg.org/#attr-input-checked

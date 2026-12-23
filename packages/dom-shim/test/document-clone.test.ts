@@ -25,8 +25,10 @@ import {
   TextNode,
   type WrapperInfo,
 } from "../src/node-base.js";
-import { elemNs, resetRegistries } from "../src/registries.js";
+import { resetRegistries } from "../src/registries.js";
+import { declaredElementNamespace } from "../src/element/html-tag.js";
 import { setDocumentImpl, setNodeFor, setNodePeek } from "../src/state.js";
+import type { FakeNode } from "./fake-node.js";
 
 const holder = vi.hoisted(() => ({ dom: null as FakeDom | null }));
 
@@ -39,17 +41,6 @@ vi.mock("../src/state.js", async (importOriginal) => {
     },
   };
 });
-
-interface FakeNode {
-  nodeType: number;
-  nodeName: string;
-  localName: string;
-  nodeValue: string;
-  namespaceURI?: string;
-  parent: number;
-  childIds: number[];
-  attributes: string[];
-}
 
 // A minimal wasm DOM: ids, identity, child links and the create/clone calls the
 // shim makes. It mirrors blitz's HTML lowercasing and XML case preservation.
@@ -243,8 +234,8 @@ function nodeFor(id: number): NodeBase | null {
   if (!info) return null;
   let node: NodeBase;
   if (info.nodeType === ELEMENT_NODE) {
-    const entry = elemNs.get(id);
-    const Cls = resolveElementClass(info.localName, entry ? entry.ns : HTML_NS);
+    // Shared with nodeFor so the harness cannot drift from production.
+    const Cls = resolveElementClass(info.localName, declaredElementNamespace(id, info));
     node = new Cls(id, info, InternalElementCtorToken);
   } else if (info.nodeType === TEXT_NODE) {
     node = new TextNode(id, info);

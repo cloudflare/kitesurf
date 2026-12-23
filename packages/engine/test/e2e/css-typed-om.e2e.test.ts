@@ -414,7 +414,7 @@ test("Typed OM numeric objects implement arithmetic and complex values", async (
     errors: ["SyntaxError", "TypeError", "RangeError", "TypeError", "SyntaxError"],
     serialization: [
       "calc(2px * 3)",
-      "calc(-1 * 2px)",
+      "calc(-2px)",
       "calc(1 / 2s)",
       "min(3px, 1px)",
       "max(3px, 1px)",

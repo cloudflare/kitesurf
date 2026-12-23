@@ -8,8 +8,26 @@
 // picks the wrapper's class by, so the test and the class agree.
 
 import { elemNs, fragmentIds } from "../registries.js";
-import { ELEMENT_NODE, HTML_NS } from "../constants.js";
+import { ELEMENT_NODE, HTML_NS, MATHML_NS, SVG_NS } from "../constants.js";
 import { NodeBase } from "../node-base.js";
+
+// Decides which namespace an element wrapper belongs to. An HTML-parsed <svg>
+// has no elemNs entry, so the identity's namespace is the only record. Only SVG
+// is singled out; MathML folds into HTML because a MathML <a> is an
+// HTMLAnchorElement; any other namespace keeps its identity.
+export function declaredElementNamespace(
+  nodeId: number,
+  info: { namespaceURI?: string | null },
+): string | null {
+  const entry = elemNs.get(nodeId);
+  const declared = entry ? entry.ns : (info.namespaceURI ?? HTML_NS);
+  // Only MathML folds into HTML, because a MathML <a> is an HTMLAnchorElement.
+  // Any other foreign namespace must keep its identity, or a createElementNS
+  // element would be wrapped as a concrete HTML interface.
+  if (declared === SVG_NS) return SVG_NS;
+  if (declared === MATHML_NS) return HTML_NS;
+  return declared;
+}
 import type { Element } from "./element.js";
 import type { HTMLObjectElement } from "./embedded.js";
 import type { HTMLButtonElement } from "./forms/button.js";
@@ -75,8 +93,10 @@ function htmlTagOf(node: unknown): string | null {
   if (!isElementWrapper(node)) return null;
   const { _id, _info } = node;
   if (fragmentIds.has(_id)) return null;
-  const entry = elemNs.get(_id);
-  return htmlInterfaceTag(_info.localName, entry ? entry.ns : HTML_NS);
+  // An HTML-parsed element has no namespace entry, so its identity is the only record of an
+  // <svg> subtree. `declaredElementNamespace` owns that rule; do not re-derive it here.
+  const namespaceURI = declaredElementNamespace(_id, _info);
+  return htmlInterfaceTag(_info.localName, namespaceURI);
 }
 
 function isHtmlTag<K extends keyof HtmlTagMap>(node: unknown, tag: K): node is HtmlTagMap[K] {

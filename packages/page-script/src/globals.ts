@@ -23,7 +23,14 @@ import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-b
 import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
-import { installMessageChannel } from "./message-channel.ts";
+import { installBroadcastChannel, installMessageChannel } from "./message-channel.ts";
+import { installXhr } from "./xhr-idl.ts";
+import {
+  installLazyAbortController,
+  installSharedWorkerInterface,
+  patchAbortSignalInterface,
+} from "./abort-idl.ts";
+import { createBrowserEnvIdl } from "./browser-env-idl.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
@@ -32,19 +39,28 @@ import {
   ksGlobalByKey,
   shimEventCtor,
   state,
-  type ShimEventCtors,
 } from "./state.ts";
-import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import {
   fetchGatedJsonModule,
   fetchGatedModuleSource,
   fetchGatedTextModule,
+  recordResolvedModuleSpecifier,
   releaseBlobModule,
+  resolveActiveRuntimeImportMap,
   retainBlobModule,
 } from "./inserted-scripts.ts";
+import { installFileApiCompat } from "./file-api-compat.ts";
+import { installStreamsCompat } from "./streams-compat.ts";
+import { installWebMessagingCompat } from "./webmessaging-compat.ts";
+import { installWebCryptoCompat } from "./webcrypto-compat.ts";
+import { installClipboardCompat, type ClipboardCompatEnv } from "./clipboard-compat.ts";
+import { installPermissionsCompat } from "./permissions-compat.ts";
+import { installWebLocks } from "./web-locks.ts";
+import { installNavigatorCompat } from "./navigator-compat.ts";
+import { installWindowCompat } from "./window-compat.ts";
+import { installSecurityCompat } from "./security-compat.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
-import { newHeaders } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
 import { storageBuckets } from "./storage-buckets.ts";
 import { StorageInterface } from "./web-storage.ts";
@@ -54,124 +70,15 @@ import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
 import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
-import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
+import {
+  installPerformanceTimeline,
+  recordResourceTiming,
+  type ResourceTimingSeed,
+} from "./performance.ts";
+import { installUrlPatternShim } from "./urlpattern-shim.ts";
+import { resetKeepaliveInflightBytes, setFetchTimingHook } from "./fetch-shim.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
-
-// BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
-// ever-new names would grow the registry forever; past this many buckets the constructor
-// prunes the dead ones before adding another.
-const MAX_BROADCAST_CHANNEL_BUCKETS = 64;
-
-// Shared EventTarget-style listener bookkeeping for a global PageScript implements itself
-// (BroadcastChannel) instead of delegating to a native EventTarget that would reject the shim's
-// events.
-type ShimEventListener = ((event: any) => void) | { handleEvent(event: any): void };
-
-interface ShimListenerEntry {
-  type: string;
-  listener: ShimEventListener;
-  capture: boolean;
-  once: boolean;
-}
-
-// WebIDL converts the listener to a callback interface: any non-null object is accepted, and a
-// missing handleEvent only fails when the event is dispatched (callShimListener).
-function isShimEventListener(value: unknown): value is ShimEventListener {
-  return typeof value === "function" || (typeof value === "object" && value !== null);
-}
-
-function listenerCapture(options: unknown): boolean {
-  if (typeof options === "boolean") return options;
-  if (typeof options === "object" && options !== null) {
-    return (options as { capture?: unknown }).capture === true;
-  }
-  return false;
-}
-
-function listenerOnce(options: unknown): boolean {
-  if (typeof options === "object" && options !== null) {
-    return (options as { once?: unknown }).once === true;
-  }
-  return false;
-}
-
-function addShimListener(
-  entries: ShimListenerEntry[],
-  type: string,
-  listener: unknown,
-  options?: unknown,
-): void {
-  if (!isShimEventListener(listener)) return;
-  const capture = listenerCapture(options);
-  if (
-    entries.some(
-      (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
-    )
-  )
-    return;
-  entries.push({ type, listener, capture, once: listenerOnce(options) });
-}
-
-function removeShimListener(
-  entries: ShimListenerEntry[],
-  type: string,
-  listener: unknown,
-  options?: unknown,
-): void {
-  if (!isShimEventListener(listener)) return;
-  const capture = listenerCapture(options);
-  const index = entries.findIndex(
-    (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
-  );
-  if (index !== -1) entries.splice(index, 1);
-}
-
-function setShimHandler(
-  entries: ShimListenerEntry[],
-  type: string,
-  previous: unknown,
-  next: unknown,
-): void {
-  if (previous) removeShimListener(entries, type, previous, false);
-  if (typeof next === "function") addShimListener(entries, type, next, false);
-}
-
-function callShimListener(entry: ShimListenerEntry, target: object, event: unknown): void {
-  const listener = entry.listener;
-  if (typeof listener === "function") {
-    Reflect.apply(listener, target, [event]);
-    return;
-  }
-  const handler = listener.handleEvent;
-  if (typeof handler !== "function") throw new TypeError("handleEvent is not callable");
-  Reflect.apply(handler, listener, [event]);
-}
-
-function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: any): boolean {
-  try {
-    Object.defineProperty(event, "target", { value: target, configurable: true });
-    Object.defineProperty(event, "currentTarget", { value: target, configurable: true });
-    Object.defineProperty(event, "srcElement", { value: target, configurable: true });
-  } catch {}
-  const type = event && typeof event.type === "string" ? event.type : "";
-  const captureListeners = entries.filter((entry) => entry.type === type && entry.capture);
-  const bubbleListeners = entries.filter((entry) => entry.type === type && !entry.capture);
-  for (const entry of [...captureListeners, ...bubbleListeners]) {
-    if (entry.once) {
-      const index = entries.indexOf(entry);
-      if (index !== -1) entries.splice(index, 1);
-    }
-    try {
-      callShimListener(entry, target, event);
-    } catch (error) {
-      try {
-        console.error(error);
-      } catch {}
-    }
-  }
-  return !(event && event.defaultPrevented);
-}
 
 // The module URLs this navigate baked as JSON records. Module-private: page code can read the
 // set only through the closures below, so it cannot widen the trusted types.
@@ -200,24 +107,9 @@ function importModuleType(options: unknown): string | undefined {
   return type;
 }
 
-// SVGAnimatedString is absent from the pinned IDL. It is an interface, not a
-// constructor: new SVGAnimatedString() throws, as in Chrome.
+// SVGAnimatedString is published from dom-shim's svg-types (built.svgTypes), where it is an
+// interface: `new` throws.
 // https://svgwg.org/svg2-draft/types.html#InterfaceSVGAnimatedString
-const SVGAnimatedString = class SVGAnimatedString {
-  #value = "";
-  constructor() {
-    throw new TypeError("Illegal constructor");
-  }
-  get baseVal(): string {
-    return this.#value;
-  }
-  set baseVal(value: string) {
-    this.#value = String(value);
-  }
-  get animVal(): string {
-    return this.#value;
-  }
-};
 
 type KeyUsageInput = Iterable<string> | ArrayLike<string>;
 
@@ -235,29 +127,6 @@ const nativeEventTargetAdd = nativeEventTargetPrototype?.addEventListener;
 const nativeEventTargetRemove = nativeEventTargetPrototype?.removeEventListener;
 const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const NativeTextDecoder = ksGlobal.TextDecoder;
-
-const charsetOf = (mime: string | null | undefined): string | null =>
-  /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(mime || "")?.[1] ?? null;
-
-function xhrTextResponse(
-  buf: ArrayBuffer,
-  responseType: string,
-  overrideMime: string | undefined,
-  responseMime: string | null,
-): string {
-  const bytes = new Uint8Array(buf);
-  let label = "utf-8";
-  if (responseType === "json") {
-  } else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = "utf-8";
-  else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
-  else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
-  else label = charsetOf(overrideMime) ?? charsetOf(responseMime) ?? "utf-8";
-  try {
-    return new NativeTextDecoder(label).decode(bytes);
-  } catch {
-    return new NativeTextDecoder("utf-8").decode(bytes);
-  }
-}
 
 const shimEventTargetMethods = new WeakMap<
   object,
@@ -338,12 +207,15 @@ export function defineEnumerableProto(proto: object, methods: Record<string, Fun
   }
 }
 
-// WebIDL makes event handler attributes enumerable own accessors of the interface
-// prototype; the host defines them non-enumerable.
-function makeEventHandlersEnumerable(proto: object, names: readonly string[]): void {
-  for (const name of names) {
-    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-    if (descriptor) Object.defineProperty(proto, name, { ...descriptor, enumerable: true });
+function copyMissingOwnProperties(source: unknown, target: object): void {
+  if (!source || typeof source !== "object") return;
+  for (const key of Object.keys(source)) {
+    if (key in target) continue;
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (!desc) continue;
+    try {
+      Object.defineProperty(target, key, desc);
+    } catch {}
   }
 }
 
@@ -568,6 +440,23 @@ export function installGlobals(
     const bag = built ? built.eventHandlerNames : undefined;
     return bag && typeof bag === "object" ? Reflect.get(bag, key) : undefined;
   };
+  // The names of an interface map the built document installs on globalThis (the SVG element
+  // interfaces and the SVG animated/value types), for the window mirror at the end.
+  const builtInterfaceNames = (key: "svgElementInterfaces" | "svgTypes"): string[] => {
+    const map: unknown = built ? Reflect.get(built, key) : undefined;
+    return map !== null && typeof map === "object" ? Object.keys(map) : [];
+  };
+  // The same maps, published on globalThis. Their members are interface objects and the
+  // SVGUnitTypes constant object.
+  const installBuiltInterfaces = (key: "svgElementInterfaces" | "svgTypes"): void => {
+    const map: unknown = built ? Reflect.get(built, key) : undefined;
+    if (map === null || typeof map !== "object") return;
+    for (const [name, value] of Object.entries(map)) {
+      if (typeof value === "function" || (value !== null && typeof value === "object")) {
+        Reflect.set(globalThis, name, value);
+      }
+    }
+  };
   const copyHandlerAccessors = (proto: object | undefined, names: unknown) => {
     if (!proto || !Array.isArray(names)) return;
     const preserveFunctionShape = (wrapped: Function, originalFunction: Function): void => {
@@ -765,7 +654,12 @@ export function installGlobals(
   }
   if (!ksGlobal.__ks_resolve_import_map) {
     ksGlobal.__ks_resolve_import_map = function (spec: unknown, referrerUrl?: string): string {
-      return resolveImportMap(spec, referrerUrl || ksGlobal.location?.href || "about:blank");
+      const ref = referrerUrl || ksGlobal.location?.href || "about:blank";
+      const specText = String(spec);
+      const runtimeResolved = resolveActiveRuntimeImportMap(specText, ref);
+      const resolved = runtimeResolved !== null ? runtimeResolved : resolveImportMap(spec, ref);
+      recordResolvedModuleSpecifier(specText, ref);
+      return resolved;
     };
   }
   if (!ksGlobal.__ks_import) {
@@ -870,6 +764,7 @@ export function installGlobals(
       }
     } catch {}
     globalThis.history = win.history;
+    if ((win as any).navigation) (globalThis as any).navigation = (win as any).navigation;
     ksGlobal.self = win;
     try {
       ksGlobal.postMessage = function (...a: any[]) {
@@ -1027,15 +922,44 @@ export function installGlobals(
             proto === Object.prototype || proto === null || (isBridged(value) && isBridged(proto))
           );
         };
-        const containsBridged = (value: unknown, seen: WeakSet<object>): boolean => {
+        const containsInGraph = (
+          value: unknown,
+          seen: WeakSet<object>,
+          matches: (obj: Record<string, unknown>) => boolean,
+          budget?: { left: number },
+        ): boolean => {
           if (value === null || typeof value !== "object") return false;
+          if (budget !== undefined && budget.left-- <= 0) return false;
           const objectValue = value as Record<string, unknown>;
           if (seen.has(objectValue)) return false;
           seen.add(objectValue);
-          if (isBridged(objectValue)) return true;
+          if (matches(objectValue)) return true;
+          if (Array.isArray(objectValue)) {
+            for (let i = 0; i < objectValue.length; i++) {
+              if (containsInGraph(objectValue[i], seen, matches, budget)) return true;
+            }
+            return false;
+          }
+          if (objectValue instanceof Map) {
+            for (const [k, v] of objectValue) {
+              if (
+                containsInGraph(k, seen, matches, budget) ||
+                containsInGraph(v, seen, matches, budget)
+              ) {
+                return true;
+              }
+            }
+            return false;
+          }
+          if (objectValue instanceof Set) {
+            for (const v of objectValue) {
+              if (containsInGraph(v, seen, matches, budget)) return true;
+            }
+            return false;
+          }
           if (!isContainer(objectValue)) return false;
           for (const key of Object.keys(objectValue)) {
-            if (containsBridged(objectValue[key], seen)) return true;
+            if (containsInGraph(objectValue[key], seen, matches, budget)) return true;
           }
           return false;
         };
@@ -1070,65 +994,132 @@ export function installGlobals(
         // a real node into a plain object, while still cloning plain objects that
         // happen to have `nodeType`/`nodeName` properties.
         // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-        const findNode = (
-          value: unknown,
-          seen: WeakSet<object>,
-          budget: { left: number },
-        ): boolean => {
-          if (value === null || typeof value !== "object") return false;
-          if (budget.left-- <= 0) return false;
-          const objectValue = value as Record<string, unknown>;
-          if (seen.has(objectValue)) return false;
-          seen.add(objectValue);
-          if (typeof objectValue.nodeType === "number" && isDomNode(objectValue)) return true;
-          if (Array.isArray(objectValue)) {
-            for (let i = 0; i < objectValue.length; i++) {
-              const item = objectValue[i];
-              if (item !== null && typeof item === "object" && findNode(item, seen, budget)) {
-                return true;
-              }
-            }
-            return false;
+        const isDomNodeEntry = (obj: Record<string, unknown>): boolean =>
+          typeof obj.nodeType === "number" && isDomNode(obj);
+        const IMAGE_DATA_TAG = "__ks_image_data_clone__";
+        const isImageDataInstance = (v: unknown): boolean => {
+          const Ctor = ksGlobal.ImageData;
+          return typeof Ctor === "function" && v instanceof (Ctor as any);
+        };
+        const encodeImageData = (value: unknown, memo: WeakMap<object, unknown>): unknown => {
+          if (value === null || typeof value !== "object") return value;
+          if (memo.has(value)) return memo.get(value);
+          if (isImageDataInstance(value)) {
+            const img = value as {
+              data: Uint8ClampedArray;
+              width: number;
+              height: number;
+              colorSpace?: string;
+            };
+            const sentinel = {
+              [IMAGE_DATA_TAG]: true,
+              data: img.data,
+              width: img.width,
+              height: img.height,
+              colorSpace: img.colorSpace ?? "srgb",
+            };
+            memo.set(value, sentinel);
+            return sentinel;
           }
-          if (objectValue instanceof Map) {
-            for (const [k, v] of objectValue) {
-              if (findNode(k, seen, budget) || findNode(v, seen, budget)) return true;
-            }
-            return false;
+          if (Array.isArray(value)) {
+            const out: unknown[] = new Array(value.length);
+            memo.set(value, out);
+            for (let i = 0; i < value.length; i++) out[i] = encodeImageData(value[i], memo);
+            return out;
           }
-          if (objectValue instanceof Set) {
-            for (const v of objectValue) {
-              if (findNode(v, seen, budget)) return true;
+          if (value instanceof Map) {
+            const out = new Map();
+            memo.set(value, out);
+            for (const [k, v] of value) {
+              out.set(encodeImageData(k, memo), encodeImageData(v, memo));
             }
-            return false;
+            return out;
           }
-          if (!isContainer(objectValue)) return false;
-          for (const key of Object.keys(objectValue)) {
-            const prop = objectValue[key];
-            if (prop !== null && typeof prop === "object" && findNode(prop, seen, budget)) {
-              return true;
+          if (value instanceof Set) {
+            const out = new Set();
+            memo.set(value, out);
+            for (const v of value) out.add(encodeImageData(v, memo));
+            return out;
+          }
+          if (!isContainer(value)) return value;
+          const out: Record<string, unknown> = {};
+          memo.set(value, out);
+          for (const key of Object.keys(value as Record<string, unknown>)) {
+            out[key] = encodeImageData((value as Record<string, unknown>)[key], memo);
+          }
+          return out;
+        };
+        const decodeImageData = (value: unknown, memo: WeakMap<object, unknown>): unknown => {
+          if (value === null || typeof value !== "object") return value;
+          if (memo.has(value)) return memo.get(value);
+          const rec = value as Record<string, unknown>;
+          if (rec[IMAGE_DATA_TAG] === true) {
+            const Ctor = ksGlobal.ImageData as any;
+            const revived =
+              typeof Ctor === "function"
+                ? new Ctor(rec.data, rec.width, rec.height, { colorSpace: rec.colorSpace })
+                : {
+                    data: rec.data,
+                    width: rec.width,
+                    height: rec.height,
+                    colorSpace: rec.colorSpace,
+                  };
+            memo.set(value, revived);
+            return revived;
+          }
+          if (Array.isArray(value)) {
+            memo.set(value, value);
+            for (let i = 0; i < value.length; i++) value[i] = decodeImageData(value[i], memo);
+            return value;
+          }
+          if (value instanceof Map) {
+            memo.set(value, value);
+            const entries = Array.from(value.entries());
+            value.clear();
+            for (const [k, v] of entries) {
+              value.set(decodeImageData(k, memo), decodeImageData(v, memo));
             }
+            return value;
           }
-          return false;
+          if (value instanceof Set) {
+            memo.set(value, value);
+            const items = Array.from(value);
+            value.clear();
+            for (const v of items) value.add(decodeImageData(v, memo));
+            return value;
+          }
+          if (!isContainer(value)) return value;
+          memo.set(value, value);
+          for (const key of Object.keys(rec)) {
+            rec[key] = decodeImageData(rec[key], memo);
+          }
+          return value;
         };
         // Native structuredClone cannot traverse Boa proxies; materialize bridged containers first.
         const wrapped: StructuredCloneFunction = function structuredClone(
           value: unknown,
           options?: unknown,
         ): unknown {
-          if (findNode(value, new WeakSet(), { left: 10_000 })) {
+          if (containsInGraph(value, new WeakSet(), isDomNodeEntry, { left: 10_000 })) {
             throw new DOMException("Node object could not be cloned.", "DataCloneError");
           }
           let bridged = false;
           try {
-            bridged = ks_bridge_ever_minted() && containsBridged(value, new WeakSet());
+            bridged = ks_bridge_ever_minted() && containsInGraph(value, new WeakSet(), isBridged);
           } catch {
-            bridged = containsBridged(value, new WeakSet());
+            bridged = containsInGraph(value, new WeakSet(), isBridged);
           }
           const materializedValue = bridged ? materialize(value, new WeakMap()) : value;
-          return options === undefined
-            ? nativeSC(materializedValue)
-            : nativeSC(materializedValue, options);
+          const hasImageData = containsInGraph(
+            materializedValue,
+            new WeakSet(),
+            isImageDataInstance,
+          );
+          const toClone = hasImageData
+            ? encodeImageData(materializedValue, new WeakMap())
+            : materializedValue;
+          const cloned = options === undefined ? nativeSC(toClone) : nativeSC(toClone, options);
+          return hasImageData ? decodeImageData(cloned, new WeakMap()) : cloned;
         };
         pageGlobal.structuredClone = wrapped;
       }
@@ -1341,94 +1332,7 @@ export function installGlobals(
     } catch {}
 
     {
-      const RealAbortController: typeof AbortController | undefined = ksGlobal.AbortController;
-      if (typeof RealAbortController === "function" && !(RealAbortController as any).__ks_lazy) {
-        const NativeAbortController: typeof AbortController = RealAbortController;
-        class LazyAbortController {
-          private _real: AbortController | null = null;
-          private _aborted = false;
-          private _reason: unknown = undefined;
-          private _listeners: Array<[string, (event: any) => void, any]> = [];
-          private _fakeSignal: any = null;
-          static __ks_lazy = true;
-          private _ensure(): AbortController | null {
-            if (this._real) return this._real;
-            try {
-              const controller = new NativeAbortController();
-              for (const [type, listener, options] of this._listeners) {
-                try {
-                  controller.signal.addEventListener(type, listener, options);
-                } catch {}
-              }
-              if (this._aborted) controller.abort(this._reason as any);
-              this._real = controller;
-              return controller;
-            } catch {
-              return null;
-            }
-          }
-          get signal(): any {
-            const real = this._ensure();
-            if (real) return real.signal;
-            if (!this._fakeSignal) {
-              const owner = this;
-              this._fakeSignal = {
-                get aborted() {
-                  return owner._aborted;
-                },
-                get reason() {
-                  return owner._reason;
-                },
-                throwIfAborted() {
-                  if (owner._aborted) {
-                    throw owner._reason ?? new DOMException("aborted", "AbortError");
-                  }
-                },
-                addEventListener(type: string, listener: any, options?: any) {
-                  owner._listeners.push([type, listener, options]);
-                  if (owner._real) {
-                    try {
-                      owner._real.signal.addEventListener(type, listener, options);
-                    } catch {}
-                  }
-                },
-                removeEventListener(type: string, listener: any) {
-                  owner._listeners = owner._listeners.filter(
-                    ([eventType, registeredListener]) =>
-                      !(eventType === type && registeredListener === listener),
-                  );
-                },
-                dispatchEvent() {
-                  return false;
-                },
-                onabort: null as any,
-              };
-            }
-            return this._fakeSignal;
-          }
-          abort(reason?: unknown) {
-            if (this._real) return this._real.abort(reason as any);
-            if (this._aborted) return;
-            this._aborted = true;
-            this._reason = reason ?? new DOMException("The operation was aborted.", "AbortError");
-            const event = { type: "abort", target: this._fakeSignal };
-            for (const [type, listener] of this._listeners) {
-              if (type !== "abort") continue;
-              try {
-                listener.call(this._fakeSignal, event);
-              } catch {}
-            }
-            if (this._fakeSignal && typeof this._fakeSignal.onabort === "function") {
-              try {
-                this._fakeSignal.onabort(event);
-              } catch {}
-            }
-          }
-        }
-        try {
-          ksGlobal.AbortController = LazyAbortController;
-        } catch {}
-      }
+      installLazyAbortController(ksGlobal);
 
       const realCrypto: Crypto | undefined = ksGlobal.crypto;
       if (
@@ -1519,169 +1423,20 @@ export function installGlobals(
       const EventTargetConstructor =
         (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget;
       if (typeof EventTargetConstructor === "function") {
-        // Every channel in this realm that shares an origin and name receives a posted message.
-        // Opaque origins are keyed by their per-document id so sandboxed documents never hear
-        // each other. Peers are held weakly and pruned on register/post so a channel the page
-        // drops without closing does not keep its realm graph alive.
-        const peersByOriginAndName = new Map<string, Set<WeakRef<BroadcastChannel>>>();
-        const livePeers = (registryKey: string): Set<WeakRef<BroadcastChannel>> | undefined => {
-          const peers = peersByOriginAndName.get(registryKey);
-          if (!peers) return undefined;
-          for (const peerRef of peers) {
-            if (peerRef.deref() === undefined) peers.delete(peerRef);
-          }
-          if (peers.size === 0) {
-            peersByOriginAndName.delete(registryKey);
-            return undefined;
-          }
-          return peers;
-        };
-        const cloneForBroadcast = (value: unknown): unknown => {
-          const clone =
+        installBroadcastChannel(ksGlobal, {
+          EventTarget: EventTargetConstructor,
+          getOrigin: () => ({
+            origin: state.documentOrigin,
+            opaqueOriginId: state.opaqueOriginId,
+          }),
+          getMessageEventCtor: () => ksEventCtors.MessageEvent,
+          getDOMExceptionCtor: () => ksGlobal.DOMException,
+          structuredClone: (value: unknown, options?: StructuredSerializeOptions) =>
             typeof ksGlobal.structuredClone === "function"
-              ? ksGlobal.structuredClone
-              : typeof globalThis.structuredClone === "function"
-                ? globalThis.structuredClone
-                : null;
-          return clone ? clone(value) : value;
-        };
-        class BroadcastChannel extends EventTargetConstructor {
-          private _name: string;
-          private _origin: string;
-          private _registryKey: string;
-          private _closed = false;
-          private _listeners: ShimListenerEntry[] = [];
-          private _onmessage: ((event: any) => void) | null = null;
-          private _onmessageerror: ((event: any) => void) | null = null;
-          __ksOwnerIframe?: { isConnected?: boolean };
-          constructor(name: string) {
-            super();
-            if (arguments.length === 0) {
-              throw new TypeError(
-                "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
-              );
-            }
-            this._name = String(name);
-            this._origin = state.documentOrigin === "" ? "null" : state.documentOrigin;
-            // Same origin and same name share a bucket. An opaque document also needs its
-            // per-document id so two sandboxed documents never hear each other.
-            const originKey =
-              this._origin === "null" ? `null:${state.opaqueOriginId}` : this._origin;
-            this._registryKey = `${originKey}\u0000${this._name}`;
-            const registered = livePeers(this._registryKey);
-            const peers = registered ?? new Set<WeakRef<BroadcastChannel>>();
-            if (!registered) {
-              // A page that keeps opening channels under fresh names would otherwise leave one
-              // bucket per abandoned (origin, name) forever. Past the cap, prune every bucket
-              // before adding another so the map stays bounded by live peers, not by history.
-              if (peersByOriginAndName.size > MAX_BROADCAST_CHANNEL_BUCKETS) {
-                for (const key of [...peersByOriginAndName.keys()]) livePeers(key);
-              }
-              peersByOriginAndName.set(this._registryKey, peers);
-            }
-            peers.add(new WeakRef(this));
-          }
-          get name(): string {
-            return this._name;
-          }
-          get onmessage(): ((event: any) => void) | null {
-            return this._onmessage;
-          }
-          set onmessage(handler: any) {
-            const next = typeof handler === "function" ? handler : null;
-            setShimHandler(this._listeners, "message", this._onmessage, next);
-            this._onmessage = next;
-          }
-          get onmessageerror(): ((event: any) => void) | null {
-            return this._onmessageerror;
-          }
-          set onmessageerror(handler: any) {
-            const next = typeof handler === "function" ? handler : null;
-            setShimHandler(this._listeners, "messageerror", this._onmessageerror, next);
-            this._onmessageerror = next;
-          }
-          addEventListener(type: string, listener: any, options?: any): void {
-            addShimListener(this._listeners, type, listener, options);
-          }
-          removeEventListener(type: string, listener: any, options?: any): void {
-            removeShimListener(this._listeners, type, listener, options);
-          }
-          dispatchEvent(event: any): boolean {
-            return dispatchShimEvent(this, this._listeners, event);
-          }
-          _receive(origin: string, data: unknown): void {
-            const ownerIframe = this.__ksOwnerIframe;
-            if (ownerIframe && ownerIframe.isConnected === false) return;
-            if (this._closed) return;
-            const MessageEventConstructor: any = ksEventCtors.MessageEvent;
-            if (typeof MessageEventConstructor !== "function") return;
-            let event: any;
-            try {
-              const createTrusted = MessageEventConstructor.__ksCreateTrusted;
-              event =
-                typeof createTrusted === "function"
-                  ? createTrusted("message", {
-                      data: cloneForBroadcast(data),
-                      origin,
-                      ports: [],
-                    })
-                  : new MessageEventConstructor("message", {
-                      data: cloneForBroadcast(data),
-                      origin,
-                      ports: [],
-                    });
-            } catch {
-              return;
-            }
-            try {
-              Object.defineProperty(event, "ports", {
-                value: Object.freeze([]),
-                configurable: true,
-                enumerable: true,
-              });
-            } catch {}
-            this.dispatchEvent(event);
-          }
-          postMessage(message?: unknown): void {
-            if (arguments.length === 0) {
-              throw new TypeError(
-                "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
-              );
-            }
-            const ownerIframe = this.__ksOwnerIframe;
-            if (this._closed) {
-              throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
-            }
-            // Serialize once at post time so an uncloneable value throws DataCloneError
-            // synchronously, then deserialize per receiver inside the queued task.
-            const cloned = cloneForBroadcast(message);
-            if (ownerIframe && ownerIframe.isConnected === false) return;
-            const peers = livePeers(this._registryKey);
-            if (!peers) return;
-            for (const peerRef of [...peers]) {
-              const peer = peerRef.deref();
-              if (!peer || peer === this) continue;
-              queuePortTask(() => {
-                if (peer._closed) return;
-                peer._receive(this._origin, cloned);
-              });
-            }
-          }
-          close(): void {
-            if (this._closed) return;
-            this._closed = true;
-            const peers = peersByOriginAndName.get(this._registryKey);
-            if (!peers) return;
-            for (const peerRef of peers) {
-              if (peerRef.deref() === this) peers.delete(peerRef);
-            }
-            if (peers.size === 0) peersByOriginAndName.delete(this._registryKey);
-          }
-        }
-        makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
-        try {
-          ksGlobal.BroadcastChannel = BroadcastChannel;
-        } catch {}
+              ? ksGlobal.structuredClone(value, options)
+              : globalThis.structuredClone(value, options),
+          queueTask: queuePortTask,
+        });
       }
     }
 
@@ -1815,6 +1570,7 @@ export function installGlobals(
       queuePortTask,
       () => !state.scriptExecutionDisabled,
       ks_is_bridged,
+      (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget,
     );
 
     for (const eventName of Object.keys(built)) {
@@ -1840,6 +1596,24 @@ export function installGlobals(
     if (built.TransitionEvent) globalThis.TransitionEvent = built.TransitionEvent;
     if (built.AnimationEvent) globalThis.AnimationEvent = built.AnimationEvent;
     if (built.Animation) ksGlobal.Animation = built.Animation;
+    if (built.CSSAnimation) ksGlobalByKey.CSSAnimation = built.CSSAnimation;
+    if (built.CSSTransition) ksGlobalByKey.CSSTransition = built.CSSTransition;
+    if (built.CSSPropertyRule) ksGlobalByKey.CSSPropertyRule = built.CSSPropertyRule;
+    if (built.CSSViewTransitionRule) {
+      ksGlobalByKey.CSSViewTransitionRule = built.CSSViewTransitionRule;
+    }
+    if (built.CSSScopeRule) ksGlobalByKey.CSSScopeRule = built.CSSScopeRule;
+    if (built.CSSNestedDeclarations) {
+      ksGlobalByKey.CSSNestedDeclarations = built.CSSNestedDeclarations;
+    }
+    if (built.CSSStartingStyleRule) {
+      ksGlobalByKey.CSSStartingStyleRule = built.CSSStartingStyleRule;
+    }
+    if (built.DataTransfer) ksGlobalByKey.DataTransfer = built.DataTransfer;
+    if (built.DataTransferItem) ksGlobalByKey.DataTransferItem = built.DataTransferItem;
+    if (built.DataTransferItemList) ksGlobalByKey.DataTransferItemList = built.DataTransferItemList;
+    if (built.ClipboardEvent) ksGlobalByKey.ClipboardEvent = built.ClipboardEvent;
+    if (built.VTTCue) ksGlobalByKey.VTTCue = built.VTTCue;
     if (built.AnimationEffect) ksGlobal.AnimationEffect = built.AnimationEffect;
     if (built.KeyframeEffect) ksGlobal.KeyframeEffect = built.KeyframeEffect;
     if (built.AnimationTimeline) ksGlobal.AnimationTimeline = built.AnimationTimeline;
@@ -1864,6 +1638,7 @@ export function installGlobals(
     if (built.Element) globalThis.Element = built.Element;
     if (built.HTMLElement) globalThis.HTMLElement = built.HTMLElement;
     if (built.Node) globalThis.Node = built.Node;
+    if (built.CloseWatcher) globalThis.CloseWatcher = built.CloseWatcher;
     if (built.Window) globalThis.Window = built.Window;
     if (built.ModelContext) globalThis.ModelContext = built.ModelContext;
     if (built.Tool) Reflect.set(globalThis, "Tool", built.Tool);
@@ -1884,9 +1659,9 @@ export function installGlobals(
               : Object) as any) {};
       copyHandlerAccessors(__svgBase.prototype, handlerNames("all"));
       Reflect.set(globalThis, "SVGElement", __svgBase);
-      if (typeof Reflect.get(globalThis, "SVGAnimatedString") !== "function") {
-        Reflect.set(globalThis, "SVGAnimatedString", SVGAnimatedString);
-      }
+      // The shim's real interfaces, when this realm built a document. Their inheritance chain
+      // (SVGGeometryElement, SVGTextPositioningElement, ...) must not be re-parented.
+      installBuiltInterfaces("svgElementInterfaces");
       for (const constructorName of [
         "SVGAElement",
         "SVGSVGElement",
@@ -1919,16 +1694,8 @@ export function installGlobals(
         "SVGGraphicsElement",
         "SVGGeometryElement",
       ]) {
-        let svgInterface = Reflect.get(globalThis, constructorName);
-        if (typeof svgInterface !== "function") {
-          svgInterface = class extends (__svgBase as any) {};
-          Reflect.set(globalThis, constructorName, svgInterface);
-        }
-        // Every SVG element interface inherits from SVGElement, which inherits
-        // the Element members (style, SVG timing) that pages rely on.
-        // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
-        if (Object.getPrototypeOf(svgInterface.prototype) !== (__svgBase as any).prototype) {
-          Reflect.setPrototypeOf(svgInterface.prototype, (__svgBase as any).prototype);
+        if (typeof Reflect.get(globalThis, constructorName) !== "function") {
+          Reflect.set(globalThis, constructorName, class extends (__svgBase as any) {});
         }
       }
       const svgRoot = Reflect.get(globalThis, "SVGSVGElement");
@@ -1936,18 +1703,9 @@ export function installGlobals(
         typeof svgRoot === "function" ? svgRoot.prototype : undefined,
         handlerNames("window"),
       );
-      try {
-        Object.defineProperty(Reflect.get(globalThis, "SVGSVGElement"), Symbol.hasInstance, {
-          value: (element: unknown) =>
-            !!element &&
-            typeof element === "object" &&
-            Reflect.get(element, "nodeType") === 1 &&
-            String(Reflect.get(element, "localName") || "").toLowerCase() === "svg",
-          configurable: true,
-        });
-      } catch (error) {
-        console.warn("[kitesurf] SVGSVGElement hasInstance override failed:", error);
-      }
+      // The animated and value interfaces are plain constructors: page code reads them, and
+      // `new` throws for each from its own token check.
+      installBuiltInterfaces("svgTypes");
     } catch (error) {
       console.warn("[kitesurf] SVG constructor install failed:", error);
     }
@@ -1995,6 +1753,60 @@ export function installGlobals(
       }
       ksGlobal.EventTarget = built.EventTarget;
     }
+    patchAbortSignalInterface(ksGlobal, ksGlobal.EventTarget);
+    installSharedWorkerInterface(ksGlobal, ksGlobal.EventTarget);
+    for (const constructorName of [
+      "ToggleEvent",
+      "CommandEvent",
+      "FormDataEvent",
+      "PageSwapEvent",
+      "PageRevealEvent",
+      "ProgressEvent",
+      "DOMPointReadOnly",
+      "DOMPoint",
+      "DOMQuad",
+      "DOMMatrixReadOnly",
+      "DOMMatrix",
+      "WebKitCSSMatrix",
+      "TextMetrics",
+      "ImageData",
+      "OffscreenCanvas",
+      "OffscreenCanvasRenderingContext2D",
+      "ImageBitmapRenderingContext",
+      "ElementInternals",
+      "CustomStateSet",
+      "CustomElementRegistry",
+      "Navigation",
+      "NavigateEvent",
+      "NavigationHistoryEntry",
+      "NavigationDestination",
+      "NavigationTransition",
+      "NavigationActivation",
+      "NavigationCurrentEntryChangeEvent",
+      "NavigationPrecommitController",
+      "MediaError",
+      "TimeRanges",
+      "AudioTrack",
+      "AudioTrackList",
+      "VideoTrack",
+      "VideoTrackList",
+      "MediaQueryList",
+      "MediaQueryListEvent",
+      "CSSRuleList",
+      "StyleSheetList",
+      "CSSStyleProperties",
+      "CSSPageDescriptors",
+      "DOMStringList",
+      "HTMLAllCollection",
+      "Sanitizer",
+      "NodeRange",
+      "CaretPosition",
+      "NotRestoredReasonDetails",
+      "NotRestoredReasons",
+      "VisibilityStateEntry",
+    ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
+      if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
+    }
     if (built.Observable) ksGlobalByKey.Observable = built.Observable;
     if (built.Observable && nativeEventTargetPrototype) {
       installNativeEventTargetWhen(nativeEventTargetPrototype, built.Observable);
@@ -2028,6 +1840,8 @@ export function installGlobals(
       "CSSKeyframeRule",
       "CSSCounterStyleRule",
       "CSSStyleDeclaration",
+      "CSSScopeRule",
+      "CSSNestedDeclarations",
       "MediaList",
       "StyleSheet",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
@@ -2127,9 +1941,26 @@ export function installGlobals(
           navigationUrl:
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
           EventTarget: ksGlobal.EventTarget,
+          Event: shimEventCtor("Event"),
         },
         options.resourceTimings ?? [],
       );
+      setFetchTimingHook((sample) => recordResourceTiming(sample));
+      resetKeepaliveInflightBytes();
+      try {
+        installUrlPatternShim(ksGlobal);
+      } catch {}
+      try {
+        if (typeof built.installTextEncodingShims === "function") {
+          built.installTextEncodingShims(ksGlobal);
+        }
+      } catch {}
+      const PerfEntry = ksGlobalByKey.PerformanceEntry;
+      const VisEntry = ksGlobalByKey.VisibilityStateEntry;
+      if (typeof PerfEntry === "function" && typeof VisEntry === "function") {
+        Object.setPrototypeOf(VisEntry.prototype, PerfEntry.prototype);
+        Object.setPrototypeOf(VisEntry, PerfEntry);
+      }
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
     if (typeof globalThis.MutationObserver !== "function") {
@@ -2142,254 +1973,6 @@ export function installGlobals(
         },
       });
       globalThis.MutationObserver = MutationObserverStub;
-    }
-    if (typeof globalThis.ResizeObserver !== "function") {
-      const RESIZE_OBSERVER_POLL_INTERVAL_MS = 250;
-      const RESIZE_OBSERVER_SIZE_TOLERANCE_PX = 0.5;
-      // A poll on a clean layout reads the committed boxes, since a resolve
-      // re-cascades every running animation. Every 4th poll on an animating
-      // page resolves anyway, so a size only an animation moves lands within
-      // about 1 s. A mutation dirties the layout and lands on the next poll.
-      const RESIZE_OBSERVER_ANIMATING_RESOLVE_EVERY = 4;
-      const activeResizeObservers = new Set<ResizeObserverShim>();
-      let resizeObserverPollTimer: number | null = null;
-      let resizeObserverPolledEpoch = -1;
-      let resizeObserverResolveWarned = false;
-      let resizeObserverPolls = 0;
-      const pollResizeObservers = () => {
-        if (activeResizeObservers.size === 0) {
-          if (resizeObserverPollTimer !== null) {
-            try {
-              globalThis.clearInterval(resizeObserverPollTimer);
-            } catch {}
-            resizeObserverPollTimer = null;
-          }
-          return;
-        }
-        // A box only resizes through a resolve, and a running CSS animation only advances
-        // when someone resolves, so skip only an idle page that nothing relaid out since.
-        const dom = state.dom;
-        const animating = dom?.isAnimating() === true;
-        if (
-          resizeObserverLayoutCommitted() &&
-          !animating &&
-          dom?.layoutEpoch() === resizeObserverPolledEpoch
-        )
-          return;
-        resizeObserverPolledEpoch = -1;
-        resizeObserverPolls++;
-        const measuredEpoch = pollResizeTargets(
-          animating && resizeObserverPolls % RESIZE_OBSERVER_ANIMATING_RESOLVE_EVERY === 0,
-        );
-        // A callback that relaid out may have moved boxes measured before it
-        // ran, so only an epoch nothing advanced past lets the next poll skip.
-        const settled =
-          measuredEpoch !== -1 &&
-          dom?.layoutClean() === true &&
-          dom.layoutEpoch() === measuredEpoch;
-        resizeObserverPolledEpoch = settled ? measuredEpoch : -1;
-      };
-      // Returns the layout epoch the measurements read, or -1 if unknown. The
-      // first measurement resolves if anything is pending, so the epoch read
-      // right after it is the layout every later measurement must match.
-      const pollResizeTargets = (forceResolve: boolean): number => {
-        let measuredEpoch: number | undefined;
-        for (const observer of activeResizeObservers) {
-          const changed: ResizeObserverSizes[] = [];
-          for (const target of observer._targets) {
-            const sizes = measureResizeObserverTarget(target, forceResolve);
-            forceResolve = false;
-            if (measuredEpoch === undefined) {
-              const dom = state.dom;
-              measuredEpoch = dom?.layoutClean() === true ? dom.layoutEpoch() : -1;
-            }
-            const lastSize = observer._last.get(target);
-            // Watch BOTH boxes: a padding-only change moves the border box
-            // while the content box stands still, and vice versa.
-            const moved =
-              !lastSize ||
-              Math.abs(lastSize.w - sizes.w) > RESIZE_OBSERVER_SIZE_TOLERANCE_PX ||
-              Math.abs(lastSize.h - sizes.h) > RESIZE_OBSERVER_SIZE_TOLERANCE_PX ||
-              Math.abs(lastSize.bw - sizes.bw) > RESIZE_OBSERVER_SIZE_TOLERANCE_PX ||
-              Math.abs(lastSize.bh - sizes.bh) > RESIZE_OBSERVER_SIZE_TOLERANCE_PX;
-            if (moved) {
-              observer._last.set(target, sizes);
-              changed.push(sizes);
-            }
-          }
-          if (changed.length) {
-            try {
-              observer._cb(changed.map(resizeObserverEntry), observer);
-            } catch {}
-          }
-        }
-        return measuredEpoch ?? -1;
-      };
-      const ensureResizeObserverPoll = () => {
-        if (resizeObserverPollTimer === null && globalThis.setInterval) {
-          try {
-            resizeObserverPollTimer = globalThis.setInterval(
-              pollResizeObservers,
-              RESIZE_OBSERVER_POLL_INTERVAL_MS,
-            );
-          } catch {}
-        }
-      };
-      interface ResizeObserverSizes {
-        target: unknown;
-        w: number;
-        h: number;
-        bw: number;
-        bh: number;
-      }
-      interface ResizeObserverShim {
-        _cb: (entries: unknown[], observer: ResizeObserverShim) => void;
-        _targets: Set<unknown>;
-        _last: Map<unknown, ResizeObserverSizes>;
-      }
-      const ResizeObserverStub = function (this: ResizeObserverShim, callback) {
-        this._cb = callback;
-        this._targets = new Set();
-        this._last = new Map();
-      };
-      // One wasm read per target. The CSSOM path below is only the fallback
-      // for a target the layout cannot answer for. A clean layout at the
-      // current viewport is read as committed unless the caller forces a
-      // resolve; a callback that mutated the DOM dirties it again.
-      const resizeObserverLayoutCommitted = () =>
-        state.dom?.layoutClean() === true &&
-        state.paintCacheViewportW === state.paintViewportW &&
-        state.paintCacheViewportH === state.paintViewportH;
-      const measureResizeObserverTarget = (
-        target: unknown,
-        forceResolve: boolean,
-      ): ResizeObserverSizes => {
-        const nodeId: unknown =
-          typeof target === "object" && target !== null ? Reflect.get(target, "_id") : undefined;
-        if (typeof nodeId === "number") {
-          const resolve = forceResolve || !resizeObserverLayoutCommitted();
-          try {
-            const dom = resolve ? ensurePaintDom() : state.dom;
-            const [w, h, bw, bh] = dom?.resizeObserverBoxes(nodeId, resolve) ?? [];
-            if (w !== undefined && h !== undefined && bw !== undefined && bh !== undefined) {
-              return { target, w, h, bw, bh };
-            }
-          } catch (error) {
-            // A panicked resolve has already recovered; the CSSOM read below
-            // measures what it left. Warn once so a broken poll is not silent.
-            if (!resizeObserverResolveWarned)
-              console.warn("[kitesurf] ResizeObserver poll: layout failed", error);
-            resizeObserverResolveWarned = true;
-            invalidatePaintDom();
-          }
-        }
-        return measureResizeObserverTargetFromCssom(target);
-      };
-      interface ResizeObserverCssomTarget {
-        getBoundingClientRect(): { width: number; height: number };
-        clientWidth?: unknown;
-        clientHeight?: unknown;
-      }
-      const isResizeObserverCssomTarget = (target: unknown): target is ResizeObserverCssomTarget =>
-        typeof target === "object" &&
-        target !== null &&
-        typeof Reflect.get(target, "getBoundingClientRect") === "function";
-      // A border-box request must not receive content-box numbers.
-      const measureResizeObserverTargetFromCssom = (target: unknown): ResizeObserverSizes => {
-        let borderWidth = 0;
-        let borderHeight = 0;
-        let width = 0;
-        let height = 0;
-        if (!isResizeObserverCssomTarget(target)) {
-          return { target, w: width, h: height, bw: borderWidth, bh: borderHeight };
-        }
-        try {
-          const rect = target.getBoundingClientRect();
-          borderWidth = rect.width;
-          borderHeight = rect.height;
-          width = borderWidth;
-          height = borderHeight;
-          // contentRect is the content box; clientWidth and clientHeight are the
-          // padding box, so take the padding back off.
-          const computedStyle = globalThis.getComputedStyle
-            ? globalThis.getComputedStyle(target)
-            : null;
-          const parsePixels = (value) => (value ? parseFloat(value) || 0 : 0);
-          if (computedStyle && typeof target.clientWidth === "number" && target.clientWidth > 0) {
-            width = Math.max(
-              0,
-              target.clientWidth -
-                parsePixels(computedStyle.paddingLeft) -
-                parsePixels(computedStyle.paddingRight),
-            );
-            height = Math.max(
-              0,
-              Number(target.clientHeight) -
-                parsePixels(computedStyle.paddingTop) -
-                parsePixels(computedStyle.paddingBottom),
-            );
-          }
-        } catch {}
-        return { target, w: width, h: height, bw: borderWidth, bh: borderHeight };
-      };
-      const resizeObserverEntry = ({
-        target,
-        w: width,
-        h: height,
-        bw,
-        bh,
-      }: ResizeObserverSizes) => {
-        const devicePixelRatio = Number(globalThis.devicePixelRatio) || 1;
-        return {
-          target,
-          contentRect: {
-            x: 0,
-            y: 0,
-            top: 0,
-            left: 0,
-            width,
-            height,
-            right: width,
-            bottom: height,
-          },
-          borderBoxSize: [{ inlineSize: bw, blockSize: bh }],
-          contentBoxSize: [{ inlineSize: width, blockSize: height }],
-          devicePixelContentBoxSize: [
-            {
-              inlineSize: Math.round(width * devicePixelRatio),
-              blockSize: Math.round(height * devicePixelRatio),
-            },
-          ],
-        };
-      };
-      defineEnumerableProto(ResizeObserverStub.prototype, {
-        observe(this: ResizeObserverShim, target) {
-          if (!target) return;
-          this._targets.add(target);
-          activeResizeObservers.add(this);
-          ensureResizeObserverPoll();
-          const observer = this;
-          ((globalThis.setTimeout || ((callback) => callback())) as any)(() => {
-            if (!observer._targets.has(target)) return;
-            const sizes = measureResizeObserverTarget(target, true);
-            observer._last.set(target, sizes);
-            try {
-              observer._cb([resizeObserverEntry(sizes)], observer);
-            } catch {}
-          }, 0);
-        },
-        unobserve(this: ResizeObserverShim, target) {
-          this._targets.delete(target);
-          this._last.delete(target);
-          if (this._targets.size === 0) activeResizeObservers.delete(this);
-        },
-        disconnect(this: ResizeObserverShim) {
-          this._targets.clear();
-          this._last.clear();
-          activeResizeObservers.delete(this);
-        },
-      });
-      globalThis.ResizeObserver = ResizeObserverStub;
     }
     if (typeof globalThis.Image !== "function") {
       const Image = function Image(width, height) {
@@ -2642,29 +2225,44 @@ export function installGlobals(
       }
       return result;
     };
-    ksGlobal.CSS = {
-      escape(identifier: any) {
-        return String(identifier).replace(/[^a-zA-Z0-9_-]/g, (character) => "\\" + character);
-      },
-      supports(propertyOrCondition: any, value?: any) {
-        if (typeof propertyOrCondition === "string" && typeof value === "string") {
-          return declSupported(propertyOrCondition, value);
-        }
-        if (typeof propertyOrCondition === "string") {
-          const conditionResult = evalCondition(propertyOrCondition);
-          if (conditionResult !== null) return conditionResult === true;
-          const colon = propertyOrCondition.indexOf(":");
-          if (colon > 0) {
-            return declSupported(
-              propertyOrCondition.slice(0, colon).trim(),
-              propertyOrCondition.slice(colon + 1).trim(),
-            );
-          }
-        }
-        return false;
-      },
-      registerProperty(_opts: any) {},
-    };
+    const cssNamespace: any =
+      typeof built.installCssNamespace === "function"
+        ? built.installCssNamespace(ksGlobalByKey, {
+            isDeclarationSupported: (property, value) => declSupported(property, value),
+            isSelectorSupported: (selector) => selectorSupported(selector),
+          })
+        : {
+            escape(identifier: any) {
+              return String(identifier).replace(/[^a-zA-Z0-9_-]/g, (character) => "\\" + character);
+            },
+            supports(propertyOrCondition: any, value?: any) {
+              if (typeof propertyOrCondition === "string" && typeof value === "string") {
+                return declSupported(propertyOrCondition, value);
+              }
+              if (typeof propertyOrCondition === "string") {
+                const conditionResult = evalCondition(propertyOrCondition);
+                if (conditionResult !== null) return conditionResult === true;
+                const colon = propertyOrCondition.indexOf(":");
+                if (colon > 0) {
+                  return declSupported(
+                    propertyOrCondition.slice(0, colon).trim(),
+                    propertyOrCondition.slice(colon + 1).trim(),
+                  );
+                }
+              }
+              return false;
+            },
+            registerProperty(_opts: any) {},
+          };
+    if (typeof built.registerProperty === "function") {
+      Object.defineProperty(cssNamespace, "registerProperty", {
+        value: built.registerProperty,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+    ksGlobal.CSS = cssNamespace;
     for (const unit of [
       "number",
       "percent",
@@ -2730,7 +2328,7 @@ export function installGlobals(
       "dppx",
       "fr",
     ]) {
-      ksGlobal.CSS[unit] = (value: number) => new built.CSSUnitValue(value, unit);
+      cssNamespace[unit] = (value: number) => new built.CSSUnitValue(value, unit);
     }
     class Highlight extends Set<unknown> {
       priority = 0;
@@ -2758,310 +2356,45 @@ export function installGlobals(
     }
     ksGlobal.Highlight = Highlight;
     ksGlobal.HighlightRegistry = HighlightRegistry;
-    ksGlobal.CSS.highlights = new HighlightRegistry();
+    cssNamespace.highlights = new HighlightRegistry();
     // WebIDL §3.7.3: namespace objects expose a non-writable, configurable @@toStringTag.
     // https://webidl.spec.whatwg.org/#es-namespaces
-    Object.defineProperty(ksGlobal.CSS, Symbol.toStringTag, {
+    Object.defineProperty(cssNamespace, Symbol.toStringTag, {
       value: "CSS",
       writable: false,
       enumerable: false,
       configurable: true,
     });
-    if (typeof globalThis.matchMedia !== "function") {
-      const MEDIA_QUERY_EM_REFERENCE_PX = 16;
-      const MEDIA_QUERY_PERCENT_SCALE = 100;
-      const MEDIA_QUERY_DPI_PER_DPPX = 96;
-      const MEDIA_QUERY_DPCM_PER_DPPX = 37.7953;
-      const mediaState = {
-        get width() {
-          return Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX;
-        },
-        get height() {
-          return Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX;
-        },
-        get dpr() {
-          return Number(globalThis.devicePixelRatio) || 1;
-        },
-        get colorScheme(): "light" | "dark" | "no-preference" {
-          return state.darkColorScheme ? "dark" : "light";
-        },
-        reducedMotion: "no-preference" as "reduce" | "no-preference",
-        contrast: "no-preference" as "more" | "less" | "no-preference",
-        hover: "hover" as "hover" | "none",
-        pointer: "fine" as "fine" | "coarse" | "none",
-        displayMode: "browser" as string,
-        forcedColors: "none" as "active" | "none",
-        colorBits: 8,
-        mediaType: "screen" as "screen" | "print" | "all",
-      };
-
-      const parseLength = (valueText: string): number => {
-        const match = /^(-?\d+(?:\.\d+)?)\s*(px|em|rem|vw|vh|%)?$/.exec(valueText.trim());
-        if (!match) return NaN;
-        const numericValue = parseFloat(match[1]);
-        const unit = (match[2] || "px").toLowerCase();
-        switch (unit) {
-          case "px":
-            return numericValue;
-          case "em":
-          case "rem":
-            return numericValue * MEDIA_QUERY_EM_REFERENCE_PX;
-          case "vw":
-          case "%":
-            return (numericValue / MEDIA_QUERY_PERCENT_SCALE) * mediaState.width;
-          case "vh":
-            return (numericValue / MEDIA_QUERY_PERCENT_SCALE) * mediaState.height;
-          default:
-            return NaN;
-        }
-      };
-      const parseResolution = (valueText: string): number => {
-        const match = /^(\d+(?:\.\d+)?)\s*(dpi|dppx|dpcm)$/.exec(valueText.trim());
-        if (!match) return NaN;
-        const numericValue = parseFloat(match[1]);
-        const unit = match[2].toLowerCase();
-        if (unit === "dppx") return numericValue;
-        if (unit === "dpi") return numericValue / MEDIA_QUERY_DPI_PER_DPPX;
-        if (unit === "dpcm") return numericValue / MEDIA_QUERY_DPCM_PER_DPPX;
-        return NaN;
-      };
-
-      const evalFeature = (raw: string): boolean => {
-        const inner = raw.replace(/^\(/, "").replace(/\)$/, "").trim();
-        const colon = inner.indexOf(":");
-        const name = (colon === -1 ? inner : inner.slice(0, colon)).trim().toLowerCase();
-        const value =
-          colon === -1
-            ? ""
-            : inner
-                .slice(colon + 1)
-                .trim()
-                .toLowerCase();
-        const widthMatch = name.match(/^(min-|max-)?(device-)?width$/);
-        if (widthMatch) {
-          const requestedWidth = parseLength(value);
-          if (isNaN(requestedWidth)) return false;
-          if (name.startsWith("min-")) return mediaState.width >= requestedWidth;
-          if (name.startsWith("max-")) return mediaState.width <= requestedWidth;
-          return mediaState.width === requestedWidth;
-        }
-        const heightMatch = name.match(/^(min-|max-)?(device-)?height$/);
-        if (heightMatch) {
-          const requestedHeight = parseLength(value);
-          if (isNaN(requestedHeight)) return false;
-          if (name.startsWith("min-")) return mediaState.height >= requestedHeight;
-          if (name.startsWith("max-")) return mediaState.height <= requestedHeight;
-          return mediaState.height === requestedHeight;
-        }
-        if (name === "orientation") {
-          const portrait = mediaState.height >= mediaState.width;
-          return value === "portrait" ? portrait : value === "landscape" ? !portrait : false;
-        }
-        if (name === "prefers-color-scheme") {
-          return value === mediaState.colorScheme;
-        }
-        if (name === "prefers-reduced-motion") {
-          return value === mediaState.reducedMotion;
-        }
-        if (name === "prefers-contrast") {
-          return value === mediaState.contrast;
-        }
-        if (name === "hover" || name === "any-hover") {
-          return value === mediaState.hover;
-        }
-        if (name === "pointer" || name === "any-pointer") {
-          return value === mediaState.pointer;
-        }
-        if (/^(min-|max-)?resolution$/.test(name)) {
-          const resolution = parseResolution(value);
-          if (isNaN(resolution)) return false;
-          if (name.startsWith("min-")) return mediaState.dpr >= resolution;
-          if (name.startsWith("max-")) return mediaState.dpr <= resolution;
-          return mediaState.dpr === resolution;
-        }
-        if (name === "display-mode") return value === mediaState.displayMode;
-        if (name === "forced-colors") return value === mediaState.forcedColors;
-        if (/^(min-|max-)?color$/.test(name)) {
-          const colorBits = parseInt(value, 10);
-          if (isNaN(colorBits)) return mediaState.colorBits > 0;
-          if (name.startsWith("min-")) return mediaState.colorBits >= colorBits;
-          if (name.startsWith("max-")) return mediaState.colorBits <= colorBits;
-          return mediaState.colorBits === colorBits;
-        }
-        return false;
-      };
-
-      const evalMediaType = (mediaType: string): boolean => {
-        if (mediaType === "all") return true;
-        if (mediaType === mediaState.mediaType) return true;
-        return false;
-      };
-
-      const evalQuery = (querySource: string): boolean => {
-        let query = querySource.trim().toLowerCase();
-        if (!query) return true;
-        let negated = false;
-        if (query.startsWith("not ")) {
-          negated = true;
-          query = query.slice(4).trim();
-        } else if (query.startsWith("only ")) {
-          query = query.slice(5).trim();
-        }
-        const parts: string[] = [];
-        let depth = 0,
-          partStart = 0;
-        for (let i = 0; i < query.length; i++) {
-          const character = query[i];
-          if (character === "(") depth++;
-          else if (character === ")") depth--;
-          else if (depth === 0 && query.startsWith(" and ", i)) {
-            parts.push(query.slice(partStart, i).trim());
-            i += 4;
-            partStart = i + 1;
-          }
-        }
-        parts.push(query.slice(partStart).trim());
-
-        let result = true;
-        for (const part of parts) {
-          if (!part) continue;
-          if (part.startsWith("(") && part.endsWith(")")) {
-            if (!evalFeature(part)) {
-              result = false;
-              break;
-            }
-          } else {
-            if (!evalMediaType(part)) {
-              result = false;
-              break;
-            }
-          }
-        }
-        return negated ? !result : result;
-      };
-
-      const evalQueryList = (queryList: string): boolean => {
-        const queries: string[] = [];
-        let depth = 0,
-          partStart = 0;
-        for (let i = 0; i < queryList.length; i++) {
-          const character = queryList[i];
-          if (character === "(") depth++;
-          else if (character === ")") depth--;
-          else if (character === "," && depth === 0) {
-            queries.push(queryList.slice(partStart, i));
-            partStart = i + 1;
-          }
-        }
-        queries.push(queryList.slice(partStart));
-        for (const query of queries) if (evalQuery(query)) return true;
-        return false;
-      };
-
-      class MediaQueryList {
-        media: string;
-        onchange: any = null;
-        constructor(media: string) {
-          this.media = media;
-        }
-        get matches() {
-          return evalQueryList(this.media);
-        }
-        addEventListener() {}
-        removeEventListener() {}
-        addListener() {}
-        removeListener() {}
-        dispatchEvent() {
-          return false;
-        }
-        get [Symbol.toStringTag]() {
-          return "MediaQueryList";
-        }
-      }
-      ksGlobal.MediaQueryList = MediaQueryList;
-      globalThis.matchMedia = (query: any) => {
-        return new MediaQueryList(String(query || ""));
-      };
+    if (
+      typeof globalThis.matchMedia !== "function" &&
+      typeof built.createMatchMedia === "function"
+    ) {
+      const matchMediaCtrl = built.createMatchMedia({
+        getWidth: () => Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+        getHeight: () => Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+        getDpr: () => Number(globalThis.devicePixelRatio) || 1,
+        getColorScheme: () => (state.darkColorScheme ? "dark" : "light"),
+        getMediaType: () => "screen",
+      });
+      globalThis.matchMedia = matchMediaCtrl.matchMedia as typeof globalThis.matchMedia;
     }
-    if (typeof globalThis.MediaQueryListEvent !== "function") {
-      const EventBase = ksGlobal.Event;
-      class MediaQueryListEvent extends EventBase {
-        media: string;
-        matches: boolean;
-        constructor(type: string, init: any = {}) {
-          super(type, init);
-          this.media = String(init.media ?? "");
-          this.matches = Boolean(init.matches);
-        }
-      }
-      ksGlobal.MediaQueryListEvent = MediaQueryListEvent;
-    }
-    if (typeof globalThis.HTMLElement === "function") {
+    if (
+      typeof globalThis.HTMLElement === "function" &&
+      typeof built.wrapHtmlElementConstructor === "function"
+    ) {
       const Base = globalThis.HTMLElement;
-      const upgradeTargets: Array<{ target: any; consumed: boolean }> = [];
+      const ElementCtor = globalThis.Element;
       const htmlInterfaces: readonly unknown[] = Object.values(built.htmlElementInterfaces ?? {});
-      const shimElementClasses = new WeakSet<object>(
-        htmlInterfaces.filter((cls): cls is object => typeof cls === "function"),
-      );
-      const Patched = class extends Base {
-        constructor(...args: unknown[]) {
-          if (shimElementClasses.has(new.target)) {
-            super(...args);
-            return;
-          }
-          const frame = upgradeTargets[upgradeTargets.length - 1];
-          if (frame && !frame.consumed) {
-            frame.consumed = true;
-            Object.setPrototypeOf(frame.target, new.target.prototype);
-            return frame.target;
-          }
-          const tag = ctorTagNames.get(new.target);
-          const mint = ksInternals.createElementNoUpgrade;
-          if (tag && typeof mint === "function") {
-            const element = mint(tag);
-            if (element) {
-              Object.setPrototypeOf(element, new.target.prototype);
-              return element;
-            }
-          }
-          super(-1, { nodeType: 1, nodeName: "DIV", localName: "div" });
-        }
-      };
-      Object.defineProperty(Patched, "_upgradeTarget", {
-        get() {
-          return upgradeTargets[upgradeTargets.length - 1]?.target ?? null;
-        },
-        set(value) {
-          if (value == null) upgradeTargets.pop();
-          else upgradeTargets.push({ target: value, consumed: false });
-        },
-        configurable: true,
-      });
-      Object.defineProperty(Patched, "name", {
-        value: "HTMLElement",
-        writable: false,
-        enumerable: false,
-        configurable: true,
-      });
-      Object.defineProperty(Patched, Symbol.hasInstance, {
-        value: function (this: unknown, v: unknown) {
-          if (v == null) return false;
-          if (this !== Patched) {
-            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
-          }
-          return Base.prototype.isPrototypeOf(v);
-        },
-        configurable: true,
+      const Patched = built.wrapHtmlElementConstructor(Base, ElementCtor, {
+        htmlInterfaces,
+        ctorTagNames,
+        createElementNoUpgrade: () =>
+          typeof ksInternals.createElementNoUpgrade === "function"
+            ? (tag: string) => ksInternals.createElementNoUpgrade!(tag) as object | null
+            : undefined,
       });
       copyHandlerAccessors(Patched.prototype, handlerNames("all"));
-      for (const cls of htmlInterfaces) {
-        if (typeof cls !== "function") continue;
-        if (Object.getPrototypeOf(cls) === Base) Object.setPrototypeOf(cls, Patched);
-        if (Object.getPrototypeOf(cls.prototype) === Base.prototype) {
-          Object.setPrototypeOf(cls.prototype, Patched.prototype);
-        }
-      }
-      globalThis.HTMLElement = Patched;
+      globalThis.HTMLElement = Patched as typeof globalThis.HTMLElement;
     }
     if (typeof globalThis.customElements !== "object") {
       const registry = new Map();
@@ -3257,58 +2590,98 @@ export function installGlobals(
           }
         } catch {}
       };
-      globalThis.customElements = {
-        define(tagName, customElementConstructor) {
-          if (registry.has(tagName)) return;
-          const observedAttributeNames = new Set<string>();
-          if (typeof customElementConstructor?.prototype?.attributeChangedCallback === "function") {
-            for (const attribute of Array.from(customElementConstructor.observedAttributes || [])) {
-              observedAttributeNames.add(String(attribute));
+      if (typeof built.createGlobalCustomElementRegistry === "function") {
+        const ceRegistry = built.createGlobalCustomElementRegistry({
+          onDefine(record) {
+            const tagName = record.name;
+            const customElementConstructor = record.constructor as any;
+            if (
+              typeof customElementConstructor?.prototype?.attributeChangedCallback === "function"
+            ) {
+              attributeChangedCallbacks.set(
+                customElementConstructor,
+                customElementConstructor.prototype.attributeChangedCallback,
+              );
             }
-            attributeChangedCallbacks.set(
-              customElementConstructor,
-              customElementConstructor.prototype.attributeChangedCallback,
-            );
-          }
-          registry.set(tagName, customElementConstructor);
-          ksInternals.upgradeParsedCustomElements = upgradeParsed;
-          observedAttributes.set(customElementConstructor, observedAttributeNames);
-          try {
-            ctorTagNames.set(customElementConstructor, String(tagName));
-          } catch {}
-          for (const element of customElementCandidates(document, false, String(tagName))) {
-            upgradeCustomElement(element, customElementConstructor, {
-              tagName,
-              fireConnectedCallback: element.isConnected === true,
+            registry.set(tagName, customElementConstructor);
+            ksInternals.upgradeParsedCustomElements = upgradeParsed;
+            observedAttributes.set(customElementConstructor, new Set(record.observedAttributes));
+            try {
+              ctorTagNames.set(customElementConstructor, tagName);
+            } catch {}
+            for (const element of customElementCandidates(document, false, tagName)) {
+              upgradeCustomElement(element, customElementConstructor, {
+                tagName,
+                fireConnectedCallback: element.isConnected === true,
+              });
+            }
+          },
+          upgradeSubtree(root) {
+            for (const element of customElementCandidates(root, true, "")) {
+              upgradeIfDefined(element);
+            }
+          },
+        });
+        (ceRegistry as any).polyfillWrapFlushCallback = () => {};
+        Reflect.set(globalThis, "customElements", ceRegistry);
+      } else {
+        globalThis.customElements = {
+          define(tagName, customElementConstructor) {
+            if (registry.has(tagName)) return;
+            const observedAttributeNames = new Set<string>();
+            if (
+              typeof customElementConstructor?.prototype?.attributeChangedCallback === "function"
+            ) {
+              for (const attribute of Array.from(
+                customElementConstructor.observedAttributes || [],
+              )) {
+                observedAttributeNames.add(String(attribute));
+              }
+              attributeChangedCallbacks.set(
+                customElementConstructor,
+                customElementConstructor.prototype.attributeChangedCallback,
+              );
+            }
+            registry.set(tagName, customElementConstructor);
+            ksInternals.upgradeParsedCustomElements = upgradeParsed;
+            observedAttributes.set(customElementConstructor, observedAttributeNames);
+            try {
+              ctorTagNames.set(customElementConstructor, String(tagName));
+            } catch {}
+            for (const element of customElementCandidates(document, false, String(tagName))) {
+              upgradeCustomElement(element, customElementConstructor, {
+                tagName,
+                fireConnectedCallback: element.isConnected === true,
+              });
+            }
+            const resolvers = whenDefinedResolvers.get(tagName);
+            if (resolvers) {
+              resolvers.forEach((resolve) => resolve(customElementConstructor));
+              whenDefinedResolvers.delete(tagName);
+            }
+          },
+          get(tagName) {
+            return registry.get(tagName);
+          },
+          whenDefined(tagName) {
+            if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
+            return new Promise((resolve) => {
+              const resolvers = whenDefinedResolvers.get(tagName) || [];
+              resolvers.push(resolve);
+              whenDefinedResolvers.set(tagName, resolvers);
             });
-          }
-          const resolvers = whenDefinedResolvers.get(tagName);
-          if (resolvers) {
-            resolvers.forEach((resolve) => resolve(customElementConstructor));
-            whenDefinedResolvers.delete(tagName);
-          }
-        },
-        get(tagName) {
-          return registry.get(tagName);
-        },
-        whenDefined(tagName) {
-          if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
-          return new Promise((resolve) => {
-            const resolvers = whenDefinedResolvers.get(tagName) || [];
-            resolvers.push(resolve);
-            whenDefinedResolvers.set(tagName, resolvers);
-          });
-        },
-        upgrade(root) {
-          if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
-            throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
-          }
-          for (const element of customElementCandidates(root, true, "")) {
-            upgradeIfDefined(element);
-          }
-        },
-        polyfillWrapFlushCallback() {},
-      };
+          },
+          upgrade(root) {
+            if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
+              throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
+            }
+            for (const element of customElementCandidates(root, true, "")) {
+              upgradeIfDefined(element);
+            }
+          },
+          polyfillWrapFlushCallback() {},
+        };
+      }
     }
     installIdleCallbackGlobals();
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {
@@ -4144,686 +3517,21 @@ export function installGlobals(
     } catch {}
     installWorker();
     if (typeof globalThis.XMLHttpRequest !== "function") {
-      const EventTargetConstructor: typeof EventTarget =
-        (ksGlobal.EventTarget as typeof EventTarget | null | undefined) ??
-        class {
-          addEventListener() {}
-          removeEventListener() {}
-          dispatchEvent() {
-            return true;
-          }
-        };
-      const isForbiddenResponseHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        return normalizedName === "set-cookie" || normalizedName === "set-cookie2";
-      };
-      const FORBIDDEN_REQ_HEADERS = new Set([
-        "accept-charset",
-        "accept-encoding",
-        "access-control-request-headers",
-        "access-control-request-method",
-        "connection",
-        "content-length",
-        "cookie",
-        "cookie2",
-        "date",
-        "dnt",
-        "expect",
-        "host",
-        "keep-alive",
-        "origin",
-        "referer",
-        "set-cookie",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "via",
-      ]);
-      const isForbiddenRequestHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        if (FORBIDDEN_REQ_HEADERS.has(normalizedName)) return true;
-        return normalizedName.startsWith("proxy-") || normalizedName.startsWith("sec-");
-      };
-      class XMLHttpRequestCls extends EventTargetConstructor {
-        declare readyState: number;
-        declare status: number;
-        declare statusText: string;
-        declare responseURL: string;
-        declare timeout: number;
-        declare withCredentials: boolean;
-        declare upload: unknown;
-        declare _responseType: string;
-        declare _text: string;
-        declare _buf: ArrayBuffer | null;
-        declare _resHeaders: Headers | null;
-        declare _reqHeaders: Array<[string, string]>;
-        declare _sent: boolean;
-        declare _async: boolean;
-        declare _abortedFlag: boolean;
-        declare _timedOut: boolean;
-        declare _method: string;
-        declare _url: string;
-        declare _overrideMimeType: string | undefined;
-        declare _gen: number;
-        declare _ctrl: AbortController | null | undefined;
-        declare _jsonCache: unknown;
-        declare _blobCache: unknown;
-        declare _documentCache: unknown;
-        constructor() {
-          super();
-          this.readyState = 0;
-          this.status = 0;
-          this.statusText = "";
-          this.responseURL = "";
-          this.timeout = 0;
-          this.withCredentials = false;
-          this.upload = new EventTargetConstructor();
-          this._responseType = "";
-          this._text = "";
-          this._buf = null;
-          this._resHeaders = null;
-          this._sent = false;
-        }
-        _fire(name) {
-          let event: InstanceType<ShimEventCtors["Event"]> | null = null;
-          try {
-            event = new (shimEventCtor("Event"))(name);
-          } catch {}
-          if (event) {
-            try {
-              (this as any).dispatchEvent(event);
-            } catch {}
-          }
-        }
-        _rsc(state) {
-          this.readyState = state;
-          this._fire("readystatechange");
-        }
-        get responseType() {
-          return this._responseType;
-        }
-        set responseType(v) {
-          if (this.readyState === 3 || this.readyState === 4) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.responseType: state is LOADING or DONE",
-              "InvalidStateError",
-            );
-          }
-          const allowed = ["", "arraybuffer", "blob", "document", "json", "text"];
-          if (allowed.indexOf(v) !== -1) this._responseType = v;
-        }
-        get response() {
-          const responseType = this._responseType;
-          if (responseType === "" || responseType === "text") return this._text;
-          if (this.readyState !== 4) return null;
-          if (responseType === "arraybuffer") return this._buf;
-          if (responseType === "blob") {
-            if (this._blobCache === undefined) {
-              const BlobCtor = ksGlobal.Blob;
-              this._blobCache =
-                this._buf && typeof BlobCtor === "function"
-                  ? new BlobCtor([this._buf], { type: this._mimeFor() })
-                  : null;
-            }
-            return this._blobCache;
-          }
-          if (responseType === "json") {
-            if (this._jsonCache === undefined) {
-              try {
-                this._jsonCache = JSON.parse(this._text);
-              } catch {
-                this._jsonCache = null;
-              }
-            }
-            return this._jsonCache;
-          }
-          if (responseType === "document") return this._documentResponse();
-          return null;
-        }
-        get responseText() {
-          const responseType = this._responseType;
-          if (responseType !== "" && responseType !== "text") {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.responseText: responseType is '" + responseType + "'",
-              "InvalidStateError",
-            );
-          }
-          return this._text;
-        }
-        get responseXML() {
-          const responseType = this._responseType;
-          if (responseType !== "" && responseType !== "document") {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.responseXML: responseType is '" + responseType + "'",
-              "InvalidStateError",
-            );
-          }
-          return this._documentResponse();
-        }
-        // https://xhr.spec.whatwg.org/#document-response
-        _documentResponse() {
-          if (this.readyState !== 4) return null;
-          if (this._documentCache === undefined) this._documentCache = this._parseDocument();
-          return this._documentCache;
-        }
-        _parseDocument() {
-          // A network error, a HEAD request and a null-body status have no body, so no document.
-          if (this._resHeaders === null || this._method === "HEAD") return null;
-          if (this.status === 204 || this.status === 205 || this.status === 304) return null;
-          const kind = this._documentKind();
-          const bytes = this._buf;
-          if (kind === null || bytes === null) return null;
-          const { essence, charset } = this._finalMime();
-          const url = this.responseURL || this._url;
-          if (kind === "xml") {
-            // Core decodes the bytes and returns nothing for a body that is not well-formed.
-            const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
-            if (!parsed) return null;
-            const name = parsed.doctypeName;
-            const doctype =
-              name === undefined
-                ? null
-                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
-            const { encoding, exactNames } = parsed;
-            const handle = parsed.intoHandle();
-            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
-          }
-          const DOMParserCtor = ksGlobal.DOMParser;
-          if (typeof DOMParserCtor !== "function") return null;
-          const text = xhrTextResponse(
-            bytes,
-            this._responseType,
-            this._overrideMimeType,
-            this._headerMime(),
-          );
-          try {
-            const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
-            if (typeof doc !== "object" || doc === null) return null;
-            // The document's URL is the response's, not the page's.
-            Object.defineProperty(doc, "_baseUrl", {
-              value: url,
-              configurable: true,
-              writable: true,
-            });
-            return doc;
-          } catch {
-            return null;
-          }
-        }
-        // The parser a document response needs: XML for an XML MIME type, HTML for text/html with
-        // responseType "document", and none otherwise.
-        _documentKind() {
-          const responseType = this._responseType;
-          if (responseType !== "" && responseType !== "document") return null;
-          const { essence } = this._finalMime();
-          if (essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml")) {
-            return "xml";
-          }
-          return essence === "text/html" && responseType === "document" ? "html" : null;
-        }
-        // https://xhr.spec.whatwg.org/#final-mime-type: a Content-Type that is not a MIME type, or
-        // none, means text/xml; an override that is not one means application/octet-stream.
-        _finalMime() {
-          const override = this._overrideMimeType;
-          const raw = override !== undefined ? override : (this._headerMime() ?? "");
-          const essence = raw.split(";")[0].trim().toLowerCase();
-          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
-          const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
-          return { essence: fallback, charset: null };
-        }
-        _headerMime() {
-          try {
-            return this._resHeaders?.get("content-type") ?? null;
-          } catch {
-            return null;
-          }
-        }
-        _mimeFor() {
-          if (this._overrideMimeType) return this._overrideMimeType;
-          const responseHeaders = this._resHeaders;
-          try {
-            return (responseHeaders && responseHeaders.get("content-type")) || "";
-          } catch {
-            return "";
-          }
-        }
-        open(method, url, async_) {
-          const requestMethod = String(method == null ? "" : method).toUpperCase();
-          if (
-            requestMethod === "CONNECT" ||
-            requestMethod === "TRACE" ||
-            requestMethod === "TRACK"
-          ) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.open: forbidden method " + requestMethod,
-              "SecurityError",
-            );
-          }
-          const raw = url == null || url === "" ? "about:blank" : String(url);
-          let base: string | undefined;
-          try {
-            base = ksGlobal.document?.baseURI;
-          } catch {}
-          let resolved;
-          try {
-            resolved = new URL(raw, base);
-          } catch {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.open: '" + raw + "' is not a valid URL.",
-              "SyntaxError",
-            );
-          }
-          try {
-            this._ctrl?.abort();
-          } catch {}
-          this._gen = (this._gen | 0) + 1;
-          this._method = requestMethod;
-          this._url = resolved.toString();
-          this._async = async_ !== false;
-          this._reqHeaders = [];
-          this._sent = false;
-          this._abortedFlag = false;
-          this._timedOut = false;
-          this.status = 0;
-          this.statusText = "";
-          this._text = "";
-          this._buf = null;
-          this._resHeaders = null;
-          this._blobCache = undefined;
-          this._jsonCache = undefined;
-          this._documentCache = undefined;
-          this._rsc(1);
-        }
-        setRequestHeader(name, value) {
-          if (this.readyState !== 1 || this._sent) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.setRequestHeader: state is not OPENED",
-              "InvalidStateError",
-            );
-          }
-          // SAFETY: SandboxOutbound also blocks forged UA-owned request headers.
-          if (this._reqHeaders && !isForbiddenRequestHeader(String(name))) {
-            this._reqHeaders.push([String(name), String(value)]);
-          }
-        }
-        send(body) {
-          if (this.readyState !== 1 || this._sent) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.send: state is not OPENED",
-              "InvalidStateError",
-            );
-          }
-          // Sync XHR cannot be supported: workerd has no primitive that blocks the JS thread on
-          // network I/O (no Atomics.wait, threads or nested event loop). The sync WPTs are SKIP.
-          if (!this._async) {
-            this._sent = true;
-            try {
-              console.warn("[kitesurf] sync XHR is not supported; send() ignored");
-            } catch {}
-            return;
-          }
-          this._sent = true;
-          const gen = (this._gen = (this._gen | 0) + 1);
-          const live = () => this._gen === gen;
-          const url = this._url;
-          const method = this._method || "GET";
-          this._fire("loadstart");
-          const finishError = (kind) => {
-            if (!live()) return;
-            this.status = 0;
-            this._rsc(4);
-            this._fire(kind);
-            this._fire("loadend");
-          };
-          if (url && url.slice(0, 5) === "blob:") {
-            const blob = state.blobUrls.get(url);
-            (async () => {
-              try {
-                if (!blob || method !== "GET") {
-                  finishError("error");
-                  return;
-                }
-                const buf = await blob.arrayBuffer();
-                if (!live()) return;
-                this.status = 200;
-                this.statusText = "OK";
-                this.responseURL = url;
-                this._resHeaders = newHeaders({
-                  "content-type": blob.type || "",
-                  "content-length": String(blob.size ?? 0),
-                });
-                this._rsc(2);
-                this._rsc(3);
-                this._buf = buf;
-                if (this._wantsText()) {
-                  this._text = xhrTextResponse(
-                    buf,
-                    this._responseType,
-                    this._overrideMimeType,
-                    blob.type || null,
-                  );
-                }
-                this._rsc(4);
-                this._fire("load");
-                this._fire("loadend");
-              } catch {
-                finishError("error");
-              }
-            })();
-            return;
-          }
-          let created: AbortController | null = null;
-          try {
-            created = new ksGlobal.AbortController();
-          } catch {}
-          const ctrl = created;
-          this._ctrl = ctrl;
-          let timeoutTimer: number | null = null;
-          if (this.timeout > 0 && ctrl) {
-            try {
-              timeoutTimer = setTimeout(() => {
-                this._timedOut = true;
-                try {
-                  ctrl.abort();
-                } catch {}
-              }, this.timeout);
-            } catch {}
-          }
-          // A page may replace the Headers global, so the request uses the class captured before
-          // page script ran; its prototype's append still drops forbidden method overrides.
-          const headers = newHeaders();
-          for (const [n, v] of this._reqHeaders || []) {
-            try {
-              headers.append(n, v);
-            } catch {}
-          }
-          headers.set("x-kitesurf-credentials", this.withCredentials ? "include" : "same-origin");
-          const init = { method, headers };
-          if (method !== "GET" && method !== "HEAD" && body != null) {
-            (init as any).body = body;
-          }
-          if (ctrl) (init as any).signal = ctrl.signal;
-          (async () => {
-            try {
-              const response = await trustedFetch(url, init, {
-                resourceType: "XHR",
-                initiator: "script",
-              });
-              const responseBuffer = await response.arrayBuffer();
-              if (timeoutTimer) clearTimeout(timeoutTimer);
-              if (!live()) return;
-              this.status = response.status;
-              this.statusText = response.statusText || "";
-              this.responseURL = response.url || url;
-              this._resHeaders = response.headers;
-              this._rsc(2);
-              this._rsc(3);
-              // responseType is fixed from LOADING on. A document is parsed from the bytes.
-              const responseType = this._responseType;
-              if (
-                responseType === "arraybuffer" ||
-                responseType === "blob" ||
-                this._documentKind() !== null
-              ) {
-                this._buf = responseBuffer;
-              }
-              if (this._wantsText()) {
-                this._text = xhrTextResponse(
-                  responseBuffer,
-                  responseType,
-                  this._overrideMimeType,
-                  response.headers.get("content-type"),
-                );
-              }
-              this._rsc(4);
-              this._fire("load");
-              this._fire("loadend");
-            } catch {
-              if (timeoutTimer) clearTimeout(timeoutTimer);
-              if (!live()) return;
-              if (this._abortedFlag) return;
-              finishError(this._timedOut ? "timeout" : "error");
-            }
-          })();
-        }
-        // A document response decodes the bytes itself, so only these types read text.
-        _wantsText() {
-          const responseType = this._responseType;
-          return responseType === "" || responseType === "text" || responseType === "json";
-        }
-        abort() {
-          this._abortedFlag = true;
-          this._gen = (this._gen | 0) + 1;
-          try {
-            this._ctrl?.abort();
-          } catch {}
-          if (this._sent && this.readyState !== 4) {
-            this.readyState = 4;
-            this._fire("readystatechange");
-            this._fire("abort");
-            this._fire("loadend");
-          }
-          this.readyState = 0;
-          this._sent = false;
-          this.status = 0;
-        }
-        overrideMimeType(mime) {
-          if (this.readyState === 3 || this.readyState === 4) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.overrideMimeType: state is LOADING or DONE",
-              "InvalidStateError",
-            );
-          }
-          (this as any)._overrideMimeType = String(mime == null ? "" : mime);
-        }
-        getResponseHeader(name) {
-          const responseHeaders = this._resHeaders;
-          if (!responseHeaders) return null;
-          if (isForbiddenResponseHeader(String(name))) return null;
-          try {
-            return responseHeaders.get(String(name));
-          } catch {
-            return null;
-          }
-        }
-        getAllResponseHeaders() {
-          const responseHeaders = this._resHeaders;
-          if (!responseHeaders) return "";
-          let out = "";
-          try {
-            for (const [headerName, headerValue] of responseHeaders.entries()) {
-              if (isForbiddenResponseHeader(headerName)) continue;
-              out += headerName + ": " + headerValue + "\r\n";
-            }
-          } catch {}
-          return out;
-        }
-      }
-      const XHR_CONSTS = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
-      for (const [name, value] of Object.entries(XHR_CONSTS)) {
-        (XMLHttpRequestCls as any)[name] = value;
-        (XMLHttpRequestCls.prototype as any)[name] = value;
-      }
-      defineEventHandlerAttributes(XMLHttpRequestCls, [
-        "readystatechange",
-        "loadstart",
-        "progress",
-        "abort",
-        "error",
-        "load",
-        "timeout",
-        "loadend",
-      ]);
-      try {
-        Object.defineProperty(XMLHttpRequestCls, "name", { value: "XMLHttpRequest" });
-      } catch {}
-      globalThis.XMLHttpRequest = XMLHttpRequestCls;
-      if (typeof globalThis.XMLHttpRequestEventTarget !== "function") {
-        globalThis.XMLHttpRequestEventTarget = EventTargetConstructor;
-      }
-      if (typeof ksGlobal.XMLHttpRequestUpload !== "function") {
-        ksGlobal.XMLHttpRequestUpload = EventTargetConstructor;
-      }
-    }
-    if (typeof globalThis.FileReader !== "function") {
-      const EventTargetConstructor: typeof EventTarget =
-        (ksGlobal.EventTarget as typeof EventTarget | null | undefined) ??
-        class {
-          addEventListener() {}
-          removeEventListener() {}
-          dispatchEvent() {
-            return true;
-          }
-        };
-      class FileReaderStub extends EventTargetConstructor {
-        static EMPTY = 0;
-        static LOADING = 1;
-        static DONE = 2;
-        _gen: number = 0;
-        constructor() {
-          super();
-          (this as any).readyState = 0;
-          (this as any).result = null;
-          (this as any).error = null;
-        }
-        get EMPTY() {
-          return 0;
-        }
-        get LOADING() {
-          return 1;
-        }
-        get DONE() {
-          return 2;
-        }
-        _fire(type: string, detail?: any) {
-          let event: any;
-          try {
-            event = new (shimEventCtor("Event"))(type, { bubbles: false, cancelable: false });
-            if (detail) Object.assign(event, detail);
-          } catch {
-            event = { type, ...detail };
-          }
-          try {
-            (this as any).dispatchEvent(event);
-          } catch {}
-        }
-        _read(
-          blob: any,
-          readType: "text" | "arrayBuffer" | "dataURL" | "binaryString",
-          encoding?: string,
-        ) {
-          const readGeneration = ++this._gen;
-          const later = (callback: () => void) => {
-            setTimeout(() => {
-              if (this._gen !== readGeneration) return;
-              callback();
-            }, 0);
-          };
-          const fireLoadendLater = () => later(() => this._fire("loadend"));
-          if (blob == null || typeof blob.arrayBuffer !== "function") {
-            const error =
-              typeof ksGlobal.DOMException === "function"
-                ? new ksGlobal.DOMException("Argument is not a Blob", "TypeError")
-                : new TypeError("FileReader: argument is not a Blob");
-            (this as any).error = error;
-            (this as any).readyState = 2;
-            queueMicrotask(() => {
-              if (this._gen !== readGeneration) return;
-              this._fire("error");
-              fireLoadendLater();
-            });
-            return;
-          }
-          (this as any).readyState = 1;
-          (this as any).result = null;
-          (this as any).error = null;
-          queueMicrotask(() => {
-            if (this._gen !== readGeneration) return;
-            this._fire("loadstart");
-          });
-          Promise.resolve()
-            .then(() => blob.arrayBuffer())
-            .then((buffer: ArrayBuffer) => {
-              if (this._gen !== readGeneration) return;
-              const bytes = new Uint8Array(buffer);
-              let result: any;
-              if (readType === "arrayBuffer") {
-                result = buffer;
-              } else if (readType === "text") {
-                try {
-                  const decoder = new TextDecoder(encoding || "utf-8");
-                  result = decoder.decode(bytes);
-                } catch {
-                  result = "";
-                }
-              } else if (readType === "binaryString") {
-                let binaryString = "";
-                for (let i = 0; i < bytes.length; i++)
-                  binaryString += String.fromCharCode(bytes[i]);
-                result = binaryString;
-              } else {
-                let binaryString = "";
-                for (let i = 0; i < bytes.length; i++)
-                  binaryString += String.fromCharCode(bytes[i]);
-                const base64 = ksGlobal.btoa ? ksGlobal.btoa(binaryString) : "";
-                const mediaType = (blob.type && String(blob.type)) || "application/octet-stream";
-                result = "data:" + mediaType + ";base64," + base64;
-              }
-              this._fire("progress", {
-                lengthComputable: true,
-                loaded: bytes.length,
-                total: bytes.length,
-              });
-              later(() => {
-                (this as any).result = result;
-                (this as any).readyState = 2;
-                this._fire("load");
-                fireLoadendLater();
-              });
-            })
-            .catch((error: any) => {
-              if (this._gen !== readGeneration) return;
-              (this as any).error = error;
-              (this as any).readyState = 2;
-              this._fire("error");
-              fireLoadendLater();
-            });
-        }
-        readAsText(blob: any, encoding?: string) {
-          this._read(blob, "text", encoding);
-        }
-        readAsArrayBuffer(blob: any) {
-          this._read(blob, "arrayBuffer");
-        }
-        readAsDataURL(blob: any) {
-          this._read(blob, "dataURL");
-        }
-        readAsBinaryString(blob: any) {
-          this._read(blob, "binaryString");
-        }
-        abort() {
-          if ((this as any).readyState === 0) {
-            (this as any).result = null;
-            return;
-          }
-          if ((this as any).readyState === 2) return;
-          this._gen++;
-          (this as any).readyState = 2;
-          (this as any).result = null;
-          this._fire("abort");
-          this._fire("loadend");
-        }
-      }
-      defineEventHandlerAttributes(FileReaderStub, [
-        "loadstart",
-        "progress",
-        "load",
-        "abort",
-        "error",
-        "loadend",
-      ]);
-      globalThis.FileReader = FileReaderStub as any;
+      installXhr({
+        EventTarget: ksGlobal.EventTarget,
+        parseXml: (bytes, charset, url, essence) => {
+          const parsed = XmlDocument.parse(bytes, charset, url);
+          if (!parsed) return null;
+          const name = parsed.doctypeName;
+          const doctype =
+            name === undefined
+              ? null
+              : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
+          const { encoding, exactNames } = parsed;
+          const handle = parsed.intoHandle();
+          return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
+        },
+      });
     }
     try {
       const URLConstructor: any = ksGlobal.URL;
@@ -4967,37 +3675,115 @@ export function installGlobals(
       } catch {}
     }
 
-    const barPropStub = () => ({ visible: false });
+    const isStrictSecureOrigin = (() => {
+      if (!state.pageUrl) return true;
+      try {
+        const u = new URL(state.pageUrl);
+        if (u.protocol === "https:" || u.protocol === "file:") return true;
+        const h = u.hostname;
+        if (
+          h === "localhost" ||
+          h.endsWith(".localhost") ||
+          h === "127.0.0.1" ||
+          h === "[::1]" ||
+          h === "::1"
+        ) {
+          return true;
+        }
+        return /\.https\./.test(u.pathname);
+      } catch {
+        return true;
+      }
+    })();
+    const browserEnv = createBrowserEnvIdl({
+      EventTarget: ksGlobal.EventTarget,
+      isSecureContext: isStrictSecureOrigin,
+    });
+    for (const [ifaceName, ifaceCtor] of Object.entries(browserEnv.interfaces)) {
+      ksGlobalByKey[ifaceName] = ifaceCtor;
+    }
+    const rawNav: any = win.navigator;
+    const idlHistory = browserEnv.createHistory(win.history as any);
+    let compatSendBeacon: ((url: unknown, data?: unknown) => boolean) | null = null;
+    const idlNavigator = browserEnv.createNavigator({
+      getUserAgent: () => String(rawNav?.userAgent ?? "Kitesurf/0.0.1"),
+      getPlatform: () => String(rawNav?.platform ?? "Cloudflare Workers"),
+      getLanguage: () => String(rawNav?.language ?? "en-US"),
+      getLanguages: () => (Array.isArray(rawNav?.languages) ? rawNav.languages : ["en-US", "en"]),
+      getOnLine: () => rawNav?.onLine !== false,
+      getCookieEnabled: () => Boolean(rawNav?.cookieEnabled),
+      getCurrentUrl: () => String(win.location?.href ?? ""),
+      sendBeacon: (url, data) => {
+        if (compatSendBeacon !== null) return compatSendBeacon(url, data);
+        return typeof rawNav?.sendBeacon === "function"
+          ? Boolean(rawNav.sendBeacon(url, data))
+          : true;
+      },
+    });
+    copyMissingOwnProperties(rawNav, idlNavigator);
+    const idlScreen = browserEnv.createScreen({
+      getWidth: () => Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+      getHeight: () => Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+    });
+    const idlVisualViewport = browserEnv.createVisualViewport({
+      getWidth: () => Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+      getHeight: () => Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+      getPageLeft: () => Number((win as any).scrollX) || 0,
+      getPageTop: () => Number((win as any).scrollY) || 0,
+    });
+    try {
+      globalThis.history = idlHistory as typeof globalThis.history;
+      Object.defineProperty(win, "history", {
+        value: idlHistory,
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {}
+    try {
+      ksGlobal.navigator = idlNavigator;
+      Object.defineProperty(win, "navigator", {
+        value: idlNavigator,
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {}
+    try {
+      Object.defineProperty(globalThis, "screen", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return idlScreen;
+        },
+      });
+      (win as any).screen = idlScreen;
+    } catch {}
+    try {
+      Object.defineProperty(globalThis, "visualViewport", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return idlVisualViewport;
+        },
+      });
+      (win as any).visualViewport = idlVisualViewport;
+    } catch {}
+
     const winMiscDefaults: Record<string, any> = {
       closed: false,
       crossOriginIsolated: Boolean(isSecurePageContext && options.crossOriginIsolated === true),
-      customElements: {
-        define() {},
-        get() {
-          return undefined;
-        },
-        whenDefined() {
-          return Promise.resolve();
-        },
-        upgrade() {},
-      },
-      external: {
-        AddSearchProvider() {},
-        IsSearchProviderInstalled() {
-          return 0;
-        },
-      },
-      locationbar: barPropStub(),
-      menubar: barPropStub(),
-      personalbar: barPropStub(),
-      scrollbars: { visible: true },
-      statusbar: barPropStub(),
-      toolbar: barPropStub(),
+      customElements: globalThis.customElements,
+      external: browserEnv.createExternal(),
+      locationbar: browserEnv.createBarProp(false),
+      menubar: browserEnv.createBarProp(false),
+      personalbar: browserEnv.createBarProp(false),
+      scrollbars: browserEnv.createBarProp(true),
+      statusbar: browserEnv.createBarProp(false),
+      toolbar: browserEnv.createBarProp(false),
       name: "",
       status: "",
       origin: typeof ksGlobal.location?.origin === "string" ? ksGlobal.location.origin : "",
       originAgentCluster: false,
-      clientInformation: ksGlobal.navigator,
+      clientInformation: idlNavigator,
     };
     for (const [name, value] of Object.entries(winMiscDefaults)) {
       if (Object.prototype.hasOwnProperty.call(globalThis, name)) continue;
@@ -5186,6 +3972,23 @@ export function installGlobals(
           enumerable: false,
         });
       }
+    }
+    // SVG 1.1's SVGRect, SVGPoint and SVGMatrix survive only as aliases of the DOM types they
+    // were replaced by.
+    // https://svgwg.org/svg2-draft/types.html#InterfaceSVGPoint
+    for (const [alias, domName] of [
+      ["SVGRect", "DOMRect"],
+      ["SVGPoint", "DOMPoint"],
+      ["SVGMatrix", "DOMMatrix"],
+    ] as const) {
+      const domInterface: unknown = ksGlobalByKey[domName];
+      if (typeof domInterface !== "function") continue;
+      Object.defineProperty(globalThis, alias, {
+        value: domInterface,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
     }
     if (typeof ksGlobal.FontFace === "undefined") {
       // Split a `@font-face` `src` list on top-level commas and extract candidate `url(...)`
@@ -5419,7 +4222,6 @@ export function installGlobals(
       "CanvasGradient",
       "CanvasPattern",
       "CanvasRenderingContext2D",
-      "CloseWatcher",
       "CommandEvent",
       "CustomElementRegistry",
       "CustomStateSet",
@@ -5526,7 +4328,235 @@ export function installGlobals(
       } catch {}
     }
 
+    installFileApiCompat({
+      global: ksGlobalByKey,
+      EventTarget: (built.EventTarget ?? ksGlobal.EventTarget) as typeof EventTarget | undefined,
+      ProgressEvent: (built.ProgressEvent ?? ksGlobalByKey.ProgressEvent) as
+        | (new (type: string, init?: EventInit) => Event)
+        | undefined,
+      DOMException: ksGlobal.DOMException as
+        | (new (message?: string, name?: string) => Error)
+        | undefined,
+      queueTask: queuePortTask,
+    });
+    installStreamsCompat(ksGlobalByKey);
+    installWebMessagingCompat({
+      global: ksGlobalByKey,
+      window: win,
+      getOrigin: () => (state.documentOrigin === "" ? "null" : state.documentOrigin),
+      queueTask: queuePortTask,
+    });
+    if (ksGlobal.MessageEvent) {
+      ksEventCtors.MessageEvent = ksGlobal.MessageEvent;
+    }
+    installWebCryptoCompat(ksGlobal);
+
+    const compatOrigin = (): string =>
+      state.documentOrigin === "" ? `opaque:${state.opaqueOriginId}` : state.documentOrigin;
+    const compatBaseUrl = (): string =>
+      String(win?.location?.href || state.pageUrl || "about:blank");
+    const compatEventTarget = (built.EventTarget ?? ksGlobal.EventTarget) as {
+      new (): EventTarget;
+      readonly prototype: EventTarget;
+    };
+    const compatEvent = (built.Event ?? ksGlobal.Event) as {
+      new (type: string, init?: EventInit): Event;
+      readonly prototype: Event;
+    };
+    const compatDomException = ksGlobal.DOMException as
+      | (new (message?: string, name?: string) => Error)
+      | undefined;
+    const compatDispatchTrusted = (target: object, event: object): boolean => {
+      if (typeof state.dispatchTrustedEvent === "function") {
+        return state.dispatchTrustedEvent(target as any, event);
+      }
+      const dispatch = Reflect.get(target, "dispatchEvent");
+      return typeof dispatch === "function"
+        ? Boolean(Reflect.apply(dispatch, target, [event]))
+        : false;
+    };
+
+    if (typeof built.installDeviceEventHandlers === "function" && win) {
+      built.installDeviceEventHandlers(win, { isSecureContext: isSecurePageContext });
+    }
+    const navProto = Object.getPrototypeOf(idlNavigator) as object | undefined;
+    const permissionsHandle = installPermissionsCompat({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      realm: "window",
+      EventTarget: compatEventTarget,
+      Event: compatEvent,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      getOrigin: compatOrigin,
+      getBaseUrl: compatBaseUrl,
+      queueTask: queuePortTask,
+    });
+    const clipboardHandle = installClipboardCompat({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      EventTarget: compatEventTarget,
+      Event: compatEvent,
+      Blob: ksGlobal.Blob as ClipboardCompatEnv["Blob"],
+      DataTransfer: ksGlobalByKey.DataTransfer as { readonly prototype: object } | undefined,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      getOrigin: compatOrigin,
+      queryPermission: (name) => permissionsHandle.getPermissionState(name),
+      hasUserActivation: () => Boolean((idlNavigator as any)?.userActivation?.isActive),
+      isDocumentFocused: () => {
+        const hasFocus = doc ? Reflect.get(doc, "hasFocus") : undefined;
+        return typeof hasFocus === "function" ? Boolean(Reflect.apply(hasFocus, doc, [])) : false;
+      },
+    });
+    const webLocksHandle = installWebLocks({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      AbortSignal: ksGlobalByKey.AbortSignal as { readonly prototype: object } | undefined,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      getOrigin: compatOrigin,
+    });
+    const navigatorCompatHandle = installNavigatorCompat({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      realm: "window",
+      EventTarget: compatEventTarget,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      getOrigin: compatOrigin,
+      getBaseUrl: compatBaseUrl,
+      fetch: (url, init) => ksGlobal.fetch(url, init as RequestInit),
+      queueTask: queuePortTask,
+      queryPersistentStoragePermission: () =>
+        permissionsHandle.getPermissionState("persistent-storage"),
+    });
+    compatSendBeacon = navigatorCompatHandle.sendBeacon;
+    installWindowCompat({
+      global: ksGlobalByKey,
+      window: win,
+      EventTarget: compatEventTarget,
+      Event: compatEvent,
+      ErrorEvent: (built.ErrorEvent ?? ksGlobal.ErrorEvent) as
+        | (new (type: string, init?: Record<string, unknown>) => object)
+        | undefined,
+      DOMException: compatDomException,
+      URL: ksGlobal.URL as
+        | { new (url: string, base?: string): { href: string }; readonly prototype: object }
+        | undefined,
+      isSecureContext: isSecurePageContext,
+      getDocumentUrl: compatBaseUrl,
+      getInnerDims: () => ({
+        width: Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+        height: Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+      }),
+      getOuterDims: () => ({
+        width: Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+        height: Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+      }),
+      dispatchTrustedEvent: compatDispatchTrusted,
+    });
+    const securityHandle = installSecurityCompat({
+      global: ksGlobalByKey,
+      window: win,
+      document: doc,
+      Event: compatEvent,
+      Report: built.Report as Function | undefined,
+      ReportBody: built.ReportBody as Function | undefined,
+      getDocumentUrl: compatBaseUrl,
+      getReferrer: () => {
+        const referrerVal = doc ? Reflect.get(doc, "referrer") : "";
+        return typeof referrerVal === "string" ? referrerVal : "";
+      },
+      dispatchTrustedEvent: compatDispatchTrusted,
+      exposeTrustedTypes: false,
+    });
+    state.resetCompatState = () => {
+      try {
+        webLocksHandle.releaseClient();
+      } catch {}
+      try {
+        permissionsHandle.reset();
+      } catch {}
+      try {
+        clipboardHandle.reset();
+      } catch {}
+      try {
+        navigatorCompatHandle.reset();
+      } catch {}
+      try {
+        securityHandle.reset();
+      } catch {}
+    };
+
     const mirrorKeys = [
+      "CSS",
+      "CSSAnimation",
+      "CSSTransition",
+      "CSSPropertyRule",
+      "CSSViewTransitionRule",
+      "CSSScopeRule",
+      "CSSNestedDeclarations",
+      "CSSStartingStyleRule",
+      "DataTransfer",
+      "DataTransferItem",
+      "DataTransferItemList",
+      "ClipboardEvent",
+      "Clipboard",
+      "ClipboardItem",
+      "ClipboardChangeEvent",
+      "Permissions",
+      "PermissionStatus",
+      "Notification",
+      "LockManager",
+      "Lock",
+      "StorageManager",
+      "NetworkInformation",
+      "Geolocation",
+      "GeolocationPosition",
+      "GeolocationCoordinates",
+      "GeolocationPositionError",
+      "CredentialsContainer",
+      "Credential",
+      "PasswordCredential",
+      "FederatedCredential",
+      "ServiceWorkerContainer",
+      "PaymentRequest",
+      "SecurityPolicyViolationEvent",
+      "PerformancePaintTiming",
+      "LargestContentfulPaint",
+      "LayoutShift",
+      "LayoutShiftAttribution",
+      "PerformanceEventTiming",
+      "EventCounts",
+      "PerformanceLongTaskTiming",
+      "TaskAttributionTiming",
+      "PerformanceElementTiming",
+      "VisibilityStateEntry",
+      "PerformanceTiming",
+      "PerformanceNavigation",
+      "VTTCue",
+      "screenX",
+      "screenY",
+      "screenLeft",
+      "screenTop",
+      "confirm",
+      "prompt",
+      "reportError",
+      "find",
+      "print",
+      "stop",
+      "CryptoKey",
+      "structuredClone",
+      "ReadableStream",
+      "WritableStream",
+      "TransformStream",
+      "ByteLengthQueuingStrategy",
+      "CountQueuingStrategy",
       "document",
       "location",
       "navigator",
@@ -5570,6 +4600,7 @@ export function installGlobals(
       "Node",
       "Window",
       "EventTarget",
+      "CloseWatcher",
       "Text",
       "Comment",
       "CharacterData",
@@ -5727,6 +4758,34 @@ export function installGlobals(
       "DOMQuad",
       "DOMMatrix",
       "DOMMatrixReadOnly",
+      "WebKitCSSMatrix",
+      "navigation",
+      "ResizeObserver",
+      "ResizeObserverEntry",
+      "ResizeObserverSize",
+      "ToggleEvent",
+      "CommandEvent",
+      "FormDataEvent",
+      "PageSwapEvent",
+      "PageRevealEvent",
+      "ProgressEvent",
+      "Sanitizer",
+      "NodeRange",
+      "CaretPosition",
+      "CSSStyleProperties",
+      "CSSPageDescriptors",
+      "StyleSheetList",
+      "MediaQueryList",
+      "MediaQueryListEvent",
+      "Screen",
+      "VisualViewport",
+      "CloseEvent",
+      "WebSocket",
+      "XMLHttpRequest",
+      "XMLHttpRequestEventTarget",
+      "XMLHttpRequestUpload",
+      "AbortController",
+      "AbortSignal",
       "CSSStyleSheet",
       "CSSStyleDeclaration",
       "CSSRule",
@@ -5755,6 +4814,13 @@ export function installGlobals(
       ...idlStubs,
       ...ownConstructorNames,
       ...Object.keys(winMiscDefaults),
+      // The SVG element interfaces and animated/value types the built document installed,
+      // plus the three SVG 1.1 aliases of the DOM geometry types.
+      ...builtInterfaceNames("svgElementInterfaces"),
+      ...builtInterfaceNames("svgTypes"),
+      "SVGRect",
+      "SVGPoint",
+      "SVGMatrix",
       "scheduler",
       "isSecureContext",
       ...Object.keys(indexedDbGlobals),
@@ -5798,59 +4864,10 @@ export function installGlobals(
     delete globalThis.HTMLElement;
     delete globalThis.Node;
     delete ksGlobalByKey.EventTarget;
+    delete ksGlobalByKey.CloseWatcher;
     delete ksGlobalByKey.Observable;
     delete ksGlobalByKey.Subscriber;
     delete globalThis.getComputedStyle;
-  }
-}
-
-type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => unknown };
-const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
-
-// IDL event handler attributes: the handler is a listener added when first set, so dispatch runs
-// it in registration order with target and currentTarget set. [LegacyTreatNonObjectAsNull] keeps
-// a non-callable object in the slot, which then does nothing when the event fires.
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes
-function defineEventHandlerAttributes(
-  brand: abstract new (...args: never[]) => EventTarget,
-  types: readonly string[],
-): void {
-  for (const type of types) {
-    Object.defineProperty(brand.prototype, "on" + type, {
-      configurable: true,
-      enumerable: true,
-      get(this: unknown) {
-        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
-        return eventHandlerSlots.get(this)?.get(type)?.fn ?? null;
-      },
-      set(this: unknown, value: unknown) {
-        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
-        let slots = eventHandlerSlots.get(this);
-        const slot = slots?.get(type);
-        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-          if (slot) {
-            slots!.delete(type);
-            this.removeEventListener(type, slot.wrapper);
-          }
-          return;
-        }
-        if (slot) {
-          slot.fn = value;
-          return;
-        }
-        if (!slots) {
-          slots = new Map();
-          eventHandlerSlots.set(this, slots);
-        }
-        const wrapper = function (this: EventTarget, event: Event) {
-          const fn = eventHandlerSlots.get(this)?.get(type)?.fn;
-          if (typeof fn !== "function") return;
-          if (fn.call(this, event) === false) event.preventDefault();
-        };
-        slots.set(type, { fn: value, wrapper });
-        this.addEventListener(type, wrapper);
-      },
-    });
   }
 }
 

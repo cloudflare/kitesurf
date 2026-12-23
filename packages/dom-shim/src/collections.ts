@@ -42,6 +42,7 @@ import {
   sheetCache,
   hasLiveWrapper,
   nodeOwnerDoc,
+  templateContentFragment,
   type NodeOwnerDocument,
 } from "./registries.js";
 import { getInternalState, getInternals } from "./internal-state.js";
@@ -55,11 +56,34 @@ import {
   cssEscape,
   cssString,
 } from "./util/strings.js";
+import {
+  appendMediaListMedium,
+  deleteMediaListMedium,
+  parseMediaListText,
+} from "./cssom-compat.js";
+import {
+  MODERN_CSSOM_RULE_INTERFACES,
+  createCSSScopeRule,
+  createCSSStartingStyleRule,
+  createLiveStyleSheetList,
+  parseContainerPrelude,
+  parseLayerBlockPrelude,
+  parseLayerStatementPrelude,
+  parseScopePrelude,
+  parseStartingStylePrelude,
+} from "./cssom-rules-compat.js";
+import type { StyleSheetList } from "./media-query-cssom.js";
+import {
+  createCSSPropertyRule,
+  createCSSViewTransitionRule,
+  parseAtPropertyRule,
+  parseViewTransitionRule,
+} from "./view-transitions-compat.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
-import { cheapHit, layoutMode } from "./layout/cheap.js";
-import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
+import { cheapHit, cheapHitAll, isPointInViewport, layoutMode } from "./layout/cheap.js";
+import { Element, getHTMLOf, HTMLInputElement } from "./element/index.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -450,6 +474,7 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
   const px = Number(x);
   const py = Number(y);
   if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  if (!isPointInViewport(px, py)) return null;
   if (hitTestViaPaint) {
     try {
       const id = hitTestViaPaint(px, py);
@@ -460,7 +485,7 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
   const dx = px + scroll.x;
   const dy = py + scroll.y;
   if (layoutMode() === "off") {
-    const id = cheapHit(dx, dy);
+    const id = cheapHit(px, py);
     if (id < 0) return null;
     return elementFor(id);
   }
@@ -475,7 +500,7 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
     // wasm panic.
   }
   try {
-    const id = cheapHit(dx, dy);
+    const id = cheapHit(px, py);
     if (id >= 0) return elementFor(id);
   } catch {}
   return null;
@@ -512,7 +537,7 @@ export function retargetToRoot(el: Element, contextRoot: NodeBase): Element {
 export function elementsFromPointForRoot(x: number, y: number, contextRoot: NodeBase): Element[] {
   const px = Number(x);
   const py = Number(y);
-  if (!Number.isFinite(px) || !Number.isFinite(py)) return [];
+  if (!isPointInViewport(px, py)) return [];
   const scroll = scrollOffset();
   const dx = px + scroll.x;
   const dy = py + scroll.y;
@@ -526,6 +551,13 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
       out.push(retargeted);
     }
   };
+  if (layoutMode() === "off") {
+    const ids = cheapHitAll(px, py);
+    for (let i = 0; i < ids.length; i++) {
+      pushRetargeted(elementFor(ids[i]));
+    }
+    return out;
+  }
   if (layoutMode() !== "off" && hitTestElementsViaPaint) {
     try {
       const ids = hitTestElementsViaPaint(px, py);
@@ -570,6 +602,14 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
 let __shadowRootAllowConstruct = false;
 // root.styleSheets is [SameObject].
 const shadowStyleSheets = new WeakMap<ShadowRootImpl, EmptyStyleSheetList>();
+let cachedElementInnerHtmlDesc: PropertyDescriptor | undefined;
+function elementInnerHtmlDescriptor(): PropertyDescriptor | undefined {
+  if (!cachedElementInnerHtmlDesc) {
+    cachedElementInnerHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+  }
+  return cachedElementInnerHtmlDesc;
+}
+
 const shadowAdoptedStyleSheets = new WeakMap<ShadowRootImpl, AdoptedStyleSheets>();
 class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   constructor(nodeId: number, info: WrapperInfo) {
@@ -614,9 +654,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   getHTML(options: unknown = undefined): string {
     return getHTMLOf(this, options);
   }
-  setHTMLUnsafe(html: unknown): void {
-    setHTMLUnsafeOn(this, html);
-  }
+  declare setHTMLUnsafe: Idl.ShadowRoot["setHTMLUnsafe"];
   // Focus inside shadow trees is not modelled.
   get activeElement() {
     return null;
@@ -648,11 +686,14 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     adopted.splice(0, adopted.length, ...sheets);
   }
   // Replacing the root's children removes the adopted-sheet mirrors with them.
+  // DocumentFragment inherits Node (not Element), so delegate directly to Element's innerHTML.
   get innerHTML(): string {
-    return super.innerHTML;
+    const desc = elementInnerHtmlDescriptor();
+    return desc && typeof desc.get === "function" ? String(desc.get.call(this) ?? "") : "";
   }
   set innerHTML(value: string) {
-    super.innerHTML = value;
+    const desc = elementInnerHtmlDescriptor();
+    if (desc && typeof desc.set === "function") desc.set.call(this, value);
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
   get textContent(): string | null {
@@ -1451,7 +1492,7 @@ interface FeatureValuesMap {
   [Symbol.iterator](): IterableIterator<[string, number[]]>;
 }
 
-type AnyCssRule = CSSRuleInterface & { keyText?: unknown };
+type AnyCssRule = Idl.CSSRule & { keyText?: unknown };
 type ItemList<T extends object> = T[] & { item(index: number): T | null };
 type RuleList = ItemList<AnyCssRule>;
 
@@ -1673,10 +1714,7 @@ class MediaListCls implements Idl.MediaList {
   }
   #setText(text: unknown) {
     const old = this.#media.length;
-    this.#media = String(text == null ? "" : text)
-      .split(",")
-      .map((m) => m.trim())
-      .filter(Boolean);
+    this.#media = parseMediaListText(text);
     this.#sync(old);
   }
   #sync(oldLength: number) {
@@ -1701,24 +1739,15 @@ class MediaListCls implements Idl.MediaList {
     return m != null ? m : null;
   }
   appendMedium(medium: string) {
-    const m = String(medium).trim();
-    if (m && !this.#media.includes(m)) {
-      this.#media.push(m);
-      this.#sync(this.#media.length - 1);
+    const prev = this.#media.length;
+    if (appendMediaListMedium(this.#media, medium)) {
+      this.#sync(prev);
       this.#notify();
     }
   }
   deleteMedium(medium: string) {
-    const target = String(medium).trim();
-    const i = this.#media.indexOf(target);
-    if (i < 0) {
-      throw new DOMException(
-        "Failed to execute 'deleteMedium': '" + target + "' is not in the media list",
-        "NotFoundError",
-      );
-    }
     const old = this.#media.length;
-    this.#media.splice(i, 1);
+    deleteMediaListMedium(this.#media, medium);
     this.#sync(old);
     this.#notify();
   }
@@ -2696,6 +2725,14 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
       return "counter-style";
     case "container":
       return "container";
+    case "property":
+      return "property";
+    case "view-transition":
+      return "view-transition";
+    case "scope":
+      return "scope";
+    case "starting-style":
+      return "starting-style";
     default:
       return KNOWN_AT_RULES.has(name) ? "unknown" : "invalid";
   }
@@ -3040,16 +3077,14 @@ function constructRule(
   if (kind === "container") {
     const rule = mk(CSSContainerRuleCls);
     const prelude = sel.replace(/^@container/i, "").trim();
-    // An optional container name precedes the query, which starts with "(".
-    const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
-    const containerName = named ? named[1] : "";
-    const containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
+    const parsedContainer = parseContainerPrelude(prelude);
+    if (parsedContainer === null) return null;
     const st: RuleState = {
       ...base,
       typeNum: 0,
       conditionText: prelude,
-      containerName,
-      containerQuery,
+      containerName: parsedContainer.containerName,
+      containerQuery: parsedContainer.containerQuery,
       childRules: undefined,
       serialize() {
         return "@container" + (prelude ? " " + prelude : "") + serializeChildBlock(st.childRules);
@@ -3066,11 +3101,14 @@ function constructRule(
   }
 
   if (kind === "layer-block") {
+    const rawName = sel.replace(/^@layer/i, "").trim();
+    const validatedName = parseLayerBlockPrelude(rawName);
+    if (validatedName === null) return null;
     const rule = mk(CSSLayerBlockRuleCls);
     const st: RuleState = {
       ...base,
       typeNum: 0,
-      name: sel.replace(/^@layer/i, "").trim(),
+      name: validatedName,
       childRules: undefined,
       serialize() {
         return "@layer" + (st.name ? " " + st.name : "") + serializeChildBlock(st.childRules);
@@ -3085,27 +3123,79 @@ function constructRule(
   }
 
   if (kind === "layer-statement") {
-    const rule = mk(CSSLayerStatementRuleCls);
     const names = raw
       .replace(/^@layer/i, "")
       .replace(/;\s*$/, "")
       .trim();
-    const list = names
-      ? names
-          .split(",")
-          .map((s: string) => s.trim())
-          .filter(Boolean)
-      : [];
+    const validatedList = parseLayerStatementPrelude(names);
+    if (validatedList === null) return null;
+    const rule = mk(CSSLayerStatementRuleCls);
     const st: RuleState = {
       ...base,
       typeNum: 0,
-      nameList: Object.freeze(list.slice()),
+      nameList: validatedList,
       serialize() {
-        return "@layer " + list.join(", ") + ";";
+        return "@layer " + validatedList.join(", ") + ";";
       },
     };
     ruleState.set(rule, st);
     return rule;
+  }
+
+  if (kind === "property") {
+    const prelude = sel.replace(/^@property/i, "").trim();
+    const parsedProp = parseAtPropertyRule(prelude, parsed.declText || "");
+    if (parsedProp === null) return null;
+    return createCSSPropertyRule({
+      ...parsedProp,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
+  }
+
+  if (kind === "view-transition") {
+    if (sel.replace(/^@view-transition/i, "").trim() !== "") return null;
+    const vt = parseViewTransitionRule(parsed.declText || "");
+    return createCSSViewTransitionRule({
+      ...vt,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
+  }
+
+  if (kind === "scope") {
+    const prelude = sel.replace(/^@scope/i, "").trim();
+    const parsedScope = parseScopePrelude(prelude);
+    if (parsedScope === null) return null;
+    const children = parseChildRules(parsed.declText, parentSheet, null, onMutate);
+    return createCSSScopeRule({
+      start: parsedScope.start,
+      end: parsedScope.end,
+      cssRules: [...children],
+      createRule: (ruleText) => {
+        const chunk = parseSingleRuleOrThrow(ruleText);
+        return constructRule(chunk, parentSheet, null, onMutate);
+      },
+      onMutate,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
+  }
+
+  if (kind === "starting-style") {
+    const prelude = sel.replace(/^@starting-style/i, "").trim();
+    if (!parseStartingStylePrelude(prelude)) return null;
+    const children = parseChildRules(parsed.declText, parentSheet, null, onMutate);
+    return createCSSStartingStyleRule({
+      cssRules: [...children],
+      createRule: (ruleText) => {
+        const chunk = parseSingleRuleOrThrow(ruleText);
+        return constructRule(chunk, parentSheet, null, onMutate);
+      },
+      onMutate,
+      parentRule,
+      parentStyleSheet: parentSheet,
+    });
   }
 
   if (kind === "import") {
@@ -4093,6 +4183,7 @@ const CSSOM_GLOBALS = {
   MediaList: MediaListCls,
   StyleSheet: StyleSheetCls,
   CSSStyleSheet: CSSStyleSheetCtor,
+  ...MODERN_CSSOM_RULE_INTERFACES,
 } as const;
 for (const [n, C] of Object.entries(CSSOM_GLOBALS) as Array<[string, { prototype: object }]>) {
   Object.defineProperty(C, "name", { value: n, configurable: true });
@@ -4335,7 +4426,7 @@ getInternals().documentRootChildrenChanged = (node, removed) => {
 
 // A live list, as browsers return: a reference taken before a sheet is inserted sees it, so a
 // loader polling a saved `document.styleSheets` for its link ends. Contents refresh per mutation.
-function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
+function makeStyleSheetList(): StyleSheetList {
   let cached: CSSStyleSheetCtor[] | null = null;
   let cachedSeq = -1;
   const current = (): CSSStyleSheetCtor[] => {
@@ -4346,45 +4437,7 @@ function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
     }
     return cached;
   };
-  const target: CSSStyleSheetCtor[] = [];
-  Object.defineProperty(target, "item", {
-    value: function item(index: unknown) {
-      const i = typeof index === "number" ? index : 0;
-      return current()[i] || null;
-    },
-    configurable: true,
-    enumerable: false,
-    writable: true,
-  });
-  const proxy = new Proxy(target, {
-    get(t, prop, receiver) {
-      if (prop === "length") return current().length;
-      if (typeof prop === "string" && /^\d+$/.test(prop)) return current()[+prop];
-      return Reflect.get(t, prop, receiver);
-    },
-    has(t, prop) {
-      if (typeof prop === "string" && /^\d+$/.test(prop)) return +prop < current().length;
-      return Reflect.has(t, prop);
-    },
-    set(t, prop, value, receiver) {
-      if (prop === "length" || (typeof prop === "string" && /^\d+$/.test(prop))) return false;
-      return Reflect.set(t, prop, value, receiver);
-    },
-    ownKeys(t) {
-      return Array.from(new Set([...current().map((_, i) => String(i)), ...Reflect.ownKeys(t)]));
-    },
-    getOwnPropertyDescriptor(t, prop) {
-      if (typeof prop === "string" && /^\d+$/.test(prop)) {
-        const sheet = current()[+prop];
-        return sheet === undefined
-          ? undefined
-          : { value: sheet, writable: false, enumerable: true, configurable: true };
-      }
-      return Reflect.getOwnPropertyDescriptor(t, prop);
-    },
-  });
-  // SAFETY: item is installed on the proxied Array. Verified by cssom-rule-interfaces.e2e.test.ts.
-  return proxy as ItemList<CSSStyleSheetCtor>;
+  return createLiveStyleSheetList(current);
 }
 
 function collectStyleSheets(): CSSStyleSheetCtor[] {
@@ -4747,6 +4800,36 @@ export function selectorHasPseudoElement(selector: string): boolean {
   return pseudoElementRegex.test(selector);
 }
 
+let templateIdsSeq = -1;
+const templateIdsCache = new Map<number, readonly number[]>();
+
+function unsettledTemplatesUnder(rootId: number): Set<number> | null {
+  const seq = ksState().mutationSeq | 0;
+  if (seq !== templateIdsSeq) {
+    templateIdsSeq = seq;
+    templateIdsCache.clear();
+  }
+  let tplIds = templateIdsCache.get(rootId);
+  if (tplIds === undefined) {
+    try {
+      const raw = dom.querySelectorAllInSubtree(rootId, "template");
+      tplIds = raw.length === 0 ? [] : Array.from<number>(raw);
+    } catch {
+      return null;
+    }
+    templateIdsCache.set(rootId, tplIds);
+  }
+  if (tplIds.length === 0) return null;
+  let set: Set<number> | null = null;
+  for (let i = 0; i < tplIds.length; i++) {
+    const tid = tplIds[i];
+    if (templateContentFragment.has(tid)) continue;
+    if (!set) set = new Set();
+    set.add(tid);
+  }
+  return set;
+}
+
 function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
   let selector: string;
   if (typeof selectorArg === "string") {
@@ -4793,8 +4876,36 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
       "SyntaxError",
     );
   }
+  // Unsettled <template> children are inert template content (not light-DOM children) until
+  // .content or settleTemplateContent moves them into a fragment; skip matches under them.
+  // Query template ids once in Rust so the common case (no unsettled templates) does 0 walks
+  // and the slow case uses pure integer Set checks with 0 dom.nodeInfo allocations.
+  const unsettledTemplates = ids.length > 0 ? unsettledTemplatesUnder(rootId) : null;
   const matches: Element[] = [];
+  if (!unsettledTemplates) {
+    for (const id of ids) {
+      const el = elementFor(id);
+      if (el) matches.push(el);
+    }
+    return makeStaticNodeList(matches);
+  }
+  const isInsideUnsettledTemplate = (id: number): boolean => {
+    let cur = id;
+    for (let depth = 0; depth < 256; depth++) {
+      let parent: number;
+      try {
+        parent = dom.parentId(cur);
+      } catch {
+        return false;
+      }
+      if (parent < 0 || parent === rootId) return false;
+      if (unsettledTemplates.has(parent)) return true;
+      cur = parent;
+    }
+    return false;
+  };
   for (const id of ids) {
+    if (isInsideUnsettledTemplate(id)) continue;
     const el = elementFor(id);
     if (el) matches.push(el);
   }
