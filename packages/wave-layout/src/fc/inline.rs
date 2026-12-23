@@ -16,6 +16,8 @@ mod lines;
 mod plain;
 mod prepared;
 mod quick;
+mod quick_cjk;
+mod quick_cjk_cache;
 mod quick_boxes;
 mod ruby_lines;
 mod spacing_trim;
@@ -411,7 +413,7 @@ const ATOMIC_PLACEHOLDER: char = '*';
 /// stand in for it there, for line breaking and bidi.
 #[derive(Clone, Copy)]
 pub(super) struct RubyMark { start: u32, len: u32, keeps_space: bool, content: BaseContent, has_annotation: bool, ends_line: bool }
-fn is_bidi_control_char(ch: char) -> bool {
+pub(super) fn is_bidi_control_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
@@ -1672,10 +1674,14 @@ fn bidi_wrap_chars(ub: UnicodeBidi, rtl: bool) -> (&'static str, &'static str) {
     }
 }
 
-fn inline_bidi_wrap(doc: Option<&wave_dom::Document>, node: Option<NodeId>, direction: Direction) -> (&'static str, &'static str) {
-    let ub = computed_unicode_bidi(doc, node);
+/// The bidi controls that wrap an element whose computed `unicode-bidi` is `ub`.
+pub(super) fn bidi_wrap(ub: UnicodeBidi, direction: Direction) -> (&'static str, &'static str) {
     if matches!(ub, UnicodeBidi::Normal) { return ("", "") }
     bidi_wrap_chars(ub, direction == Direction::Rtl)
+}
+
+fn inline_bidi_wrap(doc: Option<&wave_dom::Document>, node: Option<NodeId>, direction: Direction) -> (&'static str, &'static str) {
+    bidi_wrap(computed_unicode_bidi(doc, node), direction)
 }
 
 /// Whether an inline element reports only its own padding, border and font box. Nothing of its
