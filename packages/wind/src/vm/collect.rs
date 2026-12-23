@@ -6,9 +6,10 @@
 //! collection, because they rely on dead host objects and weak references to be noticed.
 
 use super::Vm;
-use super::frame::MAX_CALL_DEPTH;
+use super::frame::{MAX_CALL_DEPTH, PendingCompletion};
 use crate::gc::GcStats;
 use crate::host::HostHooks;
+use crate::value::Value;
 
 #[cfg(test)]
 mod tests;
@@ -64,5 +65,112 @@ impl Vm {
         });
         self.chunks.constants_are_marked();
         crate::gc::collect_young(&mut self.heap, &roots, host)
+    }
+
+    /// All roots of a collection that does not look at code. Then every chunk counts as alive,
+    /// and so do its constants.
+    pub(super) fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
+        self.visit_data_roots(visit);
+        self.chunks.visit_constants(visit);
+    }
+
+    pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
+        for &value in self.live_registers() {
+            visit(value);
+        }
+        for frame in &self.frames {
+            visit(Value::from_object(frame.closure));
+        }
+        for &value in self.handle_stack.iter().chain(&self.kept_targets) {
+            visit(value);
+        }
+        for cold in &self.cold_frames {
+            visit(cold.new_target);
+            if let Some(id) = cold.arguments_obj {
+                visit(Value::from_object(id));
+            }
+            if let Some(id) = cold.dynamic_env {
+                visit(Value::from_object(id));
+            }
+            if let Some(PendingCompletion::Throw(value) | PendingCompletion::Return(value)) =
+                &cold.pending_completion
+            {
+                visit(*value);
+            }
+        }
+        if let Some(value) = self.pending_thrown_value {
+            visit(value);
+        }
+        if let Some(value) = self.pending_throw {
+            visit(value);
+        }
+        if let Some(global) = self.global_object {
+            visit(Value::from_object(global));
+        }
+        for binding in &self.globals {
+            visit(binding.value);
+        }
+        for &value in self
+            .hidden_globals
+            .values()
+            .chain(self.type_names.iter().flatten())
+        {
+            visit(value);
+        }
+        for &value in &self.native_objects {
+            visit(value);
+        }
+        for value in self.host_roots.iter() {
+            visit(value);
+        }
+        for job in self.microtasks.iter().chain(&self.host_microtasks) {
+            job.visit(visit);
+        }
+        for upvalue in &self.open_upvals {
+            if let Some(&value) = self.regs.get(upvalue.slot as usize) {
+                visit(value);
+            }
+        }
+        for id in [
+            self.intrinsics.object_proto,
+            self.intrinsics.function_proto,
+            self.intrinsics.array_proto,
+            self.intrinsics.string_proto,
+            self.intrinsics.number_proto,
+            self.intrinsics.boolean_proto,
+            self.intrinsics.error_proto,
+            self.intrinsics.type_error_proto,
+            self.intrinsics.range_error_proto,
+            self.intrinsics.reference_error_proto,
+            self.intrinsics.syntax_error_proto,
+            self.intrinsics.eval_error_proto,
+            self.intrinsics.uri_error_proto,
+            self.intrinsics.regexp_proto,
+            self.intrinsics.bigint_proto,
+            self.intrinsics.array_buffer_proto,
+            self.intrinsics.shared_array_buffer_proto,
+            self.intrinsics.typed_array_proto,
+            self.intrinsics.uint8_array_proto,
+            self.intrinsics.uint32_array_proto,
+            self.intrinsics.int32_array_proto,
+            self.intrinsics.float64_array_proto,
+            self.intrinsics.data_view_proto,
+        ]
+        .into_iter()
+        .chain(self.intrinsics.typed_array_protos)
+        .chain(self.intrinsics.host_classes.into_iter().flatten())
+        .flatten()
+        {
+            visit(Value::from_object(id));
+        }
+    }
+
+    /// Collects all VM roots for an explicit GC pass.
+    pub fn collect_roots(&self) -> Vec<Value> {
+        let mut roots = Vec::with_capacity(
+            self.regs.len() + self.frames.len() + self.handle_stack.len() + self.globals.len(),
+        );
+        self.visit_roots(&mut |value| roots.push(value));
+        roots
     }
 }
