@@ -12,6 +12,7 @@ mod differential;
 mod empty_rounds;
 mod legacy_case;
 mod protocol;
+mod scratch;
 mod search;
 
 #[rustfmt::skip]

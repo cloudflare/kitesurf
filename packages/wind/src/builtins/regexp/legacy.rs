@@ -287,12 +287,29 @@ pub(super) fn record_plain(
     });
 }
 
-pub(super) fn record_raw(vm: &mut Vm, input: Sid, raw: &regress::Match) {
+pub(super) fn record_scratch(
+    vm: &mut Vm,
+    input: Sid,
+    range: &Range<usize>,
+    captures: &[Option<Range<usize>>],
+) {
     let pair = |r: &Range<usize>| (r.start as u32, r.end as u32);
-    let last = raw.captures.last().and_then(|c| c.as_ref().map(pair));
-    write_slots(vm, input, pair(&raw.range), last, raw.captures.len(), |i| {
-        raw.captures[i].as_ref().map(pair)
+    let last = captures.last().and_then(|c| c.as_ref().map(pair));
+    write_slots(vm, input, pair(range), last, captures.len(), |i| {
+        captures[i].as_ref().map(pair)
     });
+}
+
+pub(super) fn record_scratch_id(
+    vm: &mut Vm,
+    rx_id: Oid,
+    input: Sid,
+    range: &Range<usize>,
+    captures: &[Option<Range<usize>>],
+) {
+    if vm.heap.proto_of(rx_id) == vm.intrinsics.regexp_proto {
+        record_scratch(vm, input, range, captures);
+    }
 }
 
 pub(super) fn record_match_id(vm: &mut Vm, rx_id: Oid, input: Sid, matched: &RegExpMatch) {

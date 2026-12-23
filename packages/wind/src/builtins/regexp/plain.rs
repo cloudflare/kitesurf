@@ -8,6 +8,7 @@ use super::engine::Matches;
 use super::*;
 use crate::builtins::regexp_cache::regexp_shape;
 pub(super) use crate::builtins::regexp_cache::last_index_atom;
+use crate::builtins::regexp_cache::ScratchGuard;
 use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
 use crate::string::{MAX_STRING_UNITS, Text, TextBuilder};
 use crate::vm::property::{read_own_slot, write_own_slot};
@@ -248,7 +249,9 @@ pub(super) fn test_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<bool> {
         None
     } else {
         engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-            compiled.test_heap_fuel(vm, input, start as u32)
+            Ok(compiled
+                .exec_range_fuel(vm, input, start as u32)?
+                .map(|r| r.end))
         })?
     };
     if tracked {
@@ -340,6 +343,94 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
     })
 }
 
+fn build_simple_match_array(
+    vm: &mut Vm,
+    input: Sid,
+    range: &Range<usize>,
+    captures: &[Option<Range<usize>>],
+) -> R<V> {
+    let input_value = sv(input);
+    let shape = match_shape(vm);
+    let proto = vm.intrinsics.array_proto;
+    let id = vm.with_root(input_value, |vm| {
+        fresh_object(vm, ObjectKind::Array, SlabClass::Class2, shape, proto)
+    });
+    let slice = |vm: &mut Vm, range: &Range<usize>| {
+        let start = range.start as u32;
+        let len = range.end.saturating_sub(range.start) as u32;
+        sv(vm.heap.strings.slice(input, start, len))
+    };
+    let mut elements = Vec::with_capacity(1 + captures.len());
+    elements.push(slice(vm, range));
+    for capture in captures {
+        elements.push(
+            capture
+                .as_ref()
+                .map_or(V::UNDEFINED, |range| slice(vm, range)),
+        );
+    }
+    let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
+    let mut header = vm.heap.header(id);
+    header.elements = Some(elements_id);
+    vm.heap.set_header(id, &header);
+    vm.heap.set_inline_value(id, 0, num(range.start as u32));
+    vm.heap.set_inline_value(id, 1, input_value);
+    vm.heap.set_inline_value(id, 2, V::UNDEFINED);
+    Ok(V::from_object(id))
+}
+
+pub(super) fn exec_to_array(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
+    let id = regexp_id(vm, rx).ok_or_else(|| type_err(BAD))?;
+    let Some((place, raw_li, number)) = last_index(vm, id) else {
+        return match exec_raw(vm, host, rx, input)? {
+            Some(matched) => build_match_array(vm, host, input, &matched),
+            None => Ok(V::NULL),
+        };
+    };
+    let (_, data, flags) = regexp_data(vm, rx)?;
+    let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
+    let start = if tracked { length_of(number) } else { 0 };
+    if start > u64::from(vm.heap.strings.len(input)) {
+        if tracked {
+            store_last_index_direct(vm, id, place, raw_li, 0)?;
+        }
+        return Ok(V::NULL);
+    }
+    let mut guard = ScratchGuard::take();
+    let outcome = engine::with_compiled(vm, id, &data, flags, |vm, compiled| {
+        compiled.exec_simple_fuel(vm, input, start as u32, guard.get_mut())
+    })?;
+    match outcome {
+        engine::SimpleExec::Miss => {
+            if tracked {
+                store_last_index_direct(vm, id, place, raw_li, 0)?;
+            }
+            Ok(V::NULL)
+        }
+        engine::SimpleExec::Hit(range) => {
+            if tracked {
+                store_last_index_direct(vm, id, place, raw_li, range.end as u32)?;
+            }
+            let captures = guard.get_mut().captures();
+            legacy::record_scratch_id(vm, id, input, &range, captures);
+            build_simple_match_array(vm, input, &range, captures)
+        }
+        engine::SimpleExec::Complex(matched) => {
+            let next = matched.as_ref().map_or(0, |matched| matched.range.end);
+            if tracked {
+                store_last_index_direct(vm, id, place, raw_li, next)?;
+            }
+            if let Some(matched) = &matched {
+                legacy::record_match_id(vm, id, input, matched);
+            }
+            match matched {
+                Some(matched) => build_match_array(vm, host, input, &matched),
+                None => Ok(V::NULL),
+            }
+        }
+    }
+}
+
 /// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match that
 /// resets it, and records only the last match for `RegExp.$1` since no script runs in between.
 fn exec_all(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Matches> {
@@ -385,14 +476,13 @@ pub(crate) fn match_text(vm: &mut Vm, host: H<'_>, rx: V, input: V) -> Option<R<
 /// `Symbol.search` puts `lastIndex` back when it is done. On a plain RegExp nothing can see it
 /// change in between, so it is not written at all.
 pub(super) fn search(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
-    let matched = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-        compiled.exec_heap_fuel(vm, input, 0)
+    let range = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_range_fuel(vm, input, 0)
     })?;
-    let Some(matched) = matched else {
+    let Some(range) = range else {
         return Ok(V::from_i32(-1));
     };
-    legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
-    Ok(num(matched.range.start))
+    Ok(num(range.start))
 }
 
 /// Runs `input.search(rx)` directly when `rx` is a plain RegExp with the built-in symbol

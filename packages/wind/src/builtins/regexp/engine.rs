@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -13,7 +14,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::R;
-use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, Steps};
+use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, ScratchGuard, Steps};
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
@@ -40,6 +41,12 @@ pub struct CompiledPattern {
     own: Option<OwnRegex>,
 }
 
+pub(super) enum SimpleExec {
+    Miss,
+    Hit(Range<usize>),
+    Complex(Option<RegExpMatch>),
+}
+
 impl CompiledPattern {
     /// The own engine reads nothing but units, so a pattern that has one always asks for them.
     /// A global loop then shares one widened copy instead of making one for every match.
@@ -47,12 +54,20 @@ impl CompiledPattern {
         self.own.is_some()
     }
 
-    fn exec_view(&self, text: TextView<'_>, start: u32, steps: &mut Steps) -> Option<RegExpMatch> {
+    fn exec_view_with_scratch(
+        &self,
+        text: TextView<'_>,
+        start: u32,
+        steps: &mut Steps,
+        scratch: &mut regress::MatchScratch,
+    ) -> Option<RegExpMatch> {
         match (&self.own, text) {
             (Some(own), TextView::Wide(units)) => {
                 steps.run(|budget| own.exec_units(units, start, budget))
             }
-            _ => self.regress.exec_view(text, start, steps),
+            _ => self
+                .regress
+                .exec_view_with_scratch(text, start, steps, scratch),
         }
     }
 
@@ -64,41 +79,83 @@ impl CompiledPattern {
         input: StringId,
         start: u32,
     ) -> R<Option<RegExpMatch>> {
+        let mut guard = ScratchGuard::take();
+        self.exec_heap_fuel_with_scratch(vm, input, start, guard.get_mut())
+    }
+
+    pub(super) fn exec_heap_fuel_with_scratch(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        start: u32,
+        scratch: &mut regress::MatchScratch,
+    ) -> R<Option<RegExpMatch>> {
         let mut steps = Steps::of(vm);
         let strings = &mut vm.heap.strings;
         let matched = strings.with_view(input, self.needs_units(), |text| {
-            self.exec_view(text, start, &mut steps)
+            self.exec_view_with_scratch(text, start, &mut steps, scratch)
         });
         steps.charge(vm)?;
         Ok(matched)
     }
 
-    /// Runs a match for `test` without building `RegExpMatch`, updating legacy statics
-    /// directly from `regress::Match` when no duplicate-backref engine is active.
-    pub(super) fn test_heap_fuel(
+    /// Runs a match for `test` and `search`, updating legacy statics from scratch.
+    /// The `own` engine falls back to building a match when it is active.
+    pub(super) fn exec_range_fuel(
         &self,
         vm: &mut Vm,
         input: StringId,
         start: u32,
-    ) -> R<Option<u32>> {
+    ) -> R<Option<Range<u32>>> {
         if self.own.is_some() {
             let matched = self.exec_heap_fuel(vm, input, start)?;
             let Some(matched) = matched else {
                 return Ok(None);
             };
             super::legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
-            return Ok(Some(matched.range.end));
+            return Ok(Some(matched.range));
         }
+        let mut guard = ScratchGuard::take();
         let mut steps = Steps::of(vm);
-        let raw = vm.heap.strings.with_view(input, false, |text| {
-            self.regress.exec_view_raw(text, start, &mut steps)
+        let range = vm.heap.strings.with_view(input, false, |text| {
+            self.regress
+                .exec_view_into(text, start, &mut steps, guard.get_mut())
         });
         steps.charge(vm)?;
-        let Some(raw) = raw else {
+        let Some(range) = range else {
             return Ok(None);
         };
-        super::legacy::record_raw(vm, input, &raw);
-        Ok(Some(raw.range.end as u32))
+        super::legacy::record_scratch(vm, input, &range, guard.get_mut().captures());
+        Ok(Some(range.start as u32..range.end as u32))
+    }
+
+    /// Runs a match into `scratch` without allocating `RegExpMatch` when the pattern has no
+    /// duplicate named backrefs, no named groups, and no `d` flag.
+    pub(super) fn exec_simple_fuel(
+        &self,
+        vm: &mut Vm,
+        input: StringId,
+        start: u32,
+        scratch: &mut regress::MatchScratch,
+    ) -> R<SimpleExec> {
+        if self.own.is_some()
+            || !self.regress.named_groups().is_empty()
+            || self.regress.has_indices()
+        {
+            return Ok(SimpleExec::Complex(
+                self.exec_heap_fuel_with_scratch(vm, input, start, scratch)?,
+            ));
+        }
+        let mut steps = Steps::of(vm);
+        let range = vm.heap.strings.with_view(input, false, |text| {
+            self.regress
+                .exec_view_into(text, start, &mut steps, scratch)
+        });
+        steps.charge(vm)?;
+        Ok(match range {
+            Some(range) => SimpleExec::Hit(range),
+            None => SimpleExec::Miss,
+        })
     }
 
     /// Every match of a global loop from index zero. Collecting them first is what the
@@ -107,11 +164,14 @@ impl CompiledPattern {
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
         let unicode = self.regress.flags().0 & UNICODE != 0;
         let mut steps = Steps::of(vm);
+        let mut guard = ScratchGuard::take();
         let strings = &mut vm.heap.strings;
         let found = strings.with_view(input, self.needs_units(), |text| {
             let mut found = Matches::new();
             let mut from = 0u32;
-            while let Some(matched) = self.exec_view(text, from, &mut steps) {
+            while let Some(matched) =
+                self.exec_view_with_scratch(text, from, &mut steps, guard.get_mut())
+            {
                 from = matched.range.end;
                 if matched.range.is_empty() {
                     from = text.after_empty(from, unicode);
