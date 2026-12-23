@@ -36,9 +36,9 @@ const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const SOURCE_SLOT: &str = "\0ksFunctionSource";
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
-/// The target, the receiver and the helper. The bound arguments follow, each in
-/// a cell of its own, so that a call can copy them into its registers.
-pub(crate) const BOUND_CELLS: usize = 3;
+/// The helper and the receiver cell. Bound arguments follow, each in a cell of its own;
+/// `ClosureData.env` holds the target and `ClosureData.home` holds an object receiver.
+pub(crate) const BOUND_CELLS: usize = 2;
 // Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
 // checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
 pub(crate) const FLAG_BOUND: u16 = 1 << 11;
@@ -96,22 +96,14 @@ fn closure_is_strict(vm: &Vm, value: Value) -> bool {
         .is_some_and(|body| body.flags.has(ChunkFlags::STRICT))
 }
 
-fn closure_is_bound(vm: &Vm, value: Value) -> bool {
-    closure_chunk(vm, value)
-        .and_then(|chunk| vm.chunks.get(chunk))
-        .and_then(|entry| entry.as_resident())
-        .is_some_and(|body| body.flags.0 & BOUND_CHUNK_FLAG != 0)
-}
-
 fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
-    if !closure_is_bound(vm, value) {
-        return None;
-    }
     let id = value.as_object()?;
     let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure || header.flags & FLAG_BOUND == 0 {
+        return None;
+    }
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    let upval = *data.upvalues.first()?;
-    vm.heap.upvalues.get_raw(upval.raw()).map(|cell| cell.value)
+    data.env.map(Value::from_object)
 }
 
 fn function_ctor_parts(
@@ -344,7 +336,7 @@ fn bound_chunk(vm: &mut Vm) -> ChunkId {
         .extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 2, 0));
     body.code
         .push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
-    body.code.push(encode_abx(Opcode::GetUpval, 0, 2));
+    body.code.push(encode_abx(Opcode::GetUpval, 0, 0));
     body.code.push(encode_abc(Opcode::Call, 0, 2, 0));
     body.code.push(encode_abx(Opcode::Return, 0, 0));
     vm.register_chunk(body)
@@ -361,7 +353,7 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let mut header = ObjHeader::new(ObjectKind::Closure);
         header.flags |= CLOSURE_META_FLAG | FLAG_BOUND;
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
-        let upvalues = [Value::UNDEFINED, Value::UNDEFINED, helper]
+        let upvalues = [helper, Value::UNDEFINED, Value::NULL]
             .map(|value| closed_cell(vm, value))
             .to_vec();
         set_bound_data(vm, object, chunk, (None, None), upvalues);
@@ -373,6 +365,34 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
 
 fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
     vm.heap.alloc_upvalue(UpvalueCell { value, open: false })
+}
+
+fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)> {
+    let template = vm.intrinsics.bound_template?;
+    let header = vm.heap.header(template);
+    let data = vm.heap.closures.get_raw(header.payload as u32)?;
+    let &[helper, undef, null] = data.upvalues.as_slice() else {
+        return None;
+    };
+    Some((data.chunk?, helper, undef, null))
+}
+
+#[inline(always)]
+fn bound_this_cell(
+    vm: &mut Vm,
+    this: Value,
+    undef: UpvalId,
+    null: UpvalId,
+) -> (Option<ObjectId>, UpvalId) {
+    let home = this.as_object();
+    let cell = if home.is_some() || this.is_undefined() {
+        undef
+    } else if this.is_null() {
+        null
+    } else {
+        closed_cell(vm, this)
+    };
+    (home, cell)
 }
 
 fn set_bound_data(
@@ -401,12 +421,7 @@ fn alloc_bound_closure(
     meta: Option<[Value; 2]>,
     proto: Option<ObjectId>,
 ) -> R<Value> {
-    let template = vm.intrinsics.bound_template.and_then(|template| {
-        let header = vm.heap.header(template);
-        let data = vm.heap.closures.get_raw(header.payload as u32)?;
-        Some((data.chunk?, *data.upvalues.get(2)?))
-    });
-    let (chunk, helper) = template.ok_or_else(|| {
+    let (chunk, helper, undef, null) = bound_template_parts(vm).ok_or_else(|| {
         let message = "Function.prototype.bind is not installed";
         err(ErrorKind::InternalError, message)
     })?;
@@ -414,7 +429,13 @@ fn alloc_bound_closure(
     header.proto = proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
     let object = match meta {
-        None => vm.rooted_alloc_object(SlabClass::Class1, header),
+        None => {
+            let target_len = closure_chunk(vm, target)
+                .and_then(|chunk| vm.chunks.get(chunk))
+                .map_or(0, |entry| usize::from(entry.length()));
+            header.aux_u32 = target_len.saturating_sub(args.len()) as u32;
+            vm.rooted_alloc_object(SlabClass::Class1, header)
+        }
         Some([length, name]) => {
             header.flags |= CLOSURE_META_FLAG;
             let properties = [(Atom::LENGTH, length), (Atom::NAME, name)];
@@ -423,20 +444,81 @@ fn alloc_bound_closure(
     };
     // Nothing can collect from here on, as a collection would free cells without a closure.
     let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
-    upvalues.push(closed_cell(vm, target));
-    upvalues.push(closed_cell(vm, this));
+    let (home, this_cell) = bound_this_cell(vm, this, undef, null);
     upvalues.push(helper);
+    upvalues.push(this_cell);
     for &value in args {
         upvalues.push(closed_cell(vm, value));
     }
-    set_bound_data(
-        vm,
-        object,
-        chunk,
-        (target.as_object(), this.as_object()),
-        upvalues,
-    );
+    set_bound_data(vm, object, chunk, (target.as_object(), home), upvalues);
     Ok(Value::from_object(object))
+}
+
+/// Fast path for `bind` on an untouched plain closure whose operands stay rooted in the
+/// caller's registers at `window`. Returns `Value::EMPTY` for every unusual target.
+#[inline(never)]
+pub(crate) fn bind_plain_closure(
+    vm: &mut Vm,
+    window: usize,
+    argc: u8,
+    target: Value,
+    this_arg: Value,
+    first_bound: Value,
+) -> Value {
+    let Some(target_id) = target.as_object() else {
+        return Value::EMPTY;
+    };
+    let target_header = vm.heap.header(target_id);
+    if target_header.kind != ObjectKind::Closure
+        || target_header.proto != vm.intrinsics.function_proto
+        || target_header.shape != ShapeId::EMPTY
+        || target_header.flags & (CLOSURE_META_FLAG | FLAG_BOUND) != 0
+    {
+        return Value::EMPTY;
+    }
+    let target_chunk = core::num::NonZeroU32::new((target_header.payload >> 32) as u32)
+        .map(ChunkId::new)
+        .or_else(|| {
+            vm.heap
+                .closures
+                .get_raw(target_header.payload as u32)
+                .and_then(|data| data.chunk)
+        });
+    let Some(target_entry) = target_chunk.and_then(|chunk| vm.chunks.get(chunk)) else {
+        return Value::EMPTY;
+    };
+    if target_entry.flags().is_none() {
+        return Value::EMPTY;
+    }
+    let target_len = usize::from(target_entry.length());
+    let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {
+        return Value::EMPTY;
+    };
+    let bound_count = usize::from(argc).saturating_sub(1);
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = target_header.proto;
+    header.flags |= FLAG_CALLABLE | FLAG_BOUND;
+    header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
+    let object = vm.rooted_alloc_object(SlabClass::Class1, header);
+    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + bound_count);
+    let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
+    upvalues.push(helper);
+    upvalues.push(this_cell);
+    match bound_count {
+        0 => {}
+        1 => upvalues.push(closed_cell(vm, first_bound)),
+        _ => {
+            upvalues.push(closed_cell(vm, first_bound));
+            let start = window + 4;
+            let end = start + (bound_count - 1);
+            for slot in start..end {
+                let value = vm.regs.get(slot).copied().unwrap_or_default();
+                upvalues.push(closed_cell(vm, value));
+            }
+        }
+    }
+    set_bound_data(vm, object, chunk, (Some(target_id), home), upvalues);
+    Value::from_object(object)
 }
 
 fn to_integer_or_infinity(number: f64) -> f64 {

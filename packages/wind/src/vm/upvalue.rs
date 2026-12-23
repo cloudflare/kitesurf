@@ -5,7 +5,7 @@
 //! Lua-style open and closed upvalues with stack-slot indirection.
 
 use crate::atom::Atom;
-use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
+use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::object::{CLOSURE_META_FLAG, own_entry};
 use crate::compiler::bytecode::{
     ChunkBody, ChunkFlags, ExtOp, UpvalueDesc, WIDE_SLOT_BASE, decode_a, decode_bx,
@@ -462,52 +462,54 @@ impl InitialMeta {
             name: Atom::INVALID,
             bound: false,
         };
-        let Some(mut code) = closure_code(vm, header) else {
-            return found;
-        };
-        let mut given = 0;
-        if code.bound {
+        if header.flags & FLAG_BOUND != 0 {
             found.bound = true;
-            given = code.cells.len().saturating_sub(BOUND_CELLS) as i32;
-            let target = code.cells.first().map(|&cell| read_cell(vm, cell));
-            let target = target.and_then(Value::as_object);
-            let Some(next) = target.and_then(|id| closure_code(vm, vm.heap.header(id))) else {
-                return found;
-            };
-            code = next;
+            found.length = header.aux_u32 as i32;
+            let target = vm
+                .heap
+                .closures
+                .get_raw(header.payload as u32)
+                .and_then(|data| data.env);
+            if let Some(entry) = target
+                .and_then(|id| closure_chunk_id(vm, vm.heap.header(id)))
+                .and_then(|chunk| vm.chunks.get(chunk))
+            {
+                found.name = entry.property_name();
+            }
+            return found;
         }
-        found.length = (i32::from(code.length) - given).max(0);
-        found.name = code.name;
+        if let Some(entry) = closure_chunk_id(vm, header).and_then(|c| vm.chunks.get(c)) {
+            found.length = i32::from(entry.length());
+            found.name = entry.property_name();
+        }
         found
     }
 }
 
-struct ClosureCode<'a> {
-    cells: &'a [UpvalId],
-    length: u16,
-    name: Atom,
-    bound: bool,
+#[inline(always)]
+fn closure_chunk_id(vm: &Vm, header: ObjHeader) -> Option<ChunkId> {
+    core::num::NonZeroU32::new((header.payload >> 32) as u32)
+        .map(ChunkId::new)
+        .or_else(|| vm.heap.closures.get_raw(header.payload as u32)?.chunk)
 }
 
-fn closure_code(vm: &Vm, header: ObjHeader) -> Option<ClosureCode<'_>> {
-    let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    let chunk = vm.chunks.get(data.chunk?)?;
-    let flags = chunk.flags()?;
-    Some(ClosureCode {
-        cells: &data.upvalues,
-        length: chunk.length(),
-        name: chunk.property_name(),
-        bound: flags.has(ChunkFlags::BOUND),
-    })
-}
-
-/// The `length` of a function that has no properties yet. Libraries read it to find out how many
-/// arguments a function takes, and need no `name` and no `prototype` for that.
+/// The `length` of a function that has no properties yet. Libraries read it to find out
+/// how many arguments a function takes, and need no `name` and no `prototype` for that.
+#[inline(always)]
 pub(super) fn unasked_length(vm: &Vm, header: ObjHeader) -> Option<Value> {
     let unasked = header.kind == ObjectKind::Closure
         && header.flags & CLOSURE_META_FLAG == 0
         && header.shape == ShapeId::EMPTY;
-    unasked.then(|| Value::from_i32(InitialMeta::of(vm, header).length))
+    if !unasked {
+        return None;
+    }
+    if header.flags & FLAG_BOUND != 0 {
+        return Some(Value::from_i32(header.aux_u32 as i32));
+    }
+    let length = closure_chunk_id(vm, header)
+        .and_then(|chunk| vm.chunks.get(chunk))
+        .map_or(0, |entry| i32::from(entry.length()));
+    Some(Value::from_i32(length))
 }
 
 fn define_closure_meta(vm: &mut Vm, id: ObjectId, atom: Atom, value: Value, flags: PropertyFlags) {

@@ -438,12 +438,18 @@ pub(super) fn invoke_bound(
 pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunction> {
     let (index, chunk, _) = closure_parts(vm, callee)?;
     vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
-    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
+    let data = vm.heap.closures.get_raw(index)?;
+    let target = Value::from_object(data.env?);
     let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
+    let this = match data.home {
+        Some(object) => Value::from_object(object),
+        None => read(data.upvalues.get(1)?)?,
+    };
     Some(BoundFunction {
-        target: read(cells.first()?)?,
-        this: read(cells.get(1)?)?,
-        args: cells
+        target,
+        this,
+        args: data
+            .upvalues
             .iter()
             .skip(BOUND_CELLS)
             .map(read)
