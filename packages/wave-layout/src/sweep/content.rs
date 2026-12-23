@@ -98,7 +98,7 @@ impl Sweep<'_, '_> {
         } else {
             run.obstacle.or_else(|| self.line_obstacle(index))
         };
-        if !run.atomics.is_empty() && (self.has_floats() || !run.pieces.is_empty()) {
+        if !run.atomics.is_empty() && !run.pieces.is_empty() {
             why = why.or(Some(Reason::Floated));
         }
         let mut placed = Vec::new();

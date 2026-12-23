@@ -369,6 +369,7 @@ impl Sweep<'_, '_> {
             parent_width,
             top_open,
         } = input;
+        self.set_band(index);
         let (bfc_top, cursor, pending, open) = {
             let parent = &self.state.frames[index];
             (parent.bfc_top, parent.cursor, parent.pending, parent.open)
