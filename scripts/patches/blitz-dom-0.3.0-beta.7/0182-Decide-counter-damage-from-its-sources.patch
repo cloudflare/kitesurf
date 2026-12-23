@@ -1,0 +1,519 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 01:33:28 +0000
+Subject: [PATCH] Decide counter damage from its sources
+
+The counters gate opened for any construction damage on a node in the counter scope, so inserting a non-counter child into an ancestor of a list re-walked every element. Mark counter damage where it is created instead: the style traversal marks a restyled scope node or a new style that uses counters, DOM edits mark inserted, removed or moved counter-affecting subtrees and counter input attributes, and stylesheet changes keep their own check. The scope set is kept on the document, cleared per pass, and built by walking up from each counter node until it reaches an ancestor already in the set, so a wide parent is added once and nothing is sorted or allocated per pass. The debug assertion still runs the full pass when the gate skips and compares the output.
+---
+ src/document.rs        | 44 ++++++++++++++++---------
+ src/layout/counters.rs | 73 +++++++++++++++++++++++-------------------
+ src/mutator.rs         | 40 ++++++++++++++++++-----
+ src/stylo/traversal.rs | 20 +++++++++---
+ 4 files changed, 116 insertions(+), 61 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index 7850c30..e178eff 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -1,7 +1,7 @@
+ use crate::NodeTree;
+ use crate::events::{DragMode, EventQueue, WheelGesture, handle_dom_event};
+ use crate::node::child_list::ChildSlots;
+-use crate::tree::NodeIdMap;
++use crate::tree::{NodeIdMap, NodeIdSet};
+ use crate::layout::construct::ConstructionTask;
+ use crate::layout::damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use crate::mutator::ViewportMut;
+@@ -890,14 +890,16 @@ pub struct BaseDocument {
+     pub(crate) counters_seen: bool,
+     pub(crate) counters_built_once: bool,
+     /// Counter-affecting nodes of the last counters pass plus all their
+-    /// flat-tree ancestors, sorted. A node in this set can change the counter
+-    /// output when its own damage carries construction bits.
+-    pub(crate) counter_scope_nodes: Vec<NodeId>,
+-    /// Set by the style traversal when a restyled element's new style uses
+-    /// counters. Consumed (cleared) by resolve_counters.
++    /// flat-tree ancestors. A node in this set can change the counter output
++    /// when its own style changes or its subtree is edited.
++    pub(crate) counter_scope_nodes: NodeIdSet,
++    /// Set by the style traversal when a restyled element or pseudo has
++    /// counter-relevant construction damage. Consumed by resolve_counters.
+     pub(crate) counters_style_dirty: bool,
+-    /// `any_construct_damage` restricted to nodes in `counter_scope_nodes`.
+-    pub(crate) counters_construct_damage: bool,
++    /// Set by DOM edits that add, remove or move a counter-affecting subtree,
++    /// or change a counter input on a node in the counter scope. Consumed by
++    /// resolve_counters.
++    pub(crate) counters_structure_dirty: bool,
+     /// `stylesheet_generation` the last counters pass saw, for @counter-style
+     /// and ::marker rules in inline <style>.
+     pub(crate) counters_stylesheet_generation: u64,
+@@ -1448,9 +1450,9 @@ impl BaseDocument {
+             author_font_registrations: Vec::new(),
+             counters_seen: false,
+             counters_built_once: false,
+-            counter_scope_nodes: Vec::new(),
++            counter_scope_nodes: NodeIdSet::default(),
+             counters_style_dirty: false,
+-            counters_construct_damage: false,
++            counters_structure_dirty: false,
+             counters_stylesheet_generation: 0,
+             document_base_url: base_url.clone(),
+             url: base_url,
+@@ -2527,6 +2529,7 @@ impl BaseDocument {
+         self.shadow_roots.insert(shadow_root_id);
+         self.nodes.has_shadow_roots = true;
+         self.slot_assignments_dirty = true;
++        self.note_counter_scope_change(host_id);
+
+         shadow_root_id
+     }
+@@ -2766,6 +2769,21 @@ impl BaseDocument {
+                 continue;
+             }
+
++            let mut counters_changed = self.counter_scope_nodes.contains(&slot_id);
++            if let Some(old_nodes) = old {
++                counters_changed |= old_nodes
++                    .iter()
++                    .any(|id| self.counter_scope_nodes.contains(id));
++            }
++            if let Some(new_nodes) = self.nodes[slot_id].assigned_nodes() {
++                counters_changed |= new_nodes
++                    .iter()
++                    .any(|id| self.counter_scope_nodes.contains(id));
++            }
++            if counters_changed {
++                self.counters_structure_dirty = true;
++            }
++
+             // A slot's box parent hoists its assigned nodes but gets no damage from
+             // the host's children, so its cached layout children go stale otherwise.
+             self.nodes[slot_id].insert_damage(CONSTRUCT_BOX);
+@@ -3973,6 +3991,7 @@ impl BaseDocument {
+     /// Wholesale damage + restyle marking for a shadow host, used when
+     /// its composed tree changes shape (styles, slot reassignment).
+     pub(crate) fn damage_host_subtree(&mut self, host_id: NodeId) {
++        self.note_counter_scope_change(host_id);
+         let Some(host) = self.nodes.get_mut(host_id) else {
+             return;
+         };
+@@ -8430,7 +8449,6 @@ impl BaseDocument {
+         let repaint_bits = RestyleDamage::REPAINT.bits();
+         let overflow_bits = RestyleDamage::RECALCULATE_OVERFLOW.bits();
+         let mut any_construct = false;
+-        let mut counters_construct = false;
+         let mut combined_damage = RestyleDamage::empty();
+         let s = &mut self.damage_summary;
+
+@@ -8460,9 +8478,6 @@ impl BaseDocument {
+                 combined_damage |= damage;
+                 if damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT) {
+                     any_construct = true;
+-                    if self.counter_scope_nodes.binary_search(&id).is_ok() {
+-                        counters_construct = true;
+-                    }
+                 }
+                 let class = if damage.bits() & !repaint_bits == 0 {
+                     DamageClass::Paint
+@@ -8515,7 +8530,6 @@ impl BaseDocument {
+             }
+         }
+         self.any_construct_damage = any_construct;
+-        self.counters_construct_damage = counters_construct;
+         self.last_resolve_damage |= combined_damage;
+     }
+
+diff --git a/src/layout/counters.rs b/src/layout/counters.rs
+index 8fb647b..2980331 100644
+--- a/src/layout/counters.rs
++++ b/src/layout/counters.rs
+@@ -28,7 +28,7 @@ use stylo_taffy::CopyStyleGetters;
+ use crate::BaseDocument;
+ use crate::layout::damage::CONSTRUCT_BOX;
+ use crate::stylo::BlitzNode;
+-use crate::tree::NodeIdMap;
++use crate::tree::{NodeIdMap, NodeIdSet};
+
+ /// Side tables produced by `resolve_counters`, keyed by node id.
+ #[derive(Default)]
+@@ -808,16 +808,17 @@ impl BaseDocument {
+         // that trips counters_seen once would otherwise rebuild the whole
+         // thing every resolve, damaged or not.
+         let style_dirty = std::mem::take(&mut self.counters_style_dirty);
++        let structure_dirty = std::mem::take(&mut self.counters_structure_dirty);
+         let stylesheets_changed = self.counters_stylesheet_generation != self.stylesheet_generation;
+         if self.counters_built_once
+-            && !self.counters_construct_damage
+             && !style_dirty
++            && !structure_dirty
+             && !stylesheets_changed
+         {
+             #[cfg(debug_assertions)]
+             {
+                 let saved_author = std::mem::take(&mut self.counters.author_counter_styles);
+-                let (fresh, _) = self.run_counters_pass();
++                let fresh = self.run_counters_pass();
+                 let same = self.counters.list_item_values == fresh.list_item_values
+                     && self.counters.before_text == fresh.before_text
+                     && self.counters.after_text == fresh.after_text
+@@ -831,15 +832,32 @@ impl BaseDocument {
+         self.counters_built_once = true;
+         self.counters_stylesheet_generation = self.stylesheet_generation;
+
+-        let (out, scope_nodes) = self.run_counters_pass();
+-        self.counter_scope_nodes = scope_nodes;
++        let out = self.run_counters_pass();
+         self.damage_moved_counters(&out);
+         self.counters = out;
+     }
+
+-    /// Run the whole-document counter walk and return its output and the
+-    /// counter-affecting nodes with all their flat-tree ancestors, sorted.
+-    fn run_counters_pass(&mut self) -> (CounterOutput, Vec<NodeId>) {
++    /// Mark counters dirty when `node_id` was in the last pass's counter scope.
++    pub(crate) fn note_counter_scope_change(&mut self, node_id: NodeId) {
++        if self.counter_scope_nodes.contains(&node_id) {
++            self.counters_structure_dirty = true;
++        }
++    }
++
++    /// Add a counter-affecting node and its flat-tree ancestors to the scope
++    /// set, stopping at the first ancestor already in it.
++    fn note_counter_scope_node(&self, node_id: NodeId, scope: &mut NodeIdSet) {
++        let mut cur = Some(node_id);
++        while let Some(id) = cur {
++            if !scope.insert(id) {
++                break;
++            }
++            cur = self.nodes.get(id).and_then(|n| n.flat_tree_parent());
++        }
++    }
++
++    /// Run the whole-document counter walk and return its output.
++    fn run_counters_pass(&mut self) -> CounterOutput {
+         // Formatting during the pass reads `self.counters`, so publish the
+         // author styles before walking and move them into the new output
+         // afterwards.
+@@ -854,7 +872,8 @@ impl BaseDocument {
+             || self
+                 .stylist
+                 .has_any_document_rules_for_pseudo(&PseudoElement::Marker);
+-        let mut counter_nodes = Vec::new();
++        let mut scope_nodes = std::mem::take(&mut self.counter_scope_nodes);
++        scope_nodes.clear();
+         self.resolve_counters_for_node(
+             &self.nodes[root],
+             0,
+@@ -862,23 +881,11 @@ impl BaseDocument {
+             has_marker_rules,
+             &mut state,
+             &mut out,
+-            &mut counter_nodes,
++            &mut scope_nodes,
+         );
+-        let base_len = counter_nodes.len();
+-        for i in 0..base_len {
+-            let mut cur = self
+-                .nodes
+-                .get(counter_nodes[i])
+-                .and_then(|n| n.flat_tree_parent());
+-            while let Some(pid) = cur {
+-                counter_nodes.push(pid);
+-                cur = self.nodes.get(pid).and_then(|n| n.flat_tree_parent());
+-            }
+-        }
+-        counter_nodes.sort_unstable();
+-        counter_nodes.dedup();
++        self.counter_scope_nodes = scope_nodes;
+         out.author_counter_styles = std::mem::take(&mut self.counters.author_counter_styles);
+-        (out, counter_nodes)
++        out
+     }
+
+     /// Stamp construction damage where a counter moved since the last pass.
+@@ -990,7 +997,7 @@ impl BaseDocument {
+         has_marker_rules: bool,
+         state: &mut CounterState,
+         out: &mut CounterOutput,
+-        counter_nodes: &mut Vec<NodeId>,
++        counter_scope: &mut NodeIdSet,
+     ) {
+         let Some(el) = node.element_data() else {
+             return;
+@@ -1021,7 +1028,7 @@ impl BaseDocument {
+         };
+
+         if has_counter_props || is_list_container || is_list_item {
+-            counter_nodes.push(node.id());
++            self.note_counter_scope_node(node.id(), counter_scope);
+             self.apply_element_counters(
+                 node,
+                 el,
+@@ -1048,7 +1055,7 @@ impl BaseDocument {
+         };
+         if let Some(before) = before {
+             if pseudo_affects_counters(before) {
+-                counter_nodes.push(node.id());
++                self.note_counter_scope_node(node.id(), counter_scope);
+             }
+             self.resolve_before_counter(node.id(), before, state, child_depth, out);
+         }
+@@ -1069,7 +1076,7 @@ impl BaseDocument {
+                                 has_marker_rules,
+                                 state,
+                                 out,
+-                                counter_nodes,
++                                counter_scope,
+                             );
+                         }
+                     }
+@@ -1085,7 +1092,7 @@ impl BaseDocument {
+                                     has_marker_rules,
+                                     state,
+                                     out,
+-                                    counter_nodes,
++                                    counter_scope,
+                                 );
+                             }
+                         }
+@@ -1100,7 +1107,7 @@ impl BaseDocument {
+                 has_marker_rules,
+                 state,
+                 out,
+-                counter_nodes,
++                counter_scope,
+             );
+         }
+
+@@ -1108,7 +1115,7 @@ impl BaseDocument {
+         // their following sibling), so resolve before popping them.
+         if let Some(after) = after {
+             if pseudo_affects_counters(after) {
+-                counter_nodes.push(node.id());
++                self.note_counter_scope_node(node.id(), counter_scope);
+             }
+             self.resolve_after_counter(node.id(), after, state, child_depth, out);
+         }
+@@ -1266,7 +1273,7 @@ impl BaseDocument {
+         has_marker_rules: bool,
+         state: &mut CounterState,
+         out: &mut CounterOutput,
+-        counter_nodes: &mut Vec<NodeId>,
++        counter_scope: &mut NodeIdSet,
+     ) {
+         for child in node.flat_children() {
+             if let Some(child_node) = self.nodes.get(child)
+@@ -1279,7 +1286,7 @@ impl BaseDocument {
+                     has_marker_rules,
+                     state,
+                     out,
+-                    counter_nodes,
++                    counter_scope,
+                 );
+             }
+         }
+diff --git a/src/mutator.rs b/src/mutator.rs
+index b668d85..fd7fff1 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -934,19 +934,15 @@ impl DocumentMutator<'_> {
+             self.doc.remove_node_from_id_map(node_id);
+         }
+
+-        let node = &mut self.doc.nodes[node_id];
+-        let counter_input_changed = name.ns == ns!()
+-            && node.element_data().is_some_and(|element| {
++        let counter_input_changed = node_is_in_document
++            && name.ns == ns!()
++            && self.doc.nodes[node_id].element_data().is_some_and(|element| {
+                 (element.name.local == local_name!("ol")
+                     && (name.local == local_name!("start")
+                         || name.local == local_name!("reversed")))
+                     || (element.name.local == local_name!("li")
+                         && name.local == local_name!("value"))
+             });
+-        if node_is_in_document && counter_input_changed {
+-            // Counter resolution reads these attributes outside Stylo's style diff.
+-            node.insert_damage(CONSTRUCT_BOX);
+-        }
+         // `::marker { content: attr(...) }` reads the element's attributes
+         // outside Stylo's style diff, and the counter pass (which builds the
+         // marker string) is gated on construction damage. A pseudo's changed
+@@ -954,9 +950,17 @@ impl DocumentMutator<'_> {
+         // item needs an explicit rebuild (WPT attr-dynamic-marker-content).
+         let marker_may_change = node_is_in_document
+             && name.ns == ns!()
+-            && node
++            && self.doc.nodes[node_id]
+                 .primary_styles()
+                 .is_some_and(|styles| styles.clone_display().is_list_item());
++        if counter_input_changed || marker_may_change {
++            self.doc.note_counter_scope_change(node_id);
++        }
++        let node = &mut self.doc.nodes[node_id];
++        if counter_input_changed {
++            // Counter resolution reads these attributes outside Stylo's style diff.
++            node.insert_damage(CONSTRUCT_BOX);
++        }
+         if marker_may_change {
+             node.insert_damage(CONSTRUCT_BOX);
+         }
+@@ -1209,6 +1213,7 @@ impl DocumentMutator<'_> {
+                     .is_some_and(|styles| styles.clone_display().is_list_item());
+             if marker_may_change {
+                 self.doc.nodes[node_id].insert_damage(CONSTRUCT_BOX);
++                self.doc.note_counter_scope_change(node_id);
+             }
+         }
+
+@@ -1406,6 +1411,7 @@ impl DocumentMutator<'_> {
+     pub fn remove_node(&mut self, node_id: NodeId) {
+         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+         let removed_element = self.doc.nodes[node_id].is_element();
++        self.doc.note_counter_scope_change(node_id);
+         self.doc.slot_assignments_dirty = true;
+         // Relative selectors are collected off the still-linked node, so this
+         // has to run before either interaction cleanup or unlinking.
+@@ -1464,6 +1470,7 @@ impl DocumentMutator<'_> {
+     ) -> Option<Node> {
+         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+         let removed_element = self.doc.nodes[node_id].is_element();
++        self.doc.note_counter_scope_change(node_id);
+         self.doc.slot_assignments_dirty = true;
+
+         // Must precede the drop; the invalidator walks the node's
+@@ -1532,6 +1539,7 @@ impl DocumentMutator<'_> {
+         }
+
+         for child_id in children {
++            self.doc.note_counter_scope_change(child_id);
+             self.process_removed_subtree(child_id);
+             let _ = self.doc.drop_node_ignoring_parent(child_id);
+             if parent_is_in_doc {
+@@ -1554,6 +1562,16 @@ impl DocumentMutator<'_> {
+     /// whose selectors depend on the attribute. `style`, `class` and `id` reach layout only
+     /// through the computed style (whose diff yields the damage); other attributes may not.
+     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
++        if matches!(*attr, local_name!("value") | local_name!("start") | local_name!("reversed"))
++            && self.doc.nodes[node_id].element_data().is_some_and(|element| {
++                (element.name.local == local_name!("ol")
++                    && matches!(*attr, local_name!("start") | local_name!("reversed")))
++                    || (element.name.local == local_name!("li")
++                        && *attr == local_name!("value"))
++            })
++        {
++            self.doc.note_counter_scope_change(node_id);
++        }
+         let node = &mut self.doc.nodes[node_id];
+         let is_style = *attr == local_name!("style");
+         // Attributes that box construction or layout read directly. Any other attribute only
+@@ -1882,6 +1900,12 @@ impl DocumentMutator<'_> {
+         if !self.doc.nodes[parent_id].can_have_children() {
+             return;
+         }
++        if child_ids
++            .iter()
++            .any(|&child_id| self.doc.counter_scope_nodes.contains(&child_id))
++        {
++            self.doc.counters_structure_dirty = true;
++        }
+         // Any child-list mutation can reshape slot assignment (host
+         // children, slot fallback, or slot discovery in a shadow tree).
+         self.doc.slot_assignments_dirty = true;
+diff --git a/src/stylo/traversal.rs b/src/stylo/traversal.rs
+index 8c2bcd2..8c88d9a 100644
+--- a/src/stylo/traversal.rs
++++ b/src/stylo/traversal.rs
+@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+
+ use crate::StyleThreading;
+ use crate::layout::counters::pseudo_affects_counters;
++use crate::tree::NodeIdSet;
+ use crate::layout::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
+ use crate::node::{ImageResourceData, Node, NodeData};
+ use crate::text::parley::stylo_to_parley::has_inline_background;
+@@ -349,7 +350,7 @@ impl crate::document::BaseDocument {
+         let mut newly_hidden_nodes = Vec::new();
+         if traversed {
+             // Style the elements, resolving their data
+-            let mut traverser = RecalcStyle::new(context);
++            let mut traverser = RecalcStyle::new(context, &self.counter_scope_nodes);
+             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
+             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+             let _traversal_lock = parallel.then(|| {
+@@ -862,6 +863,8 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
+
+ pub struct RecalcStyle<'a> {
+     context: SharedStyleContext<'a>,
++    /// Counter-affecting nodes and their ancestors from the last counters pass.
++    counter_scope_nodes: &'a NodeIdSet,
+     /// Nodes whose `background-image`/`mask-image` layers need flushing to
+     /// dedicated storage on the node (see `flush_image_layers_from_style`)
+     /// because their style changed during this traversal.
+@@ -886,9 +889,10 @@ pub struct RecalcStyle<'a> {
+ }
+
+ impl<'a> RecalcStyle<'a> {
+-    pub fn new(context: SharedStyleContext<'a>) -> Self {
++    pub fn new(context: SharedStyleContext<'a>, counter_scope_nodes: &'a NodeIdSet) -> Self {
+         RecalcStyle {
+             context,
++            counter_scope_nodes,
+             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
+             newly_hidden_nodes: Mutex::new(Vec::new()),
+             saw_size_container: AtomicBool::new(false),
+@@ -999,6 +1003,7 @@ impl<'a> RecalcStyle<'a> {
+             &self.background_attachment_changed,
+             &self.newly_hidden_nodes,
+             &self.counters_style_dirty,
++            self.counter_scope_nodes,
+         );
+         let has_fixed_bg = data
+             .styles
+@@ -1043,7 +1048,8 @@ impl<'a> RecalcStyle<'a> {
+                 && data
+                     .damage
+                     .intersects(CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT)
+-                && styles_use_counters(&data.styles)
++                && (styles_use_counters(&data.styles)
++                    || self.counter_scope_nodes.contains(&el.0.id()))
+             {
+                 self.counters_style_dirty.store(true, Ordering::Relaxed);
+             }
+@@ -1207,6 +1213,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+                 &self.background_attachment_changed,
+                 &self.newly_hidden_nodes,
+                 &self.counters_style_dirty,
++                self.counter_scope_nodes,
+             );
+         }
+         if data
+@@ -1250,7 +1257,8 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+                 && data
+                     .damage
+                     .intersects(CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT)
+-                && styles_use_counters(&data.styles)
++                && (styles_use_counters(&data.styles)
++                    || self.counter_scope_nodes.contains(&el.0.id()))
+             {
+                 self.counters_style_dirty.store(true, Ordering::Relaxed);
+             }
+@@ -1343,6 +1351,7 @@ fn sync_pseudo_element_styles(
+     background_attachment_changed: &AtomicBool,
+     newly_hidden_nodes: &Mutex<Vec<NodeId>>,
+     counters_style_dirty: &AtomicBool,
++    counter_scope_nodes: &NodeIdSet,
+ ) {
+     let before_node_id = el.before();
+     let after_node_id = el.after();
+@@ -1403,7 +1412,8 @@ fn sync_pseudo_element_styles(
+             if diff
+                 .damage
+                 .intersects(CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT)
+-                && pseudo_affects_counters(&pe_style)
++                && (pseudo_affects_counters(&pe_style)
++                    || counter_scope_nodes.contains(&el.id()))
+             {
+                 counters_style_dirty.store(true, Ordering::Relaxed);
+             }
