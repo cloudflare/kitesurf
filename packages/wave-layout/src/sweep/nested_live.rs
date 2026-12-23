@@ -13,7 +13,7 @@ use crate::context::{ConstraintSpace, ExclusionSpace, OofStaticPosition, OuterHe
 use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
-use crate::style_extract::{BoxStyle, ClearSide};
+use crate::style_extract::{BoxStyle, ClearSide, DisplayMode};
 use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OPEN};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{Island, Reason};
@@ -200,6 +200,16 @@ impl Sweep<'_, '_> {
             align,
         );
         let mut old = self.live_flow(index, id, Reason::Generated)?;
+        // An empty self-collapsing generated block has no collapsed margin to show that.
+        let self_collapsing = !crate::fc::block::establishes_bfc(style, style.is_multicol())
+            && old.rect.height <= 0.0
+            && !used.has_top_edge
+            && !used.has_bottom_edge
+            && matches!(style.display, DisplayMode::Block | DisplayMode::ListItem);
+        if self_collapsing && old.through.is_none() {
+            let before_end = Strut::of(old.margin_top);
+            old.through = Some((before_end.with(Strut::of(old.margin_bottom)), before_end));
+        }
         old.rect.x = parent.used.edge_left + used.margin_left + used.shift.0;
         let record = self.push_island_at(parent.record, parent.node, &old);
         let pseudo_flag = match pseudo {
