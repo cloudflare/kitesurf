@@ -4353,13 +4353,19 @@ fn measure_auto_row_heights(
         if stretched_fixed && ratio.is_none() {
             continue;
         }
-        // The limit leaves items without a height. What is in a trial that may stay has to come
-        // out as in any other layout, so that one does not count.
-        let guard = ProbeGuard::enter();
-        if guard.is_none() {
+        let sub_col = is_subgrid_in(s, Axis::Columns);
+        let keepable = keep_trials
+            && !sub_col
+            && ratio.is_none()
+            && !aligned
+            && space.annotation_space == 0.0
+            && !replaced;
+        // The limit leaves items without a height. A trial that may stay has to come out as in
+        // any other layout, so only the items that are probed count against the limit.
+        let guard = (!keepable).then(ProbeGuard::enter);
+        if matches!(guard, Some(None)) {
             continue;
         }
-        let sub_col = is_subgrid_in(s, Axis::Columns);
         let sub_c = sub_col.then(|| subgrid_slice(cols, item.x, item.col.span, gap_c));
         let auto_inline_stretches = auto_inline
             && effective(
@@ -4395,12 +4401,6 @@ fn measure_auto_row_heights(
                 }
                 SUBGRID_NAMES.with(|map| map.borrow_mut().insert((item.id, false), names));
             }
-            let keepable = keep_trials
-                && !sub_col
-                && ratio.is_none()
-                && !aligned
-                && space.annotation_space == 0.0
-                && !replaced;
             let mut cs = trial_space(ctx, item, s, space, style, ai, sub_c);
             cs.abs_block_y += origin_b + above + m.block_start.unwrap_or(0.0);
             let (probed, trial) = if keepable {
