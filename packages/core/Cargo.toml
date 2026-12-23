@@ -40,6 +40,7 @@ cssparser = "0.38"
 url = "2"
 encoding_rs = "0.8"
 smallvec = { workspace = true }
+talc = { workspace = true }
 rustc-hash = "2"
 foldhash = "0.2"
 

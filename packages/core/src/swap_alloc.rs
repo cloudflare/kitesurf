@@ -2,12 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// The global allocator: small requests from size-class slabs (small_alloc.rs), the rest from
-// std's System (dlmalloc), counting live bytes so pressure forces a Wind code swap first; prod
-// condemns a facet long before a grow can fail.
+// The global allocator: small requests from size-class slabs, the rest from a talc heap.
+// Live bytes are counted so pressure forces a Wind code swap before a grow can fail.
 
-use crate::small_alloc::{Slabs, class_of, is_small};
-use std::alloc::{GlobalAlloc, Layout, System};
+use crate::small_alloc::{Slabs, chunk_layout, class_of, is_small};
+use crate::talc_heap::{PageSource, TalcHeap, WASM_PAGE};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
@@ -27,8 +27,7 @@ static NULLS: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static PEAK_WINDOW: AtomicUsize = AtomicUsize::new(0);
 // `min(PEAK_WINDOW, TRIGGER)`: above it an allocation takes the slow path, so the hot path
-// checks peak and pressure with one load and one branch. Every write to either threshold
-// resyncs it; it starts at `min(0, usize::MAX)`.
+// checks peak and pressure with one load and one branch; writes to either resync it.
 static NEXT_CHECK: AtomicUsize = AtomicUsize::new(0);
 // `TRIGGER` is above `BUDGET`, so a dealloc under `BUDGET - STEP` can lower it again; every
 // write to `TRIGGER` keeps it in sync.
@@ -37,93 +36,144 @@ static REARM: AtomicBool = AtomicBool::new(false);
 struct SlabCell(UnsafeCell<Slabs>);
 
 // SAFETY: wasm32 here has one thread, and no slab call reenters the allocator: pages come
-// from `System` directly, and the swap round runs before or after a slab call, not inside it.
+// from `HEAP` directly, and the swap round runs before or after a slab call, not inside it.
 unsafe impl Sync for SlabCell {}
 
 static SLABS: SlabCell = SlabCell(UnsafeCell::new(Slabs::new()));
 
-// The `System` fallback is cold next to the slab pop/push, and inlining dlmalloc's branch made
-// `SwapAlloc::alloc` and `dealloc` too large for V8 TurboFan to inline into hot callers.
-#[cold]
-#[inline(never)]
-unsafe fn system_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
-    if zeroed {
-        System.alloc_zeroed(layout)
-    } else {
-        System.alloc(layout)
+struct WasmPages;
+
+impl PageSource for WasmPages {
+    fn end_addr(&self) -> usize {
+        core::arch::wasm32::memory_size(0) * WASM_PAGE
+    }
+
+    fn total_bytes(&self) -> usize {
+        core::arch::wasm32::memory_size(0) * WASM_PAGE
+    }
+
+    // SAFETY: wasm32 is single-threaded and this allocator owns the end of linear memory.
+    // A failed grow returns usize::MAX and leaves memory unchanged.
+    #[inline(never)]
+    unsafe fn grow(&mut self, pages: usize) -> *mut u8 {
+        let old = core::arch::wasm32::memory_size(0);
+        if core::arch::wasm32::memory_grow(0, pages) == usize::MAX {
+            return std::ptr::null_mut();
+        }
+        (old * WASM_PAGE) as *mut u8
     }
 }
 
+struct HeapCell(UnsafeCell<TalcHeap<WasmPages>>);
+
+// SAFETY: wasm32 has one thread and allocator calls do not reenter the heap.
+// The swap round runs before or after an allocation, never inside it.
+unsafe impl Sync for HeapCell {}
+
+static HEAP: HeapCell = HeapCell(UnsafeCell::new(TalcHeap::new(WasmPages)));
+
 #[cold]
 #[inline(never)]
+// SAFETY: called on the single wasm32 thread between allocator operations.
+// The heap is not reentered by slab page allocation.
+unsafe fn alloc_slab_chunk() -> *mut u8 {
+    // SAFETY: `HEAP` is the single allocator instance and is not borrowed elsewhere.
+    // The returned chunk stays live until this allocator is torn down.
+    unsafe { (*HEAP.0.get()).alloc(chunk_layout(), false) }
+}
+
+// The heap fallback is cold next to the slab pop/push, keeping alloc and dealloc small.
+// Both are inlined into the out-of-line GlobalAlloc methods, never into hot callers.
+#[cold]
+#[inline(never)]
+// SAFETY: `layout` is a valid nonzero layout from the GlobalAlloc caller.
+// The heap is the single allocator instance and is not reentered here.
+unsafe fn system_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
+    // SAFETY: `HEAP` is the single allocator instance and is not borrowed elsewhere.
+    // The returned pointer is live for `layout` and is freed with the same layout.
+    unsafe { (*HEAP.0.get()).alloc(layout, zeroed) }
+}
+
+#[cold]
+#[inline(never)]
+// SAFETY: `ptr` came from the heap with `layout` and is still live.
+// The heap is the single allocator instance and is not reentered here.
 unsafe fn system_dealloc(ptr: *mut u8, layout: Layout) {
-    System.dealloc(ptr, layout);
+    // SAFETY: `HEAP` is the single allocator instance and is not borrowed elsewhere.
+    // The block is live and is freed once with the layout it was allocated with.
+    unsafe { (*HEAP.0.get()).dealloc(ptr, layout) };
 }
 
 #[cold]
 #[inline(never)]
+// SAFETY: `ptr` came from the heap with `layout` and the caller upholds realloc.
+// The heap is the single allocator instance and is not reentered here.
 unsafe fn system_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    System.realloc(ptr, layout, new_size)
+    // SAFETY: `HEAP` is the single allocator instance and is not borrowed elsewhere.
+    // On failure `ptr` stays live and the caller retries after a swap round.
+    unsafe { (*HEAP.0.get()).realloc(ptr, layout, new_size) }
 }
 
-/// # Safety
-/// `layout` has a nonzero size.
-///
-/// `layout` from the slabs when it is small, else from `System`. Which one serves a block is
-/// decided by its layout alone, so `dealloc` and `realloc` find it again. Inlined only into the
-/// out-of-line `GlobalAlloc` methods, so one call serves an allocation.
+// SAFETY: `layout` has a nonzero size.
+// Small layouts come from slabs, all others from the heap, so dealloc finds them again.
 #[inline(always)]
 unsafe fn raw_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     match class_of(layout) {
         Some(class) => {
             // SAFETY: single-threaded and not reentrant (see `SlabCell`).
-            let slot = (*SLABS.0.get()).alloc(class);
+            // Slab chunks come from the heap through `alloc_slab_chunk`.
+            let slot = unsafe { (*SLABS.0.get()).alloc_with(class, alloc_slab_chunk) };
             if zeroed && !slot.is_null() {
                 // SAFETY: the slot holds at least `layout.size()` bytes.
-                slot.write_bytes(0, layout.size());
+                // Zeroing the freshly allocated slot does not overlap any other slot.
+                unsafe {
+                    slot.write_bytes(0, layout.size());
+                }
             }
             slot
         }
-        // SAFETY: the caller's contract is `System`'s.
-        None => system_alloc(layout, zeroed),
+        // SAFETY: the caller's contract is the heap's allocation contract.
+        // `HEAP` is the single allocator instance and is not borrowed elsewhere.
+        None => unsafe { system_alloc(layout, zeroed) },
     }
 }
 
-/// # Safety
-/// `ptr` is live and came from `raw_alloc` or `raw_realloc` with `layout`.
+// SAFETY: `ptr` is live and came from `raw_alloc` or `raw_realloc` with `layout`.
+// The layout alone picks the same source that allocated the block.
 #[inline(always)]
 unsafe fn raw_dealloc(ptr: *mut u8, layout: Layout) {
     if is_small(layout) {
         // SAFETY: the same layout picked the same class when `ptr` was allocated.
-        (*SLABS.0.get()).dealloc(ptr, layout);
+        // The slab is exclusively borrowed on this single thread.
+        unsafe {
+            (*SLABS.0.get()).dealloc(ptr, layout);
+        }
     } else {
-        // SAFETY: the layout came from `System` when `ptr` was allocated.
-        system_dealloc(ptr, layout);
+        // SAFETY: the layout came from the heap when `ptr` was allocated.
+        // `HEAP` is the single allocator instance and is not borrowed elsewhere.
+        unsafe { system_dealloc(ptr, layout) };
     }
 }
 
-/// # Safety
-/// `GlobalAlloc::realloc`'s contract, with `ptr` from `raw_alloc` or `raw_realloc`.
-///
-/// Null leaves `ptr` allocated as it was.
+// SAFETY: `GlobalAlloc::realloc`'s contract, with `ptr` from `raw_alloc` or `raw_realloc`.
+// Null leaves `ptr` allocated as it was.
 #[inline(always)]
 unsafe fn raw_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     // SAFETY: the caller guarantees `new_size` rounded to `layout.align()` does not overflow.
     let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
     match (class_of(layout), class_of(new_layout)) {
         (Some(old), Some(new)) if old == new => ptr,
-        // SAFETY: both layouts are `System`'s, so this is `System.realloc`'s contract.
-        (None, None) => system_realloc(ptr, layout, new_size),
+        // SAFETY: both layouts are the heap's, so this is the heap's realloc contract.
+        // `HEAP` is the single allocator instance and is not borrowed elsewhere.
+        (None, None) => unsafe { system_realloc(ptr, layout, new_size) },
         // SAFETY: `ptr` and `layout` are live, and the move preserves the contract.
-        _ => realloc_move(ptr, layout, new_layout, new_size),
+        // The new layout is the same alignment and holds `new_size` bytes.
+        _ => unsafe { realloc_move(ptr, layout, new_layout, new_size) },
     }
 }
 
-/// # Safety
-/// `ptr` is live and came from `raw_alloc` or `raw_realloc` with `layout`; `new_layout` has
-/// nonzero size, `layout`'s alignment, and holds `new_size` bytes.
-///
-/// Out of line so `realloc`'s fast paths do not carry the slab and `System` copy in their frame.
+// SAFETY: `ptr` is live with `layout`; `new_layout` has nonzero size and holds `new_size`.
+// Out of line so realloc fast paths do not carry the slab and heap copy in their frame.
 #[inline(never)]
 unsafe fn realloc_move(
     ptr: *mut u8,
@@ -132,40 +182,51 @@ unsafe fn realloc_move(
     new_size: usize,
 ) -> *mut u8 {
     // SAFETY: `new_layout` has nonzero size by `realloc`'s contract.
-    let moved = raw_alloc(new_layout, false);
+    // The returned block is live and is freed here if the copy succeeds.
+    let moved = unsafe { raw_alloc(new_layout, false) };
     if !moved.is_null() {
         // SAFETY: distinct live blocks, each holding at least the bytes copied.
-        std::ptr::copy_nonoverlapping(ptr, moved, layout.size().min(new_size));
-        raw_dealloc(ptr, layout);
+        // The copy runs before the old block is freed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, moved, layout.size().min(new_size));
+        }
+        // SAFETY: `ptr` is still live with `layout` and is freed once here.
+        // The caller receives `moved` as the new block.
+        unsafe {
+            raw_dealloc(ptr, layout);
+        }
     }
     moved
 }
 
-// Its methods stay out of line: inlined into every caller under LTO, the slab branches made
-// wasm32 LLVM's CFGStackify crash on an unrelated large function (krilla's glyph drawing). The
-// raw_* helpers inline into these methods; the cold slow paths stay out of line.
+// Its methods stay out of line: inlined under LTO, the slab branches made wasm32 LLVM's
+// CFGStackify crash on an unrelated large function; the cold slow paths stay out of line.
 pub struct SwapAlloc;
 
-// SAFETY: every method forwards to `raw_*` with the arguments it was given, which serve each
-// layout from one source (`System` or a slab slot of at least its size and alignment) and find
-// that source again from the layout; the counters and the hook are side work.
+// SAFETY: every method forwards to `raw_*` with the arguments it was given, serving each
+// layout from slabs or the heap; the counters and the hook are side work.
 unsafe impl GlobalAlloc for SwapAlloc {
     #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller upholds `alloc`'s contract for `layout`.
-        allocate(layout, false)
+        // The allocation comes from slabs or the heap according to its layout.
+        unsafe { allocate(layout, false) }
     }
 
     #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller upholds `alloc_zeroed`'s contract for `layout`.
-        allocate(layout, true)
+        // The allocation comes from slabs or the heap according to its layout.
+        unsafe { allocate(layout, true) }
     }
 
     #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` came from this allocator with `layout`.
-        raw_dealloc(ptr, layout);
+        // The layout picks the same source that allocated the block.
+        unsafe {
+            raw_dealloc(ptr, layout);
+        }
         let live = LIVE.load(Relaxed).wrapping_sub(layout.size());
         LIVE.store(live, Relaxed);
         if REARM.load(Relaxed) {
@@ -181,10 +242,11 @@ unsafe impl GlobalAlloc for SwapAlloc {
         }
         // SAFETY: `ptr` came from this allocator with `layout`, and the caller upholds
         // `realloc`'s contract for `new_size`.
-        let mut moved = raw_realloc(ptr, layout, new_size);
+        let mut moved = unsafe { raw_realloc(ptr, layout, new_size) };
         if moved.is_null() {
             // SAFETY: a failed realloc leaves `ptr` allocated as it was.
-            moved = realloc_retry(ptr, layout, new_size, grows);
+            // The retry runs after a swap round and uses the same contract.
+            moved = unsafe { realloc_retry(ptr, layout, new_size, grows) };
         }
         if moved.is_null() {
             NULLS.fetch_add(1, Relaxed);
@@ -211,20 +273,24 @@ unsafe impl GlobalAlloc for SwapAlloc {
     }
 }
 
-// Inlined into the out-of-line `alloc` methods: one `raw_alloc` call site and no closure, so
-// LLVM keeps the path in the method instead of outlining a retry closure. The fast path does
-// one gauge update and one threshold check; peak and pressure work is out of line.
+// Inlined into the out-of-line `alloc` methods: one `raw_alloc` call site and no closure.
+// The fast path does one gauge update and one threshold check; slow paths stay out of line.
 #[inline(always)]
 unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
     let size = layout.size();
     let live = LIVE.load(Relaxed).wrapping_add(size);
     if live > NEXT_CHECK.load(Relaxed) {
-        return alloc_checked_slow(layout, zeroed, size);
+        // SAFETY: the caller upholds the allocation contract for `layout`.
+        // The slow path allocates the same layout and records its peak.
+        return unsafe { alloc_checked_slow(layout, zeroed, size) };
     }
     // SAFETY: the caller upholds the allocation contract for `layout`.
-    let ptr = raw_alloc(layout, zeroed);
+    // The returned pointer is live or null, in which case the slow path retries.
+    let ptr = unsafe { raw_alloc(layout, zeroed) };
     if ptr.is_null() {
-        return alloc_slow(layout, zeroed);
+        // SAFETY: the caller upholds the allocation contract for `layout`.
+        // The slow path retries after a swap round and records the result.
+        return unsafe { alloc_slow(layout, zeroed) };
     }
     LIVE.store(live, Relaxed);
     ptr
@@ -237,9 +303,12 @@ unsafe fn allocate(layout: Layout, zeroed: bool) -> *mut u8 {
 unsafe fn alloc_checked_slow(layout: Layout, zeroed: bool, size: usize) -> *mut u8 {
     pressure_slow(size);
     // SAFETY: the caller upholds the allocation contract for `layout`.
-    let ptr = raw_alloc(layout, zeroed);
+    // The returned pointer is live or null, in which case the slow path retries.
+    let ptr = unsafe { raw_alloc(layout, zeroed) };
     if ptr.is_null() {
-        return alloc_slow(layout, zeroed);
+        // SAFETY: the caller upholds the allocation contract for `layout`.
+        // The slow path retries after a swap round and records the result.
+        return unsafe { alloc_slow(layout, zeroed) };
     }
     let live = LIVE.load(Relaxed).wrapping_add(size);
     LIVE.store(live, Relaxed);
@@ -255,7 +324,8 @@ unsafe fn alloc_slow(layout: Layout, zeroed: bool) -> *mut u8 {
     let size = layout.size();
     let ptr = if round(size) {
         // SAFETY: the caller upholds the allocation contract for `layout`.
-        raw_alloc(layout, zeroed)
+        // The retry happens after a swap round freed memory for this layout.
+        unsafe { raw_alloc(layout, zeroed) }
     } else {
         std::ptr::null_mut()
     };
@@ -277,7 +347,9 @@ unsafe fn realloc_retry(ptr: *mut u8, layout: Layout, new_size: usize, grows: us
     if !round(grows) {
         return std::ptr::null_mut();
     }
-    raw_realloc(ptr, layout, new_size)
+    // SAFETY: `ptr` is still live with `layout` and the caller upholds realloc.
+    // The retry happens after a swap round freed memory for the new size.
+    unsafe { raw_realloc(ptr, layout, new_size) }
 }
 
 #[cold]
@@ -330,8 +402,8 @@ fn released_budget_slow(live: usize) {
     }
 }
 
-// Runs the hook once, outside System (so it may free), and never inside itself: what a round
-// allocates goes straight through. Returns whether it ran.
+// Runs the hook once, outside the allocator so it may free, and never inside itself.
+// What a round allocates goes straight through. Returns whether it ran.
 #[cold]
 #[inline(never)]
 fn round(size: usize) -> bool {
