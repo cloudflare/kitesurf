@@ -520,7 +520,11 @@ export interface UpstreamEvents {
     imports: WorkerImportedScript[];
     navigator: WorkerNavigatorInfo;
   };
-  "kitesurf.workerPostMessage": { workerId: number; data: unknown };
+  "kitesurf.workerPostMessage": {
+    workerId: number;
+    data: unknown;
+    includeUserActivation?: boolean;
+  };
   "kitesurf.workerTerminate": { workerId: number };
 }
 

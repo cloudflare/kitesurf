@@ -49,6 +49,11 @@ export interface WorkerOwner {
   frameEpoch: number;
 }
 
+interface PendingWorkerMessage {
+  data: unknown;
+  includeUserActivation: boolean;
+}
+
 interface WorkerEntry {
   key: string;
   connectionId: string;
@@ -60,7 +65,7 @@ interface WorkerEntry {
   cancelWait: (() => void) | null;
   handle: DedicatedWorkerHandle | null;
   started: boolean;
-  pending: unknown[];
+  pending: PendingWorkerMessage[];
   pendingBroadcasts: Array<{ name: string; origin: string; data: unknown }>;
   // How many of `pending` the connection-wide cap counted; only unleased messages do.
   countedPending: number;
@@ -234,6 +239,7 @@ export class DedicatedWorkers {
       return;
     }
     if (event === "kitesurf.workerPostMessage") {
+      const includeUserActivation = params.includeUserActivation === true;
       if (!entry.started) {
         // Only a worker still waiting for a slot counts against the caps. One that holds a lease
         // drains on its next turn, so it keeps its unbounded allowance until it starts.
@@ -251,10 +257,10 @@ export class DedicatedWorkers {
           this.kill(entry, "", "Worker message queue limit exceeded before startup");
           return;
         }
-        entry.pending.push(params.data);
+        entry.pending.push({ data: params.data, includeUserActivation });
         return;
       }
-      this.deliver(entry, params.data);
+      this.deliver(entry, params.data, includeUserActivation);
     }
   }
 
@@ -495,7 +501,7 @@ export class DedicatedWorkers {
         entry.pending = [];
         this.totalPendingMessages -= entry.countedPending;
         entry.countedPending = 0;
-        for (const data of pending) this.deliver(entry, data);
+        for (const item of pending) this.deliver(entry, item.data, item.includeUserActivation);
         const pendingBroadcasts = entry.pendingBroadcasts;
         entry.pendingBroadcasts = [];
         for (const broadcast of pendingBroadcasts) {
@@ -514,8 +520,11 @@ export class DedicatedWorkers {
     })();
   }
 
-  private deliver(entry: WorkerEntry, data: unknown): void {
-    void entry.handle?.deliverMessage(data).catch((err) => {
+  private deliver(entry: WorkerEntry, data: unknown, includeUserActivation = false): void {
+    const call = includeUserActivation
+      ? entry.handle?.deliverMessage(data, { includeUserActivation: true })
+      : entry.handle?.deliverMessage(data);
+    void call?.catch((err) => {
       if (entry.dead) return;
       const detail = err instanceof Error ? err.message : String(err);
       this.kill(entry, "", `Kitesurf: the worker stopped unexpectedly (${detail}).`);

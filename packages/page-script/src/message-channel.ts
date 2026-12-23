@@ -392,6 +392,7 @@ export function installMessageChannel(
         }
         for (const [propertyName, propertyValue] of [
           ["ports", frozenPorts],
+          ["userActivation", userActivation],
           ["target", this],
           ["currentTarget", this],
           ["srcElement", this],

@@ -1334,9 +1334,19 @@ Object.defineProperty(WorkerFileReader.prototype, Symbol.toStringTag, {
   configurable: true,
 });
 
-export function deliverToScope(data: unknown): void {
+export function deliverToScope(data: unknown, includeUserActivation = false): void {
   if (closing) return;
   const event = new MessageEventClass("message", { data });
+  const userActivation = includeUserActivation
+    ? Object.freeze({ isActive: false, hasBeenActive: false })
+    : null;
+  try {
+    Object.defineProperty(event, "userActivation", {
+      value: userActivation,
+      configurable: true,
+      enumerable: true,
+    });
+  } catch {}
   markWorkerEventTrusted(event, true);
   dispatchOnScope("message", event);
 }

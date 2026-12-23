@@ -163,9 +163,12 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
           return handled ? { ok: true } : { ok: false, error: info };
         }
       }
-      async deliverMessage(data: unknown): Promise<void> {
+      async deliverMessage(
+        data: unknown,
+        options?: { includeUserActivation?: boolean },
+      ): Promise<void> {
         if (isClosing()) return;
-        deliverToScope(data);
+        deliverToScope(data, options?.includeUserActivation === true);
       }
       async deliverBroadcastMessage(params: {
         name: string;

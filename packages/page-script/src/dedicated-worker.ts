@@ -60,10 +60,15 @@ function hasHandleEvent(value: unknown): value is { handleEvent(event: PageEvent
 const live = new Map<number, KsWorkerState>();
 let nextWorkerId = 1;
 
+interface QueuedWorkerMessage {
+  data: unknown;
+  includeUserActivation: boolean;
+}
+
 interface KsWorkerState {
   id: number;
   owner: object;
-  queue: unknown[];
+  queue: QueuedWorkerMessage[];
   created: boolean;
   done: boolean;
   listeners: Map<string, Listener[]>;
@@ -411,10 +416,12 @@ function buildWorkerClass(): unknown {
             },
           });
           ws.created = true;
-          for (const data of ws.queue) {
+          for (const item of ws.queue) {
             sendUpstreamEvent({
               event: "kitesurf.workerPostMessage",
-              params: { workerId: id, data },
+              params: item.includeUserActivation
+                ? { workerId: id, data: item.data, includeUserActivation: true }
+                : { workerId: id, data: item.data },
             });
           }
           ws.queue = [];
@@ -443,12 +450,23 @@ function buildWorkerClass(): unknown {
       }
       const ws = this[STATE];
       const data = cloneForWorker(message, transferOrOptions);
+      const includeUserActivation =
+        transferOrOptions !== null &&
+        typeof transferOrOptions === "object" &&
+        !isIterable(transferOrOptions) &&
+        "includeUserActivation" in transferOrOptions &&
+        transferOrOptions.includeUserActivation === true;
       if (ws.done) return;
       if (!ws.created) {
-        ws.queue.push(data);
+        ws.queue.push({ data, includeUserActivation });
         return;
       }
-      sendUpstreamEvent({ event: "kitesurf.workerPostMessage", params: { workerId: ws.id, data } });
+      sendUpstreamEvent({
+        event: "kitesurf.workerPostMessage",
+        params: includeUserActivation
+          ? { workerId: ws.id, data, includeUserActivation: true }
+          : { workerId: ws.id, data },
+      });
     }
 
     terminate(): void {

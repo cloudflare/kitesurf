@@ -76,7 +76,7 @@ export interface OpenWorkerSessionInit {
 
 export interface RetainedWorkerSession {
   start(params: WorkerStartParams): Promise<WorkerStartReply>;
-  deliverMessage(data: unknown): Promise<void>;
+  deliverMessage(data: unknown, options?: { includeUserActivation?: boolean }): Promise<void>;
   deliverBroadcastMessage?(params: { name: string; origin: string; data: unknown }): Promise<void>;
   close(): Promise<void>;
 }

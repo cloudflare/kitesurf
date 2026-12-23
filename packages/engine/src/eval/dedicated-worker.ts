@@ -69,7 +69,7 @@ export interface SpawnDedicatedWorkerOptions {
 
 export interface DedicatedWorkerHandle {
   start(params: WorkerStartParams): Promise<WorkerStartReply>;
-  deliverMessage(data: unknown): Promise<void>;
+  deliverMessage(data: unknown, options?: { includeUserActivation?: boolean }): Promise<void>;
   deliverBroadcastMessage?(params: { name: string; origin: string; data: unknown }): Promise<void>;
   // `gone` says the platform already ended the isolate, so it is not killed: a kill would start a
   // fresh isolate only to abort it.
@@ -248,9 +248,12 @@ export function spawnDedicatedWorker(
         throw err;
       });
     },
-    async deliverMessage(data) {
+    async deliverMessage(data, options) {
       const session = await sessionReady;
-      await session.deliverMessage(data).catch((err: unknown) => {
+      const call = options
+        ? session.deliverMessage(data, options)
+        : session.deliverMessage(data);
+      await call.catch((err: unknown) => {
         noteFailure(err);
         throw err;
       });
