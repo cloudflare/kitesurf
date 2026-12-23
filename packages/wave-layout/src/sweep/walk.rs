@@ -67,6 +67,8 @@ pub(super) struct Records {
     pub(super) exclusions: Vec<FloatExclusion>,
     pub(super) exclusion_ranges: Vec<ExclusionRange>,
     pub(super) positioned: Vec<PositionedRecord>,
+    /// Blocks with out-of-flow entries not placed yet, and how many.
+    pub(super) positioned_waiting: rustc_hash::FxHashMap<u32, u32>,
     pub(super) margins: RecordList<PhysicalEdges>,
     /// Height of the top captions of a table, keyed by the table's record.
     pub(super) captions: RecordList<f32>,

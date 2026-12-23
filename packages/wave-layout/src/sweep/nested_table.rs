@@ -799,6 +799,7 @@ fn emit(
         .exclusion_ranges
         .append(&mut sorted.exclusion_ranges);
     sweep.records.positioned.append(&mut sorted.positioned);
+    sweep.records.recount_positioned();
     for (id, border) in scratch.borders.drain(..) {
         sweep.records.borders.insert(id, border);
     }

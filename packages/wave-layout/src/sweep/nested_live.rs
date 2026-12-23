@@ -574,7 +574,7 @@ impl Items<'_, '_, '_> {
             if let Some(node) = child.node.node_id {
                 let is_fixed = child.style.position == crate::style_extract::PositionKind::Fixed;
                 let block = self.sweep.resolve_cb_for(node, is_fixed, self.parent);
-                self.sweep.records.positioned.push(PositionedRecord {
+                self.sweep.records.push_positioned(PositionedRecord {
                     node,
                     block,
                     paragraph: NO_RECORD,

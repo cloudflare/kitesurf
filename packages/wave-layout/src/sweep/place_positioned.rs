@@ -293,7 +293,7 @@ impl Sweep<'_, '_> {
             position = Some(pos);
             logical = false;
         }
-        self.records.positioned.push(PositionedRecord {
+        self.records.push_positioned(PositionedRecord {
             node,
             block,
             paragraph,
@@ -356,15 +356,11 @@ impl Sweep<'_, '_> {
 
     /// Place the boxes that wait for the containing block `record`, in the order they were found.
     pub(in crate::sweep) fn place_in_cb(&mut self, record: u32, establishes: bool) {
+        if !self.records.waiting_positioned(record) {
+            return;
+        }
         if self.work.trial {
-            if self
-                .records
-                .positioned
-                .iter()
-                .any(|entry| !entry.done && entry.block == record)
-            {
-                self.work.incomplete = true;
-            }
+            self.work.incomplete = true;
             return;
         }
         let Some(block) = self.records.blocks.get(record).copied() else {
@@ -378,17 +374,19 @@ impl Sweep<'_, '_> {
             return;
         }
         let mut index = 0usize;
-        while index < self.records.positioned.len() {
+        while index < self.records.positioned.len() && self.records.waiting_positioned(record) {
             let Some(position) = self.records.positioned.get(index).copied() else {
                 break;
             };
-            index += 1;
             if position.done || position.block != record {
+                index += 1;
                 continue;
             }
-            if let Some(entry) = self.records.positioned.get_mut(index - 1) {
-                entry.done = true;
+            if !self.records.mark_positioned_done(index) {
+                index += 1;
+                continue;
             }
+            index += 1;
             self.place_one(record, position);
         }
     }

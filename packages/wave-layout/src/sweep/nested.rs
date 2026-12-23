@@ -61,6 +61,44 @@ pub(in crate::sweep) struct Mark {
 }
 
 impl Records {
+    pub(in crate::sweep) fn push_positioned(&mut self, position: PositionedRecord) {
+        if !position.done {
+            *self.positioned_waiting.entry(position.block).or_default() += 1;
+        }
+        self.positioned.push(position);
+    }
+
+    pub(in crate::sweep) fn mark_positioned_done(&mut self, index: usize) -> bool {
+        let Some(entry) = self.positioned.get_mut(index) else {
+            return false;
+        };
+        if entry.done {
+            return false;
+        }
+        entry.done = true;
+        let block = entry.block;
+        if let Some(count) = self.positioned_waiting.get_mut(&block) {
+            *count -= 1;
+            if *count == 0 {
+                self.positioned_waiting.remove(&block);
+            }
+        }
+        true
+    }
+
+    pub(in crate::sweep) fn waiting_positioned(&self, block: u32) -> bool {
+        self.positioned_waiting.contains_key(&block)
+    }
+
+    pub(in crate::sweep) fn recount_positioned(&mut self) {
+        self.positioned_waiting.clear();
+        for position in &self.positioned {
+            if !position.done {
+                *self.positioned_waiting.entry(position.block).or_default() += 1;
+            }
+        }
+    }
+
     pub(in crate::sweep) fn mark(&self) -> Mark {
         Mark {
             block: self.blocks.len(),
@@ -80,7 +118,11 @@ impl Records {
         self.atomic_ranges.truncate(mark.atomic_ranges);
         self.exclusions.truncate(mark.exclusions);
         self.exclusion_ranges.truncate(mark.exclusion_ranges);
+        let positioned = self.positioned.len();
         self.positioned.truncate(mark.positioned);
+        if positioned != mark.positioned {
+            self.recount_positioned();
+        }
         self.margins.truncate_from(mark.block);
         self.captions.truncate_from(mark.block);
         self.borders.truncate_from(mark.block);
@@ -605,6 +647,7 @@ impl Records {
         self.exclusions.append(&mut sorted.exclusions);
         self.exclusion_ranges.append(&mut sorted.exclusion_ranges);
         self.positioned.append(&mut sorted.positioned);
+        self.recount_positioned();
         self.margins.append(&mut sorted.margins);
         self.captions.append(&mut sorted.captions);
         self.borders.append(&mut sorted.borders);
