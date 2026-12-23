@@ -151,7 +151,6 @@ fn quick_widths(
         LengthPct::Px(px) => px,
         _ => 0.0,
     };
-    let prewrap = style.white_space == WhiteSpaceMode::PreWrap;
     let (mut min, mut max) = (0.0f32, 0.0f32);
     let (mut segment, mut line) = (0.0f32, indent);
     let (mut trailing, mut kept) = (0.0f32, 0.0f32);
@@ -175,7 +174,7 @@ fn quick_widths(
         if item.kind != Kind::Text {
             continue;
         }
-        let kept_space = if prewrap { item.trailing } else { 0.0 };
+        let kept_space = item.kept_space;
         trailing = item.trailing;
         let before = if width > 0.0 && kept_space >= width {
             kept

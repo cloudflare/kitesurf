@@ -255,6 +255,7 @@ pub(super) struct QItem {
     pub(super) kind: Kind,
     pub(super) width: f32,
     pub(super) trailing: f32,
+    pub(super) kept_space: f32,
     pub(super) visible: bool,
     pub(super) break_after: bool,
     base: BaselineShift,
@@ -401,6 +402,7 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
             | WhiteSpaceMode::Nowrap
             | WhiteSpaceMode::Pre
             | WhiteSpaceMode::PreWrap
+            | WhiteSpaceMode::BreakSpaces
     ) {
         return fail(fails, 7);
     }
@@ -925,6 +927,12 @@ pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32, wid
     }
 }
 
+impl QItem {
+    fn trail_after(&self, width: f32, tail: f32) -> f32 {
+        self.trailing + if width > 0.0 && self.kept_space >= width { tail } else { 0.0 }
+    }
+}
+
 fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
@@ -943,6 +951,7 @@ fn newline_item() -> QItem {
         kind: Kind::Break,
         width: 0.0,
         trailing: 0.0,
+        kept_space: 0.0,
         visible: true,
         break_after: false,
         base: BaselineShift::default(),
@@ -1355,6 +1364,7 @@ fn segment_events_inner(
                         kind: Kind::EdgeStart,
                         width,
                         trailing: 0.0,
+                        kept_space: 0.0,
                         visible: width != 0.0,
                         break_after: false,
                         base,
@@ -1374,6 +1384,7 @@ fn segment_events_inner(
                         kind: Kind::EdgeEnd,
                         width,
                         trailing: 0.0,
+                        kept_space: 0.0,
                         visible: width != 0.0,
                         break_after: false,
                         base: BaselineShift::default(),
@@ -1420,8 +1431,10 @@ fn segment_events_inner(
                 let keep = !style.white_space.collapses_spaces();
                 let wrap = style.white_space.allows_wrap();
                 // Spaces hang before a break, and stay in the width only when nothing wraps.
+                let prewrap = style.white_space == WhiteSpaceMode::PreWrap;
+                let break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
                 let trim_of = |segment: &str| {
-                    if keep && !wrap {
+                    if (keep && !wrap) || break_spaces {
                         segment.len()
                     } else {
                         trim_end_ws_len(segment)
@@ -1491,6 +1504,7 @@ fn segment_events_inner(
                                 kind: Kind::Text,
                                 width,
                                 trailing,
+                                kept_space: if prewrap { trailing } else { 0.0 },
                                 visible: keep,
                                 break_after: wrap,
                                 base,
@@ -1555,6 +1569,7 @@ fn segment_events_inner(
                             kind: Kind::Text,
                             width,
                             trailing,
+                            kept_space: if prewrap { trailing } else { 0.0 },
                             visible: true,
                             break_after: wrap,
                             base,
@@ -1650,6 +1665,7 @@ fn segment_events_inner(
                                 kind: Kind::Text,
                                 width,
                                 trailing: if br.mandatory { 0.0 } else { trailing },
+                                kept_space: if prewrap { trailing } else { 0.0 },
                                 visible: content(segment, style.white_space),
                                 break_after,
                                 base,
@@ -1666,14 +1682,6 @@ fn segment_events_inner(
                         }
                         segment_start = end;
                     }
-                }
-                // Pre-wrap hanging spaces carry a tail on in the full path; break_lines has none.
-                if style.white_space == WhiteSpaceMode::PreWrap
-                    && quick.items[items_start..]
-                        .iter()
-                        .any(|item| item.trailing > 0.0)
-                {
-                    return Err(R_KEPT);
                 }
                 let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, last_char);
                 prev_text = Some(PrevText {
@@ -1796,9 +1804,10 @@ fn break_lines(
             let trailing_break = if hangs || is_break {
                 tail
             } else {
-                item.trailing
+                item.trail_after(width, tail)
             };
-            let threshold = used + width - trailing_break + first_indent - FIT_SLACK;
+            let threshold =
+                used + width - trailing_break.max(item.kept_space) + first_indent - FIT_SLACK;
             let over = wrap && !(hangs && gap.0 < items.len()) && threshold > inline;
             if wrap && shown && index > start && over {
                 let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
@@ -1851,7 +1860,7 @@ fn break_lines(
                     content_break = last_break;
                     has_opened = false;
                 }
-                tail = item.trailing;
+                tail = item.trail_after(width, tail);
                 let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
                 prev_break_after = wrap && item.break_after && !closes;
                 if prev_break_after {
