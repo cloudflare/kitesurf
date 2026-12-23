@@ -96,6 +96,14 @@ compilation and execution separately. For
 bytes after 32 cycles on a primed document. It includes retained allocator
 and document state, not just nodes. A positive value alone isn't a leak.
 
+For `shim.bytes`, each metric runs in an isolated Node `--expose-gc` worker
+sharing one compiled Wasm module and reports the settled JS data-heap delta
+per element from 2,000 to 4,000 live elements, excluding read-only, code and
+trusted spaces. Metric names are unchanged after `2b635fd89`, but earlier
+commits measured `used_heap_size` from 0 to 2,000 elements after a 32-element
+warm-up (which included one-time compiled code), so numbers before and after
+`2b635fd89` are not directly comparable.
+
 For a normal run:
 
 1. **Measure** the optimized, uninstrumented core. Use workerd's wall and
