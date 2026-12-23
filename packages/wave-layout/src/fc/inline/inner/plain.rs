@@ -284,7 +284,7 @@ impl<'t> LineFinder<'t> {
             let floats = exclusions
                 .as_mut()
                 .map(|(space, origin, block)| quick::FloatBand {
-                    space: &mut **space,
+                    space,
                     origin: *origin,
                     block_origin: *block,
                 });
