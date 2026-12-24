@@ -355,7 +355,7 @@ js_test(
     # test files to the execroot, so under local execution vitest loaded once per tree. Unpatched,
     # both resolve to the execroot.
     patch_node_fs = False,
-    shard_count = 2,
+    shard_count = 3,
 )
 
 test_suite(
