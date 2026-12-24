@@ -4,7 +4,7 @@
 
 //! Tokenizes HTML to collect script, import-map, iframe, and source-font metadata before setup.
 
-use super::source_scan::{DoctypeScanner, SerifScanner, SourceScan, SourceScanState};
+use super::source_scan::{DoctypeScanner, SerifScanner, SourceDoctype, SourceScan, SourceScanState};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
@@ -1544,6 +1544,25 @@ impl DocScanner {
     }
 }
 
+#[inline(never)]
+fn end_tokenizer(tokenizer: &Tokenizer<ScanSink>) {
+    tokenizer.end();
+}
+
+#[inline(never)]
+fn finish_doctype(doctype: DoctypeScanner) -> Option<SourceDoctype> {
+    doctype.finish()
+}
+
+#[inline(never)]
+fn finish_source(
+    source: SourceScanState,
+    serif: bool,
+    doctype: Option<SourceDoctype>,
+) -> SourceScan {
+    source.finish(serif, doctype)
+}
+
 impl DocScanner {
     #[inline]
     fn feed_str(&mut self, chunk: &str) {
@@ -1590,11 +1609,11 @@ impl DocScanner {
             let is_xhtml = wave_dom::is_xhtml_document(pending);
             self.start(is_xhtml);
         }
-        self.tokenizer.end();
+        end_tokenizer(&self.tokenizer);
         let serif = self.serif.finish();
-        let doctype = self.doctype.finish();
+        let doctype = finish_doctype(self.doctype);
         let s = self.tokenizer.sink.state.into_inner();
-        let source = s.source.finish(serif, doctype);
+        let source = finish_source(s.source, serif, doctype);
         ScanResult {
             title: s.title.unwrap_or_default(),
             base_href: s.base_href,

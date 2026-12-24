@@ -5,7 +5,9 @@
 //! DOM writes: batched ops, node creation, and attribute and text edits.
 
 use html5ever::{local_name, ns, LocalName, Namespace, Prefix, QualName};
+use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
+use std::fmt;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::{AttrEntry, NamespaceId};
 use wave_dom::{Document, NodeId, NodeKind};
@@ -14,37 +16,128 @@ use crate::dom::tree::children_parent;
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, NodeHandleMap};
 
-#[derive(Deserialize)]
-#[serde(tag = "kind")]
 enum Op {
-    #[serde(rename = "setAttribute")]
     SetAttribute {
         node: u32,
         name: String,
         value: String,
     },
-
-    #[serde(rename = "removeAttribute")]
-    RemoveAttribute { node: u32, name: String },
-
-    #[serde(rename = "setTextContent")]
-    SetTextContent { node: u32, text: String },
-
-    #[serde(rename = "setNodeText")]
-    SetNodeText { node: u32, text: String },
-
+    RemoveAttribute {
+        node: u32,
+        name: String,
+    },
+    SetTextContent {
+        node: u32,
+        text: String,
+    },
+    SetNodeText {
+        node: u32,
+        text: String,
+    },
     // `scriptingOff` marks a node of a document with no browsing context, such as one from
     // createHTMLDocument: its markup parses with scripting off even in a scripted handle.
-    #[serde(rename = "setInnerHtml")]
     SetInnerHtml {
         node: u32,
         html: String,
-        #[serde(default, rename = "scriptingOff")]
         scripting_off: bool,
     },
+    AppendChildHtml {
+        parent: u32,
+        html: String,
+    },
+}
 
-    #[serde(rename = "appendChildHtml")]
-    AppendChildHtml { parent: u32, html: String },
+const OP_KINDS: &[&str] = &[
+    "setAttribute",
+    "removeAttribute",
+    "setTextContent",
+    "setNodeText",
+    "setInnerHtml",
+    "appendChildHtml",
+];
+
+fn set_field<T, E: de::Error>(slot: &mut Option<T>, value: T, key: &'static str) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(E::duplicate_field(key));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn need_field<T, E: de::Error>(slot: Option<T>, key: &'static str) -> Result<T, E> {
+    slot.ok_or_else(|| E::missing_field(key))
+}
+
+impl<'de> Deserialize<'de> for Op {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OpVisitor;
+        impl<'de> Visitor<'de> for OpVisitor {
+            type Value = Op;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a DOM operation object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Op, A::Error> {
+                let mut kind: Option<String> = None;
+                let mut node: Option<u32> = None;
+                let mut parent: Option<u32> = None;
+                let mut name: Option<String> = None;
+                let mut value: Option<String> = None;
+                let mut text: Option<String> = None;
+                let mut html: Option<String> = None;
+                let mut scripting_off: Option<bool> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => set_field(&mut kind, map.next_value()?, "kind")?,
+                        "node" => set_field(&mut node, map.next_value()?, "node")?,
+                        "parent" => set_field(&mut parent, map.next_value()?, "parent")?,
+                        "name" => set_field(&mut name, map.next_value()?, "name")?,
+                        "value" => set_field(&mut value, map.next_value()?, "value")?,
+                        "text" => set_field(&mut text, map.next_value()?, "text")?,
+                        "html" => set_field(&mut html, map.next_value()?, "html")?,
+                        "scriptingOff" => {
+                            set_field(&mut scripting_off, map.next_value()?, "scriptingOff")?
+                        }
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let kind = need_field(kind, "kind")?;
+                match kind.as_str() {
+                    "setAttribute" => Ok(Op::SetAttribute {
+                        node: need_field(node, "node")?,
+                        name: need_field(name, "name")?,
+                        value: need_field(value, "value")?,
+                    }),
+                    "removeAttribute" => Ok(Op::RemoveAttribute {
+                        node: need_field(node, "node")?,
+                        name: need_field(name, "name")?,
+                    }),
+                    "setTextContent" => Ok(Op::SetTextContent {
+                        node: need_field(node, "node")?,
+                        text: need_field(text, "text")?,
+                    }),
+                    "setNodeText" => Ok(Op::SetNodeText {
+                        node: need_field(node, "node")?,
+                        text: need_field(text, "text")?,
+                    }),
+                    "setInnerHtml" => Ok(Op::SetInnerHtml {
+                        node: need_field(node, "node")?,
+                        html: need_field(html, "html")?,
+                        scripting_off: scripting_off.unwrap_or(false),
+                    }),
+                    "appendChildHtml" => Ok(Op::AppendChildHtml {
+                        parent: need_field(parent, "parent")?,
+                        html: need_field(html, "html")?,
+                    }),
+                    other => Err(de::Error::unknown_variant(other, OP_KINDS)),
+                }
+            }
+        }
+        deserializer.deserialize_map(OpVisitor)
+    }
 }
 
 fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<(), String> {

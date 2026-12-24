@@ -7,8 +7,10 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::Hasher;
 
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeKind};
@@ -367,11 +369,40 @@ pub(crate) fn abs_url(href: &str, base: &str) -> String {
     result.map(|url| url.to_string()).unwrap_or_default()
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 enum FormValue {
     String(String),
     Utf16(Vec<u16>),
+}
+
+impl<'de> Deserialize<'de> for FormValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FormValueVisitor;
+        impl<'de> Visitor<'de> for FormValueVisitor {
+            type Value = FormValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string or an array of UTF-16 code units")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<FormValue, E> {
+                Ok(FormValue::String(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<FormValue, E> {
+                Ok(FormValue::String(value))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FormValue, A::Error> {
+                let mut units = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(unit) = seq.next_element::<u16>()? {
+                    units.push(unit);
+                }
+                Ok(FormValue::Utf16(units))
+            }
+        }
+        deserializer.deserialize_any(FormValueVisitor)
+    }
 }
 
 impl FormValue {
@@ -383,50 +414,142 @@ impl FormValue {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default)]
 struct Request {
     method: Method,
-    #[serde(default)]
     node_id: Option<u32>,
-    #[serde(default)]
     ax_id: Option<String>,
-    #[serde(default = "default_fetch_relatives")]
     fetch_relatives: bool,
-    #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
     accessible_name: Option<String>,
-    #[serde(default)]
     frame_id: String,
-    #[serde(default)]
     title: String,
-    #[serde(default)]
     url: String,
-    #[serde(default)]
     depth: Option<i32>,
-    #[serde(default)]
     buffered: bool,
-    #[serde(default)]
     visibility: bool,
-    #[serde(default)]
     values: Vec<(u32, FormValue)>,
-    #[serde(default)]
     checked: Vec<(u32, bool)>,
-    #[serde(default)]
     selected: Vec<(u32, bool)>,
     /// The focused element and its ancestors, innermost first, as external node ids: Chrome
     /// ignores aria-hidden on each of them.
-    #[serde(default)]
     focus_path: Vec<u32>,
     /// Elements with their own listener or handler attribute for an event a click fires, which
     /// the tree marks clickable.
-    #[serde(default)]
     clickable: Vec<u32>,
 }
 
-fn default_fetch_relatives() -> bool {
-    true
+#[derive(Clone, Copy)]
+enum Field {
+    Method,
+    NodeId,
+    AxId,
+    FetchRelatives,
+    Role,
+    AccessibleName,
+    FrameId,
+    Title,
+    Url,
+    Depth,
+    Buffered,
+    Visibility,
+    Values,
+    Checked,
+    Selected,
+    FocusPath,
+    Clickable,
+}
+
+const REQUEST_FIELDS: [(&str, Field); 17] = [
+    ("method", Field::Method),
+    ("nodeId", Field::NodeId),
+    ("axId", Field::AxId),
+    ("fetchRelatives", Field::FetchRelatives),
+    ("role", Field::Role),
+    ("accessibleName", Field::AccessibleName),
+    ("frameId", Field::FrameId),
+    ("title", Field::Title),
+    ("url", Field::Url),
+    ("depth", Field::Depth),
+    ("buffered", Field::Buffered),
+    ("visibility", Field::Visibility),
+    ("values", Field::Values),
+    ("checked", Field::Checked),
+    ("selected", Field::Selected),
+    ("focusPath", Field::FocusPath),
+    ("clickable", Field::Clickable),
+];
+
+#[inline(never)]
+fn take_value<'de, T, A>(map: &mut A) -> Result<T, A::Error>
+where
+    T: Deserialize<'de>,
+    A: MapAccess<'de>,
+{
+    map.next_value()
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an accessibility request object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Request, A::Error> {
+                let mut request = Request {
+                    fetch_relatives: true,
+                    ..Request::default()
+                };
+                let mut seen = 0u32;
+                while let Some(key) = map.next_key::<String>()? {
+                    let found = REQUEST_FIELDS
+                        .iter()
+                        .find(|(name, _)| *name == key.as_str())
+                        .copied();
+                    drop(key);
+                    let Some((name, field)) = found else {
+                        let _: de::IgnoredAny = take_value(&mut map)?;
+                        continue;
+                    };
+                    let bit = 1u32 << field as u32;
+                    if seen & bit != 0 {
+                        return Err(de::Error::duplicate_field(name));
+                    }
+                    seen |= bit;
+                    match field {
+                        Field::Method => request.method = take_value(&mut map)?,
+                        Field::NodeId => request.node_id = Some(take_value(&mut map)?),
+                        Field::AxId => request.ax_id = Some(take_value(&mut map)?),
+                        Field::FetchRelatives => request.fetch_relatives = take_value(&mut map)?,
+                        Field::Role => request.role = Some(take_value(&mut map)?),
+                        Field::AccessibleName => {
+                            request.accessible_name = Some(take_value(&mut map)?)
+                        }
+                        Field::FrameId => request.frame_id = take_value(&mut map)?,
+                        Field::Title => request.title = take_value(&mut map)?,
+                        Field::Url => request.url = take_value(&mut map)?,
+                        Field::Depth => request.depth = Some(take_value(&mut map)?),
+                        Field::Buffered => request.buffered = take_value(&mut map)?,
+                        Field::Visibility => request.visibility = take_value(&mut map)?,
+                        Field::Values => request.values = take_value(&mut map)?,
+                        Field::Checked => request.checked = take_value(&mut map)?,
+                        Field::Selected => request.selected = take_value(&mut map)?,
+                        Field::FocusPath => request.focus_path = take_value(&mut map)?,
+                        Field::Clickable => request.clickable = take_value(&mut map)?,
+                    }
+                }
+                if seen & (1u32 << Field::Method as u32) == 0 {
+                    return Err(de::Error::missing_field("method"));
+                }
+                Ok(request)
+            }
+        }
+        deserializer.deserialize_map(RequestVisitor)
+    }
 }
 
 impl Request {
@@ -445,9 +568,10 @@ impl Request {
     }
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Method {
+    #[default]
     Full,
     Root,
     Children,
@@ -586,6 +710,7 @@ fn is_buildable(doc: &Document, id: NodeId) -> bool {
 }
 
 impl AxIndex {
+    #[inline(never)]
     fn new(
         doc: &Document,
         req: &Request,
@@ -715,6 +840,7 @@ impl ChildWalk {
 }
 
 impl<'a> Context<'a> {
+    #[inline(never)]
     fn new(
         doc: &'a Document,
         req: &'a Request,
@@ -1407,6 +1533,7 @@ struct StreamState {
     byte_length: usize,
 }
 
+#[inline(never)]
 fn stream_state(
     context: &Context<'_>,
     key: Option<(u64, u64)>,
@@ -2534,6 +2661,7 @@ impl<'a> Context<'a> {
         out.push_str("]}");
     }
 
+    #[inline(never)]
     fn write_reply<S: JsonSink>(&self, out: &mut S) {
         match self.req.method {
             Method::Root => {
