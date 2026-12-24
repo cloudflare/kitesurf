@@ -280,6 +280,8 @@ pub struct ObjHeader {
 }
 
 const _: () = assert!(core::mem::size_of::<ObjHeader>() == 32);
+// Header words are copied from `ObjHeader` memory, which relies on little-endian layout.
+const _: () = assert!(cfg!(target_endian = "little"));
 
 impl ObjHeader {
     /// Builds an extensible header of `kind` with no properties or elements.
@@ -793,41 +795,54 @@ impl Heap {
     #[inline]
     pub fn alloc_object(&mut self, class: SlabClass, mut header: ObjHeader) -> ObjectId {
         #[cfg(feature = "gc_zeal")]
-        crate::gc::collect_before_allocation(self);
+        Self::collect_before_object(self);
         debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
         header.inline_cap = class.inline_slots();
         let granule = self.take_granule(class);
-        let proto = header.proto.map_or(0, ObjectId::raw);
-        let elements = header.elements.map_or(0, ElementsId::raw);
-        let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
-        let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
-        let word3 = u64::from(header.flags)
-            | (u64::from(header.kind.as_u8()) << 16)
-            | (u64::from(header.inline_cap) << 24)
-            | (u64::from(header.aux_u32) << 32);
         let start = granule as usize;
-        let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
-        cells[0] = [word0, word1];
-        cells[1] = [header.payload, word3];
+        let stride = class.granules_per_cell() as usize;
+        debug_assert!(start + stride <= self.cells.len());
+        // SAFETY: take_granule returns a granule in an allocated slab page, whose full
+        // PAGE_GRANULES extent is always in cells, so start + stride is in bounds.
+        let cells = unsafe { self.cells.as_mut_ptr().add(start) };
+        // ObjHeader is repr(C) with no padding, so its four words match the header
+        // encoding on little-endian targets; one 32-byte copy replaces field packing.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&header as *const ObjHeader).cast::<u8>(),
+                cells.cast::<u8>(),
+                core::mem::size_of::<ObjHeader>(),
+            );
+        }
         let undef = [Value::UNDEFINED.to_bits(); 2];
         match class {
             SlabClass::Class0 => {}
-            SlabClass::Class1 => cells[2] = undef,
-            SlabClass::Class2 => {
-                cells[2] = undef;
-                cells[3] = undef;
-            }
-            SlabClass::Class3 => {
-                cells[2] = undef;
-                cells[3] = undef;
-                cells[4] = undef;
-                cells[5] = undef;
-            }
+            SlabClass::Class1 => unsafe { cells.add(2).write(undef) },
+            SlabClass::Class2 => unsafe {
+                cells.add(2).write(undef);
+                cells.add(3).write(undef);
+            },
+            SlabClass::Class3 => unsafe {
+                cells.add(2).write(undef);
+                cells.add(3).write(undef);
+                cells.add(4).write(undef);
+                cells.add(5).write(undef);
+            },
         }
-        self.live_bytes += class.cell_bytes() as usize;
+        self.live_bytes += stride * GRANULE_BYTES;
         self.alloc_count += 1;
-        self.allocs_since_gc[class.index()] = self.allocs_since_gc[class.index()].saturating_add(1);
-        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+        let index = class.index();
+        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+        // SAFETY: page zero is reserved, so take_granule never returns zero.
+        ObjectId::new(unsafe { core::num::NonZeroU32::new_unchecked(granule) })
+    }
+
+    #[cfg(feature = "gc_zeal")]
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn collect_before_object(heap: &mut Heap) {
+        crate::gc::collect_before_allocation(heap);
     }
 
     /// Allocates an elements buffer.

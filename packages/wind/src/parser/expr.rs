@@ -224,33 +224,51 @@ impl Parser<'_> {
             .push_expr(ExprKind::Yield { arg, delegate }, Span::new(start, end)))
     }
 
+    #[inline]
     pub(crate) fn parse_binary_expression(
         &mut self,
         min_prec: u8,
         allow_in: bool,
     ) -> Result<ExprId, JsError> {
-        let mut left = self.parse_unary_expression()?;
-        let mut private_left = self.is_private_name(left);
-        while let Some(info) = self.binary_op(allow_in) {
-            if info.prec < min_prec {
-                break;
+        let left = self.parse_unary_expression()?;
+        let Some(info) = self
+            .binary_op(allow_in)
+            .filter(|info| info.prec >= min_prec)
+        else {
+            if self.is_private_name(left) {
+                return Err(self.private_name_error(self.arena.expr(left).span));
             }
+            return Ok(left);
+        };
+        self.parse_binary_rest(left, info, min_prec, allow_in)
+    }
+
+    #[inline(never)]
+    fn parse_binary_rest(
+        &mut self,
+        mut left: ExprId,
+        mut info: BinInfo,
+        min_prec: u8,
+        allow_in: bool,
+    ) -> Result<ExprId, JsError> {
+        let mut private_left = self.is_private_name(left);
+        loop {
             if private_left && info.kind != BinKind::RelationalIn {
                 return Err(self.private_name_error(self.cur.span));
             }
             private_left = false;
             if info.right_assoc {
                 left = self.parse_right_assoc_chain(left, info, allow_in)?;
-                continue;
+            } else {
+                self.bump()?;
+                let right = self.parse_binary_expression(info.prec + 1, allow_in)?;
+                left = self.combine_binary(left, info, right)?;
             }
-            self.bump()?;
-            let right = self.parse_binary_expression(info.prec + 1, allow_in)?;
-            left = self.combine_binary(left, info, right)?;
+            match self.binary_op(allow_in) {
+                Some(next) if next.prec >= min_prec => info = next,
+                _ => return Ok(left),
+            }
         }
-        if private_left {
-            return Err(self.private_name_error(self.arena.expr(left).span));
-        }
-        Ok(left)
     }
 
     #[cold]

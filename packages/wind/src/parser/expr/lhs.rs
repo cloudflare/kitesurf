@@ -7,7 +7,7 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{ExprId, ExprKind, MemberProp, Range};
-use super::super::lexer::{Punct, TokenKind};
+use super::super::lexer::{Punct, Token, TokenKind};
 use super::super::Parser;
 use crate::atom::Atom;
 use crate::error::Span;
@@ -29,48 +29,55 @@ impl Parser<'_> {
     /// Parses member accesses, calls and tagged templates after a primary expression. A `new`
     /// callee stops at `(` and rejects optional chains.
     fn parse_member_chain(&mut self, base: ExprId, for_new: bool) -> Result<ExprId, JsError> {
+        if !Self::continues_member_chain(self.cur.kind, for_new) {
+            if !for_new && matches!(self.arena.expr(base).kind, ExprKind::Super) {
+                return Err(self.super_unexpected(base));
+            }
+            return Ok(base);
+        }
         let base_is_super = matches!(self.arena.expr(base).kind, ExprKind::Super);
         let mut expr = base;
         // The compiler enters optional-chain mode from the outer node's flag,
         // so continuations after `?.` must carry it too.
         let mut had_optional = false;
-        let mut super_access = for_new || !base_is_super;
         loop {
             match self.cur.kind {
                 TokenKind::Punct(Punct::Dot) => {
                     self.bump()?;
                     let (property, end) = self.parse_member_property()?;
                     expr = self.make_member(expr, property, false, end);
-                    super_access = true;
-                }
-                TokenKind::Punct(Punct::LBracket) => {
-                    expr = self.parse_computed_member(expr, false)?;
-                    super_access = true;
                 }
                 TokenKind::Punct(Punct::LParen) if !for_new => {
-                    if matches!(self.arena.expr(expr).kind, ExprKind::Super) {
+                    if base_is_super && expr == base {
                         self.check_super_call()?;
                     }
                     let (args, end) = self.parse_call_arguments()?;
                     expr = self.make_call(expr, args, false, end);
-                    super_access = true;
+                }
+                TokenKind::Punct(Punct::LBracket) => {
+                    expr = self.parse_computed_member(expr, false)?;
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
                     expr = self.parse_optional_chain(expr, for_new)?;
                     had_optional = true;
-                    super_access = true;
                 }
                 TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
                     expr = self.parse_tagged_template(expr, had_optional)?;
-                    super_access = true;
                 }
                 _ => break,
             }
         }
-        if base_is_super && !super_access {
-            return Err(self.super_unexpected(expr));
-        }
         Ok(expr)
+    }
+
+    #[inline]
+    fn continues_member_chain(kind: TokenKind, for_new: bool) -> bool {
+        match kind {
+            TokenKind::Punct(Punct::Dot | Punct::LBracket | Punct::QuestionDot) => true,
+            TokenKind::Punct(Punct::LParen) => !for_new,
+            TokenKind::TemplateNoSub | TokenKind::TemplateHead => true,
+            _ => false,
+        }
     }
 
     #[cold]
@@ -155,15 +162,10 @@ impl Parser<'_> {
         Ok(self.make_member(base, MemberProp::Expr(index), optional, end))
     }
 
+    #[inline]
     pub(crate) fn parse_member_property(&mut self) -> Result<(MemberProp, u32), JsError> {
         let token = self.cur;
         match token.kind {
-            TokenKind::PrivateIdent { has_escape } => {
-                self.has_private = true;
-                self.bump()?;
-                let atom = self.intern_private_name(token, has_escape)?;
-                Ok((MemberProp::Private(atom), token.span.end))
-            }
             TokenKind::Ident { has_escape } => {
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
@@ -174,8 +176,25 @@ impl Parser<'_> {
                 let atom = self.atoms.intern(self.slice(token.span));
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
+            TokenKind::PrivateIdent { has_escape } => {
+                self.parse_private_member_property(token, has_escape)
+            }
             _ => Err(self.unexpected_token(token)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn parse_private_member_property(
+        &mut self,
+        token: Token,
+        has_escape: bool,
+    ) -> Result<(MemberProp, u32), JsError> {
+        self.has_private = true;
+        self.bump()?;
+        let atom = self.intern_private_name(token, has_escape)?;
+        Ok((MemberProp::Private(atom), token.span.end))
     }
 
     fn make_member(

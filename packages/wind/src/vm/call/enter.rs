@@ -437,15 +437,24 @@ pub(crate) fn push_construct_fast(
     argc: u8,
     resume_pc: u32,
 ) -> bool {
+    // Rejecting a non-closure first keeps `new` of a native like `Promise` off the frames.
+    let Some((index, chunk, marks)) = closure_parts(vm, callee) else {
+        return false;
+    };
+    let Some(caller) = vm.frames.last().copied() else {
+        return false;
+    };
+    if vm.frames.len() >= caller.call_depth(vm.heap.call_limit()) {
+        return false;
+    }
     let site = CallSite {
-        caller_base: vm.top_reg_base(),
+        caller_base: caller.reg_base as usize,
         a,
         argc,
         instr_pc: 0,
         resume_pc,
     };
-    let limit = vm.heap.call_limit();
-    push_construct(vm, limit, callee, site).is_some()
+    push_construct_parts(vm, callee, index, chunk, marks, site).is_some()
 }
 
 /// Does for `new` what `push_call` does for a call.
@@ -460,6 +469,19 @@ pub(super) fn push_construct(
         return None;
     }
     let (index, chunk, marks) = closure_parts(vm, callee)?;
+    push_construct_parts(vm, callee, index, chunk, marks, site)
+}
+
+/// Builds the frame of a closure constructor once its parts and depth are known.
+#[inline(always)]
+fn push_construct_parts(
+    vm: &mut Vm,
+    callee: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+    site: CallSite,
+) -> Option<CallFrame> {
     if marks & FLAG_NON_CONSTRUCTIBLE != 0 {
         return None;
     }
@@ -468,13 +490,15 @@ pub(super) fn push_construct(
     } else {
         Entry::CONSTRUCTS
     };
-    let target = find(vm, callee, index, chunk, ways)?;
-    let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
-        (Value::EMPTY, FRAME_IS_SAMPLED)
-    } else {
-        let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
-        instance::create(vm, proto)
+    let target = match target_cached(vm, callee, index, chunk) {
+        Some(target) if target.entry.has(ways) => target,
+        _ => find(vm, callee, index, chunk, ways)?,
     };
+    if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
+        return push_derived_construct(vm, &target, site);
+    }
+    let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
+    let (this, sampled) = instance::create(vm, proto);
     let base = site.window();
     if let Some(register) = vm.regs.get_mut(base) {
         *register = this;
@@ -488,6 +512,26 @@ pub(super) fn push_construct(
         ..Place::new(base, usize::from(site.argc))
     };
     Some(push(vm, &target, place))
+}
+
+/// Starts a derived constructor with an empty `this`, which its `super()` fills in.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn push_derived_construct(vm: &mut Vm, target: &Target, site: CallSite) -> Option<CallFrame> {
+    let base = site.window();
+    if let Some(register) = vm.regs.get_mut(base) {
+        *register = Value::EMPTY;
+    }
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = site.resume_pc;
+    }
+    let place = Place {
+        ret_dst: u16::from(site.a),
+        flags: FRAME_IS_CONSTRUCT | FRAME_IS_SAMPLED,
+        ..Place::new(base, usize::from(site.argc))
+    };
+    Some(push(vm, target, place))
 }
 
 #[cfg(test)]

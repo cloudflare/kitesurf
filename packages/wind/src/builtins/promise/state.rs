@@ -8,6 +8,7 @@
 use crate::builtins::number::{is_construct_call, new_target_prototype};
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
+use crate::heap::promise::Reactions;
 use crate::heap::{
     ArenaMut, NativeSlots, ObjHeader, ObjectKind, Phase, PromiseData, PromiseState, Reaction,
     SlabClass,
@@ -150,7 +151,7 @@ fn settle(vm: &mut Vm, host: Host<'_>, promise: ObjectId, outcome: Result<Value,
         vm.heap.promises.note_write(index);
     }
     if is_unhandled {
-        enqueue(vm, host, Job::report_rejection(promise));
+        report_unhandled(vm, host, promise);
     }
     for &reaction in reactions.as_slice() {
         enqueue(vm, host, Job::react(reaction, outcome));
@@ -204,7 +205,11 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
     data.handled = true;
     let outcome = match &mut data.phase {
         Phase::Pending(reactions) => {
-            reactions.push(reaction);
+            if matches!(reactions, Reactions::None) {
+                *reactions = Reactions::One(reaction);
+            } else {
+                add_reaction(reactions, reaction);
+            }
             drop(data);
             vm.heap.promises.note_write(index);
             return;
@@ -215,9 +220,30 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
     let was_reported = core::mem::take(&mut data.reported);
     drop(data);
     if was_reported {
-        host.on_promise_rejection(vm, promise, RejectionOp::Handle);
+        report_handled(vm, host, promise);
     }
     enqueue(vm, host, Job::react(reaction, outcome));
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn add_reaction(reactions: &mut Reactions, reaction: Reaction) {
+    reactions.push(reaction);
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn report_handled(vm: &mut Vm, host: Host<'_>, promise: ObjectId) {
+    host.on_promise_rejection(vm, promise, RejectionOp::Handle);
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn report_unhandled(vm: &mut Vm, host: Host<'_>, promise: ObjectId) {
+    enqueue(vm, host, Job::report_rejection(promise));
 }
 
 /// Whether the host still has to hear about this rejection; asking marks it as reported.
