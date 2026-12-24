@@ -59,6 +59,8 @@ pub(super) struct SweepStyle {
     pub(super) address: usize,
     /// The role that the style alone gives. `role` adds the element's own kind.
     base_role: Role,
+    /// Whether a special element makes `base_role` an island.
+    can_be_special: bool,
     pub(super) style: Arc<BoxStyle>,
     /// Keeps the computed style at `address` alive, so no other style takes its address.
     keep: ServoArc<ComputedValues>,
@@ -209,6 +211,7 @@ impl<'a> Styles<'a> {
             hash: style.hash64(),
             address,
             base_role: role,
+            can_be_special: matches!(role, Role::Block | Role::Contents),
             role,
             flags: flags_of(&style) | (parent_flags & STYLE_FIRST),
             pseudos: 0,
@@ -307,7 +310,11 @@ impl<'a> Styles<'a> {
         let seen = self.cache.seen;
         let entry = &mut self.cache.list[id as usize];
         entry.seen = seen;
-        entry.role = role_from(el, entry.base_role);
+        entry.role = if entry.can_be_special && is_special(el) {
+            Role::Island
+        } else {
+            entry.base_role
+        };
         entry.flat = flat::needs_flat(el);
         Some(id)
     }
@@ -342,6 +349,12 @@ impl<'a> Styles<'a> {
         } else {
             box_role(&style)
         };
+        let can_be_special = matches!(base_role, Role::Block | Role::Contents);
+        let role = if can_be_special && is_special(el) {
+            Role::Island
+        } else {
+            base_role
+        };
         let mut flags = flags_of(&style);
         if bits & PSEUDO_FIRST != 0 {
             flags |= STYLE_FIRST;
@@ -358,7 +371,8 @@ impl<'a> Styles<'a> {
             hash: style.hash64(),
             address,
             base_role,
-            role: role_from(el, base_role),
+            can_be_special,
+            role,
             style,
             text: None,
             flags,
@@ -463,7 +477,7 @@ const PSEUDO_FIRST: u8 = 1 << 2;
 
 /// Which eager pseudo styles an element has that the sweep keys on.
 #[inline]
-fn pseudo_bits(pseudos: &style::data::EagerPseudoStyles) -> u8 {
+pub(super) fn pseudo_bits(pseudos: &style::data::EagerPseudoStyles) -> u8 {
     if pseudos.is_empty() {
         return 0;
     }
@@ -482,29 +496,14 @@ fn pseudo_bits(pseudos: &style::data::EagerPseudoStyles) -> u8 {
     bits
 }
 
+const SPECIAL_NAMES: [&str; 17] = [
+    "audio", "button", "canvas", "embed", "fieldset", "iframe", "img", "input", "object",
+    "optgroup", "option", "rp", "rt", "select", "svg", "textarea", "video",
+];
+
 /// Elements whose boxes do not follow from their style alone.
 pub(super) fn is_special(el: &ElementData) -> bool {
-    !el.ns.is_html()
-        || matches!(
-            &*el.local_name,
-            "img"
-                | "svg"
-                | "canvas"
-                | "video"
-                | "audio"
-                | "iframe"
-                | "input"
-                | "textarea"
-                | "select"
-                | "object"
-                | "embed"
-                | "button"
-                | "fieldset"
-                | "optgroup"
-                | "option"
-                | "rt"
-                | "rp"
-        )
+    !el.ns.is_html() || SPECIAL_NAMES.binary_search(&&*el.local_name).is_ok()
 }
 
 /// The element kind that made a box an island, as a condition key for the counts.
@@ -537,45 +536,38 @@ pub(super) fn special_key(el: &ElementData) -> &'static str {
 
 /// A display mode as a condition key for the counts.
 pub(super) fn display_key(display: DisplayMode) -> &'static str {
-    match display {
-        DisplayMode::None => "display=none",
-        DisplayMode::Contents => "display=contents",
-        DisplayMode::Block => "display=block",
-        DisplayMode::Inline => "display=inline",
-        DisplayMode::InlineBlock => "display=inline-block",
-        DisplayMode::Flex => "display=flex",
-        DisplayMode::InlineFlex => "display=inline-flex",
-        DisplayMode::Grid => "display=grid",
-        DisplayMode::InlineGrid => "display=inline-grid",
-        DisplayMode::Table => "display=table",
-        DisplayMode::InlineTable => "display=inline-table",
-        DisplayMode::TableRowGroup => "display=table-row-group",
-        DisplayMode::TableHeaderGroup => "display=table-header-group",
-        DisplayMode::TableFooterGroup => "display=table-footer-group",
-        DisplayMode::TableRow => "display=table-row",
-        DisplayMode::TableCell => "display=table-cell",
-        DisplayMode::TableColumn => "display=table-column",
-        DisplayMode::TableColumnGroup => "display=table-column-group",
-        DisplayMode::TableCaption => "display=table-caption",
-        DisplayMode::ListItem => "display=list-item",
-        DisplayMode::FlowRoot => "display=flow-root",
-        DisplayMode::Ruby => "display=ruby",
-        DisplayMode::BlockRuby => "display=block-ruby",
-        DisplayMode::RubyBase => "display=ruby-base",
-        DisplayMode::RubyBaseContainer => "display=ruby-base-container",
-        DisplayMode::RubyText => "display=ruby-text",
-        DisplayMode::RubyTextContainer => "display=ruby-text-container",
-    }
+    DISPLAY_KEYS[display as usize]
 }
 
-/// The role of a style for one element kind. The children of a special element that has no box
-/// of its own come from somewhere else, so they cannot be looked through.
-fn role_from(el: &ElementData, role: Role) -> Role {
-    match role {
-        Role::Block | Role::Contents if is_special(el) => Role::Island,
-        role => role,
-    }
-}
+const DISPLAY_KEYS: [&str; 27] = [
+    "display=none",
+    "display=contents",
+    "display=block",
+    "display=inline",
+    "display=inline-block",
+    "display=flex",
+    "display=inline-flex",
+    "display=grid",
+    "display=inline-grid",
+    "display=table",
+    "display=inline-table",
+    "display=table-row-group",
+    "display=table-header-group",
+    "display=table-footer-group",
+    "display=table-row",
+    "display=table-cell",
+    "display=table-column",
+    "display=table-column-group",
+    "display=table-caption",
+    "display=list-item",
+    "display=flow-root",
+    "display=ruby",
+    "display=block-ruby",
+    "display=ruby-base",
+    "display=ruby-base-container",
+    "display=ruby-text",
+    "display=ruby-text-container",
+];
 
 fn box_role(style: &BoxStyle) -> Role {
     if style.display == DisplayMode::None {

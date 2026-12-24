@@ -14,11 +14,9 @@ use crate::fc::flex::helpers::{
 use crate::fc::flex::{Item, Line, EPS};
 use crate::geometry::{
     Direction, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect,
-    PhysicalSize,
+    PhysicalSize, WritingMode,
 };
-use crate::style_extract::{
-    AlignValue, BoxSizing, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode,
-};
+use crate::style_extract::{AlignValue, BoxStyle, FlexDirection, FlexWrap, LengthPctAuto, OverflowMode};
 use crate::BoxId;
 
 #[derive(Clone, Copy, Default)]
@@ -119,11 +117,7 @@ impl Scratch {
         {
             return (inline, None);
         }
-        let given = container.row()
-            || container.block.is_some()
-            || item.main_definite
-            || (item.target - item.base).abs() > EPS;
-        (inline, given.then_some(height))
+        (inline, container.given(item).then_some(height))
     }
 }
 
@@ -161,10 +155,8 @@ fn keyword_size(
     }
 }
 
-fn stretch(item: &Item, style: &BoxStyle) -> bool {
-    effective_align(item.align_self, style.align_items()) == AlignValue::Stretch
-        && item.cross_auto
-        && item.cross_margin.iter().all(Option::is_some)
+fn stretch(item: &Item, align: AlignValue) -> bool {
+    align == AlignValue::Stretch && item.cross_auto && item.cross_margin.iter().all(Option::is_some)
 }
 
 fn axes_of<T>(row: bool, inline: T, block: T) -> (T, T) {
@@ -185,6 +177,31 @@ impl Container<'_> {
 
     fn axes<T>(&self, inline: T, block: T) -> (T, T) {
         axes_of(self.row(), inline, block)
+    }
+
+    /// Whether a size given to the item is definite for its own layout.
+    fn given(&self, item: &Item) -> bool {
+        self.row()
+            || self.block.is_some()
+            || item.main_definite
+            || (item.target - item.base).abs() > EPS
+    }
+
+    fn axis(
+        &self,
+        is_inline: bool,
+        reverse: bool,
+        item_mode: WritingMode,
+        item_dir: Direction,
+    ) -> AxisCtx {
+        AxisCtx {
+            is_inline,
+            reverse,
+            mode: self.style.writing_mode,
+            dir: self.style.direction,
+            item_mode,
+            item_dir,
+        }
     }
 
     #[inline(never)]
@@ -262,7 +279,7 @@ impl Container<'_> {
         let basis = fixed
             .or(transferred)
             .or_else(|| fill.then(|| (self.inline - main_pb - margin_sum(main_margin)).max(0.0)));
-        let can_shrink = s.flex_shrink() > 0.0 || fixed != preferred || preferred.is_none();
+        let can_shrink = shrink > 0.0 || fixed != preferred || preferred.is_none();
         let needs_min = auto_min && can_shrink && preferred != Some(0.0) && max_main > 0.0;
         let mut cross_pre = 0.0;
         let (min, max) = if row {
@@ -372,16 +389,8 @@ impl Container<'_> {
     }
 
     fn cross_axis(&self) -> AxisCtx {
-        let mode = self.style.writing_mode;
-        let dir = self.style.direction;
-        AxisCtx {
-            is_inline: !self.row(),
-            reverse: self.cross_reverse,
-            mode,
-            dir,
-            item_mode: mode,
-            item_dir: dir,
-        }
+        let (mode, dir) = (self.style.writing_mode, self.style.direction);
+        self.axis(!self.row(), self.cross_reverse, mode, dir)
     }
 
     fn limit(&self, v: LengthPctAuto) -> Option<f32> {
@@ -415,12 +424,8 @@ impl Container<'_> {
         let m_block = [margin[2].unwrap_or(0.0), margin[3].unwrap_or(0.0)];
         let pb_i = edges[0] + edges[1];
         let pb_b = edges[2] + edges[3];
-        let to_content = |v: f32, inset: f32| match s.box_sizing {
-            BoxSizing::BorderBox => (v.max(0.0) - inset).max(0.0),
-            BoxSizing::ContentBox => v.max(0.0),
-        };
-        let w_prop = resolve_len(s.width, Some(self.inline)).map(|v| to_content(v, pb_i));
-        let h_prop = resolve_len(s.height, self.pct_block).map(|v| to_content(v, pb_b));
+        let w_prop = resolve_box(s.width, Some(self.inline), pb_i, s.box_sizing);
+        let h_prop = resolve_box(s.height, self.pct_block, pb_b, s.box_sizing);
         let (item_mode, item_dir) = (s.writing_mode, s.direction);
         let align = effective_align(s.align_self(), self.style.align_items());
         let safe = aligns_safely(s, self.style);
@@ -444,14 +449,7 @@ impl Container<'_> {
             ),
             free_main,
             1,
-            AxisCtx {
-                is_inline: self.row(),
-                reverse: self.main_reverse,
-                mode,
-                dir,
-                item_mode,
-                item_dir,
-            },
+            self.axis(self.row(), self.main_reverse, item_mode, item_dir),
         );
         let cross_offset = align_offset(
             (align, safe),
@@ -460,14 +458,7 @@ impl Container<'_> {
             0.0,
             0.0,
             false,
-            AxisCtx {
-                is_inline: !self.row(),
-                reverse: self.cross_reverse,
-                mode,
-                dir,
-                item_mode,
-                item_dir,
-            },
+            self.axis(!self.row(), self.cross_reverse, item_mode, item_dir),
         );
         let main_logical = if self.main_reverse {
             main_size - (justify_offset + main_border)
@@ -497,17 +488,11 @@ impl Container<'_> {
         let rect = margin_box.to_physical(self.physical, mode, dir);
         let main_center = matches!(self.style.justify_content(), AlignValue::Center);
         let cross_center = align == AlignValue::Center;
-        let (center_i, center_b) = if self.row() {
-            (
-                main_center.then_some(self.origin.0 + self.inline * 0.5),
-                cross_center.then_some(self.origin.1 + block * 0.5),
-            )
-        } else {
-            (
-                cross_center.then_some(self.origin.0 + self.inline * 0.5),
-                main_center.then_some(self.origin.1 + block * 0.5),
-            )
-        };
+        let (center_i, center_b) = axes_of(
+            self.row(),
+            main_center.then_some(self.origin.0 + self.inline * 0.5),
+            cross_center.then_some(self.origin.1 + block * 0.5),
+        );
         let center_phys = LogicalRect {
             origin: LogicalPoint {
                 inline: center_i.unwrap_or(0.0),
@@ -546,6 +531,7 @@ impl Container<'_> {
     ) -> Result<ItemSize, Refusal> {
         let style = self.style;
         let row = self.row();
+        let wrap = style.flex_wrap();
         check_style(style)?;
         if style.aspect_ratio().is_some() && self.block.is_none() {
             return Err(Refusal::Ratio);
@@ -602,14 +588,7 @@ impl Container<'_> {
         });
         let main = if row { Some(self.inline) } else { self.block };
         let limit = main.unwrap_or(max);
-        build_lines(
-            items,
-            style.flex_wrap(),
-            limit.is_finite(),
-            limit,
-            gap,
-            lines,
-        );
+        build_lines(items, wrap, limit.is_finite(), limit, gap, lines);
         let main_size = main.unwrap_or_else(|| {
             let longest = lines
                 .iter()
@@ -652,7 +631,7 @@ impl Container<'_> {
                 line.main_size = block;
             }
         }
-        if style.flex_wrap() == FlexWrap::NoWrap {
+        if wrap == FlexWrap::NoWrap {
             if let Some(line) = lines.first_mut() {
                 line.cross = cross_size;
             }
@@ -662,7 +641,7 @@ impl Container<'_> {
             (style.align_content(), style.align_content_safe()),
             cross_size,
             cross_gap,
-            style.flex_wrap(),
+            wrap,
             self.cross_axis(),
         );
         // The helper uses the block axis. Rows map Left and Right to their physical side.
@@ -732,33 +711,16 @@ impl Container<'_> {
         aligns.clear();
         aligns.resize(count, AlignValue::Normal);
         items.clear();
-        let mut failure = None;
-        let slots = measured
-            .iter_mut()
-            .zip(tables.iter_mut())
-            .zip(stretches.iter_mut())
-            .zip(aligns.iter_mut());
-        items.extend((0..count).zip(slots).filter_map(
-            |(i, (((size, table), stretch_slot), align_slot))| {
-                if failure.is_some() {
-                    return None;
-                }
-                let info = sizes.info(i);
-                match self.item(i, &mut *sizes, info, size) {
-                    Ok(item) => {
-                        *table = info.table;
-                        *stretch_slot = stretch(&item, self.style);
-                        *align_slot = effective_align(item.align_self, self.style.align_items());
-                        Some(item)
-                    }
-                    Err(reason) => {
-                        failure = Some(reason);
-                        None
-                    }
-                }
-            },
-        ));
-        failure.map_or(Ok(()), Err)
+        for i in 0..count {
+            let info = sizes.info(i);
+            let item = self.item(i, &mut *sizes, info, &mut measured[i])?;
+            let align = effective_align(item.align_self, self.style.align_items());
+            tables[i] = info.table;
+            stretches[i] = stretch(&item, align);
+            aligns[i] = align;
+            items.push(item);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -879,12 +841,8 @@ impl Container<'_> {
                     && result.first.is_none();
                 if i == 0 || first || i + 1 == count {
                     let (inline, height) = axes_of(row, item.target, item.cross);
-                    let given = row
-                        || self.block.is_some()
-                        || item.main_definite
-                        || (item.target - item.base).abs() > EPS;
-                    let m =
-                        (*measured).unwrap_or_else(|| sizes.at(i, inline, given.then_some(height)));
+                    let m = (*measured)
+                        .unwrap_or_else(|| sizes.at(i, inline, self.given(item).then_some(height)));
                     let base = rect.y + m.first.unwrap_or(rect.height);
                     fallback.get_or_insert(base);
                     if first {
@@ -926,8 +884,7 @@ impl Container<'_> {
             let Some(m) = *measured else {
                 continue;
             };
-            let given =
-                self.block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS;
+            let given = self.given(item);
             if self.style.flex_wrap() == FlexWrap::NoWrap
                 && (item.ratio.is_none() || item.cross_prop.is_some())
                 && item.target == (m.block - item.main_pb).max(0.0)
@@ -1077,14 +1034,12 @@ impl Container<'_> {
                 start,
                 base,
                 has,
-                AxisCtx {
-                    is_inline: !self.row(),
-                    reverse: self.cross_reverse,
-                    mode: self.style.writing_mode,
-                    dir: self.style.direction,
-                    item_mode: own.writing_mode,
-                    item_dir: own.direction,
-                },
+                self.axis(
+                    !self.row(),
+                    self.cross_reverse,
+                    own.writing_mode,
+                    own.direction,
+                ),
             )
         };
         let cross_coord = line.origin + offset + start;

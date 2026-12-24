@@ -8,6 +8,7 @@
 
 use std::rc::Rc;
 
+use markup5ever::local_name;
 use rustc_hash::FxHashMap;
 use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
@@ -15,21 +16,19 @@ use style::values::computed::{Display as StyloDisplay, ListStylePosition, Quotes
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::element::{ElementData, NamespaceId};
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
-use wave_dom::{Document, NaturalSize, NodeId};
+use wave_dom::{Document, NodeId};
 
 use crate::box_builder::ordinals::ListOrdinals;
 use crate::box_builder::{
     counter_ops_from_computed, element_box_style, implicit_list_op, inline_counter_ops,
     list_item_fixed, list_item_set, list_item_step, list_start, marker_image_size,
-    marker_style_from_box, marker_style_from_computed, partition_counter_ops, symbol_list_style,
-    IMAGE_MARKER_GAP, PRESCAN_BUDGET,
+    marker_style_from_computed, partition_counter_ops, symbol_list_style, PRESCAN_BUDGET,
 };
 use crate::box_tree::BoxKind;
 use crate::counters::{format_marker, AuthorCounterStyles, CounterOp, CounterResolver};
-use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, LengthPct, LengthPctAuto,
-    ListStyleType, PositionKind, TextAlign, VerticalAlign,
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, FloatSide, LengthPctAuto,
+    ListStyleType, PositionKind, VerticalAlign,
 };
 use wave_text::bidi_segment::WhiteSpaceMode;
 
@@ -37,8 +36,6 @@ use wave_text::bidi_segment::WhiteSpaceMode;
 pub(crate) const HAS_BEFORE: u8 = 1;
 /// The element has an `::after` style.
 pub(crate) const HAS_AFTER: u8 = 2;
-/// The element is a list item and has a marker.
-pub(crate) const HAS_MARKER: u8 = 4;
 /// The element is `display: none`, so it has no generated boxes or counters.
 pub(crate) const HAS_NONE: u8 = 8;
 pub(crate) const HAS_MARKER_INSIDE: u8 = 16;
@@ -47,89 +44,11 @@ const MARKER_INSIDE_BIT: u8 = 16;
 /// In `Open::flags`: the open node is an element.
 const OPEN_ELEMENT: u8 = 32;
 
-/// Why the walker refused a generated item.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Refusal {
-    ContentImage,
-    NoStyle,
-}
-
-impl Refusal {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::ContentImage => "contentImage",
-            Self::NoStyle => "noStyle",
-        }
-    }
-}
-
-pub(crate) const REFUSALS: [Refusal; 2] = [Refusal::ContentImage, Refusal::NoStyle];
-
 /// A byte range in the caller's buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Text {
     pub(crate) start: u32,
     pub(crate) end: u32,
-}
-
-impl Text {
-    pub(crate) fn slice(self, buffer: &str) -> &str {
-        &buffer[self.start as usize..self.end as usize]
-    }
-}
-
-/// What a pseudo element generates.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Pseudo {
-    Text { text: Text, style: u32 },
-    Nothing,
-    Refuse(Refusal),
-}
-
-/// Whether a marker is a built-in symbol or formatted number.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MarkerKind {
-    Symbol,
-    Number,
-}
-
-/// A list marker, which can be text or an image.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Marker {
-    Text {
-        text: Text,
-        style: u32,
-        inside: bool,
-        kind: MarkerKind,
-    },
-    Image {
-        style: u32,
-        inside: bool,
-        natural: NaturalSize,
-    },
-    Nothing,
-    Refuse(Refusal),
-}
-
-/// The result of asking a pseudo element. `marker` is set when the pseudo is a list item.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PseudoOut {
-    pub(crate) content: Pseudo,
-    pub(crate) marker: Marker,
-    pub(crate) reads_counter: bool,
-    /// Where the computed style of the pseudo is.
-    pub(crate) address: usize,
-}
-
-impl PseudoOut {
-    fn nothing() -> Self {
-        Self {
-            content: Pseudo::Nothing,
-            marker: Marker::Nothing,
-            reads_counter: false,
-            address: 0,
-        }
-    }
 }
 
 /// The walker and the state that a stopped sweep needs to go on.
@@ -194,6 +113,22 @@ impl<'a> Walker<'a> {
         id
     }
 
+    /// The text style of a pseudo, once per computed style.
+    fn text_style(&mut self, style: &BoxStyle, address: usize, anonymous: bool) -> u32 {
+        let key = (address, anonymous);
+        if let Some(id) = self.text_style_ids.get(&key).copied() {
+            return id;
+        }
+        let text_style = if anonymous {
+            BoxStyle::inherited_for_anonymous(style, DisplayMode::Inline)
+        } else {
+            inline_text_style(style)
+        };
+        let id = self.push_style(text_style);
+        self.text_style_ids.insert(key, id);
+        id
+    }
+
     /// What the primary style of an element can generate, kept in the address-keyed cache.
     #[inline(never)]
     fn primary_bits_of(
@@ -231,15 +166,7 @@ impl<'a> Walker<'a> {
         let (flags, bits) = {
             let data = el.stylo_data.borrow();
             let pseudos = &data.styles.pseudos;
-            let mut flags = 0;
-            if !pseudos.is_empty() {
-                if pseudos.get(&PseudoElement::Before).is_some() {
-                    flags |= HAS_BEFORE;
-                }
-                if pseudos.get(&PseudoElement::After).is_some() {
-                    flags |= HAS_AFTER;
-                }
-            }
+            let flags = super::styles::pseudo_bits(pseudos) & (HAS_BEFORE | HAS_AFTER);
             match data.styles.get_primary() {
                 None => (flags, None),
                 Some(cv) => {
@@ -302,11 +229,8 @@ impl<'a> Walker<'a> {
         self.counters
             .enter_element(node, &ops, increments_list_item, is_contents);
         self.current_ordinal = ordinal.unwrap_or(0);
-        if is_list_item {
-            flags |= HAS_MARKER;
-            if bits & MARKER_INSIDE_BIT != 0 {
-                flags |= HAS_MARKER_INSIDE;
-            }
+        if is_list_item && bits & MARKER_INSIDE_BIT != 0 {
+            flags |= HAS_MARKER_INSIDE;
         }
         flags
     }
@@ -323,16 +247,16 @@ impl<'a> Walker<'a> {
         let Some(computed) = self.doc.computed_style(node) else {
             return Vec::new();
         };
-        let (mut resets, increments, sets) =
+        let (mut ops, increments, sets) =
             partition_counter_ops(counter_ops_from_computed(&computed));
         let is_list_item_reset =
             |op: &CounterOp| matches!(op, CounterOp::Reset { name, .. } if name == "list-item");
-        let resets_list_item = resets.iter().any(is_list_item_reset);
+        let resets_list_item = ops.iter().any(is_list_item_reset);
         let inline_resets_list_item = resets_list_item
             && inline_counter_ops(self.doc, node)
                 .iter()
                 .any(is_list_item_reset);
-        let author_list_item_reset = resets.iter().any(|op| {
+        let author_list_item_reset = ops.iter().any(|op| {
             matches!(
                 op,
                 CounterOp::Reset {
@@ -342,14 +266,9 @@ impl<'a> Walker<'a> {
                 } if name == "list-item" && (*reversed || *value != 0)
             )
         }) || inline_resets_list_item;
-        let author_replaced = !resets.is_empty() && !resets_list_item;
-        let reversed_list = name == "ol"
-            && self
-                .doc
-                .attr(node, &markup5ever::LocalName::from("reversed"))
-                .is_some();
-        if reversed_list {
-            for op in &mut resets {
+        let author_replaced = !ops.is_empty() && !resets_list_item;
+        if name == "ol" && self.doc.attr(node, &local_name!("reversed")).is_some() {
+            for op in &mut ops {
                 if let CounterOp::Reset { name, reversed, .. } = op {
                     if name == "list-item" {
                         *reversed = true;
@@ -357,7 +276,6 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        let mut ops = resets;
         if implicit_list && !author_list_item_reset && !author_replaced {
             ops.push(implicit_list_op(self.doc, node, name));
         }
@@ -380,115 +298,44 @@ impl<'a> Walker<'a> {
         node: NodeId,
         pseudo: PseudoElement,
         out: &mut String,
-    ) -> PseudoOut {
+    ) -> Option<PieceText> {
         if !pseudo.is_eager() || is_math_container(self.doc, node) {
-            return PseudoOut::nothing();
+            return None;
         }
         let Some(computed) = self.doc.probe_pseudo_style(node, pseudo) else {
-            return PseudoOut::nothing();
+            return None;
         };
         let address = &*computed as *const style::properties::ComputedValues as usize;
         let style = self.style_of(&computed);
-        if style.display == DisplayMode::None || style.content_none() {
-            return PseudoOut::nothing();
-        }
-        let kind = BoxKind::from_display(style.display);
-        if kind.is_none() && style.display != DisplayMode::Contents {
-            return PseudoOut::nothing();
-        }
-        let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
-        let ops = counter_ops_from_computed(&computed);
-        let ordinal = if is_list_item {
-            self.ordinals
-                .next_item(Some(node), list_item_step(&ops), list_item_set(&ops))
-        } else {
-            0
+        let Some(kind) = displayed(&style) else {
+            return None;
         };
+        let ops = counter_ops_from_computed(&computed);
+        if style.display == DisplayMode::ListItem || style.is_inline_list_item() {
+            self.ordinals
+                .next_item(Some(node), list_item_step(&ops), list_item_set(&ops));
+        }
         self.counters.enter_pseudo(&ops);
         let quotes = computed.get_quotes().clone();
         let scope = self.author.scope(node, Some(pseudo), LonghandId::Content);
         if style.content_image() {
             self.counters.exit_pseudo();
-            return PseudoOut {
-                content: Pseudo::Refuse(Refusal::ContentImage),
-                marker: Marker::Nothing,
-                reads_counter: false,
-                address,
-            };
+            return None;
         }
         let start = out.len();
         self.reads_counter = false;
         let has_content = self.eval_content(&style, &quotes, scope, out);
         let reads_counter = self.reads_counter;
+        self.counters.exit_pseudo();
         let text = Text {
             start: start as u32,
             end: out.len() as u32,
         };
-        let content = if !has_content || text.start == text.end {
-            Pseudo::Nothing
-        } else {
-            let anonymous = kind.is_none();
-            let key = (address, anonymous);
-            let style_id = match self.text_style_ids.get(&key).copied() {
-                Some(id) => id,
-                None => {
-                    let text_style = if anonymous {
-                        BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline)
-                    } else {
-                        inline_text_style(&style)
-                    };
-                    let id = self.push_style(text_style);
-                    self.text_style_ids.insert(key, id);
-                    id
-                }
-            };
-            Pseudo::Text {
-                text,
-                style: style_id,
-            }
-        };
-        let marker = if is_list_item && kind.is_some() {
-            self.pseudo_marker(node, pseudo, &style, ordinal, out)
-        } else {
-            Marker::Nothing
-        };
-        self.counters.exit_pseudo();
-        PseudoOut {
-            content,
-            marker,
-            reads_counter,
-            address,
+        if !has_content || text.start == text.end {
+            return None;
         }
-    }
-
-    #[inline(never)]
-    fn pseudo_marker(
-        &mut self,
-        node: NodeId,
-        pseudo: PseudoElement,
-        style: &BoxStyle,
-        ordinal: i32,
-        out: &mut String,
-    ) -> Marker {
-        let computed = self.doc.probe_pseudo_style(node, pseudo);
-        let marker_style = match computed {
-            Some(cv) => {
-                let scope = self
-                    .author
-                    .scope(node, Some(pseudo), LonghandId::ListStyleType);
-                marker_style_from_computed(
-                    &cv.get_list().list_style_type.0,
-                    scope,
-                    &mut self.author,
-                )
-            }
-            None => marker_style_from_box(style.list_style_type()),
-        };
-        let inside = style.list_style_inside()
-            || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock);
-        let symbol = symbol_list_style(&marker_style);
-        let text = format_marker(&marker_style, ordinal, &mut self.author).unwrap_or_default();
-        self.marker_box(style, inside, text, None, symbol, out)
+        let style_id = self.text_style(&style, address, kind.is_none());
+        Some(piece(text, style_id, address, reads_counter))
     }
 
     #[inline(never)]
@@ -496,76 +343,58 @@ impl<'a> Walker<'a> {
         &mut self,
         base: &BoxStyle,
         inside: bool,
-        mut text: String,
-        image: Option<NaturalSize>,
+        text: String,
+        image: bool,
         symbol: Option<ListStyleType>,
         out: &mut String,
-    ) -> Marker {
-        if image.is_none() && text.is_empty() {
-            return Marker::Nothing;
+    ) -> Result<Option<PieceText>, ()> {
+        if image {
+            return Err(());
+        }
+        if text.is_empty() || !inside {
+            return Ok(None);
         }
         let text_style = inline_text_style(base);
-        if let Some(natural) = image {
-            let style = marker_image_style(&text_style, inside);
-            return Marker::Image {
-                style: self.push_style(style),
-                inside,
-                natural,
-            };
-        }
-        let style = marker_text_style(&text_style, inside, symbol);
-        if !inside && symbol.is_some() {
-            text.truncate(text.trim_end().len());
-        }
+        let style = marker_text_style(&text_style, symbol);
         let start = out.len();
         out.push_str(&text);
         let text = Text {
             start: start as u32,
             end: out.len() as u32,
         };
-        Marker::Text {
-            text,
-            style: self.push_style(style),
-            inside,
-            kind: if symbol.is_some() {
-                MarkerKind::Symbol
-            } else {
-                MarkerKind::Number
-            },
-        }
+        let style_id = self.push_style(style);
+        let address = usize::MAX - style_id as usize;
+        Ok(Some(piece(text, style_id, address, false)))
     }
 
     /// The marker of a list item element.
     #[inline(never)]
-    pub(crate) fn marker(&mut self, node: NodeId, out: &mut String) -> Marker {
+    pub(crate) fn marker(
+        &mut self,
+        node: NodeId,
+        out: &mut String,
+    ) -> Result<Option<PieceText>, ()> {
         let Some(el) = self.doc.element(node) else {
-            return Marker::Nothing;
+            return Ok(None);
         };
         let Some(computed) = self.doc.computed_style(node) else {
-            return Marker::Refuse(Refusal::NoStyle);
+            return Err(());
         };
         let style = element_box_style(self.doc, node, el, &computed);
         if style.display == DisplayMode::None || style.display == DisplayMode::Contents {
-            return Marker::Nothing;
+            return Ok(None);
         }
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         if !is_list_item {
-            return Marker::Nothing;
+            return Ok(None);
         }
-        let scope = self.author.scope(node, None, LonghandId::ListStyleType);
-        let marker_style = marker_style_from_computed(
-            &computed.get_list().list_style_type.0,
-            scope,
-            &mut self.author,
-        );
         let inside = style.list_style_inside()
             || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock);
         let marker_computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
         let marker_pseudo = marker_computed.as_deref().map(extract_box_style);
         if marker_pseudo.as_ref().is_some_and(BoxStyle::content_none) {
-            return Marker::Nothing;
+            return Ok(None);
         }
-        let content_present = marker_computed.is_some() && marker_pseudo.is_some();
         let mut content_written = false;
         let content_start = out.len();
         if let (Some(cv), Some(marker)) = (marker_computed.as_deref(), marker_pseudo.as_ref()) {
@@ -575,35 +404,33 @@ impl<'a> Walker<'a> {
             let quotes = cv.get_quotes().clone();
             content_written = self.eval_content(marker, &quotes, scope, out);
         }
-        if content_present && content_written {
+        let base = marker_pseudo.as_ref().unwrap_or(&style);
+        if content_written {
             let text = Text {
                 start: content_start as u32,
                 end: out.len() as u32,
             };
-            if text.start == text.end {
-                return Marker::Nothing;
+            if text.start == text.end || !inside {
+                return Ok(None);
             }
-            let base = marker_pseudo.as_ref().unwrap_or(&style);
             let text_style = inline_text_style(base);
-            let style_id = self.push_style(marker_text_style(&text_style, inside, None));
-            return Marker::Text {
-                text,
-                style: style_id,
-                inside,
-                kind: MarkerKind::Number,
-            };
+            let style_id = self.push_style(marker_text_style(&text_style, None));
+            let address = usize::MAX - style_id as usize;
+            return Ok(Some(piece(text, style_id, address, false)));
         }
-        let (image, symbol) = (
-            marker_image_size(self.doc, &computed),
-            symbol_list_style(&marker_style),
+        let scope = self.author.scope(node, None, LonghandId::ListStyleType);
+        let marker_style = marker_style_from_computed(
+            &computed.get_list().list_style_type.0,
+            scope,
+            &mut self.author,
         );
+        let symbol = symbol_list_style(&marker_style);
         let ordinal = self.current_ordinal;
         let text = format_marker(&marker_style, ordinal, &mut self.author).unwrap_or_default();
-        let base = marker_pseudo.as_ref().unwrap_or(&style);
+        let image = marker_image_size(self.doc, &computed).is_some();
         self.marker_box(base, inside, text, image, symbol, out)
     }
 
-    #[inline(never)]
     #[inline(never)]
     fn eval_content(
         &mut self,
@@ -681,11 +508,37 @@ pub(crate) struct PieceText {
     pub(crate) reads_counter: bool,
 }
 
+fn piece(text: Text, style: u32, address: usize, reads_counter: bool) -> PieceText {
+    PieceText {
+        start: text.start,
+        end: text.end,
+        style,
+        address,
+        reads_counter,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
     before: Option<PieceText>,
     after: Option<PieceText>,
     marker: Option<Result<Option<PieceText>, ()>>,
+}
+
+impl Entry {
+    /// The piece for one side, when that side has been asked before.
+    fn get(&self, before: bool) -> Option<Option<PieceText>> {
+        let piece = if before { self.before } else { self.after };
+        (before || piece.is_some()).then_some(piece)
+    }
+
+    fn set(&mut self, before: bool, piece: PieceText) {
+        if before {
+            self.before = Some(piece);
+        } else {
+            self.after = Some(piece);
+        }
+    }
 }
 
 /// What one step of the walk did to the node that was asked for.
@@ -717,8 +570,8 @@ pub(crate) struct GeneratedText<'a> {
 
 impl<'a> GeneratedText<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
-        let asks = |pseudo: PseudoElement| doc.may_have_pseudo_rules(&pseudo);
-        let walks = asks(PseudoElement::Before) || asks(PseudoElement::After);
+        let walks = doc.may_have_pseudo_rules(&PseudoElement::Before)
+            || doc.may_have_pseudo_rules(&PseudoElement::After);
         Self {
             walker: Walker::new(doc),
             buffer: String::new(),
@@ -739,9 +592,9 @@ impl<'a> GeneratedText<'a> {
 
     /// The piece already made for `node`, without advancing the walker.
     pub(crate) fn cached(&self, node: NodeId, before: bool) -> Option<Option<PieceText>> {
-        let entry = self.entries.get(&node.raw())?;
-        let piece = if before { entry.before } else { entry.after };
-        (before || piece.is_some()).then_some(piece)
+        self.entries
+            .get(&node.raw())
+            .and_then(|entry| entry.get(before))
     }
 
     /// The text of a pseudo whose content is only a literal string, without walking the document.
@@ -752,22 +605,15 @@ impl<'a> GeneratedText<'a> {
         before: bool,
         computed: &style::properties::ComputedValues,
     ) -> Option<Option<PieceText>> {
-        if let Some(entry) = self.entries.get(&node.raw()) {
-            let piece = if before { entry.before } else { entry.after };
-            if before || piece.is_some() {
-                return Some(piece);
-            }
+        if let Some(piece) = self.cached(node, before) {
+            return Some(piece);
         }
         let style = self.walker.style_of(computed);
-        if style.display == DisplayMode::None || style.content_none() {
+        let Some(kind) = displayed(&style) else {
             return Some(None);
-        }
+        };
         if style.display == DisplayMode::ListItem || style.is_inline_list_item() {
             return None;
-        }
-        let kind = BoxKind::from_display(style.display);
-        if kind.is_none() && style.display != DisplayMode::Contents {
-            return Some(None);
         }
         if style.content_image()
             || style
@@ -788,57 +634,28 @@ impl<'a> GeneratedText<'a> {
             return None;
         }
         let address = computed as *const style::properties::ComputedValues as usize;
-        let anonymous = kind.is_none();
-        let key = (address, anonymous);
-        let style_id = match self.walker.text_style_ids.get(&key).copied() {
-            Some(id) => id,
-            None => {
-                let text_style = if anonymous {
-                    BoxStyle::inherited_for_anonymous(&style, DisplayMode::Inline)
-                } else {
-                    inline_text_style(&style)
-                };
-                let id = self.walker.push_style(text_style);
-                self.walker.text_style_ids.insert(key, id);
-                id
-            }
-        };
+        let style_id = self.walker.text_style(&style, address, kind.is_none());
         if text.is_empty() {
             return Some(None);
         }
         let start = self.buffer.len() as u32;
         self.buffer.push_str(&text);
-        let piece = PieceText {
-            start,
-            end: self.buffer.len() as u32,
-            style: style_id,
-            address,
-            reads_counter: false,
-        };
-        let entry = self.entries.entry(node.raw()).or_default();
-        if before {
-            entry.before = Some(piece);
-        } else {
-            entry.after = Some(piece);
-        }
+        let end = self.buffer.len() as u32;
+        let piece = piece(Text { start, end }, style_id, address, false);
+        self.entries
+            .entry(node.raw())
+            .or_default()
+            .set(before, piece);
         Some(Some(piece))
     }
 
     /// The text piece of `node`'s `::before` or `::after`, walking up to it if needed.
     pub(crate) fn piece(&mut self, node: NodeId, before: bool) -> Option<PieceText> {
-        if let Some(entry) = self.entries.get(&node.raw()) {
-            let piece = if before { entry.before } else { entry.after };
-            if before || piece.is_some() {
-                return piece;
-            }
+        if let Some(piece) = self.cached(node, before) {
+            return piece;
         }
         self.advance_to(node, before);
-        let entry = self.entries.get(&node.raw())?;
-        if before {
-            entry.before
-        } else {
-            entry.after
-        }
+        self.cached(node, before).flatten()
     }
 
     pub(crate) fn marker_piece(&mut self, node: NodeId) -> Result<Option<PieceText>, ()> {
@@ -985,42 +802,17 @@ impl<'a> GeneratedText<'a> {
     }
 
     fn take_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        let out = self.walker.pseudo(node, pseudo, &mut self.buffer);
-        let Pseudo::Text { text, style } = out.content else {
+        let Some(piece) = self.walker.pseudo(node, pseudo, &mut self.buffer) else {
             return;
         };
-        let piece = PieceText {
-            start: text.start,
-            end: text.end,
-            style,
-            address: out.address,
-            reads_counter: out.reads_counter,
-        };
-        let entry = self.entries.entry(node.raw()).or_default();
-        if pseudo == PseudoElement::Before {
-            entry.before = Some(piece);
-        } else {
-            entry.after = Some(piece);
-        }
+        self.entries
+            .entry(node.raw())
+            .or_default()
+            .set(pseudo == PseudoElement::Before, piece);
     }
 
     fn take_marker(&mut self, node: NodeId) {
-        let result = match self.walker.marker(node, &mut self.buffer) {
-            Marker::Text {
-                text,
-                style,
-                inside: true,
-                ..
-            } => Ok(Some(PieceText {
-                start: text.start,
-                end: text.end,
-                style,
-                address: usize::MAX - style as usize,
-                reads_counter: false,
-            })),
-            Marker::Image { .. } | Marker::Refuse(_) => Err(()),
-            _ => Ok(None),
-        };
+        let result = self.walker.marker(node, &mut self.buffer);
         self.entries.entry(node.raw()).or_default().marker = Some(result);
     }
 }
@@ -1059,6 +851,15 @@ fn is_implicit_list(name: &str) -> bool {
     matches!(name, "ol" | "ul" | "menu" | "dir")
 }
 
+/// The box kind of a displayed pseudo, with `None` for anonymous contents.
+fn displayed(style: &BoxStyle) -> Option<Option<BoxKind>> {
+    if style.display == DisplayMode::None || style.content_none() {
+        return None;
+    }
+    let kind = BoxKind::from_display(style.display);
+    (kind.is_some() || style.display == DisplayMode::Contents).then_some(kind)
+}
+
 #[cold]
 #[inline(never)]
 fn push_quote(out: &mut String, open: bool, quotes: &Quotes, depth: &mut u32) {
@@ -1080,66 +881,32 @@ fn push_quote(out: &mut String, open: bool, quotes: &Quotes, depth: &mut u32) {
         }
         return;
     }
-    let quote = match (open, at.is_multiple_of(2)) {
-        (true, true) => "\u{201C}",
-        (true, false) => "\u{2018}",
-        (false, true) => "\u{201D}",
-        (false, false) => "\u{2019}",
-    };
-    out.push_str(quote);
+    let quotes = ["\u{2019}", "\u{201D}", "\u{2018}", "\u{201C}"];
+    out.push_str(quotes[usize::from(open) * 2 + usize::from(at.is_multiple_of(2))]);
 }
 
 #[inline(never)]
-fn marker_text_style(base: &BoxStyle, inside: bool, symbol: Option<ListStyleType>) -> BoxStyle {
-    if inside {
-        let mut style = base.clone();
-        if symbol.is_some() {
-            style.white_space = WhiteSpaceMode::Pre;
-        }
-        style.set_list_style_type(symbol.unwrap_or(ListStyleType::None));
-        return style;
+fn marker_text_style(base: &BoxStyle, symbol: Option<ListStyleType>) -> BoxStyle {
+    let mut style = base.clone();
+    if symbol.is_some() {
+        style.white_space = WhiteSpaceMode::Pre;
     }
-    let mut style = BoxStyle::inherited_for_anonymous(base, DisplayMode::InlineBlock);
-    style.position = PositionKind::Absolute;
-    style.white_space = WhiteSpaceMode::Pre;
-    style.text_align = TextAlign::Start;
-    style.set_text_indent(LengthPct::Px(0.0));
     style.set_list_style_type(symbol.unwrap_or(ListStyleType::None));
-    style
-}
-
-#[cold]
-#[inline(never)]
-fn marker_image_style(base: &BoxStyle, inside: bool) -> BoxStyle {
-    let (display, position) = if inside {
-        (DisplayMode::InlineBlock, PositionKind::Static)
-    } else {
-        (DisplayMode::Block, PositionKind::Absolute)
-    };
-    let mut style = BoxStyle::inherited_for_anonymous(base, display);
-    style.position = position;
-    let gap = LogicalEdges {
-        inline_end: IMAGE_MARKER_GAP,
-        ..LogicalEdges::default()
-    }
-    .to_physical(style.writing_mode, style.direction);
-    style.margin = [gap.top, gap.right, gap.bottom, gap.left].map(LengthPctAuto::Px);
-    style.set_list_style_type(ListStyleType::None);
     style
 }
 
 /// The text style of generated content, as `Builder::text_style_for` gives it.
 pub(super) fn inline_text_style(base: &BoxStyle) -> BoxStyle {
     if base.display == DisplayMode::Inline
-        && base.position == crate::style_extract::PositionKind::Static
-        && base.float == crate::style_extract::FloatSide::None
+        && base.position == PositionKind::Static
+        && base.float == FloatSide::None
     {
         return base.clone();
     }
     let mut cloned = base.clone();
     cloned.display = DisplayMode::Inline;
-    cloned.position = crate::style_extract::PositionKind::Static;
-    cloned.float = crate::style_extract::FloatSide::None;
+    cloned.position = PositionKind::Static;
+    cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
     let text_box = cloned.text_box();
     cloned.rare = None;

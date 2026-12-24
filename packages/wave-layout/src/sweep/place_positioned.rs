@@ -7,7 +7,7 @@
 //! carry RECORD_POSITIONED: flow reads, children() and the flow's reach skip them; only the
 //! containing block and readers of the whole tree (the probe, geometry) see them.
 
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 
 use super::flow::{resolve, Used};
 use super::island::Reason;
@@ -31,6 +31,18 @@ use crate::BoxId;
 
 fn same_bits(inline: f32, block: Option<f32>, other: f32, other_block: Option<f32>) -> bool {
     inline.to_bits() == other.to_bits() && block.map(f32::to_bits) == other_block.map(f32::to_bits)
+}
+
+fn dom_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    doc.links(node).and_then(|links| links.parent)
+}
+
+fn is_cb_style(style: &BoxStyle, is_fixed: bool) -> bool {
+    if is_fixed {
+        style.is_fixed_cb()
+    } else {
+        style.is_abs_cb()
+    }
 }
 
 fn refusal_key(reason: Refusal) -> &'static str {
@@ -226,39 +238,22 @@ impl Sweep<'_, '_> {
             current = block.parent;
         }
         let root = chain.last().copied().unwrap_or(start);
-        let mut ancestor = self.doc.links(node).and_then(|links| links.parent);
+        let mut ancestor = dom_parent(self.doc, node);
         while let Some(ancestor_node) = ancestor {
-            if let Some(el) = self.doc.element(ancestor_node) {
-                let establishes = self.styles.of(el).and_then(|id| {
-                    let entry = self.styles.get(id);
-                    if matches!(
-                        entry.style.display,
-                        DisplayMode::None | DisplayMode::Contents
-                    ) {
-                        return None;
+            if self.cb_establishes(ancestor_node, is_fixed) {
+                for &record in &chain {
+                    if self
+                        .records
+                        .blocks
+                        .get(record)
+                        .is_some_and(|block| block.node == ancestor_node)
+                    {
+                        return record;
                     }
-                    let style = &entry.style;
-                    Some(if is_fixed {
-                        style.is_fixed_cb()
-                    } else {
-                        style.is_abs_cb()
-                    })
-                });
-                if establishes == Some(true) {
-                    for &record in &chain {
-                        if self
-                            .records
-                            .blocks
-                            .get(record)
-                            .is_some_and(|block| block.node == ancestor_node)
-                        {
-                            return record;
-                        }
-                    }
-                    return root;
                 }
+                return root;
             }
-            ancestor = self.doc.links(ancestor_node).and_then(|links| links.parent);
+            ancestor = dom_parent(self.doc, ancestor_node);
         }
         root
     }
@@ -310,8 +305,7 @@ impl Sweep<'_, '_> {
     /// The logical static position in the border box of the block that holds the flow position.
     fn flow_static_position(&self, frame: &super::flow::Frame, own: &BoxStyle) -> (f32, f32) {
         let index = self.state.frames.len().saturating_sub(1);
-        let origin_style = &self.styles.get(frame.style).style;
-        let (mode, dir) = (origin_style.writing_mode, origin_style.direction);
+        let dir = self.styles.get(frame.style).style.direction;
         let used = frame.used;
         let inline_start = if dir == Direction::Ltr {
             used.edge_left
@@ -351,7 +345,6 @@ impl Sweep<'_, '_> {
             } else {
                 frame.pending.sum()
             };
-        let _ = mode;
         (inline, block)
     }
 
@@ -395,12 +388,11 @@ impl Sweep<'_, '_> {
                 head = next;
             }
             while previous != NO_RECORD {
-                let Some(position) = self.records.positioned.get(previous as usize).copied() else {
+                let Some(entry) = self.records.positioned.get_mut(previous as usize) else {
                     break;
                 };
-                if let Some(entry) = self.records.positioned.get_mut(previous as usize) {
-                    entry.done = true;
-                }
+                entry.done = true;
+                let position = *entry;
                 previous = position.next;
                 self.place_one(record, position);
             }
@@ -417,11 +409,7 @@ impl Sweep<'_, '_> {
         let style_id = self.styles.of(el)?;
         let entry = self.styles.get(style_id);
         let style = &entry.style;
-        let establishes = if is_fixed {
-            style.is_fixed_cb()
-        } else {
-            style.is_abs_cb()
-        };
+        let establishes = is_cb_style(style, is_fixed);
         let (mode, dir) = (style.writing_mode, style.direction);
         let rect = if establishes {
             let border = style.border.map(|v| v.max(0.0));
@@ -453,32 +441,28 @@ impl Sweep<'_, '_> {
         Some((rect, mode, dir, block.node))
     }
 
+    fn cb_establishes(&mut self, node: NodeId, is_fixed: bool) -> bool {
+        let Some(el) = self.doc.element(node) else {
+            return false;
+        };
+        let Some(id) = self.styles.of(el) else {
+            return false;
+        };
+        let style = &self.styles.get(id).style;
+        !matches!(style.display, DisplayMode::None | DisplayMode::Contents)
+            && is_cb_style(style, is_fixed)
+    }
+
     fn inline_cb_between(&mut self, node: NodeId, cb_node: NodeId, is_fixed: bool) -> bool {
-        let mut current = self.doc.links(node).and_then(|links| links.parent);
+        let mut current = dom_parent(self.doc, node);
         while let Some(ancestor) = current {
             if ancestor == cb_node {
                 break;
             }
-            if let Some(el) = self.doc.element(ancestor) {
-                let establishes = self.styles.of(el).is_some_and(|id| {
-                    let entry = self.styles.get(id);
-                    if matches!(
-                        entry.style.display,
-                        DisplayMode::None | DisplayMode::Contents
-                    ) {
-                        return false;
-                    }
-                    if is_fixed {
-                        entry.style.is_fixed_cb()
-                    } else {
-                        entry.style.is_abs_cb()
-                    }
-                });
-                if establishes {
-                    return true;
-                }
+            if self.cb_establishes(ancestor, is_fixed) {
+                return true;
             }
-            current = self.doc.links(ancestor).and_then(|links| links.parent);
+            current = dom_parent(self.doc, ancestor);
         }
         false
     }
@@ -496,7 +480,7 @@ impl Sweep<'_, '_> {
                     }
                 }
             }
-            current = self.doc.links(ancestor).and_then(|links| links.parent);
+            current = dom_parent(self.doc, ancestor);
         }
         false
     }
@@ -505,7 +489,6 @@ impl Sweep<'_, '_> {
         &mut self,
         cb_record: u32,
         position: &PositionedRecord,
-        cb: PhysicalRect,
         style: &BoxStyle,
     ) -> Option<OofStaticPosition> {
         let stored = position.position.unwrap_or_default();
@@ -551,7 +534,6 @@ impl Sweep<'_, '_> {
         };
         let mut local = OofStaticPosition::at_start(point, container, mode, dir);
         crate::fc::replaced_oof::align_static(&mut local, style, mode);
-        let _ = cb;
         Some(OofStaticPosition {
             x: local.x + offset.0,
             y: local.y + offset.1,
@@ -563,11 +545,7 @@ impl Sweep<'_, '_> {
 
     fn place_one(&mut self, cb_record: u32, position: PositionedRecord) {
         let node = position.node;
-        let Some(el) = self.doc.element(node) else {
-            self.refuse(cb_record, node, "missing", None);
-            return;
-        };
-        let Some(style_id) = self.styles.of(el) else {
+        let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
             self.refuse(cb_record, node, "missing", None);
             return;
         };
@@ -594,16 +572,12 @@ impl Sweep<'_, '_> {
             }
         }
         let multicol = self.has_multicol(node);
-        let Some(static_pos) = self.static_position(cb_record, &position, cb, &style) else {
+        let Some(static_pos) = self.static_position(cb_record, &position, &style) else {
             self.refuse(cb_record, node, "missing", Some(&style));
             return;
         };
         let layout = self.islands.layout;
-        let Some(box_id) = layout.box_id(node) else {
-            self.refuse(cb_record, node, "missing", Some(&style));
-            return;
-        };
-        let Some(old_box) = layout.boxes.get(box_id) else {
+        let Some(old_box) = layout.box_id(node).and_then(|id| layout.boxes.get(id)) else {
             self.refuse(cb_record, node, "missing", Some(&style));
             return;
         };
@@ -688,6 +662,38 @@ impl Sweep<'_, '_> {
         }
     }
 
+    fn push_positioned_block(
+        &mut self,
+        cb_record: u32,
+        node: NodeId,
+        cb: PhysicalRect,
+        (first, last): (Option<f32>, Option<f32>),
+        output: &super::positioned::Output,
+        flags: u32,
+        key: [u32; 2],
+    ) -> u32 {
+        let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
+        let (width, height) = (output.rect.width, output.rect.height);
+        let end = self.records.blocks.len() + 1;
+        self.records.blocks.push(BlockRecord {
+            node,
+            parent: cb_record,
+            end,
+            flags,
+            x,
+            y,
+            width,
+            height,
+            first_baseline: first.unwrap_or(NO_BASELINE),
+            last_baseline: last.unwrap_or(NO_BASELINE),
+            margin_top: output.margins[0],
+            margin_bottom: output.margins[2],
+            reach_top: 0.0,
+            reach_bottom: height,
+            key,
+        })
+    }
+
     fn push_replaced_positioned(
         &mut self,
         cb_record: u32,
@@ -697,7 +703,6 @@ impl Sweep<'_, '_> {
         cb: PhysicalRect,
         output: super::positioned::Output,
     ) {
-        let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
         let size = PhysicalSize {
             width: output.rect.width,
             height: output.rect.height,
@@ -712,24 +717,16 @@ impl Sweep<'_, '_> {
         );
         let hash = self.styles.get(style_id).hash
             ^ u64::from(size.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let end = self.records.blocks.len() + 1;
-        self.records.blocks.push(BlockRecord {
+        let key = [hash as u32, (hash >> 32) as u32];
+        self.push_positioned_block(
+            cb_record,
             node,
-            parent: cb_record,
-            end,
-            flags: RECORD_POSITIONED,
-            x,
-            y,
-            width: size.width,
-            height: size.height,
-            first_baseline: first.unwrap_or(NO_BASELINE),
-            last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: output.margins[0],
-            margin_bottom: output.margins[2],
-            reach_top: 0.0,
-            reach_bottom: size.height,
-            key: [hash as u32, (hash >> 32) as u32],
-        });
+            cb,
+            (first, last),
+            &output,
+            RECORD_POSITIONED,
+            key,
+        );
     }
 
     fn set_positioned_root(
@@ -757,11 +754,6 @@ impl Sweep<'_, '_> {
         output: super::positioned::Output,
         probed: Option<OldProbe>,
     ) {
-        let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
-        let size = PhysicalSize {
-            width: output.rect.width,
-            height: output.rect.height,
-        };
         let space = positioned_space(cb, style, output.inline, output.block);
         let probed = probed.or_else(|| {
             self.islands
@@ -770,24 +762,15 @@ impl Sweep<'_, '_> {
                 .and_then(|id| probe_old(self, id, &space))
         });
         let (first, last) = probed.map_or((None, None), |p| (p.first, p.last));
-        let end = self.records.blocks.len() + 1;
-        let record = self.records.blocks.push(BlockRecord {
+        let record = self.push_positioned_block(
+            cb_record,
             node,
-            parent: cb_record,
-            end,
-            flags: RECORD_POSITIONED | RECORD_ISLAND,
-            x,
-            y,
-            width: size.width,
-            height: size.height,
-            first_baseline: first.unwrap_or(NO_BASELINE),
-            last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: output.margins[0],
-            margin_bottom: output.margins[2],
-            reach_top: 0.0,
-            reach_bottom: size.height,
-            key: [0; 2],
-        });
+            cb,
+            (first, last),
+            &output,
+            RECORD_POSITIONED | RECORD_ISLAND,
+            [0; 2],
+        );
         if let Some(id) = self.islands.layout.box_id(node) {
             self.records.note_leaf_space(record, id, &space);
         }
