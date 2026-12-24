@@ -59,28 +59,35 @@ pub enum CounterStyleKind {
     None,
 }
 
+/// Predefined counter style names and the style each resolves to.
+const STYLE_NAMES: [(&str, CounterStyleKind); 17] = [
+    ("decimal", CounterStyleKind::Decimal),
+    ("decimal-leading-zero", CounterStyleKind::DecimalLeadingZero),
+    ("lower-roman", CounterStyleKind::LowerRoman),
+    ("upper-roman", CounterStyleKind::UpperRoman),
+    ("lower-alpha", CounterStyleKind::LowerAlpha),
+    ("lower-latin", CounterStyleKind::LowerAlpha),
+    ("upper-alpha", CounterStyleKind::UpperAlpha),
+    ("upper-latin", CounterStyleKind::UpperAlpha),
+    ("lower-greek", CounterStyleKind::LowerGreek),
+    ("armenian", CounterStyleKind::Armenian),
+    ("georgian", CounterStyleKind::Georgian),
+    ("disc", CounterStyleKind::Disc),
+    ("circle", CounterStyleKind::Circle),
+    ("square", CounterStyleKind::Square),
+    ("disclosure-open", CounterStyleKind::DisclosureOpen),
+    ("disclosure-closed", CounterStyleKind::DisclosureClosed),
+    ("none", CounterStyleKind::None),
+];
+
 impl CounterStyleKind {
     /// Resolve a predefined CSS counter style name.
     pub fn from_name(name: &str) -> Option<Self> {
-        let lower = name.trim().to_ascii_lowercase();
-        Some(match lower.as_str() {
-            "decimal" => Self::Decimal,
-            "decimal-leading-zero" => Self::DecimalLeadingZero,
-            "lower-roman" => Self::LowerRoman,
-            "upper-roman" => Self::UpperRoman,
-            "lower-alpha" | "lower-latin" => Self::LowerAlpha,
-            "upper-alpha" | "upper-latin" => Self::UpperAlpha,
-            "lower-greek" => Self::LowerGreek,
-            "armenian" => Self::Armenian,
-            "georgian" => Self::Georgian,
-            "disc" => Self::Disc,
-            "circle" => Self::Circle,
-            "square" => Self::Square,
-            "disclosure-open" => Self::DisclosureOpen,
-            "disclosure-closed" => Self::DisclosureClosed,
-            "none" => Self::None,
-            _ => return None,
-        })
+        let name = name.trim();
+        STYLE_NAMES
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, kind)| *kind)
     }
 }
 
@@ -108,18 +115,22 @@ pub(crate) fn format_marker(
     ordinal: i32,
     author: &mut AuthorCounterStyles<'_>,
 ) -> Option<String> {
-    match style {
-        MarkerStyle::None => None,
-        MarkerStyle::Author(style) => Some(author.format_marker(style, ordinal)),
-        MarkerStyle::Text(text) => Some(text.clone()),
-        MarkerStyle::BuiltIn(CounterStyleKind::None) => None,
-        MarkerStyle::BuiltIn(CounterStyleKind::Disc) => Some("\u{2022} ".to_owned()),
-        MarkerStyle::BuiltIn(CounterStyleKind::Circle) => Some("\u{25E6} ".to_owned()),
-        MarkerStyle::BuiltIn(CounterStyleKind::Square) => Some("\u{25AA} ".to_owned()),
-        MarkerStyle::BuiltIn(CounterStyleKind::DisclosureOpen) => Some("\u{25BE} ".to_owned()),
-        MarkerStyle::BuiltIn(CounterStyleKind::DisclosureClosed) => Some("\u{25B8} ".to_owned()),
-        MarkerStyle::BuiltIn(kind) => Some(format!("{}. ", format_counter_value(ordinal, *kind))),
-    }
+    let text = match style {
+        MarkerStyle::None | MarkerStyle::BuiltIn(CounterStyleKind::None) => return None,
+        MarkerStyle::Author(style) => return Some(author.format_marker(style, ordinal)),
+        MarkerStyle::Text(text) => return Some(text.clone()),
+        MarkerStyle::BuiltIn(CounterStyleKind::Disc) => "\u{2022} ",
+        MarkerStyle::BuiltIn(CounterStyleKind::Circle) => "\u{25E6} ",
+        MarkerStyle::BuiltIn(CounterStyleKind::Square) => "\u{25AA} ",
+        MarkerStyle::BuiltIn(CounterStyleKind::DisclosureOpen) => "\u{25BE} ",
+        MarkerStyle::BuiltIn(CounterStyleKind::DisclosureClosed) => "\u{25B8} ",
+        MarkerStyle::BuiltIn(kind) => {
+            let mut out = format_counter_value(ordinal, *kind);
+            out.push_str(". ");
+            return Some(out);
+        }
+    };
+    Some(text.to_owned())
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +179,9 @@ impl CounterResolver {
             depth,
             child_depth,
         });
+        if ops.is_empty() && !is_list_item {
+            return;
+        }
         for op in ops {
             if matches!(op, CounterOp::Reset { .. }) {
                 self.apply_op(op, depth);
@@ -181,9 +195,10 @@ impl CounterResolver {
             }
         }
         if is_list_item && !increments_list_item {
-            let delta = match self.counter("list-item") {
-                Some(counter) if counter.reversed => -1,
-                _ => 1,
+            let delta = if self.counter("list-item").is_some_and(|c| c.reversed) {
+                -1
+            } else {
+                1
             };
             self.increment_counter("list-item", delta, depth);
         }
@@ -232,6 +247,9 @@ impl CounterResolver {
     /// own scope goes when an outer counter of the same name is still in scope, so following
     /// siblings continue that one.
     fn close_scopes(&mut self, depth: usize) {
+        if self.counters.is_empty() {
+            return;
+        }
         let mut index = 0;
         while index < self.counters.len() {
             let counter = &self.counters[index];
@@ -261,15 +279,6 @@ impl CounterResolver {
         self.counter(name).is_some_and(|counter| counter.is_own)
     }
 
-    /// Return the values of `name` from outermost to innermost scope.
-    pub fn values(&self, name: &str) -> Vec<i32> {
-        self.counters
-            .iter()
-            .filter(|counter| counter.name == name)
-            .map(|counter| counter.value)
-            .collect()
-    }
-
     /// Format all values of `name` with `format`, joined by `sep`. A counter that is not in
     /// scope formats as a single zero.
     pub fn format_counters(
@@ -278,18 +287,20 @@ impl CounterResolver {
         sep: &str,
         mut format: impl FnMut(i32) -> String,
     ) -> String {
-        let values = self.values(name);
-        if values.is_empty() {
-            return format(0);
-        }
         let mut out = String::new();
-        for (index, value) in values.into_iter().enumerate() {
-            if index > 0 {
+        let mut seen = false;
+        for counter in self.counters.iter().filter(|counter| counter.name == name) {
+            if seen {
                 out.push_str(sep);
             }
-            out.push_str(&format(value));
+            out.push_str(&format(counter.value));
+            seen = true;
         }
-        out
+        if seen {
+            out
+        } else {
+            format(0)
+        }
     }
 
     /// Remove all counters and frames while retaining allocations.
@@ -374,7 +385,8 @@ impl CounterResolver {
 pub fn format_counter_value(value: i32, style: CounterStyleKind) -> String {
     match style {
         CounterStyleKind::Decimal => value.to_string(),
-        CounterStyleKind::DecimalLeadingZero => decimal_leading_zero(value),
+        // The minus sign counts towards the two characters, so -7 needs no zero.
+        CounterStyleKind::DecimalLeadingZero => format!("{value:02}"),
         CounterStyleKind::LowerRoman => roman(value, false),
         CounterStyleKind::UpperRoman => roman(value, true),
         CounterStyleKind::LowerAlpha => alpha(value, b'a'),
@@ -494,7 +506,7 @@ fn additive(value: i32, max: i32, table: &[(i32, &str)]) -> Option<String> {
     Some(out)
 }
 
-fn greek_lower(value: i32) -> String {
+fn bijective(value: i32, base: u32, digit: impl Fn(u32) -> char) -> String {
     if value <= 0 {
         return value.to_string();
     }
@@ -502,17 +514,14 @@ fn greek_lower(value: i32) -> String {
     let mut digits = Vec::with_capacity(8);
     while remaining > 0 {
         remaining -= 1;
-        let index = (remaining % 24) as usize;
-        digits.push(GREEK_TABLE[index]);
-        remaining /= 24;
+        digits.push(digit(remaining % base));
+        remaining /= base;
     }
-    digits.reverse();
-    digits.into_iter().collect()
+    digits.into_iter().rev().collect()
 }
 
-// The minus sign counts towards the two characters, so -7 needs no zero.
-fn decimal_leading_zero(value: i32) -> String {
-    format!("{value:02}")
+fn greek_lower(value: i32) -> String {
+    bijective(value, 24, |index| GREEK_TABLE[index as usize])
 }
 
 const ROMAN_TABLE: [(i32, &str); 13] = [
@@ -554,22 +563,7 @@ fn roman(value: i32, uppercase: bool) -> String {
 }
 
 fn alpha(value: i32, base: u8) -> String {
-    if value <= 0 {
-        return value.to_string();
-    }
-    let mut remaining = value as u32;
-    let mut digits = Vec::with_capacity(8);
-    while remaining > 0 {
-        remaining -= 1;
-        digits.push(base + (remaining % 26) as u8);
-        remaining /= 26;
-    }
-    digits.reverse();
-    let mut out = String::with_capacity(digits.len());
-    for digit in digits {
-        out.push(char::from(digit));
-    }
-    out
+    bijective(value, 26, |index| char::from(base + index as u8))
 }
 
 #[cfg(test)]

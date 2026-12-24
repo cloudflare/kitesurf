@@ -27,10 +27,12 @@ struct Pair {
 impl KeptBoxes {
     pub(crate) fn between(old: &BoxTree, new: &BoxTree) -> Self {
         let mut kept = Self(vec![None; old.boxes.len()]);
-        let roots = old.root.zip(new.root);
-        let Some((old_root, new_root)) = roots.filter(|_| !affects_all_layouts(old, new)) else {
+        let Some((old_root, new_root)) = old.root.zip(new.root) else {
             return kept;
         };
+        if affects_all_layouts(old, new) {
+            return kept;
+        }
         let mut pairs = vec![Pair::new(old_root, new_root, 0)];
         let mut index = 0;
         while index < pairs.len() {
@@ -73,8 +75,9 @@ impl Pair {
 /// First lines tie a layout to boxes elsewhere on the page. Ruby anywhere on it changes how lines
 /// without ruby are laid out.
 fn affects_all_layouts(old: &BoxTree, new: &BoxTree) -> bool {
-    let has_first_lines = |tree: &BoxTree| !tree.first_line_boxes.is_empty();
-    old.has_ruby != new.has_ruby || has_first_lines(old) || has_first_lines(new)
+    old.has_ruby != new.has_ruby
+        || !old.first_line_boxes.is_empty()
+        || !new.first_line_boxes.is_empty()
 }
 
 /// Pair the children of a pair, or none if the two differ, because layout also reads the styles of
@@ -85,35 +88,30 @@ fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: us
         pairs[parent].is_intact = false;
         return;
     }
-    let mut before = old.children(pair.old);
-    let mut after = new.children(pair.new);
-    let (old_tail, new_tail);
+    let (mut before, mut after) = (old.children(pair.old), new.children(pair.new));
     loop {
         match (before.next(), after.next()) {
             (Some(a), Some(b)) if node_of(old, a) == node_of(new, b) => {
                 pairs.push(Pair::new(a, b, parent));
             }
-            (a, b) => {
-                (old_tail, new_tail) = (a, b);
-                break;
+            (old_tail, new_tail) => {
+                pairs[parent].is_intact = old_tail.is_none() && new_tail.is_none();
+                if pairs[parent].is_intact {
+                    return;
+                }
+                let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
+                    .into_iter()
+                    .chain(after)
+                    .filter_map(|id| Some((node_of(new, id)?, id)))
+                    .collect();
+                pairs.extend(old_tail.into_iter().chain(before).filter_map(|id| {
+                    let new_id = unpaired.remove(&node_of(old, id)?)?;
+                    Some(Pair::new(id, new_id, parent))
+                }));
+                return;
             }
         }
     }
-    let is_intact = old_tail.is_none() && new_tail.is_none();
-    pairs[parent].is_intact = is_intact;
-    if is_intact {
-        return;
-    }
-
-    let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
-        .into_iter()
-        .chain(after)
-        .filter_map(|id| Some((node_of(new, id)?, id)))
-        .collect();
-    pairs.extend(old_tail.into_iter().chain(before).filter_map(|id| {
-        let new_id = unpaired.remove(&node_of(old, id)?)?;
-        Some(Pair::new(id, new_id, parent))
-    }));
 }
 
 fn node_of(tree: &BoxTree, id: BoxId) -> Option<NodeId> {
@@ -130,10 +128,8 @@ fn looks_same(old: &BoxTree, old_id: BoxId, new: &BoxTree, new_id: BoxId) -> boo
         && old.style_hash(a.style_id) == new.style_hash(b.style_id)
         && old.meta_of(a) == new.meta_of(b)
         && old.text_slice(a) == new.text_slice(b)
-        && (old.pseudo_sources.is_empty() && new.pseudo_sources.is_empty()
-            || old.pseudo_sources.get(&old_id) == new.pseudo_sources.get(&new_id))
-        && (old.content_images.is_empty() && new.content_images.is_empty()
-            || old.content_image_url(old_id) == new.content_image_url(new_id))
+        && old.pseudo_sources.get(&old_id) == new.pseudo_sources.get(&new_id)
+        && old.content_image_url(old_id) == new.content_image_url(new_id)
         && old.split_block_node(old_id) == new.split_block_node(new_id)
 }
 

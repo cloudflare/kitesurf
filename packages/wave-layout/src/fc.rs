@@ -309,54 +309,63 @@ impl<'a> LayoutCtx<'a> {
         if matches!(node.kind, BoxKind::Text | BoxKind::Replaced) {
             return self.measure_intrinsic_uncached(box_id, space);
         }
-        let free_hash = self.room_free_hash(box_id, node.style_id, space) ^ FREE_SIZES;
-        if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, free_hash) {
+        self.measure_cached(box_id, space, false, Self::measure_intrinsic_limited)
+    }
+
+    /// Measure the content of a table cell. Every layout of the table does that again, but an edit
+    /// in the cell compares its new content with what the last one found.
+    pub(crate) fn measure_cell(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        self.measure_cached(id, space, true, table::measure_cell_content)
+    }
+
+    /// Look up an intrinsic answer, measure it on a miss, and note what it read. A cell keeps its
+    /// sizes apart from the box's own and never applies keyword limits.
+    fn measure_cached(
+        &mut self,
+        id: BoxId,
+        space: &ConstraintSpace,
+        cell: bool,
+        measure: fn(&mut Self, BoxId, &ConstraintSpace) -> IntrinsicSizes,
+    ) -> IntrinsicSizes {
+        let Some(style_id) = self.boxes.get(id).map(|node| node.style_id) else {
+            return IntrinsicSizes::default();
+        };
+        let free_salt = if cell { FREE_CELL_SIZES } else { FREE_SIZES };
+        let free_hash = self.room_free_hash(id, style_id, space) ^ free_salt;
+        if let Some(sizes) = self.cache.measures.get_intrinsic(id, free_hash) {
             return sizes;
         }
-        let hash = self.cache_hash(box_id, node.style_id, space);
-        if let Some(sizes) = self.cache.measures.get_intrinsic(box_id, hash) {
+        let full_salt = if cell { CELL_SIZES } else { 0 };
+        let hash = self.cache_hash(id, style_id, space) ^ full_salt;
+        if let Some(sizes) = self.cache.measures.get_intrinsic(id, hash) {
             // Only an answer that read the room is kept under this key.
             self.reads_room = true;
             return sizes;
         }
         #[cfg(test)]
         {
-            self.cache.measures.misses += 1;
+            if !cell {
+                self.cache.measures.misses += 1;
+            }
         }
         let saved = self.reads_room;
         self.reads_room = false;
-        let sizes = self.measure_intrinsic_uncached(box_id, space);
-        let sizes = self.limit_sizes(box_id, space, sizes);
+        let sizes = measure(self, id, space);
         let read = self.reads_room;
         self.reads_room = saved || read;
         let key = if read { hash } else { free_hash };
-        self.note_sizes(box_id, Question::Sizes(key), space, sizes);
+        let question = if cell {
+            Question::CellSizes(key)
+        } else {
+            Question::Sizes(key)
+        };
+        self.note_sizes(id, question, space, sizes);
         sizes
     }
 
-    /// Measure the content of a table cell. Every layout of the table does that again, but an edit
-    /// in the cell compares its new content with what the last one found.
-    pub(crate) fn measure_cell(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
-        let Some(node) = self.boxes.get(id) else {
-            return IntrinsicSizes::default();
-        };
-        let free_hash = self.room_free_hash(id, node.style_id, space) ^ FREE_CELL_SIZES;
-        if let Some(sizes) = self.cache.measures.get_intrinsic(id, free_hash) {
-            return sizes;
-        }
-        let hash = self.cache_hash(id, node.style_id, space) ^ CELL_SIZES;
-        if let Some(sizes) = self.cache.measures.get_intrinsic(id, hash) {
-            self.reads_room = true;
-            return sizes;
-        }
-        let saved = self.reads_room;
-        self.reads_room = false;
-        let sizes = table::measure_cell_content(self, id, space);
-        let read = self.reads_room;
-        self.reads_room = saved || read;
-        let key = if read { hash } else { free_hash };
-        self.note_sizes(id, Question::CellSizes(key), space, sizes);
-        sizes
+    fn measure_intrinsic_limited(&mut self, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
+        let sizes = self.measure_intrinsic_uncached(id, space);
+        self.limit_sizes(id, space, sizes)
     }
 
     fn note_sizes(
@@ -369,8 +378,9 @@ impl<'a> LayoutCtx<'a> {
         if let Question::Sizes(hash) | Question::CellSizes(hash) = question {
             self.cache.measures.insert_intrinsic(id, hash, sizes);
         }
-        let space = space.without_place();
-        self.cache.measures.note(id, question, space);
+        self.cache
+            .measures
+            .note(id, question, space.without_place());
     }
 
     /// Note what a text looked like in a layout that is not going to be on the page. What is around
@@ -381,13 +391,14 @@ impl<'a> LayoutCtx<'a> {
             return;
         };
         let box_id = fragment.box_id;
-        let layout = self.fragments.evicted_layout(id);
-        let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
-        let measures = &mut self.cache.measures;
-        match space {
-            Some(space) => measures.note(box_id, Question::Layout(Box::new(look)), space),
-            None => measures.lose_requests(box_id),
-        }
+        let Some(layout) = self.fragments.evicted_layout(id) else {
+            self.cache.measures.lose_requests(box_id);
+            return;
+        };
+        let space = ConstraintSpace::clone(&layout.space);
+        self.cache
+            .measures
+            .note(box_id, Question::Layout(Box::new(look)), space);
     }
 
     /// Measure `box_id` without consulting the cross-pass measurement cache.
@@ -400,37 +411,21 @@ impl<'a> LayoutCtx<'a> {
         let Some(node) = self.boxes.get(box_id) else {
             return IntrinsicSizes::default();
         };
-        match node.kind {
-            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock => {
-                if self.has_only_inline_children(box_id) {
-                    inline::measure_inline(self, box_id, space)
-                } else {
-                    block::measure_block(self, box_id, space)
-                }
-            }
-            BoxKind::Inline | BoxKind::Text => inline::measure_inline(self, box_id, space),
-            BoxKind::Ruby => {
-                self.reads_room = true;
-                ruby::measure_ruby(self, box_id, space)
-            }
-            BoxKind::Flex => {
-                self.reads_room = true;
-                flex::measure_flex(self, box_id, space)
-            }
-            BoxKind::Grid => {
-                self.reads_room = true;
-                grid::measure_grid(self, box_id, space)
-            }
-            BoxKind::Table | BoxKind::AnonymousTableWrapper => {
-                self.reads_room = true;
-                table::measure_table(self, box_id, space)
-            }
-            BoxKind::TableColumn | BoxKind::TableColumnGroup => IntrinsicSizes::default(),
-            BoxKind::Replaced => {
-                self.reads_room = true;
-                replaced_oof::measure_replaced(self, box_id, space)
-            }
-            BoxKind::TableCell
+        let kind = node.kind;
+        self.reads_room |= matches!(
+            kind,
+            BoxKind::Ruby
+                | BoxKind::Flex
+                | BoxKind::Grid
+                | BoxKind::Table
+                | BoxKind::AnonymousTableWrapper
+                | BoxKind::Replaced
+        );
+        match kind {
+            BoxKind::Block
+            | BoxKind::AnonymousBlock
+            | BoxKind::InlineBlock
+            | BoxKind::TableCell
             | BoxKind::TableCaption
             | BoxKind::TableRow
             | BoxKind::TableRowGroup
@@ -442,6 +437,15 @@ impl<'a> LayoutCtx<'a> {
                     block::measure_block(self, box_id, space)
                 }
             }
+            BoxKind::Inline | BoxKind::Text => inline::measure_inline(self, box_id, space),
+            BoxKind::Ruby => ruby::measure_ruby(self, box_id, space),
+            BoxKind::Flex => flex::measure_flex(self, box_id, space),
+            BoxKind::Grid => grid::measure_grid(self, box_id, space),
+            BoxKind::Table | BoxKind::AnonymousTableWrapper => {
+                table::measure_table(self, box_id, space)
+            }
+            BoxKind::TableColumn | BoxKind::TableColumnGroup => IntrinsicSizes::default(),
+            BoxKind::Replaced => replaced_oof::measure_replaced(self, box_id, space),
         }
     }
 
@@ -458,13 +462,11 @@ impl<'a> LayoutCtx<'a> {
         space: &ConstraintSpace,
         exclusions: &mut ExclusionSpace,
     ) -> FragmentId {
-        let Some(kind) = self.boxes.get(box_id).map(|b| b.kind) else {
+        let Some(node) = self.boxes.get(box_id) else {
             return self.alloc_empty_fragment(box_id);
         };
-        let (node_id, style_id) = self
-            .boxes
-            .get(box_id)
-            .map_or((None, StyleId::default()), |b| (b.node_id, b.style_id));
+        let (kind, node_id, style_id, parent) =
+            (node.kind, node.node_id, node.style_id, node.parent);
         let exclusions_before = exclusions.len();
         let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
         let cache_hash = self.cache_hash(box_id, style_id, space);
@@ -489,11 +491,11 @@ impl<'a> LayoutCtx<'a> {
         }
         #[cfg(test)]
         LAID_OUT.with(|count| count.set(count.get() + 1));
-        let is_cb = self.boxes.get(box_id).is_some_and(|b| {
-            let style = self.boxes.style_by_id(b.style_id);
+        let is_cb = {
+            let style = self.boxes.style_by_id(style_id);
             let is_split_block = self.boxes.split_block_node(box_id).is_some();
-            (style.is_abs_cb() && !is_split_block) || b.parent.is_none()
-        });
+            (style.is_abs_cb() && !is_split_block) || parent.is_none()
+        };
         let oof_mark = self.oof_candidates.len();
         let prev_invalidate = self.invalidate_descendant_cache;
         self.invalidate_descendant_cache = invalidate_descendants;
@@ -562,12 +564,11 @@ impl<'a> LayoutCtx<'a> {
             && clear_of_floats
             && !self.fragments.has_subgrid_baselines(frag_id)
         {
-            let unresolved_oof = u32::from(self.oof_candidates.len() > oof_mark);
             let mut flags = self.flags_of_layout(box_id, frag_id);
             if added_uncontained_floats {
                 flags |= SubtreeFlags::CONTAINS_UNCONTAINED_FLOAT;
             }
-            if unresolved_oof != 0 {
+            if self.oof_candidates.len() > oof_mark {
                 flags |= CACHE_FLAG_UNRESOLVED_OOF;
             }
             if block_solid {
@@ -608,12 +609,16 @@ impl<'a> LayoutCtx<'a> {
     /// Whether the box is a ruby column or a part of one. The line around a column narrows it and
     /// moves its parts after their layout, so an old fragment is not what a new layout starts from.
     fn is_moved_by_ruby(&self, box_id: BoxId) -> bool {
+        if !self.boxes.has_ruby() {
+            return false;
+        }
         let is_column = |id: BoxId| {
-            let node = self.boxes.get(id);
-            node.is_some_and(|node| node.kind == BoxKind::Ruby)
+            self.boxes
+                .get(id)
+                .is_some_and(|node| node.kind == BoxKind::Ruby)
         };
         let parent = self.boxes.get(box_id).and_then(|node| node.parent);
-        self.boxes.has_ruby() && (is_column(box_id) || parent.is_some_and(is_column))
+        is_column(box_id) || parent.is_some_and(is_column)
     }
 
     /// Whether nothing in the box needs layout. A box without a node of its own is as clean as
@@ -659,16 +664,15 @@ impl<'a> LayoutCtx<'a> {
             .get(box_id)
             .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)))
             || fieldset::is_fieldset(self, box_id);
-        if establishes {
-            let mut local_exclusions = ExclusionSpace::new();
-            let mut local_space = space.clone();
-            local_space.bfc_inline_offset = 0.0;
-            local_space.fragmentainer_offset = 0.0;
-            local_space.is_new_bfc = true;
-            inline::layout_inline(self, box_id, &local_space, &mut local_exclusions)
-        } else {
-            inline::layout_inline(self, box_id, space, exclusions)
+        if !establishes {
+            return inline::layout_inline(self, box_id, space, exclusions);
         }
+        let mut local_exclusions = ExclusionSpace::new();
+        let mut local_space = space.clone();
+        local_space.bfc_inline_offset = 0.0;
+        local_space.fragmentainer_offset = 0.0;
+        local_space.is_new_bfc = true;
+        inline::layout_inline(self, box_id, &local_space, &mut local_exclusions)
     }
 
     fn try_reuse_cached(
@@ -677,18 +681,16 @@ impl<'a> LayoutCtx<'a> {
         entry: LayoutCacheEntry,
         space: &ConstraintSpace,
     ) -> Option<FragmentId> {
-        let reuse = entry.prev_frag_id.is_some_and(|prev_id| {
-            let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
-                && space.keeps_inline_block(space.abs_block_y, entry.height)
-                && has_evicted_in_band(prev, prev_id, space);
-            is_as_laid_out(prev, prev_id, &entry)
-                && !evicted_in_band
-                && self.can_replay(prev, prev_id, entry.flags)
-        });
-        if !reuse {
+        let prev_id = entry.prev_frag_id?;
+        let evicted_in_band = entry.flags & CACHE_FLAG_EVICTED != 0
+            && space.keeps_inline_block(space.abs_block_y, entry.height)
+            && has_evicted_in_band(prev, prev_id, space);
+        if evicted_in_band
+            || !is_as_laid_out(prev, prev_id, &entry)
+            || !self.can_replay(prev, prev_id, entry.flags)
+        {
             return None;
         }
-        let prev_id = entry.prev_frag_id.expect("reuse requires prev fragment");
         let mark = self.fragments.mark();
         let (root, copied) = self.fragments.copy_subtree_from(prev, prev_id)?;
         if !self.replay(root, entry.flags, &copied) {
@@ -724,20 +726,17 @@ impl<'a> LayoutCtx<'a> {
                 self.fragments.set_transform(frag_id, None, [0.5, 0.5]);
             }
             if self.fragments.has_perspective() {
-                self.fragments.set_perspective_transform(frag_id, None, [0.5, 0.5]);
+                self.fragments
+                    .set_perspective_transform(frag_id, None, [0.5, 0.5]);
             }
         }
-        let mut is_root_element = false;
-        let mut is_body = false;
-        if let (Some(node_id), Some(doc)) = (node_id, self.doc) {
-            if let Some(el) = doc.element(node_id) {
-                let name: &str = &el.local_name;
-                is_root_element = name == "html";
-                is_body = name == "body";
-            }
-        }
+        let element_name = node_id
+            .zip(self.doc)
+            .and_then(|(node_id, doc)| doc.element(node_id))
+            .map(|el| &*el.local_name);
+        let is_body = element_name == Some("body");
         let fixed = style.position == PositionKind::Fixed;
-        let offset_root = fixed || is_root_element || is_body;
+        let offset_root = fixed || is_body || element_name == Some("html");
         let table_part = matches!(
             kind,
             BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow
@@ -768,23 +767,14 @@ impl<'a> LayoutCtx<'a> {
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let (payload, mut child) = (fragment.payload(), fragment.first_child);
-            match payload {
-                crate::fragment::FragmentPayload::EvictedInline { .. } => {
-                    flags |= CACHE_FLAG_EVICTED;
-                }
-                crate::fragment::FragmentPayload::LineRange { .. } => {
-                    flags |= CACHE_FLAG_SHAPED;
-                }
-                crate::fragment::FragmentPayload::Sticky(_) => {
-                    flags |= SubtreeFlags::CONTAINS_STICKY;
-                }
+            match fragment.payload() {
+                FragmentPayload::EvictedInline { .. } => flags |= CACHE_FLAG_EVICTED,
+                FragmentPayload::LineRange { .. } => flags |= CACHE_FLAG_SHAPED,
+                FragmentPayload::Sticky(_) => flags |= SubtreeFlags::CONTAINS_STICKY,
                 _ => {}
             }
-            while let Some(child_id) = child {
-                let next = self.fragments.get(child_id).and_then(|f| f.next_sibling);
+            for child_id in self.fragments.children(id) {
                 self.flag_scratch.push(child_id);
-                child = next;
             }
         }
         flags
@@ -818,28 +808,27 @@ impl<'a> LayoutCtx<'a> {
         if owned.is_empty() {
             return;
         }
-        let Some(cb_padding_rect) = self.fragments.get(cb_frag).map(|f| {
-            let border = f.border(self.fragments);
-            let padding_rect = f.padding_rect(self.fragments);
-            PhysicalRect {
-                x: border.left,
-                y: border.top,
-                width: padding_rect.width,
-                height: padding_rect.height,
-            }
-        }) else {
+        let Some(fragment) = self.fragments.get(cb_frag) else {
             return;
         };
-        let viewport = self.doc.map_or(
-            PhysicalSize {
+        let border = fragment.border(self.fragments);
+        let padding = fragment.padding_rect(self.fragments);
+        let cb_padding_rect = PhysicalRect {
+            x: border.left,
+            y: border.top,
+            width: padding.width,
+            height: padding.height,
+        };
+        let viewport = match self.doc {
+            Some(doc) => PhysicalSize {
+                width: doc.viewport().width,
+                height: doc.viewport().height,
+            },
+            None => PhysicalSize {
                 width: space.available.inline,
                 height: space.available.block,
             },
-            |d| PhysicalSize {
-                width: d.viewport().width,
-                height: d.viewport().height,
-            },
-        );
+        };
         replaced_oof::layout_oof_candidates(self, cb_frag, cb_padding_rect, viewport, owned);
     }
 
@@ -855,18 +844,16 @@ impl<'a> LayoutCtx<'a> {
         let Some(marker) = self.outside_marker(item) else {
             return;
         };
-        let (Some(item_style), Some(style), Some(item_fragment)) = (
-            boxes.style(item),
-            boxes.style(marker),
-            self.fragments.get(item_frag),
-        ) else {
+        let (Some(item_style), Some(style)) = (boxes.style(item), boxes.style(marker)) else {
+            return;
+        };
+        let Some(item_fragment) = self.fragments.get(item_frag) else {
             return;
         };
         let (mode, direction) = (item_style.writing_mode, item_style.direction);
-        let container = border_size(item_fragment);
+        let container = item_fragment.border_size();
         let content = content_origin(item_fragment, self.fragments, mode, direction);
         let line = self.first_marker_line(item_frag, mode, direction);
-
         let mut marker_space = ConstraintSpace::for_viewport(
             container.width,
             container.height,
@@ -880,10 +867,9 @@ impl<'a> LayoutCtx<'a> {
         let image = self.marker_image(marker);
         let own_baseline = match image {
             Some((above, _)) => Some(above),
-            None => {
-                let own_line = self.first_marker_line(frag, mode, direction);
-                own_line.map(|line| line.baseline)
-            }
+            None => self
+                .first_marker_line(frag, mode, direction)
+                .map(|line| line.baseline),
         };
         let lead = match (image, line) {
             (Some((above, _)), None) => self.marker_strut(marker).ascent - above,
@@ -893,7 +879,6 @@ impl<'a> LayoutCtx<'a> {
             let margin = fragment.margin(self.fragments);
             margin.to_logical(mode, direction).inline_end
         });
-
         let edge = line.map_or(content.inline, |line| content.inline.max(line.float_edge));
         let inline = match symbol_marker_box(style, &self.text.fonts) {
             Some((distance, width)) => edge - distance + (width - inline_size) * 0.5,
@@ -906,7 +891,7 @@ impl<'a> LayoutCtx<'a> {
             inline,
             block: content.block + lead,
         };
-        let size = border_size(fragment).to_logical(mode);
+        let size = fragment.border_size().to_logical(mode);
         let placed = LogicalRect { origin, size }.to_physical(container, mode, direction);
         fragment.border_rect.x = placed.x;
         fragment.border_rect.y = placed.y;
@@ -968,33 +953,35 @@ impl<'a> LayoutCtx<'a> {
             return MarkerStrut::default();
         };
         let (ascent, _, size) = inline::style_metrics(&self.text.fonts, style);
-        let is_vertical = style.writing_mode.is_vertical();
-        let ascent = if is_vertical { size * 0.5 } else { ascent };
-        if let Some((above, image)) = self.marker_image(marker) {
-            let below = (size - ascent).max(image - above);
-            let ascent = ascent.max(above);
-            return MarkerStrut {
-                ascent,
-                size: ascent + below,
-            };
+        let ascent = if style.writing_mode.is_vertical() {
+            size * 0.5
+        } else {
+            ascent
+        };
+        let Some((above, image)) = self.marker_image(marker) else {
+            return MarkerStrut { ascent, size };
+        };
+        let below = (size - ascent).max(image - above);
+        let ascent = ascent.max(above);
+        MarkerStrut {
+            ascent,
+            size: ascent + below,
         }
-        MarkerStrut { ascent, size }
     }
 
     /// Height of the line that `marker` makes when the item has no other: as high over the
     /// baseline as the taller of marker and item, and as far under it as the item.
     pub(crate) fn marker_line_size(&self, marker: BoxId) -> f32 {
         let strut = self.marker_strut(marker);
-        let parent = self.boxes.get(marker).and_then(|node| node.parent);
-        match parent.and_then(|item| self.boxes.style(item)) {
-            Some(item)
-                if !item.writing_mode.is_vertical() && self.marker_image(marker).is_none() =>
-            {
-                let (over, under, _) = inline::style_metrics(&self.text.fonts, item);
-                over.max(strut.ascent) + under
-            }
-            _ => strut.size,
+        let item = self.boxes.get(marker).and_then(|node| node.parent);
+        let Some(item) = item.and_then(|item| self.boxes.style(item)) else {
+            return strut.size;
+        };
+        if item.writing_mode.is_vertical() || self.marker_image(marker).is_some() {
+            return strut.size;
         }
+        let (over, under, _) = inline::style_metrics(&self.text.fonts, item);
+        over.max(strut.ascent) + under
     }
 
     /// Find the line an outside marker of `id` aligns with. Replaced blocks have no line, and
@@ -1006,7 +993,7 @@ impl<'a> LayoutCtx<'a> {
         direction: Direction,
     ) -> Option<MarkerLine> {
         let fragment = self.fragments.get(id)?;
-        let size = border_size(fragment);
+        let size = fragment.border_size();
         if let Some(line) = self.fragments.lines_for(fragment).first() {
             let start = line.rect.to_logical(size, mode, direction).origin.inline;
             let content = content_origin(fragment, self.fragments, mode, direction);
@@ -1080,11 +1067,8 @@ impl<'a> LayoutCtx<'a> {
 
     /// Allocate an empty leaf fragment when a stale or missing `BoxId` is passed.
     pub(crate) fn alloc_empty_fragment(&mut self, box_id: BoxId) -> FragmentId {
-        self.fragments.alloc_fragment(FragmentInit::new(
-            box_id,
-            None,
-            crate::geometry::PhysicalRect::default(),
-        ))
+        self.fragments
+            .alloc_fragment(FragmentInit::new(box_id, None, PhysicalRect::default()))
     }
 
     /// Resolve text string for a `BoxKind::Text` box from its override or `Document`.
@@ -1095,45 +1079,37 @@ impl<'a> LayoutCtx<'a> {
         if let Some(s) = self.boxes.synthetic_text_of(node) {
             return s;
         }
-        if let Some(doc) = self.doc {
-            if let Some(s) = self.boxes.text_of(node, doc) {
-                return s;
-            }
-        }
-        ""
+        self.doc
+            .and_then(|doc| self.boxes.text_of(node, doc))
+            .unwrap_or("")
     }
 
     /// Helper predicate checking whether `box_id` establishes an inline-only container.
     pub fn has_only_inline_children(&self, box_id: BoxId) -> bool {
-        if self
-            .boxes
+        let boxes = self.boxes;
+        if boxes
             .get(box_id)
             .is_some_and(crate::box_tree::BoxNode::is_inline_dom_direct)
         {
             return true;
         }
         let mut saw_any = false;
-        for child_id in self.boxes.children(box_id) {
-            let Some(child) = self.boxes.get(child_id) else {
-                continue;
+        let all_inline = boxes.children(box_id).all(|id| {
+            let Some(child) = boxes.get(id) else {
+                return true;
             };
-            let style = self.boxes.style_by_id(child.style_id);
+            let style = boxes.style_by_id(child.style_id);
             if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
-                continue;
+                return true;
             }
             // A float after inline content belongs to its line. One before it does not need one.
             if style.float != crate::style_extract::FloatSide::None {
-                if !saw_any {
-                    return false;
-                }
-                continue;
+                return saw_any;
             }
             saw_any = true;
-            if !is_inline_level_box(child.kind, style.display) {
-                return false;
-            }
-        }
-        saw_any
+            is_inline_level_box(child.kind, style.display)
+        });
+        all_inline && saw_any
     }
 
     /// Whether `box_id` is a direct flex or grid item.
@@ -1194,9 +1170,7 @@ impl<'a> LayoutCtx<'a> {
         establishes: impl Fn(&BoxStyle) -> bool,
     ) -> Option<BoxId> {
         while let Some(id) = current {
-            let Some(node) = self.boxes.get(id) else {
-                return None;
-            };
+            let node = self.boxes.get(id)?;
             if establishes(self.boxes.style_by_id(node.style_id)) {
                 return Some(id);
             }
@@ -1244,13 +1218,6 @@ struct MarkerStrut {
 thread_local! {
     pub(crate) static MARKER_STRUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static LAID_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-fn border_size(fragment: &Fragment) -> PhysicalSize {
-    PhysicalSize {
-        width: fragment.border_rect.width,
-        height: fragment.border_rect.height,
-    }
 }
 
 fn content_origin(
@@ -1317,15 +1284,15 @@ fn has_evicted_in_band(prev: &FragmentTree, root: FragmentId, space: &Constraint
         let Some(fragment) = prev.get(id) else {
             continue;
         };
-        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-        if is_evicted && space.keeps_inline_block(y, fragment.border_rect.height) {
+        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+            && space.keeps_inline_block(y, fragment.border_rect.height)
+        {
             return true;
         }
-        let children = prev.children(id).filter_map(|child| {
-            let top = prev.get(child)?.border_rect.y;
-            Some((child, y + top))
-        });
-        stack.extend(children);
+        stack.extend(
+            prev.children(id)
+                .filter_map(|child| Some((child, y + prev.get(child)?.border_rect.y))),
+        );
     }
     false
 }
@@ -1372,7 +1339,6 @@ impl ScrollEnd {
         margin: (f32, f32),
         shift: (f32, f32),
     ) -> PhysicalSize {
-        let (width, height) = (border.width, border.height);
         let (margin_x, margin_y) = margin;
         let mut size = border;
         if !clips {
@@ -1382,17 +1348,13 @@ impl ScrollEnd {
         // End padding follows the direct child's flow margin edge and only a
         // scroller extends it; a relative offset does not move that edge.
         let margin = |m: f32| if self.include_margins { m } else { m.min(0.0) };
-        let (pad_x, pad_y) = if self.include_margins {
-            (self.padding_x, self.padding_y)
-        } else {
-            (0.0, 0.0)
-        };
+        let pad = |p: f32| if self.include_margins { p } else { 0.0 };
         size.width = size
             .width
-            .max(width + margin(margin_x) + pad_x - shift.0);
+            .max(border.width + margin(margin_x) + pad(self.padding_x) - shift.0);
         size.height = size
             .height
-            .max(height + margin(margin_y) + pad_y - shift.1);
+            .max(border.height + margin(margin_y) + pad(self.padding_y) - shift.1);
         size
     }
 
@@ -1404,12 +1366,10 @@ impl ScrollEnd {
         margin_y: f32,
         shift: (f32, f32),
     ) -> PhysicalSize {
-        let rect = child.border_rect;
-        let scroll = child.scroll_overflow(tree);
         self.extent(
             child.clips_overflow(),
-            scroll,
-            PhysicalSize { width: rect.width, height: rect.height },
+            child.scroll_overflow(tree),
+            child.border_size(),
             (margin_x, margin_y),
             shift,
         )
