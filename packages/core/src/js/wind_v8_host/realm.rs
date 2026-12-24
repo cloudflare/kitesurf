@@ -88,6 +88,9 @@ pub(crate) fn build_realm(frame: Option<JsValue>) -> Result<RealmHandle, Runtime
         PREPARED.take().map_or_else(new_page_realm, Ok)
     };
     let mut realm = realm.map_err(|error| RuntimeError::from_js(&error, None, None))?;
+    // Kick interpreter tier-up here because top-level pages pop PREPARED from the
+    // build-time realm image without calling RealmSnapshot::build_with.
+    realm.vm.prime_interpreter();
     let backend = V8Host::new(frame.unwrap_or_else(|| js_sys::global().into()));
     let shared = backend.shared().clone();
     let mut host = WindBridgeHost::new(backend);
