@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // node packages/wind-bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
-//   [--against v8|baseline] [--save-baseline] [--json file] [--bazel flag]
+//   [--against v8|baseline] [--save-baseline] [--json file] [--analyze] [--bazel flag]
 // Builds and measures on Bazelflare; without names it runs a subset in workloads.bzl. --pages
 // loads real pages in the engine; v8 then means the same scripts in V8 instead of Wind.
 
@@ -12,6 +12,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { outputComparison } from "../../scripts/hotpath/compare.mjs";
+import { formatAnalysis } from "./analyze.mjs";
 import { average } from "./profile.mjs";
 
 const { values, positionals } = parseArgs({
@@ -24,6 +25,7 @@ const { values, positionals } = parseArgs({
     against: { type: "string", default: "v8" },
     "save-baseline": { type: "boolean" },
     json: { type: "string" },
+    analyze: { type: "boolean" },
     bazel: { type: "string", multiple: true, default: [] },
   },
 });
@@ -129,5 +131,13 @@ if (values.profile) {
     const change = before ? `${mib(before)} -> ` : "";
     console.log(`${cases[0].name.padEnd(30)} Wasm memory ${change}${mib(memory.candidate[0])} MiB`);
   }
+}
+if (values.analyze) {
+  const wasmPath = join(root, "bazel-bin/packages/wind-bench/pkg/wind_bench_bg.wasm");
+  const current = readFileSync(wasmPath);
+  const baselinePath = join(here, "baseline/wind_bench_bg.wasm");
+  const baseline = existsSync(baselinePath) ? readFileSync(baselinePath) : null;
+  const profileResults = values.profile ? results : null;
+  console.log(formatAnalysis({ current, baseline, profileResults }));
 }
 if (results.length < selected.length) process.exitCode = 1;
