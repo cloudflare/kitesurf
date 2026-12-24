@@ -7,10 +7,39 @@ Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and Attribute
 
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- matching.rs | 354 +++++++++++++++++++++++++++++++++-------------------
- parser.rs   | 304 ++++++++++++++++++++++++++------------------
- 2 files changed, 409 insertions(+), 249 deletions(-)
+ builder.rs  |  10 +-
+ matching.rs | 354 +++++++++++++++++++++++++++-----------------
+ parser.rs   | 411 ++++++++++++++++++++++++++++++++--------------------
+ 3 files changed, 478 insertions(+), 297 deletions(-)
 
+diff --git a/builder.rs b/builder.rs
+index bbcd0d2..ad532d6 100644
+--- a/builder.rs
++++ b/builder.rs
+@@ -46,11 +46,9 @@ use to_shmem_derive::ToShmem;
+ /// into a heap- allocated Selector and leaves the builder in a drained state.
+ #[derive(Debug)]
+ pub struct SelectorBuilder<Impl: SelectorImpl> {
+-    /// The entire sequence of components. We make this large because the result of parsing a
+-    /// selector is fed into a new Arc-ed allocation, so any spilled vec would be a wasted
+-    /// allocation. Also, Components are large enough that we don't have much cache locality
+-    /// benefit from reserving stack space for fewer of them.
+-    components: SmallVec<[Component<Impl>; 32]>,
++    /// The entire sequence of components. Inline capacity stays modest so parsing does not
++    /// reserve a large shadow-stack frame; longer selectors spill to the heap.
++    components: SmallVec<[Component<Impl>; 16]>,
+     last_compound_start: Option<usize>,
+ }
+
+@@ -89,7 +87,7 @@ impl<Impl: SelectorImpl> SelectorBuilder<Impl> {
+     }
+
+     /// Consumes the builder, producing a Selector.
+-    #[inline(always)]
++    #[inline(never)]
+     pub fn build(&mut self, parse_relative: ParseRelative) -> SelectorData<Impl> {
+         // Compute the specificity and flags.
+         let sf = specificity_and_flags(
 diff --git a/matching.rs b/matching.rs
 index ae15125..5277464 100644
 --- a/matching.rs
@@ -45,11 +74,11 @@ index ae15125..5277464 100644
 +        | Combinator::LaterSibling => unreachable!("hot combinator routed to the cold helper"),
      }
  }
- 
+
 @@ -983,20 +1002,6 @@ where
          rightmost = SubjectOrPseudoElement::No;
      }
- 
+
 -    // Stop matching :visited as soon as we find a link, or a combinator for
 -    // something that isn't an ancestor.
 -    let mut visited_handling = if is_sibling_combinator {
@@ -66,7 +95,7 @@ index ae15125..5277464 100644
 -
      let remaining = selector_iter.remaining_slice();
      let cs = context.classes_and_ids_case_sensitivity();
- 
+
 @@ -1022,12 +1027,6 @@ where
              [Component::ID(id)] => {
                  Some(match_single_leftmost(element, combinator, |el| el.has_id(id, cs)))
@@ -83,7 +112,7 @@ index ae15125..5277464 100644
 @@ -1045,17 +1044,52 @@ where
          }
      }
- 
+
 +    matches_complex_selector_after_compound_slow(
 +        selector_iter,
 +        element,
@@ -177,7 +206,7 @@ index ae15125..5277464 100644
 +        _ => unreachable!("match_attribute_ident called for a non-attribute component"),
      }
  }
- 
+
 @@ -1443,15 +1486,41 @@ fn matches_simple_leftmost_compound<E: Element>(
      cs: CaseSensitivity,
  ) -> bool {
@@ -196,7 +225,7 @@ index ae15125..5277464 100644
      }
      true
  }
- 
+
 +#[cold]
 +#[inline(never)]
 +fn match_child_without_parent<E: Element>(element: E) -> SelectorMatchingResult {
@@ -252,7 +281,7 @@ index ae15125..5277464 100644
          Combinator::Part | Combinator::SlotAssignment => unreachable!(),
      }
  }
- 
+
 +#[cold]
 +#[inline(never)]
 +fn matches_featureless_host_never<Impl: SelectorImpl>(
@@ -493,13 +522,85 @@ index ae15125..5277464 100644
 +        _ => unreachable!("matches_cold_simple_selector called for a hot component"),
 +    }
  }
- 
+
  #[inline(always)]
 diff --git a/parser.rs b/parser.rs
-index 369e114..380ed64 100644
+index 369e114..9a521a3 100644
 --- a/parser.rs
 +++ b/parser.rs
-@@ -3013,38 +3013,54 @@ type OptionalQName<'i, Impl> = Option<(QNamePrefix<Impl>, Option<CowRcStr<'i>>)>
+@@ -2793,30 +2793,7 @@ where
+     input.skip_whitespace();
+
+     if parse_relative != ParseRelative::No {
+-        let combinator = try_parse_combinator(input);
+-        match parse_relative {
+-            ParseRelative::ForHas => {
+-                builder.push_simple_selector(Component::RelativeSelectorAnchor);
+-                // Do we see a combinator? If so, push that. Otherwise, push a descendant
+-                // combinator.
+-                builder.push_combinator(combinator.unwrap_or(Combinator::Descendant));
+-            },
+-            ParseRelative::ForNesting | ParseRelative::ForScope => {
+-                if let Ok(combinator) = combinator {
+-                    let selector = match parse_relative {
+-                        ParseRelative::ForHas | ParseRelative::No => unreachable!(),
+-                        ParseRelative::ForNesting => Component::ParentSelector,
+-                        // See https://github.com/w3c/csswg-drafts/issues/10196
+-                        // Implicitly added `:scope` does not add specificity
+-                        // for non-relative selectors, so do the same.
+-                        ParseRelative::ForScope => Component::ImplicitScope,
+-                    };
+-                    builder.push_simple_selector(selector);
+-                    builder.push_combinator(combinator);
+-                }
+-            },
+-            ParseRelative::No => unreachable!(),
+-        }
++        push_relative_prefix(input, &mut builder, parse_relative);
+     }
+     loop {
+         // Parse a sequence of simple selectors.
+@@ -2854,6 +2831,39 @@ where
+     Ok(Selector(builder.build(parse_relative)))
+ }
+
++#[cold]
++#[inline(never)]
++fn push_relative_prefix<Impl: SelectorImpl>(
++    input: &mut CssParser,
++    builder: &mut SelectorBuilder<Impl>,
++    parse_relative: ParseRelative,
++) {
++    let combinator = try_parse_combinator(input);
++    match parse_relative {
++        ParseRelative::ForHas => {
++            builder.push_simple_selector(Component::RelativeSelectorAnchor);
++            // Do we see a combinator? If so, push that. Otherwise, push a descendant
++            // combinator.
++            builder.push_combinator(combinator.unwrap_or(Combinator::Descendant));
++        },
++        ParseRelative::ForNesting | ParseRelative::ForScope => {
++            if let Ok(combinator) = combinator {
++                let selector = match parse_relative {
++                    ParseRelative::ForHas | ParseRelative::No => unreachable!(),
++                    ParseRelative::ForNesting => Component::ParentSelector,
++                    // See https://github.com/w3c/csswg-drafts/issues/10196
++                    // Implicitly added `:scope` does not add specificity
++                    // for non-relative selectors, so do the same.
++                    ParseRelative::ForScope => Component::ImplicitScope,
++                };
++                builder.push_simple_selector(selector);
++                builder.push_combinator(combinator);
++            }
++        },
++        ParseRelative::No => unreachable!(),
++    }
++}
++
+ fn try_parse_combinator(input: &mut CssParser) -> Result<Combinator, ()> {
+     if input.is_at_end_fast() {
+         return Err(());
+@@ -3013,38 +3023,54 @@ type OptionalQName<'i, Impl> = Option<(QNamePrefix<Impl>, Option<CowRcStr<'i>>)>
  /// * `Err(())`: Invalid selector, abort
  /// * `Ok(None)`: Not a simple selector, could be something else. `input` was not consumed.
  /// * `Ok(Some((namespace, local_name)))`: `None` for the local name means a `*` universal selector
@@ -526,7 +627,7 @@ index 369e114..380ed64 100644
      };
 +    Ok(Some((namespace, local_name)))
 +}
- 
+
 -    let explicit_namespace =
 -        |input: &mut CssParser<'i>, namespace| match input.next_including_whitespace() {
 -            Ok(&Token::Delim('*')) if !in_attr_selector => Ok(Some((namespace, None))),
@@ -564,7 +665,7 @@ index 369e114..380ed64 100644
 +        Err(e) => Err(e.into()),
 +    }
 +}
- 
+
 +fn parse_qualified_name<'i, P, Impl>(
 +    parser: &P,
 +    input: &mut CssParser<'i>,
@@ -577,7 +678,7 @@ index 369e114..380ed64 100644
      if !in_attr_selector {
          if let Some(b) = input.peek_byte() {
              if matches!(
-@@ -3076,7 +3092,7 @@ where
+@@ -3076,7 +3102,7 @@ where
                      return if in_attr_selector {
                          Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
                      } else {
@@ -586,10 +687,10 @@ index 369e114..380ed64 100644
                      };
                  }
                  input.reset(&start);
-@@ -3084,6 +3100,20 @@ where
+@@ -3084,6 +3110,20 @@ where
          }
      }
- 
+
 +    parse_qualified_name_slow(parser, input, in_attr_selector)
 +}
 +
@@ -607,7 +708,7 @@ index 369e114..380ed64 100644
      let start = input.state();
      match input.next_including_whitespace() {
          Ok(Token::Ident(value)) => {
-@@ -3092,7 +3122,7 @@ where
+@@ -3092,7 +3132,7 @@ where
                  return if in_attr_selector {
                      Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
                  } else {
@@ -616,7 +717,7 @@ index 369e114..380ed64 100644
                  };
              }
              let after_ident = input.state();
-@@ -3103,30 +3133,36 @@ where
+@@ -3103,30 +3143,36 @@ where
                      let url = result.ok_or(ParseError::custom(
                          SelectorParseErrorKind::ExpectedNamespace,
                      ))?;
@@ -660,7 +761,7 @@ index 369e114..380ed64 100644
                  },
                  result => {
                      result?;
-@@ -3136,7 +3172,11 @@ where
+@@ -3136,7 +3182,11 @@ where
                  },
              }
          },
@@ -673,7 +774,72 @@ index 369e114..380ed64 100644
          Ok(_) => {
              input.reset(&start);
              Ok(None)
-@@ -3749,93 +3789,10 @@ where
+@@ -3418,6 +3468,7 @@ where
+ ///
+ /// `Err(())` means invalid selector.
+ /// `Ok(true)` is an empty selector
++#[inline(never)]
+ fn parse_compound_selector<'i, P, Impl>(
+     parser: &P,
+     state: &mut SelectorParsingState,
+@@ -3692,26 +3743,38 @@ where
+     P: Parser<'i, Impl = Impl>,
+     Impl: SelectorImpl,
+ {
+-    if !matches!(
+-        input.peek_byte(),
+-        Some(b'.' | b':' | b'[' | b'#' | b'&' | b'/')
+-    ) {
+-        return Ok(None);
+-    }
+-    if let Some(delim @ (b'.' | b'#')) = input.peek_byte() {
+-        if let Some(name) = input.try_parse_ascii_name(delim) {
+-            if state.intersects(SelectorParsingState::AFTER_PSEUDO) {
+-                return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++    match input.peek_byte() {
++        Some(delim @ (b'.' | b'#')) => {
++            if let Some(name) = input.try_parse_ascii_name(delim) {
++                if state.intersects(SelectorParsingState::AFTER_PSEUDO) {
++                    return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++                }
++                let value: CowRcStr<'i> = name.into();
++                let component = if delim == b'.' {
++                    Component::Class(value.as_ref().into())
++                } else {
++                    Component::ID(value.as_ref().into())
++                };
++                return Ok(Some(SimpleSelectorParseResult::SimpleSelector(component)));
+             }
+-            let value: CowRcStr<'i> = name.into();
+-            let component = if delim == b'.' {
+-                Component::Class(value.as_ref().into())
+-            } else {
+-                Component::ID(value.as_ref().into())
+-            };
+-            return Ok(Some(SimpleSelectorParseResult::SimpleSelector(component)));
+-        }
++        },
++        Some(b':' | b'[' | b'&' | b'/') => {},
++        _ => return Ok(None),
+     }
++    parse_one_simple_selector_token(parser, input, state)
++}
++
++#[cold]
++#[inline(never)]
++fn parse_one_simple_selector_token<'i, P, Impl>(
++    parser: &P,
++    input: &mut CssParser<'i>,
++    state: SelectorParsingState,
++) -> Result<Option<SimpleSelectorParseResult<Impl>>, ParseError<P::Error>>
++where
++    P: Parser<'i, Impl = Impl>,
++    Impl: SelectorImpl,
++{
+     let start = input.state();
+     let token = match input.next_including_whitespace() {
+         Ok(t) => t,
+@@ -3749,93 +3812,10 @@ where
              })
          },
          Token::SquareBracketBlock => {
@@ -769,10 +935,10 @@ index 369e114..380ed64 100644
          },
          _ => {
              input.reset(&start);
-@@ -3844,6 +3801,117 @@ where
+@@ -3844,6 +3824,117 @@ where
      }))
  }
- 
+
 +#[cold]
 +#[inline(never)]
 +fn parse_attribute_selector_block<'i, P, Impl>(
@@ -887,6 +1053,3 @@ index 369e114..380ed64 100644
  fn parse_simple_pseudo_class<'i, P, Impl>(
      parser: &P,
      name: &str,
--- 
-2.54.0 (Apple Git-157)
-

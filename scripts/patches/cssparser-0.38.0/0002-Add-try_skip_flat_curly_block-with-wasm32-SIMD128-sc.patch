@@ -1,14 +1,14 @@
-From 36d474577ec206b422033def468b644acd3f1e1e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Thu, 24 Dec 2026 07:26:36 +0000
-Subject: [PATCH 2/2] Add try_skip_flat_curly_block with wasm32 SIMD128
- scanning for lazy CSS parsing
+Subject: [PATCH] Add try_skip_flat_curly_block with wasm32 SIMD128 scanning
+ for lazy CSS parsing
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  src/parser.rs    |  11 ++
- src/tokenizer.rs | 363 +++++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 374 insertions(+)
+ src/tokenizer.rs | 497 +++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 508 insertions(+)
 
 diff --git a/src/parser.rs b/src/parser.rs
 index ce45379..167cd7f 100644
@@ -17,7 +17,7 @@ index ce45379..167cd7f 100644
 @@ -431,6 +431,17 @@ impl<'i> Parser<'i> {
          result
      }
- 
+
 +    /// Skips a flat `{ ... }` block body containing no nested `{`, `@`, escapes, or unbalanced
 +    /// delimiters, returning its inner slice and leaving the parser positioned before `}`.
 +    /// Returns `None` without modifying parser state if the block needs full tokenization.
@@ -29,17 +29,39 @@ index ce45379..167cd7f 100644
 +        let slice = self.tokenizer.try_skip_flat_curly_block()?;
 +        Some(slice)
 +    }
- 
+
      /// Returns the next byte before any `stop_before` delimiter if no block skip is pending.
      #[inline]
 diff --git a/src/tokenizer.rs b/src/tokenizer.rs
-index 1bcf034..0c19a8f 100644
+index 1bcf034..8651b6b 100644
 --- a/src/tokenizer.rs
 +++ b/src/tokenizer.rs
-@@ -670,6 +670,369 @@ impl<'a> Tokenizer<'a> {
+@@ -607,6 +607,21 @@ impl<'a> Tokenizer<'a> {
+             }
+         }
+         while !self.is_eof() {
++            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            {
++                let bytes = self.input.as_bytes();
++                while bytes.len() - self.position >= 16 {
++                    let mask = space_tab_run_mask(bytes, self.position);
++                    if mask != 0xFFFF {
++                        self.position += (!mask & 0xFFFF).trailing_zeros() as usize;
++                        break;
++                    }
++                    self.position += 16;
++                }
++                if self.is_eof() {
++                    return;
++                }
++            }
+             match_byte! { self.next_byte_unchecked(),
+                 b' ' | b'\t' => {
+                     self.advance(1)
+@@ -670,6 +685,369 @@ impl<'a> Tokenizer<'a> {
          }
      }
- 
+
 +    pub(crate) fn try_skip_flat_curly_block(&mut self) -> Option<&'a str> {
 +        if self.arbitrary_substitution_functions != SeenStatus::DontCare {
 +            return None;
@@ -404,8 +426,152 @@ index 1bcf034..0c19a8f 100644
 +    }
 +    false
  }
- 
- /// A position from the start of the input, counted in UTF-8 bytes.
--- 
-2.54.0 (Apple Git-157)
 
+ /// A position from the start of the input, counted in UTF-8 bytes.
+@@ -931,6 +1309,25 @@ fn consume_quoted_string<'a>(
+         if tokenizer.is_eof() {
+             return Ok(tokenizer.slice_from(start_pos).into());
+         }
++        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        {
++            let quote = if single_quote { b'\'' } else { b'"' };
++            let bytes = tokenizer.input.as_bytes();
++            let len = bytes.len();
++            let mut pos = tokenizer.position;
++            while len - pos >= 16 {
++                let mask = quoted_string_special_mask(bytes, pos, quote);
++                if mask != 0 {
++                    pos += mask.trailing_zeros() as usize;
++                    break;
++                }
++                pos += 16;
++            }
++            tokenizer.position = pos;
++            if tokenizer.is_eof() {
++                return Ok(tokenizer.slice_from(start_pos).into());
++            }
++        }
+         match_byte! { tokenizer.next_byte_unchecked(),
+             b'"' => {
+                 if !single_quote {
+@@ -1103,6 +1500,53 @@ static IS_ASCII_IDENT_BYTE: [bool; 256] = {
+     table
+ };
+
++// Mask of the 16 bytes at `pos` that are string special bytes for `quote`.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn quoted_string_special_mask(bytes: &[u8], pos: usize, quote: u8) -> u32 {
++    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_lt, u8x16_splat, v128_or};
++    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++        return 0;
++    };
++    let v = load_v128(arr);
++    let special = v128_or(
++        v128_or(
++            v128_or(
++                i8x16_eq(v, u8x16_splat(quote)),
++                i8x16_eq(v, u8x16_splat(b'\\')),
++            ),
++            v128_or(
++                i8x16_eq(v, u8x16_splat(b'\n')),
++                i8x16_eq(v, u8x16_splat(b'\r')),
++            ),
++        ),
++        v128_or(
++            v128_or(
++                i8x16_eq(v, u8x16_splat(b'\x0C')),
++                i8x16_eq(v, u8x16_splat(0)),
++            ),
++            i8x16_lt(v, u8x16_splat(0)),
++        ),
++    );
++    (i8x16_bitmask(special) & 0xFFFF) as u32
++}
++
++// Mask of the 16 bytes at `pos` that are spaces or tabs.
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[inline]
++fn space_tab_run_mask(bytes: &[u8], pos: usize) -> u32 {
++    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, u8x16_splat, v128_or};
++    let Ok(arr) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
++        return 0;
++    };
++    let v = load_v128(arr);
++    let ws = v128_or(
++        i8x16_eq(v, u8x16_splat(b' ')),
++        i8x16_eq(v, u8x16_splat(b'\t')),
++    );
++    (i8x16_bitmask(ws) & 0xFFFF) as u32
++}
++
+ // Mask of the 16 bytes at `pos` that are ASCII identifier bytes: `a-z A-Z 0-9 _ -`.
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ #[inline]
+@@ -1252,6 +1696,10 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+         tokenizer.advance(1);
+     }
+
++    if let Some((value, int_value)) = consume_plain_integer(tokenizer, sign) {
++        return finish_numeric(tokenizer, value, Some(int_value), has_sign);
++    }
++
+     let mut integral_part: f64 = 0.;
+     while let Some(digit) = byte_to_decimal_digit(tokenizer.next_byte_unchecked()) {
+         integral_part = integral_part * 10. + digit as f64;
+@@ -1323,6 +1771,55 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+         None
+     };
+
++    finish_numeric(tokenizer, value, int_value, has_sign)
++}
++
++// Fast path for a plain 1..=9 digit integer with no fraction or exponent.
++#[inline]
++fn consume_plain_integer(tokenizer: &mut Tokenizer, sign: f64) -> Option<(f64, i32)> {
++    let bytes = tokenizer.input.as_bytes();
++    let mut pos = tokenizer.position;
++    let mut value: u32 = 0;
++    let mut digits = 0usize;
++    while let Some(&b) = bytes.get(pos) {
++        if !b.is_ascii_digit() {
++            break;
++        }
++        digits += 1;
++        if digits > 9 {
++            return None;
++        }
++        value = value * 10 + (b - b'0') as u32;
++        pos += 1;
++    }
++    if digits == 0 {
++        return None;
++    }
++    match bytes.get(pos).copied() {
++        Some(b'.') if bytes.get(pos + 1).is_some_and(|b| b.is_ascii_digit()) => return None,
++        Some(b'e' | b'E') => {
++            let after = bytes.get(pos + 1).copied();
++            let exponent = after.is_some_and(|b| b.is_ascii_digit())
++                || (matches!(after, Some(b'+' | b'-'))
++                    && bytes.get(pos + 2).is_some_and(|b| b.is_ascii_digit()));
++            if exponent {
++                return None;
++            }
++        },
++        _ => {},
++    }
++    let value = sign * value as f64;
++    tokenizer.position = pos;
++    Some((value, value as i32))
++}
++
++#[inline]
++fn finish_numeric<'a>(
++    tokenizer: &mut Tokenizer<'a>,
++    value: f64,
++    int_value: Option<i32>,
++    has_sign: bool,
++) -> Token<'a> {
+     if !tokenizer.is_eof() && tokenizer.next_byte_unchecked() == b'%' {
+         tokenizer.advance(1);
+         return Percentage {
