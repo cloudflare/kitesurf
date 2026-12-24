@@ -13,7 +13,7 @@ use super::record::{BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD};
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::{
     chain_ids, check_block, check_island, check_positioned, collect_children, ending,
-    positioned_checks, ChangedParagraph, Patches,
+    positioned_checks, write_patches, ChangedParagraph, Patches,
 };
 use super::walk::Records;
 use crate::geometry::Direction;
@@ -34,6 +34,8 @@ struct ChainInfo {
 enum Change<'a> {
     Paragraph(&'a ChangedParagraph),
     Block(&'a BlockRecord),
+    /// A new last child at the block record range start..end.
+    List(u32, u32),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,6 +79,46 @@ pub(super) fn propagate_block<'d>(
     changed: &BlockRecord,
 ) -> Result<Patches, &'static str> {
     propagate_change(records, doc, styles, root, Change::Block(changed))
+}
+
+/// Replay one block's children in place after appending a last child at `added`.
+pub(super) fn replay_children<'d>(
+    records: &mut Records,
+    doc: &'d Document,
+    styles: &mut Styles<'d>,
+    style: u32,
+    used: Used,
+    bfc: bool,
+    added: (u32, u32),
+) -> Result<BlockRecord, &'static str> {
+    let block = *records.blocks.get(0).ok_or("records")?;
+    let entry = styles.get(style);
+    let infos = [ChainInfo {
+        id: 0,
+        node: block.node,
+        used,
+        dir: entry.style.direction,
+        align: entry.style.rare.as_ref().and_then(|rare| rare.block_align),
+        bfc,
+        hides: entry.style.hides_baselines(),
+        style_flags: entry.flags,
+    }];
+    let paragraphs: Vec<u32> = (0..records.paragraphs.len())
+        .filter(|&at| records.paragraphs.get(at).is_some_and(|p| p.block == 0))
+        .collect();
+    let (mut patches, list) = (Patches::default(), Change::List(added.0, added.1));
+    let result = replay(
+        records,
+        doc,
+        styles,
+        &infos,
+        0,
+        list,
+        &paragraphs,
+        &mut patches,
+    )?;
+    write_patches(records, patches);
+    Ok(result)
 }
 
 fn propagate_change<'d>(
@@ -184,7 +226,7 @@ fn chain_infos<'d>(
         if position + 1 == chain.len() && styles.get(style_id).role == Role::Island {
             check_island(styles, &block, style_id, &used)?;
         } else {
-            check_block(styles, &block, style_id, &used)?;
+            check_block(styles, &block, style_id, &used, true)?;
         }
         infos.push(ChainInfo {
             id,
@@ -410,6 +452,46 @@ impl Replay<'_, '_> {
 
     fn block_item(&mut self, index: u32) -> Result<(), &'static str> {
         let old_rec = *self.records.blocks.get(index).ok_or("records")?;
+        if let Change::List(start, end) = self.change {
+            if index >= start && index < end {
+                let el = self.doc.element(old_rec.node).ok_or("block")?;
+                let style_id = self.styles.of(el).ok_or("style")?;
+                let style = &self.styles.get(style_id).style;
+                let width = self.info.used.width.max(0.0);
+                let shift = resolve_in(
+                    style,
+                    width,
+                    self.info.used.pct_height,
+                    self.info.dir,
+                    self.info.align,
+                )
+                .shift
+                .1;
+                let new_placed = self.place(self.new, old_rec.margin_top);
+                let new_y = self.info.used.edge_top + new_placed + shift;
+                self.changed_hit = true;
+                self.patches.blocks.push((
+                    index,
+                    BlockRecord {
+                        y: new_y,
+                        ..old_rec
+                    },
+                ));
+                self.new.cursor = new_placed + old_rec.height.max(0.0);
+                self.new.pending = Strut::of(old_rec.margin_bottom);
+                self.new.top_open = false;
+                self.new_reach = (
+                    self.new_reach.0.min(new_y + old_rec.reach_top),
+                    self.new_reach.1.max(new_y + old_rec.reach_bottom),
+                );
+                return self.note_block_baseline(
+                    index,
+                    new_y,
+                    old_rec.first_baseline,
+                    old_rec.last_baseline,
+                );
+            }
+        }
         let child = self
             .infos
             .get(self.pos + 1)
@@ -523,8 +605,9 @@ impl Replay<'_, '_> {
         if base.to_bits() == old_rec.y.to_bits() {
             return Ok(0.0);
         }
-        let shift = if index == self.infos[self.pos + 1].id {
-            self.infos[self.pos + 1].used.shift.1
+        let next = self.infos.get(self.pos + 1);
+        let shift = if next.is_some_and(|info| info.id == index) {
+            next.map_or(0.0, |info| info.used.shift.1)
         } else {
             let el = self.doc.element(old_rec.node).ok_or("block")?;
             let style_id = self.styles.of(el).ok_or("style")?;
@@ -545,8 +628,8 @@ impl Replay<'_, '_> {
     }
 
     fn block_hidden(&mut self, index: u32) -> Result<bool, &'static str> {
-        if index == self.infos[self.pos + 1].id {
-            return Ok(self.infos[self.pos + 1].hides);
+        if let Some(info) = self.infos.get(self.pos + 1).filter(|info| info.id == index) {
+            return Ok(info.hides);
         }
         let block = self.records.blocks.get(index).ok_or("records")?;
         let el = self.doc.element(block.node).ok_or("block")?;

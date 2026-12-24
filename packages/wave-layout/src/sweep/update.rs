@@ -118,12 +118,13 @@ pub(super) fn check_block(
     block: &BlockRecord,
     style_id: u32,
     used: &Used,
+    allow_floats: bool,
 ) -> Result<(), &'static str> {
     let entry = styles.get(style_id);
     if block.flags & KNOWN != 0 {
         return Err("flags");
     }
-    if block.flags & RECORD_FLOATS_IN != 0 {
+    if !allow_floats && block.flags & RECORD_FLOATS_IN != 0 {
         return Err("floats");
     }
     if entry.role != Role::Block {
@@ -592,11 +593,7 @@ fn paragraph_is_all(records: &Records, root: u32) -> Result<bool, &'static str> 
         .iter()
         .filter(|paragraph| paragraph.block == root)
         .count();
-    if count == 1 {
-        Ok(true)
-    } else {
-        Err("lines")
-    }
+    if count == 1 { Ok(true) } else { Err("lines") }
 }
 
 fn check_marks(records: &Records, marks: &Marks) -> Result<(), &'static str> {
