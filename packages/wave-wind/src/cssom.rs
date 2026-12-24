@@ -383,6 +383,25 @@ fn resolved_promise(
     vm.call_value(resolve, ctor, &[value], host)
 }
 
+fn rejected_promise(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    reason: Value,
+) -> Result<Value, JsError> {
+    let Some(global) = global_object_value(vm) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let ctor = get_prop_named(vm, host, global, "Promise")?;
+    if !wind::vm::is_callable(vm, ctor) {
+        return Ok(Value::UNDEFINED);
+    }
+    let reject = get_prop_named(vm, host, ctor, "reject")?;
+    if !wind::vm::is_callable(vm, reject) {
+        return Ok(Value::UNDEFINED);
+    }
+    vm.call_value(reject, ctor, &[reason], host)
+}
+
 fn array_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -428,12 +447,12 @@ fn dom_exception_code(name: &str) -> i32 {
     }
 }
 
-fn throw_dom_exception(
+fn make_dom_exception(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     name: &str,
     message: &str,
-) -> JsError {
+) -> Value {
     let proto = global_ctor_proto(vm, host, "DOMException")
         .or(vm.intrinsics.error_proto)
         .or(vm.intrinsics.object_proto);
@@ -458,6 +477,16 @@ fn throw_dom_exception(
         true,
     );
     vm.exit_roots(base);
+    value
+}
+
+fn throw_dom_exception(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    message: &str,
+) -> JsError {
+    let value = make_dom_exception(vm, host, name, message);
     let error = JsError::new(ErrorKind::Error, name);
     vm.record_thrown_value(error.clone(), value);
     error
@@ -955,6 +984,17 @@ fn sync_rule_list(
                 in_keyframes,
             ),
         };
+        if !parent_rule.is_object()
+            && let Some(rule_id) = value.as_object()
+        {
+            install_hidden(
+                vm,
+                host,
+                rule_id,
+                "__ks_sheet_index",
+                Value::from_i32(index as i32),
+            );
+        }
         let key = intern_js_str(vm, &index.to_string());
         let desc = PropDesc::data(value, false, true, true);
         let _ = wind::vm::define_own_property(vm, host, Value::from_object(list_obj), key, &desc)?;
@@ -1036,26 +1076,225 @@ fn js_array_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> u
     }
 }
 
-fn adopted_sheet_entries(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Vec<(String, bool)> {
-    let Some(global) = vm.global_object else {
+fn sheet_meta_constructed_key(h: HostHandle) -> String {
+    format!("sheet_constructed_{}", h.raw())
+}
+
+fn sheet_meta_base_url_key(h: HostHandle) -> String {
+    format!("sheet_base_url_{}", h.raw())
+}
+
+fn sheet_meta_media_key(h: HostHandle) -> String {
+    format!("sheet_media_{}", h.raw())
+}
+
+fn sheet_meta_doc_key(h: HostHandle) -> String {
+    format!("sheet_doc_{}", h.raw())
+}
+
+fn sheet_meta_media_list_key(h: HostHandle) -> String {
+    format!("sheet_media_list_{}", h.raw())
+}
+
+fn node_sheet_key(node: NodeId) -> String {
+    format!("node_sheet_{}", node.raw())
+}
+
+fn link_explicit_enabled_key(node: NodeId) -> String {
+    format!("link_explicit_enabled_{}", node.raw())
+}
+
+fn sheet_is_constructed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, h: HostHandle) -> bool {
+    registry_get(vm, host, &sheet_meta_constructed_key(h)).is_some_and(is_truthy)
+}
+
+fn sheet_mark_constructed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, h: HostHandle) {
+    registry_set(vm, host, &sheet_meta_constructed_key(h), Value::TRUE);
+}
+
+fn registry_str(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: &str) -> Option<String> {
+    let value = registry_get(vm, host, key)?;
+    Some(with_js_str(vm, value, |text| text.to_owned()))
+}
+
+fn sheet_base_url(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, h: HostHandle) -> Option<String> {
+    registry_str(vm, host, &sheet_meta_base_url_key(h))
+}
+
+fn sheet_media_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, h: HostHandle) -> String {
+    registry_str(vm, host, &sheet_meta_media_key(h)).unwrap_or_default()
+}
+
+fn sheet_constructor_doc(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    h: HostHandle,
+) -> Option<NodeId> {
+    let value = registry_get(vm, host, &sheet_meta_doc_key(h))?;
+    let raw = value.as_i32()?;
+    (raw >= 0).then(|| NodeId::from_raw(raw as u32)).flatten()
+}
+
+fn js_array_push(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    item: Value,
+) -> Result<(), JsError> {
+    if array.as_object().is_none() {
+        return Ok(());
+    }
+    let push = get_prop_named(vm, host, array, "push")?;
+    if wind::vm::is_callable(vm, push) {
+        let _ = vm.call_value(push, array, &[item], host)?;
+    }
+    Ok(())
+}
+
+fn replace_js_array_contents(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    items: &[Value],
+) -> Result<(), JsError> {
+    let len_atom = vm.intern("length");
+    let _ = wind::vm::set_property(vm, host, array, len_atom, Value::from_i32(0), false)?;
+    for (index, item) in items.iter().enumerate() {
+        let atom = vm.intern(&index.to_string());
+        let _ = wind::vm::set_property(vm, host, array, atom, *item, false)?;
+    }
+    let _ = wind::vm::set_property(
+        vm,
+        host,
+        array,
+        len_atom,
+        Value::from_i32(items.len() as i32),
+        false,
+    )?;
+    Ok(())
+}
+
+fn read_js_array_values(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Vec<Value> {
+    let len = js_array_length(vm, host, value);
+    let mut out = Vec::with_capacity(len);
+    for index in 0..len {
+        if let Ok(item) = get_prop_named(vm, host, value, &index.to_string()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn read_raw_nodes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Vec<NodeId> {
+    read_js_array_values(vm, host, value)
+        .into_iter()
+        .filter_map(|item| item.as_i32())
+        .filter(|raw| *raw >= 0)
+        .filter_map(|raw| NodeId::from_raw(raw as u32))
+        .collect()
+}
+
+fn scope_is_shadow(vm: &Vm, node: NodeId) -> bool {
+    with_state(|s| s.page.node_type(node) == 11)
+}
+
+fn scope_key_for_node(vm: &Vm, node: NodeId) -> String {
+    if scope_is_shadow(vm, node) {
+        format!("shadow_{}", node.raw())
+    } else {
+        format!("doc_{}", node.raw())
+    }
+}
+
+fn register_adopted_scope(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let key = format!("adopted_scope_node_{}", node.raw());
+    if registry_get(vm, host, &key).is_some() {
+        return;
+    }
+    registry_set(vm, host, &key, Value::TRUE);
+    let scopes = match registry_get(vm, host, "adopted_scopes") {
+        Some(value) if value.is_object() => value,
+        _ => {
+            let array = make_js_array(vm, host, &[], None);
+            registry_set(vm, host, "adopted_scopes", array);
+            array
+        }
+    };
+    let _ = js_array_push(vm, host, scopes, Value::from_i32(node.raw() as i32));
+}
+
+fn adopted_scope_nodes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Vec<NodeId> {
+    let Some(scopes) = registry_get(vm, host, "adopted_scopes") else {
         return Vec::new();
     };
-    let Ok(doc) = get_prop_named(vm, host, Value::from_object(global), "document") else {
-        return Vec::new();
-    };
-    if !doc.is_object() {
+    if !scopes.is_object() {
         return Vec::new();
     }
-    let sheets = match get_prop_named(vm, host, doc, "__ks_adopted_sheets") {
-        Ok(value) if value.is_object() => value,
-        _ => return Vec::new(),
-    };
-    let len = js_array_length(vm, host, sheets);
-    let mut entries = Vec::new();
-    for index in 0..len {
-        let Ok(item) = get_prop_named(vm, host, sheets, &index.to_string()) else {
-            continue;
+    read_raw_nodes(vm, host, scopes)
+}
+
+fn adopted_array_for_scope(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, scope_key: &str) -> Value {
+    let key = format!("adopted_array_{scope_key}");
+    if let Some(value) = registry_get(vm, host, &key)
+        && value.is_object()
+    {
+        return value;
+    }
+    let array = make_js_array(vm, host, &[], None);
+    registry_set(vm, host, &key, array);
+    array
+}
+
+fn rewrite_css_urls(css: &str, base: &Url) -> String {
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("url(") {
+        let pos = search + rel;
+        let open_end = pos + 4;
+        let Some(close_rel) = css[open_end..].find(')') else {
+            break;
         };
+        let close = open_end + close_rel;
+        let inner = css[open_end..close].trim();
+        let unquoted = inner
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(inner)
+            .trim();
+        let replacement =
+            if unquoted.is_empty() || unquoted.starts_with('#') || Url::parse(unquoted).is_ok() {
+                css[pos..=close].to_owned()
+            } else if let Ok(joined) = base.join(unquoted) {
+                format!("url(\"{}\")", joined.as_str())
+            } else {
+                css[pos..=close].to_owned()
+            };
+        out.push_str(&css[last..pos]);
+        out.push_str(&replacement);
+        last = close + 1;
+        search = last;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn adopted_sheet_entries_for_scope(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    scope_key: &str,
+) -> Vec<(String, bool)> {
+    let Some(sheets) = registry_get(vm, host, &format!("adopted_array_{scope_key}")) else {
+        return Vec::new();
+    };
+    if !sheets.is_object() {
+        return Vec::new();
+    }
+    let items = read_js_array_values(vm, host, sheets);
+    let mut entries = Vec::new();
+    for item in items {
         let Some(h) = host_handle_of(vm, item) else {
             continue;
         };
@@ -1065,13 +1304,21 @@ fn adopted_sheet_entries(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Vec<(Stri
             }
             _ => (Vec::new(), false),
         });
-        entries.push((rules.join("\n"), disabled));
+        let mut css = rules.join("\n");
+        if let Some(base_str) = sheet_base_url(vm, host, h)
+            && let Ok(base) = Url::parse(&base_str)
+        {
+            css = rewrite_css_urls(&css, &base);
+        }
+        entries.push((css, disabled));
     }
     entries
 }
 
-fn sync_adopted_style_sheets(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let entries = adopted_sheet_entries(vm, host);
+fn sync_adopted_scope(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, scope_node: NodeId) {
+    let scope_key = scope_key_for_node(vm, scope_node);
+    let is_shadow = scope_is_shadow(vm, scope_node);
+    let entries = adopted_sheet_entries_for_scope(vm, host, &scope_key);
     let mut sig = String::new();
     for (css, disabled) in &entries {
         sig.push(if *disabled { 'D' } else { 'E' });
@@ -1080,42 +1327,103 @@ fn sync_adopted_style_sheets(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         sig.push_str(css);
         sig.push('\n');
     }
-    let current = registry_get(vm, host, "__ks_adopted_sig")
-        .map(|value| with_js_str(vm, value, |text| text.to_owned()))
+    let nodes_key = format!("adopted_nodes_{scope_key}");
+    let sig_key = format!("adopted_sig_{scope_key}");
+    let current = registry_str(vm, host, &sig_key).unwrap_or_default();
+    let old_nodes = registry_get(vm, host, &nodes_key)
+        .map(|value| read_raw_nodes(vm, host, value))
         .unwrap_or_default();
-    if current == sig {
-        return;
-    }
-    if let Some(old) = registry_get(vm, host, "__ks_adopted_nodes") {
-        let old_len = js_array_length(vm, host, old);
-        for index in 0..old_len {
-            if let Ok(node_value) = get_prop_named(vm, host, old, &index.to_string())
-                && let Some(node) = WaveWindState::unwrap_node(vm, node_value)
-            {
-                with_state_mut(|s| {
-                    s.page.doc.remove_stylesheet_for_node(node);
-                });
+    let mut valid = current == sig;
+    if valid {
+        for old in &old_nodes {
+            let still_present = if is_shadow {
+                with_state(|s| s.page.parent_node(*old) == Some(scope_node))
+            } else {
+                with_state_mut(|s| s.page.doc.stylesheet_disabled(*old).is_some())
+            };
+            if !still_present {
+                valid = false;
+                break;
             }
         }
     }
-    let mut nodes = Vec::with_capacity(entries.len());
-    for (css, disabled) in &entries {
-        let node = with_state_mut(|s| s.page.create_element(LocalName::from("div")));
+    if valid {
+        return;
+    }
+    for old in &old_nodes {
         with_state_mut(|s| {
-            s.page.doc.insert_stylesheet_at(node, css, None, usize::MAX);
-            if *disabled {
-                s.page.doc.set_stylesheet_disabled(node, true);
+            s.page.doc.remove_stylesheet_for_node(*old);
+            if is_shadow {
+                let _ = s.page.remove_child(scope_node, *old);
             }
+            s.page.mark_mutated();
         });
-        nodes.push(with_state_mut(|s| s.wrap_node(vm, node)));
+        registry_set(
+            vm,
+            host,
+            &format!("adopted_style_node_{}", old.raw()),
+            Value::FALSE,
+        );
     }
-    if !entries.is_empty() {
-        with_state_mut(|s| s.page.doc.request_full_restyle());
+    let mut new_raws = Vec::with_capacity(entries.len());
+    for (css, disabled) in &entries {
+        if is_shadow {
+            let style_node = with_state_mut(|s| s.page.create_element(LocalName::from("style")));
+            with_state_mut(|s| {
+                s.page.set_text_content(style_node, css);
+                let _ = s.page.append_child(scope_node, style_node);
+                s.page.doc.update_style_element(style_node);
+                s.page.mark_mutated();
+            });
+            if *disabled {
+                with_state_mut(|s| {
+                    s.page.doc.set_stylesheet_disabled(style_node, true);
+                    s.page.mark_mutated();
+                });
+            }
+            registry_set(
+                vm,
+                host,
+                &format!("adopted_style_node_{}", style_node.raw()),
+                Value::TRUE,
+            );
+            new_raws.push(style_node.raw() as i32);
+        } else {
+            let style_node = with_state_mut(|s| s.page.create_element(LocalName::from("div")));
+            with_state_mut(|s| {
+                s.page
+                    .doc
+                    .insert_stylesheet_at(style_node, css, None, usize::MAX);
+                if *disabled {
+                    s.page.doc.set_stylesheet_disabled(style_node, true);
+                }
+                s.page.mark_mutated();
+            });
+            registry_set(
+                vm,
+                host,
+                &format!("adopted_style_node_{}", style_node.raw()),
+                Value::TRUE,
+            );
+            new_raws.push(style_node.raw() as i32);
+        }
     }
-    let nodes_value = make_js_array(vm, host, &nodes, None);
-    registry_set(vm, host, "__ks_adopted_nodes", nodes_value);
+    with_state_mut(|s| {
+        s.page.doc.request_full_restyle();
+        s.page.mark_mutated();
+    });
+    let raw_values: Vec<Value> = new_raws.iter().map(|raw| Value::from_i32(*raw)).collect();
+    let nodes_value = make_js_array(vm, host, &raw_values, None);
+    registry_set(vm, host, &nodes_key, nodes_value);
     let sig_value = intern_js_str(vm, &sig);
-    registry_set(vm, host, "__ks_adopted_sig", sig_value);
+    registry_set(vm, host, &sig_key, sig_value);
+}
+
+fn sync_adopted_style_sheets(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let scopes = adopted_scope_nodes(vm, host);
+    for node in scopes {
+        sync_adopted_scope(vm, host, node);
+    }
 }
 
 fn sheet_namespaces(
@@ -1213,7 +1521,30 @@ fn style_decl_for_rule(
     });
     let style = get_or_create_style_decl(vm, node);
     install_hidden(vm, host, rule_obj, "__ks_style", style);
+    registry_set(
+        vm,
+        host,
+        &format!("rule_style_node_{}", node.raw()),
+        Value::from_object(rule_obj),
+    );
     Ok(style)
+}
+
+fn sync_rule_from_style_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let Some(rule_value) = registry_get(vm, host, &format!("rule_style_node_{}", node.raw()))
+    else {
+        return;
+    };
+    let Some(rule_obj) = rule_value.as_object() else {
+        return;
+    };
+    let old_text = hidden_text(vm, host, rule_obj, "__ks_text");
+    let body = with_state_mut(|s| inline_get_css_text(&mut s.page, node));
+    let prelude = old_text.split('{').next().unwrap_or("").trim();
+    let new_text = normalize_css_text(&format!("{prelude} {{ {body} }}"));
+    if new_text != old_text {
+        let _ = update_sheet_rule_text(vm, host, rule_obj, &new_text);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1898,6 +2229,30 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         Some(js_style_sheet_owner_node_get),
         None,
     );
+    install_accessor(
+        vm,
+        host,
+        style_sheet_proto,
+        "ownerRule",
+        Some(js_style_sheet_owner_rule_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        style_sheet_proto,
+        "title",
+        Some(js_style_sheet_title_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        style_sheet_proto,
+        "media",
+        Some(js_style_sheet_media_get),
+        None,
+    );
     install_method(
         vm,
         host,
@@ -2019,8 +2374,145 @@ fn install_cssom_extensions(
         "replace",
         js_style_sheet_replace,
     );
+    install_method(
+        vm,
+        host,
+        style_sheet_proto,
+        "addRule",
+        js_style_sheet_add_rule,
+    );
+    install_method(
+        vm,
+        host,
+        style_sheet_proto,
+        "removeRule",
+        js_style_sheet_remove_rule,
+    );
     let sheet_tag = intern_js_str(vm, "CSSStyleSheet");
     install_symbol_data(vm, host, style_sheet_proto, "toStringTag", sheet_tag, false);
+
+    // MediaList.
+    let media_list_proto = alloc_ordinary(vm, object_proto);
+    install_accessor(
+        vm,
+        host,
+        media_list_proto,
+        "length",
+        Some(js_media_list_length_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        media_list_proto,
+        "mediaText",
+        Some(js_media_list_text_get),
+        Some(js_media_list_text_set),
+    );
+    install_method(vm, host, media_list_proto, "item", js_media_list_item);
+    install_method(
+        vm,
+        host,
+        media_list_proto,
+        "appendMedium",
+        js_media_list_append_medium,
+    );
+    install_method(
+        vm,
+        host,
+        media_list_proto,
+        "deleteMedium",
+        js_media_list_delete_medium,
+    );
+    install_method(
+        vm,
+        host,
+        media_list_proto,
+        "toString",
+        js_media_list_to_string,
+    );
+    let media_list_tag = intern_js_str(vm, "MediaList");
+    install_symbol_data(
+        vm,
+        host,
+        media_list_proto,
+        "toStringTag",
+        media_list_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "MediaList",
+        media_list_proto,
+        js_illegal_constructor,
+    );
+
+    // Document / ShadowRoot style sheet collections and adoptedStyleSheets overrides.
+    if let Some(doc_proto) = global_ctor_proto(vm, host, "Document") {
+        install_accessor(
+            vm,
+            host,
+            doc_proto,
+            "styleSheets",
+            Some(js_document_style_sheets),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            doc_proto,
+            "adoptedStyleSheets",
+            Some(js_adopted_style_sheets_get),
+            Some(js_adopted_style_sheets_set),
+        );
+    }
+    if let Some(shadow_proto) = global_ctor_proto(vm, host, "ShadowRoot") {
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "styleSheets",
+            Some(js_shadow_style_sheets),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "adoptedStyleSheets",
+            Some(js_adopted_style_sheets_get),
+            Some(js_adopted_style_sheets_set),
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "innerHTML",
+            Some(js_shadow_inner_html_get),
+            Some(js_shadow_inner_html_set),
+        );
+    }
+    if let Some(style_proto) = global_ctor_proto(vm, host, "HTMLStyleElement") {
+        install_accessor(
+            vm,
+            host,
+            style_proto,
+            "sheet",
+            Some(js_html_style_sheet_get),
+            None,
+        );
+    }
+    if let Some(link_proto) = global_ctor_proto(vm, host, "HTMLLinkElement") {
+        install_accessor(
+            vm,
+            host,
+            link_proto,
+            "sheet",
+            Some(js_html_link_sheet_get),
+            None,
+        );
+    }
 
     // CSSRule and constants.
     let css_rule_proto = alloc_ordinary(vm, object_proto);
@@ -2192,6 +2684,14 @@ fn install_cssom_extensions(
         js_illegal_constructor,
     );
     let media_proto = alloc_ordinary(vm, Some(condition_proto));
+    install_accessor(
+        vm,
+        host,
+        media_proto,
+        "media",
+        Some(js_media_rule_media_get),
+        Some(js_media_rule_media_set),
+    );
     let media_tag = intern_js_str(vm, "CSSMediaRule");
     install_symbol_data(vm, host, media_proto, "toStringTag", media_tag, false);
     install_ctor(
@@ -2411,6 +2911,16 @@ fn install_cssom_extensions(
     // Remaining CSSRule subclasses.
     for ctor_name in ["CSSFontFaceRule", "CSSCounterStyleRule", "CSSImportRule"] {
         let proto = alloc_ordinary(vm, Some(css_rule_proto));
+        if ctor_name == "CSSImportRule" {
+            install_accessor(
+                vm,
+                host,
+                proto,
+                "styleSheet",
+                Some(js_import_rule_style_sheet_get),
+                None,
+            );
+        }
         let ctor_tag = intern_js_str(vm, ctor_name);
         install_symbol_data(vm, host, proto, "toStringTag", ctor_tag, false);
         install_ctor(vm, host, ctor_name, proto, js_illegal_constructor);
@@ -2708,6 +3218,7 @@ fn js_style_rule_style_set(
     if changed {
         crate::observers::notify_attribute(node, "style", old);
     }
+    sync_rule_from_style_node(vm, host, node);
     Ok(Value::UNDEFINED)
 }
 
@@ -3435,6 +3946,14 @@ fn js_style_sheet_replace_sync(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, this)?;
+    if !sheet_is_constructed(vm, host, h) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotAllowedError",
+            "replaceSync is not allowed on non-constructed style sheets.",
+        ));
+    }
     let css = arg_str(vm, args, 0);
     set_sheet_css(vm, host, h, this, &css)?;
     Ok(Value::UNDEFINED)
@@ -3447,6 +3966,15 @@ fn js_style_sheet_replace(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, this)?;
+    if !sheet_is_constructed(vm, host, h) {
+        let reason = make_dom_exception(
+            vm,
+            host,
+            "NotAllowedError",
+            "replace is not allowed on non-constructed style sheets.",
+        );
+        return rejected_promise(vm, host, reason);
+    }
     let css = arg_str(vm, args, 0);
     set_sheet_css(vm, host, h, this, &css)?;
     resolved_promise(vm, host, this)
@@ -3734,6 +4262,7 @@ pub fn host_set_prop(
             if changed {
                 crate::observers::notify_attribute(node, "style", old);
             }
+            sync_rule_from_style_node(vm, &mut host, node);
             Ok(true)
         }
         HostObjData::TokenList { node, attr } => {
@@ -4285,7 +4814,7 @@ fn js_style_css_text_get(
 
 fn js_style_css_text_set(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -4295,10 +4824,9 @@ fn js_style_css_text_set(
     }
     let text = arg_str(vm, args, 0);
     let old = with_state(|s| style_attr_text(&s.page, node));
-    let changed = with_state_mut(|s| inline_set_css_text(&mut s.page, node, &text));
-    if changed {
-        crate::observers::notify_attribute(node, "style", old);
-    }
+    let _ = with_state_mut(|s| inline_set_css_text(&mut s.page, node, &text));
+    crate::observers::notify_attribute(node, "style", old);
+    sync_rule_from_style_node(vm, host, node);
     Ok(Value::UNDEFINED)
 }
 
@@ -4394,7 +4922,7 @@ fn js_style_get_property_priority(
 
 fn js_style_set_property(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -4418,12 +4946,13 @@ fn js_style_set_property(
     if changed {
         crate::observers::notify_attribute(node, "style", old);
     }
+    sync_rule_from_style_node(vm, host, node);
     Ok(Value::UNDEFINED)
 }
 
 fn js_style_remove_property(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -4434,6 +4963,7 @@ fn js_style_remove_property(
     let prop = normalize_css_prop_name(&arg_str(vm, args, 0));
     let old = with_state(|s| style_attr_text(&s.page, node));
     let removed = with_state_mut(|s| inline_remove_property(&mut s.page, node, &prop));
+    sync_rule_from_style_node(vm, host, node);
     match removed {
         Some(value) => {
             crate::observers::notify_attribute(node, "style", old);
@@ -4719,6 +5249,8 @@ fn js_css_style_sheet_ctor(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let mut disabled = false;
+    let mut base_url: Option<String> = None;
+    let mut media_text = String::new();
     if let Some(options) = args.first().copied()
         && options.is_object()
     {
@@ -4727,34 +5259,71 @@ fn js_css_style_sheet_ctor(
         if !disabled_value.is_undefined() {
             disabled = is_truthy(disabled_value);
         }
-        let base_url = get_prop_named(vm, host, options, "baseURL").unwrap_or(Value::UNDEFINED);
-        if !base_url.is_undefined() && !base_url.is_null() {
-            let raw = with_js_str(vm, base_url, |s| s.to_owned());
+        let base_url_value =
+            get_prop_named(vm, host, options, "baseURL").unwrap_or(Value::UNDEFINED);
+        if !base_url_value.is_undefined() && !base_url_value.is_null() {
+            let raw = with_js_str(vm, base_url_value, |s| s.to_owned());
             let resolved = {
                 let doc_url = with_state(|s| s.url.clone());
                 Url::parse(&raw).ok().or_else(|| doc_url.join(&raw).ok())
             };
-            if resolved.is_none() {
-                return Err(throw_dom_exception(
-                    vm,
-                    host,
-                    "NotAllowedError",
-                    "Invalid base URL",
-                ));
+            match resolved {
+                Some(url) => base_url = Some(url.to_string()),
+                None => {
+                    return Err(throw_dom_exception(
+                        vm,
+                        host,
+                        "NotAllowedError",
+                        "Invalid base URL",
+                    ));
+                }
             }
+        }
+        let media_value = get_prop_named(vm, host, options, "media").unwrap_or(Value::UNDEFINED);
+        if !media_value.is_undefined() && !media_value.is_null() {
+            let raw = if media_value.is_object() {
+                get_prop_named(vm, host, media_value, "mediaText")
+                    .map(|value| with_js_str(vm, value, |s| s.to_owned()))
+                    .unwrap_or_default()
+            } else {
+                with_js_str(vm, media_value, |s| s.to_owned())
+            };
+            media_text = media_text_join(&media_entries(&raw));
         }
     }
     let value = create_style_sheet(vm, None, None);
-    if disabled && let Some(id) = value.as_object() {
+    if let Some(id) = value.as_object() {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
             let h = header.host_handle();
             with_state_mut(|s| {
                 if let Some(HostObjData::StyleSheet { disabled: slot, .. }) = s.host_objs.get_mut(h)
                 {
-                    *slot = true;
+                    *slot = disabled;
                 }
             });
+            sheet_mark_constructed(vm, host, h);
+            if let Some(url) = base_url {
+                let url_value = intern_js_str(vm, &url);
+                registry_set(vm, host, &sheet_meta_base_url_key(h), url_value);
+            }
+            let media_value = intern_js_str(vm, &media_text);
+            registry_set(vm, host, &sheet_meta_media_key(h), media_value);
+            let doc_node = {
+                let global = global_object_value(vm);
+                global
+                    .and_then(|global| get_prop_named(vm, host, global, "document").ok())
+                    .and_then(|doc| WaveWindState::unwrap_node(vm, doc))
+                    .or_else(|| with_state(|s| Some(s.page.document_root())))
+            };
+            if let Some(doc_node) = doc_node {
+                registry_set(
+                    vm,
+                    host,
+                    &sheet_meta_doc_key(h),
+                    Value::from_i32(doc_node.raw() as i32),
+                );
+            }
         }
     }
     Ok(value)
@@ -4786,17 +5355,23 @@ fn js_style_sheet_disabled_get(
 
 fn js_style_sheet_disabled_set(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, this)?;
     let disabled = is_truthy(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let owner = with_state(|s| sheet_owner(&s, h));
     with_state_mut(|s| {
         if let Some(HostObjData::StyleSheet { disabled: slot, .. }) = s.host_objs.get_mut(h) {
             *slot = disabled;
         }
+        if let Some(node) = owner {
+            s.page.doc.set_stylesheet_disabled(node, disabled);
+            s.page.mark_mutated();
+        }
     });
+    sync_adopted_style_sheets(vm, host);
     Ok(Value::UNDEFINED)
 }
 
@@ -4834,22 +5409,103 @@ fn js_style_sheet_owner_node_get(
     })
 }
 
-fn js_style_sheet_insert_rule(
+fn js_style_sheet_owner_rule_get(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::NULL)
+}
+
+fn js_style_sheet_title_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let h = sheet_handle(vm, this)?;
+    let owner = with_state(|s| sheet_owner(&s, h));
+    let Some(node) = owner else {
+        return Ok(Value::NULL);
+    };
+    let title = with_state(|s| {
+        s.page
+            .get_attribute(node, &LocalName::from("title"))
+            .map(|(_, value)| value.to_owned())
+    });
+    Ok(match title {
+        Some(title) if !title.is_empty() => intern_js_str(vm, &title),
+        _ => Value::NULL,
+    })
+}
+
+fn js_style_sheet_media_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, this)?;
-    let rule = normalize_css_text(&arg_str(vm, args, 0));
-    let requested = arg_i32(vm, args, 1, 0);
+    let key = sheet_meta_media_list_key(h);
+    if let Some(value) = registry_get(vm, host, &key)
+        && value.is_object()
+    {
+        return Ok(value);
+    }
+    let text = sheet_media_text(vm, host, h);
+    let list = create_media_list(vm, host, &text, Some(h), Value::NULL);
+    registry_set(vm, host, &key, list);
+    Ok(list)
+}
+
+fn shift_sheet_rule_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    h: HostHandle,
+    insert_at: Option<usize>,
+    delete_at: Option<usize>,
+) -> Result<(), JsError> {
+    let list = sheet_rule_list(vm, host, h);
+    let Some(list_obj) = list.as_object() else {
+        return Ok(());
+    };
+    let old_len = get_hidden_value(vm, host, list_obj, "__ks_idx_len")
+        .as_i32()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut values = Vec::with_capacity(old_len);
+    for index in 0..old_len {
+        values.push(get_prop_named(vm, host, list, &index.to_string()).unwrap_or(Value::UNDEFINED));
+    }
+    if let Some(index) = insert_at
+        && index <= values.len()
+    {
+        values.insert(index, Value::UNDEFINED);
+    }
+    if let Some(index) = delete_at
+        && index < values.len()
+    {
+        values.remove(index);
+    }
+    for (index, value) in values.iter().enumerate() {
+        let key = intern_js_str(vm, &index.to_string());
+        let desc = PropDesc::data(*value, false, true, true);
+        let _ = wind::vm::define_own_property(vm, host, list, key, &desc)?;
+    }
+    Ok(())
+}
+
+fn insert_sheet_rule_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    h: HostHandle,
+    this: Value,
+    rule: String,
+    index: i32,
+) -> Result<i32, JsError> {
     let mut rules = with_state(|s| normalized_sheet_rules(&s, h));
     let len = rules.len() as i32;
-    let index = if args.len() > 1 && !args[1].is_undefined() {
-        requested
-    } else {
-        0
-    };
     if index < 0 || index > len {
         return Err(throw_dom_exception(
             vm,
@@ -4858,8 +5514,7 @@ fn js_style_sheet_insert_rule(
             "The index is greater than the number of rules.",
         ));
     }
-    let owner = with_state(|s| sheet_owner(&s, h));
-    if owner.is_none()
+    if sheet_is_constructed(vm, host, h)
         && let Some(keyword) = at_keyword(&rule)
         && keyword == "import"
     {
@@ -4879,22 +5534,23 @@ fn js_style_sheet_insert_rule(
         ));
     }
     rules.insert(index as usize, rule);
+    let owner = with_state(|s| sheet_owner(&s, h));
     with_state_mut(|s| {
         write_sheet_rules(s, h, rules.clone());
         refresh_style_element_text(s, owner, &rules);
     });
+    shift_sheet_rule_list(vm, host, h, Some(index as usize), None)?;
     let _ = sync_sheet_rule_list(vm, host, h, this)?;
-    Ok(Value::from_i32(index))
+    Ok(index)
 }
 
-fn js_style_sheet_delete_rule(
+fn delete_sheet_rule_at(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
+    h: HostHandle,
     this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let h = sheet_handle(vm, this)?;
-    let index = arg_i32(vm, args, 0, 0);
+    index: i32,
+) -> Result<(), JsError> {
     let mut rules = with_state(|s| normalized_sheet_rules(&s, h));
     if index < 0 || index >= rules.len() as i32 {
         return Err(throw_dom_exception(
@@ -4910,7 +5566,702 @@ fn js_style_sheet_delete_rule(
         write_sheet_rules(s, h, rules.clone());
         refresh_style_element_text(s, owner, &rules);
     });
+    shift_sheet_rule_list(vm, host, h, None, Some(index as usize))?;
     let _ = sync_sheet_rule_list(vm, host, h, this)?;
+    Ok(())
+}
+
+fn js_style_sheet_insert_rule(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let h = sheet_handle(vm, this)?;
+    if args.first().is_none_or(|value| value.is_undefined()) {
+        return Err(type_error("insertRule requires at least 1 argument"));
+    }
+    let rule = normalize_css_text(&arg_str(vm, args, 0));
+    let index = if args.len() > 1 && !args[1].is_undefined() {
+        arg_i32(vm, args, 1, 0)
+    } else {
+        0
+    };
+    let index = insert_sheet_rule_at(vm, host, h, this, rule, index)?;
+    Ok(Value::from_i32(index))
+}
+
+fn js_style_sheet_delete_rule(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let h = sheet_handle(vm, this)?;
+    if args.first().is_none_or(|value| value.is_undefined()) {
+        return Err(type_error("deleteRule requires at least 1 argument"));
+    }
+    let index = arg_i32(vm, args, 0, 0);
+    delete_sheet_rule_at(vm, host, h, this, index)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_style_sheet_add_rule(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let h = sheet_handle(vm, this)?;
+    let selector = match args.first().copied() {
+        Some(value) if !value.is_undefined() => with_js_str(vm, value, |s| s.to_owned()),
+        _ => "undefined".to_owned(),
+    };
+    let mut style = match args.get(1).copied() {
+        Some(value) if !value.is_undefined() => with_js_str(vm, value, |s| s.to_owned()),
+        _ => String::new(),
+    };
+    let trimmed = style.trim_end();
+    if !trimmed.is_empty() && !trimmed.ends_with(';') && !trimmed.ends_with('}') {
+        style.push(';');
+    }
+    let rule = normalize_css_text(&format!("{selector} {{ {style} }}"));
+    let index = if args.len() > 2 && !args[2].is_undefined() {
+        arg_i32(vm, args, 2, 0)
+    } else {
+        with_state(|s| normalized_sheet_rules(&s, h).len() as i32)
+    };
+    let _ = insert_sheet_rule_at(vm, host, h, this, rule, index)?;
+    Ok(Value::from_i32(-1))
+}
+
+fn js_style_sheet_remove_rule(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let h = sheet_handle(vm, this)?;
+    let index = if args.first().is_some_and(|value| !value.is_undefined()) {
+        arg_i32(vm, args, 0, 0)
+    } else {
+        0
+    };
+    delete_sheet_rule_at(vm, host, h, this, index)?;
+    Ok(Value::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------
+// MediaList, CSSImportRule.styleSheet and style sheet collections
+// ---------------------------------------------------------------------------
+
+fn media_entries(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                let part = text[start..index].trim();
+                if !part.is_empty() {
+                    out.push(part.to_owned());
+                }
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let part = text[start..].trim();
+    if !part.is_empty() {
+        out.push(part.to_owned());
+    }
+    out
+}
+
+fn media_text_join(entries: &[String]) -> String {
+    entries.join(", ")
+}
+
+fn sync_media_list_indices(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    entries: &[String],
+) {
+    let prev = get_hidden_value(vm, host, obj, "__ks_media_len")
+        .as_i32()
+        .unwrap_or(0)
+        .max(0) as usize;
+    for (index, entry) in entries.iter().enumerate() {
+        let key = intern_js_str(vm, &index.to_string());
+        let value = intern_js_str(vm, entry);
+        let desc = PropDesc::data(value, true, true, true);
+        let _ = wind::vm::define_own_property(vm, host, Value::from_object(obj), key, &desc);
+    }
+    for index in entries.len()..prev {
+        let atom = vm.intern(&index.to_string());
+        let _ = wind::vm::delete_property(vm, host, Value::from_object(obj), atom);
+    }
+    install_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_media_len",
+        Value::from_i32(entries.len() as i32),
+    );
+}
+
+fn create_media_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    text: &str,
+    sheet_h: Option<HostHandle>,
+    rule: Value,
+) -> Value {
+    let proto = global_ctor_proto(vm, host, "MediaList").or(vm.intrinsics.object_proto);
+    let obj = alloc_ordinary(vm, proto);
+    let entries = media_entries(text);
+    let normalized = media_text_join(&entries);
+    let text_val = intern_js_str(vm, &normalized);
+    install_hidden(vm, host, obj, "__ks_media", text_val);
+    install_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_media_sheet_h",
+        Value::from_i32(sheet_h.map(|h| h.raw() as i32).unwrap_or(-1)),
+    );
+    install_hidden(vm, host, obj, "__ks_media_rule", rule);
+    sync_media_list_indices(vm, host, obj, &entries);
+    Value::from_object(obj)
+}
+
+fn media_list_target(vm: &Vm, this: Value) -> Result<ObjectId, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let _ = vm;
+    Ok(obj)
+}
+
+fn media_list_entries_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> Vec<String> {
+    let text = hidden_text(vm, host, obj, "__ks_media");
+    media_entries(&text)
+}
+
+fn set_media_list_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    text: &str,
+) -> Result<(), JsError> {
+    let entries = media_entries(text);
+    let normalized = media_text_join(&entries);
+    let text_val = intern_js_str(vm, &normalized);
+    install_hidden(vm, host, obj, "__ks_media", text_val);
+    sync_media_list_indices(vm, host, obj, &entries);
+    let sheet_raw = get_hidden_value(vm, host, obj, "__ks_media_sheet_h")
+        .as_i32()
+        .unwrap_or(-1);
+    if sheet_raw >= 0 {
+        let value = intern_js_str(vm, &normalized);
+        registry_set(
+            vm,
+            host,
+            &sheet_meta_media_key(HostHandle::new(sheet_raw as u32)),
+            value,
+        );
+    }
+    let rule = get_hidden_value(vm, host, obj, "__ks_media_rule");
+    if let Some(rule_obj) = rule.as_object() {
+        let old_text = hidden_text(vm, host, rule_obj, "__ks_text");
+        if at_keyword(&old_text).as_deref() == Some("media") {
+            let body = rule_body(&old_text).to_owned();
+            let new_text = if normalized.is_empty() {
+                format!("@media all {{ {body} }}")
+            } else {
+                format!("@media {normalized} {{ {body} }}")
+            };
+            let _ = update_sheet_rule_text(vm, host, rule_obj, &normalize_css_text(&new_text));
+        }
+    }
+    Ok(())
+}
+
+fn js_media_list_length_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = media_list_target(vm, this)?;
+    let len = media_list_entries_of(vm, host, obj).len();
+    Ok(Value::from_i32(len as i32))
+}
+
+fn js_media_list_text_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = media_list_target(vm, this)?;
+    let text = hidden_text(vm, host, obj, "__ks_media");
+    Ok(intern_js_str(vm, &text))
+}
+
+fn js_media_list_text_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = media_list_target(vm, this)?;
+    let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let text = if value.is_nullish() {
+        String::new()
+    } else {
+        with_js_str(vm, value, |s| s.to_owned())
+    };
+    set_media_list_text(vm, host, obj, &text)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_media_list_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = media_list_target(vm, this)?;
+    let index = arg_i32(vm, args, 0, 0);
+    if index < 0 {
+        return Ok(Value::NULL);
+    }
+    let entries = media_list_entries_of(vm, host, obj);
+    Ok(match entries.get(index as usize) {
+        Some(entry) => intern_js_str(vm, entry),
+        None => Value::NULL,
+    })
+}
+
+fn js_media_list_append_medium(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = media_list_target(vm, this)?;
+    let medium = arg_str(vm, args, 0).trim().to_owned();
+    if medium.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    let mut entries = media_list_entries_of(vm, host, obj);
+    if !entries.iter().any(|entry| *entry == medium) {
+        entries.push(medium);
+        let text = media_text_join(&entries);
+        set_media_list_text(vm, host, obj, &text)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn js_media_list_delete_medium(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = media_list_target(vm, this)?;
+    let medium = arg_str(vm, args, 0).trim().to_owned();
+    let mut entries = media_list_entries_of(vm, host, obj);
+    let Some(position) = entries.iter().position(|entry| *entry == medium) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The medium is not in the media list.",
+        ));
+    };
+    entries.remove(position);
+    let text = media_text_join(&entries);
+    set_media_list_text(vm, host, obj, &text)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_media_list_to_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    js_media_list_text_get(vm, host, this, args)
+}
+
+fn media_rule_media_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Value, JsError> {
+    let existing = get_hidden_value(vm, host, obj, "__ks_media_list");
+    if existing.is_object() {
+        return Ok(existing);
+    }
+    let text = hidden_text(vm, host, obj, "__ks_text");
+    let media_text = if at_keyword(&text).as_deref() == Some("media") {
+        at_rule_prelude(&text)
+    } else {
+        String::new()
+    };
+    let list = create_media_list(vm, host, &media_text, None, Value::from_object(obj));
+    install_hidden(vm, host, obj, "__ks_media_list", list);
+    Ok(list)
+}
+
+fn js_media_rule_media_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    media_rule_media_list(vm, host, obj)
+}
+
+fn js_media_rule_media_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let list = media_rule_media_list(vm, host, obj)?;
+    let Some(list_obj) = list.as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let text = if value.is_nullish() {
+        String::new()
+    } else {
+        with_js_str(vm, value, |s| s.to_owned())
+    };
+    set_media_list_text(vm, host, list_obj, &text)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_import_rule_style_sheet_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let existing = get_hidden_value(vm, host, obj, "__ks_import_sheet");
+    if existing.is_object() {
+        return Ok(existing);
+    }
+    let text = hidden_text(vm, host, obj, "__ks_text");
+    let rest = after_at_keyword(&text);
+    let lower = rest.to_ascii_lowercase();
+    let raw_url = if let Some(index) = lower.find("url(") {
+        parse_css_url(&rest[index..])
+    } else {
+        rest.split_whitespace()
+            .next()
+            .map(|token| token.trim_matches('"').trim_matches('\'').to_owned())
+    };
+    let href = raw_url.map(|raw| {
+        with_state(|s| s.resolve_url(&raw))
+            .map(|url| url.to_string())
+            .unwrap_or(raw)
+    });
+    let proto = with_state(|s| s.protos.css_style_sheet);
+    let h = with_state_mut(|s| {
+        s.host_objs.alloc(HostObjData::StyleSheet {
+            owner: None,
+            href,
+            disabled: false,
+            rules: Vec::new(),
+        })
+    });
+    let sheet = Value::from_object(alloc_host_obj(vm, h, proto));
+    install_hidden(vm, host, obj, "__ks_import_sheet", sheet);
+    Ok(sheet)
+}
+
+fn sheet_for_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    is_style: bool,
+) -> Value {
+    let key = node_sheet_key(node);
+    if let Some(value) = registry_get(vm, host, &key)
+        && value.is_object()
+    {
+        return value;
+    }
+    let disabled = with_state_mut(|s| s.page.doc.stylesheet_disabled(node)).unwrap_or(false);
+    let (href, css) = if is_style {
+        let css = with_state(|s| s.page.text_content(node));
+        (None, css)
+    } else {
+        let href_raw = with_state(|s| {
+            s.page
+                .get_attribute(node, &LocalName::from("href"))
+                .map(|(_, value)| value.to_owned())
+        });
+        let resolved = href_raw.as_deref().map(|raw| {
+            with_state(|s| s.resolve_url(raw))
+                .map(|url| url.to_string())
+                .unwrap_or_else(|| raw.to_owned())
+        });
+        let css = if let Some(ref url) = resolved {
+            match with_state_mut(|s| s.fetch_resource("GET", url)) {
+                Some(resp) if resp.status < 400 => String::from_utf8_lossy(&resp.body).into_owned(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        (resolved, css)
+    };
+    let rules = split_top_level_rules(&css);
+    let proto = with_state(|s| s.protos.css_style_sheet);
+    let h = with_state_mut(|s| {
+        s.host_objs.alloc(HostObjData::StyleSheet {
+            owner: Some(node),
+            href,
+            disabled,
+            rules,
+        })
+    });
+    let value = Value::from_object(alloc_host_obj(vm, h, proto));
+    registry_set(vm, host, &key, value);
+    value
+}
+
+fn link_is_disabled(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
+    let has_attr = with_state(|s| s.page.has_attribute(node, &LocalName::from("disabled")));
+    if !has_attr {
+        return false;
+    }
+    let explicit = registry_get(vm, host, &link_explicit_enabled_key(node)).is_some_and(is_truthy);
+    !explicit
+}
+
+fn collect_style_sheet_items(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    scope: NodeId,
+) -> Vec<Value> {
+    let elements = with_state(|s| s.page.get_elements_by_tag_name(scope, "*"));
+    let mut items = Vec::new();
+    for node in elements {
+        let tag = with_state(|s| {
+            s.page
+                .local_name(node)
+                .map(|name| name.to_string())
+                .unwrap_or_default()
+        });
+        if tag == "style" {
+            if registry_get(vm, host, &format!("adopted_style_node_{}", node.raw()))
+                .is_some_and(is_truthy)
+            {
+                continue;
+            }
+            items.push(sheet_for_node(vm, host, node, true));
+        } else if tag == "link" {
+            let rel = with_state(|s| {
+                s.page
+                    .get_attribute(node, &LocalName::from("rel"))
+                    .map(|(_, value)| value.to_owned())
+                    .unwrap_or_default()
+            });
+            if !rel
+                .split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+            {
+                continue;
+            }
+            if link_is_disabled(vm, host, node) {
+                continue;
+            }
+            items.push(sheet_for_node(vm, host, node, false));
+        }
+    }
+    items
+}
+
+fn js_document_style_sheets(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let root = WaveWindState::unwrap_node(vm, this)
+        .unwrap_or_else(|| with_state(|s| s.page.document_root()));
+    let items = collect_style_sheet_items(vm, host, root);
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn js_shadow_style_sheets(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(root) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(make_js_array(vm, host, &[], None));
+    };
+    let items = collect_style_sheet_items(vm, host, root);
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn js_html_style_sheet_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(sheet_for_node(vm, host, node, true))
+}
+
+fn js_html_link_sheet_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(sheet_for_node(vm, host, node, false))
+}
+
+fn js_shadow_inner_html_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    let html = with_state(|s| s.page.inner_html(node));
+    Ok(intern_js_str(vm, &html))
+}
+
+fn js_shadow_inner_html_set(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    let html = arg_str(vm, args, 0);
+    let ok = with_state_mut(|s| s.page.set_inner_html(node, &html));
+    if ok {
+        let styles = with_state(|s| s.page.get_elements_by_tag_name(node, "style"));
+        with_state_mut(|s| {
+            for style in styles {
+                s.page.doc.update_style_element(style);
+            }
+            s.page.mark_mutated();
+        });
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn scope_owner_document_node(vm: &Vm, node: NodeId) -> Option<NodeId> {
+    if scope_is_shadow(vm, node) {
+        with_state(|s| Some(s.page.document_root()))
+    } else {
+        Some(node)
+    }
+}
+
+fn js_adopted_style_sheets_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    register_adopted_scope(vm, host, node);
+    let key = scope_key_for_node(vm, node);
+    Ok(adopted_array_for_scope(vm, host, &key))
+}
+
+fn js_adopted_style_sheets_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))?;
+    register_adopted_scope(vm, host, node);
+    let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    if !value.is_object() {
+        return Err(type_error("adoptedStyleSheets requires a sequence"));
+    }
+    let items = read_js_array_values(vm, host, value);
+    let target_doc = scope_owner_document_node(vm, node);
+    for item in &items {
+        let Some(h) = host_handle_of(vm, *item) else {
+            return Err(type_error(
+                "adoptedStyleSheets requires CSSStyleSheet objects",
+            ));
+        };
+        let is_sheet =
+            with_state(|s| matches!(s.host_objs.get(h), Some(HostObjData::StyleSheet { .. })));
+        if !is_sheet {
+            return Err(type_error(
+                "adoptedStyleSheets requires CSSStyleSheet objects",
+            ));
+        }
+        if !sheet_is_constructed(vm, host, h) {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NotAllowedError",
+                "Style sheets must be constructed to be adopted.",
+            ));
+        }
+        if let (Some(sheet_doc), Some(target_doc)) =
+            (sheet_constructor_doc(vm, host, h), target_doc)
+            && sheet_doc != target_doc
+        {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NotAllowedError",
+                "Style sheet was constructed in a different document.",
+            ));
+        }
+    }
+    let key = scope_key_for_node(vm, node);
+    let array = adopted_array_for_scope(vm, host, &key);
+    replace_js_array_contents(vm, host, array, &items)?;
+    sync_adopted_style_sheets(vm, host);
     Ok(Value::UNDEFINED)
 }
 

@@ -16,7 +16,7 @@ use wave_layout::geometry::PhysicalPoint;
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
-use wind::vm::{NativeFnPtr, Vm};
+use wind::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
 
 use crate::events::{EventRegistry, TargetKey, event_category_bit, invoke_listener};
 use crate::state::{
@@ -81,22 +81,64 @@ fn arg_opt(args: &[Value], index: usize) -> Option<Value> {
     args.get(index).copied()
 }
 
-/// Converts a JS value to a Rust `String` using the zero-copy bridge fast path.
-fn str_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> String {
-    if value.is_string() || value.is_i32() || value.is_f64() || value.is_bool() || value.is_nullish() {
-        return with_js_str(vm, value, |s| s.to_owned());
+/// WebIDL `DOMString` conversion: ECMAScript `ToString` with the right number formatting
+/// (`Infinity`, `NaN`, `-0`) and `ToPrimitive` order (`toString` then `valueOf`).
+fn try_str_of(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<String, JsError> {
+    if let Some(sid) = value.as_string() {
+        if let Some(s) = vm.heap.strings.try_flat_ascii(sid) {
+            return Ok(s.to_owned());
+        }
+        return Ok(vm.heap.strings.to_rust_string_lossy(sid));
     }
-    if value.is_object() {
-        let atom = vm.intern("toString");
-        if let Ok(func) = wind::vm::get_property(vm, host, value, atom)
-            && wind::vm::is_callable(vm, func)
-            && let Ok(result) = vm.call_value(func, value, &[], host)
-            && !result.is_object()
-        {
-            return with_js_str(vm, result, |s| s.to_owned());
+    if let Some(i) = value.as_i32() {
+        return Ok(i.to_string());
+    }
+    if let Some(n) = value.as_f64() {
+        return Ok(wind::builtins::number_ops::number_to_string(n, 10));
+    }
+    if value.is_undefined() {
+        return Ok("undefined".to_owned());
+    }
+    if value.is_null() {
+        return Ok("null".to_owned());
+    }
+    if value == Value::TRUE {
+        return Ok("true".to_owned());
+    }
+    if value == Value::FALSE {
+        return Ok("false".to_owned());
+    }
+    if value.is_symbol() {
+        return Err(type_error("Cannot convert a Symbol value to a string"));
+    }
+    if value.is_object() || value.is_bigint() {
+        let atom = vm.intern("String");
+        if let Some(binding) = vm.global_binding(atom) {
+            let ctor = binding.value;
+            if wind::vm::is_callable(vm, ctor) {
+                let result = vm.call_value(ctor, Value::UNDEFINED, &[value], host)?;
+                if let Some(sid) = result.as_string() {
+                    if let Some(s) = vm.heap.strings.try_flat_ascii(sid) {
+                        return Ok(s.to_owned());
+                    }
+                    return Ok(vm.heap.strings.to_rust_string_lossy(sid));
+                }
+            }
         }
     }
-    with_js_str(vm, value, |s| s.to_owned())
+    Ok(with_js_str(vm, value, |s| s.to_owned()))
+}
+
+/// Converts a JS value to a Rust `String` using the zero-copy bridge fast path.
+fn str_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> String {
+    match try_str_of(vm, host, value) {
+        Ok(s) => s,
+        Err(_) => with_js_str(vm, value, |s| s.to_owned()),
+    }
 }
 
 fn arg_str(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], index: usize) -> String {
@@ -292,6 +334,9 @@ fn this_node(vm: &Vm, this: Value) -> Result<NodeId, JsError> {
 
 thread_local! {
     static PI_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+    static CDATA_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+    static IFRAME_WINDOW_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+    static IFRAME_LOCATION_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
 }
 
 fn wrap_node(vm: &mut Vm, node: NodeId) -> Value {
@@ -493,6 +538,30 @@ fn install_to_string_tag(
     let value = str_value(vm, tag);
     let desc = PropDesc::data(value, false, false, true);
     let _ = wind::vm::define_own_property(vm, host, Value::from_object(target), symbol, &desc);
+}
+
+/// Defines an accessor whose getter/setter are magic-tagged natives (table-driven reflections).
+fn install_magic_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    getter: Option<(MagicNativeFnPtr, u16)>,
+    setter: Option<(MagicNativeFnPtr, u16)>,
+) {
+    let atom = vm.intern(name);
+    let get = getter.map(|(f, m)| vm.register_magic_native(atom, f, m));
+    let set = setter.map(|(f, m)| vm.register_magic_native(atom, f, m));
+    let key = intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get,
+        set,
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = wind::vm::define_own_property(vm, host, Value::from_object(target), key, &desc);
 }
 
 fn dom_exception_code(name: &str) -> i32 {
@@ -1227,14 +1296,20 @@ fn et_ctor(
 // Node
 // ---------------------------------------------------------------------------
 
-fn node_type(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+fn node_type(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if get_internal(vm, host, this, "__ks_cdata").is_some() {
+        return Ok(Value::from_u32(4));
+    }
     let ty = with_state(|s| s.page.node_type(node));
     Ok(Value::from_u32(u32::from(ty)))
 }
 
-fn node_name(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+fn node_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if get_internal(vm, host, this, "__ks_cdata").is_some() {
+        return Ok(str_value(vm, "#cdata-section"));
+    }
     if let Some(kind) = node_kind(vm, node) {
         match kind {
             NodeKind::Element => {
@@ -1764,11 +1839,15 @@ fn node_compare_document_position(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, th
     Ok(Value::from_i32(PRECEDING | FOLLOWING | IMPLEMENTATION_SPECIFIC))
 }
 
-fn node_clone_node(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+fn node_clone_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let deep = arg_bool(vm, args, 0);
     let cloned = with_state_mut(|s| s.page.clone_node(node, deep));
-    Ok(wrap_node(vm, cloned))
+    let val = wrap_node(vm, cloned);
+    if get_internal(vm, host, this, "__ks_cdata").is_some() {
+        stamp_cdata(vm, host, val);
+    }
+    Ok(val)
 }
 
 // ---------------------------------------------------------------------------
@@ -2356,14 +2435,21 @@ fn element_attributes(
             for rel in 0..list.len() {
                 let attr = &list[rel];
                 let slot = el.attr_start + rel as u32;
-                let name = match pool.prefix(slot).filter(|p| !p.is_empty()) {
+                let prefix = pool.prefix(slot).map(|p| p.to_string()).filter(|p| !p.is_empty());
+                let name = match &prefix {
                     Some(prefix) => format!("{prefix}:{}", attr.local),
                     None => attr.local.to_string(),
+                };
+                let ns_uri = match attr.ns {
+                    NamespaceId::Custom => pool.custom_attr_ns(slot).map(|n| n.to_string()),
+                    other => namespace_uri_for(other),
                 };
                 out.push((
                     name,
                     strings.get(attr.value).to_owned(),
                     attr.local.to_string(),
+                    ns_uri,
+                    prefix,
                 ));
             }
         }
@@ -2371,10 +2457,18 @@ fn element_attributes(
     });
     let attr_proto = global_proto(vm, host, "Attr");
     let mut items = Vec::with_capacity(attrs.len());
-    for (name, value, local) in attrs {
+    for (name, value, local, ns_uri, prefix) in attrs {
         let name_v = str_value(vm, &name);
         let value_v = str_value(vm, &value);
         let local_v = str_value(vm, &local);
+        let ns_v = match ns_uri {
+            Some(s) => str_value(vm, &s),
+            None => Value::NULL,
+        };
+        let prefix_v = match prefix {
+            Some(p) => str_value(vm, &p),
+            None => Value::NULL,
+        };
         let obj = make_plain_object_with_proto(
             vm,
             host,
@@ -2382,7 +2476,15 @@ fn element_attributes(
             &[
                 ("name", name_v),
                 ("value", value_v),
+                ("nodeValue", value_v),
+                ("textContent", value_v),
                 ("localName", local_v),
+                ("namespaceURI", ns_v),
+                ("prefix", prefix_v),
+                ("ownerElement", this),
+                ("specified", Value::TRUE),
+                ("nodeType", Value::from_i32(2)),
+                ("nodeName", name_v),
             ],
         );
         items.push(obj);
@@ -2502,8 +2604,6 @@ attr_string_getter!(element_class_name_get, "class");
 attr_string_setter!(element_class_name_set, "class");
 attr_string_getter!(element_slot_get, "slot");
 attr_string_setter!(element_slot_set, "slot");
-attr_string_getter!(element_role_get, "role");
-attr_string_setter!(element_role_set, "role");
 
 fn element_scroll_metrics(vm: &mut Vm, node: NodeId) -> Option<wave_layout::query::ScrollMetrics> {
     with_state_mut(|s| s.page.scroll_metrics(node))
@@ -2750,13 +2850,19 @@ fn element_get_attribute_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: V
             let name_v = str_value(vm, &name);
             let value_v = str_value(vm, &text);
             let local_v = str_value(vm, &name);
-            let obj = make_plain_object(
+            let attr_proto = global_proto(vm, host, "Attr");
+            let obj = make_plain_object_with_proto(
                 vm,
                 host,
+                attr_proto,
                 &[
                     ("name", name_v),
                     ("value", value_v),
+                    ("nodeValue", value_v),
+                    ("textContent", value_v),
                     ("localName", local_v),
+                    ("namespaceURI", Value::NULL),
+                    ("prefix", Value::NULL),
                     ("ownerElement", this),
                     ("specified", Value::TRUE),
                     ("nodeType", Value::from_i32(2)),
@@ -3404,6 +3510,151 @@ fn element_attach_shadow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
 }
 
 // ---------------------------------------------------------------------------
+// ARIA IDL reflections (table-driven, installed on Element.prototype)
+// ---------------------------------------------------------------------------
+
+struct AriaSpec {
+    idl: &'static str,
+    attr: &'static str,
+    /// Empty means a plain nullable DOMString reflection.
+    keywords: &'static [&'static str],
+    invalid_val: Option<&'static str>,
+    default_val: Option<&'static str>,
+}
+
+const ARIA_SPECS: &[AriaSpec] = &[
+    AriaSpec { idl: "role", attr: "role", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaBrailleLabel", attr: "aria-braillelabel", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaBrailleRoleDescription", attr: "aria-brailleroledescription", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaColCount", attr: "aria-colcount", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaColIndex", attr: "aria-colindex", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaColIndexText", attr: "aria-colindextext", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaColSpan", attr: "aria-colspan", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaDescription", attr: "aria-description", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaKeyShortcuts", attr: "aria-keyshortcuts", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaLabel", attr: "aria-label", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaLevel", attr: "aria-level", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaPlaceholder", attr: "aria-placeholder", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaPosInSet", attr: "aria-posinset", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaRelevant", attr: "aria-relevant", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaRoleDescription", attr: "aria-roledescription", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaRowCount", attr: "aria-rowcount", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaRowIndex", attr: "aria-rowindex", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaRowIndexText", attr: "aria-rowindextext", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaRowSpan", attr: "aria-rowspan", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaSetSize", attr: "aria-setsize", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaValueMax", attr: "aria-valuemax", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaValueMin", attr: "aria-valuemin", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaValueNow", attr: "aria-valuenow", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaValueText", attr: "aria-valuetext", keywords: &[], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaAtomic", attr: "aria-atomic", keywords: &["true", "false"], invalid_val: Some("false"), default_val: None },
+    AriaSpec { idl: "ariaAutoComplete", attr: "aria-autocomplete", keywords: &["inline", "list", "both", "none"], invalid_val: Some("none"), default_val: Some("none") },
+    AriaSpec { idl: "ariaBusy", attr: "aria-busy", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaChecked", attr: "aria-checked", keywords: &["true", "false", "mixed"], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaCurrent", attr: "aria-current", keywords: &["page", "step", "location", "date", "time", "true", "false"], invalid_val: Some("true"), default_val: Some("false") },
+    AriaSpec { idl: "ariaDisabled", attr: "aria-disabled", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaExpanded", attr: "aria-expanded", keywords: &["true", "false"], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaHasPopup", attr: "aria-haspopup", keywords: &["true", "false", "menu", "dialog", "listbox", "tree", "grid"], invalid_val: Some("false"), default_val: None },
+    AriaSpec { idl: "ariaHidden", attr: "aria-hidden", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaInvalid", attr: "aria-invalid", keywords: &["true", "false", "spelling", "grammar"], invalid_val: Some("true"), default_val: Some("false") },
+    AriaSpec { idl: "ariaLive", attr: "aria-live", keywords: &["polite", "assertive", "off"], invalid_val: Some("off"), default_val: Some("off") },
+    AriaSpec { idl: "ariaModal", attr: "aria-modal", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaMultiLine", attr: "aria-multiline", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaMultiSelectable", attr: "aria-multiselectable", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaOrientation", attr: "aria-orientation", keywords: &["horizontal", "vertical"], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaPressed", attr: "aria-pressed", keywords: &["true", "false", "mixed"], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaReadOnly", attr: "aria-readonly", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaRequired", attr: "aria-required", keywords: &["true", "false"], invalid_val: Some("false"), default_val: Some("false") },
+    AriaSpec { idl: "ariaSelected", attr: "aria-selected", keywords: &["true", "false"], invalid_val: None, default_val: None },
+    AriaSpec { idl: "ariaSort", attr: "aria-sort", keywords: &["ascending", "descending", "other", "none"], invalid_val: Some("none"), default_val: Some("none") },
+];
+
+fn aria_removed_key(attr: &str) -> String {
+    format!("__ks_aria_removed_{attr}")
+}
+
+fn aria_get_magic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let spec = &ARIA_SPECS[magic as usize];
+    let node = this_node(vm, this)?;
+    let raw = attr_string(vm, node, spec.attr);
+    if spec.keywords.is_empty() {
+        return Ok(match raw {
+            Some(text) => str_value(vm, &text),
+            None => Value::NULL,
+        });
+    }
+    if let Some(text) = raw {
+        let lower = text.to_ascii_lowercase();
+        for &kw in spec.keywords {
+            if kw == lower.as_str() {
+                return Ok(str_value(vm, kw));
+            }
+        }
+        return Ok(match spec.invalid_val {
+            Some(v) => str_value(vm, v),
+            None => Value::NULL,
+        });
+    }
+    // A missing attribute returns its missing-value default, except after an IDL null setter
+    // removed it: nullable ARIA reflections then read as null.
+    let key = aria_removed_key(spec.attr);
+    if get_internal(vm, host, this, &key).is_some() {
+        return Ok(Value::NULL);
+    }
+    Ok(match spec.default_val {
+        Some(v) => str_value(vm, v),
+        None => Value::NULL,
+    })
+}
+
+fn aria_set_magic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let spec = &ARIA_SPECS[magic as usize];
+    let node = this_node(vm, this)?;
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        remove_attr_raw(vm, node, spec.attr);
+        if !spec.keywords.is_empty() {
+            let key = aria_removed_key(spec.attr);
+            set_internal(vm, host, this, &key, Value::TRUE);
+        }
+    } else {
+        let text = str_of(vm, host, value);
+        set_attr_raw(vm, node, spec.attr, &text);
+        if !spec.keywords.is_empty() {
+            let key = aria_removed_key(spec.attr);
+            set_internal(vm, host, this, &key, Value::UNDEFINED);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn install_aria_reflections(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, element: ObjectId) {
+    for (idx, spec) in ARIA_SPECS.iter().enumerate() {
+        let magic = idx as u16;
+        install_magic_accessor(
+            vm,
+            host,
+            element,
+            spec.idl,
+            Some((aria_get_magic, magic)),
+            Some((aria_set_magic, magic)),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // HTMLElement / SVGElement
 // ---------------------------------------------------------------------------
 
@@ -3438,7 +3689,14 @@ attr_string_getter!(html_title_get, "title");
 attr_string_setter!(html_title_set, "title");
 attr_string_getter!(html_lang_get, "lang");
 attr_string_setter!(html_lang_set, "lang");
-attr_string_getter!(html_dir_get, "dir");
+fn html_dir_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let canonical = attr_string(vm, node, "dir")
+        .map(|raw| raw.to_ascii_lowercase())
+        .filter(|lower| matches!(lower.as_str(), "ltr" | "rtl" | "auto"))
+        .unwrap_or_default();
+    Ok(str_value(vm, &canonical))
+}
 attr_string_setter!(html_dir_set, "dir");
 bool_attr_getter!(html_hidden_get, "hidden");
 bool_attr_setter!(html_hidden_set, "hidden");
@@ -3469,12 +3727,40 @@ fn html_access_key_label_get(
     Ok(str_value(vm, &label))
 }
 
+/// HTML "rules for parsing integers": leading ASCII whitespace, optional sign, then digits.
+fn parse_html_integer(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    let digits_start = i;
+    let mut value: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    Some(if negative { -value } else { value })
+}
+
 fn html_tab_index_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     if let Some(raw) = attr_string(vm, node, "tabindex")
-        && let Ok(n) = raw.trim().parse::<i32>()
+        && let Some(n) = parse_html_integer(&raw)
+        && n >= i64::from(i32::MIN)
+        && n <= i64::from(i32::MAX)
     {
-        return Ok(Value::from_i32(n));
+        return Ok(Value::from_i32(n as i32));
     }
     let tag = element_tag(vm, node);
     let default = match tag.as_str() {
@@ -3544,56 +3830,6 @@ fn html_inner_text_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, a
     });
     Ok(Value::UNDEFINED)
 }
-
-fn html_aria_label_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    Ok(attr_reflect_get(vm, node, "aria-label"))
-}
-fn html_aria_label_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let value = str_of(vm, host, arg(args, 0));
-    set_attr_raw(vm, node, "aria-label", &value);
-    Ok(Value::UNDEFINED)
-}
-
-macro_rules! nullable_attr_getter {
-    ($fn_name:ident, $attr:literal) => {
-        fn $fn_name(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
-            let node = this_node(vm, this)?;
-            match attr_string(vm, node, $attr) {
-                Some(s) => Ok(str_value(vm, &s)),
-                None => Ok(Value::NULL),
-            }
-        }
-    };
-}
-
-macro_rules! nullable_attr_setter {
-    ($fn_name:ident, $attr:literal) => {
-        fn $fn_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
-            let node = this_node(vm, this)?;
-            let value = arg(args, 0);
-            if value.is_nullish() {
-                remove_attr_raw(vm, node, $attr);
-            } else {
-                let text = str_of(vm, host, value);
-                set_attr_raw(vm, node, $attr, &text);
-            }
-            Ok(Value::UNDEFINED)
-        }
-    };
-}
-
-nullable_attr_getter!(html_aria_hidden_get, "aria-hidden");
-nullable_attr_setter!(html_aria_hidden_set, "aria-hidden");
-nullable_attr_getter!(html_aria_expanded_get, "aria-expanded");
-nullable_attr_setter!(html_aria_expanded_set, "aria-expanded");
-nullable_attr_getter!(html_aria_selected_get, "aria-selected");
-nullable_attr_setter!(html_aria_selected_set, "aria-selected");
-nullable_attr_getter!(html_aria_disabled_get, "aria-disabled");
-nullable_attr_setter!(html_aria_disabled_set, "aria-disabled");
-nullable_attr_getter!(html_aria_live_get, "aria-live");
-nullable_attr_setter!(html_aria_live_set, "aria-live");
 
 fn html_offset_metrics(vm: &mut Vm, node: NodeId) -> Option<(f32, f32, f32, f32, Option<NodeId>)> {
     with_state_mut(|s| s.page.offset_metrics(node)).map(|m| {
@@ -4716,21 +4952,704 @@ fn form_check_validity(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _
 }
 
 // ---------------------------------------------------------------------------
-// HTMLAnchorElement
+// HTMLAnchorElement / HTMLAreaElement / HTMLBaseElement
 // ---------------------------------------------------------------------------
 
-fn anchor_url(vm: &Vm, node: NodeId) -> Option<Url> {
-    let raw = attr_string(vm, node, "href")?;
-    if raw.is_empty() {
+#[derive(Clone)]
+struct AnchorParts {
+    href: String,
+    protocol: String,
+    username: String,
+    password: String,
+    host: String,
+    hostname: String,
+    port: String,
+    pathname: String,
+    search: String,
+    hash: String,
+    origin: String,
+}
+
+enum AnchorResolved {
+    Url(Url),
+    Parts(AnchorParts),
+}
+
+impl AnchorResolved {
+    fn parts(&self) -> AnchorParts {
+        match self {
+            AnchorResolved::Url(url) => anchor_parts_from_url(url),
+            AnchorResolved::Parts(parts) => parts.clone(),
+        }
+    }
+
+    fn into_url(self) -> Option<Url> {
+        match self {
+            AnchorResolved::Url(url) => Some(url),
+            AnchorResolved::Parts(parts) => Url::parse(&parts.href).ok(),
+        }
+    }
+}
+
+fn anchor_parts_from_url(url: &Url) -> AnchorParts {
+    let scheme = url.scheme();
+    let origin = if scheme == "blob" {
+        match Url::parse(url.path()) {
+            Ok(inner) if matches!(inner.scheme(), "http" | "https" | "file") => {
+                inner.origin().ascii_serialization()
+            }
+            _ => "null".to_owned(),
+        }
+    } else {
+        url.origin().ascii_serialization()
+    };
+    let host = match url.port() {
+        Some(port) => format!("{}:{}", url.host_str().unwrap_or(""), port),
+        None => url.host_str().unwrap_or("").to_owned(),
+    };
+    AnchorParts {
+        href: url.to_string(),
+        protocol: format!("{scheme}:"),
+        username: url.username().to_owned(),
+        password: url.password().unwrap_or("").to_owned(),
+        host,
+        hostname: url.host_str().unwrap_or("").to_owned(),
+        port: url.port().map(|p| p.to_string()).unwrap_or_default(),
+        pathname: url.path().to_owned(),
+        search: match url.query() {
+            Some(q) if !q.is_empty() => format!("?{q}"),
+            _ => String::new(),
+        },
+        hash: match url.fragment() {
+            Some(f) if !f.is_empty() => format!("#{f}"),
+            _ => String::new(),
+        },
+        origin,
+    }
+}
+
+fn preprocess_url_input(raw: &str) -> String {
+    let mut filtered = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        filtered.push(ch);
+    }
+    filtered
+        .trim_matches(|c: char| (c as u32) <= 0x20)
+        .to_owned()
+}
+
+fn scheme_colon_index(chars: &[char]) -> Option<usize> {
+    if chars.is_empty() || !chars[0].is_ascii_alphabetic() {
         return None;
     }
-    with_state(|s| s.resolve_url(&raw))
+    let mut i = 1;
+    while i < chars.len()
+        && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '+' | '-' | '.'))
+    {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == ':' {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn detect_scheme(input: &str) -> Option<String> {
+    let chars: Vec<char> = input.chars().collect();
+    let i = scheme_colon_index(&chars)?;
+    Some(chars[..i].iter().collect::<String>().to_ascii_lowercase())
+}
+
+fn normalize_special_slashes(input: &str, base: &Url) -> String {
+    if matches!(base.scheme(), "http" | "https" | "ws" | "wss" | "ftp") {
+        let bytes = input.as_bytes();
+        let mut n = 0;
+        while n < bytes.len() && (bytes[n] == b'/' || bytes[n] == b'\\') {
+            n += 1;
+        }
+        if n >= 2 {
+            let mut out = String::with_capacity(input.len() - n + 2);
+            out.push_str("//");
+            out.push_str(&input[n..]);
+            return out;
+        }
+    }
+    input.to_owned()
+}
+
+fn normalize_opaque_url(mut url: Url) -> Url {
+    let special = matches!(url.scheme(), "http" | "https" | "ws" | "wss" | "ftp" | "file");
+    if !special && url.cannot_be_a_base() {
+        let text = url.as_str().to_owned();
+        if let Some(colon) = text.find(':') {
+            let after = colon + 1;
+            let rest = &text[after..];
+            let end_rel = rest
+                .find(|c: char| c == '?' || c == '#')
+                .unwrap_or(rest.len());
+            if end_rel > 0 && rest.as_bytes()[end_rel - 1] == b' ' {
+                let mut fixed = String::with_capacity(text.len() + 2);
+                fixed.push_str(&text[..after + end_rel - 1]);
+                fixed.push_str("%20");
+                fixed.push_str(&text[after + end_rel..]);
+                if let Ok(parsed) = Url::parse(&fixed) {
+                    url = parsed;
+                }
+            }
+        }
+    } else if !url.cannot_be_a_base() {
+        let text = url.as_str().to_owned();
+        let mut path_end = text.len();
+        if let Some(fragment) = url.fragment() {
+            path_end -= fragment.len() + 1;
+        }
+        if let Some(query) = url.query() {
+            path_end -= query.len() + 1;
+        }
+        let path_len = url.path().len();
+        if path_end >= path_len {
+            let path_start = path_end - path_len;
+            if text[path_start..path_end].contains('^') {
+                let mut fixed = String::with_capacity(text.len() + 2);
+                fixed.push_str(&text[..path_start]);
+                fixed.push_str(&text[path_start..path_end].replace('^', "%5E"));
+                fixed.push_str(&text[path_end..]);
+                if let Ok(parsed) = Url::parse(&fixed) {
+                    url = parsed;
+                }
+            }
+        }
+    }
+    url
+}
+
+fn parse_xn_fallback(input: &str) -> Option<AnchorParts> {
+    let colon = input.find(':')?;
+    let scheme = input[..colon].to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let rest = input[colon + 1..].strip_prefix("//")?;
+    let auth_end = rest
+        .find(|c: char| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.contains('@') || authority.contains(':') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    if !host.contains("xn--") {
+        return None;
+    }
+    if !host
+        .split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+    {
+        return None;
+    }
+    let tail = &rest[auth_end..];
+    let (before_fragment, fragment) = match tail.find('#') {
+        Some(i) => (&tail[..i], Some(&tail[i + 1..])),
+        None => (tail, None),
+    };
+    let (path_part, query) = match before_fragment.find('?') {
+        Some(i) => (&before_fragment[..i], Some(&before_fragment[i + 1..])),
+        None => (before_fragment, None),
+    };
+    let special = matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp" | "file");
+    let pathname = if path_part.is_empty() && special {
+        "/".to_owned()
+    } else {
+        path_part.to_owned()
+    };
+    let mut href = format!("{scheme}://{host}{pathname}");
+    if let Some(q) = query {
+        href.push('?');
+        href.push_str(q);
+    }
+    if let Some(f) = fragment {
+        href.push('#');
+        href.push_str(f);
+    }
+    let origin = if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        format!("{scheme}://{host}")
+    } else {
+        "null".to_owned()
+    };
+    Some(AnchorParts {
+        href,
+        protocol: format!("{scheme}:"),
+        username: String::new(),
+        password: String::new(),
+        host: host.clone(),
+        hostname: host,
+        port: String::new(),
+        pathname,
+        search: query.map(|q| format!("?{q}")).unwrap_or_default(),
+        hash: fragment.map(|f| format!("#{f}")).unwrap_or_default(),
+        origin,
+    })
+}
+
+struct FileBase {
+    host: String,
+    path: Vec<String>,
+    query: Option<String>,
+}
+
+impl FileBase {
+    fn from_url(url: &Url) -> Self {
+        let host = url.host_str().unwrap_or("").to_owned();
+        let path_str = url.path();
+        let path = match path_str.strip_prefix('/') {
+            Some(stripped) => stripped.split('/').map(|s| s.to_owned()).collect(),
+            None => path_str.split('/').map(|s| s.to_owned()).collect(),
+        };
+        FileBase {
+            host,
+            path,
+            query: url.query().map(|q| q.to_owned()),
+        }
+    }
+}
+
+struct FileUrlState {
+    host: String,
+    path: Vec<String>,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum FileState {
+    File,
+    FileSlash,
+    FileHost,
+    PathStart,
+    Path,
+    Query,
+    Fragment,
+}
+
+enum UrlEncodeSet {
+    Path,
+    SpecialQuery,
+    Fragment,
+}
+
+fn percent_encode_url(text: &str, set: UrlEncodeSet) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let cp = ch as u32;
+        let encode = cp <= 0x20
+            || cp > 0x7e
+            || match set {
+                UrlEncodeSet::Path => {
+                    matches!(ch, '"' | '#' | '<' | '>' | '?' | '^' | '`' | '{' | '}')
+                }
+                UrlEncodeSet::SpecialQuery => matches!(ch, '"' | '#' | '<' | '>' | '\''),
+                UrlEncodeSet::Fragment => matches!(ch, '"' | '<' | '>' | '`'),
+            };
+        if encode {
+            let mut buf = [0u8; 4];
+            for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+                out.push('%');
+                out.push_str(&format!("{byte:02X}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn starts_with_windows_drive_letter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || !matches!(bytes[1], b':' | b'|') {
+        return false;
+    }
+    bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\' | b'?' | b'#')
+}
+
+fn is_windows_drive_letter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 2
+        && bytes[0].is_ascii_alphabetic()
+        && matches!(bytes[1], b':' | b'|')
+}
+
+fn is_normalized_windows_drive_letter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_double_dot_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        ".." | "%2e%2e"
+            | "%2e%2E"
+            | "%2E%2e"
+            | "%2E%2E"
+            | "%2e."
+            | "%2E."
+            | ".%2e"
+            | ".%2E"
+    )
+}
+
+fn is_single_dot_segment(seg: &str) -> bool {
+    matches!(seg, "." | "%2e" | "%2E")
+}
+
+fn shorten_file_path(url: &mut FileUrlState) {
+    if url.path.len() == 1 && is_normalized_windows_drive_letter(&url.path[0]) {
+        return;
+    }
+    url.path.pop();
+}
+
+fn percent_decode_host(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_file_host_buffer(buffer: &str) -> Option<String> {
+    if buffer.is_empty() {
+        return Some(String::new());
+    }
+    if buffer.starts_with('[') {
+        if !buffer.ends_with(']') {
+            return None;
+        }
+        let parsed = Url::parse(&format!("http://{buffer}/")).ok()?;
+        return Some(parsed.host_str()?.to_owned());
+    }
+    let decoded = percent_decode_host(buffer)?;
+    let lower = decoded.to_ascii_lowercase();
+    for ch in lower.chars() {
+        if (ch as u32) <= 0x20 || (ch as u32) > 0x7e {
+            return None;
+        }
+        if matches!(
+            ch,
+            ':' | '/' | '?' | '#' | '@' | '[' | '\\' | ']' | '^' | '|' | '<' | '>' | '%'
+        ) {
+            return None;
+        }
+    }
+    if lower == "localhost" {
+        return Some(String::new());
+    }
+    if let Ok(parsed) = Url::parse(&format!("http://{lower}/"))
+        && let Some(host) = parsed.host_str()
+    {
+        return Some(host.to_owned());
+    }
+    if lower.contains("xn--") {
+        let labels_ok = lower.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+        if labels_ok {
+            return Some(lower);
+        }
+    }
+    None
+}
+
+fn finish_file_url(url: &FileUrlState) -> AnchorParts {
+    let mut pathname = String::new();
+    for segment in &url.path {
+        pathname.push('/');
+        pathname.push_str(segment);
+    }
+    let mut href = format!("file://{}{}", url.host, pathname);
+    let search = match &url.query {
+        Some(q) if !q.is_empty() => format!("?{q}"),
+        _ => String::new(),
+    };
+    let hash = match &url.fragment {
+        Some(f) if !f.is_empty() => format!("#{f}"),
+        _ => String::new(),
+    };
+    if let Some(q) = &url.query {
+        href.push('?');
+        href.push_str(q);
+    }
+    if let Some(f) = &url.fragment {
+        href.push('#');
+        href.push_str(f);
+    }
+    AnchorParts {
+        href,
+        protocol: "file:".to_owned(),
+        username: String::new(),
+        password: String::new(),
+        host: url.host.clone(),
+        hostname: url.host.clone(),
+        port: String::new(),
+        pathname,
+        search,
+        hash,
+        origin: "null".to_owned(),
+    }
+}
+
+fn parse_file_url_parts(pre: &str, base: &Url) -> Option<AnchorParts> {
+    let chars: Vec<char> = pre.chars().collect();
+    let base_file = if base.scheme() == "file" {
+        Some(FileBase::from_url(base))
+    } else {
+        None
+    };
+    let ptr = if let Some(colon) = scheme_colon_index(&chars) {
+        let scheme: String = chars[..colon].iter().collect::<String>().to_ascii_lowercase();
+        if scheme != "file" {
+            return None;
+        }
+        colon as isize + 1
+    } else {
+        if base_file.is_none() {
+            return None;
+        }
+        0
+    };
+    let mut state = FileState::File;
+    let mut pointer = ptr;
+    let mut buffer = String::new();
+    let n = chars.len() as isize;
+    let mut url = FileUrlState {
+        host: String::new(),
+        path: Vec::new(),
+        query: None,
+        fragment: None,
+    };
+    loop {
+        let ch: Option<char> = if pointer >= 0 && pointer < n {
+            Some(chars[pointer as usize])
+        } else {
+            None
+        };
+        match state {
+            FileState::File => {
+                url.host.clear();
+                if matches!(ch, Some('/') | Some('\\')) {
+                    state = FileState::FileSlash;
+                } else if let Some(base_file) = base_file.as_ref() {
+                    url.host = base_file.host.clone();
+                    url.path = base_file.path.clone();
+                    url.query = base_file.query.clone();
+                    match ch {
+                        Some('?') => {
+                            url.query = Some(String::new());
+                            state = FileState::Query;
+                        }
+                        Some('#') => {
+                            url.fragment = Some(String::new());
+                            state = FileState::Fragment;
+                        }
+                        Some(_) => {
+                            url.query = None;
+                            let slice: String = if pointer >= 0 {
+                                chars[pointer as usize..].iter().collect()
+                            } else {
+                                String::new()
+                            };
+                            if !starts_with_windows_drive_letter(&slice) {
+                                shorten_file_path(&mut url);
+                            } else {
+                                url.path.clear();
+                            }
+                            state = FileState::Path;
+                            pointer -= 1;
+                        }
+                        None => {}
+                    }
+                } else {
+                    state = FileState::Path;
+                    pointer -= 1;
+                }
+            }
+            FileState::FileSlash => {
+                if matches!(ch, Some('/') | Some('\\')) {
+                    state = FileState::FileHost;
+                } else {
+                    if let Some(base_file) = base_file.as_ref() {
+                        url.host = base_file.host.clone();
+                        let slice: String = if pointer >= 0 {
+                            chars[pointer as usize..].iter().collect()
+                        } else {
+                            String::new()
+                        };
+                        if !starts_with_windows_drive_letter(&slice)
+                            && !base_file.path.is_empty()
+                            && is_normalized_windows_drive_letter(&base_file.path[0])
+                        {
+                            url.path.push(base_file.path[0].clone());
+                        }
+                    }
+                    state = FileState::Path;
+                    pointer -= 1;
+                }
+            }
+            FileState::FileHost => {
+                if ch.is_none() || matches!(ch, Some('/') | Some('\\') | Some('?') | Some('#')) {
+                    pointer -= 1;
+                    if is_windows_drive_letter(&buffer) {
+                        state = FileState::Path;
+                    } else if buffer.is_empty() {
+                        url.host.clear();
+                        state = FileState::PathStart;
+                    } else {
+                        let host = parse_file_host_buffer(&buffer)?;
+                        url.host = host;
+                        buffer.clear();
+                        state = FileState::PathStart;
+                    }
+                } else if let Some(c) = ch {
+                    buffer.push(c);
+                }
+            }
+            FileState::PathStart => {
+                state = FileState::Path;
+                if !matches!(ch, Some('/') | Some('\\')) {
+                    pointer -= 1;
+                }
+            }
+            FileState::Path => {
+                if ch.is_none() || matches!(ch, Some('/') | Some('\\') | Some('?') | Some('#')) {
+                    let is_sep = matches!(ch, Some('/') | Some('\\'));
+                    let seg = buffer.clone();
+                    if is_double_dot_segment(&seg) {
+                        shorten_file_path(&mut url);
+                        if !is_sep {
+                            url.path.push(String::new());
+                        }
+                    } else if is_single_dot_segment(&seg) {
+                        if !is_sep {
+                            url.path.push(String::new());
+                        }
+                    } else {
+                        let out = if url.path.is_empty() && is_windows_drive_letter(&seg) {
+                            let mut fixed = String::new();
+                            fixed.push(seg.chars().next().unwrap_or('a'));
+                            fixed.push(':');
+                            fixed
+                        } else {
+                            seg
+                        };
+                        url.path.push(percent_encode_url(&out, UrlEncodeSet::Path));
+                    }
+                    buffer.clear();
+                    match ch {
+                        Some('?') => {
+                            url.query = Some(String::new());
+                            state = FileState::Query;
+                        }
+                        Some('#') => {
+                            url.fragment = Some(String::new());
+                            state = FileState::Fragment;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(c) = ch {
+                    buffer.push(c);
+                }
+            }
+            FileState::Query => {
+                if ch.is_none() || ch == Some('#') {
+                    url.query = Some(percent_encode_url(&buffer, UrlEncodeSet::SpecialQuery));
+                    buffer.clear();
+                    if ch == Some('#') {
+                        url.fragment = Some(String::new());
+                        state = FileState::Fragment;
+                    }
+                } else if let Some(c) = ch {
+                    buffer.push(c);
+                }
+            }
+            FileState::Fragment => {
+                if ch.is_none() {
+                    url.fragment = Some(percent_encode_url(&buffer, UrlEncodeSet::Fragment));
+                    buffer.clear();
+                } else if let Some(c) = ch {
+                    buffer.push(c);
+                }
+            }
+        }
+        if pointer >= n {
+            return Some(finish_file_url(&url));
+        }
+        pointer += 1;
+    }
+}
+
+fn parse_anchor_href(raw: &str) -> Option<AnchorResolved> {
+    let pre = preprocess_url_input(raw);
+    let base = with_state(|s| s.page.doc.base_url().clone());
+    let scheme = detect_scheme(&pre);
+    if scheme.as_deref() == Some("file") || (scheme.is_none() && base.scheme() == "file") {
+        return parse_file_url_parts(&pre, &base).map(AnchorResolved::Parts);
+    }
+    let input = normalize_special_slashes(&pre, &base);
+    if let Ok(url) = base.join(&input) {
+        return Some(AnchorResolved::Url(normalize_opaque_url(url)));
+    }
+    parse_xn_fallback(&input).map(AnchorResolved::Parts)
+}
+
+fn anchor_resolved(vm: &Vm, node: NodeId) -> Option<AnchorResolved> {
+    let raw = attr_string(vm, node, "href")?;
+    parse_anchor_href(&raw)
 }
 
 fn anchor_href_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let href = resolve_url_attr(vm, node, "href");
-    Ok(str_value(vm, &href))
+    let Some(raw) = attr_string(vm, node, "href") else {
+        return Ok(str_value(vm, ""));
+    };
+    match parse_anchor_href(&raw) {
+        Some(resolved) => {
+            let href = resolved.parts().href;
+            Ok(str_value(vm, &href))
+        }
+        None => Ok(str_value(vm, &raw)),
+    }
 }
 
 fn anchor_href_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -4751,27 +5670,25 @@ attr_string_setter!(anchor_type_set, "type");
 
 fn anchor_component_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value], which: AnchorPart) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let Some(url) = anchor_url(vm, node) else {
-        return Ok(str_value(vm, ""));
+    let Some(resolved) = anchor_resolved(vm, node) else {
+        let out = match which {
+            AnchorPart::Protocol => ":",
+            _ => "",
+        };
+        return Ok(str_value(vm, out));
     };
+    let parts = resolved.parts();
     let out = match which {
-        AnchorPart::Protocol => format!("{}:", url.scheme()),
-        AnchorPart::Host => match url.port() {
-            Some(port) => format!("{}:{}", url.host_str().unwrap_or(""), port),
-            None => url.host_str().unwrap_or("").to_owned(),
-        },
-        AnchorPart::Hostname => url.host_str().unwrap_or("").to_owned(),
-        AnchorPart::Port => url.port().map(|p| p.to_string()).unwrap_or_default(),
-        AnchorPart::Pathname => url.path().to_owned(),
-        AnchorPart::Search => url
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default(),
-        AnchorPart::Hash => url
-            .fragment()
-            .map(|f| format!("#{f}"))
-            .unwrap_or_default(),
-        AnchorPart::Origin => url.origin().ascii_serialization(),
+        AnchorPart::Protocol => parts.protocol,
+        AnchorPart::Username => parts.username,
+        AnchorPart::Password => parts.password,
+        AnchorPart::Host => parts.host,
+        AnchorPart::Hostname => parts.hostname,
+        AnchorPart::Port => parts.port,
+        AnchorPart::Pathname => parts.pathname,
+        AnchorPart::Search => parts.search,
+        AnchorPart::Hash => parts.hash,
+        AnchorPart::Origin => parts.origin,
     };
     Ok(str_value(vm, &out))
 }
@@ -4779,6 +5696,8 @@ fn anchor_component_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value,
 #[derive(Clone, Copy)]
 enum AnchorPart {
     Protocol,
+    Username,
+    Password,
     Host,
     Hostname,
     Port,
@@ -4797,6 +5716,8 @@ macro_rules! anchor_component_getter {
 }
 
 anchor_component_getter!(anchor_protocol_get, Protocol);
+anchor_component_getter!(anchor_username_get, Username);
+anchor_component_getter!(anchor_password_get, Password);
 anchor_component_getter!(anchor_host_get, Host);
 anchor_component_getter!(anchor_hostname_get, Hostname);
 anchor_component_getter!(anchor_port_get, Port);
@@ -4812,9 +5733,12 @@ fn anchor_apply_url_change(
     raw_value: String,
     change: impl FnOnce(&mut Url, &str),
 ) {
-    let mut url = anchor_url(vm, node).unwrap_or_else(|| {
-        with_state(|s| s.url.clone())
-    });
+    let Some(resolved) = anchor_resolved(vm, node) else {
+        return;
+    };
+    let Some(mut url) = resolved.into_url() else {
+        return;
+    };
     change(&mut url, &raw_value);
     let serialized = url.to_string();
     set_attr_raw(vm, node, "href", &serialized);
@@ -4831,21 +5755,61 @@ fn anchor_protocol_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, a
     Ok(Value::UNDEFINED)
 }
 
+fn anchor_username_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    anchor_apply_url_change(vm, host, node, value, |url, value| {
+        if url.cannot_be_a_base() || url.host_str().is_none() {
+            return;
+        }
+        let _ = url.set_username(value);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn anchor_password_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    anchor_apply_url_change(vm, host, node, value, |url, value| {
+        if url.cannot_be_a_base() || url.host_str().is_none() {
+            return;
+        }
+        let _ = url.set_password(if value.is_empty() { None } else { Some(value) });
+    });
+    Ok(Value::UNDEFINED)
+}
+
 fn anchor_host_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        if value.is_empty() {
+        if url.cannot_be_a_base() {
             return;
         }
-        if let Some((host, port)) = value.rsplit_once(':')
-            && let Ok(p) = port.parse::<u16>()
-        {
-            let _ = url.set_host(Some(host));
-            let _ = url.set_port(Some(p));
+        let trimmed = value.trim_matches(|c: char| (c as u32) <= 0x20);
+        if trimmed.is_empty() {
+            let _ = url.set_host(None);
             return;
         }
-        let _ = url.set_host(Some(value));
+        let (host_part, port_part) = if trimmed.starts_with('[') {
+            match trimmed.find(']') {
+                Some(i) => (&trimmed[..=i], trimmed[i + 1..].strip_prefix(':')),
+                None => (trimmed, None),
+            }
+        } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (trimmed, None)
+        };
+        if url.set_host(Some(host_part)).is_ok() {
+            if let Some(p) = port_part {
+                if p.is_empty() {
+                    let _ = url.set_port(None);
+                } else if let Ok(port) = p.parse::<u16>() {
+                    let _ = url.set_port(Some(port));
+                }
+            }
+        }
     });
     Ok(Value::UNDEFINED)
 }
@@ -4854,7 +5818,18 @@ fn anchor_hostname_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, a
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        let _ = url.set_host(Some(value));
+        if url.cannot_be_a_base() {
+            return;
+        }
+        let trimmed = value.trim_matches(|c: char| (c as u32) <= 0x20);
+        if trimmed.is_empty() {
+            let _ = url.set_host(None);
+            return;
+        }
+        if !trimmed.starts_with('[') && trimmed.contains(':') {
+            return;
+        }
+        let _ = url.set_host(Some(trimmed));
     });
     Ok(Value::UNDEFINED)
 }
@@ -4863,6 +5838,9 @@ fn anchor_port_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args:
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
+        if url.cannot_be_a_base() || url.host_str().is_none() {
+            return;
+        }
         if value.is_empty() {
             let _ = url.set_port(None);
         } else if let Ok(port) = value.parse::<u16>() {
@@ -4876,6 +5854,9 @@ fn anchor_pathname_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, a
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
+        if url.cannot_be_a_base() {
+            return;
+        }
         url.set_path(value);
     });
     Ok(Value::UNDEFINED)
@@ -4885,10 +5866,10 @@ fn anchor_search_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, arg
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        let query = value.strip_prefix('?').unwrap_or(value);
-        if query.is_empty() {
+        if value.is_empty() {
             url.set_query(None);
         } else {
+            let query = value.strip_prefix('?').unwrap_or(value);
             url.set_query(Some(query));
         }
     });
@@ -4899,10 +5880,10 @@ fn anchor_hash_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args:
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     anchor_apply_url_change(vm, host, node, value, |url, value| {
-        let frag = value.strip_prefix('#').unwrap_or(value);
-        if frag.is_empty() {
+        if value.is_empty() {
             url.set_fragment(None);
         } else {
+            let frag = value.strip_prefix('#').unwrap_or(value);
             url.set_fragment(Some(frag));
         }
     });
@@ -4912,6 +5893,12 @@ fn anchor_hash_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args:
 fn anchor_to_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     anchor_href_get(vm, host, this, args)
 }
+
+// HTMLBaseElement href/target reflect content attributes.
+attr_string_getter!(base_href_get, "href");
+attr_string_setter!(base_href_set, "href");
+attr_string_getter!(base_target_get, "target");
+attr_string_setter!(base_target_set, "target");
 
 // ---------------------------------------------------------------------------
 // HTMLLinkElement / HTMLScriptElement / HTMLStyleElement
@@ -5298,8 +6285,161 @@ fn iframe_content_document(
     Ok(doc_val)
 }
 
-fn iframe_null_get(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    Ok(Value::NULL)
+fn validate_iframe_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    input: &str,
+) -> Result<String, JsError> {
+    match with_state(|s| s.resolve_url(input)) {
+        Some(url) => Ok(url.to_string()),
+        None => Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL")),
+    }
+}
+
+fn iframe_content_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if !is_connected(vm, node) {
+        return Ok(Value::NULL);
+    }
+    if let Some(win) = get_internal(vm, host, this, "__ks_iframe_window") {
+        return Ok(win);
+    }
+    let proto = IFRAME_WINDOW_PROTO.with(|c| c.get());
+    let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
+    header.proto = proto.or(vm.intrinsics.object_proto);
+    let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
+    let win = Value::from_object(id);
+    set_internal(vm, host, win, "__ks_iframe_host", this);
+    set_internal(vm, host, this, "__ks_iframe_window", win);
+    Ok(win)
+}
+
+fn iframe_window_document_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(host_el) = get_internal(vm, host, this, "__ks_iframe_host") else {
+        return Ok(Value::NULL);
+    };
+    iframe_content_document(vm, host, host_el, &[])
+}
+
+fn iframe_window_dom_exception_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let atom = vm.intern("DOMException");
+    Ok(vm
+        .global_binding(atom)
+        .map(|binding| binding.value)
+        .unwrap_or(Value::UNDEFINED))
+}
+
+fn new_iframe_location_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: Value,
+) -> Value {
+    let proto = IFRAME_LOCATION_PROTO.with(|c| c.get());
+    let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
+    header.proto = proto.or(vm.intrinsics.object_proto);
+    let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
+    let loc = Value::from_object(id);
+    if let Some(host_el) = get_internal(vm, host, window, "__ks_iframe_host") {
+        set_internal(vm, host, loc, "__ks_iframe_host", host_el);
+    }
+    set_internal(vm, host, window, "__ks_iframe_location", loc);
+    loc
+}
+
+fn iframe_window_location_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(loc) = get_internal(vm, host, this, "__ks_iframe_location") {
+        return Ok(loc);
+    }
+    Ok(new_iframe_location_object(vm, host, this))
+}
+
+fn iframe_location_href_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(href) = get_internal(vm, host, this, "__ks_iframe_href") {
+        return Ok(href);
+    }
+    Ok(str_value(vm, "about:blank"))
+}
+
+fn iframe_location_href_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = str_of(vm, host, arg(args, 0));
+    let url = validate_iframe_url(vm, host, &input)?;
+    let href = str_value(vm, &url);
+    set_internal(vm, host, this, "__ks_iframe_href", href);
+    Ok(Value::UNDEFINED)
+}
+
+fn iframe_window_location_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = str_of(vm, host, arg(args, 0));
+    let url = validate_iframe_url(vm, host, &input)?;
+    let href = str_value(vm, &url);
+    let loc = match get_internal(vm, host, this, "__ks_iframe_location") {
+        Some(loc) => loc,
+        None => new_iframe_location_object(vm, host, this),
+    };
+    set_internal(vm, host, loc, "__ks_iframe_href", href);
+    Ok(Value::UNDEFINED)
+}
+
+fn iframe_location_assign(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    iframe_location_href_set(vm, host, this, args)
+}
+
+fn iframe_location_reload(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+fn iframe_location_to_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    iframe_location_href_get(vm, host, this, args)
 }
 
 fn template_content_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -5649,13 +6789,127 @@ fn doc_doctype(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &
     });
     Ok(wrap_opt(vm, node))
 }
-fn doc_title_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    let title = with_state(|s| s.page.title());
-    Ok(str_value(vm, &title))
+/// Collapses ASCII whitespace runs to a single space and trims the ends.
+fn collapse_ascii_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if matches!(ch, '\t' | '\n' | '\x0C' | '\r' | ' ') {
+            pending_space = true;
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+        }
+    }
+    out
 }
-fn doc_title_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let title = arg_str(vm, host, args, 0);
-    with_state_mut(|s| s.page.set_title(&title));
+
+fn element_ns_and_name(vm: &Vm, node: NodeId) -> (Option<NamespaceId>, String) {
+    with_state(|s| {
+        let ns = s.page.namespace(node);
+        let name = s.page.local_name(node).map(|n| n.to_string()).unwrap_or_default();
+        (ns, name)
+    })
+}
+
+fn doc_title_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let root = doc_root_for_this(vm, this);
+    let Some(de) = with_state(|s| s.page.document_element_of(root)) else {
+        return Ok(str_value(vm, ""));
+    };
+    let (de_ns, de_name) = element_ns_and_name(vm, de);
+    if de_ns == Some(NamespaceId::Html) && de_name == "html" {
+        if let Some(head) = with_state(|s| s.page.head_element_of(root)) {
+            for child in element_children_of(vm, head) {
+                let (ns, name) = element_ns_and_name(vm, child);
+                if ns == Some(NamespaceId::Html) && name == "title" {
+                    let text = with_state(|s| s.page.text_content(child));
+                    return Ok(str_value(vm, &collapse_ascii_whitespace(&text)));
+                }
+            }
+        }
+        return Ok(str_value(vm, ""));
+    }
+    if de_ns == Some(NamespaceId::Svg) {
+        if de_name == "svg" {
+            for child in element_children_of(vm, de) {
+                let (ns, name) = element_ns_and_name(vm, child);
+                if ns == Some(NamespaceId::Svg) && name == "title" {
+                    let text = with_state(|s| s.page.text_content(child));
+                    return Ok(str_value(vm, &collapse_ascii_whitespace(&text)));
+                }
+            }
+            return Ok(str_value(vm, ""));
+        }
+        let titles = with_state(|s| s.page.get_elements_by_tag_name(root, "title"));
+        for node in titles {
+            let (ns, name) = element_ns_and_name(vm, node);
+            if ns == Some(NamespaceId::Html) && name == "title" {
+                let text = with_state(|s| s.page.text_content(node));
+                return Ok(str_value(vm, &collapse_ascii_whitespace(&text)));
+            }
+        }
+    }
+    Ok(str_value(vm, ""))
+}
+
+fn doc_title_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let title = str_of(vm, host, arg(args, 0));
+    let root = doc_root_for_this(vm, this);
+    let Some(de) = with_state(|s| s.page.document_element_of(root)) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let (de_ns, de_name) = element_ns_and_name(vm, de);
+    if de_ns == Some(NamespaceId::Html) && de_name == "html" {
+        let Some(head) = with_state(|s| s.page.head_element_of(root)) else {
+            return Ok(Value::UNDEFINED);
+        };
+        let mut existing = None;
+        for child in element_children_of(vm, head) {
+            let (ns, name) = element_ns_and_name(vm, child);
+            if ns == Some(NamespaceId::Html) && name == "title" {
+                existing = Some(child);
+                break;
+            }
+        }
+        let title_node = existing.unwrap_or_else(|| {
+            with_state_mut(|s| {
+                let el = s
+                    .page
+                    .doc
+                    .create_element(LocalName::from("title"), NamespaceId::Html, None);
+                s.page.doc.append_child(head, el);
+                el
+            })
+        });
+        with_state_mut(|s| s.page.set_text_content(title_node, &title));
+        return Ok(Value::UNDEFINED);
+    }
+    if de_ns == Some(NamespaceId::Svg) && de_name == "svg" {
+        let mut existing = None;
+        for child in element_children_of(vm, de) {
+            let (ns, name) = element_ns_and_name(vm, child);
+            if ns == Some(NamespaceId::Svg) && name == "title" {
+                existing = Some(child);
+                break;
+            }
+        }
+        let title_node = existing.unwrap_or_else(|| {
+            with_state_mut(|s| {
+                let el = s
+                    .page
+                    .doc
+                    .create_element(LocalName::from("title"), NamespaceId::Svg, None);
+                let first = s.page.first_child(de);
+                s.page.insert_before(de, el, first);
+                el
+            })
+        });
+        with_state_mut(|s| s.page.set_text_content(title_node, &title));
+    }
     Ok(Value::UNDEFINED)
 }
 fn doc_url_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -6535,8 +7789,17 @@ fn doc_create_node_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Va
 }
 fn doc_create_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let name = arg_str(vm, host, args, 0);
-    let local = name.to_ascii_lowercase();
-    let name_v = str_value(vm, &name);
+    if name.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The name provided is empty.",
+        ));
+    }
+    let is_xml = get_internal(vm, host, this, "__ks_xml_document").is_some();
+    let local = if is_xml { name.clone() } else { name.to_ascii_lowercase() };
+    let name_v = str_value(vm, &local);
     let local_v = str_value(vm, &local);
     let empty = str_value(vm, "");
     let attr_proto = global_proto(vm, host, "Attr");
@@ -6547,6 +7810,8 @@ fn doc_create_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, 
         &[
             ("name", name_v),
             ("localName", local_v),
+            ("namespaceURI", Value::NULL),
+            ("prefix", Value::NULL),
             ("value", empty),
             ("specified", Value::TRUE),
             ("ownerElement", Value::NULL),
@@ -6555,6 +7820,60 @@ fn doc_create_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, 
             ("nodeName", name_v),
         ],
     ))
+}
+
+fn attr_value_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    match get_prop(vm, host, this, "value") {
+        Ok(v) if !v.is_undefined() => Ok(v),
+        _ => Ok(str_value(vm, "")),
+    }
+}
+
+fn attr_value_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let text = str_of(vm, host, arg(args, 0));
+    let value = str_value(vm, &text);
+    set_prop(vm, host, this, "value", value)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn doc_create_cdata_section(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let is_html = get_internal(vm, host, this, "__ks_xml_document").is_none();
+    if is_html {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "CDATA sections are not supported in HTML documents.",
+        ));
+    }
+    let data = arg_str(vm, host, args, 0);
+    if data.contains("]]>") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The data provided contains ']]>'.",
+        ));
+    }
+    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let node = with_state_mut(|s| s.page.create_text_node(&data));
+    let val = wrap_node(vm, node);
+    stamp_cdata(vm, host, val);
+    if detached {
+        set_internal(vm, host, val, "__ks_owner_document", this);
+    }
+    Ok(val)
+}
+
+fn stamp_cdata(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, val: Value) {
+    if let Some(proto) = CDATA_PROTO.with(|c| c.get())
+        && let Some(obj) = val.as_object()
+    {
+        let mut header = vm.heap.header(obj);
+        header.proto = Some(proto);
+        vm.heap.set_header(obj, &header);
+    }
+    set_internal(vm, host, val, "__ks_cdata", Value::TRUE);
 }
 fn doc_exit_fullscreen(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     set_internal(vm, host, this, "__ks_fullscreen_element", Value::NULL);
@@ -6701,6 +8020,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let node = child_proto(vm, event_target);
     let character_data = child_proto(vm, node);
     let text = child_proto(vm, character_data);
+    let cdata_section = child_proto(vm, text);
+    CDATA_PROTO.with(|c| c.set(Some(cdata_section)));
     let comment = child_proto(vm, character_data);
     let processing_instruction = child_proto(vm, character_data);
     PI_PROTO.with(|c| c.set(Some(processing_instruction)));
@@ -6724,6 +8045,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let html_button = child_proto(vm, html_element);
     let html_form = child_proto(vm, html_element);
     let html_anchor = child_proto(vm, html_element);
+    let html_area = child_proto(vm, html_element);
+    let html_base = child_proto(vm, html_element);
     let html_link = child_proto(vm, html_element);
     let html_script = child_proto(vm, html_element);
     let html_style = child_proto(vm, html_element);
@@ -6810,6 +8133,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             ("button", html_button),
             ("form", html_form),
             ("a", html_anchor),
+            ("area", html_area),
+            ("base", html_base),
             ("link", html_link),
             ("script", html_script),
             ("style", html_style),
@@ -6928,6 +8253,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, character_data, "previousElementSibling", Some(char_data_prev_element_sibling), None);
 
     install_ctor(vm, host, "Text", text, text_ctor);
+    install_ctor(vm, host, "CDATASection", cdata_section, ctor_illegal);
     install_ctor(vm, host, "Comment", comment, comment_ctor);
     install_ctor(vm, host, "ProcessingInstruction", processing_instruction, ctor_illegal);
     install_accessor(vm, host, processing_instruction, "target", Some(pi_target), None);
@@ -6948,6 +8274,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_ctor(vm, host, "DOMImplementation", dom_implementation, ctor_illegal);
     install_ctor(vm, host, "NamedNodeMap", named_node_map, ctor_illegal);
     install_ctor(vm, host, "Attr", attr_proto, ctor_illegal);
+    install_accessor(vm, host, attr_proto, "nodeValue", Some(attr_value_get), Some(attr_value_set));
+    install_accessor(vm, host, attr_proto, "textContent", Some(attr_value_get), Some(attr_value_set));
 
     // ---- NodeList / HTMLCollection / DOMRect ----
     for proto in [node_list, html_collection] {
@@ -6987,7 +8315,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, element, "id", Some(element_id_get), Some(element_id_set));
     install_accessor(vm, host, element, "className", Some(element_class_name_get), Some(element_class_name_set));
     install_accessor(vm, host, element, "slot", Some(element_slot_get), Some(element_slot_set));
-    install_accessor(vm, host, element, "role", Some(element_role_get), Some(element_role_set));
+    install_aria_reflections(vm, host, element);
     install_accessor(vm, host, element, "clientWidth", Some(element_client_width), None);
     install_accessor(vm, host, element, "clientHeight", Some(element_client_height), None);
     install_accessor(vm, host, element, "clientTop", Some(element_client_top), None);
@@ -7058,12 +8386,6 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_element, "nonce", Some(html_nonce_get), Some(html_nonce_set));
     install_accessor(vm, host, html_element, "accessKey", Some(html_access_key_get), Some(html_access_key_set));
     install_accessor(vm, host, html_element, "accessKeyLabel", Some(html_access_key_label_get), None);
-    install_accessor(vm, host, html_element, "ariaLabel", Some(html_aria_label_get), Some(html_aria_label_set));
-    install_accessor(vm, host, html_element, "ariaHidden", Some(html_aria_hidden_get), Some(html_aria_hidden_set));
-    install_accessor(vm, host, html_element, "ariaExpanded", Some(html_aria_expanded_get), Some(html_aria_expanded_set));
-    install_accessor(vm, host, html_element, "ariaSelected", Some(html_aria_selected_get), Some(html_aria_selected_set));
-    install_accessor(vm, host, html_element, "ariaDisabled", Some(html_aria_disabled_get), Some(html_aria_disabled_set));
-    install_accessor(vm, host, html_element, "ariaLive", Some(html_aria_live_get), Some(html_aria_live_set));
     install_accessor(vm, host, html_element, "offsetWidth", Some(html_offset_width), None);
     install_accessor(vm, host, html_element, "offsetHeight", Some(html_offset_height), None);
     install_accessor(vm, host, html_element, "offsetTop", Some(html_offset_top), None);
@@ -7181,6 +8503,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_anchor, "download", Some(anchor_download_get), Some(anchor_download_set));
     install_accessor(vm, host, html_anchor, "type", Some(anchor_type_get), Some(anchor_type_set));
     install_accessor(vm, host, html_anchor, "protocol", Some(anchor_protocol_get), Some(anchor_protocol_set));
+    install_accessor(vm, host, html_anchor, "username", Some(anchor_username_get), Some(anchor_username_set));
+    install_accessor(vm, host, html_anchor, "password", Some(anchor_password_get), Some(anchor_password_set));
     install_accessor(vm, host, html_anchor, "host", Some(anchor_host_get), Some(anchor_host_set));
     install_accessor(vm, host, html_anchor, "hostname", Some(anchor_hostname_get), Some(anchor_hostname_set));
     install_accessor(vm, host, html_anchor, "port", Some(anchor_port_get), Some(anchor_port_set));
@@ -7189,6 +8513,28 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_anchor, "hash", Some(anchor_hash_get), Some(anchor_hash_set));
     install_accessor(vm, host, html_anchor, "origin", Some(anchor_origin_get), None);
     install_method(vm, host, html_anchor, "toString", anchor_to_string);
+
+    install_ctor(vm, host, "HTMLAreaElement", html_area, ctor_illegal);
+    install_accessor(vm, host, html_area, "href", Some(anchor_href_get), Some(anchor_href_set));
+    install_accessor(vm, host, html_area, "target", Some(anchor_target_get), Some(anchor_target_set));
+    install_accessor(vm, host, html_area, "rel", Some(anchor_rel_get), Some(anchor_rel_set));
+    install_accessor(vm, host, html_area, "download", Some(anchor_download_get), Some(anchor_download_set));
+    install_accessor(vm, host, html_area, "type", Some(anchor_type_get), Some(anchor_type_set));
+    install_accessor(vm, host, html_area, "protocol", Some(anchor_protocol_get), Some(anchor_protocol_set));
+    install_accessor(vm, host, html_area, "username", Some(anchor_username_get), Some(anchor_username_set));
+    install_accessor(vm, host, html_area, "password", Some(anchor_password_get), Some(anchor_password_set));
+    install_accessor(vm, host, html_area, "host", Some(anchor_host_get), Some(anchor_host_set));
+    install_accessor(vm, host, html_area, "hostname", Some(anchor_hostname_get), Some(anchor_hostname_set));
+    install_accessor(vm, host, html_area, "port", Some(anchor_port_get), Some(anchor_port_set));
+    install_accessor(vm, host, html_area, "pathname", Some(anchor_pathname_get), Some(anchor_pathname_set));
+    install_accessor(vm, host, html_area, "search", Some(anchor_search_get), Some(anchor_search_set));
+    install_accessor(vm, host, html_area, "hash", Some(anchor_hash_get), Some(anchor_hash_set));
+    install_accessor(vm, host, html_area, "origin", Some(anchor_origin_get), None);
+    install_method(vm, host, html_area, "toString", anchor_to_string);
+
+    install_ctor(vm, host, "HTMLBaseElement", html_base, ctor_illegal);
+    install_accessor(vm, host, html_base, "href", Some(base_href_get), Some(base_href_set));
+    install_accessor(vm, host, html_base, "target", Some(base_target_get), Some(base_target_set));
 
     install_ctor(vm, host, "HTMLLinkElement", html_link, ctor_illegal);
     install_accessor(vm, host, html_link, "href", Some(link_href_get), Some(link_href_set));
@@ -7242,8 +8588,22 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_iframe, "width", Some(iframe_width_get), Some(iframe_width_set));
     install_accessor(vm, host, html_iframe, "height", Some(iframe_height_get), Some(iframe_height_set));
     install_accessor(vm, host, html_iframe, "sandbox", Some(iframe_sandbox_get), Some(iframe_sandbox_set));
-    install_accessor(vm, host, html_iframe, "contentWindow", Some(iframe_null_get), None);
+    install_accessor(vm, host, html_iframe, "contentWindow", Some(iframe_content_window), None);
     install_accessor(vm, host, html_iframe, "contentDocument", Some(iframe_content_document), None);
+
+    // Lightweight per-iframe window and location objects (for contentWindow).
+    let iframe_window_proto = make_proto(vm, None);
+    let iframe_location_proto = make_proto(vm, None);
+    IFRAME_WINDOW_PROTO.with(|c| c.set(Some(iframe_window_proto)));
+    IFRAME_LOCATION_PROTO.with(|c| c.set(Some(iframe_location_proto)));
+    install_accessor(vm, host, iframe_location_proto, "href", Some(iframe_location_href_get), Some(iframe_location_href_set));
+    install_method(vm, host, iframe_location_proto, "assign", iframe_location_assign);
+    install_method(vm, host, iframe_location_proto, "replace", iframe_location_assign);
+    install_method(vm, host, iframe_location_proto, "reload", iframe_location_reload);
+    install_method(vm, host, iframe_location_proto, "toString", iframe_location_to_string);
+    install_accessor(vm, host, iframe_window_proto, "document", Some(iframe_window_document_get), None);
+    install_accessor(vm, host, iframe_window_proto, "DOMException", Some(iframe_window_dom_exception_get), None);
+    install_accessor(vm, host, iframe_window_proto, "location", Some(iframe_window_location_get), Some(iframe_window_location_set));
 
     install_ctor(vm, host, "HTMLTemplateElement", html_template, ctor_illegal);
     install_accessor(vm, host, html_template, "content", Some(template_content_get), None);
@@ -7377,6 +8737,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, document, "createTreeWalker", doc_create_tree_walker);
     install_method(vm, host, document, "createNodeIterator", doc_create_node_iterator);
     install_method(vm, host, document, "createAttribute", doc_create_attribute);
+    install_method(vm, host, document, "createCDATASection", doc_create_cdata_section);
     install_method(vm, host, document, "getAnimations", doc_get_animations);
     install_method(vm, host, document, "exitFullscreen", doc_exit_fullscreen);
     install_event_handler_props(vm, host, document);
@@ -7413,6 +8774,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         (node, "Node"),
         (character_data, "CharacterData"),
         (text, "Text"),
+        (cdata_section, "CDATASection"),
         (comment, "Comment"),
         (processing_instruction, "ProcessingInstruction"),
         (document_type, "DocumentType"),

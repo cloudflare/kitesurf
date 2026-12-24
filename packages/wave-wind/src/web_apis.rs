@@ -14,6 +14,7 @@ use wave_dom::{NodeId, NodeKind};
 use wind::error::{ErrorKind, JsError};
 use wind::heap::{ObjHeader, ObjectKind, SlabClass};
 use wind::host::{HostHooks, PropDesc};
+use wind::module::runtime::{error_value, take_thrown_value};
 use wind::value::{ObjectId, Value};
 use wind::vm::{
     NativeFnPtr, Vm, define_own_property, get_element, get_own_property_desc, get_property,
@@ -646,6 +647,57 @@ fn init_value(
     }
 }
 
+fn validate_view_value(vm: &Vm, view: Value) -> Result<Value, JsError> {
+    if view.is_undefined() || view.is_null() {
+        return Ok(Value::NULL);
+    }
+    let Some(obj) = view.as_object() else {
+        return Err(type_error(
+            "Failed to construct 'UIEvent': member view is not of type Window.",
+        ));
+    };
+    if vm.global_object != Some(obj) {
+        return Err(type_error(
+            "Failed to construct 'UIEvent': member view is not of type Window.",
+        ));
+    }
+    Ok(view)
+}
+
+fn init_view(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, init: Value) -> Result<Value, JsError> {
+    if !init.is_object() {
+        return Ok(Value::NULL);
+    }
+    let view = get_prop_named(vm, host, init, "view")?;
+    validate_view_value(vm, view)
+}
+
+fn init_ui_event_fields(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    init: Value,
+    obj: ObjectId,
+) -> Result<(), JsError> {
+    let view = init_view(vm, host, init)?;
+    define_prop(vm, host, obj, "view", view);
+    let detail = Value::from_number(init_number(vm, host, init, "detail", 0.0)?);
+    define_prop(vm, host, obj, "detail", detail);
+    Ok(())
+}
+
+fn init_arg_num(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> Result<f64, JsError> {
+    let value = arg(args, index);
+    if value.is_undefined() {
+        return Ok(0.0);
+    }
+    value_to_number(vm, host, value)
+}
+
 macro_rules! event_ctor_fn {
     ($name:ident, $kind:literal, |$vm:ident, $host:ident, $init:ident, $obj:ident| $($body:tt)*) => {
         fn $name(
@@ -683,12 +735,26 @@ fn init_event_defaults(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId,
     let set_null = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str| {
         define_prop(vm, host, obj, name, Value::NULL);
     };
+    if matches!(
+        kind,
+        "UIEvent"
+            | "FocusEvent"
+            | "MouseEvent"
+            | "WheelEvent"
+            | "DragEvent"
+            | "PointerEvent"
+            | "KeyboardEvent"
+            | "CompositionEvent"
+            | "TextEvent"
+            | "InputEvent"
+            | "TouchEvent"
+    ) {
+        set_null(vm, host, "view");
+        set_num(vm, host, "detail", 0.0);
+    }
     match kind {
         "CustomEvent" => set_null(vm, host, "detail"),
-        "UIEvent" => {
-            set_null(vm, host, "view");
-            set_num(vm, host, "detail", 0.0);
-        }
+        "UIEvent" => {}
         "MouseEvent" | "WheelEvent" | "DragEvent" | "PointerEvent" => {
             set_num(vm, host, "screenX", 0.0);
             set_num(vm, host, "screenY", 0.0);
@@ -763,6 +829,7 @@ fn init_event_defaults(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId,
             set_bool(vm, host, "metaKey", false);
         }
         "CompositionEvent" | "TextEvent" => set_str(vm, host, "data", ""),
+        "GamepadEvent" => set_null(vm, host, "gamepad"),
         "AnimationEvent" => {
             set_str(vm, host, "animationName", "");
             set_num(vm, host, "elapsedTime", 0.0);
@@ -970,7 +1037,15 @@ fn event_init_event(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.",
+        ));
+    }
     let obj = this_obj(this)?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
     let event_type = arg_string(vm, host, args, 0)?;
     let bubbles = to_bool(vm, arg(args, 1));
     let cancelable = to_bool(vm, arg(args, 2));
@@ -990,6 +1065,9 @@ fn custom_event_init_custom_event(
         ));
     }
     let obj = this_obj(this)?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
     let event_type = arg_string(vm, host, args, 0)?;
     let bubbles = to_bool(vm, arg(args, 1));
     let cancelable = to_bool(vm, arg(args, 2));
@@ -1000,6 +1078,134 @@ fn custom_event_init_custom_event(
     };
     apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
     let _ = set_prop_named(vm, host, this, "detail", detail);
+    Ok(Value::UNDEFINED)
+}
+
+fn ui_event_init_ui_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'initUIEvent' on 'UIEvent': 1 argument required, but only 0 present.",
+        ));
+    }
+    let obj = this_obj(this)?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
+    let event_type = arg_string(vm, host, args, 0)?;
+    let bubbles = to_bool(vm, arg(args, 1));
+    let cancelable = to_bool(vm, arg(args, 2));
+    apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
+    let view = validate_view_value(vm, arg(args, 3))?;
+    let _ = set_prop_named(vm, host, this, "view", view);
+    let detail = Value::from_number(init_arg_num(vm, host, args, 4)?);
+    let _ = set_prop_named(vm, host, this, "detail", detail);
+    Ok(Value::UNDEFINED)
+}
+
+fn mouse_event_init_mouse_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'initMouseEvent' on 'MouseEvent': 1 argument required, but only 0 present.",
+        ));
+    }
+    let obj = this_obj(this)?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
+    let event_type = arg_string(vm, host, args, 0)?;
+    let bubbles = to_bool(vm, arg(args, 1));
+    let cancelable = to_bool(vm, arg(args, 2));
+    apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
+    let view = validate_view_value(vm, arg(args, 3))?;
+    let _ = set_prop_named(vm, host, this, "view", view);
+    for (name, index) in [
+        ("detail", 4usize),
+        ("screenX", 5),
+        ("screenY", 6),
+        ("clientX", 7),
+        ("clientY", 8),
+        ("button", 13),
+    ] {
+        let value = Value::from_number(init_arg_num(vm, host, args, index)?);
+        let _ = set_prop_named(vm, host, this, name, value);
+    }
+    for (name, index) in [
+        ("ctrlKey", 9usize),
+        ("altKey", 10),
+        ("shiftKey", 11),
+        ("metaKey", 12),
+    ] {
+        let value = bool_val(to_bool(vm, arg(args, index)));
+        let _ = set_prop_named(vm, host, this, name, value);
+    }
+    let related = arg(args, 14);
+    let related = if related.is_undefined() {
+        Value::NULL
+    } else {
+        related
+    };
+    let _ = set_prop_named(vm, host, this, "relatedTarget", related);
+    Ok(Value::UNDEFINED)
+}
+
+fn keyboard_event_init_keyboard_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'initKeyboardEvent' on 'KeyboardEvent': 1 argument required, but only 0 present.",
+        ));
+    }
+    let obj = this_obj(this)?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
+    let event_type = arg_string(vm, host, args, 0)?;
+    let bubbles = to_bool(vm, arg(args, 1));
+    let cancelable = to_bool(vm, arg(args, 2));
+    apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
+    let view = validate_view_value(vm, arg(args, 3))?;
+    let _ = set_prop_named(vm, host, this, "view", view);
+    let key = if arg(args, 4).is_undefined() {
+        str_value(vm, "")
+    } else {
+        let s = arg_string(vm, host, args, 4)?;
+        str_value(vm, &s)
+    };
+    let _ = set_prop_named(vm, host, this, "key", key);
+    let location = Value::from_number(init_arg_num(vm, host, args, 5)?);
+    let _ = set_prop_named(vm, host, this, "location", location);
+    let modifiers = if arg(args, 6).is_undefined() {
+        String::new()
+    } else {
+        arg_string(vm, host, args, 6)?
+    };
+    let tokens: Vec<&str> = modifiers.split_ascii_whitespace().collect();
+    let has = |name: &str| tokens.iter().any(|t| *t == name);
+    for (field, value) in [
+        ("ctrlKey", has("Control") || has("Accel")),
+        ("altKey", has("Alt")),
+        ("shiftKey", has("Shift")),
+        ("metaKey", has("Meta")),
+    ] {
+        let value = bool_val(value);
+        let _ = set_prop_named(vm, host, this, field, value);
+    }
+    let repeat = bool_val(to_bool(vm, arg(args, 7)));
+    let _ = set_prop_named(vm, host, this, "repeat", repeat);
     Ok(Value::UNDEFINED)
 }
 
@@ -1094,10 +1300,10 @@ event_ctor_fn!(custom_event_ctor, "CustomEvent", |vm, host, init, obj| {
     field_val!(vm, host, init, obj, "detail", Value::NULL);
 });
 event_ctor_fn!(ui_event_ctor, "UIEvent", |vm, host, init, obj| {
-    field_val!(vm, host, init, obj, "view", Value::NULL);
-    field_num!(vm, host, init, obj, "detail", 0.0);
+    init_ui_event_fields(vm, host, init, obj)?;
 });
 event_ctor_fn!(mouse_event_ctor, "MouseEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "screenX", 0.0);
     field_num!(vm, host, init, obj, "screenY", 0.0);
     field_num!(vm, host, init, obj, "clientX", 0.0);
@@ -1119,6 +1325,7 @@ event_ctor_fn!(mouse_event_ctor, "MouseEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "metaKey", false);
 });
 event_ctor_fn!(wheel_event_ctor, "WheelEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "screenX", 0.0);
     field_num!(vm, host, init, obj, "screenY", 0.0);
     field_num!(vm, host, init, obj, "clientX", 0.0);
@@ -1138,6 +1345,7 @@ event_ctor_fn!(wheel_event_ctor, "WheelEvent", |vm, host, init, obj| {
     field_num!(vm, host, init, obj, "deltaMode", 0.0);
 });
 event_ctor_fn!(drag_event_ctor, "DragEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "screenX", 0.0);
     field_num!(vm, host, init, obj, "screenY", 0.0);
     field_num!(vm, host, init, obj, "clientX", 0.0);
@@ -1154,6 +1362,7 @@ event_ctor_fn!(drag_event_ctor, "DragEvent", |vm, host, init, obj| {
     field_val!(vm, host, init, obj, "dataTransfer", Value::NULL);
 });
 event_ctor_fn!(pointer_event_ctor, "PointerEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "screenX", 0.0);
     field_num!(vm, host, init, obj, "screenY", 0.0);
     field_num!(vm, host, init, obj, "clientX", 0.0);
@@ -1182,6 +1391,7 @@ event_ctor_fn!(
     keyboard_event_ctor,
     "KeyboardEvent",
     |vm, host, init, obj| {
+        init_ui_event_fields(vm, host, init, obj)?;
         field_str!(vm, host, init, obj, "key", "");
         field_str!(vm, host, init, obj, "code", "");
         field_num!(vm, host, init, obj, "keyCode", 0.0);
@@ -1197,14 +1407,17 @@ event_ctor_fn!(
     }
 );
 event_ctor_fn!(focus_event_ctor, "FocusEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_val!(vm, host, init, obj, "relatedTarget", Value::NULL);
 });
 event_ctor_fn!(input_event_ctor, "InputEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_val!(vm, host, init, obj, "data", Value::NULL);
     field_str!(vm, host, init, obj, "inputType", "");
     field_bool!(vm, host, init, obj, "isComposing", false);
 });
 event_ctor_fn!(touch_event_ctor, "TouchEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_val!(vm, host, init, obj, "touches", Value::NULL);
     field_val!(vm, host, init, obj, "targetTouches", Value::NULL);
     field_val!(vm, host, init, obj, "changedTouches", Value::NULL);
@@ -1217,11 +1430,16 @@ event_ctor_fn!(
     composition_event_ctor,
     "CompositionEvent",
     |vm, host, init, obj| {
+        init_ui_event_fields(vm, host, init, obj)?;
         field_str!(vm, host, init, obj, "data", "");
     }
 );
 event_ctor_fn!(text_event_ctor, "TextEvent", |vm, host, init, obj| {
+    init_ui_event_fields(vm, host, init, obj)?;
     field_str!(vm, host, init, obj, "data", "");
+});
+event_ctor_fn!(gamepad_event_ctor, "GamepadEvent", |vm, host, init, obj| {
+    field_val!(vm, host, init, obj, "gamepad", Value::NULL);
 });
 event_ctor_fn!(
     animation_event_ctor,
@@ -1447,6 +1665,7 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     with_state_mut(|s| s.protos.custom_event = Some(custom_proto));
 
     let ui_proto = install_event_class(vm, host, "UIEvent", Some(event_proto), ui_event_ctor);
+    install_method(vm, host, ui_proto, "initUIEvent", ui_event_init_ui_event);
     with_state_mut(|s| s.protos.ui_event = Some(ui_proto));
 
     let mouse_proto = install_event_class(vm, host, "MouseEvent", Some(ui_proto), mouse_event_ctor);
@@ -1456,6 +1675,13 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         mouse_proto,
         "getModifierState",
         mouse_get_modifier_state,
+    );
+    install_method(
+        vm,
+        host,
+        mouse_proto,
+        "initMouseEvent",
+        mouse_event_init_mouse_event,
     );
     with_state_mut(|s| s.protos.mouse_event = Some(mouse_proto));
 
@@ -1472,6 +1698,13 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         keyboard_proto,
         "getModifierState",
         keyboard_get_modifier_state,
+    );
+    install_method(
+        vm,
+        host,
+        keyboard_proto,
+        "initKeyboardEvent",
+        keyboard_event_init_keyboard_event,
     );
     with_state_mut(|s| s.protos.keyboard_event = Some(keyboard_proto));
 
@@ -1600,6 +1833,13 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         Some(event_proto),
         submit_event_ctor,
     );
+    install_event_class(
+        vm,
+        host,
+        "GamepadEvent",
+        Some(event_proto),
+        gamepad_event_ctor,
+    );
     for (proto, tag) in [
         (event_proto, "Event"),
         (custom_proto, "CustomEvent"),
@@ -1616,6 +1856,24 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     for (ctor_name, tag) in [
         ("ErrorEvent", "ErrorEvent"),
         ("MessageEvent", "MessageEvent"),
+        ("WheelEvent", "WheelEvent"),
+        ("DragEvent", "DragEvent"),
+        ("TouchEvent", "TouchEvent"),
+        ("CompositionEvent", "CompositionEvent"),
+        ("TextEvent", "TextEvent"),
+        ("AnimationEvent", "AnimationEvent"),
+        ("TransitionEvent", "TransitionEvent"),
+        ("ProgressEvent", "ProgressEvent"),
+        ("PopStateEvent", "PopStateEvent"),
+        ("HashChangeEvent", "HashChangeEvent"),
+        ("StorageEvent", "StorageEvent"),
+        ("PageTransitionEvent", "PageTransitionEvent"),
+        ("PromiseRejectionEvent", "PromiseRejectionEvent"),
+        ("ClipboardEvent", "ClipboardEvent"),
+        ("BeforeUnloadEvent", "BeforeUnloadEvent"),
+        ("MediaQueryListEvent", "MediaQueryListEvent"),
+        ("SubmitEvent", "SubmitEvent"),
+        ("GamepadEvent", "GamepadEvent"),
     ] {
         if let Some(proto) = proto_of_global(vm, host, ctor_name).ok().flatten() {
             let tag_val = str_value(vm, tag);
@@ -1699,6 +1957,17 @@ fn document_create_event_override(
         let _ = set_hidden(vm, host, obj, "__ks_initialized", Value::FALSE);
     }
     Ok(event)
+}
+
+fn document_create_cdata_section_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let data = arg_string(vm, host, args, 0)?;
+    let node = with_state_mut(|s| s.page.create_text_node(&data));
+    Ok(wrap_node_value(vm, node))
 }
 
 fn perform_click_on_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
@@ -1792,6 +2061,172 @@ fn element_set_attribute_override(
     Ok(result)
 }
 
+fn et_add_event_listener_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(key) = target_key_for_value(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let event_type = arg_string(vm, host, args, 0)?;
+    let callback = arg(args, 1);
+    if callback.is_nullish() {
+        return Ok(Value::UNDEFINED);
+    }
+    if !callback.is_object() && !is_callable(vm, callback) {
+        return Ok(Value::UNDEFINED);
+    }
+    let options = arg(args, 2);
+    let (capture, once, passive, signal) = if options.is_object() {
+        (
+            get_prop_bool(vm, host, options, "capture"),
+            get_prop_bool(vm, host, options, "once"),
+            get_prop_bool(vm, host, options, "passive"),
+            get_prop_named(vm, host, options, "signal").unwrap_or(Value::UNDEFINED),
+        )
+    } else {
+        (to_bool(vm, options), false, false, Value::UNDEFINED)
+    };
+    if signal.is_object() && get_prop_bool(vm, host, signal, "aborted") {
+        return Ok(Value::UNDEFINED);
+    }
+    let atom = vm.intern(&event_type);
+    with_state_mut(|s| {
+        s.events
+            .add_listener(key, atom, &event_type, callback, capture, once, passive);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn et_remove_event_listener_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(key) = target_key_for_value(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let event_type = arg_string(vm, host, args, 0)?;
+    let callback = arg(args, 1);
+    let options = arg(args, 2);
+    let capture = if options.is_object() {
+        get_prop_bool(vm, host, options, "capture")
+    } else {
+        to_bool(vm, options)
+    };
+    let atom = vm.intern(&event_type);
+    with_state_mut(|s| {
+        s.events.remove_listener(key, atom, callback, capture);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn run_node_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: NodeId) {
+    node_iterator_pre_remove(vm, host, removed);
+    range_live_pre_remove(vm, host, removed);
+}
+
+fn call_original_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    key: &str,
+) -> Result<Value, JsError> {
+    let original = registry_get(vm, host, key)?;
+    vm.call_value(original, this, args, host)
+}
+
+fn node_remove_child_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let (Some(parent), Some(child)) = (
+        WaveWindState::unwrap_node(vm, this),
+        WaveWindState::unwrap_node(vm, arg(args, 0)),
+    ) && with_state(|s| s.page.parent_node(child) == Some(parent))
+    {
+        run_node_pre_remove(vm, host, child);
+    }
+    call_original_method(vm, host, this, args, "origRemoveChild")
+}
+
+fn node_append_child_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(child) = WaveWindState::unwrap_node(vm, arg(args, 0))
+        && let Some(_parent) = with_state(|s| s.page.parent_node(child))
+        && let Some(target) = WaveWindState::unwrap_node(vm, this)
+        && child != target
+        && !with_state(|s| s.page.contains(child, target))
+    {
+        run_node_pre_remove(vm, host, child);
+    }
+    call_original_method(vm, host, this, args, "origAppendChild")
+}
+
+fn node_insert_before_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(child) = WaveWindState::unwrap_node(vm, arg(args, 0))
+        && let Some(_parent) = with_state(|s| s.page.parent_node(child))
+        && let Some(target) = WaveWindState::unwrap_node(vm, this)
+        && child != target
+        && !with_state(|s| s.page.contains(child, target))
+    {
+        run_node_pre_remove(vm, host, child);
+    }
+    call_original_method(vm, host, this, args, "origInsertBefore")
+}
+
+fn node_replace_child_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(target) = WaveWindState::unwrap_node(vm, this) {
+        if let Some(old_child) = WaveWindState::unwrap_node(vm, arg(args, 1))
+            && with_state(|s| s.page.parent_node(old_child) == Some(target))
+        {
+            run_node_pre_remove(vm, host, old_child);
+        }
+        if let Some(new_child) = WaveWindState::unwrap_node(vm, arg(args, 0))
+            && with_state(|s| s.page.parent_node(new_child).is_some())
+            && new_child != target
+            && !with_state(|s| s.page.contains(new_child, target))
+        {
+            run_node_pre_remove(vm, host, new_child);
+        }
+    }
+    call_original_method(vm, host, this, args, "origReplaceChild")
+}
+
+fn element_remove_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(node) = WaveWindState::unwrap_node(vm, this)
+        && with_state(|s| s.page.parent_node(node).is_some())
+    {
+        run_node_pre_remove(vm, host, node);
+    }
+    call_original_method(vm, host, this, args, "origElementRemove")
+}
+
 fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     if let Some(event_target) = proto_of_global(vm, host, "EventTarget").ok().flatten() {
         install_method(
@@ -1800,6 +2235,20 @@ fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             event_target,
             "dispatchEvent",
             dispatch_event_override,
+        );
+        install_method(
+            vm,
+            host,
+            event_target,
+            "addEventListener",
+            et_add_event_listener_override,
+        );
+        install_method(
+            vm,
+            host,
+            event_target,
+            "removeEventListener",
+            et_remove_event_listener_override,
         );
     }
     if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten()
@@ -1814,6 +2263,41 @@ fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             element_set_attribute_override,
         );
     }
+    if let Some(node_proto) = proto_of_global(vm, host, "Node").ok().flatten() {
+        for (key, name, wrapper) in [
+            (
+                "origRemoveChild",
+                "removeChild",
+                node_remove_child_override as NativeFnPtr,
+            ),
+            (
+                "origAppendChild",
+                "appendChild",
+                node_append_child_override as NativeFnPtr,
+            ),
+            (
+                "origInsertBefore",
+                "insertBefore",
+                node_insert_before_override as NativeFnPtr,
+            ),
+            (
+                "origReplaceChild",
+                "replaceChild",
+                node_replace_child_override as NativeFnPtr,
+            ),
+        ] {
+            if let Ok(original) = get_prop_named(vm, host, Value::from_object(node_proto), name) {
+                let _ = registry_set(vm, host, key, original);
+                install_method(vm, host, node_proto, name, wrapper);
+            }
+        }
+    }
+    if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten()
+        && let Ok(original) = get_prop_named(vm, host, Value::from_object(element), "remove")
+    {
+        let _ = registry_set(vm, host, "origElementRemove", original);
+        install_method(vm, host, element, "remove", element_remove_override);
+    }
     if let Some(html_element) = proto_of_global(vm, host, "HTMLElement").ok().flatten() {
         install_method(vm, host, html_element, "click", element_click_native);
     }
@@ -1824,6 +2308,13 @@ fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             document,
             "createEvent",
             document_create_event_override,
+        );
+        install_method(
+            vm,
+            host,
+            document,
+            "createNodeIterator",
+            doc_create_node_iterator_override,
         );
     }
     if let Some(template) = proto_of_global(vm, host, "HTMLTemplateElement")
@@ -1945,6 +2436,60 @@ fn event_kind_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, event: Value) ->
     }
 }
 
+fn invoke_event_listener(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    listener: Value,
+    current: Value,
+    event: Value,
+) -> Result<Value, JsError> {
+    if is_callable(vm, listener) {
+        return vm.call_value(listener, current, &[event], host);
+    }
+    if listener.is_object() {
+        let handler = get_prop_named(vm, host, listener, "handleEvent")?;
+        if is_callable(vm, handler) {
+            return vm.call_value(handler, listener, &[event], host);
+        }
+        return Err(type_error(
+            "The event listener's handleEvent property is not callable",
+        ));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn invoke_window_onerror(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    handler: Value,
+    event: Value,
+) -> Result<Value, JsError> {
+    let message = get_prop_named(vm, host, event, "message").unwrap_or(Value::UNDEFINED);
+    let filename = get_prop_named(vm, host, event, "filename").unwrap_or(Value::UNDEFINED);
+    let lineno = get_prop_named(vm, host, event, "lineno").unwrap_or(Value::from_i32(0));
+    let colno = get_prop_named(vm, host, event, "colno").unwrap_or(Value::from_i32(0));
+    let error = get_prop_named(vm, host, event, "error").unwrap_or(Value::UNDEFINED);
+    let global = global_object_value(vm);
+    vm.call_value(
+        handler,
+        global,
+        &[message, filename, lineno, colno, error],
+        host,
+    )
+}
+
+fn report_uncaught_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, thrown: Value, message: &str) {
+    with_state_mut(|s| s.errors.push(message.to_owned()));
+    let event = create_event_obj(vm, host, "ErrorEvent", "error", false, true);
+    if let Some(obj) = event.as_object() {
+        let message_val = str_value(vm, message);
+        let _ = set_prop_named(vm, host, event, "message", message_val);
+        let _ = set_prop_named(vm, host, event, "error", thrown);
+        let _ = set_hidden(vm, host, obj, "__ks_initialized", Value::TRUE);
+    }
+    let _ = dispatch_window_event_value(vm, host, event);
+}
+
 fn dispatch_invoke_pass(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1961,14 +2506,36 @@ fn dispatch_invoke_pass(
         s.events
             .take_matching(key, atom, cat_bit, capture_phase, at_target)
     });
+    let window_onerror = if key == TargetKey::Window && event_type == "error" {
+        let handler = with_state(|s| s.events.get_inline_handler(TargetKey::Window, atom));
+        if handler.is_object() {
+            Some(handler)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut stop = false;
     for &listener in &listeners {
         if event_stop_immediate_flag(vm, host, event_val) {
             stop = true;
             break;
         }
-        if let Err(err) = invoke_listener(vm, host, listener, current, event_val) {
-            with_state_mut(|s| s.errors.push(format!("{err:?}")));
+        let result = if window_onerror == Some(listener) {
+            invoke_window_onerror(vm, host, listener, event_val)
+        } else {
+            invoke_event_listener(vm, host, listener, current, event_val)
+        };
+        if let Err(err) = result {
+            if key == TargetKey::Window && event_type == "error" {
+                with_state_mut(|s| s.errors.push(format!("{err:?}")));
+            } else {
+                let thrown = take_thrown_value(vm, &err).unwrap_or_else(|| error_value(vm, &err));
+                let message =
+                    value_to_string(vm, host, thrown).unwrap_or_else(|_| format!("{err:?}"));
+                report_uncaught_error(vm, host, thrown, &message);
+            }
         }
         if event_stop_immediate_flag(vm, host, event_val) {
             stop = true;
@@ -2980,13 +3547,9 @@ fn url_href_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
+    let _ = url_from_obj(vm, host, obj)?;
     let input = arg_string(vm, host, args, 0)?;
-    let base = url_from_obj(vm, host, obj).ok();
-    let parsed = match base {
-        Some(base) => base.join(&input).ok(),
-        None => Url::parse(&input).ok(),
-    }
-    .ok_or_else(|| type_error("Invalid URL"))?;
+    let parsed = Url::parse(&input).map_err(|_| type_error("Invalid URL"))?;
     store_url(vm, host, obj, &parsed)?;
     Ok(Value::UNDEFINED)
 }
@@ -3765,7 +4328,7 @@ fn location_href_setter(
     let input = arg_string(vm, host, args, 0)?;
     let resolved = with_state(|s| s.resolve_url(&input));
     let Some(new_url) = resolved else {
-        return Ok(Value::UNDEFINED);
+        return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
     };
     let old_url = with_state(|s| s.url.clone());
     let mut old_no_frag = old_url.clone();
@@ -4762,35 +5325,412 @@ fn node_child_index(page: &crate::traits::WavePage, parent: NodeId, child: NodeI
         .unwrap_or(0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeNode {
+    Node(NodeId),
+    Attr(ObjectId),
+}
+
+fn range_node_value(vm: &mut Vm, node: RangeNode) -> Value {
+    match node {
+        RangeNode::Node(n) => wrap_node_value(vm, n),
+        RangeNode::Attr(id) => Value::from_object(id),
+    }
+}
+
+fn unwrap_range_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<RangeNode, JsError> {
+    if let Some(node) = WaveWindState::unwrap_node(vm, value) {
+        return Ok(RangeNode::Node(node));
+    }
+    if let Some(id) = value.as_object()
+        && let Ok(nt) = get_prop_named(vm, host, value, "nodeType")
+        && (nt.as_i32() == Some(2) || nt.as_f64() == Some(2.0))
+    {
+        return Ok(RangeNode::Attr(id));
+    }
+    Err(type_error("Parameter is not of type Node"))
+}
+
+fn get_hidden_range_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    key: &str,
+) -> Result<RangeNode, JsError> {
+    let value = get_hidden(vm, host, obj, key)?;
+    if let Some(i) = value.as_i32() {
+        return NodeId::from_raw(i as u32)
+            .map(RangeNode::Node)
+            .ok_or_else(|| type_error("Invalid node"));
+    }
+    if let Some(f) = value.as_f64() {
+        return NodeId::from_raw(f as u32)
+            .map(RangeNode::Node)
+            .ok_or_else(|| type_error("Invalid node"));
+    }
+    if let Some(id) = value.as_object() {
+        return Ok(RangeNode::Attr(id));
+    }
+    Err(type_error("Illegal invocation"))
+}
+
+fn set_hidden_range_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    key: &str,
+    node: RangeNode,
+) -> Result<(), JsError> {
+    let value = match node {
+        RangeNode::Node(n) => Value::from_u32(n.raw()),
+        RangeNode::Attr(id) => Value::from_object(id),
+    };
+    set_hidden(vm, host, obj, key, value)
+}
+
 fn range_bounds(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: ObjectId,
-) -> Result<(NodeId, usize, NodeId, usize), JsError> {
-    let sc = get_hidden_node(vm, host, obj, "__ks_start_container")?;
+) -> Result<(RangeNode, usize, RangeNode, usize), JsError> {
+    let sc = get_hidden_range_node(vm, host, obj, "__ks_start_container")?;
     let so = get_hidden_usize(vm, host, obj, "__ks_start_offset")?;
-    let ec = get_hidden_node(vm, host, obj, "__ks_end_container")?;
+    let ec = get_hidden_range_node(vm, host, obj, "__ks_end_container")?;
     let eo = get_hidden_usize(vm, host, obj, "__ks_end_offset")?;
     Ok((sc, so, ec, eo))
 }
 
-fn range_fix_order(
+fn range_node_type(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: RangeNode) -> u16 {
+    match node {
+        RangeNode::Node(n) => with_state(|s| s.page.node_type(n)),
+        RangeNode::Attr(id) => {
+            if let Ok(nt) = get_prop_named(vm, host, Value::from_object(id), "nodeType")
+                && let Some(i) = nt.as_i32()
+            {
+                i as u16
+            } else {
+                2
+            }
+        }
+    }
+}
+
+fn range_node_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: RangeNode,
+) -> Result<usize, JsError> {
+    let _ = (vm, host);
+    match node {
+        RangeNode::Attr(_) => Ok(0),
+        RangeNode::Node(n) => Ok(with_state(|s| {
+            let ty = s.page.node_type(n);
+            if matches!(ty, 3 | 4 | 7 | 8) {
+                s.page.text_content(n).chars().count()
+            } else {
+                s.page.child_nodes(n).len()
+            }
+        })),
+    }
+}
+
+fn range_node_parent(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: RangeNode,
+) -> Option<RangeNode> {
+    let _ = host;
+    match node {
+        RangeNode::Attr(_) => None,
+        RangeNode::Node(n) => with_state(|s| s.page.parent_node(n)).map(RangeNode::Node),
+    }
+}
+
+fn range_node_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: RangeNode) -> usize {
+    let _ = host;
+    match node {
+        RangeNode::Attr(_) => 0,
+        RangeNode::Node(n) => with_state(|s| {
+            s.page
+                .parent_node(n)
+                .map(|p| node_child_index(&s.page, p, n))
+                .unwrap_or(0)
+        }),
+    }
+}
+
+fn range_nodes_same_root(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    a: RangeNode,
+    b: RangeNode,
+) -> bool {
+    match (a, b) {
+        (RangeNode::Attr(x), RangeNode::Attr(y)) => x == y,
+        (RangeNode::Node(x), RangeNode::Node(y)) => {
+            with_state(|s| s.page.get_root_node(x) == s.page.get_root_node(y))
+        }
+        _ => {
+            let _ = (vm, host);
+            false
+        }
+    }
+}
+
+fn range_child_under(
+    page: &crate::traits::WavePage,
+    ancestor: NodeId,
+    descendant: NodeId,
+) -> Option<NodeId> {
+    let mut cur = descendant;
+    while let Some(p) = page.parent_node(cur) {
+        if p == ancestor {
+            return Some(cur);
+        }
+        cur = p;
+    }
+    None
+}
+
+fn compare_node_points(
+    page: &crate::traits::WavePage,
+    a_node: NodeId,
+    a_off: usize,
+    b_node: NodeId,
+    b_off: usize,
+) -> i32 {
+    if a_node == b_node {
+        return match a_off.cmp(&b_off) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+    }
+    if page.contains(a_node, b_node) {
+        if let Some(child) = range_child_under(page, a_node, b_node) {
+            let idx = node_child_index(page, a_node, child);
+            if a_off <= idx { -1 } else { 1 }
+        } else {
+            -1
+        }
+    } else if page.contains(b_node, a_node) {
+        if let Some(child) = range_child_under(page, b_node, a_node) {
+            let idx = node_child_index(page, b_node, child);
+            if b_off <= idx { 1 } else { -1 }
+        } else {
+            1
+        }
+    } else {
+        match node_rank(page, a_node).cmp(&node_rank(page, b_node)) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+}
+
+fn range_compare_points(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    a: RangeNode,
+    a_off: usize,
+    b: RangeNode,
+    b_off: usize,
+) -> i32 {
+    let _ = (vm, host);
+    match (a, b) {
+        (RangeNode::Attr(x), RangeNode::Attr(y)) => {
+            if x == y {
+                match a_off.cmp(&b_off) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }
+            } else if x.raw() < y.raw() {
+                -1
+            } else {
+                1
+            }
+        }
+        (RangeNode::Attr(_), _) => -1,
+        (_, RangeNode::Attr(_)) => 1,
+        (RangeNode::Node(an), RangeNode::Node(bn)) => {
+            with_state(|s| compare_node_points(&s.page, an, a_off, bn, b_off))
+        }
+    }
+}
+
+fn range_arg_offset(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> usize {
+    let n = value_to_number(vm, host, arg(args, index)).unwrap_or(0.0);
+    if !n.is_finite() || n <= 0.0 {
+        0
+    } else {
+        n.trunc() as usize
+    }
+}
+
+fn range_set_boundary(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: ObjectId,
+    node: RangeNode,
+    offset: usize,
+    is_start: bool,
 ) -> Result<(), JsError> {
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "Range boundary point cannot be a doctype.",
+        ));
+    }
+    let len = range_node_length(vm, host, node)?;
+    if offset > len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Range boundary offset exceeds node length.",
+        ));
+    }
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
-    if sc == ec && so > eo {
+    if is_start {
+        if !range_nodes_same_root(vm, host, sc, node)
+            || range_compare_points(vm, host, node, offset, ec, eo) > 0
+        {
+            set_hidden_range_node(vm, host, obj, "__ks_end_container", node)?;
+            set_hidden(
+                vm,
+                host,
+                obj,
+                "__ks_end_offset",
+                Value::from_u32(offset as u32),
+            )?;
+        }
+        set_hidden_range_node(vm, host, obj, "__ks_start_container", node)?;
         set_hidden(
             vm,
             host,
             obj,
             "__ks_start_offset",
-            Value::from_u32(eo as u32),
+            Value::from_u32(offset as u32),
         )?;
-        set_hidden(vm, host, obj, "__ks_end_offset", Value::from_u32(so as u32))?;
+    } else {
+        if !range_nodes_same_root(vm, host, sc, node)
+            || range_compare_points(vm, host, node, offset, sc, so) < 0
+        {
+            set_hidden_range_node(vm, host, obj, "__ks_start_container", node)?;
+            set_hidden(
+                vm,
+                host,
+                obj,
+                "__ks_start_offset",
+                Value::from_u32(offset as u32),
+            )?;
+        }
+        set_hidden_range_node(vm, host, obj, "__ks_end_container", node)?;
+        set_hidden(
+            vm,
+            host,
+            obj,
+            "__ks_end_offset",
+            Value::from_u32(offset as u32),
+        )?;
     }
     Ok(())
+}
+
+fn range_live_register(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, range: ObjectId) {
+    if let Ok(existing) = registry_get(vm, host, "liveRanges") {
+        if existing.is_object() {
+            let len = array_len(vm, host, existing);
+            let _ = set_element(
+                vm,
+                host,
+                existing,
+                Value::from_i32(len as i32),
+                Value::from_object(range),
+                false,
+            );
+            return;
+        }
+    }
+    let value = Value::from_object(range);
+    let array = make_js_array(vm, host, &[value], None);
+    let _ = registry_set(vm, host, "liveRanges", array);
+}
+
+fn range_live_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: NodeId) {
+    let (parent, index) = with_state(|s| {
+        let parent = s.page.parent_node(removed);
+        let index = parent
+            .map(|p| node_child_index(&s.page, p, removed))
+            .unwrap_or(0);
+        (parent, index)
+    });
+    let Some(parent) = parent else {
+        return;
+    };
+    let Ok(ranges_val) = registry_get(vm, host, "liveRanges") else {
+        return;
+    };
+    if !ranges_val.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, ranges_val);
+    for i in 0..len {
+        let Ok(range_val) = get_element(vm, host, ranges_val, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        let Some(range_obj) = range_val.as_object() else {
+            continue;
+        };
+        let Ok((sc, so, ec, eo)) = range_bounds(vm, host, range_obj) else {
+            continue;
+        };
+        let mut start = (sc, so);
+        let mut end = (ec, eo);
+        let start_desc =
+            matches!(sc, RangeNode::Node(n) if with_state(|s| s.page.contains(removed, n)));
+        let end_desc =
+            matches!(ec, RangeNode::Node(n) if with_state(|s| s.page.contains(removed, n)));
+        if start_desc {
+            start = (RangeNode::Node(parent), index);
+        } else if matches!(sc, RangeNode::Node(n) if n == parent) && so > index {
+            start.1 = so - 1;
+        }
+        if end_desc {
+            end = (RangeNode::Node(parent), index);
+        } else if matches!(ec, RangeNode::Node(n) if n == parent) && eo > index {
+            end.1 = eo - 1;
+        }
+        let _ = set_hidden_range_node(vm, host, range_obj, "__ks_start_container", start.0);
+        let _ = set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_start_offset",
+            Value::from_u32(start.1 as u32),
+        );
+        let _ = set_hidden_range_node(vm, host, range_obj, "__ks_end_container", end.0);
+        let _ = set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_end_offset",
+            Value::from_u32(end.1 as u32),
+        );
+    }
 }
 
 fn create_range_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<ObjectId, JsError> {
@@ -4820,6 +5760,7 @@ fn create_range_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Object
         Value::from_u32(root.raw()),
     );
     define_hidden(vm, host, obj, "__ks_end_offset", Value::from_i32(0));
+    range_live_register(vm, host, obj);
     Ok(obj)
 }
 
@@ -4846,8 +5787,8 @@ fn range_start_container_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = get_hidden_node(vm, host, obj, "__ks_start_container")?;
-    Ok(wrap_node_value(vm, node))
+    let node = get_hidden_range_node(vm, host, obj, "__ks_start_container")?;
+    Ok(range_node_value(vm, node))
 }
 
 fn range_start_offset_getter(
@@ -4869,8 +5810,8 @@ fn range_end_container_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = get_hidden_node(vm, host, obj, "__ks_end_container")?;
-    Ok(wrap_node_value(vm, node))
+    let node = get_hidden_range_node(vm, host, obj, "__ks_end_container")?;
+    Ok(range_node_value(vm, node))
 }
 
 fn range_end_offset_getter(
@@ -4892,9 +5833,16 @@ fn range_start_container_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    set_hidden_node(vm, host, obj, "__ks_start_container", node)?;
-    range_fix_order(vm, host, obj)?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let (_, _, ec, eo) = range_bounds(vm, host, obj)?;
+    let so = get_hidden_usize(vm, host, obj, "__ks_start_offset")?;
+    if !range_nodes_same_root(vm, host, node, ec)
+        || range_compare_points(vm, host, node, so, ec, eo) > 0
+    {
+        set_hidden_range_node(vm, host, obj, "__ks_end_container", node)?;
+        set_hidden(vm, host, obj, "__ks_end_offset", Value::from_u32(so as u32))?;
+    }
+    set_hidden_range_node(vm, host, obj, "__ks_start_container", node)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -4905,11 +5853,26 @@ fn range_start_offset_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let offset = value_to_number(vm, host, arg(args, 0))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    set_hidden(vm, host, obj, "__ks_start_offset", Value::from_u32(offset))?;
-    range_fix_order(vm, host, obj)?;
+    let offset = range_arg_offset(vm, host, args, 0);
+    let (sc, _, ec, eo) = range_bounds(vm, host, obj)?;
+    if !range_nodes_same_root(vm, host, sc, ec)
+        || range_compare_points(vm, host, sc, offset, ec, eo) > 0
+    {
+        set_hidden(
+            vm,
+            host,
+            obj,
+            "__ks_end_offset",
+            Value::from_u32(offset as u32),
+        )?;
+    }
+    set_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_start_offset",
+        Value::from_u32(offset as u32),
+    )?;
     Ok(Value::UNDEFINED)
 }
 
@@ -4920,9 +5883,22 @@ fn range_end_container_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    set_hidden_node(vm, host, obj, "__ks_end_container", node)?;
-    range_fix_order(vm, host, obj)?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let (sc, so, _, _) = range_bounds(vm, host, obj)?;
+    let eo = get_hidden_usize(vm, host, obj, "__ks_end_offset")?;
+    if !range_nodes_same_root(vm, host, sc, node)
+        || range_compare_points(vm, host, node, eo, sc, so) < 0
+    {
+        set_hidden_range_node(vm, host, obj, "__ks_start_container", node)?;
+        set_hidden(
+            vm,
+            host,
+            obj,
+            "__ks_start_offset",
+            Value::from_u32(eo as u32),
+        )?;
+    }
+    set_hidden_range_node(vm, host, obj, "__ks_end_container", node)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -4933,11 +5909,26 @@ fn range_end_offset_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let offset = value_to_number(vm, host, arg(args, 0))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    set_hidden(vm, host, obj, "__ks_end_offset", Value::from_u32(offset))?;
-    range_fix_order(vm, host, obj)?;
+    let offset = range_arg_offset(vm, host, args, 0);
+    let (sc, so, ec, _) = range_bounds(vm, host, obj)?;
+    if !range_nodes_same_root(vm, host, sc, ec)
+        || range_compare_points(vm, host, ec, offset, sc, so) < 0
+    {
+        set_hidden(
+            vm,
+            host,
+            obj,
+            "__ks_start_offset",
+            Value::from_u32(offset as u32),
+        )?;
+    }
+    set_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_end_offset",
+        Value::from_u32(offset as u32),
+    )?;
     Ok(Value::UNDEFINED)
 }
 
@@ -4956,24 +5947,34 @@ fn common_ancestor_node(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     obj: ObjectId,
-) -> Result<NodeId, JsError> {
+) -> Result<RangeNode, JsError> {
     let (sc, _, ec, _) = range_bounds(vm, host, obj)?;
-    let result = with_state(|s| {
-        let mut ancestors = Vec::new();
-        let mut cur = Some(sc);
-        while let Some(n) = cur {
-            ancestors.push(n);
-            cur = s.page.parent_node(n);
-        }
-        let mut cur = Some(ec);
-        while let Some(n) = cur {
-            if ancestors.contains(&n) {
-                return n;
+    let result = match (sc, ec) {
+        (RangeNode::Attr(a), RangeNode::Attr(b)) => {
+            if a == b {
+                RangeNode::Attr(a)
+            } else {
+                RangeNode::Attr(a)
             }
-            cur = s.page.parent_node(n);
         }
-        s.page.get_root_node(sc)
-    });
+        (RangeNode::Node(sn), RangeNode::Node(en)) => with_state(|s| {
+            let mut ancestors = Vec::new();
+            let mut cur = Some(sn);
+            while let Some(n) = cur {
+                ancestors.push(n);
+                cur = s.page.parent_node(n);
+            }
+            let mut cur = Some(en);
+            while let Some(n) = cur {
+                if ancestors.contains(&n) {
+                    return RangeNode::Node(n);
+                }
+                cur = s.page.parent_node(n);
+            }
+            RangeNode::Node(s.page.get_root_node(sn))
+        }),
+        (node, _) => node,
+    };
     Ok(result)
 }
 
@@ -4985,7 +5986,7 @@ fn range_common_ancestor_getter(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let node = common_ancestor_node(vm, host, obj)?;
-    Ok(wrap_node_value(vm, node))
+    Ok(range_node_value(vm, node))
 }
 
 fn range_set_start(
@@ -4995,13 +5996,9 @@ fn range_set_start(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let offset = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    set_hidden_node(vm, host, obj, "__ks_start_container", node)?;
-    set_hidden(vm, host, obj, "__ks_start_offset", Value::from_u32(offset))?;
-    range_fix_order(vm, host, obj)?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let offset = range_arg_offset(vm, host, args, 1);
+    range_set_boundary(vm, host, obj, node, offset, true)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -5012,13 +6009,41 @@ fn range_set_end(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let offset = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    set_hidden_node(vm, host, obj, "__ks_end_container", node)?;
-    set_hidden(vm, host, obj, "__ks_end_offset", Value::from_u32(offset))?;
-    range_fix_order(vm, host, obj)?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let offset = range_arg_offset(vm, host, args, 1);
+    range_set_boundary(vm, host, obj, node, offset, false)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn range_boundary_before(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    args: &[Value],
+    is_start: bool,
+    after: bool,
+) -> Result<Value, JsError> {
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let RangeNode::Node(n) = node else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "Node has no parent.",
+        ));
+    };
+    let parent = with_state(|s| s.page.parent_node(n));
+    let Some(parent) = parent else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "Node has no parent.",
+        ));
+    };
+    let index = with_state(|s| node_child_index(&s.page, parent, n));
+    let offset = if after { index + 1 } else { index };
+    range_set_boundary(vm, host, obj, RangeNode::Node(parent), offset, is_start)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -5029,28 +6054,7 @@ fn range_set_start_before(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let (parent, index) = with_state(|s| {
-        let parent = s.page.parent_node(node);
-        (
-            parent,
-            parent
-                .map(|p| node_child_index(&s.page, p, node))
-                .unwrap_or(0),
-        )
-    });
-    if let Some(parent) = parent {
-        set_hidden_node(vm, host, obj, "__ks_start_container", parent)?;
-        set_hidden(
-            vm,
-            host,
-            obj,
-            "__ks_start_offset",
-            Value::from_u32(index as u32),
-        )?;
-        range_fix_order(vm, host, obj)?;
-    }
-    Ok(Value::UNDEFINED)
+    range_boundary_before(vm, host, obj, args, true, false)
 }
 
 fn range_set_start_after(
@@ -5060,28 +6064,7 @@ fn range_set_start_after(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let (parent, index) = with_state(|s| {
-        let parent = s.page.parent_node(node);
-        (
-            parent,
-            parent
-                .map(|p| node_child_index(&s.page, p, node) + 1)
-                .unwrap_or(0),
-        )
-    });
-    if let Some(parent) = parent {
-        set_hidden_node(vm, host, obj, "__ks_start_container", parent)?;
-        set_hidden(
-            vm,
-            host,
-            obj,
-            "__ks_start_offset",
-            Value::from_u32(index as u32),
-        )?;
-        range_fix_order(vm, host, obj)?;
-    }
-    Ok(Value::UNDEFINED)
+    range_boundary_before(vm, host, obj, args, true, true)
 }
 
 fn range_set_end_before(
@@ -5091,28 +6074,7 @@ fn range_set_end_before(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let (parent, index) = with_state(|s| {
-        let parent = s.page.parent_node(node);
-        (
-            parent,
-            parent
-                .map(|p| node_child_index(&s.page, p, node))
-                .unwrap_or(0),
-        )
-    });
-    if let Some(parent) = parent {
-        set_hidden_node(vm, host, obj, "__ks_end_container", parent)?;
-        set_hidden(
-            vm,
-            host,
-            obj,
-            "__ks_end_offset",
-            Value::from_u32(index as u32),
-        )?;
-        range_fix_order(vm, host, obj)?;
-    }
-    Ok(Value::UNDEFINED)
+    range_boundary_before(vm, host, obj, args, false, false)
 }
 
 fn range_set_end_after(
@@ -5122,28 +6084,7 @@ fn range_set_end_after(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let (parent, index) = with_state(|s| {
-        let parent = s.page.parent_node(node);
-        (
-            parent,
-            parent
-                .map(|p| node_child_index(&s.page, p, node) + 1)
-                .unwrap_or(0),
-        )
-    });
-    if let Some(parent) = parent {
-        set_hidden_node(vm, host, obj, "__ks_end_container", parent)?;
-        set_hidden(
-            vm,
-            host,
-            obj,
-            "__ks_end_offset",
-            Value::from_u32(index as u32),
-        )?;
-        range_fix_order(vm, host, obj)?;
-    }
-    Ok(Value::UNDEFINED)
+    range_boundary_before(vm, host, obj, args, false, true)
 }
 
 fn range_select_node(
@@ -5153,34 +6094,42 @@ fn range_select_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let (parent, index) = with_state(|s| {
-        let parent = s.page.parent_node(node);
-        (
-            parent,
-            parent
-                .map(|p| node_child_index(&s.page, p, node))
-                .unwrap_or(0),
-        )
-    });
-    if let Some(parent) = parent {
-        set_hidden_node(vm, host, obj, "__ks_start_container", parent)?;
-        set_hidden(
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let RangeNode::Node(n) = node else {
+        return Err(throw_dom_exception(
             vm,
             host,
-            obj,
-            "__ks_start_offset",
-            Value::from_u32(index as u32),
-        )?;
-        set_hidden_node(vm, host, obj, "__ks_end_container", parent)?;
-        set_hidden(
+            "InvalidNodeTypeError",
+            "Node has no parent.",
+        ));
+    };
+    let parent = with_state(|s| s.page.parent_node(n));
+    let Some(parent) = parent else {
+        return Err(throw_dom_exception(
             vm,
             host,
-            obj,
-            "__ks_end_offset",
-            Value::from_u32((index + 1) as u32),
-        )?;
-    }
+            "InvalidNodeTypeError",
+            "Node has no parent.",
+        ));
+    };
+    let index = with_state(|s| node_child_index(&s.page, parent, n));
+    let parent_node = RangeNode::Node(parent);
+    set_hidden_range_node(vm, host, obj, "__ks_start_container", parent_node)?;
+    set_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_start_offset",
+        Value::from_u32(index as u32),
+    )?;
+    set_hidden_range_node(vm, host, obj, "__ks_end_container", parent_node)?;
+    set_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_end_offset",
+        Value::from_u32((index + 1) as u32),
+    )?;
     Ok(Value::UNDEFINED)
 }
 
@@ -5191,17 +6140,19 @@ fn range_select_node_contents(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let end = with_state(|s| {
-        if s.page.node_type(node) == 3 {
-            s.page.text_content(node).chars().count()
-        } else {
-            s.page.child_nodes(node).len()
-        }
-    });
-    set_hidden_node(vm, host, obj, "__ks_start_container", node)?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "Cannot select the contents of a doctype.",
+        ));
+    }
+    let end = range_node_length(vm, host, node)?;
+    set_hidden_range_node(vm, host, obj, "__ks_start_container", node)?;
     set_hidden(vm, host, obj, "__ks_start_offset", Value::from_i32(0))?;
-    set_hidden_node(vm, host, obj, "__ks_end_container", node)?;
+    set_hidden_range_node(vm, host, obj, "__ks_end_container", node)?;
     set_hidden(
         vm,
         host,
@@ -5220,16 +6171,16 @@ fn range_collapse(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let to_start = if arg(args, 0).is_undefined() {
-        true
+        false
     } else {
         to_bool(vm, arg(args, 0))
     };
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
     if to_start {
-        set_hidden_node(vm, host, obj, "__ks_end_container", sc)?;
+        set_hidden_range_node(vm, host, obj, "__ks_end_container", sc)?;
         set_hidden(vm, host, obj, "__ks_end_offset", Value::from_u32(so as u32))?;
     } else {
-        set_hidden_node(vm, host, obj, "__ks_start_container", ec)?;
+        set_hidden_range_node(vm, host, obj, "__ks_start_container", ec)?;
         set_hidden(
             vm,
             host,
@@ -5250,7 +6201,7 @@ fn range_clone_range(
     let obj = this_obj(this)?;
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
     let clone = create_range_impl(vm, host)?;
-    set_hidden_node(vm, host, clone, "__ks_start_container", sc)?;
+    set_hidden_range_node(vm, host, clone, "__ks_start_container", sc)?;
     set_hidden(
         vm,
         host,
@@ -5258,7 +6209,7 @@ fn range_clone_range(
         "__ks_start_offset",
         Value::from_u32(so as u32),
     )?;
-    set_hidden_node(vm, host, clone, "__ks_end_container", ec)?;
+    set_hidden_range_node(vm, host, clone, "__ks_end_container", ec)?;
     set_hidden(
         vm,
         host,
@@ -5277,73 +6228,27 @@ fn slice_units(text: &str, start: usize, end: Option<usize>) -> String {
     }
 }
 
-fn collect_range_text(
+fn collect_contained_text(
     page: &crate::traits::WavePage,
     node: NodeId,
     sc: NodeId,
     so: usize,
     ec: NodeId,
     eo: usize,
-    state: &mut u8,
     out: &mut String,
 ) {
-    if *state == 2 {
-        return;
-    }
-    if node == ec {
-        if page.node_type(node) == 3 {
-            let data = page.text_content(node);
-            let end = eo.min(data.chars().count());
-            if node == sc {
-                let start = so.min(end);
-                out.push_str(&slice_units(&data, start, Some(end)));
-            } else {
-                out.push_str(&slice_units(&data, 0, Some(end)));
-            }
-            *state = 2;
-            return;
-        }
-        let kids = page.child_nodes(node);
-        let start_idx = if node == sc { so.min(kids.len()) } else { 0 };
-        let end_idx = eo.min(kids.len());
-        let mut i = start_idx;
-        while i < end_idx {
-            collect_range_text(page, kids[i], sc, so, ec, eo, state, out);
-            if *state == 2 {
-                return;
-            }
-            i += 1;
-        }
-        *state = 2;
-        return;
-    }
-    if node == sc {
-        if page.node_type(node) == 3 {
-            let data = page.text_content(node);
-            out.push_str(&slice_units(&data, so, None));
-            *state = 1;
-            return;
-        }
-        let kids = page.child_nodes(node);
-        let start = so.min(kids.len());
-        for &k in &kids[start..] {
-            collect_range_text(page, k, sc, so, ec, eo, state, out);
-            if *state == 2 {
-                return;
-            }
-        }
-        *state = 1;
-        return;
-    }
     if page.node_type(node) == 3 {
-        out.push_str(&page.text_content(node));
+        let data = page.text_content(node);
+        let len = data.chars().count();
+        if compare_node_points(page, node, 0, sc, so) > 0
+            && compare_node_points(page, node, len, ec, eo) < 0
+        {
+            out.push_str(&data);
+        }
         return;
     }
     for k in page.child_nodes(node) {
-        collect_range_text(page, k, sc, so, ec, eo, state, out);
-        if *state == 2 {
-            return;
-        }
+        collect_contained_text(page, k, sc, so, ec, eo, out);
     }
 }
 
@@ -5353,29 +6258,26 @@ fn range_text_value(
     obj: ObjectId,
 ) -> Result<String, JsError> {
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
-    let text = with_state(|s| {
-        if sc == ec {
-            if s.page.node_type(sc) == 3 {
-                let data = s.page.text_content(sc);
-                slice_units(&data, so, Some(eo))
-            } else {
-                let kids = s.page.child_nodes(sc);
-                let start = so.min(kids.len());
-                let end = eo.min(kids.len());
-                let mut out = String::new();
-                for &k in kids.get(start..end).unwrap_or(&[]) {
-                    out.push_str(&s.page.text_content(k));
-                }
-                out
+    let text = match (sc, ec) {
+        (RangeNode::Node(sn), RangeNode::Node(en)) => with_state(|s| {
+            let page = &s.page;
+            if sn == en && page.node_type(sn) == 3 {
+                let data = page.text_content(sn);
+                return slice_units(&data, so, Some(eo));
             }
-        } else {
-            let root = s.page.get_root_node(sc);
             let mut out = String::new();
-            let mut state = 0u8;
-            collect_range_text(&s.page, root, sc, so, ec, eo, &mut state, &mut out);
+            if page.node_type(sn) == 3 {
+                out.push_str(&slice_units(&page.text_content(sn), so, None));
+            }
+            let root = page.get_root_node(sn);
+            collect_contained_text(page, root, sn, so, en, eo, &mut out);
+            if page.node_type(en) == 3 {
+                out.push_str(&slice_units(&page.text_content(en), 0, Some(eo)));
+            }
             out
-        }
-    });
+        }),
+        _ => String::new(),
+    };
     Ok(text)
 }
 
@@ -5435,21 +6337,134 @@ fn range_insert_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let new_node = unwrap_node_arg(vm, arg(args, 0))?;
+    let new_node = unwrap_range_node(vm, host, arg(args, 0))?;
     let (sc, so, _, _) = range_bounds(vm, host, obj)?;
+    let RangeNode::Node(sc_node) = sc else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert into an Attr node.",
+        ));
+    };
+    let new_id = match new_node {
+        RangeNode::Node(n) => {
+            let ty = with_state(|s| s.page.node_type(n));
+            if matches!(ty, 9 | 10) {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "HierarchyRequestError",
+                    "Cannot insert this node.",
+                ));
+            }
+            n
+        }
+        RangeNode::Attr(_) => {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "HierarchyRequestError",
+                "Cannot insert an Attr node.",
+            ));
+        }
+    };
+    if sc_node == new_id {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert a node into itself.",
+        ));
+    }
+    let sc_type = with_state(|s| s.page.node_type(sc_node));
+    if matches!(sc_type, 7 | 8 | 10) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Range start node cannot contain inserted nodes.",
+        ));
+    }
+    if sc_type == 3 && with_state(|s| s.page.parent_node(sc_node).is_none()) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Range start text node has no parent.",
+        ));
+    }
     with_state_mut(|s| {
-        if s.page.node_type(sc) == 3 {
-            if let Some(parent) = s.page.parent_node(sc) {
-                let idx = node_child_index(&s.page, parent, sc);
+        if s.page.node_type(sc_node) == 3 {
+            if let Some(parent) = s.page.parent_node(sc_node) {
+                let idx = node_child_index(&s.page, parent, sc_node);
                 let reference = s.page.child_nodes(parent).get(idx + 1).copied();
-                let _ = s.page.insert_before(parent, new_node, reference);
+                let _ = s.page.insert_before(parent, new_id, reference);
             }
         } else {
-            let kids = s.page.child_nodes(sc);
+            let kids = s.page.child_nodes(sc_node);
             let reference = kids.get(so).copied();
-            let _ = s.page.insert_before(sc, new_node, reference);
+            let _ = s.page.insert_before(sc_node, new_id, reference);
         }
     });
+    Ok(Value::UNDEFINED)
+}
+
+fn range_surround_contents(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let new_parent = unwrap_range_node(vm, host, arg(args, 0))?;
+    let new_id = match new_parent {
+        RangeNode::Attr(_) => {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "InvalidNodeTypeError",
+                "Cannot surround contents with an Attr node.",
+            ));
+        }
+        RangeNode::Node(n) => {
+            let ty = with_state(|s| s.page.node_type(n));
+            if matches!(ty, 9 | 10 | 11) {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidNodeTypeError",
+                    "Cannot surround contents with this node type.",
+                ));
+            }
+            n
+        }
+    };
+    let (sc, _, ec, _) = range_bounds(vm, host, obj)?;
+    if matches!(sc, RangeNode::Attr(_)) || matches!(ec, RangeNode::Attr(_)) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert into an Attr node.",
+        ));
+    }
+    let frag_val = range_extract_contents(vm, host, this, args)?;
+    let kids = with_state(|s| s.page.child_nodes(new_id));
+    for k in kids {
+        let _ = with_state_mut(|s| s.page.remove_child(new_id, k));
+    }
+    let np_val = wrap_node_value(vm, new_id);
+    range_insert_node(vm, host, this, &[np_val])?;
+    if let Some(frag_node) = WaveWindState::unwrap_node(vm, frag_val) {
+        let frag_kids = with_state(|s| s.page.child_nodes(frag_node));
+        for k in frag_kids {
+            let _ = with_state_mut(|s| s.page.remove_child(frag_node, k));
+            let _ = with_state_mut(|s| s.page.append_child(new_id, k));
+        }
+    }
+    let np_val = wrap_node_value(vm, new_id);
+    range_select_node(vm, host, this, &[np_val])?;
     Ok(Value::UNDEFINED)
 }
 
@@ -5485,25 +6500,6 @@ fn node_rank(page: &crate::traits::WavePage, target: NodeId) -> u32 {
     rank
 }
 
-fn compare_points(
-    page: &crate::traits::WavePage,
-    a_node: NodeId,
-    a_offset: usize,
-    b_node: NodeId,
-    b_offset: usize,
-) -> i32 {
-    let cmp = if a_node == b_node {
-        a_offset.cmp(&b_offset)
-    } else {
-        node_rank(page, a_node).cmp(&node_rank(page, b_node))
-    };
-    match cmp {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
-}
-
 fn range_compare_boundary_points(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -5512,18 +6508,34 @@ fn range_compare_boundary_points(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let how = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0) as i32;
+    if !(0..=3).contains(&how) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "Invalid comparison method.",
+        ));
+    }
     let other = arg(args, 1)
         .as_object()
         .ok_or_else(|| type_error("Parameter is not a Range"))?;
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
     let (osc, oso, oec, oeo) = range_bounds(vm, host, other)?;
+    if !range_nodes_same_root(vm, host, sc, osc) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "WrongDocumentError",
+            "The two ranges are not in the same tree.",
+        ));
+    }
     let (a_node, a_off, b_node, b_off) = match how {
-        0 => (osc, oso, sc, so),
-        1 => (osc, oso, ec, eo),
-        2 => (oec, oeo, ec, eo),
-        _ => (oec, oeo, sc, so),
+        0 => (sc, so, osc, oso),
+        1 => (ec, eo, osc, oso),
+        2 => (ec, eo, oec, oeo),
+        _ => (sc, so, oec, oeo),
     };
-    let cmp = with_state(|s| compare_points(&s.page, a_node, a_off, b_node, b_off));
+    let cmp = range_compare_points(vm, host, a_node, a_off, b_node, b_off);
     Ok(Value::from_i32(cmp))
 }
 
@@ -5534,22 +6546,41 @@ fn range_compare_point(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let offset = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as usize;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let offset = range_arg_offset(vm, host, args, 1);
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
-    let cmp = with_state(|s| {
-        let after_start = compare_points(&s.page, sc, so, node, offset);
-        let before_end = compare_points(&s.page, node, offset, ec, eo);
-        if after_start > 0 {
-            -1
-        } else if before_end > 0 {
-            1
-        } else {
-            0
-        }
-    });
+    if !range_nodes_same_root(vm, host, sc, node) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "WrongDocumentError",
+            "The point is not in the same tree as the range.",
+        ));
+    }
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "Range boundary point cannot be a doctype.",
+        ));
+    }
+    let len = range_node_length(vm, host, node)?;
+    if offset > len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Offset exceeds node length.",
+        ));
+    }
+    let cmp = if range_compare_points(vm, host, node, offset, sc, so) < 0 {
+        -1
+    } else if range_compare_points(vm, host, node, offset, ec, eo) > 0 {
+        1
+    } else {
+        0
+    };
     Ok(Value::from_i32(cmp))
 }
 
@@ -5559,8 +6590,33 @@ fn range_is_point_in_range(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let cmp = range_compare_point(vm, host, this, args)?;
-    Ok(bool_val(cmp.as_i32() == Some(0)))
+    let obj = this_obj(this)?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let offset = range_arg_offset(vm, host, args, 1);
+    let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
+    if !range_nodes_same_root(vm, host, sc, node) {
+        return Ok(Value::FALSE);
+    }
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "Range boundary point cannot be a doctype.",
+        ));
+    }
+    let len = range_node_length(vm, host, node)?;
+    if offset > len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Offset exceeds node length.",
+        ));
+    }
+    let inside = range_compare_points(vm, host, node, offset, sc, so) >= 0
+        && range_compare_points(vm, host, node, offset, ec, eo) <= 0;
+    Ok(bool_val(inside))
 }
 
 fn range_intersects_node(
@@ -5570,20 +6626,18 @@ fn range_intersects_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
-    let hit = with_state(|s| {
-        let root = s.page.get_root_node(sc);
-        if s.page.get_root_node(node) != root {
-            return false;
-        }
-        let n_rank = node_rank(&s.page, node);
-        let s_rank = node_rank(&s.page, sc);
-        let e_rank = node_rank(&s.page, ec);
-        let _ = (so, eo);
-        n_rank >= s_rank && n_rank <= e_rank
-    });
-    Ok(bool_val(hit))
+    if !range_nodes_same_root(vm, host, sc, node) {
+        return Ok(Value::FALSE);
+    }
+    let Some(parent) = range_node_parent(vm, host, node) else {
+        return Ok(Value::TRUE);
+    };
+    let offset = range_node_index(vm, host, node);
+    let before_end = range_compare_points(vm, host, parent, offset, ec, eo) < 0;
+    let after_start = range_compare_points(vm, host, parent, offset + 1, sc, so) > 0;
+    Ok(bool_val(before_end && after_start))
 }
 
 fn range_get_bounding_client_rect(
@@ -5594,16 +6648,18 @@ fn range_get_bounding_client_rect(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
-    let (x, y, w, h) = if sc == ec && so == eo {
-        (0.0, 0.0, 0.0, 0.0)
-    } else {
-        let rect = with_state_mut(|s| s.page.bounding_client_rect(sc));
-        (
-            f64::from(rect.x),
-            f64::from(rect.y),
-            f64::from(rect.width),
-            f64::from(rect.height),
-        )
+    let (x, y, w, h) = match (sc, ec) {
+        (RangeNode::Node(sn), RangeNode::Node(en)) if !(sc == ec && so == eo) => {
+            let rect = with_state_mut(|s| s.page.bounding_client_rect(sn));
+            let _ = en;
+            (
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+            )
+        }
+        _ => (0.0, 0.0, 0.0, 0.0),
     };
     Ok(make_dom_rect(vm, host, x, y, w, h))
 }
@@ -5619,10 +6675,21 @@ fn range_get_client_rects(
     Ok(make_js_array(vm, host, &[], None))
 }
 
+fn range_detach(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
 fn install_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.range = Some(proto));
     let ctor = install_ctor(vm, host, "Range", proto, range_ctor);
+    let tag = str_value(vm, "Range");
+    install_symbol_data(vm, host, proto, "toStringTag", tag);
     install_accessor(
         vm,
         host,
@@ -5692,6 +6759,8 @@ fn install_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, proto, "extractContents", range_extract_contents);
     install_method(vm, host, proto, "deleteContents", range_delete_contents);
     install_method(vm, host, proto, "insertNode", range_insert_node);
+    install_method(vm, host, proto, "surroundContents", range_surround_contents);
+    install_method(vm, host, proto, "detach", range_detach);
     install_method(
         vm,
         host,
@@ -5857,12 +6926,10 @@ fn selection_collapse(
     if node_val.is_null() {
         return selection_set_ranges(vm, host, obj, Vec::new()).map(|_| Value::UNDEFINED);
     }
-    let node = unwrap_node_arg(vm, node_val)?;
-    let offset = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
+    let node = unwrap_range_node(vm, host, node_val)?;
+    let offset = range_arg_offset(vm, host, args, 1) as u32;
     let range = create_range_impl(vm, host)?;
-    set_hidden_node(vm, host, range, "__ks_start_container", node)?;
+    set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
     set_hidden(
         vm,
         host,
@@ -5870,7 +6937,7 @@ fn selection_collapse(
         "__ks_start_offset",
         Value::from_u32(offset),
     )?;
-    set_hidden_node(vm, host, range, "__ks_end_container", node)?;
+    set_hidden_range_node(vm, host, range, "__ks_end_container", node)?;
     set_hidden(vm, host, range, "__ks_end_offset", Value::from_u32(offset))?;
     selection_set_ranges(vm, host, obj, vec![Value::from_object(range)])?;
     Ok(Value::UNDEFINED)
@@ -5892,7 +6959,7 @@ fn selection_collapse_to_start(
         return Ok(Value::UNDEFINED);
     };
     let (sc, so, _, _) = range_bounds(vm, host, range_id)?;
-    set_hidden_node(vm, host, range_id, "__ks_end_container", sc)?;
+    set_hidden_range_node(vm, host, range_id, "__ks_end_container", sc)?;
     set_hidden(
         vm,
         host,
@@ -5919,7 +6986,7 @@ fn selection_collapse_to_end(
         return Ok(Value::UNDEFINED);
     };
     let (_, _, ec, eo) = range_bounds(vm, host, range_id)?;
-    set_hidden_node(vm, host, range_id, "__ks_start_container", ec)?;
+    set_hidden_range_node(vm, host, range_id, "__ks_start_container", ec)?;
     set_hidden(
         vm,
         host,
@@ -5937,14 +7004,12 @@ fn selection_extend(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let offset = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let offset = range_arg_offset(vm, host, args, 1) as u32;
     let ranges = selection_ranges_array(vm, host, obj)?;
     if array_len(vm, host, ranges) == 0 {
         let range = create_range_impl(vm, host)?;
-        set_hidden_node(vm, host, range, "__ks_start_container", node)?;
+        set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
         set_hidden(
             vm,
             host,
@@ -5952,14 +7017,14 @@ fn selection_extend(
             "__ks_start_offset",
             Value::from_u32(offset),
         )?;
-        set_hidden_node(vm, host, range, "__ks_end_container", node)?;
+        set_hidden_range_node(vm, host, range, "__ks_end_container", node)?;
         set_hidden(vm, host, range, "__ks_end_offset", Value::from_u32(offset))?;
         selection_set_ranges(vm, host, obj, vec![Value::from_object(range)])?;
         return Ok(Value::UNDEFINED);
     }
     let range = get_element(vm, host, ranges, Value::from_i32(0))?;
     if let Some(range_id) = range.as_object() {
-        set_hidden_node(vm, host, range_id, "__ks_end_container", node)?;
+        set_hidden_range_node(vm, host, range_id, "__ks_end_container", node)?;
         set_hidden(
             vm,
             host,
@@ -5997,7 +7062,7 @@ fn selection_contains_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
     let ranges = selection_ranges_array(vm, host, obj)?;
     if array_len(vm, host, ranges) == 0 {
         return Ok(Value::FALSE);
@@ -6007,13 +7072,12 @@ fn selection_contains_node(
         return Ok(Value::FALSE);
     };
     let (sc, so, ec, eo) = range_bounds(vm, host, range_id)?;
-    let inside = with_state(|s| {
-        let n_rank = node_rank(&s.page, node);
-        let s_rank = node_rank(&s.page, sc);
-        let e_rank = node_rank(&s.page, ec);
-        let _ = (so, eo);
-        n_rank >= s_rank && n_rank <= e_rank
-    });
+    if !range_nodes_same_root(vm, host, sc, node) {
+        return Ok(Value::FALSE);
+    }
+    let len = range_node_length(vm, host, node)?;
+    let inside = range_compare_points(vm, host, sc, so, node, 0) <= 0
+        && range_compare_points(vm, host, node, len, ec, eo) <= 0;
     Ok(bool_val(inside))
 }
 
@@ -6024,18 +7088,12 @@ fn selection_select_all_children(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let node = unwrap_node_arg(vm, arg(args, 0))?;
-    let end = with_state(|s| {
-        if s.page.node_type(node) == 3 {
-            s.page.text_content(node).chars().count()
-        } else {
-            s.page.child_nodes(node).len()
-        }
-    });
+    let node = unwrap_range_node(vm, host, arg(args, 0))?;
+    let end = range_node_length(vm, host, node)?;
     let range = create_range_impl(vm, host)?;
-    set_hidden_node(vm, host, range, "__ks_start_container", node)?;
+    set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
     set_hidden(vm, host, range, "__ks_start_offset", Value::from_i32(0))?;
-    set_hidden_node(vm, host, range, "__ks_end_container", node)?;
+    set_hidden_range_node(vm, host, range, "__ks_end_container", node)?;
     set_hidden(
         vm,
         host,
@@ -6121,8 +7179,8 @@ fn selection_anchor_node_getter(
     let Some(range_id) = range.as_object() else {
         return Ok(Value::NULL);
     };
-    let node = get_hidden_node(vm, host, range_id, "__ks_start_container")?;
-    Ok(wrap_node_value(vm, node))
+    let node = get_hidden_range_node(vm, host, range_id, "__ks_start_container")?;
+    Ok(range_node_value(vm, node))
 }
 
 fn selection_anchor_offset_getter(
@@ -6160,8 +7218,8 @@ fn selection_focus_node_getter(
     let Some(range_id) = range.as_object() else {
         return Ok(Value::NULL);
     };
-    let node = get_hidden_node(vm, host, range_id, "__ks_end_container")?;
-    Ok(wrap_node_value(vm, node))
+    let node = get_hidden_range_node(vm, host, range_id, "__ks_end_container")?;
+    Ok(range_node_value(vm, node))
 }
 
 fn selection_focus_offset_getter(
@@ -6191,16 +7249,12 @@ fn selection_set_base_and_extent(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let anchor = unwrap_node_arg(vm, arg(args, 0))?;
-    let anchor_offset = value_to_number(vm, host, arg(args, 1))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
-    let focus = unwrap_node_arg(vm, arg(args, 2))?;
-    let focus_offset = value_to_number(vm, host, arg(args, 3))
-        .unwrap_or(0.0)
-        .max(0.0) as u32;
+    let anchor = unwrap_range_node(vm, host, arg(args, 0))?;
+    let anchor_offset = range_arg_offset(vm, host, args, 1) as u32;
+    let focus = unwrap_range_node(vm, host, arg(args, 2))?;
+    let focus_offset = range_arg_offset(vm, host, args, 3) as u32;
     let range = create_range_impl(vm, host)?;
-    set_hidden_node(vm, host, range, "__ks_start_container", anchor)?;
+    set_hidden_range_node(vm, host, range, "__ks_start_container", anchor)?;
     set_hidden(
         vm,
         host,
@@ -6208,7 +7262,7 @@ fn selection_set_base_and_extent(
         "__ks_start_offset",
         Value::from_u32(anchor_offset),
     )?;
-    set_hidden_node(vm, host, range, "__ks_end_container", focus)?;
+    set_hidden_range_node(vm, host, range, "__ks_end_container", focus)?;
     set_hidden(
         vm,
         host,
@@ -6233,6 +7287,8 @@ fn install_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.selection = Some(proto));
     install_ctor(vm, host, "Selection", proto, illegal_constructor);
+    let tag = str_value(vm, "Selection");
+    install_symbol_data(vm, host, proto, "toStringTag", tag);
     install_accessor(
         vm,
         host,
@@ -6344,77 +7400,87 @@ fn node_filter_bit(node_type: u16) -> u32 {
     }
 }
 
-fn tw_verdict(
+fn tw_filter_node(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     node: NodeId,
     what: u32,
     filter: Value,
+    active_obj: Option<ObjectId>,
 ) -> Result<u8, JsError> {
     let node_type = with_state(|s| s.page.node_type(node));
     let bit = node_filter_bit(node_type);
     if what & bit == 0 {
         return Ok(3);
     }
-    if filter.is_object() {
-        let node_val = wrap_node_value(vm, node);
-        let mut func = Value::UNDEFINED;
-        if is_callable(vm, filter) {
-            func = filter;
-        } else {
-            let accept = get_prop_named(vm, host, filter, "acceptNode")?;
-            if is_callable(vm, accept) {
-                func = accept;
-            }
-        }
-        if is_callable(vm, func) {
-            let result = vm.call_value(func, filter, &[node_val], host)?;
-            let code = if let Some(i) = result.as_i32() {
-                i
-            } else if let Some(f) = result.as_f64() {
-                f as i32
-            } else {
-                1
-            };
-            return Ok(match code {
-                2 => 2,
-                3 => 3,
-                _ => 1,
-            });
-        }
+    if filter.is_undefined() || filter.is_null() {
+        return Ok(1);
     }
-    Ok(1)
+    if let Some(obj) = active_obj {
+        let active = get_hidden(vm, host, obj, "__ks_active")
+            .map(|v| to_bool(vm, v))
+            .unwrap_or(false);
+        if active {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "InvalidStateError",
+                "The filter is already active.",
+            ));
+        }
+        set_hidden(vm, host, obj, "__ks_active", Value::TRUE)?;
+    }
+    let clear_active = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>| {
+        if let Some(obj) = active_obj {
+            let _ = set_hidden(vm, host, obj, "__ks_active", Value::FALSE);
+        }
+    };
+    let node_val = wrap_node_value(vm, node);
+    let (func, this_val) = if is_callable(vm, filter) {
+        (filter, Value::UNDEFINED)
+    } else if filter.is_object() {
+        let accept = match get_prop_named(vm, host, filter, "acceptNode") {
+            Ok(v) => v,
+            Err(err) => {
+                clear_active(vm, host);
+                return Err(err);
+            }
+        };
+        if !is_callable(vm, accept) {
+            clear_active(vm, host);
+            return Err(type_error("NodeFilter.acceptNode is not callable"));
+        }
+        (accept, filter)
+    } else {
+        clear_active(vm, host);
+        return Err(type_error("NodeFilter is not callable"));
+    };
+    let result = vm.call_value(func, this_val, &[node_val], host);
+    clear_active(vm, host);
+    let result = result?;
+    let code = if let Some(i) = result.as_i32() {
+        i
+    } else if let Some(f) = result.as_f64() {
+        f as i32
+    } else {
+        1
+    };
+    Ok(match code {
+        2 => 2,
+        3 => 3,
+        _ => 1,
+    })
 }
 
-type TwCollected = (Vec<(NodeId, u32, u32)>, FxHashMap<u32, u32>);
-
-fn tw_collect(
+fn tw_accept(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    root: NodeId,
+    obj: ObjectId,
+    node: NodeId,
     what: u32,
     filter: Value,
-) -> Result<TwCollected, JsError> {
-    let mut out = Vec::new();
-    let mut ranks: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut stack: Vec<(NodeId, u32)> = vec![(root, 0)];
-    let mut rank = 0u32;
-    while let Some((node, depth)) = stack.pop() {
-        let my_rank = rank;
-        rank += 1;
-        ranks.insert(node.raw(), my_rank);
-        let verdict = tw_verdict(vm, host, node, what, filter)?;
-        if verdict == 1 {
-            out.push((node, my_rank, depth));
-        }
-        if verdict != 2 {
-            let kids = with_state(|s| s.page.child_nodes(node));
-            for k in kids.into_iter().rev() {
-                stack.push((k, depth + 1));
-            }
-        }
-    }
-    Ok((out, ranks))
+) -> Result<u8, JsError> {
+    tw_filter_node(vm, host, node, what, filter, Some(obj))
 }
 
 fn tw_parts(
@@ -6458,6 +7524,7 @@ pub fn create_tree_walker(
     let _ = set_hidden(vm, host, obj, "__ks_current", Value::from_u32(root.raw()));
     let _ = set_hidden(vm, host, obj, "__ks_what", Value::from_u32(what_to_show));
     let _ = set_hidden(vm, host, obj, "__ks_filter", filter);
+    let _ = set_hidden(vm, host, obj, "__ks_active", Value::FALSE);
     Value::from_object(obj)
 }
 
@@ -6533,17 +7600,78 @@ fn tw_parent_node(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, _) = tw_collect(vm, host, root, what, filter)?;
     let mut cur = current;
     while cur != root {
         let Some(parent) = with_state(|s| s.page.parent_node(cur)) else {
             break;
         };
-        if accepted.iter().any(|(n, _, _)| *n == parent) {
-            set_hidden_node(vm, host, obj, "__ks_current", parent)?;
-            return Ok(wrap_node_value(vm, parent));
-        }
         cur = parent;
+        if tw_accept(vm, host, obj, cur, what, filter)? == 1 {
+            set_hidden_node(vm, host, obj, "__ks_current", cur)?;
+            return Ok(wrap_node_value(vm, cur));
+        }
+    }
+    Ok(Value::NULL)
+}
+
+fn tw_traverse_children(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    first: bool,
+) -> Result<Value, JsError> {
+    let (root, current, what, filter) = tw_parts(vm, host, obj)?;
+    let start_current = current;
+    let mut node = with_state(|s| {
+        if first {
+            s.page.first_child(start_current)
+        } else {
+            s.page.last_child(start_current)
+        }
+    });
+    while let Some(n) = node {
+        let result = tw_accept(vm, host, obj, n, what, filter)?;
+        if result == 1 {
+            set_hidden_node(vm, host, obj, "__ks_current", n)?;
+            return Ok(wrap_node_value(vm, n));
+        }
+        if result == 3 {
+            let child = with_state(|s| {
+                if first {
+                    s.page.first_child(n)
+                } else {
+                    s.page.last_child(n)
+                }
+            });
+            if let Some(c) = child {
+                node = Some(c);
+                continue;
+            }
+        }
+        let mut cur = n;
+        let mut next = None;
+        loop {
+            let sibling = with_state(|s| {
+                if first {
+                    s.page.next_sibling(cur)
+                } else {
+                    s.page.prev_sibling(cur)
+                }
+            });
+            if let Some(s) = sibling {
+                next = Some(s);
+                break;
+            }
+            let parent = with_state(|s| s.page.parent_node(cur));
+            let Some(p) = parent else {
+                return Ok(Value::NULL);
+            };
+            if p == root || p == start_current {
+                return Ok(Value::NULL);
+            }
+            cur = p;
+        }
+        node = next;
     }
     Ok(Value::NULL)
 }
@@ -6555,21 +7683,7 @@ fn tw_first_child(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, ranks) = tw_collect(vm, host, root, what, filter)?;
-    let cur_rank = ranks.get(&current.raw()).copied().unwrap_or(0);
-    let found = accepted
-        .iter()
-        .find(|(n, rank, _)| {
-            *rank > cur_rank && *n != current && with_state(|s| s.page.contains(current, *n))
-        })
-        .map(|(n, _, _)| *n);
-    if let Some(node) = found {
-        set_hidden_node(vm, host, obj, "__ks_current", node)?;
-        Ok(wrap_node_value(vm, node))
-    } else {
-        Ok(Value::NULL)
-    }
+    tw_traverse_children(vm, host, obj, true)
 }
 
 fn tw_last_child(
@@ -6579,21 +7693,65 @@ fn tw_last_child(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
+    tw_traverse_children(vm, host, obj, false)
+}
+
+fn tw_traverse_siblings(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    next: bool,
+) -> Result<Value, JsError> {
     let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, ranks) = tw_collect(vm, host, root, what, filter)?;
-    let cur_rank = ranks.get(&current.raw()).copied().unwrap_or(0);
-    let found = accepted
-        .iter()
-        .rev()
-        .find(|(n, rank, _)| {
-            *rank > cur_rank && *n != current && with_state(|s| s.page.contains(current, *n))
-        })
-        .map(|(n, _, _)| *n);
-    if let Some(node) = found {
-        set_hidden_node(vm, host, obj, "__ks_current", node)?;
-        Ok(wrap_node_value(vm, node))
-    } else {
-        Ok(Value::NULL)
+    let mut node = current;
+    if node == root {
+        return Ok(Value::NULL);
+    }
+    loop {
+        let mut sibling = with_state(|s| {
+            if next {
+                s.page.next_sibling(node)
+            } else {
+                s.page.prev_sibling(node)
+            }
+        });
+        while let Some(s) = sibling {
+            node = s;
+            let result = tw_accept(vm, host, obj, node, what, filter)?;
+            if result == 1 {
+                set_hidden_node(vm, host, obj, "__ks_current", node)?;
+                return Ok(wrap_node_value(vm, node));
+            }
+            let child = with_state(|s| {
+                if next {
+                    s.page.first_child(node)
+                } else {
+                    s.page.last_child(node)
+                }
+            });
+            sibling = if result == 2 || child.is_none() {
+                with_state(|s| {
+                    if next {
+                        s.page.next_sibling(node)
+                    } else {
+                        s.page.prev_sibling(node)
+                    }
+                })
+            } else {
+                child
+            };
+        }
+        let parent = with_state(|s| s.page.parent_node(node));
+        let Some(p) = parent else {
+            return Ok(Value::NULL);
+        };
+        node = p;
+        if node == root {
+            return Ok(Value::NULL);
+        }
+        if tw_accept(vm, host, obj, node, what, filter)? == 1 {
+            return Ok(Value::NULL);
+        }
     }
 }
 
@@ -6604,38 +7762,7 @@ fn tw_next_sibling(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, ranks) = tw_collect(vm, host, root, what, filter)?;
-    let cur_rank = ranks.get(&current.raw()).copied().unwrap_or(0);
-    let cur_depth = accepted
-        .iter()
-        .find(|(n, _, _)| *n == current)
-        .map(|(_, _, d)| *d)
-        .unwrap_or_else(|| {
-            with_state(|s| {
-                let mut d = 0;
-                let mut cur = current;
-                while cur != root {
-                    if let Some(p) = s.page.parent_node(cur) {
-                        d += 1;
-                        cur = p;
-                    } else {
-                        break;
-                    }
-                }
-                d
-            })
-        });
-    let found = accepted
-        .iter()
-        .find(|(_, rank, depth)| *rank > cur_rank && *depth <= cur_depth)
-        .map(|(n, _, _)| *n);
-    if let Some(node) = found {
-        set_hidden_node(vm, host, obj, "__ks_current", node)?;
-        Ok(wrap_node_value(vm, node))
-    } else {
-        Ok(Value::NULL)
-    }
+    tw_traverse_siblings(vm, host, obj, true)
 }
 
 fn tw_previous_sibling(
@@ -6645,39 +7772,7 @@ fn tw_previous_sibling(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, ranks) = tw_collect(vm, host, root, what, filter)?;
-    let cur_rank = ranks.get(&current.raw()).copied().unwrap_or(0);
-    let cur_depth = accepted
-        .iter()
-        .find(|(n, _, _)| *n == current)
-        .map(|(_, _, d)| *d)
-        .unwrap_or_else(|| {
-            with_state(|s| {
-                let mut d = 0;
-                let mut cur = current;
-                while cur != root {
-                    if let Some(p) = s.page.parent_node(cur) {
-                        d += 1;
-                        cur = p;
-                    } else {
-                        break;
-                    }
-                }
-                d
-            })
-        });
-    let found = accepted
-        .iter()
-        .rev()
-        .find(|(_, rank, depth)| *rank < cur_rank && *depth <= cur_depth)
-        .map(|(n, _, _)| *n);
-    if let Some(node) = found {
-        set_hidden_node(vm, host, obj, "__ks_current", node)?;
-        Ok(wrap_node_value(vm, node))
-    } else {
-        Ok(Value::NULL)
-    }
+    tw_traverse_siblings(vm, host, obj, false)
 }
 
 fn tw_next_node(
@@ -6688,17 +7783,42 @@ fn tw_next_node(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, ranks) = tw_collect(vm, host, root, what, filter)?;
-    let cur_rank = ranks.get(&current.raw()).copied().unwrap_or(0);
-    let found = accepted
-        .iter()
-        .find(|(_, rank, _)| *rank > cur_rank)
-        .map(|(n, _, _)| *n);
-    if let Some(node) = found {
-        set_hidden_node(vm, host, obj, "__ks_current", node)?;
-        Ok(wrap_node_value(vm, node))
-    } else {
-        Ok(Value::NULL)
+    let mut node = current;
+    let mut result = 1u8;
+    loop {
+        while result != 2 {
+            let child = with_state(|s| s.page.first_child(node));
+            let Some(c) = child else {
+                break;
+            };
+            node = c;
+            result = tw_accept(vm, host, obj, node, what, filter)?;
+            if result == 1 {
+                set_hidden_node(vm, host, obj, "__ks_current", node)?;
+                return Ok(wrap_node_value(vm, node));
+            }
+        }
+        let mut temporary = Some(node);
+        let mut sibling = None;
+        while let Some(t) = temporary {
+            if t == root {
+                return Ok(Value::NULL);
+            }
+            sibling = with_state(|s| s.page.next_sibling(t));
+            if sibling.is_some() {
+                break;
+            }
+            temporary = with_state(|s| s.page.parent_node(t));
+        }
+        let Some(s) = sibling else {
+            return Ok(Value::NULL);
+        };
+        node = s;
+        result = tw_accept(vm, host, obj, node, what, filter)?;
+        if result == 1 {
+            set_hidden_node(vm, host, obj, "__ks_current", node)?;
+            return Ok(wrap_node_value(vm, node));
+        }
     }
 }
 
@@ -6710,18 +7830,412 @@ fn tw_previous_node(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let (root, current, what, filter) = tw_parts(vm, host, obj)?;
-    let (accepted, ranks) = tw_collect(vm, host, root, what, filter)?;
-    let cur_rank = ranks.get(&current.raw()).copied().unwrap_or(0);
-    let found = accepted
-        .iter()
-        .rev()
-        .find(|(_, rank, _)| *rank < cur_rank)
-        .map(|(n, _, _)| *n);
-    if let Some(node) = found {
-        set_hidden_node(vm, host, obj, "__ks_current", node)?;
-        Ok(wrap_node_value(vm, node))
+    let mut node = current;
+    while node != root {
+        let mut sibling = with_state(|s| s.page.prev_sibling(node));
+        while let Some(s) = sibling {
+            node = s;
+            let mut result = tw_accept(vm, host, obj, node, what, filter)?;
+            while result != 2 {
+                let child = with_state(|s| s.page.last_child(node));
+                let Some(c) = child else {
+                    break;
+                };
+                node = c;
+                result = tw_accept(vm, host, obj, node, what, filter)?;
+            }
+            if result == 1 {
+                set_hidden_node(vm, host, obj, "__ks_current", node)?;
+                return Ok(wrap_node_value(vm, node));
+            }
+            sibling = with_state(|s| s.page.prev_sibling(node));
+        }
+        if node == root {
+            return Ok(Value::NULL);
+        }
+        let parent = with_state(|s| s.page.parent_node(node));
+        let Some(p) = parent else {
+            return Ok(Value::NULL);
+        };
+        node = p;
+        if tw_accept(vm, host, obj, node, what, filter)? == 1 {
+            set_hidden_node(vm, host, obj, "__ks_current", node)?;
+            return Ok(wrap_node_value(vm, node));
+        }
+    }
+    Ok(Value::NULL)
+}
+
+fn node_iterator_register(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iter: ObjectId) {
+    if let Ok(existing) = registry_get(vm, host, "nodeIterators") {
+        if existing.is_object() {
+            let len = array_len(vm, host, existing);
+            let _ = set_element(
+                vm,
+                host,
+                existing,
+                Value::from_i32(len as i32),
+                Value::from_object(iter),
+                false,
+            );
+            return;
+        }
+    }
+    let value = Value::from_object(iter);
+    let array = make_js_array(vm, host, &[value], None);
+    let _ = registry_set(vm, host, "nodeIterators", array);
+}
+
+fn doc_create_node_iterator_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let root = unwrap_node_arg(vm, arg(args, 0))?;
+    let what = if args.get(1).is_none_or(|v| v.is_undefined()) {
+        u32::MAX
     } else {
+        let n = value_to_number(vm, host, arg(args, 1)).unwrap_or(0.0);
+        if n.is_finite() { n.trunc() as u32 } else { 0 }
+    };
+    let filter = arg(args, 2);
+    let proto = match registry_get(vm, host, "nodeIteratorProto") {
+        Ok(v) => v.as_object(),
+        Err(_) => None,
+    };
+    let obj = new_object_with_proto(vm, proto);
+    define_hidden(vm, host, obj, "__ks_root", Value::from_u32(root.raw()));
+    define_hidden(vm, host, obj, "__ks_what", Value::from_u32(what));
+    define_hidden(vm, host, obj, "__ks_filter", filter);
+    define_hidden(vm, host, obj, "__ks_reference", Value::from_u32(root.raw()));
+    define_hidden(vm, host, obj, "__ks_pointer_before", Value::TRUE);
+    define_hidden(vm, host, obj, "__ks_candidate", Value::NULL);
+    define_hidden(vm, host, obj, "__ks_candidate_before", Value::TRUE);
+    define_hidden(vm, host, obj, "__ks_active", Value::FALSE);
+    node_iterator_register(vm, host, obj);
+    Ok(Value::from_object(obj))
+}
+
+fn ni_root_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let node = get_hidden_node(vm, host, obj, "__ks_root")?;
+    Ok(wrap_node_value(vm, node))
+}
+
+fn ni_reference_node_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let node = get_hidden_node(vm, host, obj, "__ks_reference")?;
+    Ok(wrap_node_value(vm, node))
+}
+
+fn ni_pointer_before_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let value = get_hidden(vm, host, obj, "__ks_pointer_before")?;
+    Ok(bool_val(to_bool(vm, value)))
+}
+
+fn ni_what_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let value = get_hidden(vm, host, obj, "__ks_what")?;
+    if value.is_undefined() {
+        Ok(Value::from_number(f64::from(u32::MAX)))
+    } else {
+        Ok(value)
+    }
+}
+
+fn ni_filter_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let value = get_hidden(vm, host, obj, "__ks_filter")?;
+    if value.is_undefined() || value.is_null() {
         Ok(Value::NULL)
+    } else {
+        Ok(value)
+    }
+}
+
+fn ni_candidate_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Option<NodeId>, JsError> {
+    let value = get_hidden(vm, host, obj, "__ks_candidate")?;
+    if value.is_nullish() {
+        return Ok(None);
+    }
+    let raw = if let Some(i) = value.as_i32() {
+        i as u32
+    } else if let Some(f) = value.as_f64() {
+        f as u32
+    } else {
+        return Ok(None);
+    };
+    Ok(NodeId::from_raw(raw))
+}
+
+fn next_in_subtree(vm: &mut Vm, node: NodeId, root: NodeId) -> Option<NodeId> {
+    with_state(|s| {
+        if let Some(c) = s.page.first_child(node) {
+            return Some(c);
+        }
+        let mut n = node;
+        loop {
+            if n == root {
+                return None;
+            }
+            if let Some(sib) = s.page.next_sibling(n) {
+                return Some(sib);
+            }
+            match s.page.parent_node(n) {
+                Some(p) => n = p,
+                None => return None,
+            }
+        }
+    })
+}
+
+fn prev_in_subtree(vm: &mut Vm, node: NodeId, root: NodeId) -> Option<NodeId> {
+    if node == root {
+        return None;
+    }
+    with_state(|s| {
+        if let Some(prev) = s.page.prev_sibling(node) {
+            let mut n = prev;
+            while let Some(last) = s.page.last_child(n) {
+                n = last;
+            }
+            return Some(n);
+        }
+        s.page.parent_node(node)
+    })
+}
+
+fn node_iterator_traverse(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    next: bool,
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let root = get_hidden_node(vm, host, obj, "__ks_root")?;
+    let what_val = get_hidden(vm, host, obj, "__ks_what")?;
+    let what = if let Some(i) = what_val.as_i32() {
+        i as u32
+    } else if let Some(f) = what_val.as_f64() {
+        f as u32
+    } else {
+        u32::MAX
+    };
+    let filter = get_hidden(vm, host, obj, "__ks_filter")?;
+    let mut cand_node = get_hidden_node(vm, host, obj, "__ks_reference")?;
+    let mut cand_before = get_hidden(vm, host, obj, "__ks_pointer_before")
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(true);
+    loop {
+        if next {
+            if cand_before {
+                cand_before = false;
+            } else {
+                let Some(following) = next_in_subtree(vm, cand_node, root) else {
+                    set_hidden(vm, host, obj, "__ks_candidate", Value::NULL)?;
+                    return Ok(Value::NULL);
+                };
+                cand_node = following;
+                cand_before = false;
+            }
+        } else if cand_before {
+            let Some(preceding) = prev_in_subtree(vm, cand_node, root) else {
+                set_hidden(vm, host, obj, "__ks_candidate", Value::NULL)?;
+                return Ok(Value::NULL);
+            };
+            cand_node = preceding;
+            cand_before = true;
+        } else {
+            cand_before = true;
+        }
+        set_hidden_node(vm, host, obj, "__ks_candidate", cand_node)?;
+        set_hidden(
+            vm,
+            host,
+            obj,
+            "__ks_candidate_before",
+            bool_val(cand_before),
+        )?;
+        let result = match tw_filter_node(vm, host, cand_node, what, filter, Some(obj)) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = set_hidden(vm, host, obj, "__ks_candidate", Value::NULL);
+                return Err(err);
+            }
+        };
+        if result == 1 {
+            let final_node = ni_candidate_node(vm, host, obj)?.unwrap_or(cand_node);
+            let final_before = get_hidden(vm, host, obj, "__ks_candidate_before")
+                .map(|v| to_bool(vm, v))
+                .unwrap_or(cand_before);
+            set_hidden_node(vm, host, obj, "__ks_reference", final_node)?;
+            set_hidden(vm, host, obj, "__ks_pointer_before", bool_val(final_before))?;
+            return Ok(wrap_node_value(vm, cand_node));
+        }
+        if let Some(adjusted) = ni_candidate_node(vm, host, obj)? {
+            cand_node = adjusted;
+        }
+        cand_before = get_hidden(vm, host, obj, "__ks_candidate_before")
+            .map(|v| to_bool(vm, v))
+            .unwrap_or(cand_before);
+    }
+}
+
+fn ni_next_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    node_iterator_traverse(vm, host, this, true)
+}
+
+fn ni_previous_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    node_iterator_traverse(vm, host, this, false)
+}
+
+fn ni_detach(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+fn next_after_subtree_within(vm: &mut Vm, removed: NodeId, root: NodeId) -> Option<NodeId> {
+    with_state(|s| {
+        let mut n = removed;
+        loop {
+            if n == root {
+                return None;
+            }
+            if let Some(sib) = s.page.next_sibling(n) {
+                return Some(sib);
+            }
+            match s.page.parent_node(n) {
+                Some(p) => n = p,
+                None => return None,
+            }
+        }
+    })
+}
+
+fn adjust_node_pointer(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    removed: NodeId,
+    root: NodeId,
+    node: NodeId,
+    before: bool,
+) -> (NodeId, bool) {
+    let (removed_is_ancestor, removed_ancestor_of_root) = with_state(|s| {
+        (
+            s.page.contains(removed, node),
+            s.page.contains(removed, root),
+        )
+    });
+    if !removed_is_ancestor || removed_ancestor_of_root {
+        return (node, before);
+    }
+    if before {
+        if let Some(next) = next_after_subtree_within(vm, removed, root) {
+            return (next, true);
+        }
+    }
+    let prev_sib = with_state(|s| s.page.prev_sibling(removed));
+    let new_node = match prev_sib {
+        Some(ps) => {
+            let mut n = ps;
+            while let Some(last) = with_state(|s| s.page.last_child(n)) {
+                n = last;
+            }
+            n
+        }
+        None => with_state(|s| s.page.parent_node(removed)).unwrap_or(root),
+    };
+    let _ = host;
+    (new_node, false)
+}
+
+fn node_iterator_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: NodeId) {
+    let Ok(iters_val) = registry_get(vm, host, "nodeIterators") else {
+        return;
+    };
+    if !iters_val.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, iters_val);
+    for i in 0..len {
+        let Ok(iter_val) = get_element(vm, host, iters_val, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        let Some(iter) = iter_val.as_object() else {
+            continue;
+        };
+        let Ok(root) = get_hidden_node(vm, host, iter, "__ks_root") else {
+            continue;
+        };
+        if let Ok(reference) = get_hidden_node(vm, host, iter, "__ks_reference") {
+            let before = get_hidden(vm, host, iter, "__ks_pointer_before")
+                .map(|v| to_bool(vm, v))
+                .unwrap_or(true);
+            let (new_ref, new_before) =
+                adjust_node_pointer(vm, host, removed, root, reference, before);
+            let _ = set_hidden_node(vm, host, iter, "__ks_reference", new_ref);
+            let _ = set_hidden(vm, host, iter, "__ks_pointer_before", bool_val(new_before));
+        }
+        if let Ok(Some(candidate)) = ni_candidate_node(vm, host, iter) {
+            let before = get_hidden(vm, host, iter, "__ks_candidate_before")
+                .map(|v| to_bool(vm, v))
+                .unwrap_or(true);
+            let (new_cand, new_before) =
+                adjust_node_pointer(vm, host, removed, root, candidate, before);
+            let _ = set_hidden_node(vm, host, iter, "__ks_candidate", new_cand);
+            let _ = set_hidden(
+                vm,
+                host,
+                iter,
+                "__ks_candidate_before",
+                bool_val(new_before),
+            );
+        }
     }
 }
 
@@ -6757,6 +8271,48 @@ fn install_tree_walker(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, proto, "previousNode", tw_previous_node);
     install_method(vm, host, proto, "nextNode", tw_next_node);
     install_method(vm, host, proto, "detach", tw_detach);
+    let tw_tag = str_value(vm, "TreeWalker");
+    install_symbol_data(vm, host, proto, "toStringTag", tw_tag);
+
+    let iter_proto = make_proto(vm, None);
+    install_ctor(vm, host, "NodeIterator", iter_proto, illegal_constructor);
+    install_accessor(vm, host, iter_proto, "root", Some(ni_root_getter), None);
+    install_accessor(
+        vm,
+        host,
+        iter_proto,
+        "referenceNode",
+        Some(ni_reference_node_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        iter_proto,
+        "pointerBeforeReferenceNode",
+        Some(ni_pointer_before_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        iter_proto,
+        "whatToShow",
+        Some(ni_what_getter),
+        None,
+    );
+    install_accessor(vm, host, iter_proto, "filter", Some(ni_filter_getter), None);
+    install_method(vm, host, iter_proto, "nextNode", ni_next_node);
+    install_method(vm, host, iter_proto, "previousNode", ni_previous_node);
+    install_method(vm, host, iter_proto, "detach", ni_detach);
+    let ni_tag = str_value(vm, "NodeIterator");
+    install_symbol_data(vm, host, iter_proto, "toStringTag", ni_tag);
+    let _ = registry_set(
+        vm,
+        host,
+        "nodeIteratorProto",
+        Value::from_object(iter_proto),
+    );
 
     let filter = new_object_with_proto(vm, None);
     for (name, value) in [
@@ -9670,6 +11226,9 @@ fn xhr_open(
     let obj = this_obj(this)?;
     let method = arg_string(vm, host, args, 0)?.to_uppercase();
     let url = arg_string(vm, host, args, 1)?;
+    if with_state(|s| s.resolve_url(&url)).is_none() {
+        return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
+    }
     let is_async = if arg(args, 2).is_undefined() {
         true
     } else {
@@ -10541,11 +12100,17 @@ fn nav_languages_getter(
 }
 
 fn nav_send_beacon(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, JsError> {
+    let url = arg_string(vm, host, args, 0)?;
+    if with_state(|s| s.resolve_url(&url)).is_none() {
+        return Err(type_error(
+            "Failed to execute 'sendBeacon' on 'Navigator': Invalid URL",
+        ));
+    }
     Ok(Value::FALSE)
 }
 
@@ -10995,7 +12560,7 @@ fn window_add_event_listener(
 ) -> Result<Value, JsError> {
     let event_type = arg_string(vm, host, args, 0)?;
     let callback = arg(args, 1);
-    if event_type.is_empty() || callback.is_nullish() {
+    if callback.is_nullish() {
         return Ok(Value::UNDEFINED);
     }
     let options = arg(args, 2);
@@ -11101,6 +12666,15 @@ fn window_noop(
     Ok(Value::UNDEFINED)
 }
 
+fn window_get_selection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(get_selection(vm, host))
+}
+
 fn window_confirm(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -11120,11 +12694,19 @@ fn window_prompt(
 }
 
 fn window_open(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, JsError> {
+    let url = if arg(args, 0).is_undefined() {
+        String::new()
+    } else {
+        arg_string(vm, host, args, 0)?
+    };
+    if with_state(|s| s.resolve_url(&url)).is_none() {
+        return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
+    }
     Ok(Value::NULL)
 }
 
@@ -11386,6 +12968,7 @@ fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, global, "stop", window_noop);
     install_method(vm, host, global, "close", window_noop);
     install_method(vm, host, global, "open", window_open);
+    install_method(vm, host, global, "getSelection", window_get_selection);
 
     install_method(vm, host, global, "setTimeout", set_timeout);
     install_method(vm, host, global, "clearTimeout", clear_timer);
