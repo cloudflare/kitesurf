@@ -856,7 +856,7 @@ fn replacement_this(vm: &Vm, replace_value: V) -> V {
     let Some(id) = replace_value.as_object() else { return V::UNDEFINED; };
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure { return V::UNDEFINED; }
-    let Some(chunk) = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk) else { return V::UNDEFINED; };
+    let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else { return V::UNDEFINED; };
     let Some(flags) = vm.chunks.get(chunk).and_then(|c| c.flags()) else { return V::UNDEFINED; };
     if flags.has(crate::compiler::bytecode::ChunkFlags::ARROW) || flags.has(crate::compiler::bytecode::ChunkFlags::STRICT) { return V::UNDEFINED; }
     vm.global_object.map_or(V::UNDEFINED, V::from_object)

@@ -669,7 +669,7 @@ fn scan_closure_fast(
     index: usize,
     word0: u64,
     word3: u64,
-    payload: u32,
+    payload: u64,
 ) {
     let mut cached = work.last[3];
     scan_plain_fast(
@@ -685,7 +685,13 @@ fn scan_closure_fast(
         word3,
     );
     work.last[3] = cached;
-    if let Some(closure) = closures.settle(payload) {
+    if let Some(raw) = core::num::NonZeroU32::new((payload >> 32) as u32) {
+        work.code(ChunkId::new(raw));
+    }
+    let slot = payload as u32;
+    if slot != 0
+        && let Some(closure) = closures.settle(slot)
+    {
         closure.trace(work);
     }
 }
@@ -786,7 +792,7 @@ fn scan_marked_object(
         return None;
     }
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
-        let payload = second[0] as u32;
+        let payload = second[0];
         *visited += 1;
         scan_closure_fast(
             cells,

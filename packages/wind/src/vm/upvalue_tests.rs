@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use crate::Engine;
+use crate::{DefaultHost, Engine};
 use crate::host::CodeStore;
 use crate::value::ChunkId;
 
@@ -284,4 +284,106 @@ fn create_closure_restores_evicted_parent_and_child_chunks() {
         }
     }
     assert!(bare.eval_script("make(7)()").is_err());
+}
+
+#[test]
+fn zero_capture_closure_skips_arena_slot_and_survives_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var plain = function f(a, b) { return a + b; }; \
+             var prop = function g(x) { return x * 2; }; prop.tag = 9; \
+             var dyn = new Function('k', 'return k + 1'); 0",
+        )
+        .expect("setup");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        for name in ["plain", "prop", "dyn"] {
+            let atom = vm.intern(name);
+            let id = vm
+                .global_binding(atom)
+                .expect(name)
+                .value
+                .as_object()
+                .expect("closure");
+            let header = vm.heap.header(id);
+            assert_eq!(
+                header.payload as u32, 0,
+                "{name} should have no ClosureData"
+            );
+            assert!(
+                crate::vm::upvalue::closure_chunk(header).is_some(),
+                "{name} should keep its chunk id in payload"
+            );
+        }
+        vm.collect_garbage(&mut DefaultHost);
+        vm.collect_garbage(&mut DefaultHost);
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "[plain(3, 4), plain.length, plain.name, \
+                  plain.toString().includes('a + b'), prop(5), prop.tag, \
+                  dyn(8), dyn.length].join(',')"
+            )
+            .expect("after gc"),
+        "7,2,f,true,10,9,9,1"
+    );
+}
+
+#[test]
+fn zero_capture_closure_promotes_for_home_with_env_and_direct_eval() {
+    check(
+        r#"(() => {
+            const base = { tag() { return 'ok'; } };
+            const sub = { __proto__: base, m() { return super.tag(); } };
+            let x = 2, y = 3, f0, f2;
+            with ({ z: 10 }) {
+                f0 = function () { return z; };
+                f2 = function () { return x + y + z; };
+            }
+            x = 20;
+            const ev0 = eval('(function (a) { return a + 1; })');
+            const ev1 = eval('(function () { return x; })');
+            function* gen0() { yield 4; yield 5; }
+            const g = gen0();
+            const add = function (a, b) { return a + b; };
+            const b = add.bind(null, 10);
+            return [
+                sub.m(), f0(), f2(), ev0(6), ev1(),
+                g.next().value, g.next().value, b(7), b.length,
+            ].join(',');
+        })()"#,
+        "ok,10,33,7,20,4,5,17,1",
+    );
+}
+
+#[test]
+fn open_for_slot_handles_out_of_order_captures_scope_close_and_generator_resume() {
+    check(
+        r#"(() => {
+            function outer() {
+                let a = 10, b = 20;
+                let first, second;
+                {
+                    let inner = 1;
+                    first = () => inner + a;
+                    second = () => b + inner;
+                    inner = 5;
+                }
+                a += 1; b += 2;
+                return first() + ':' + second();
+            }
+            function* gen() {
+                let v = 3;
+                const read = () => v;
+                yield read();
+                v = 8;
+                yield read();
+            }
+            const it = gen();
+            return [outer(), it.next().value, it.next().value].join(',');
+        })()"#,
+        "16:27,3,8",
+    );
 }

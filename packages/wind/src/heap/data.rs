@@ -24,8 +24,6 @@ pub struct SymbolData {
 /// Closure data stored in the closure arena.
 #[derive(Clone, Debug, Default)]
 pub struct ClosureData {
-    /// Active bytecode chunk for the closure.
-    pub chunk: Option<ChunkId>,
     /// Captured environment object.
     pub env: Option<ObjectId>,
     /// Captured upvalue cells.
@@ -34,6 +32,9 @@ pub struct ClosureData {
     /// `super` resolves through the nearest non-arrow function.
     pub home: Option<ObjectId>,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 20);
 
 /// Room in a list that can be used again. Most closures capture fewer variables, and those
 /// that capture more are created too rarely for the extra memory to pay off.

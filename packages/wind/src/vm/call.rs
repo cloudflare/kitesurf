@@ -68,7 +68,7 @@ pub(crate) fn fast_prototype(
     Some(value.as_object())
 }
 pub(super) fn closure_flags(vm: &Vm, header: ObjHeader) -> Option<ChunkFlags> {
-    let chunk = vm.heap.closures.get_raw(header.payload as u32)?.chunk?;
+    let chunk = crate::vm::upvalue::closure_chunk(header)?;
     vm.chunks.get(chunk)?.flags()
 }
 pub(super) fn chunk_is_derived_ctor(vm: &Vm, chunk: ChunkId) -> bool {
@@ -95,11 +95,7 @@ pub(super) fn is_default_derived_ctor(vm: &mut Vm, callee: ObjectId, chunk: Chun
         })
 }
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
-    let header = vm.heap.header(closure);
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    crate::vm::upvalue::closure_chunk(vm.heap.header(closure))
 }
 fn chunk_layout(vm: &mut Vm, chunk: ChunkId) -> Result<(bool, bool, bool, bool, bool), JsError> {
     let body = body_of(vm, chunk)?;

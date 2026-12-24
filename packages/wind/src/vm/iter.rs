@@ -439,8 +439,7 @@ fn generator_object_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: Ob
     generator_proto(vm, host, closure, false)
 }
 fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, argc: u16, meta: GenMeta, state: GeneratorState, regs: Vec<Value>) -> Result<Value, JsError> {
-    let index = vm.heap.kind_payload_of(closure).1;
-    let async_gen = vm.heap.closures.get_raw(index).and_then(|d| d.chunk).is_some_and(|chunk| chunk_is_async(vm, chunk));
+    let async_gen = crate::vm::upvalue::closure_chunk_of_id(vm, closure).is_some_and(|chunk| chunk_is_async(vm, chunk));
     if async_gen {
         let proto = async_generator_proto(vm, host, closure);
         let generator_value = create_generator(vm, closure, argc, meta, state, regs, proto)?;
@@ -452,8 +451,7 @@ fn create_generator_for_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure:
 pub(super) fn empty_meta(pc: u32) -> GenMeta { GenMeta { pc, reg: 0, yielded: Value::UNDEFINED, delegate: Value::UNDEFINED, next: Value::UNDEFINED, yieldstar: false, initial: false, awaiting: false, phase: DelegatePhase::None } }
 /// Creates a suspended-start generator object after evaluating its parameter prologue.
 pub(crate) fn create_suspended_generator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, closure: ObjectId, this: Value, args: &[Value], argc: u16, guarded: bool) -> Result<Value, JsError> {
-    let index = vm.heap.kind_payload_of(closure).1;
-    let chunk = vm.heap.closures.get_raw(index).and_then(|d| d.chunk).ok_or_else(|| internal_error("closure has no chunk"))?;
+    let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, closure).ok_or_else(|| internal_error("closure has no chunk"))?;
     if vm.chunks.get(chunk).and_then(crate::compiler::bytecode::Chunk::as_resident).is_none() {
         vm.ensure_resident(chunk)?;
     }
@@ -771,8 +769,7 @@ fn done_result(vm: &mut Vm, payload: u32, value: Value) -> Result<Value, JsError
 }
 fn closure_is_async(vm: &Vm, closure: Option<ObjectId>) -> bool {
     let Some(closure_id) = closure else { return false; };
-    let index = vm.heap.kind_payload_of(closure_id).1;
-    let Some(chunk) = vm.heap.closures.get_raw(index).and_then(|d| d.chunk) else { return false; };
+    let Some(chunk) = crate::vm::upvalue::closure_chunk_of_id(vm, closure_id) else { return false; };
     chunk_is_async(vm, chunk)
 }
 
@@ -827,8 +824,7 @@ fn restore_regs(d: &mut GeneratorData, registers: &mut [Value]) {
 pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_id: ObjectId, payload: u32, body: GenBody, meta: GenMeta, deliver: Option<Value>, inject: Option<StepError>, write_reg: bool, guarded: bool) -> Result<Ran, JsError> {
     let closure_id = body.closure.ok_or_else(|| type_error("invalid generator closure"))?;
     let argc = body.argc;
-    let index = vm.heap.kind_payload_of(closure_id).1;
-    let chunk = vm.heap.closures.get_raw(index).and_then(|d| d.chunk).ok_or_else(|| type_error("generator closure has no chunk"))?;
+    let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, closure_id).ok_or_else(|| type_error("generator closure has no chunk"))?;
     if vm.chunks.get(chunk).and_then(crate::compiler::bytecode::Chunk::as_resident).is_none() {
         vm.ensure_resident(chunk)?;
     }

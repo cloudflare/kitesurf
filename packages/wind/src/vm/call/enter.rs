@@ -15,7 +15,7 @@ use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_ASYNC};
 use super::super::slot::slot_dispatch;
 use super::leave::PackedResume;
-use super::start::{self, Place, Target, closure_parts, find, push, push_bound_args, target_cached};
+use super::start::{Place, Target, closure_parts, find, push, push_bound_args, target_cached};
 use super::CallSite;
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -46,10 +46,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     }
     let caller_base = caller.reg_base() as usize;
     let index = payload as u32;
-    let chunk = match core::num::NonZeroU32::new((payload >> 32) as u32) {
-        Some(raw) => ChunkId::new(raw),
-        None => start::unnamed_chunk(vm, index)?,
-    };
+    let chunk = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
     let marks = word as u16;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         if METHOD || marks & FLAG_CTOR != 0 {

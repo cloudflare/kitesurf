@@ -221,12 +221,7 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
 #[cold]
 #[inline(never)]
 fn unpark_push_slow(vm: &mut Vm, closure: ObjectId, place: Place) -> Result<CallFrame, JsError> {
-    let header = vm.heap.header(closure);
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk);
+    let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, closure);
     if let Some(chunk) = chunk {
         vm.ensure_resident(chunk)?;
     }
@@ -393,8 +388,7 @@ pub(crate) fn call_async_fn(
         return Err(stack_error());
     };
     let vm = &mut *guard.vm;
-    let data = vm.heap.closures.get_raw(vm.heap.kind_payload_of(closure).1);
-    let Some(chunk) = data.and_then(|data| data.chunk) else {
+    let Some(chunk) = crate::vm::upvalue::closure_chunk_of_id(vm, closure) else {
         return Err(internal_error("closure has no chunk"));
     };
     with_roots(vm, |vm| {

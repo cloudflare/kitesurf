@@ -78,14 +78,7 @@ pub(crate) fn set_function_source(
 
 /// The code of `id` when it is a closure, also when its code is not resident.
 pub(crate) fn closure_chunk_of(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure {
-        return None;
-    }
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    crate::vm::upvalue::closure_chunk_of_id(vm, id)
 }
 
 fn closure_body(vm: &Vm, value: Value) -> Option<&ChunkBody> {
@@ -188,16 +181,8 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
-    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    });
-    vm.heap
-        .set_payload(object, closure_payload(index, Some(chunk)));
-    Value::from_object(object)
+    header.payload = closure_payload(0, Some(chunk));
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class2, header))
 }
 
 #[optimize(size)]
@@ -467,7 +452,12 @@ fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)>
     let &[helper, undef, null] = data.upvalues.as_slice() else {
         return None;
     };
-    Some((data.chunk?, helper, undef, null))
+    Some((
+        crate::vm::upvalue::closure_chunk(header)?,
+        helper,
+        undef,
+        null,
+    ))
 }
 
 #[inline(always)]
@@ -496,7 +486,6 @@ fn set_bound_data(
     upvalues: Vec<UpvalId>,
 ) {
     let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
         env,
         upvalues,
         home,
@@ -571,14 +560,7 @@ pub(crate) fn bind_plain_closure(
     {
         return Value::EMPTY;
     }
-    let target_chunk = core::num::NonZeroU32::new((target_header.payload >> 32) as u32)
-        .map(ChunkId::new)
-        .or_else(|| {
-            vm.heap
-                .closures
-                .get_raw(target_header.payload as u32)
-                .and_then(|data| data.chunk)
-        });
+    let target_chunk = crate::vm::upvalue::closure_chunk(target_header);
     let Some(target_entry) = target_chunk.and_then(|chunk| vm.chunks.get(chunk)) else {
         return Value::EMPTY;
     };
@@ -767,12 +749,8 @@ fn function_to_string(
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure {
-        let entry = vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.chunk)
-            .and_then(|chunk| vm.chunks.get(chunk));
+        let entry =
+            crate::vm::upvalue::closure_chunk(header).and_then(|chunk| vm.chunks.get(chunk));
         if let Some(entry) = entry
             && let Some(text) = entry.source_text()
         {
@@ -791,11 +769,7 @@ fn function_to_string(
         }
     }
     let name = match header.kind {
-        ObjectKind::Closure => vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.chunk)
+        ObjectKind::Closure => crate::vm::upvalue::closure_chunk(header)
             .and_then(|chunk| vm.chunks.get(chunk))
             .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
             .unwrap_or(""),

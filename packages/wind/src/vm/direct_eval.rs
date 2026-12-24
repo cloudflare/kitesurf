@@ -456,15 +456,17 @@ fn make_eval_closure(
     vm.heap.roots.push(value);
     let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base(), &descriptors);
     let home = upvalue::closure_home(vm, frame.closure());
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env,
-        upvalues,
-        home,
-    });
-    let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(index);
-    vm.heap.set_header(object, &patched);
+    let index = if env.is_none() && upvalues.is_empty() && home.is_none() {
+        0
+    } else {
+        vm.heap.alloc_closure(ClosureData {
+            env,
+            upvalues,
+            home,
+        })
+    };
+    vm.heap
+        .set_payload(object, call::closure_payload(index, Some(chunk)));
     vm.exit_roots(base);
     Ok(value)
 }

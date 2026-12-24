@@ -39,8 +39,7 @@ pub(super) fn create_plain(
     args: &[Value],
     argc: u16,
 ) -> Option<Value> {
-    let code = vm.heap.callee_words(closure).1;
-    let chunk = vm.heap.closures.get_raw(code)?.chunk?;
+    let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, closure)?;
     if chunk_is_async(vm, chunk) || iter_gen::prologue_of(vm, chunk)?.end != 0 {
         return None;
     }
@@ -95,17 +94,8 @@ pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, arg
     {
         return false;
     }
-    let chunk = match core::num::NonZeroU32::new((payload >> 32) as u32) {
-        Some(raw) => ChunkId::new(raw),
-        None => match vm
-            .heap
-            .closures
-            .get_raw(payload as u32)
-            .and_then(|d| d.chunk)
-        {
-            Some(chunk) => chunk,
-            None => return false,
-        },
+    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
+        return false;
     };
     let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
         return false;
