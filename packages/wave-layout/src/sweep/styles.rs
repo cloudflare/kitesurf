@@ -286,26 +286,14 @@ impl<'a> Styles<'a> {
     pub(super) fn of(&mut self, el: &ElementData) -> Option<u32> {
         let data = el.stylo_data.borrow();
         let computed = data.styles.get_primary()?;
-        let pseudos = &data.styles.pseudos;
         let address = &**computed as *const ComputedValues as usize;
         let slot = (address.wrapping_mul(0x9E37_79B9) >> (usize::BITS - 6)) & (SLOTS - 1);
         let known = self.cache.slots[slot];
-        let id = if known.address == address && known.bits == 0 && pseudos.is_empty() {
+        let bits = pseudo_bits(&data.styles.pseudos);
+        let id = if known.address == address && known.bits == bits {
             known.id
         } else {
-            let bits = pseudo_bits(pseudos);
-            if known.address == address && known.bits == bits {
-                known.id
-            } else {
-                let next = self.cache.list.len() as u32;
-                let id = *self.cache.ids.entry((address, bits)).or_insert(next);
-                self.cache.slots[slot] = Slot { address, bits, id };
-                if id == next {
-                    self.push_new(el, computed, address, bits);
-                    return Some(id);
-                }
-                id
-            }
+            self.lookup_new(el, computed, address, bits, slot)
         };
         let seen = self.cache.seen;
         let entry = &mut self.cache.list[id as usize];
@@ -317,6 +305,24 @@ impl<'a> Styles<'a> {
         };
         entry.flat = flat::needs_flat(el);
         Some(id)
+    }
+
+    #[inline(never)]
+    fn lookup_new(
+        &mut self,
+        el: &ElementData,
+        computed: &ServoArc<ComputedValues>,
+        address: usize,
+        bits: u8,
+        slot: usize,
+    ) -> u32 {
+        let next = self.cache.list.len() as u32;
+        let id = *self.cache.ids.entry((address, bits)).or_insert(next);
+        self.cache.slots[slot] = Slot { address, bits, id };
+        if id == next {
+            self.push_new(el, computed, address, bits);
+        }
+        id
     }
 
     #[inline(never)]
@@ -501,9 +507,35 @@ const SPECIAL_NAMES: [&str; 17] = [
     "optgroup", "option", "rp", "rt", "select", "svg", "textarea", "video",
 ];
 
+/// First letters and lengths of `SPECIAL_NAMES`, to reject most names without a search.
+const SPECIAL_FIRST: u32 = 0x2e41_37;
+const SPECIAL_LENGTHS: u32 = 0x16c;
+
 /// Elements whose boxes do not follow from their style alone.
+#[inline]
 pub(super) fn is_special(el: &ElementData) -> bool {
-    !el.ns.is_html() || SPECIAL_NAMES.binary_search(&&*el.local_name).is_ok()
+    if !el.ns.is_html() {
+        return true;
+    }
+    let name: &str = &el.local_name;
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase()
+        || SPECIAL_FIRST & (1 << (first - b'a')) == 0
+        || bytes.len() > 8
+        || SPECIAL_LENGTHS & (1 << bytes.len()) == 0
+    {
+        return false;
+    }
+    is_special_name(name)
+}
+
+#[cold]
+#[inline(never)]
+fn is_special_name(name: &str) -> bool {
+    SPECIAL_NAMES.binary_search(&name).is_ok()
 }
 
 /// The element kind that made a box an island, as a condition key for the counts.

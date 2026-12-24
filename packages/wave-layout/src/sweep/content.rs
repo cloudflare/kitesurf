@@ -74,14 +74,14 @@ enum InlineRole {
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
-    let keeps_newlines = white_space.preserves_newlines();
+    if !white_space.collapses_spaces() {
+        return false;
+    }
     let mut bytes = text.bytes();
-    white_space.collapses_spaces()
-        && bytes.all(|byte| match byte {
-            b' ' | b'\t' | 0x0C => true,
-            b'\n' | b'\r' => !keeps_newlines,
-            _ => false,
-        })
+    if white_space.preserves_newlines() {
+        return bytes.all(|byte| matches!(byte, b' ' | b'\t' | 0x0C));
+    }
+    bytes.all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
 }
 
 impl Sweep<'_, '_> {
@@ -360,6 +360,8 @@ impl Sweep<'_, '_> {
     }
 
     /// Whether an inline-level box can be laid out as an atomic item of the lines.
+    #[cold]
+    #[inline(never)]
     fn atomic_candidate(&self, node: NodeId, style: Option<u32>) -> bool {
         let Some(style_id) = style else {
             return false;
@@ -420,6 +422,8 @@ impl Sweep<'_, '_> {
             && matches!(own.position, PositionKind::Static | PositionKind::Relative)
     }
 
+    #[cold]
+    #[inline(never)]
     fn inline_atomic_candidate(
         &mut self,
         node: NodeId,
@@ -507,16 +511,10 @@ impl Sweep<'_, '_> {
         if text_style.display != DisplayMode::Inline {
             return false;
         }
-        if piece.reads_counter {
-            let start = piece.start as usize;
-            let end = piece.end as usize;
-            self.records.counter_pieces.insert(
-                node,
-                before,
-                &self.styles.generated_buffer()[start..end],
-            );
-        }
         self.finder.note_style(piece.address, text_style);
+        if piece.reads_counter {
+            self.record_counter_piece(node, before, piece.start as usize, piece.end as usize);
+        }
         pieces.push(Piece {
             node,
             after: !before,
@@ -525,6 +523,16 @@ impl Sweep<'_, '_> {
             style: piece.address,
         });
         true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_counter_piece(&mut self, node: NodeId, before: bool, start: usize, end: usize) {
+        self.records.counter_pieces.insert(
+            node,
+            before,
+            &self.styles.generated_buffer()[start..end],
+        );
     }
 
     /// The line of a block's inline `::after` behind its blocks, in a paragraph of its own.
@@ -1084,14 +1092,16 @@ impl Sweep<'_, '_> {
             let (kind, next_sibling, parent) = (links.kind, links.next_sibling, links.parent);
             let mut inside = None;
             if kind == NodeKind::Text {
-                let text = self.doc.text(node).unwrap_or_default();
-                let has_text = !text.is_empty() && !is_blank(text, white_space);
-                run.has_content |= has_text;
-                run.joins |= has_text;
-                if !is_found && !text.is_empty() {
-                    run.first = Some(node);
-                    run.first_nested = parent != Some(container);
-                    is_found = true;
+                if let Some(text) = self.doc.text(node).filter(|text| !text.is_empty()) {
+                    if !is_found {
+                        run.first = Some(node);
+                        run.first_nested = parent != Some(container);
+                        is_found = true;
+                    }
+                    if !is_blank(text, white_space) {
+                        run.has_content = true;
+                        run.joins = true;
+                    }
                 }
             } else if let Some(el) = self.doc.element(node) {
                 let style = self.styles.of(el);
@@ -1220,6 +1230,7 @@ impl Sweep<'_, '_> {
     }
 
     /// Look for blocks and floats in an inline element.
+    #[inline(never)]
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
         let Some(style_id) = style else {
             self.inline_atomic_candidate(root, None, false, run);
