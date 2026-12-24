@@ -37,6 +37,7 @@ use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, 
 mod backtrack;
 mod engine;
 mod fast_exec;
+mod fast_matcher;
 mod iterator;
 mod legacy;
 mod literal;

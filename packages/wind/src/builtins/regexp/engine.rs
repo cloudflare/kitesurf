@@ -14,6 +14,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::R;
+use super::fast_matcher::FastAsciiMatcher;
 use super::super::regexp_cache::{
     CompiledRegExp, PatternScan, RegExpMatch, ScratchGuard, Steps, is_named_group_open,
     scan_pattern,
@@ -58,6 +59,7 @@ pub struct CompiledPattern {
     own: Option<OwnRegex>,
     has_named_groups: bool,
     simple: bool,
+    fast: Option<FastAsciiMatcher>,
 }
 
 pub(super) enum SimpleExec {
@@ -80,6 +82,10 @@ impl CompiledPattern {
         steps: &mut Steps,
         scratch: &mut regress::MatchScratch,
     ) -> Option<RegExpMatch> {
+        if let (Some(fast), TextView::Ascii(s)) = (&self.fast, text) {
+            let range = steps.run(|budget| fast.find_ascii(s.as_bytes(), start as usize, budget))?;
+            return Some(self.regress.build_from_scratch(range, &[]));
+        }
         match (&self.own, text) {
             (Some(own), TextView::Wide(units)) => {
                 steps.run(|budget| own.exec_units(units, start, budget))
@@ -136,15 +142,31 @@ impl CompiledPattern {
         }
         let mut guard = ScratchGuard::take();
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
-            self.regress
-                .exec_view_into(text, start, &mut steps, guard.get_mut())
-        });
+        let (used_fast, range) =
+            vm.heap
+                .strings
+                .with_view(input, false, |text| match (&self.fast, text) {
+                    (Some(fast), TextView::Ascii(s)) => (
+                        true,
+                        steps.run(|budget| {
+                            fast.find_ascii(s.as_bytes(), start as usize, budget)
+                        }),
+                    ),
+                    _ => (
+                        false,
+                        self.regress
+                            .exec_view_into(text, start, &mut steps, guard.get_mut()),
+                    ),
+                });
         steps.charge(vm)?;
         let Some(range) = range else {
             return Ok(None);
         };
-        super::legacy::record_scratch(vm, input, &range, guard.get_mut().captures());
+        if used_fast {
+            super::legacy::record_plain(vm, input, range.start as u32..range.end as u32, &[]);
+        } else {
+            super::legacy::record_scratch(vm, input, &range, guard.get_mut().captures());
+        }
         Ok(Some(range.start as u32..range.end as u32))
     }
 
@@ -163,9 +185,17 @@ impl CompiledPattern {
             ));
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
-            self.regress
-                .exec_view_into(text, start, &mut steps, scratch)
+        let range = vm.heap.strings.with_view(input, false, |text| match (&self.fast, text) {
+            (Some(fast), TextView::Ascii(s)) => {
+                let found = steps.run(|budget| {
+                    fast.find_ascii(s.as_bytes(), start as usize, budget)
+                });
+                if found.is_some() {
+                    *scratch = regress::MatchScratch::default();
+                }
+                found
+            }
+            _ => self.regress.exec_view_into(text, start, &mut steps, scratch),
         });
         steps.charge(vm)?;
         Ok(match range {
@@ -217,6 +247,29 @@ impl CompiledPattern {
         let mut guard = ScratchGuard::take();
         let scratch = guard.get_mut();
         let result = vm.heap.strings.with_view(input, false, |text| {
+            if let (Some(fast), TextView::Ascii(s)) = (&self.fast, text) {
+                let bytes = s.as_bytes();
+                let len = bytes.len();
+                let mut ranges = Vec::new();
+                let mut from = 0u32;
+                while (from as usize) <= len {
+                    let Some(r) = steps.run(|budget| {
+                        fast.find_ascii(bytes, from as usize, budget)
+                    }) else {
+                        break;
+                    };
+                    from = r.end as u32;
+                    if r.is_empty() {
+                        from += 1;
+                    }
+                    ranges.push(r.start as u32..r.end as u32);
+                }
+                return if ranges.is_empty() {
+                    GlobalMatches::Empty
+                } else {
+                    GlobalMatches::Ranges(ranges)
+                };
+            }
             let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
                 return GlobalMatches::Empty;
             };
@@ -767,6 +820,19 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
             entry.used = *tick;
         }
         let limit = *budget;
+        if let Some(fast) = &entry.compiled.fast {
+            let (found, used, exhausted) = fast.find_ascii(text.as_bytes(), start as usize, limit);
+            #[cfg(test)]
+            crate::builtins::regexp_cache::add_steps_spent(used);
+            *budget = used;
+            if exhausted && limit != u64::MAX {
+                return ASCII_EXHAUSTED;
+            }
+            let Some(range) = found else {
+                return ASCII_NO_MATCH;
+            };
+            return (range.start as u64) | ((range.end as u64) << 32);
+        }
         let (found, used, exhausted) = entry.compiled.regress.regex.find_from_ascii_with_scratch(
             text,
             start as usize,
@@ -834,11 +900,17 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     if !has_possible_named_group(units) {
         let regress = CompiledRegExp::compile_with(units, flags, Vec::new())?;
         let simple = !regress.has_indices();
+        let fast = if simple {
+            FastAsciiMatcher::compile(units, flags)
+        } else {
+            None
+        };
         return Ok(CompiledPattern {
             regress,
             own: None,
             has_named_groups: false,
             simple,
+            fast,
         });
     }
     let scan = scan_pattern(units, flags.0 & RegExpFlags::UNICODE_SETS != 0);
@@ -853,11 +925,17 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
         None
     };
     let simple = own.is_none() && !has_named_groups && !regress.has_indices();
+    let fast = if simple {
+        FastAsciiMatcher::compile(units, flags)
+    } else {
+        None
+    };
     Ok(CompiledPattern {
         regress,
         own,
         has_named_groups,
         simple,
+        fast,
     })
 }
 
