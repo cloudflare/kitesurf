@@ -125,14 +125,65 @@ pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
     })
 }
 
-#[optimize(size)]
+const POW10: [u64; 10] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
+
 fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
-    if !slice.is_empty() && slice.len() <= 15 && slice.iter().all(u8::is_ascii_digit) {
-        let mut value: u64 = 0;
-        for &b in slice {
-            value = value * 10 + u64::from(b - b'0');
+    let mut value: u64 = 0;
+    let mut digits: u32 = 0;
+    let mut i = 0;
+    while i < slice.len() && digits < 15 {
+        let d = slice[i].wrapping_sub(b'0');
+        if d >= 10 {
+            break;
         }
+        value = value * 10 + u64::from(d);
+        digits += 1;
+        i += 1;
+    }
+    if i == slice.len() && digits > 0 {
         return Ok(value as f64);
+    }
+    if slice.get(i) == Some(&b'.') && digits > 0 {
+        let mut j = i + 1;
+        let mut frac: u64 = 0;
+        let mut frac_digits: u32 = 0;
+        while j < slice.len() && digits + frac_digits < 15 {
+            let d = slice[j].wrapping_sub(b'0');
+            if d >= 10 {
+                break;
+            }
+            frac = frac * 10 + u64::from(d);
+            frac_digits += 1;
+            j += 1;
+        }
+        if j == slice.len() && (1..=9).contains(&frac_digits) {
+            let scale = POW10[frac_digits as usize];
+            // Exact integers below 2^53, so IEEE-754 division is correctly rounded.
+            return Ok((value * scale + frac) as f64 / scale as f64);
+        }
+    }
+    parse_decimal_slow(slice, start)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn parse_decimal_slow(slice: &[u8], start: usize) -> Result<f64, JsError> {
+    let err = || syntax_at("Invalid or unexpected token", start, start + slice.len());
+    if !slice.contains(&b'_') && slice.first() != Some(&b'.') && !slice.ends_with(b".") {
+        let text = std::str::from_utf8(slice).map_err(|_| err())?;
+        return text.parse::<f64>().map_err(|_| err());
     }
     let mut clean: SmallVec<[u8; 64]> = SmallVec::new();
     for &b in slice {
@@ -148,10 +199,8 @@ fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
     {
         clean.insert(dot + 1, b'0');
     }
-    let text = std::str::from_utf8(&clean)
-        .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))?;
-    text.parse::<f64>()
-        .map_err(|_| syntax_at("Invalid or unexpected token", start, start + slice.len()))
+    let text = std::str::from_utf8(&clean).map_err(|_| err())?;
+    text.parse::<f64>().map_err(|_| err())
 }
 
 fn lex_decimal(bytes: &[u8], start: usize) -> Result<usize, JsError> {

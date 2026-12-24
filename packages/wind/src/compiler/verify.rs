@@ -166,9 +166,22 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, targets: &mut Vec<boo
     }
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
+}
+
+/// Hoisted invariant bounds of the chunk being verified.
+#[derive(Clone, Copy)]
+struct VerifyLimits<'a> {
+    max_regs: u16,
+    consts: &'a [Value],
+    atoms: usize,
+    ics: usize,
+    upvalues: usize,
+    children: usize,
 }
 
 #[inline]
@@ -262,16 +275,16 @@ fn index_oob_error(idx: u32, what: &str) -> JsError {
 
 #[inline]
 #[optimize(size)]
-fn second_word(body: &ChunkBody, pc: usize, missing: &str) -> Result<u32, JsError> {
-    body.code
-        .get(pc + 1)
-        .copied()
-        .ok_or_else(|| invalid(missing))
+fn second_word(code: &[u32], pc: usize, missing: &str) -> Result<u32, JsError> {
+    code.get(pc + 1).copied().ok_or_else(|| invalid(missing))
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn verify_ext(
-    body: &ChunkBody,
+    code: &[u32],
+    limits: VerifyLimits<'_>,
     word: u32,
     payload: u32,
     pc: usize,
@@ -287,7 +300,7 @@ fn verify_ext(
         invalid(message)
     })?;
     let arg0 = decode_bx(word);
-    let max = body.max_regs;
+    let max = limits.max_regs;
     let b0 = (payload & 0xFF) as u8;
     let b1 = ((payload >> 8) & 0xFF) as u8;
     let b2 = ((payload >> 16) & 0xFF) as u8;
@@ -314,7 +327,7 @@ fn verify_ext(
             if source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, limits.atoms, "atom")?;
             let skip = (payload >> 24) as i64;
             if op == ExtOp::FindScope && skip != 0 {
                 jumps.push((pc, (pc as i64) + 2 + skip));
@@ -322,7 +335,7 @@ fn verify_ext(
         }
         ExtOp::ScopeGet | ExtOp::ScopeDelete | ExtOp::ScopeSet => {
             check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?;
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, limits.atoms, "atom")?;
         }
         ExtOp::GlobalDelete
         | ExtOp::TypeOfGlobal
@@ -335,7 +348,7 @@ fn verify_ext(
             ) {
                 check_reg(arg0 as u8, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, limits.atoms, "atom")?;
         }
         ExtOp::Pow
         | ExtOp::Eq
@@ -359,18 +372,18 @@ fn verify_ext(
         ExtOp::Yield | ExtOp::YieldStar => {
             check_reg2(arg0 as u8, b0, max)?;
             if arg0 & YIELD_RETURN_PATH != 0
-                && (pc + 3 >= body.code.len() || decode_op(body.code[pc + 2]) != Opcode::Jmp)
+                && (pc + 3 >= code.len() || decode_op(code[pc + 2]) != Opcode::Jmp)
             {
                 return Err(invalid("missing generator return path"));
             }
         }
         ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
-            check_index(atom_idx, body.atoms.len(), "atom")?;
+            check_index(atom_idx, limits.atoms, "atom")?;
         }
         ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
             check_reg2(arg0 as u8, b0, max)?;
-            check_index(u32::from(b1), body.ics.len(), "ic")?;
+            check_index(u32::from(b1), limits.ics, "ic")?;
         }
         ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => check_reg3(arg0 as u8, b0, b1, max)?,
         ExtOp::SetPrivateKey | ExtOp::DefinePrivateKey => check_reg3(b0, b1, b2, max)?,
@@ -390,7 +403,7 @@ fn verify_ext(
         }
         ExtOp::NewClosure => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            check_index(payload & 0xFFFF, limits.children, "child chunk")?;
             let source = ((payload >> 16) & 0xFF) as u8;
             if source != 0 && source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
@@ -407,15 +420,15 @@ fn verify_ext(
         }
         ExtOp::NewRegExp => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.consts.len(), "const")?;
-            check_index(payload >> 16, body.consts.len(), "const")?;
+            check_index(payload & 0xFFFF, limits.consts.len(), "const")?;
+            check_index(payload >> 16, limits.consts.len(), "const")?;
         }
         ExtOp::LoadConstWide => {
             if arg0 >= 256 {
                 return Err(invalid("wide const operand out of range"));
             }
             check_reg(arg0 as u8, max)?;
-            check_index(payload, body.consts.len(), "const")?;
+            check_index(payload, limits.consts.len(), "const")?;
         }
         ExtOp::NewRegExpRegs => check_reg3(arg0 as u8, (arg0 >> 8) as u8, b0, max)?,
         ExtOp::CloseUpvals => {
@@ -445,7 +458,7 @@ fn verify_ext(
         }
         ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter => {
             check_reg2(b0, b1, max)?;
-            check_index(payload >> 16, body.atoms.len(), "atom")?;
+            check_index(payload >> 16, limits.atoms, "atom")?;
         }
         ExtOp::SuperConstruct
         | ExtOp::DynamicImport
@@ -464,11 +477,11 @@ fn verify_ext(
                 check_reg(source, max)?;
             }
             check_window(arg0 as u8, u16::from(b0) + 2, max)?;
-            check_index(payload >> 16, body.consts.len(), "const")?;
+            check_index(payload >> 16, limits.consts.len(), "const")?;
         }
         ExtOp::CreateClass => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            check_index(payload & 0xFFFF, limits.children, "child chunk")?;
             let heritage = payload >> 16;
             if heritage != 0xFFFF {
                 check_reg(heritage as u8, max)?;
@@ -522,9 +535,9 @@ fn verify_ext(
         ExtOp::GetTemplate => {
             check_reg((arg0 & 0xFF) as u8, max)?;
             let first = (payload & 0xFFFF) | (u32::from(arg0 >> 8) << 16);
-            check_index(first, body.consts.len(), "const")?;
+            check_index(first, limits.consts.len(), "const")?;
             let last = first as usize + 2 * ((payload >> 16) as usize);
-            if last >= body.consts.len() {
+            if last >= limits.consts.len() {
                 return Err(invalid("template const range out of bounds"));
             }
         }
@@ -579,13 +592,14 @@ pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
 #[inline]
 #[optimize(size)]
 fn verify_instruction(
-    body: &ChunkBody,
+    code: &[u32],
     pc: usize,
+    word: u32,
+    limits: VerifyLimits<'_>,
     jumps: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<usize, JsError> {
-    let word = body.code[pc];
     let op = decode_op(word);
-    let max = body.max_regs;
+    let max = limits.max_regs;
     let a = decode_a(word);
     let b = decode_b(word);
     let c = decode_c(word);
@@ -601,7 +615,7 @@ fn verify_instruction(
         Opcode::KeepArguments => check_reg2(a, b, max)?,
         Opcode::LoadConst => {
             check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
+            check_index(u32::from(decode_bx(word)), limits.consts.len(), "const")?;
         }
         Opcode::LoadSmi | Opcode::GetGlobalSlot | Opcode::Return => check_reg(a, max)?,
         Opcode::LoadPrim => {
@@ -637,12 +651,12 @@ fn verify_instruction(
         | Opcode::UshrImm
         | Opcode::MulImm => check_reg2(a, b, max)?,
         Opcode::BinaryConst => {
-            let payload = second_word(body, pc, "truncated BinaryConst instruction")?;
+            let payload = second_word(code, pc, "truncated BinaryConst instruction")?;
             check_reg2(a, b, max)?;
             if BinaryConstOp::from_u8(c & !BINARY_CONST_LEFT).is_none() {
                 return Err(invalid("invalid BinaryConst sub-opcode"));
             }
-            check_index(payload, body.consts.len(), "const")?;
+            check_index(payload, limits.consts.len(), "const")?;
             return Ok(pc + 2);
         }
         Opcode::Neg | Opcode::Not => {
@@ -667,7 +681,7 @@ fn verify_instruction(
         }
         Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
             check_reg2(a, b, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
+            check_index(u32::from(c), limits.ics, "ic")?;
         }
         // Stored code can come from a build that has this instruction. The interpreter loop would
         // end there without an error.
@@ -675,28 +689,28 @@ fn verify_instruction(
             if op == Opcode::AddWrap && !tuning::WRAPPED_SUMS {
                 return Err(invalid("wrapped sums are switched off"));
             }
-            second_word(body, pc, "truncated instruction with a computed operand")?;
+            second_word(code, pc, "truncated instruction with a computed operand")?;
             check_reg3(a, b, c, max)?;
             return Ok(pc + 2);
         }
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
+            check_index(u32::from(decode_bx(word)), limits.atoms, "atom")?;
         }
         Opcode::SetGlobalSlot => {
-            let name = second_word(body, pc, "truncated SetGlobalSlot instruction")?;
+            let name = second_word(code, pc, "truncated SetGlobalSlot instruction")?;
             check_reg(a, max)?;
-            check_index(name & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(name & 0xFFFF, limits.atoms, "atom")?;
             return Ok(pc + 2);
         }
         Opcode::GetUpval | Opcode::SetUpval => {
             check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.upvalues.len(), "upvalue")?;
+            check_index(u32::from(decode_bx(word)), limits.upvalues, "upvalue")?;
         }
         Opcode::Call | Opcode::CallMethodIc => {
             check_window(a, u16::from(b) + 2, max)?;
             if op == Opcode::CallMethodIc {
-                check_index(u32::from(c), body.ics.len(), "ic")?;
+                check_index(u32::from(c), limits.ics, "ic")?;
             }
         }
         Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
@@ -711,20 +725,20 @@ fn verify_instruction(
             }
         }
         Opcode::LtJmpFalseImm | Opcode::LeJmpFalseImm | Opcode::EqJmpFalseImm => {
-            let payload = second_word(body, pc, "truncated fused immediate compare")?;
+            let payload = second_word(code, pc, "truncated fused immediate compare")?;
             check_reg(a, max)?;
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);
         }
         Opcode::CmpJmp | Opcode::CmpImmJmp | Opcode::CmpPrimJmp | Opcode::CmpConstJmp => {
-            let payload = second_word(body, pc, "truncated compare-and-jump instruction")?;
+            let payload = second_word(code, pc, "truncated compare-and-jump instruction")?;
             check_reg(a, max)?;
             let valid = if op == Opcode::CmpConstJmp {
                 let index = usize::from(decode_bx(word));
-                check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
+                check_index(u32::from(decode_bx(word)), limits.consts.len(), "const")?;
                 // The interpreter adds the distance as it is, so it cannot be negative.
                 // Nothing else fits into the word besides the wanted result.
-                payload & !JUMP_WHEN_TRUE < 1 << 23 && is_strict_key(body.consts[index])
+                payload & !JUMP_WHEN_TRUE < 1 << 23 && is_strict_key(limits.consts[index])
             } else {
                 if op == Opcode::CmpJmp {
                     check_reg(b, max)?;
@@ -743,7 +757,13 @@ fn verify_instruction(
         }
         Opcode::Switch => {
             check_reg(a, max)?;
-            verify_switch(body, pc, usize::from(decode_bx(word)) + 1, jumps)?;
+            verify_switch(
+                code,
+                limits.consts,
+                pc,
+                usize::from(decode_bx(word)) + 1,
+                jumps,
+            )?;
             return Ok(pc + 2);
         }
         Opcode::LoadPrims => {
@@ -753,13 +773,13 @@ fn verify_instruction(
             }
         }
         Opcode::AddIntImmJmp | Opcode::UpdateNumericJmp => {
-            let payload = second_word(body, pc, "truncated AddIntImmJmp instruction")?;
+            let payload = second_word(code, pc, "truncated AddIntImmJmp instruction")?;
             check_reg2(a, b, max)?;
             jumps.push((pc, (pc as i64) + 2 + sign_extend_24(payload)));
             return Ok(pc + 2);
         }
         Opcode::StepLtJmp => {
-            if pc + 1 >= body.code.len() {
+            if pc + 1 >= code.len() {
                 return Err(invalid("truncated StepLtJmp instruction"));
             }
             check_reg2(a, b, max)?;
@@ -773,13 +793,13 @@ fn verify_instruction(
             return Ok(pc + 2);
         }
         Opcode::CompileLazy => {
-            second_word(body, pc, "truncated CompileLazy instruction")?;
+            second_word(code, pc, "truncated CompileLazy instruction")?;
             return Ok(pc + 2);
         }
         Opcode::Invalid => return Err(invalid("invalid opcode")),
         Opcode::Ext => {
-            let payload = second_word(body, pc, "truncated Ext instruction")?;
-            verify_ext(body, word, payload, pc, jumps)?;
+            let payload = second_word(code, pc, "truncated Ext instruction")?;
+            verify_ext(code, limits, word, payload, pc, jumps)?;
             return Ok(pc + 2);
         }
     }
@@ -788,6 +808,8 @@ fn verify_instruction(
 
 /// The interpreter reads one of the constants and then one of the jumps without another check.
 /// The jumps are ordinary instructions, whose targets are checked like those of all others.
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn switch_table_error(pc: usize) -> JsError {
     let mut message = String::with_capacity(40);
@@ -796,18 +818,21 @@ fn switch_table_error(pc: usize) -> JsError {
     invalid(message)
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn verify_switch(
-    body: &ChunkBody,
+    code: &[u32],
+    consts: &[Value],
     pc: usize,
     slots: usize,
     jumps_list: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<(), JsError> {
-    let cases = body.code.get(pc + 1).and_then(|&first| {
+    let cases = code.get(pc + 1).and_then(|&first| {
         let first = first as usize;
-        body.consts.get(first..first.checked_add(slots)?)
+        consts.get(first..first.checked_add(slots)?)
     });
-    let table = body.code.get(pc + 2..pc + 3 + slots);
+    let table = code.get(pc + 2..pc + 3 + slots);
     let Some(table) = table else {
         return Err(switch_table_error(pc));
     };
@@ -847,9 +872,16 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
     verify_chunk_inner(body).map_err(JsError::into_inner)
 }
 
+#[inline]
+#[optimize(size)]
+fn is_boundary(boundaries: &[u64], pc: usize) -> bool {
+    boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0
+}
+
+#[cold]
 #[inline(never)]
 #[optimize(size)]
-pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
+fn verify_header(body: &ChunkBody) -> Result<(), JsError> {
     if body.max_regs == 0 {
         let mut message = String::with_capacity(48);
         message.push_str("invalid max_regs ");
@@ -863,30 +895,28 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     if !body.spans.is_empty() && body.spans.len() != body.code.len() {
         return Err(invalid("span table length does not match code length"));
     }
-    body.spans.verify().map_err(invalid)?;
-    let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
-    let words = body.code.len().div_ceil(64) + 1;
-    boundaries.resize(words, 0);
-    let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
-    let mut pc = 0usize;
-    while pc < body.code.len() {
-        boundaries[pc >> 6] |= 1u64 << (pc & 63);
-        pc = verify_instruction(body, pc, &mut jumps)?;
-    }
-    if pc != body.code.len() {
-        return Err(invalid("instruction extends past end of code"));
-    }
-    boundaries[body.code.len() >> 6] |= 1u64 << (body.code.len() & 63);
-    let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
-    let body_start = body.body_start as usize;
-    if body_start >= body.code.len() || !is_boundary(body_start) {
+    body.spans.verify().map_err(invalid)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn verify_body_start(body_start: usize, len: usize, boundaries: &[u64]) -> Result<(), JsError> {
+    if body_start >= len || !is_boundary(boundaries, body_start) {
         let mut message = String::with_capacity(40);
         message.push_str("invalid body start ");
         push_u64(&mut message, body_start as u64);
         return Err(invalid(message));
     }
-    for (pc, target) in jumps {
-        if target < 0 || target >= body.code.len() as i64 {
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn verify_jumps(jumps: &[(usize, i64)], len: usize, boundaries: &[u64]) -> Result<(), JsError> {
+    for &(pc, target) in jumps {
+        if target < 0 || target >= len as i64 {
             let mut message = String::with_capacity(48);
             message.push_str("jump at pc ");
             push_u64(&mut message, pc as u64);
@@ -898,7 +928,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
             message.push_str(" outside code");
             return Err(invalid(message));
         }
-        if !is_boundary(target as usize) {
+        if !is_boundary(boundaries, target as usize) {
             let mut message = String::with_capacity(64);
             message.push_str("jump at pc ");
             push_u64(&mut message, pc as u64);
@@ -910,25 +940,33 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
             return Err(invalid(message));
         }
     }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn verify_handlers(body: &ChunkBody, boundaries: &[u64]) -> Result<(), JsError> {
+    let len = body.code.len();
     for (index, handler) in body.handlers.iter().enumerate() {
         let start = handler.try_start as usize;
         let end = handler.try_end as usize;
         let handler_pc = handler.handler_pc as usize;
-        if start > end || end > body.code.len() {
+        if start > end || end > len {
             let mut message = String::with_capacity(48);
             message.push_str("exception handler ");
             push_u64(&mut message, index as u64);
             message.push_str(" range out of bounds");
             return Err(invalid(message));
         }
-        if !is_boundary(start) || !is_boundary(end) {
+        if !is_boundary(boundaries, start) || !is_boundary(boundaries, end) {
             let mut message = String::with_capacity(64);
             message.push_str("exception handler ");
             push_u64(&mut message, index as u64);
             message.push_str(" range not on instruction boundary");
             return Err(invalid(message));
         }
-        if handler_pc >= body.code.len() || !is_boundary(handler_pc) {
+        if handler_pc >= len || !is_boundary(boundaries, handler_pc) {
             let mut message = String::with_capacity(48);
             message.push_str("exception handler ");
             push_u64(&mut message, index as u64);
@@ -937,6 +975,13 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         }
         check_reg(handler.catch_reg, body.max_regs)?;
     }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn verify_ic_tables(body: &ChunkBody) -> Result<(), JsError> {
     for (index, ic) in body.ics.iter().enumerate() {
         if ic.kind() == IcKind::Polymorphic {
             check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
@@ -954,4 +999,41 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
+    verify_header(body)?;
+    let code = body.code.as_slice();
+    let len = code.len();
+    let limits = VerifyLimits {
+        max_regs: body.max_regs,
+        consts: body.consts.as_slice(),
+        atoms: body.atoms.len(),
+        ics: body.ics.len(),
+        upvalues: body.upvalues.len(),
+        children: body.child_chunks.len(),
+    };
+    let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
+    let words = len.div_ceil(64) + 1;
+    boundaries.resize(words, 0);
+    let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
+    let mut pc = 0usize;
+    {
+        let boundary_slice: &mut [u64] = &mut boundaries;
+        while pc < len {
+            let word = code[pc];
+            boundary_slice[pc >> 6] |= 1u64 << (pc & 63);
+            pc = verify_instruction(code, pc, word, limits, &mut jumps)?;
+        }
+        if pc != len {
+            return Err(invalid("instruction extends past end of code"));
+        }
+        boundary_slice[len >> 6] |= 1u64 << (len & 63);
+    }
+    verify_body_start(body.body_start as usize, len, &boundaries)?;
+    verify_jumps(&jumps, len, &boundaries)?;
+    verify_handlers(body, &boundaries)?;
+    verify_ic_tables(body)
 }

@@ -4,7 +4,7 @@
 
 //! String and template literal scanning and WTF-16 decoding.
 
-use memchr::{memchr2, memchr3};
+use memchr::{memchr, memchr2, memchr3};
 use smallvec::SmallVec;
 
 use super::ident::{hex_val, parse_unicode_escape_cp};
@@ -109,6 +109,11 @@ fn hex_escape_error(slash: usize, end: usize) -> JsError {
     syntax_at("Invalid hexadecimal escape sequence", slash, end)
 }
 
+/// True when `bytes` is ASCII with no backslash escape to decode.
+fn plain_ascii(bytes: &[u8]) -> bool {
+    bytes.is_ascii() && memchr(b'\\', bytes).is_none()
+}
+
 /// Decodes a string literal token span into a UTF-16 arena string.
 pub(crate) fn decode_string(
     arena: &mut AstArena,
@@ -121,6 +126,10 @@ pub(crate) fn decode_string(
     let end = span.end as usize;
     if end < start + 2 {
         return Err(JsError::syntax("Invalid string literal", span));
+    }
+    let raw = &source[start + 1..end - 1];
+    if plain_ascii(raw.as_bytes()) {
+        return Ok(arena.strings.push_str(raw));
     }
     let units = decode_units::<STRING_UNITS>(
         source.as_bytes(),
@@ -432,6 +441,14 @@ pub(crate) fn decode_template_quasi(
     let bytes = source.as_bytes();
     let start = span.start as usize;
     let end = span.end as usize;
+    let content = &source[start..end];
+    if plain_ascii(content.as_bytes()) && memchr(b'\r', content.as_bytes()).is_none() {
+        let id = arena.strings.push_str(content);
+        return Ok(TemplateQuasi {
+            cooked: Some(id),
+            raw: id,
+        });
+    }
     let raw_units = decode_units::<RAW_UNITS>(bytes, source, start, end, false, decode_surrogates)?;
     let raw = arena.strings.push_utf16(&raw_units);
     let cooked =
