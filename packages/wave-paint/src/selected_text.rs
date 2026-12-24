@@ -41,15 +41,22 @@ impl Highlight {
         if !doc.may_have_pseudo_rules(&PseudoElement::Selection) {
             return Self::DEFAULT;
         }
-        let (mut background, mut color) = (None, None);
+        let mut background: Option<Rgba8> = None;
+        let mut color: Option<Rgba8> = None;
         let mut current = Some(element);
-        while let Some(id) = current.filter(|_| background.is_none() || color.is_none()) {
+        while let Some(id) = current {
+            if background.is_some() && color.is_some() {
+                break;
+            }
             if let Some(own) = doc.highlight_style(id) {
                 let text = current_color(&own.style);
-                let fill = &own.style.get_background().background_color;
-                let own_background = own.sets_background.then(|| resolve_color(fill, &text));
-                let own_color = own.sets_color.then(|| absolute_to_rgba8(&text));
-                (background, color) = (background.or(own_background), color.or(own_color));
+                if own.sets_background && background.is_none() {
+                    let fill = &own.style.get_background().background_color;
+                    background = Some(resolve_color(fill, &text));
+                }
+                if own.sets_color && color.is_none() {
+                    color = Some(absolute_to_rgba8(&text));
+                }
             }
             current = flat_parent(doc, id);
         }
@@ -99,9 +106,16 @@ impl<'a> SourceText<'a> {
     ) -> Self {
         let selected = selection.and_then(|selection| selection.offsets_in(node));
         let is_needed = wants_text || selected.is_some();
-        let text = is_needed.then(|| RunText::of_node(doc, node)).flatten();
-        let element = selected.as_ref().and_then(|_| flat_parent(doc, node));
-        let highlight = element.map_or(Highlight::DEFAULT, |id| Highlight::of(doc, id));
+        let text = if is_needed {
+            RunText::of_node(doc, node)
+        } else {
+            None
+        };
+        let highlight = if selected.is_some() {
+            flat_parent(doc, node).map_or(Highlight::DEFAULT, |id| Highlight::of(doc, id))
+        } else {
+            Highlight::DEFAULT
+        };
         let selected = text.as_ref().zip(selected);
         Self {
             node,
@@ -148,11 +162,17 @@ pub(crate) fn source_text<'a, 'b>(
     wants_text: bool,
     last: &'b mut Option<SourceText<'a>>,
 ) -> Option<&'b SourceText<'a>> {
-    let doc = doc.filter(|_| wants_text || selection.is_some())?;
+    let doc = doc?;
+    if !wants_text && selection.is_none() {
+        return None;
+    }
     let LineItem::TextRun { node_id, .. } = item else {
         return None;
     };
-    let node = node_id.filter(|&node| doc.text(node).is_some())?;
+    let node = (*node_id)?;
+    if doc.text(node).is_none() {
+        return None;
+    }
     if last.as_ref().is_none_or(|text| text.node != node) {
         *last = Some(SourceText::new(doc, node, selection, wants_text));
     }
@@ -193,8 +213,13 @@ impl SelectedTexts {
             at: node_of(start),
             passed: FxHashSet::default(),
         });
-        while walks.iter().any(|walk| walk.at.is_some()) {
+        loop {
+            let mut active = false;
             for walk in &mut walks {
+                if walk.at.is_none() {
+                    continue;
+                }
+                active = true;
                 if walk.has_arrived(doc) {
                     return Some(Self {
                         start: walk.start?,
@@ -203,8 +228,10 @@ impl SelectedTexts {
                     });
                 }
             }
+            if !active {
+                return None;
+            }
         }
-        None
     }
 
     /// The selected part of a text node, in UTF-16 offsets. One that goes on after the node has no

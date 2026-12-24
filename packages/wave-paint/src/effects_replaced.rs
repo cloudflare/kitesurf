@@ -9,7 +9,7 @@ use crate::borders_shadows::CornerRadius;
 use crate::style_extract::resolve_color;
 use crate::{
     BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintPartKind,
-    PaintResourceProvider, PaintSink, Rgba8,
+    PaintResourceProvider, PaintSink,
 };
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
@@ -135,23 +135,21 @@ fn filter_reach(filters: &[FilterOp]) -> f32 {
         .sum()
 }
 
+fn finite(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 fn expanded_filter_clip(rect: PhysicalRect, filters: &[FilterOp]) -> ClipShape {
     let reach = filter_reach(filters);
-    let x = if rect.x.is_finite() { rect.x } else { 0.0 };
-    let y = if rect.y.is_finite() { rect.y } else { 0.0 };
-    let width = if rect.width.is_finite() {
-        rect.width.max(0.0)
-    } else {
-        0.0
-    };
-    let height = if rect.height.is_finite() {
-        rect.height.max(0.0)
-    } else {
-        0.0
-    };
+    let width = finite(rect.width, 0.0).max(0.0);
+    let height = finite(rect.height, 0.0).max(0.0);
     ClipShape::Rect(PhysicalRect {
-        x: x - reach,
-        y: y - reach,
+        x: finite(rect.x, 0.0) - reach,
+        y: finite(rect.y, 0.0) - reach,
         width: width + reach * 2.0,
         height: height + reach * 2.0,
     })
@@ -266,11 +264,7 @@ pub fn default_object_position() -> [LengthPercentage; 2] {
 
 fn resolve_object_axis(position: &LengthPercentage, basis: f32) -> f32 {
     let value = position.resolve(Length::new(basis)).px();
-    if value.is_finite() {
-        value
-    } else {
-        basis * 0.5
-    }
+    finite(value, basis * 0.5)
 }
 
 /// Compute the concrete object rectangle for `object-fit` and `object-position`.
@@ -619,6 +613,7 @@ fn mask_composite_at(cv: &ComputedValues, index: usize) -> MaskCompositeKind {
     }
 }
 
+#[inline(never)]
 fn mask_image_natural(
     image: &Image,
     node: Option<NodeId>,
@@ -641,6 +636,7 @@ struct MaskGeometry {
     clip_rect: PhysicalRect,
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn mask_layer_geometry(
     cv: &ComputedValues,
@@ -669,16 +665,8 @@ fn mask_layer_geometry(
         .unwrap_or_else(BackgroundSize::auto);
     let extent = natural.unwrap_or([origin_rect.width, origin_rect.height]);
     let (width, height) = resolve_mask_size(&size, origin_rect, extent);
-    let width = if width.is_finite() {
-        width.max(0.0)
-    } else {
-        0.0
-    };
-    let height = if height.is_finite() {
-        height.max(0.0)
-    } else {
-        0.0
-    };
+    let width = finite(width, 0.0).max(0.0);
+    let height = finite(height, 0.0).max(0.0);
     let pos_x = nth_layer(&svg.mask_position_x.0, index)
         .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width - width));
     let pos_y = nth_layer(&svg.mask_position_y.0, index).map_or(0.0, |lp| {
@@ -729,6 +717,7 @@ fn mask_clip_rect(
     }
 }
 
+#[inline(never)]
 fn mask_clip_radii(
     clip: BackgroundClip,
     radii: [CornerRadius; 4],
@@ -748,53 +737,49 @@ fn mask_repeat_flags(repeat: &BackgroundRepeat) -> [bool; 2] {
     [axis(repeat.0), axis(repeat.1)]
 }
 
+#[inline(never)]
 fn resolve_mask_size(
     size: &BackgroundSize,
     origin_rect: PhysicalRect,
     extent: [f32; 2],
 ) -> (f32, f32) {
-    match size {
-        BackgroundSize::ExplicitSize { width, height } => {
-            let w = resolve_size_component(width, origin_rect.width);
-            let h = resolve_size_component(height, origin_rect.height);
-            match (w, h) {
-                (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => {
-                    let ratio_h = if extent[0] > 0.0 && extent[1] > 0.0 {
-                        w * (extent[1] / extent[0])
-                    } else {
-                        origin_rect.height
-                    };
-                    (w, ratio_h)
-                }
-                (None, Some(h)) => {
-                    let ratio_w = if extent[0] > 0.0 && extent[1] > 0.0 {
-                        h * (extent[0] / extent[1])
-                    } else {
-                        origin_rect.width
-                    };
-                    (ratio_w, h)
-                }
-                (None, None) => (extent[0], extent[1]),
+    let has_extent = extent[0] > 0.0 && extent[1] > 0.0;
+    if let BackgroundSize::ExplicitSize { width, height } = size {
+        let w = resolve_size_component(width, origin_rect.width);
+        let h = resolve_size_component(height, origin_rect.height);
+        return match (w, h) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => {
+                let ratio_h = if has_extent {
+                    w * (extent[1] / extent[0])
+                } else {
+                    origin_rect.height
+                };
+                (w, ratio_h)
             }
-        }
-        BackgroundSize::Cover => {
-            let scale = if extent[0] > 0.0 && extent[1] > 0.0 {
-                (origin_rect.width / extent[0]).max(origin_rect.height / extent[1])
-            } else {
-                1.0
-            };
-            (extent[0] * scale, extent[1] * scale)
-        }
-        BackgroundSize::Contain => {
-            let scale = if extent[0] > 0.0 && extent[1] > 0.0 {
-                (origin_rect.width / extent[0]).min(origin_rect.height / extent[1])
-            } else {
-                1.0
-            };
-            (extent[0] * scale, extent[1] * scale)
-        }
+            (None, Some(h)) => {
+                let ratio_w = if has_extent {
+                    h * (extent[0] / extent[1])
+                } else {
+                    origin_rect.width
+                };
+                (ratio_w, h)
+            }
+            (None, None) => (extent[0], extent[1]),
+        };
     }
+    let scale = if has_extent {
+        let sx = origin_rect.width / extent[0];
+        let sy = origin_rect.height / extent[1];
+        if matches!(size, BackgroundSize::Cover) {
+            sx.max(sy)
+        } else {
+            sx.min(sy)
+        }
+    } else {
+        1.0
+    };
+    (extent[0] * scale, extent[1] * scale)
 }
 
 fn resolve_size_component(
@@ -811,15 +796,11 @@ fn resolve_size_component(
 }
 
 fn resolve_position_lp(lp: &LengthPercentage, basis: f32) -> f32 {
-    let basis = if basis.is_finite() { basis } else { 0.0 };
-    let value = lp.resolve(Length::new(basis)).px();
-    if value.is_finite() {
-        value
-    } else {
-        0.0
-    }
+    let value = lp.resolve(Length::new(finite(basis, 0.0))).px();
+    finite(value, 0.0)
 }
 
+#[inline(never)]
 fn inset_radii(
     radii: [CornerRadius; 4],
     border: PhysicalEdges,
@@ -848,6 +829,7 @@ fn inset_radii(
     .map(|r| CornerRadius::new(r.rx.max(0.0), r.ry.max(0.0)))
 }
 
+#[inline(never)]
 fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape {
     if radii.iter().all(|r| r.is_zero()) {
         return ClipShape::Rect(rect);
@@ -861,6 +843,7 @@ fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape
     ClipShape::RoundedRectElliptical { rect, radii }
 }
 
+#[inline(never)]
 fn mask_image_source(
     image: &Image,
     node: Option<NodeId>,
@@ -880,6 +863,7 @@ fn mask_image_source(
     }
 }
 
+#[inline(never)]
 fn mask_url_layer(
     url: &ComputedUrl,
     node: Option<NodeId>,
@@ -910,6 +894,7 @@ fn mask_url_layer(
     })
 }
 
+#[inline(never)]
 fn mask_gradient_layer(
     gradient: &style::values::computed::Gradient,
     geometry: &MaskGeometry,
@@ -968,26 +953,11 @@ fn mask_gradient_layer(
                     extent_radii(*extent, center, rect, false)
                 }
             };
-            let ray = rx;
-            let raw = items
-                .iter()
-                .filter_map(|item| match item {
-                    GradientItem::SimpleColorStop(color) => {
-                        Some((None, resolve_color(color, current)))
-                    }
-                    GradientItem::ComplexColorStop { color, position } => {
-                        let p = resolve_position_lp(position, ray);
-                        let offset = if ray > 0.0 { p / ray } else { 0.0 };
-                        Some((Some(offset), resolve_color(color, current)))
-                    }
-                    GradientItem::InterpolationHint(_) => None,
-                })
-                .collect();
             Some(BackgroundLayer::RadialGradient {
                 rect,
                 center,
                 radii: [rx, ry],
-                stops: normalize_stops(raw),
+                stops: gradient_stops_linear(items, current, rx),
                 space: mask_gradient_space(color_interpolation_method.space),
                 repeating: flags.contains(GradientFlags::REPEATING),
                 repeat: geometry.repeat,
@@ -1020,6 +990,7 @@ fn mask_gradient_layer(
     }
 }
 
+#[inline(never)]
 fn mask_gradient_space(space: style::color::ColorSpace) -> GradientSpace {
     use style::color::ColorSpace as Css;
     match space {
@@ -1041,6 +1012,7 @@ fn mask_gradient_space(space: style::color::ColorSpace) -> GradientSpace {
     }
 }
 
+#[inline(never)]
 fn gradient_stops_linear(
     items: &[GradientItem<Color, LengthPercentage>],
     current: &AbsoluteColor,
@@ -1049,7 +1021,10 @@ fn gradient_stops_linear(
     let raw = items
         .iter()
         .filter_map(|item| match item {
-            GradientItem::SimpleColorStop(color) => Some((None, resolve_color(color, current))),
+            GradientItem::SimpleColorStop(color) => Some(GradientStop {
+                offset: f32::NAN,
+                color: resolve_color(color, current),
+            }),
             GradientItem::ComplexColorStop { color, position } => {
                 let p = resolve_position_lp(position, line_length);
                 let offset = if line_length > 0.0 {
@@ -1057,7 +1032,10 @@ fn gradient_stops_linear(
                 } else {
                     0.0
                 };
-                Some((Some(offset), resolve_color(color, current)))
+                Some(GradientStop {
+                    offset,
+                    color: resolve_color(color, current),
+                })
             }
             GradientItem::InterpolationHint(_) => None,
         })
@@ -1065,6 +1043,7 @@ fn gradient_stops_linear(
     normalize_stops(raw)
 }
 
+#[inline(never)]
 fn gradient_stops_conic(
     items: &[GradientItem<Color, style::values::computed::AngleOrPercentage>],
     current: &AbsoluteColor,
@@ -1072,13 +1051,19 @@ fn gradient_stops_conic(
     let raw = items
         .iter()
         .filter_map(|item| match item {
-            GradientItem::SimpleColorStop(color) => Some((None, resolve_color(color, current))),
+            GradientItem::SimpleColorStop(color) => Some(GradientStop {
+                offset: f32::NAN,
+                color: resolve_color(color, current),
+            }),
             GradientItem::ComplexColorStop { color, position } => {
                 let offset = match position {
                     style::values::computed::AngleOrPercentage::Percentage(p) => p.0,
                     style::values::computed::AngleOrPercentage::Angle(a) => a.degrees() / 360.0,
                 };
-                Some((Some(offset), resolve_color(color, current)))
+                Some(GradientStop {
+                    offset,
+                    color: resolve_color(color, current),
+                })
             }
             GradientItem::InterpolationHint(_) => None,
         })
@@ -1086,53 +1071,51 @@ fn gradient_stops_conic(
     normalize_stops(raw)
 }
 
-fn normalize_stops(raw: Vec<(Option<f32>, Rgba8)>) -> Vec<GradientStop> {
+/// Resolve omitted stop positions, using NaN as the omitted marker.
+#[inline(never)]
+fn normalize_stops(mut raw: Vec<GradientStop>) -> Vec<GradientStop> {
     if raw.is_empty() {
-        return Vec::new();
+        return raw;
     }
-    let mut raw = raw;
     let len = raw.len();
-    if raw[0].0.is_none() {
-        raw[0].0 = Some(0.0);
+    if raw[0].offset.is_nan() {
+        raw[0].offset = 0.0;
     }
-    if raw[len - 1].0.is_none() {
-        raw[len - 1].0 = Some(1.0);
+    if raw[len - 1].offset.is_nan() {
+        raw[len - 1].offset = 1.0;
     }
     let mut index = 0;
     while index < len {
-        if raw[index].0.is_some() {
+        if !raw[index].offset.is_nan() {
             index += 1;
             continue;
         }
         let start = index - 1;
         let mut end = index;
-        while end < len && raw[end].0.is_none() {
+        while end < len && raw[end].offset.is_nan() {
             end += 1;
         }
-        let start_pos = raw[start].0.unwrap_or(0.0);
-        let end_pos = raw[end].0.unwrap_or(1.0);
+        let start_pos = raw[start].offset;
+        let end_pos = raw[end].offset;
         let count = end - start;
         for step in 1..count {
             let fraction = step as f32 / count as f32;
-            raw[start + step].0 = Some(start_pos + (end_pos - start_pos) * fraction);
+            raw[start + step].offset = start_pos + (end_pos - start_pos) * fraction;
         }
         index = end;
     }
     let mut max = f32::NEG_INFINITY;
-    raw.into_iter()
-        .map(|(position, color)| {
-            let raw_offset = position.unwrap_or(0.0);
-            let fallback = if max.is_finite() { max } else { 0.0 };
-            let candidate = if raw_offset.is_finite() {
-                raw_offset
-            } else {
-                fallback
-            };
-            let offset = candidate.max(max);
-            max = offset;
-            GradientStop { offset, color }
-        })
-        .collect()
+    for stop in &mut raw {
+        let fallback = if max.is_finite() { max } else { 0.0 };
+        let candidate = if stop.offset.is_finite() {
+            stop.offset
+        } else {
+            fallback
+        };
+        max = candidate.max(max);
+        stop.offset = max;
+    }
+    raw
 }
 
 fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> f32 {

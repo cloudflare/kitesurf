@@ -4,7 +4,7 @@
 
 //! The painted box and legend gap of an HTML `<fieldset>` with a rendered `<legend>`.
 
-use wave_dom::Document;
+use wave_dom::{Document, NodeId};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::view::{LayoutView, Piece, Rounded};
 
@@ -21,15 +21,12 @@ pub fn fieldset_paint(
     piece: Piece,
     bounds: PhysicalRect,
 ) -> Option<FieldsetPaint> {
-    let node = view.node(piece)?;
-    let el = doc.element(node)?;
-    if !el.ns.is_html() || &*el.local_name != "fieldset" {
+    if !html_named(doc, view.node(piece)?, "fieldset") {
         return None;
     }
     let legend = view.children(piece).find_map(|child| {
         let legend_node = view.node(child)?;
-        let legend_el = doc.element(legend_node)?;
-        if !legend_el.ns.is_html() || &*legend_el.local_name != "legend" {
+        if !html_named(doc, legend_node, "legend") {
             return None;
         }
         let in_flow = doc
@@ -67,4 +64,9 @@ pub fn fieldset_paint(
         bounds: painted,
         gap,
     })
+}
+
+fn html_named(doc: &Document, node: NodeId, name: &str) -> bool {
+    doc.element(node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == name)
 }
