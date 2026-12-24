@@ -101,11 +101,20 @@ pub(crate) fn trim_slice(limbs: &[u64]) -> &[u64] {
     }
 }
 
+#[cfg(target_feature = "wide-arithmetic")]
+#[inline(always)]
+pub(crate) fn mul_wide(a: u64, b: u64) -> (u64, u64) {
+    let prod = u128::from(a).wrapping_mul(u128::from(b));
+    ((prod >> 64) as u64, prod as u64)
+}
+
+#[cfg(not(target_feature = "wide-arithmetic"))]
 #[inline(always)]
 pub(crate) fn mul_wide(a: u64, b: u64) -> (u64, u64) {
     mul_wide_split(b, a & 0xffff_ffff, a >> 32)
 }
 
+#[cfg(not(target_feature = "wide-arithmetic"))]
 #[inline(always)]
 fn mul_wide_split(b: u64, a_lo: u64, a_hi: u64) -> (u64, u64) {
     let (b_lo, b_hi) = (b & 0xffff_ffff, b >> 32);
@@ -183,6 +192,34 @@ pub(super) fn sub_limbs(a: &[u64], b: &[u64]) -> Result<Vec<u64>, BigIntOverflow
     Ok(out)
 }
 
+#[cfg(target_feature = "wide-arithmetic")]
+pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
+    if scalar == 0 || limbs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if scalar == 1 {
+        let mut out = try_vec_with_capacity(limbs.len())?;
+        out.extend_from_slice(limbs);
+        return Ok(out);
+    }
+    let may_carry = limbs[limbs.len() - 1].leading_zeros() + scalar.leading_zeros() < 64;
+    let mut out = try_vec_with_capacity(limbs.len() + usize::from(may_carry))?;
+    let mut carry = 0u64;
+    let s = u128::from(scalar);
+    for &limb in limbs {
+        let acc = u128::from(limb)
+            .wrapping_mul(s)
+            .wrapping_add(u128::from(carry));
+        out.push(acc as u64);
+        carry = (acc >> 64) as u64;
+    }
+    if carry != 0 {
+        out.push(carry);
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_feature = "wide-arithmetic"))]
 pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntOverflow> {
     if scalar == 0 || limbs.is_empty() {
         return Ok(Vec::new());
@@ -221,6 +258,52 @@ pub(super) fn mul_by_u64(limbs: &[u64], scalar: u64) -> Result<Vec<u64>, BigIntO
     Ok(out)
 }
 
+#[cfg(target_feature = "wide-arithmetic")]
+pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+    if outer.is_empty() || inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let drop_top =
+        outer[outer.len() - 1].leading_zeros() + inner[inner.len() - 1].leading_zeros() >= 64;
+    let mut out = try_vec_zeroed(outer.len() + inner.len() - usize::from(drop_top))?;
+    let x = outer[0];
+    if x != 0 {
+        let x128 = u128::from(x);
+        let mut carry = 0u64;
+        for (slot, &y) in out[..inner.len()].iter_mut().zip(inner) {
+            let acc = x128
+                .wrapping_mul(u128::from(y))
+                .wrapping_add(u128::from(carry));
+            *slot = acc as u64;
+            carry = (acc >> 64) as u64;
+        }
+        if let Some(slot) = out.get_mut(inner.len()) {
+            *slot = carry;
+        }
+    }
+    for (i, &x) in outer.iter().enumerate().skip(1) {
+        if x == 0 {
+            continue;
+        }
+        let x128 = u128::from(x);
+        let (head, rest) = out.split_at_mut(i + inner.len());
+        let mut carry = 0u64;
+        for (slot, &y) in head[i..].iter_mut().zip(inner) {
+            let acc = x128
+                .wrapping_mul(u128::from(y))
+                .wrapping_add(u128::from(*slot))
+                .wrapping_add(u128::from(carry));
+            *slot = acc as u64;
+            carry = (acc >> 64) as u64;
+        }
+        if let Some(slot) = rest.first_mut() {
+            *slot = carry;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_feature = "wide-arithmetic"))]
 pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     if outer.is_empty() || inner.is_empty() {
         return Ok(Vec::new());
@@ -263,6 +346,55 @@ pub(super) fn mul_schoolbook(outer: &[u64], inner: &[u64]) -> Result<Vec<u64>, B
     Ok(out)
 }
 
+#[cfg(target_feature = "wide-arithmetic")]
+pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
+    if a.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = a.len();
+    let mut out = try_vec_zeroed(2 * n)?;
+    for i in 0..n - 1 {
+        let x = a[i];
+        if x == 0 {
+            continue;
+        }
+        let x128 = u128::from(x);
+        let (head, rest) = out.split_at_mut(i + n);
+        let mut carry = 0u64;
+        for (slot, &y) in head[2 * i + 1..].iter_mut().zip(&a[i + 1..]) {
+            let acc = x128
+                .wrapping_mul(u128::from(y))
+                .wrapping_add(u128::from(*slot))
+                .wrapping_add(u128::from(carry));
+            *slot = acc as u64;
+            carry = (acc >> 64) as u64;
+        }
+        if let Some(slot) = rest.first_mut() {
+            *slot = carry;
+        }
+    }
+    let mut dbl_carry = 0u64;
+    for slot in &mut out[1..] {
+        let v = *slot;
+        *slot = (v << 1) | dbl_carry;
+        dbl_carry = v >> 63;
+    }
+    let mut carry = 0u64;
+    for (pair, &x) in out.chunks_exact_mut(2).zip(a) {
+        let (p_hi, p_lo) = mul_wide(x, x);
+        let (s0, c0) = pair[0].overflowing_add(p_lo);
+        let (s0b, c1) = s0.overflowing_add(carry);
+        pair[0] = s0b;
+        let (s1, c2) = pair[1].overflowing_add(p_hi);
+        let (s1b, c3) = s1.overflowing_add(u64::from(c0) + u64::from(c1));
+        pair[1] = s1b;
+        carry = u64::from(c2) + u64::from(c3);
+    }
+    debug_assert_eq!(carry, 0);
+    Ok(out)
+}
+
+#[cfg(not(target_feature = "wide-arithmetic"))]
 pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     if a.is_empty() {
         return Ok(Vec::new());

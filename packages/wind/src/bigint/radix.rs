@@ -269,6 +269,25 @@ fn parse_pow2(values: &[u8], radix: u32) -> Result<Vec<u64>, BigIntOverflow> {
     }
     Ok(limbs)
 }
+#[cfg(target_feature = "wide-arithmetic")]
+fn mul_add_u32(limbs: &mut Vec<u64>, multiplier: u32, addend: u32) -> Result<(), BigIntOverflow> {
+    let m = u128::from(multiplier);
+    let mut carry = u64::from(addend);
+    for limb in limbs.iter_mut() {
+        let acc = u128::from(*limb)
+            .wrapping_mul(m)
+            .wrapping_add(u128::from(carry));
+        *limb = acc as u64;
+        carry = (acc >> 64) as u64;
+    }
+    if carry != 0 {
+        limbs.try_reserve(1).map_err(|_| BigIntOverflow)?;
+        limbs.push(carry);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_feature = "wide-arithmetic"))]
 fn mul_add_u32(limbs: &mut Vec<u64>, multiplier: u32, addend: u32) -> Result<(), BigIntOverflow> {
     let m = u64::from(multiplier);
     let mut carry = u64::from(addend);

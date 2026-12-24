@@ -307,6 +307,23 @@ fn refine_quotient(u1: u64, u0: u64, w2: u64, d_top: u64, d_next: u64, reciproca
     q
 }
 
+#[cfg(target_feature = "wide-arithmetic")]
+#[inline(always)]
+fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
+    let q128 = u128::from(q);
+    let mut borrow = 0u64;
+    for (slot, &digit) in lower.iter_mut().zip(divisor.iter()) {
+        let acc = q128
+            .wrapping_mul(u128::from(digit))
+            .wrapping_add(u128::from(*slot))
+            .wrapping_add(u128::from(borrow));
+        *slot = acc as u64;
+        borrow = (acc >> 64) as u64;
+    }
+    borrow
+}
+
+#[cfg(not(target_feature = "wide-arithmetic"))]
 #[inline(always)]
 fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
     let q_lo = q & 0xffff_ffff;
