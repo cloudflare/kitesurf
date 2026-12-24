@@ -219,3 +219,30 @@ fn template_conversions_stay_bounded() {
     assert_eq!(count("function f(a, c) { return `${1 + 2}${a.b}`; }"), 0);
     assert_eq!(count("function f(a, c) { return `${a.b}${c}`; }"), 0);
 }
+
+#[test]
+fn template_conversion_runs_before_captured_reads_and_throws_on_symbol() {
+    check(&[
+        (
+            "(() => { let x = 1; const o = { toString() { x = 2; return 'o'; } }; \
+             return `${o}${x}`; })()",
+            "o2",
+        ),
+        (
+            "(() => { let x = 1; const o = { toString() { x = 2; return 'o'; } }; \
+             function f() { return `${o}${x}`; } return f(); })()",
+            "o2",
+        ),
+        (
+            "(() => { let ran = false; const s = Symbol('s'); \
+             try { `${s}${ran = true}`; } catch (e) { return e.name + ':' + ran; } })()",
+            "TypeError:false",
+        ),
+        (
+            "(() => { let ran = false; \
+             const o = { [Symbol.toPrimitive]() { return Symbol('s'); } }; \
+             try { `${o}${ran = true}`; } catch (e) { return e.name + ':' + ran; } })()",
+            "TypeError:false",
+        ),
+    ]);
+}

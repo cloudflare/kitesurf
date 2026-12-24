@@ -108,7 +108,12 @@ impl<'a> Compiler<'a> {
     /// An addition would prefer `valueOf`, which gives a date library's objects their number.
     #[optimize(size)]
     pub(crate) fn emit_template_primitive(&mut self, reg: u8, span: Span) {
-        self.emit_ext(ExtOp::ToPropertyKey, u16::from(reg), u32::from(reg), span);
+        self.emit_ext(
+            ExtOp::ToPropertyKey,
+            u16::from(reg),
+            u32::from(reg) | (1 << 8),
+            span,
+        );
     }
 
     /// The last part that can run page code, so every object before it is converted early.
@@ -154,12 +159,41 @@ impl<'a> Compiler<'a> {
         };
         if let Some((op, arg)) = unary {
             return match op {
-                UnaryOp::Typeof => self.is_inert(arg),
+                UnaryOp::Typeof => self.template_unaffected(arg),
                 UnaryOp::Not => self.only_reads(arg),
                 _ => Ok(false),
             };
         }
-        self.is_inert(inner)
+        self.template_unaffected(inner)
+    }
+
+    fn template_unaffected(&mut self, expr: ExprId) -> Result<bool, JsError> {
+        let inner = unwrap_paren(self.arena, expr);
+        Ok(match self.arena.expr(inner).kind {
+            ExprKind::Identifier(atom) => {
+                self.locals_are_private()
+                    && matches!(
+                        self.resolve_name(atom)?,
+                        crate::compiler::scope::Resolved::Local {
+                            needs_tdz: false,
+                            ..
+                        } | crate::compiler::scope::Resolved::WideLocal {
+                            needs_tdz: false,
+                            ..
+                        }
+                    )
+            }
+            ExprKind::This => !self.ctx().checks_uninitialized_this,
+            ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::BigInt(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_) => true,
+            _ => false,
+        })
     }
 
     #[optimize(size)]
