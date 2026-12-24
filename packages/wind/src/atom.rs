@@ -229,18 +229,8 @@ fn mix_word(hash: u64, word: u64) -> u64 {
 }
 
 #[inline]
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let len = bytes.len();
-    let mut hash = len as u64;
-    let mut i = 0usize;
-    while i + 8 <= len {
-        let Ok(chunk) = <[u8; 8]>::try_from(&bytes[i..i + 8]) else {
-            break;
-        };
-        hash = mix_word(hash, u64::from_le_bytes(chunk));
-        i += 8;
-    }
-    let tail = match &bytes[i..] {
+fn tail_word(bytes: &[u8]) -> u64 {
+    match bytes {
         [] => 0u64,
         [a] => u64::from(*a),
         [a, b] => u64::from(*a) | (u64::from(*b) << 8),
@@ -274,9 +264,34 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         }
         [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
         _ => 0,
-    };
-    if !bytes[i..].is_empty() {
-        hash = mix_word(hash, tail);
+    }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if len <= 8 {
+        let word = match bytes.first_chunk::<8>() {
+            Some(chunk) => u64::from_le_bytes(*chunk),
+            None => tail_word(bytes),
+        };
+        let mut hash = len as u64;
+        if len > 0 {
+            hash = mix_word(hash, word);
+        }
+        return hash ^ (hash >> 32);
+    }
+    let mut hash = len as u64;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let Some(chunk) = bytes[i..].first_chunk::<8>() else {
+            break;
+        };
+        hash = mix_word(hash, u64::from_le_bytes(*chunk));
+        i += 8;
+    }
+    if i < len {
+        hash = mix_word(hash, tail_word(&bytes[i..]));
     }
     hash ^ (hash >> 32)
 }
@@ -320,6 +335,10 @@ pub(crate) fn table_hasher<'a>(hash: &'a dyn Fn(&u32) -> u64) -> impl Fn(&u32) -
     move |id| hash(id)
 }
 
+/// Direct-mapped recent-atom cache slots; empty on tables without known names.
+const RECENT_LEN: usize = 256;
+const RECENT_MASK: usize = RECENT_LEN - 1;
+
 /// String interner shared by the parser, compiler, and VM.
 #[derive(Clone, Default, Debug)]
 pub struct AtomTable {
@@ -334,6 +353,8 @@ pub struct AtomTable {
     last_users: Vec<u32>,
     users: u32,
     has_known_names: bool,
+    /// Direct-mapped cache of hash and atom id for the last interned names. Cleared by reclaim.
+    recent: Vec<(u64, u32)>,
 }
 
 impl AtomTable {
@@ -345,6 +366,7 @@ impl AtomTable {
     /// Creates the table of a VM, where the known names have their fixed atoms.
     pub(crate) fn with_known_names() -> Self {
         let mut table = Self::new();
+        table.recent = vec![(0, u32::MAX); RECENT_LEN];
         for name in KNOWN_NAMES {
             table.intern(name);
         }
@@ -394,10 +416,15 @@ impl AtomTable {
             return atom;
         }
         let hash = hash_bytes(bytes);
-        match self.find_hashed(hash, bytes) {
+        if let Some(atom) = self.recent_get(hash, bytes) {
+            return atom;
+        }
+        let atom = match self.find_hashed(hash, bytes) {
             Some(atom) => atom,
             None => self.add(hash, s),
-        }
+        };
+        self.recent_put(hash, atom);
+        atom
     }
 
     /// Interns the decimal text of `n` without allocating a `String`.
@@ -423,9 +450,33 @@ impl AtomTable {
             return (atom, false);
         }
         let hash = hash_bytes(name);
-        match self.find_hashed(hash, name) {
+        if let Some(atom) = self.recent_get(hash, name) {
+            return (atom, false);
+        }
+        let (atom, is_new) = match self.find_hashed(hash, name) {
             Some(atom) => (atom, false),
             None => (self.add(hash, &String::from_utf8_lossy(name)), true),
+        };
+        self.recent_put(hash, atom);
+        (atom, is_new)
+    }
+
+    #[inline]
+    fn recent_get(&self, hash: u64, bytes: &[u8]) -> Option<Atom> {
+        if self.recent.len() != RECENT_LEN {
+            return None;
+        }
+        let (slot_hash, id) = self.recent[(hash as usize) & RECENT_MASK];
+        if slot_hash != hash || id == u32::MAX {
+            return None;
+        }
+        bytes_equal(entry_bytes(&self.buf, &self.offsets, id), bytes).then_some(Atom(id))
+    }
+
+    #[inline]
+    fn recent_put(&mut self, hash: u64, atom: Atom) {
+        if self.recent.len() == RECENT_LEN {
+            self.recent[(hash as usize) & RECENT_MASK] = (hash, atom.0);
         }
     }
 
@@ -547,6 +598,7 @@ impl AtomTable {
             live_count,
             reclaims,
             has_known_names,
+            recent,
             ..
         } = self;
         let mut freed = 0usize;
@@ -573,6 +625,7 @@ impl AtomTable {
         }
         if freed > 0 {
             *reclaims += 1;
+            recent.fill((0, u32::MAX));
         }
         if buf.len() > 128 * 1024 {
             let live_bytes: usize = offsets
@@ -836,6 +889,24 @@ mod tests {
         assert_eq!(table.resolve(symbol_atom), None);
         assert_eq!(Atom(3).symbol_id(), None);
         assert!(Atom::INVALID.is_invalid());
+    }
+
+    #[test]
+    fn recent_cache_hits_and_clears_on_reclaim() {
+        let mut table = AtomTable::with_known_names();
+        let keep = table.intern("cache_probe_keep");
+        assert_eq!(table.intern("cache_probe_keep"), keep);
+        assert_eq!(table.enter(b"cache_probe_keep"), (keep, false));
+        let dead = table.intern("cache_probe_dead");
+        assert_eq!(table.intern("cache_probe_dead"), dead);
+        let mut live = vec![false; table.len()];
+        live[keep.0 as usize] = true;
+        assert_eq!(table.reclaim(&live), 1);
+        assert_eq!(table.resolve(dead), None);
+        let again = table.intern("cache_probe_dead");
+        assert_eq!(table.resolve(again), Some("cache_probe_dead"));
+        assert_eq!(table.find("cache_probe_dead"), Some(again));
+        assert_eq!(table.resolve(keep), Some("cache_probe_keep"));
     }
 
     #[test]
