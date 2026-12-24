@@ -182,6 +182,18 @@ fn step_ext(
         super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
+    if op_byte == ExtOp::Await as u8 && iter::is_async_fn_frame(vm) {
+        super::call::store_pc(vm, *pc);
+        return iter::await_in_async_fn(
+            vm,
+            host,
+            base,
+            args.b0(),
+            args.reg0(),
+            args.b1(),
+            instr_pc,
+        );
+    }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);

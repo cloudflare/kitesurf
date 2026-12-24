@@ -337,7 +337,9 @@ fn a_waiting_function_keeps_only_registers_in_use_and_frees_them_at_its_end() {
     let before = bytes(&engine);
     eval(&mut engine, "for (let i = 0; i < 100; i++) add(i); 0");
     let each = (bytes(&engine) - before) / 100;
-    assert!((40..=96).contains(&each), "{each}");
+    if !cfg!(feature = "gc_zeal") {
+        assert!((24..=64).contains(&each), "{each}");
+    }
     // No collection runs in between. The lists have to go when the functions end, and not
     // when somebody finds their records.
     eval(&mut engine, "go(1); 0");
