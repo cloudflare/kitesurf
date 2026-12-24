@@ -69,7 +69,10 @@ pub(crate) fn search_shortcut_fwd(
         return Value::EMPTY;
     }
     let Some(elements) = header.elements else {
-        return Value::EMPTY;
+        return match mode {
+            IndexEqMode::StrictEq => Value::from_i32(-1),
+            IndexEqMode::SameValueZero => Value::FALSE,
+        };
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
         return Value::EMPTY;
@@ -124,7 +127,7 @@ pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> V
         return Value::EMPTY;
     }
     let Some(elements) = header.elements else {
-        return Value::EMPTY;
+        return Value::from_i32(-1);
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
         return Value::EMPTY;
@@ -173,7 +176,11 @@ pub(crate) fn search_dense_fwd(
         return DenseHit::BAIL;
     };
     let Some(elements) = header.elements else {
-        return DenseHit::BAIL;
+        return if len == 0 {
+            DenseHit::NOT_FOUND
+        } else {
+            DenseHit::BAIL
+        };
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
         return DenseHit::BAIL;
@@ -214,7 +221,11 @@ pub(crate) fn search_dense_rev(
         return DenseHit::BAIL;
     };
     let Some(elements) = header.elements else {
-        return DenseHit::BAIL;
+        return if len == 0 {
+            DenseHit::NOT_FOUND
+        } else {
+            DenseHit::BAIL
+        };
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
         return DenseHit::BAIL;

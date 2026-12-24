@@ -239,7 +239,8 @@ fn try_spread_plain(
             return Ok(None);
         }
         let Some(elements) = header.elements else {
-            return Ok(None);
+            *part = (None, 0);
+            continue;
         };
         let Some(kind) = vm.heap.elements.get(elements) else {
             return Ok(None);

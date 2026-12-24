@@ -284,7 +284,10 @@ fn dense_length(vm: &Vm, array: ObjectId) -> Option<u32> {
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return None;
     }
-    match vm.heap.elements.get(header.elements?)? {
+    let Some(elements) = header.elements else {
+        return Some(0);
+    };
+    match vm.heap.elements.get(elements)? {
         ElementsKind::Sparse(_) => None,
         kind => Some(kind.len()),
     }
@@ -734,8 +737,13 @@ fn store_heap(heap: &mut Heap, list: Value, index: u32, value: Value) {
 
 #[inline(never)]
 fn append_heap(heap: &mut Heap, list: Value, value: Value) {
-    if let Some(elements) = list.as_object().and_then(|id| heap.elements_of(id)) {
+    let Some(id) = list.as_object() else {
+        return;
+    };
+    if let Some(elements) = heap.elements_of(id) {
         heap.elements.push_one(elements, value);
+    } else {
+        heap.attach_first_element(id, value);
     }
 }
 

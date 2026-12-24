@@ -907,7 +907,7 @@ fn plain_objects_and_arrays_mark_prototypes_slots_and_elements() {
         sparse.insert(2, Value::from_object(sparse_child));
         let sparse_elements = scope
             .heap_mut()
-            .alloc_elements(ElementsKind::Sparse(sparse));
+            .alloc_elements(ElementsKind::Sparse(Box::new(sparse)));
         let mut header = scope.heap().header(sparse_array);
         header.elements = Some(sparse_elements);
         scope.heap_mut().set_header(sparse_array, &header);

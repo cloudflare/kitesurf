@@ -247,8 +247,11 @@ pub(crate) fn make_array_owned_proto(
         for &value in &values {
             vm.root_temp(value);
         }
+        if values.is_empty() {
+            return Ok(new_dense_array(vm, proto, None));
+        }
         let elements = vm.heap.alloc_elements(elements_from_owned(values));
-        Ok(new_dense_array(vm, proto, elements))
+        Ok(new_dense_array(vm, proto, Some(elements)))
     })
 }
 
@@ -261,15 +264,16 @@ pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
 }
 
 pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId>) -> Value {
-    let kind = if len == 0 {
-        ElementsKind::Empty
-    } else if len > MAX_DENSE_ARRAY_LEN {
-        ElementsKind::Sparse(SparseElements::with_len(len))
+    if len == 0 {
+        return new_dense_array(vm, proto, None);
+    }
+    let kind = if len > MAX_DENSE_ARRAY_LEN {
+        ElementsKind::Sparse(Box::new(SparseElements::with_len(len)))
     } else {
         ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])
     };
     let elements = vm.heap.alloc_elements(kind);
-    new_dense_array(vm, proto, elements)
+    new_dense_array(vm, proto, Some(elements))
 }
 
 pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
@@ -279,11 +283,11 @@ pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
 /// Builds a dense array with its final prototype and elements in one header write.
 /// Callers must already keep `proto` and any GC values inside `elements` rooted.
 #[inline(always)]
-fn new_dense_array(vm: &mut Vm, proto: Option<ObjectId>, elements: ElementsId) -> Value {
+fn new_dense_array(vm: &mut Vm, proto: Option<ObjectId>, elements: Option<ElementsId>) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Array);
     header.shape = ShapeId::DENSE_ARRAY;
     header.proto = proto;
-    header.elements = Some(elements);
+    header.elements = elements;
     Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 

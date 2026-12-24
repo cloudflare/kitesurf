@@ -7,7 +7,7 @@
 
 use crate::heap::{Heap, ObjectKind};
 use crate::string::{Text, TextBuilder};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
 
 /// Work a dense run does before returning to be charged, so a join overruns its fuel by at
@@ -61,7 +61,10 @@ pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;
     }
-    let elements = header.elements?;
+    let Some(elements) = header.elements else {
+        return (separator.is_undefined() || separator.is_string())
+            .then_some(Value::from_string(StringId::EMPTY));
+    };
     let kind = vm.heap.elements.get(elements)?;
     let len = kind.len();
     if len > SHORT_ARRAY {
