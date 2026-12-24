@@ -20,6 +20,7 @@ use super::dispatch_cold::{
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::{FastReturn, fast_return};
+use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
@@ -486,8 +487,14 @@ impl Vm {
                             continue;
                         }
                     }
-                    if let Some(callee) =
-                        super::call::enter_prop_get_fast(self, cache, obj, a, pin.index(pc))
+                    if let Some(callee) = super::call::enter_prop_get_fast(
+                        self,
+                        cache,
+                        obj,
+                        u16::from(a),
+                        pin.index(pc),
+                    )
+                    .into_option()
                     {
                         pin = callee.pin;
                         pc = callee.pc;
@@ -519,6 +526,7 @@ impl Vm {
                             value,
                             pin.index(pc),
                         )
+                        .into_option()
                     {
                         pin = callee.pin;
                         pc = callee.pc;
@@ -705,6 +713,19 @@ impl Vm {
                     let next = pin.index(pc);
                     let callee = fast_get_other(self, view, cache, cache.slot_aux, receiver);
                     if callee.is_empty() {
+                        if let Some(callee) = super::call::enter_prop_get_fast(
+                            self,
+                            cache,
+                            receiver,
+                            METHOD_GET_DST | u16::from(a),
+                            next,
+                        )
+                        .into_option()
+                        {
+                            pin = callee.pin;
+                            pc = callee.pc;
+                            continue;
+                        }
                         apply_ran!(
                             self,
                             pin,

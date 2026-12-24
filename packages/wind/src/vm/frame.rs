@@ -62,6 +62,10 @@ pub const FRAME_HAS_PARKED: u16 = 1 << 15;
 /// ignore what the setter returns.
 pub const NO_RESULT: u16 = u16::MAX;
 
+/// Marks a getter or proxy `get` frame started by `CallMethodIc`, with the destination
+/// register in the low byte so return chains straight into the returned method.
+pub const METHOD_GET_DST: u16 = 0x8000;
+
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]
 pub enum PendingCompletion {

@@ -137,7 +137,7 @@ pub(crate) use callback::{
 };
 pub(crate) use enter::{push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
-pub(crate) use leave::{FastReturn, fast_return};
+pub(crate) use leave::{FastReturn, fast_return, finish_method_call};
 pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use start::{
@@ -749,7 +749,15 @@ pub(crate) fn call_method_ic(
     if let Some(outcome) = host_method_call(vm, host, frame.chunk(), ic_index, site, receiver) {
         return settle(vm, slot, outcome);
     }
-    let callee = match ic::get_prop_ic(vm, host, frame.chunk(), ic_index, receiver, instr_pc) {
+    let callee = match ic::get_prop_ic(
+        vm,
+        host,
+        frame.chunk(),
+        ic_index,
+        receiver,
+        instr_pc,
+        super::frame::METHOD_GET_DST | u16::from(a),
+    ) {
         OpResult::Value(value) => value,
         OpResult::Caught => return Ran::Caught,
         OpResult::Unhandled => return Ran::Unhandled,

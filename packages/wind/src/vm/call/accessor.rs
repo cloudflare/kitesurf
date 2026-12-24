@@ -15,7 +15,7 @@ use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 mod prop_enter;
 
 use super::super::ic::{Entered, cached_getter, cached_setter, record_accessor, store_accessor_slot};
-pub(crate) use prop_enter::{enter_prop_get_fast, enter_prop_set_fast};
+pub(crate) use prop_enter::{enter_prop_get_fast, enter_prop_set_fast, reflect_get_packed};
 use super::start::{Place, Target, find_plain, push};
 
 struct Call {
@@ -34,7 +34,7 @@ pub(crate) fn enter_getter(
     host: &mut dyn HostHooks<Vm>,
     cache: InlineCache,
     object: Value,
-    dest: u8,
+    dest: u16,
     instr_pc: u32,
     chunk: ChunkId,
     ic_index: usize,
@@ -46,7 +46,7 @@ pub(crate) fn enter_getter(
         function,
         this: object,
         argument: None,
-        dest: u16::from(dest),
+        dest,
         resume_pc: instr_pc + 1,
     };
     if let Some(target) = enter(vm, call) {
