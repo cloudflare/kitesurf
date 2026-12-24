@@ -397,12 +397,12 @@ pub struct RealmSnapshot {
     intrinsics: Intrinsics,
 }
 
-static SHARED_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
-static SHARED_PROPOSALS_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
+static SHARED_SNAPSHOT: OnceLock<Result<Box<RealmSnapshot>, JsError>> = OnceLock::new();
+static SHARED_PROPOSALS_SNAPSHOT: OnceLock<Result<Box<RealmSnapshot>, JsError>> = OnceLock::new();
 static DEFAULT_REALM_SEEN: AtomicBool = AtomicBool::new(false);
 static PROPOSALS_REALM_SEEN: AtomicBool = AtomicBool::new(false);
 
-fn snapshot_cell(proposals: bool) -> &'static OnceLock<Result<RealmSnapshot, JsError>> {
+fn snapshot_cell(proposals: bool) -> &'static OnceLock<Result<Box<RealmSnapshot>, JsError>> {
     if proposals {
         &SHARED_PROPOSALS_SNAPSHOT
     } else {
@@ -413,11 +413,11 @@ fn snapshot_cell(proposals: bool) -> &'static OnceLock<Result<RealmSnapshot, JsE
 impl RealmSnapshot {
     /// Builds a realm snapshot with the bootstrap builtins installed.
     pub fn build() -> Result<Self, JsError> {
-        Self::build_with(RealmOptions::default())
+        Self::build_with(RealmOptions::default()).map(|snapshot| *snapshot)
     }
 
     /// Builds a realm snapshot with the given options.
-    pub fn build_with(options: RealmOptions) -> Result<Self, JsError> {
+    pub fn build_with(options: RealmOptions) -> Result<Box<Self>, JsError> {
         let mut vm = Vm::new();
         vm.prime_interpreter();
         vm.proposals = options.proposals;
@@ -425,7 +425,7 @@ impl RealmSnapshot {
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
         shrink_snapshot(&mut vm);
-        Ok(Self { vm, intrinsics })
+        Ok(Box::new(Self { vm, intrinsics }))
     }
 
     /// Returns the process-wide lazily built snapshot.
@@ -437,7 +437,7 @@ impl RealmSnapshot {
     pub fn shared_with(options: RealmOptions) -> Result<&'static Self, JsError> {
         let cell = snapshot_cell(options.proposals);
         match cell.get_or_init(|| Self::build_with(options)) {
-            Ok(snapshot) => Ok(snapshot),
+            Ok(snapshot) => Ok(snapshot.as_ref()),
             Err(error) => Err(error.clone()),
         }
     }
