@@ -391,6 +391,7 @@ import {
   intersectionObserverStats,
   recheckIntersectionObservers,
 } from "./intersection-observer.ts";
+import { recheckResizeObservers } from "./resize-observer.ts";
 import { reportEngineError } from "./engine-error.ts";
 import { setTailToken, writeIsolateKillLine } from "./tail-channel.ts";
 import { installWasmTerminatedHandler } from "./wasm-crash.ts";
@@ -1358,6 +1359,8 @@ function __decorateContentWindow(contentWindow: any) {
     "StaticRange",
     "MutationObserver",
     "ResizeObserver",
+    "ResizeObserverEntry",
+    "ResizeObserverSize",
     "IntersectionObserver",
     "XPathResult",
     "CSS",
@@ -7544,6 +7547,7 @@ function finishQueryDomRecordScene(
   state.lastRecordScrollY = state.scrollY;
   state.lastRecordViewportW = state.paintViewportW;
   state.lastRecordViewportH = state.paintViewportH;
+  recheckResizeObservers("layout");
   recheckIntersectionObservers("layout");
   const resourceBatch = inlineQueryDomSceneResources(context, scene);
   return queryDomRecordSceneResponse(context, rendered, outSeq, resourceBatch);

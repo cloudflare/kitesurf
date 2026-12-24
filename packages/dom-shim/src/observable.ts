@@ -40,26 +40,88 @@ const producers = new WeakMap<Observable, Producer>();
 const ownedSignals = new WeakSet<AbortSignal>();
 const closeHooks = new WeakMap<AbortSignal, Array<(reason: unknown) => void>>();
 
+let abortBridgeInstalled = false;
+
+function isAbortSignal(value: unknown): value is AbortSignal {
+  return isObject(value) && typeof Reflect.get(value, "aborted") === "boolean";
+}
+
+// Idempotent: a document may finalize more than once, and a page can load the
+// shim repeatedly, so only the first wrap is kept.
+// https://dom.spec.whatwg.org/#abortsignal-signal-abort
+export function installAbortAlgorithmBridge(): void {
+  if (abortBridgeInstalled) return;
+  const proto: unknown = AbortController.prototype;
+  if (!isObject(proto)) return;
+  const nativeAbort: unknown = Reflect.get(proto, "abort");
+  if (typeof nativeAbort !== "function") return;
+  abortBridgeInstalled = true;
+  try {
+    Object.defineProperty(proto, "abort", {
+      value: function abort(this: AbortController, ...args: unknown[]): void {
+        const signal: unknown = Reflect.get(this, "signal");
+        if (!isAbortSignal(signal) || signal.aborted) {
+          Reflect.apply(nativeAbort, this, args);
+          return;
+        }
+        const hasReason = args.length > 0 && args[0] !== undefined;
+        const reason = hasReason ? args[0] : defaultAbortReason();
+        // Run the abort algorithms first, then mark the signal aborted and fire
+        // its event, so a throwing algorithm still leaves the signal aborted.
+        runCloseHooks(signal, reason, () => {
+          Reflect.apply(nativeAbort, this, hasReason ? [reason] : []);
+        });
+      },
+      writable: true,
+      configurable: true,
+    });
+  } catch {
+    // A page can freeze the prototype; the listener fallback still closes subscriptions.
+  }
+}
+
 // The returned disposer removes the hook, so a subscription that closes normally
 // does not leave a registration behind on its parent signal.
-function addCloseHook(signal: AbortSignal, hook: (reason: unknown) => void): () => void {
+function addCloseHook(
+  signal: AbortSignal,
+  hook: (reason: unknown) => void,
+  fallback?: () => void,
+): () => void {
+  installAbortAlgorithmBridge();
   const hooks = closeHooks.get(signal);
   if (hooks === undefined) closeHooks.set(signal, [hook]);
   else hooks.push(hook);
+  if (fallback !== undefined) signal.addEventListener("abort", fallback, { once: true });
   return () => {
     const current = closeHooks.get(signal);
-    if (current === undefined) return;
-    const index = current.indexOf(hook);
-    if (index !== -1) current.splice(index, 1);
-    if (current.length === 0) closeHooks.delete(signal);
+    if (current !== undefined) {
+      const index = current.indexOf(hook);
+      if (index !== -1) current.splice(index, 1);
+      if (current.length === 0) closeHooks.delete(signal);
+    }
+    if (fallback !== undefined) signal.removeEventListener("abort", fallback);
   };
 }
 
-function runCloseHooks(signal: AbortSignal, reason: unknown): void {
+// Every algorithm runs even when one throws; the first error is rethrown so the
+// caller still observes it.
+function runCloseHooks(signal: AbortSignal, reason: unknown, finish?: () => void): void {
   const hooks = closeHooks.get(signal);
-  if (hooks === undefined) return;
   closeHooks.delete(signal);
-  for (const hook of hooks) hook(reason);
+  let firstError: unknown;
+  let threw = false;
+  for (const hook of hooks ?? []) {
+    try {
+      hook(reason);
+    } catch (error) {
+      if (!threw) {
+        firstError = error;
+        threw = true;
+      }
+    }
+  }
+  if (finish) finish();
+  if (threw) throw firstError;
 }
 
 function defaultAbortReason(): DOMException {
@@ -71,28 +133,21 @@ function isObject(value: unknown): value is object {
 }
 
 // A detached document has no browsing context (its defaultView is not an object),
-// or its frame has been removed from the tree. Cache the answer per document
-// identity because this runs on every emitted value.
-let detachedDocumentCache: { doc: object; detached: boolean } | null = null;
+// or its frame has been removed from the tree. Cache only detached answers because
+// a document cannot re-attach and a cached "attached" would survive a frame removal.
+const detachedDocs = new WeakSet<object>();
 
 function isDetachedDocument(): boolean {
   const doc: unknown = ksGlobal.document;
   if (!isObject(doc)) return false;
-  if (detachedDocumentCache !== null && detachedDocumentCache.doc === doc) {
-    return detachedDocumentCache.detached;
-  }
-  let detached = false;
+  if (detachedDocs.has(doc)) return true;
   const view: unknown = Reflect.get(doc, "defaultView");
-  if (!isObject(view)) {
-    detached = true;
-  } else {
-    const frameElement: unknown = Reflect.get(view, "frameElement");
-    if (isObject(frameElement) && Reflect.get(frameElement, "isConnected") === false) {
-      detached = true;
-    }
+  const frame: unknown = isObject(view) ? Reflect.get(view, "frameElement") : null;
+  if (!isObject(view) || (isObject(frame) && Reflect.get(frame, "isConnected") === false)) {
+    detachedDocs.add(doc);
+    return true;
   }
-  detachedDocumentCache = { doc, detached };
-  return detached;
+  return false;
 }
 
 // An error listener that throws is reported again; the guard stops that from
@@ -251,10 +306,14 @@ function closeSyncIterator(iterator: object, reason: unknown): void {
 }
 
 function closeAsyncIterator(iterator: object, reason: unknown): void {
-  const returnMethod: unknown = Reflect.get(iterator, "return");
-  if (typeof returnMethod !== "function") return;
   let result: unknown;
+  // A throwing `return` getter is reported asynchronously, like a rejected close.
   try {
+    const returnMethod: unknown = Reflect.get(iterator, "return");
+    if (typeof returnMethod !== "function") {
+      if (returnMethod != null) Promise.reject(new TypeError("Iterator.return is not a function"));
+      return;
+    }
     result = Reflect.apply(returnMethod, iterator, [reason]);
   } catch (error) {
     Promise.reject(error);
@@ -277,11 +336,18 @@ function subscribeSyncIterable(subscriber: Subscriber, value: object): void {
   if (subscriber.signal.aborted) return;
   let finished = false;
   let returnCalled = false;
-  subscriber.addTeardown(() => {
+  // Closing the iterator is an abort algorithm on the subscriber's signal, not a
+  // teardown: a throwing `return()` must reach the caller of `abort()`, which
+  // teardown error reporting would swallow.
+  const closeIterator = (reason: unknown): void => {
     if (finished || returnCalled) return;
     returnCalled = true;
-    closeSyncIterator(iterator, subscriber.signal.reason);
-  });
+    closeSyncIterator(iterator, reason);
+  };
+  const releaseCloseHook = addCloseHook(subscriber.signal, closeIterator, () =>
+    closeIterator(subscriber.signal.reason),
+  );
+  subscriber.addTeardown(releaseCloseHook);
   while (!subscriber.signal.aborted) {
     let nextMethod: unknown;
     try {
@@ -531,9 +597,12 @@ export class Subscriber {
     }
     this._active = false;
     const effective = reason === undefined ? defaultAbortReason() : reason;
-    runCloseHooks(this._signal, effective);
-    this._controller.abort(effective);
-    this._finishClose();
+    // A throwing abort algorithm must not keep the signal un-aborted or the
+    // teardowns from running; the caller still receives its error afterwards.
+    runCloseHooks(this._signal, effective, () => {
+      this._controller.abort(effective);
+      this._finishClose();
+    });
   }
 
   _finishClose(): void {
@@ -670,21 +739,44 @@ function promiseOperator(
   source: Observable,
   options: unknown,
   build: (controls: PromiseControls, getSubscriber: () => Subscriber | null) => Observer,
+  dependent = false,
 ): Promise<unknown> {
   const { signal } = toOptions(options);
   return new Promise((resolve, reject) => {
     let settled = false;
     let subscriber: Subscriber | null = null;
+    let releaseAbort: (() => void) | null = null;
     const finish = (callback: (value?: unknown) => void, value?: unknown): void => {
       if (settled) return;
       settled = true;
-      if (signal) signal.removeEventListener("abort", onAbort);
+      const release = releaseAbort;
+      releaseAbort = null;
+      if (release !== null) release();
       callback(value);
     };
-    const onAbort = (): void => finish(reject, abortReason(signal));
-    if (signal) {
+    const rejectWith = (reason: unknown): void => finish(reject, reason);
+    let sourceSignal = signal;
+    if (dependent) {
+      const controller = new AbortController();
+      sourceSignal = controller.signal;
+      const onAbort = (): void => {
+        const reason = signal ? abortReason(signal) : undefined;
+        rejectWith(reason);
+        controller.abort(reason);
+      };
+      if (signal?.aborted) onAbort();
+      else if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        releaseAbort = () => signal.removeEventListener("abort", onAbort);
+      }
+    } else if (signal) {
       if (signal.aborted) finish(reject, abortReason(signal));
-      else signal.addEventListener("abort", onAbort, { once: true });
+      else {
+        // Rejecting from the signal's abort algorithms settles the operator
+        // promise synchronously inside abort(), alongside the subscriber close.
+        const onAbort = (): void => rejectWith(abortReason(signal));
+        releaseAbort = addCloseHook(signal, rejectWith, onAbort);
+      }
     }
     const controls: PromiseControls = {
       resolve: (value) => finish(resolve, value),
@@ -692,7 +784,7 @@ function promiseOperator(
       done: () => settled,
     };
     const observer = build(controls, () => subscriber);
-    source._subscribe(observer, signal, (next) => {
+    source._subscribe(observer, sourceSignal, (next) => {
       subscriber = next;
     });
   });
@@ -726,17 +818,13 @@ export class Observable {
     }
     const aborted = signal !== undefined && signal.aborted;
     if (signal !== undefined && !aborted) {
-      // A Subscriber's own signal closes dependent subscriptions through hooks,
-      // which run before its abort event; a signal from outside the shim can
-      // only be observed with a listener. Either registration is removed when
-      // this subscription closes.
-      if (ownedSignals.has(signal)) {
-        subscriber._releaseSignal = addCloseHook(signal, (reason) => subscriber._close(reason));
-      } else {
-        const onAbort = (): void => subscriber._close(abortReason(signal));
-        signal.addEventListener("abort", onAbort, { once: true });
-        subscriber._releaseSignal = () => signal.removeEventListener("abort", onAbort);
-      }
+      // Close from the signal's abort algorithms, before its "abort" event; the
+      // listener fallback covers signals the bridge cannot intercept.
+      subscriber._releaseSignal = addCloseHook(
+        signal,
+        (reason) => subscriber._close(reason),
+        () => subscriber._close(abortReason(signal)),
+      );
     }
     let producer = producers.get(this);
     if (!producer || !producer.subscriber._active || producer.subscriber._observers.length === 0) {
@@ -1219,20 +1307,28 @@ export class Observable {
 
   forEach(visitor: unknown, options?: unknown): Promise<unknown> {
     const visit = asVisitor(visitor);
+    // WICG Observable §forEach creates a dependent signal from options.signal so a throwing
+    // visitor aborts the subscription without aborting the caller's signal, and an outer abort
+    // runs outer abort listeners -> forEach promise rejection -> inner subscriber abort.
     let index = 0;
-    return promiseOperator(this, options, (controls, getSubscriber) => ({
-      next: (value) => {
-        try {
-          visit(value, index++);
-        } catch (error) {
-          const subscriber = getSubscriber();
-          if (subscriber) subscriber.error(error);
-          else controls.reject(error);
-        }
-      },
-      error: (error) => controls.reject(error),
-      complete: () => controls.resolve(undefined),
-    }));
+    return promiseOperator(
+      this,
+      options,
+      (controls, getSubscriber) => ({
+        next: (value) => {
+          try {
+            visit(value, index++);
+          } catch (error) {
+            const subscriber = getSubscriber();
+            if (subscriber) subscriber.error(error);
+            else controls.reject(error);
+          }
+        },
+        error: (error) => controls.reject(error),
+        complete: () => controls.resolve(undefined),
+      }),
+      true,
+    );
   }
 
   every(predicate: unknown, options?: unknown): Promise<unknown> {
@@ -1380,6 +1476,7 @@ export class Observable {
 }
 
 export function finalizeObservableInterfaces(): void {
+  installAbortAlgorithmBridge();
   finalizeInterface(Observable, {
     name: "Observable",
     length: 1,

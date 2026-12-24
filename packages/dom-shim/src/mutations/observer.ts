@@ -9,9 +9,10 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
-import { isEventListenerAllowed } from "../events/dispatch.js";
+import { callbackRealmOf, isEventListenerAllowed, reportException } from "../events/dispatch.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
+import { toDOMString } from "../webidl-binding.js";
 
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
 const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
@@ -22,6 +23,30 @@ const queueObserverMicrotask: ((task: () => void) => void) | null =
   typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 
 type MutationKind = "attributes" | "characterData" | "childList";
+
+const MAX_ATTRIBUTE_FILTER_ENTRIES = 4096;
+
+// WebIDL `sequence<DOMString>`: the value must be an object with a callable
+// iterator, and every entry converts to a string (a symbol throws).
+function readAttributeFilter(value: unknown): string[] {
+  const isObject = typeof value === "object" || typeof value === "function";
+  const iteratorMethod: unknown =
+    value === null || !isObject ? undefined : Reflect.get(value, Symbol.iterator);
+  if (typeof iteratorMethod !== "function") {
+    throw new TypeError("MutationObserver.observe: attributeFilter is not a sequence");
+  }
+  const iterable: Iterable<unknown> = {
+    [Symbol.iterator]: () => Reflect.apply(iteratorMethod, value, []),
+  };
+  const filter: string[] = [];
+  for (const entry of iterable) {
+    if (filter.length >= MAX_ATTRIBUTE_FILTER_ENTRIES) {
+      throw new TypeError("MutationObserver.observe: attributeFilter is too long");
+    }
+    filter.push(toDOMString(entry));
+  }
+  return filter;
+}
 
 interface MutationRecordExtras {
   addedNodes?: NodeBase[];
@@ -199,6 +224,11 @@ function scheduleMoDelivery() {
     // Clear before callbacks so callback mutations schedule a later delivery.
     const observers = Array.from(moPendingObservers);
     moPendingObservers.clear();
+    // Notify in observer creation order, not in whichever observer queued first.
+    // https://dom.spec.whatwg.org/#notify-mutation-observers
+    if (observers.length > 1) {
+      observers.sort((a, b) => observerCreationOrderOf(a) - observerCreationOrderOf(b));
+    }
     for (const obs of observers) {
       // Transient registrations survive until this batch's removal records are collected.
       const records = takeQueuedRecords(obs);
@@ -207,6 +237,10 @@ function scheduleMoDelivery() {
       try {
         invokeObserverCallback(obs, records);
       } catch (e) {
+        // A throwing callback is reported on its own realm, like a listener throw.
+        try {
+          reportException(e, callbackRealmOf(observerCallbackOf(obs)));
+        } catch {}
         try {
           (ksGlobal.console || console).error("MO callback threw:", e);
         } catch {}
@@ -323,6 +357,8 @@ export function hasSubtreeObserver(targetId: number): boolean {
 }
 
 export function registerTransientObservers(rootId: number): void {
+  // The zero-observer path must stay O(1) and allocate nothing.
+  if (mutationObservers.length === 0 && transientSourcesByTarget.size === 0) return;
   const sources = new Set<ObserverRegistration>();
   for (const entry of mutationObservers) {
     if (
@@ -611,7 +647,8 @@ function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): 
       type === "" ||
       type === "text/javascript" ||
       type === "application/javascript" ||
-      type === "module";
+      type === "module" ||
+      type === "importmap";
     if (!isJs) return;
     let src = "";
     try {
@@ -672,7 +709,9 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   ) {
     const resources = dom.insertedResourceDescendants(insertedNode._id);
     for (let i = 0; i < resources.length; i += 2) {
-      const el = nodeFor(resources[i]);
+      const nodeId = resources[i];
+      if (nodeId === undefined) continue;
+      const el = nodeFor(nodeId);
       if (!el) continue;
       const kind = resources[i + 1];
       if (kind === 0) iframes.push(el);
@@ -713,10 +752,17 @@ type MutationCallback = (records: MutationRecord[], observer: MutationObserverIm
 let queueObserverRecord!: (observer: MutationObserverImpl, record: MutationRecord) => void;
 let takeQueuedRecords!: (observer: MutationObserverImpl) => MutationRecord[];
 let invokeObserverCallback!: (observer: MutationObserverImpl, records: MutationRecord[]) => void;
+let observerCreationOrderOf!: (observer: MutationObserverImpl) => number;
+let observerCallbackOf!: (observer: MutationObserverImpl) => MutationCallback;
+
+// The unit-of-related-similar-origin-browsing-contexts observer list is ordered
+// by construction time, which decides callback order within one delivery.
+let nextObserverCreationOrder = 0;
 
 export class MutationObserverImpl implements Idl.MutationObserver {
   readonly #callback: MutationCallback;
   readonly #createdWhileDisabled: boolean;
+  readonly #creationOrder: number;
   #records: MutationRecord[] = [];
   static {
     queueObserverRecord = (observer, record) => {
@@ -731,6 +777,8 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       if (!observer.#createdWhileDisabled && !isEventListenerAllowed()) return;
       observer.#callback.call(observer, records, observer);
     };
+    observerCreationOrderOf = (observer) => observer.#creationOrder;
+    observerCallbackOf = (observer) => observer.#callback;
   }
   constructor(callback: MutationCallback) {
     if (typeof callback !== "function") {
@@ -738,6 +786,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     }
     this.#callback = callback;
     this.#createdWhileDisabled = !isEventListenerAllowed();
+    this.#creationOrder = ++nextObserverCreationOrder;
   }
   /**
    * Empty or contradictory options throw `TypeError`.
@@ -750,37 +799,29 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     }
     const opts = options || {};
     // Option defaults and checks: https://dom.spec.whatwg.org/#dom-mutationobserver-observe
-    const attributesExplicit = "attributes" in opts;
-    const characterDataExplicit = "characterData" in opts;
-    const hasAttrOldValue = "attributeOldValue" in opts;
-    const hasAttrFilter = "attributeFilter" in opts;
-    const hasCharOldValue = "characterDataOldValue" in opts;
+    // Each member is read once, and one whose value is undefined counts as absent.
+    const rawAttributes: unknown = Reflect.get(opts, "attributes");
+    const rawCharacterData: unknown = Reflect.get(opts, "characterData");
+    const rawAttrOldValue: unknown = Reflect.get(opts, "attributeOldValue");
+    const rawCharOldValue: unknown = Reflect.get(opts, "characterDataOldValue");
+    const rawFilter: unknown = Reflect.get(opts, "attributeFilter");
+    const attributesExplicit = rawAttributes !== undefined;
+    const characterDataExplicit = rawCharacterData !== undefined;
+    const hasAttrOldValue = rawAttrOldValue !== undefined;
+    const hasAttrFilter = rawFilter !== undefined;
+    const hasCharOldValue = rawCharOldValue !== undefined;
 
-    let attributes = !!opts.attributes;
-    if (!attributesExplicit && (hasAttrOldValue || hasAttrFilter)) {
-      attributes = true;
-    }
-    let characterData = !!opts.characterData;
-    if (!characterDataExplicit && hasCharOldValue) {
-      characterData = true;
-    }
-    const childList = !!opts.childList;
-    const subtree = !!opts.subtree;
+    // An old-value or filter option implies the matching observation flag.
+    const attributes =
+      Boolean(rawAttributes) || (!attributesExplicit && (hasAttrOldValue || hasAttrFilter));
+    const characterData = Boolean(rawCharacterData) || (!characterDataExplicit && hasCharOldValue);
+    const childList = Boolean(Reflect.get(opts, "childList"));
+    const subtree = Boolean(Reflect.get(opts, "subtree"));
 
-    if (attributesExplicit && opts.attributes === false) {
-      if (hasAttrOldValue && opts.attributeOldValue === true) {
-        throw new TypeError("MutationObserver.observe: attributeOldValue requires attributes:true");
-      }
-      if (hasAttrFilter) {
-        throw new TypeError("MutationObserver.observe: attributeFilter requires attributes:true");
-      }
+    if (attributesExplicit && !attributes && (hasAttrOldValue || hasAttrFilter)) {
+      throw new TypeError("MutationObserver.observe: attributeOldValue requires attributes:true");
     }
-    if (
-      characterDataExplicit &&
-      opts.characterData === false &&
-      hasCharOldValue &&
-      opts.characterDataOldValue === true
-    ) {
+    if (characterDataExplicit && !characterData && hasCharOldValue) {
       throw new TypeError(
         "MutationObserver.observe: characterDataOldValue requires characterData:true",
       );
@@ -796,15 +837,12 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       childList,
       characterData,
       subtree,
-      attributeOldValue: !!opts.attributeOldValue,
-      characterDataOldValue: !!opts.characterDataOldValue,
-      attributeFilter: Array.isArray(opts.attributeFilter)
-        ? opts.attributeFilter.slice()
-        : undefined,
+      attributeOldValue: Boolean(rawAttrOldValue),
+      characterDataOldValue: Boolean(rawCharOldValue),
+      attributeFilter: hasAttrFilter ? readAttributeFilter(rawFilter) : undefined,
     };
     // An existing registration for this target only gets new options.
-    for (let i = 0; i < mutationObservers.length; i++) {
-      const e = mutationObservers[i];
+    for (const e of mutationObservers) {
       if (e.observer === this && e.targetId === observed._id) {
         clearTransientSource(e);
         e.options = normalized;
@@ -820,7 +858,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
   disconnect() {
     clearTransientObservers(this);
     for (let i = mutationObservers.length - 1; i >= 0; i--) {
-      if (mutationObservers[i].observer === this) {
+      if (mutationObservers[i]?.observer === this) {
         mutationObservers.splice(i, 1);
       }
     }

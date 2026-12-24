@@ -17,6 +17,10 @@ const FRAME_MS = 16;
 
 const MAX_FORCED_BACKOFF_MS = 250;
 
+const MAX_VISIBILITY_ANCESTOR_HOPS = 256;
+const ANIMATING_POLL_RESOLVE_EVERY = 2;
+const OCCLUSION_SAMPLE_INSET_MAX_PX = 1;
+
 type Margin = { value: number; percent: boolean };
 
 type EntryData = {
@@ -39,13 +43,29 @@ type IntersectionGeometry = {
   isVisible?: boolean;
 };
 
-type ObserverRecord = EntryData | null | undefined;
+type TargetRecord = { entry: EntryData; lastNotifiedTime: number };
+type ObserverRecord = TargetRecord | null | undefined;
+
+type VisibilityElement = {
+  _id?: number;
+  parentElement?: VisibilityElement | null;
+  parentNode?: { host?: VisibilityElement | null } | null;
+};
+
+type VisibilityPaint = {
+  computedStyleValue?: (id: number, name: string) => string | undefined;
+  elementsFromPoint?: (x: number, y: number) => ArrayLike<number>;
+  parentId?: (id: number) => number;
+  shadowHostId?: (id: number) => number;
+};
 
 type ObserverInstance = {
   _callback: (entries: any[], observer: any) => void;
   _targets: Map<any, ObserverRecord>;
   _pending: any[];
   _delivery: true | null;
+  _delayTimer: unknown;
+  _delayDueAt: number;
   _margins: Margin[];
   _scrollMargins: Margin[];
   _root: any;
@@ -68,6 +88,8 @@ let setTask: ((callback: () => void, ms?: number) => unknown) | null = null;
 let clearTask: ((id: unknown) => void) | null = null;
 let forcedBackoffMs = 0;
 let lastForcedAt = 0;
+let animatingPollCount = 0;
+let recheckVisualEffectMemo: Map<number, boolean> | null = null;
 const stats = { free: 0, forced: 0, skipped: 0 };
 
 export function intersectionObserverStats(): { free: number; forced: number; skipped: number } {
@@ -212,11 +234,35 @@ function defineAttribute(
   };
   try {
     Object.defineProperty(getter, "name", { configurable: true, value: `get ${name}` });
-  } catch {}
+  } catch {
+    // The getter name property may not be configurable.
+  }
   Object.defineProperty(prototype, name, {
     configurable: true,
     enumerable: true,
     get: getter,
+  });
+}
+
+function toDomRectReadOnly(rectData: Rect | null): Rect | null {
+  if (rectData === null) return null;
+  const Ctor = Reflect.get(ksGlobal, "DOMRectReadOnly");
+  if (typeof Ctor === "function") {
+    try {
+      return Reflect.construct(Ctor, [rectData.x, rectData.y, rectData.width, rectData.height]);
+    } catch {
+      // A page-supplied DOMRectReadOnly constructor may throw.
+    }
+  }
+  return Object.freeze({
+    x: rectData.x,
+    y: rectData.y,
+    top: rectData.top,
+    right: rectData.right,
+    bottom: rectData.bottom,
+    left: rectData.left,
+    width: rectData.width,
+    height: rectData.height,
   });
 }
 
@@ -225,9 +271,9 @@ function entryFrom(data: EntryData): EntryData {
   Object.defineProperties(entry, {
     _time: { value: data.time },
     _target: { value: data.target },
-    _rootBounds: { value: data.rootBounds },
-    _boundingClientRect: { value: data.boundingClientRect },
-    _intersectionRect: { value: data.intersectionRect },
+    _rootBounds: { value: toDomRectReadOnly(data.rootBounds) },
+    _boundingClientRect: { value: toDomRectReadOnly(data.boundingClientRect) },
+    _intersectionRect: { value: toDomRectReadOnly(data.intersectionRect) },
     _isIntersecting: { value: data.isIntersecting },
     _isVisible: { value: data.isVisible },
     _intersectionRatio: { value: data.intersectionRatio },
@@ -258,9 +304,9 @@ export function IntersectionObserverEntry(this: any, init?: any): void {
   Object.defineProperties(this, {
     _time: { value: Number(init.time) },
     _target: { value: init.target },
-    _rootBounds: { value: init.rootBounds },
-    _boundingClientRect: { value: init.boundingClientRect },
-    _intersectionRect: { value: init.intersectionRect },
+    _rootBounds: { value: toDomRectReadOnly(init.rootBounds) },
+    _boundingClientRect: { value: toDomRectReadOnly(init.boundingClientRect) },
+    _intersectionRect: { value: toDomRectReadOnly(init.intersectionRect) },
     _isIntersecting: { value: Boolean(init.isIntersecting) },
     _isVisible: { value: Boolean(init.isVisible) },
     _intersectionRatio: { value: Number(init.intersectionRatio) },
@@ -301,10 +347,14 @@ function reportCallbackError(win: any, thrown: unknown): void {
         }),
       );
     }
-  } catch {}
+  } catch {
+    // Page ErrorEvent construction or dispatch may throw.
+  }
   try {
     console.error("[kitesurf] IntersectionObserver callback threw:", thrown);
-  } catch {}
+  } catch {
+    // A page console implementation may throw.
+  }
 }
 
 function assertObserver(value: unknown): asserts value is ObserverInstance {
@@ -362,7 +412,9 @@ function stopPolling(): void {
   if (active.size === 0 && timer !== null) {
     try {
       clearTask?.(timer);
-    } catch {}
+    } catch {
+      // Page timer implementations may throw while clearing a stale id.
+    }
     timer = null;
   }
 }
@@ -411,15 +463,19 @@ function entryFor(
     );
     if (!geometry?.target || !geometry.intersectionRect) return fallback();
     const intersectionRatio = Number(geometry.intersectionRatio) || 0;
+    const isIntersecting =
+      Boolean(geometry.isIntersecting) && intersectionRatio >= (observer._thresholds[0] ?? 0);
     return {
       time: Number(ksGlobal.performance?.now?.()) || Date.now(),
       target,
       rootBounds: geometry.rootBounds,
       boundingClientRect: geometry.target,
       intersectionRect: geometry.intersectionRect,
-      isIntersecting:
-        Boolean(geometry.isIntersecting) && intersectionRatio >= (observer._thresholds[0] ?? 0),
-      isVisible: Boolean(geometry.isVisible),
+      isIntersecting,
+      isVisible:
+        observer._trackVisibility && isIntersecting
+          ? computeVisibility(paint, target, nodeId, geometry.intersectionRect)
+          : false,
       intersectionRatio,
     };
   } catch {
@@ -432,21 +488,212 @@ function crossed(
   previous: ObserverRecord,
   current: EntryData,
   thresholds: readonly number[],
+  trackVisibility: boolean,
 ): boolean {
   if (previous == null) return true;
-  if (previous.isIntersecting !== current.isIntersecting) return true;
+  if (previous.entry.isIntersecting !== current.isIntersecting) return true;
+  if (trackVisibility && previous.entry.isVisible !== current.isVisible) return true;
+  const previousRatio = previous.entry.intersectionRatio;
   return thresholds.some(
     (threshold) =>
-      (previous.intersectionRatio < threshold && current.intersectionRatio >= threshold) ||
-      (previous.intersectionRatio >= threshold && current.intersectionRatio < threshold),
+      (previousRatio < threshold && current.intersectionRatio >= threshold) ||
+      (previousRatio >= threshold && current.intersectionRatio < threshold),
   );
+}
+
+function readStyle(
+  paint: VisibilityPaint | null,
+  element: VisibilityElement,
+  property: string,
+): string {
+  const id = element._id;
+  if (paint === null || typeof id !== "number") return "";
+  if (typeof paint.computedStyleValue !== "function") return "";
+  try {
+    const value = paint.computedStyleValue(id, property);
+    return value === undefined || value === null ? "" : String(value);
+  } catch {
+    // A page paint computed-style read may throw.
+    return "";
+  }
+}
+
+// Computed transforms serialize as matrix() or matrix3d(); matrix3d() is emitted only for
+// non-affine transforms, so it is always an effective transform here.
+function hasEffectiveTransform(transform: string): boolean {
+  const value = transform.trim().toLowerCase();
+  if (value === "" || value === "none") return false;
+  const matrix = /^matrix\(([^)]*)\)$/.exec(value);
+  if (!matrix) return true;
+  const parts = matrix[1].split(",").map((part) => Number(part.trim()));
+  if (parts.length !== 6 || parts.some((part) => !Number.isFinite(part))) return true;
+  return (
+    Math.abs(parts[0] - 1) > 1e-4 ||
+    Math.abs(parts[1]) > 1e-4 ||
+    Math.abs(parts[2]) > 1e-4 ||
+    Math.abs(parts[3] - 1) > 1e-4
+  );
+}
+
+function blockingVisualEffect(paint: VisibilityPaint | null, element: VisibilityElement): boolean {
+  const read = (property: string): string =>
+    readStyle(paint, element, property).trim().toLowerCase();
+  const opacity = parseFloat(read("opacity"));
+  if (Number.isFinite(opacity) && opacity < 1 - 1e-4) return true;
+  const visibility = read("visibility");
+  if (visibility === "hidden" || visibility === "collapse") return true;
+  for (const property of ["filter", "backdrop-filter"]) {
+    const value = read(property);
+    if (value !== "" && value !== "none") return true;
+  }
+  const blend = read("mix-blend-mode");
+  if (blend !== "" && blend !== "normal") return true;
+  return hasEffectiveTransform(read("transform"));
+}
+
+function visualEffectBlocksVisibility(
+  paint: VisibilityPaint | null,
+  target: VisibilityElement,
+): boolean {
+  const memo = recheckVisualEffectMemo;
+  const visitedIds: number[] = [];
+  const remember = (value: boolean): boolean => {
+    if (memo !== null) for (const id of visitedIds) memo.set(id, value);
+    return value;
+  };
+  let current: VisibilityElement | null = target;
+  for (let hops = 0; current !== null && hops < MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
+    const id = current._id;
+    if (memo !== null && typeof id === "number") {
+      const cached = memo.get(id);
+      if (cached !== undefined) return remember(cached);
+      visitedIds.push(id);
+    }
+    if (blockingVisualEffect(paint, current)) return remember(true);
+    current = current.parentElement ?? current.parentNode?.host ?? null;
+  }
+  return remember(false);
+}
+
+function paintStyle(paint: VisibilityPaint, nodeId: number, name: string): string {
+  return String(paint.computedStyleValue?.(nodeId, name) ?? "");
+}
+
+function occluderTransparent(paint: VisibilityPaint, nodeId: number): boolean {
+  const opacity = parseFloat(paintStyle(paint, nodeId, "opacity"));
+  if (Number.isFinite(opacity) && opacity <= 1e-4) return true;
+  const visibility = paintStyle(paint, nodeId, "visibility").trim().toLowerCase();
+  if (visibility === "hidden" || visibility === "collapse") return true;
+  return paintStyle(paint, nodeId, "display").trim().toLowerCase() === "none";
+}
+
+function isDescendantNodeId(
+  paint: VisibilityPaint,
+  candidateId: number,
+  ancestorId: number,
+): boolean {
+  let current = candidateId;
+  for (let hops = 0; hops < MAX_VISIBILITY_ANCESTOR_HOPS; hops++) {
+    const parent = paint.parentId?.(current) ?? -1;
+    if (parent < 0) {
+      const host = paint.shadowHostId?.(current) ?? -1;
+      if (host < 0) return false;
+      current = host;
+      continue;
+    }
+    if (parent === ancestorId) return true;
+    current = parent;
+  }
+  return false;
+}
+
+function occludedByStack(
+  paint: VisibilityPaint,
+  targetId: number,
+  intersectionRect: Rect,
+): boolean | null {
+  if (intersectionRect.width <= 0 || intersectionRect.height <= 0) return false;
+  if (typeof paint.elementsFromPoint !== "function") return null;
+  const insetX = Math.min(OCCLUSION_SAMPLE_INSET_MAX_PX, intersectionRect.width / 4);
+  const insetY = Math.min(OCCLUSION_SAMPLE_INSET_MAX_PX, intersectionRect.height / 4);
+  const points = [
+    [
+      intersectionRect.left + intersectionRect.width / 2,
+      intersectionRect.top + intersectionRect.height / 2,
+    ],
+    [intersectionRect.left + insetX, intersectionRect.top + insetY],
+    [intersectionRect.right - insetX, intersectionRect.top + insetY],
+    [intersectionRect.left + insetX, intersectionRect.bottom - insetY],
+    [intersectionRect.right - insetX, intersectionRect.bottom - insetY],
+  ];
+  for (const [x, y] of points) {
+    let stack: ArrayLike<number>;
+    try {
+      stack = paint.elementsFromPoint(x, y);
+    } catch {
+      // Occlusion cannot be checked when the hit-test read fails.
+      return null;
+    }
+    if (!stack || typeof stack.length !== "number") return null;
+    for (let index = 0; index < stack.length; index++) {
+      const id = Number(stack[index]);
+      if (!Number.isFinite(id)) continue;
+      if (id === targetId || isDescendantNodeId(paint, id, targetId)) break;
+      if (!occluderTransparent(paint, id)) return true;
+    }
+  }
+  return false;
+}
+// Shadows and filters from other elements are not considered: only the target's ancestor
+// effects and the hit-test stack can decide visibility.
+function computeVisibility(
+  paint: VisibilityPaint | null,
+  target: VisibilityElement,
+  targetId: number,
+  intersectionRect: Rect,
+): boolean {
+  if (paint === null) return false;
+  if (visualEffectBlocksVisibility(paint, target)) return false;
+  return occludedByStack(paint, targetId, intersectionRect) === false;
+}
+function clearDelayTimer(observer: ObserverInstance): void {
+  if (observer._delayTimer === null) return;
+  try {
+    clearTask?.(observer._delayTimer);
+  } catch {
+    // Page timer implementations may throw while clearing a stale id.
+  }
+  observer._delayTimer = null;
+  observer._delayDueAt = Infinity;
+}
+
+function scheduleDelayWake(observer: ObserverInstance, ms: number): void {
+  const dueAt = (Number(ksGlobal.performance?.now?.()) || Date.now()) + ms;
+  if (observer._delayTimer !== null && observer._delayDueAt <= dueAt) return;
+  clearDelayTimer(observer);
+  observer._delayDueAt = dueAt;
+  const schedule = setTask;
+  if (!schedule) return;
+  observer._delayTimer = schedule(() => {
+    observer._delayTimer = null;
+    observer._delayDueAt = Infinity;
+    if (!active.has(observer) || !observerAllowed(observer)) return;
+    gate = null;
+    observer._checkAll(true);
+  }, ms);
 }
 
 export function runIntersectionObservers(resolve: boolean): void {
   if (active.size === 0) return;
-  for (const observer of active) {
-    if (!observerAllowed(observer)) continue;
-    observer._checkAll(resolve);
+  const previousMemo = recheckVisualEffectMemo;
+  recheckVisualEffectMemo = new Map<number, boolean>();
+  try {
+    for (const observer of active) {
+      if (!observerAllowed(observer)) continue;
+      observer._checkAll(resolve);
+    }
+  } finally {
+    recheckVisualEffectMemo = previousMemo;
   }
 }
 
@@ -458,8 +705,21 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
     poll(false);
   }
   const next = gateValue(installedWindow);
-  if (next === gate) return;
-  if (
+  const animating = state.dom?.isAnimating?.() === true;
+  if (next === gate) {
+    if (!animating || kind === "layout") return;
+    if (kind === "poll") {
+      animatingPollCount++;
+      if (animatingPollCount % ANIMATING_POLL_RESOLVE_EVERY !== 0) {
+        stats.skipped++;
+        return;
+      }
+      gate = next;
+      stats.forced++;
+      runIntersectionObservers(true);
+      return;
+    }
+  } else if (
     state.dom?.layoutClean() === true &&
     state.paintCacheViewportW === state.paintViewportW &&
     state.paintCacheViewportH === state.paintViewportH
@@ -486,6 +746,19 @@ export function recheckIntersectionObservers(kind: "frame" | "poll" | "layout"):
   runIntersectionObservers(true);
 }
 
+export function resetIntersectionObserverForTests(): void {
+  for (const observer of active) clearDelayTimer(observer);
+  active.clear();
+  gate = null;
+  scrollTask = null;
+  forcedBackoffMs = 0;
+  lastForcedAt = 0;
+  animatingPollCount = 0;
+  stats.free = 0;
+  stats.forced = 0;
+  stats.skipped = 0;
+}
+
 export function installIntersectionObserver(
   win: any,
   schedule: (callback: () => void, ms?: number) => unknown,
@@ -506,7 +779,9 @@ export function installIntersectionObserver(
           recheckIntersectionObservers("frame");
         });
       });
-    } catch {}
+    } catch {
+      // The window may reject adding the scroll listener.
+    }
   }
   if (typeof globalThis.IntersectionObserver === "function") return;
 
@@ -520,6 +795,14 @@ export function installIntersectionObserver(
     }
     if (!(this instanceof IntersectionObserverImpl)) {
       throw new TypeError("Illegal constructor");
+    }
+    if (
+      options !== undefined &&
+      options !== null &&
+      typeof options !== "object" &&
+      typeof options !== "function"
+    ) {
+      throw new TypeError("IntersectionObserver options must be an object");
     }
     const init = options == null ? {} : Object(options);
     const rootValue = init.root;
@@ -539,13 +822,16 @@ export function installIntersectionObserver(
     const scrollMargins = parseMargins(init.scrollMargin);
     const thresholdValues = Object.freeze(parseThresholds(init.threshold));
     const trackVisibility = Boolean(init.trackVisibility);
-    let delay = Math.trunc(Number(init.delay) || 0);
+    let delay = Math.max(0, Math.trunc(Number(init.delay) || 0));
+    if (!Number.isFinite(delay)) delay = 0;
     if (trackVisibility && delay < MIN_VISIBILITY_DELAY_MS) delay = MIN_VISIBILITY_DELAY_MS;
     Object.defineProperties(this, {
       _callback: { configurable: true, value: callback },
       _targets: { configurable: true, value: new Map() },
       _pending: { configurable: true, value: [], writable: true },
       _delivery: { configurable: true, value: null, writable: true },
+      _delayTimer: { configurable: true, value: null, writable: true },
+      _delayDueAt: { configurable: true, value: Infinity, writable: true },
       _margins: { configurable: true, value: margins },
       _scrollMargins: { configurable: true, value: scrollMargins },
       _root: { configurable: true, value: root },
@@ -593,12 +879,13 @@ export function installIntersectionObserver(
     },
     unobserve(this: ObserverInstance, target: any): void {
       assertObserver(this);
-      if (arguments.length === 0) {
+      if (arguments.length === 0 || !target || target.nodeType !== 1) {
         throw new TypeError("target must be an Element");
       }
       this._targets.delete(target);
       this._pending = this._pending.filter((entry) => entry.target !== target);
       if (this._targets.size === 0) {
+        clearDelayTimer(this);
         active.delete(this);
         stopPolling();
       }
@@ -607,6 +894,7 @@ export function installIntersectionObserver(
       assertObserver(this);
       this._targets.clear();
       this._pending.length = 0;
+      clearDelayTimer(this);
       active.delete(this);
       stopPolling();
     },
@@ -630,11 +918,22 @@ export function installIntersectionObserver(
         }
         const current = entryFor(this, target, win, resolve);
         if (current === null) return;
-        if (previous && this._delay > 0 && current.time - previous.time < this._delay) {
-          return;
+        let notify = true;
+        if (previous != null) {
+          if (this._delay > 0) {
+            const elapsed = current.time - previous.lastNotifiedTime;
+            if (elapsed < this._delay) {
+              scheduleDelayWake(this, Math.ceil(this._delay - elapsed));
+              return;
+            }
+          }
+          notify = crossed(previous, current, this._thresholds, this._trackVisibility);
         }
-        this._targets.set(target, current);
-        if (!crossed(previous, current, this._thresholds)) return;
+        this._targets.set(target, {
+          entry: current,
+          lastNotifiedTime: notify ? current.time : (previous?.lastNotifiedTime ?? current.time),
+        });
+        if (!notify) return;
         this._pending.push(entryFrom(current));
         if (this._delivery !== null) return;
         this._delivery = true;
@@ -678,7 +977,9 @@ export function installIntersectionObserver(
     if (win && win !== globalThis) {
       try {
         Object.defineProperty(win, name, descriptor);
-      } catch {}
+      } catch {
+        // The window may reject redefining a global property.
+      }
     }
     try {
       Object.defineProperty(globalThis, name, descriptor);
