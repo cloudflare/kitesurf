@@ -1288,20 +1288,12 @@ impl<'a, 'r> Sweep<'a, 'r> {
         placed
     }
 
-    /// Move the content of a block that aligns its content in the block axis.
+    /// Move the content of a block that aligns its content in the block axis. The caller has
+    /// checked that the block has no old height and aligns its content.
     #[inline(never)]
     fn shift_aligned_content(&mut self, index: usize) {
         let frame = &self.state.frames[index];
-        if frame.old_height.is_some() {
-            return;
-        }
         let style = &self.styles.get(frame.style).style;
-        if matches!(
-            style.align_content(),
-            AlignValue::Normal | AlignValue::LastBaseline
-        ) {
-            return;
-        }
         let cursor = frame.cursor.max(0.0);
         let content = frame
             .used
@@ -1360,29 +1352,31 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     fn close(&mut self) {
         let index = self.state.frames.len() - 1;
-        let node = self.state.frames[index].node;
+        let (node, context, style_id) = {
+            let frame = &self.state.frames[index];
+            (frame.node, frame.context as usize, frame.style)
+        };
         if flat::is_closed(self.doc, node) {
             self.close_closed(index, node);
         }
-        let frame = &self.state.frames[index];
-        let context = frame.context as usize;
-        let (floats_in, ends_with_floats) =
-            match self.state.floats.get(context).and_then(|f| f.as_ref()) {
-                Some(floats) => {
-                    let old = floats.has_old();
-                    (
-                        old || (!floats.is_empty() && floats.end() > frame.bfc_top),
-                        context == index && old,
-                    )
-                }
-                None => (false, false),
-            };
-        let has_loose_marker = frame.has(FRAME_MARKER);
-        let style = frame.style;
-        let has_end = self.styles.pseudo_of(style, node, PseudoElement::After);
+        let (floats_in, ends_with_floats, has_loose_marker) = {
+            let frame = &self.state.frames[index];
+            let (floats_in, ends_with_floats) =
+                match self.state.floats.get(context).and_then(|f| f.as_ref()) {
+                    Some(floats) => {
+                        let old = floats.has_old();
+                        (
+                            old || (!floats.is_empty() && floats.end() > frame.bfc_top),
+                            context == index && old,
+                        )
+                    }
+                    None => (false, false),
+                };
+            (floats_in, ends_with_floats, frame.has(FRAME_MARKER))
+        };
+        let has_end = self.styles.pseudo_of(style_id, node, PseudoElement::After);
         if matches!(has_end, Some(Role::Inline))
-            && self.state.frames[index].flags & FRAME_END_TAKEN == 0
-            && self.state.frames[index].has(FRAME_SOLID)
+            && self.state.frames[index].flags & (FRAME_END_TAKEN | FRAME_SOLID) == FRAME_SOLID
             && !self.end_lines(index)
         {
             self.cut(index, "endInline");
@@ -1393,7 +1387,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                     && self.generated_block(index, PseudoElement::After).is_none()
             }
             Some(Role::Inline) => !self.state.frames[index].has(FRAME_SOLID),
-            Some(Role::Block | Role::Island | Role::Float) => true,
+            Some(Role::Float) => true,
             _ => false,
         };
         let end_cut = if ends_with_floats {
@@ -1410,7 +1404,24 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 self.cut(index, caller);
             }
         }
-        self.shift_aligned_content(index);
+        let (aligned, contain, hides_baselines) = {
+            let style = &self.styles.get(style_id).style;
+            let aligned = self.state.frames[index].old_height.is_none()
+                && !matches!(
+                    style.align_content(),
+                    AlignValue::Normal | AlignValue::LastBaseline
+                );
+            (
+                aligned,
+                style
+                    .has_size_containment()
+                    .then(|| style.contain_intrinsic_block(style.writing_mode)),
+                style.hides_baselines(),
+            )
+        };
+        if aligned {
+            self.shift_aligned_content(index);
+        }
         let floats_end = self
             .state
             .floats
@@ -1418,11 +1429,6 @@ impl<'a, 'r> Sweep<'a, 'r> {
             .and_then(|floats| floats.as_ref())
             .filter(|floats| context == index && !floats.has_old())
             .map_or(0.0, |floats| floats.end());
-        let style = &self.styles.get(self.state.frames[index].style).style;
-        let contain = style
-            .has_size_containment()
-            .then(|| style.contain_intrinsic_block(style.writing_mode));
-        let hides_baselines = style.hides_baselines();
         let ending = self.state.frames[index].ending(self.doc, floats_end, contain);
         let cleared_through = self.settle_ending(index, ending);
         self.finish(index, ending, hides_baselines, floats_in, cleared_through);
@@ -1462,10 +1468,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 self.settle_with(index, None, Some(before_end));
                 return true;
             }
-        } else if index > 0 {
+        } else if index > 0 && !self.state.frames[index].has(FRAME_PLACED) {
             self.settle(index, None);
         }
-        if index == 0 {
+        if index == 0 && !self.state.frames[0].has(FRAME_PLACED) {
             self.settle(0, None);
         }
         false
@@ -1498,23 +1504,32 @@ impl<'a, 'r> Sweep<'a, 'r> {
         self.exit_leaf_scope();
         let mut y = None;
         if let Some(parent) = index.checked_sub(1) {
-            let placed = if let Some((all, before_end)) = ending.through {
-                let placed = if cleared_through {
-                    let parent = &mut self.state.frames[parent];
-                    parent.pending = all;
-                    parent.cursor = placed_top - before_end.sum();
-                    parent.flags |= FRAME_CLEARED_END;
+            let mut advance = false;
+            let placed = match ending.through {
+                Some((all, before_end)) => {
+                    let placed = if cleared_through {
+                        let parent = &mut self.state.frames[parent];
+                        parent.pending = all;
+                        parent.cursor = placed_top - before_end.sum();
+                        parent.flags |= FRAME_CLEARED_END;
+                        placed_top
+                    } else {
+                        self.collapse(parent, ending)
+                    };
+                    y = Some((self.state.frames[parent].used.edge_top + placed) + shift);
+                    placed
+                }
+                None => {
+                    advance = true;
                     placed_top
-                } else {
-                    self.collapse(parent, ending)
-                };
-                y = Some((self.state.frames[parent].used.edge_top + placed) + shift);
-                placed
-            } else {
-                self.advance(parent, placed_top, ending);
-                placed_top
+                }
             };
             let parent = &mut self.state.frames[parent];
+            if advance {
+                parent.cursor = placed_top + ending.height.max(0.0);
+                parent.pending = Strut::of(ending.margin_bottom);
+                parent.flags |= FRAME_SOLID;
+            }
             let top = (parent.used.edge_top + placed) + shift;
             if !hides_baselines {
                 parent.note_baselines(top + first_baseline, top + last_baseline);

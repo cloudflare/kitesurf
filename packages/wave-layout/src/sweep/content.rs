@@ -338,14 +338,11 @@ impl Sweep<'_, '_> {
     }
 
     /// Whether an inline-level box can be laid out as an atomic item of the lines.
-    fn atomic_candidate(&mut self, node: NodeId, style: Option<u32>) -> bool {
+    fn atomic_candidate(&self, node: NodeId, style: Option<u32>) -> bool {
         let Some(style_id) = style else {
             return false;
         };
         let entry = self.styles.get(style_id);
-        if entry.flags & STYLE_FIRST != 0 {
-            return false;
-        }
         let own = &entry.style;
         let display = own.display;
         if !matches!(
@@ -362,11 +359,14 @@ impl Sweep<'_, '_> {
             return false;
         };
         let special = is_special(el);
-        let replaced_tag = crate::box_builder::is_replaced_tag(el);
-        // A plain inline element is never atomic: only a replaced tag can be, at inline display.
-        if display == DisplayMode::Inline && !special && !replaced_tag {
+        // A plain inline element is never atomic: only a special or replaced tag can be.
+        if display == DisplayMode::Inline && !special {
             return false;
         }
+        if entry.flags & STYLE_FIRST != 0 {
+            return false;
+        }
+        let replaced_tag = crate::box_builder::is_replaced_tag(el);
         let replaced = replaced_tag && replaced::is_replaced(self.doc, node, own);
         let button = el.ns.is_html() && &*el.local_name == "button";
         if special && !replaced && !button {
@@ -575,6 +575,7 @@ impl Sweep<'_, '_> {
             context,
             bfc_inline,
             flat,
+            bfc_top,
             edge_top,
             edge_left,
             edges_x,
@@ -586,7 +587,8 @@ impl Sweep<'_, '_> {
             let (container, style, width) = (frame.node, frame.style, frame.used.width);
             let (context, bfc_inline) = (frame.context as usize, frame.bfc_inline);
             let flat = frame.flags & FRAME_FLAT != 0;
-            let (edge_top, edge_left, edges_x) = (
+            let (bfc_top, edge_top, edge_left, edges_x) = (
+                frame.bfc_top,
                 frame.used.edge_top,
                 frame.used.edge_left,
                 frame.used.edges_x,
@@ -597,7 +599,7 @@ impl Sweep<'_, '_> {
             } else {
                 frame.used.pct_height
             };
-            let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
+            let provisional = bfc_top + frame.cursor + frame.pending.sum();
             (
                 container,
                 style,
@@ -605,6 +607,7 @@ impl Sweep<'_, '_> {
                 context,
                 bfc_inline,
                 flat,
+                bfc_top,
                 edge_top,
                 edge_left,
                 edges_x,
@@ -698,7 +701,7 @@ impl Sweep<'_, '_> {
                 .get_or_insert_with(|| self.finder.text_style(&entry.style));
             (text, entry.role)
         };
-        let block_origin = self.state.frames[index].bfc_top + placed_early.unwrap_or(0.0);
+        let block_origin = bfc_top + placed_early.unwrap_or(0.0);
         let needs = floats_end.is_some_and(|end| block_origin < end);
         let complex = !run.pieces.is_empty()
             || !run.positioned.is_empty()
@@ -1214,19 +1217,32 @@ impl Sweep<'_, '_> {
 
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
-        let display = style.map(|id| self.styles.get(id).style.display);
-        let is_atomic = self.atomic_candidate(root, style);
-        if display != Some(DisplayMode::Inline) || is_atomic {
-            self.inline_atomic_candidate(root, style, is_atomic, run);
+        let Some(style_id) = style else {
+            self.inline_atomic_candidate(root, None, false, run);
+            run.joins = true;
+            return;
+        };
+        let (display, flat) = {
+            let entry = self.styles.get(style_id);
+            (entry.style.display, entry.flat)
+        };
+        // A missing or special element is never a plain inline box.
+        let special = self.doc.element(root).is_none_or(is_special);
+        let is_atomic = if display == DisplayMode::Inline {
+            special && self.atomic_candidate(root, Some(style_id))
+        } else {
+            self.atomic_candidate(root, Some(style_id))
+        };
+        if display != DisplayMode::Inline || is_atomic {
+            self.inline_atomic_candidate(root, Some(style_id), is_atomic, run);
             run.joins = true;
             return;
         }
-        let obstacle = self.inline_obstacle(root, style, run);
+        let obstacle = self.note_inline(root, style_id, display, flat, special, run);
         run.obstacle = run.obstacle.or(obstacle);
-        let white_space = style.map(|style| self.styles.get(style).style.white_space);
-        let root_flat = style.is_some_and(|id| self.styles.get(id).flat);
-        run.flat |= root_flat;
-        let mut next = self.first_child(root, root_flat);
+        let white_space = self.styles.get(style_id).style.white_space;
+        run.flat |= flat;
+        let mut next = self.first_child(root, flat);
         while let Some(node) = next {
             let mut goes_inside = false;
             let mut child_flat = false;
@@ -1242,15 +1258,29 @@ impl Sweep<'_, '_> {
                 };
                 run.flat |= child_flat;
                 if role == Role::Inline {
-                    let is_atomic = self.atomic_candidate(node, style);
-                    goes_inside = child_display == DisplayMode::Inline && !is_atomic;
-                    if goes_inside {
-                        let obstacle = self.inline_obstacle(node, style, run);
-                        run.obstacle = run.obstacle.or(obstacle);
-                    } else {
-                        self.inline_atomic_candidate(node, style, is_atomic, run);
+                    if let Some(child_style) = style {
+                        let special = is_special(el);
+                        let is_atomic = if child_display == DisplayMode::Inline && !special {
+                            false
+                        } else {
+                            self.atomic_candidate(node, Some(child_style))
+                        };
+                        goes_inside = child_display == DisplayMode::Inline && !is_atomic;
+                        if goes_inside {
+                            let obstacle = self.note_inline(
+                                node,
+                                child_style,
+                                child_display,
+                                child_flat,
+                                special,
+                                run,
+                            );
+                            run.obstacle = run.obstacle.or(obstacle);
+                        } else {
+                            self.inline_atomic_candidate(node, Some(child_style), is_atomic, run);
+                        }
+                        run.joins |= !goes_inside;
                     }
-                    run.joins |= !goes_inside;
                 } else {
                     match Self::scan_inline_role(node, role, run) {
                         InlineRole::Descend => goes_inside = true,
@@ -1259,7 +1289,7 @@ impl Sweep<'_, '_> {
                     }
                 }
             } else if let Some(text) = self.doc.text(node).filter(|_| !run.joins) {
-                run.joins = !is_blank(text, white_space.unwrap_or_default());
+                run.joins = !is_blank(text, white_space);
             }
             let inside = goes_inside
                 .then(|| self.first_child(node, child_flat))
@@ -1298,24 +1328,25 @@ impl Sweep<'_, '_> {
     }
 
     /// Why the old engine has to lay out lines with this inline element. Without a reason, its
-    /// style is noted for the lines.
-    fn inline_obstacle(
+    /// style is noted for the lines. The caller has checked the display of `style`.
+    fn note_inline(
         &mut self,
         node: NodeId,
-        style: Option<u32>,
+        style: u32,
+        display: DisplayMode,
+        flat: bool,
+        special: bool,
         run: &mut Run,
     ) -> Option<Reason> {
-        let el = self.doc.element(node);
-        let Some(style) = style else {
-            return Some(Reason::Atomic(inline_key(el, Some(DisplayMode::Inline))));
-        };
-        let entry = self.styles.get(style);
-        let (display, flat, address) = (entry.style.display, entry.flat, entry.address);
-        if display != DisplayMode::Inline || flat || !el.is_some_and(|el| !is_special(el)) {
-            return Some(Reason::Atomic(inline_key(el, Some(display))));
+        if flat || special {
+            return Some(Reason::Atomic(inline_key(
+                self.doc.element(node),
+                Some(display),
+            )));
         }
+        let entry = self.styles.get(style);
         if entry.pseudos & (HAS_BEFORE | HAS_AFTER) == 0 {
-            self.finder.note_style(address, &entry.style);
+            self.finder.note_style(entry.address, &entry.style);
             return None;
         }
         if let Some(reason) = self.inline_pseudo_obstacle(node, style, run) {

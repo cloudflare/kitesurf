@@ -17,7 +17,7 @@ use wave_text::TextContext;
 
 use super::dirty::Marks;
 use super::flow::Frame;
-use super::island::{node_boxes, preorder, Islands, NodeBoxes, OldLayout};
+use super::island::{node_boxes, preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -99,6 +99,8 @@ pub struct SweepProbe {
     work: Option<String>,
     /// Node to box of the layout that the last sweep read.
     box_ids: NodeBoxes,
+    /// The box tree `box_ids` was filled from, kept while the tree is untouched.
+    box_identity: Option<BoxIdentity>,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -208,6 +210,7 @@ impl SweepProbe {
             styles_cache,
             width: doc.viewport().width.to_bits(),
             box_ids,
+            box_identity: Some(BoxIdentity::of(&engine.boxes, doc, generation)),
             ..Self::default()
         }
     }
@@ -332,7 +335,21 @@ impl SweepProbe {
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
-        self.box_ids.refill(&engine.boxes);
+        let font_generation = text.fonts.generation();
+        let identity = BoxIdentity::of(&engine.boxes, doc, font_generation);
+        // A sweep of the same clean page at another width reads the same box tree.
+        let keep_box_ids = self.box_identity == Some(identity)
+            && matches!(since, Since::Unchanged)
+            && doc.replaced_texts().next().is_none()
+            && !crate::box_builder::form_control_metadata_changed(
+                &engine.boxes,
+                doc,
+                Some(&text.fonts),
+            );
+        if !keep_box_ids {
+            self.box_ids.refill(&engine.boxes);
+        }
+        self.box_identity = Some(identity);
         let old = OldLayout {
             boxes: &engine.boxes,
             box_ids: &self.box_ids,

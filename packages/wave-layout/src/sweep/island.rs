@@ -6,7 +6,7 @@
 //! stored constraint space; the probe's old layout is only compared with, after the sweep.
 
 use smallvec::SmallVec;
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 
 use super::flow::Strut;
 use crate::box_tree::BoxTree;
@@ -129,6 +129,29 @@ impl Iterator for Preorder<'_> {
             self.stack.push(child);
         }
         Some(id)
+    }
+}
+
+/// What the box tree looked like when a `NodeBoxes` map was filled. A new tree, another style
+/// epoch, other fonts or quirks, or a changed control metadata makes the map stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BoxIdentity {
+    style_epoch: u32,
+    font_generation: u32,
+    quirky: bool,
+    len: usize,
+    root: Option<BoxId>,
+}
+
+impl BoxIdentity {
+    pub(super) fn of(boxes: &BoxTree, doc: &Document, font_generation: u32) -> Self {
+        Self {
+            style_epoch: doc.style_epoch(),
+            font_generation,
+            quirky: doc.is_quirks_mode(),
+            len: boxes.len(),
+            root: boxes.root(),
+        }
     }
 }
 

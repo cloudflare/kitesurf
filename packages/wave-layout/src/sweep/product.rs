@@ -11,7 +11,7 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
-use super::island::{preorder, Islands, NodeBoxes, OldLayout};
+use super::island::{preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
 use super::record::{
@@ -71,6 +71,8 @@ pub(crate) struct RecordLayout {
     pub(super) generation: u32,
     /// Node to first box of the last layout, refilled in place on the next one.
     box_ids: NodeBoxes,
+    /// The box tree `box_ids` was filled from, kept while the tree is untouched.
+    box_identity: Option<BoxIdentity>,
     /// The style table of the last layout, kept while the document style epoch stays the same.
     styles: Option<StylesCache>,
     /// Whether the document was in print media at the last layout.
@@ -110,6 +112,19 @@ impl LayoutEngine {
             Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
             _ => Styles::new(doc),
         };
+        let identity = BoxIdentity::of(&self.boxes, doc, generation);
+        // A clean document with the same style epoch, fonts and quirks keeps its box tree, and
+        // only a replaced text or changed control metadata can touch the node to box map.
+        let keep_box_ids = old.as_ref().is_some_and(|layout| {
+            layout.box_identity == Some(identity)
+                && is_clean(doc)
+                && doc.replaced_texts().next().is_none()
+                && !crate::box_builder::form_control_metadata_changed(
+                    &self.boxes,
+                    doc,
+                    Some(&text.fonts),
+                )
+        });
         let mut layout = match old {
             Some(layout) if can_keep => *layout,
             Some(mut layout) => RecordLayout {
@@ -120,6 +135,7 @@ impl LayoutEngine {
                 inputs,
                 generation,
                 box_ids: std::mem::take(&mut layout.box_ids),
+                box_identity: layout.box_identity,
                 styles: None,
                 print_media: doc.is_print_media(),
                 scratch: FragScratch::default(),
@@ -132,6 +148,7 @@ impl LayoutEngine {
                 inputs,
                 generation,
                 box_ids: NodeBoxes::default(),
+                box_identity: None,
                 styles: None,
                 print_media: doc.is_print_media(),
                 scratch: FragScratch::default(),
@@ -147,7 +164,10 @@ impl LayoutEngine {
             layout.print_media,
         );
         layout.width_store.reset_stats();
-        layout.box_ids.refill(&self.boxes);
+        if !keep_box_ids {
+            layout.box_ids.refill(&self.boxes);
+        }
+        layout.box_identity = Some(identity);
         let box_ids = &layout.box_ids;
         let old = OldLayout {
             boxes: &self.boxes,
