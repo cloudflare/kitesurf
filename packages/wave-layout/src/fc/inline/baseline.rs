@@ -158,12 +158,19 @@ impl Alignment {
         }
     }
 
+    #[inline(never)]
     pub fn add(&mut self, base: BaselineShift, over: f32, under: f32) {
         let extents = (over - base.shift, under + base.shift);
-        let Some(index) = base.index() else {
+        if base.group == 0 {
             grow(&mut self.line, extents);
             return;
-        };
+        }
+        self.add_group(base.group, extents);
+    }
+
+    #[inline(never)]
+    fn add_group(&mut self, group: u32, extents: (f32, f32)) {
+        let index = group as usize - 1;
         self.mark_used(index);
         grow(&mut self.placed[index].extents, extents);
     }
@@ -291,8 +298,19 @@ fn fit(extents: Option<(f32, f32)>, (top, bottom): (f32, f32)) -> (f32, f32) {
 }
 
 fn grow(extents: &mut Option<(f32, f32)>, (over, under): (f32, f32)) {
-    let grown = extents.map_or((over, under), |(a, d)| (a.max(over), d.max(under)));
-    *extents = Some(grown);
+    let Some((a, d)) = *extents else {
+        *extents = Some((over, under));
+        return;
+    };
+    if fits(over, a) && fits(under, d) {
+        return;
+    }
+    *extents = Some((a.max(over), d.max(under)));
+}
+
+/// Whether a maximum with `new` leaves `old` bit for bit as it is.
+fn fits(new: f32, old: f32) -> bool {
+    new < old || new.to_bits() == old.to_bits()
 }
 
 impl BaselineShift {

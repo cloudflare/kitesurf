@@ -176,45 +176,75 @@ impl Records {
     }
 
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {
-        let at = self
-            .leaf_spaces
-            .partition_point(|(record, _, _)| *record < mark.block);
-        self.leaf_spaces.truncate(at);
+        if self.blocks.len() == mark.block
+            && self.paragraphs.len() == mark.paragraph
+            && self.paragraph_overflows.len() == mark.paragraph_overflows
+            && self.atomics.len() == mark.atomics
+            && self.atomic_ranges.len() == mark.atomic_ranges
+            && self.exclusions.len() == mark.exclusions
+            && self.exclusion_ranges.len() == mark.exclusion_ranges
+            && self.positioned.len() == mark.positioned
+        {
+            return;
+        }
+        while let Some(entry) = self.leaf_spaces.last() {
+            if entry.0 < mark.block {
+                break;
+            }
+            self.leaf_spaces.pop();
+        }
         self.discard_ranges(mark.block);
-        self.tally_drop(mark.block);
-        self.blocks.truncate(mark.block);
-        self.paragraphs.truncate(mark.paragraph);
+        if self.tally.is_some() {
+            self.rollback_tally(mark.block);
+        }
+        if self.blocks.len() != mark.block {
+            self.blocks.truncate(mark.block);
+        }
+        if self.paragraphs.len() != mark.paragraph {
+            self.paragraphs.truncate(mark.paragraph);
+        }
         self.paragraph_overflows.truncate(mark.paragraph_overflows);
         self.atomics.truncate(mark.atomics);
         self.atomic_ranges.truncate(mark.atomic_ranges);
         self.exclusions.truncate(mark.exclusions);
         self.exclusion_ranges.truncate(mark.exclusion_ranges);
-        let positioned = self.positioned.len();
-        if positioned != mark.positioned {
-            for index in mark.positioned..positioned {
-                let Some(block) = self.positioned.get(index).map(|position| position.block) else {
-                    continue;
-                };
-                let Some(mut head) = self.positioned_waiting.get(&block).copied() else {
-                    continue;
-                };
-                while head != NO_RECORD && (head as usize) >= mark.positioned {
-                    head = self
-                        .positioned
-                        .get(head as usize)
-                        .map_or(NO_RECORD, |position| position.next);
-                }
-                if head == NO_RECORD {
-                    self.positioned_waiting.remove(&block);
-                } else {
-                    self.positioned_waiting.insert(block, head);
-                }
-            }
-            self.positioned.truncate(mark.positioned);
+        if self.positioned.len() != mark.positioned {
+            self.rollback_positioned(mark);
         }
         self.margins.truncate_from(mark.block);
         self.captions.truncate_from(mark.block);
         self.borders.truncate_from(mark.block);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollback_tally(&mut self, start: u32) {
+        self.tally_drop(start);
+    }
+
+    #[inline(never)]
+    fn rollback_positioned(&mut self, mark: Mark) {
+        let positioned = self.positioned.len();
+        for index in mark.positioned..positioned {
+            let Some(block) = self.positioned.get(index).map(|position| position.block) else {
+                continue;
+            };
+            let Some(mut head) = self.positioned_waiting.get(&block).copied() else {
+                continue;
+            };
+            while head != NO_RECORD && (head as usize) >= mark.positioned {
+                head = self
+                    .positioned
+                    .get(head as usize)
+                    .map_or(NO_RECORD, |position| position.next);
+            }
+            if head == NO_RECORD {
+                self.positioned_waiting.remove(&block);
+            } else {
+                self.positioned_waiting.insert(block, head);
+            }
+        }
+        self.positioned.truncate(mark.positioned);
     }
 }
 
