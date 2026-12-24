@@ -41,7 +41,7 @@ pub(crate) const MIN_LAZY_EVAL_SOURCE: usize = 4096;
 
 /// Lazy compilation settings for an eval source that may defer its functions.
 pub(crate) struct EvalLazy<'a> {
-    pub(crate) store: &'a mut Box<LazyStore>,
+    pub(crate) store: &'a mut LazyStore,
     pub(crate) script: u32,
     pub(crate) policy: LazyPolicy,
     pub(crate) proposals: bool,
@@ -426,7 +426,7 @@ pub(crate) fn shift_error(mut error: JsError, delta: i64) -> JsError {
 /// Takes the VM's store, runs `run`, and restores the store on every path.
 pub(crate) fn with_vm_store<R>(
     vm: &mut crate::vm::Vm,
-    run: impl FnOnce(&mut crate::vm::Vm, &mut Box<LazyStore>) -> R,
+    run: impl FnOnce(&mut crate::vm::Vm, &mut LazyStore) -> R,
 ) -> R {
     let mut store = std::mem::take(&mut vm.lazy_store);
     let result = run(vm, &mut store);
@@ -509,7 +509,7 @@ pub(crate) fn compile_function_program(
 /// Compiles one deferred function's source slice and returns the new root chunk id.
 #[optimize(size)]
 pub(crate) fn compile_lazy_entry(
-    store: &mut Box<LazyStore>,
+    store: &mut LazyStore,
     entry: &LazyEntry,
     source_all: &str,
     heap: &mut Heap,

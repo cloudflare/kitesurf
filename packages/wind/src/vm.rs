@@ -71,6 +71,7 @@ pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
 mod reflect_api;
+pub(crate) mod slot;
 mod stack_guard;
 mod string_key;
 mod super_construct;
@@ -284,7 +285,7 @@ pub struct Vm {
     pub chunks: ChunkArena,
     /// The embedder's store for evicted chunks. Without one, swapped code stays unavailable.
     code_store: Option<Arc<SharedCodeStore>>,
-    pub(crate) lazy_store: Box<crate::compiler::lazy_store::LazyStore>,
+    pub(crate) lazy_store: crate::compiler::lazy_store::LazyStore,
     pub(crate) lazy_policy: crate::compiler::lazy_store::LazyPolicy,
     pub(crate) lazy_enabled: bool,
     pub(crate) lazy_compiled: u64,
@@ -375,7 +376,7 @@ impl Vm {
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
             code_store: None,
-            lazy_store: Box::default(),
+            lazy_store: crate::compiler::lazy_store::LazyStore::default(),
             lazy_policy: crate::compiler::lazy_store::LazyPolicy::default(),
             lazy_enabled: false,
             lazy_compiled: 0,
@@ -828,7 +829,7 @@ impl Vm {
     fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         self.safe_point(host);
         loop {
-            let RunStep::Return(value) = self.run_u32(host) else {
+            let RunStep::Return(value) = self.run_bytecode(host) else {
                 continue;
             };
             if self.pending_error.is_some() || self.pending_throw.is_some() {

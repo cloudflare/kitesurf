@@ -294,10 +294,12 @@ impl Vm {
         if !self.frames.is_empty() || primed.swap(true, Ordering::Relaxed) {
             return false;
         }
-        let mut host = BootstrapHost;
-        for _ in 0..PRIME_INTERPRETER_CALLS {
-            core::hint::black_box(self.run_u32(&mut host));
-        }
+        crate::vm::slot::with_slot(self, |vm| {
+            let mut host = BootstrapHost;
+            for _ in 0..PRIME_INTERPRETER_CALLS {
+                core::hint::black_box(vm.run_bytecode(&mut host));
+            }
+        });
         true
     }
 }

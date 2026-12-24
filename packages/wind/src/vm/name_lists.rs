@@ -147,14 +147,9 @@ struct Tables {
     hint: ForInHint,
 }
 
-/// This does not keep a list alive. A collection that frees one, young or full, also starts a new
-/// prototype epoch. So whatever is found here is still there, with all of its names.
-#[derive(Clone)]
-pub(crate) struct NameLists(Box<Tables>);
-
-impl NameLists {
-    pub(crate) fn new() -> Self {
-        Self(Box::new(Tables {
+impl Tables {
+    fn empty() -> Self {
+        Self {
             for_in: [Entry::EMPTY; LISTS],
             own_keys: [OwnKeyEntry::EMPTY; LISTS],
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
@@ -162,7 +157,33 @@ impl NameLists {
             split_cache: [SplitEntry::EMPTY; LISTS],
             plain_desc_proto: None,
             hint: ForInHint::EMPTY,
-        }))
+        }
+    }
+}
+
+/// This does not keep a list alive. A collection that frees one, young or full, also starts a new
+/// prototype epoch. So whatever is found here is still there, with all of its names.
+#[derive(Clone)]
+pub(crate) struct NameLists(Option<Box<Tables>>);
+
+impl NameLists {
+    pub(crate) fn new() -> Self {
+        Self(Some(Box::new(Tables::empty())))
+    }
+
+    /// Builds a zero-allocation placeholder name-list cache for the static VM swap slot.
+    /// Leaves the table box unallocated until a real VM writes a cached entry.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self(None)
+    }
+
+    fn tables(&self) -> Option<&Tables> {
+        self.0.as_deref()
+    }
+
+    fn tables_mut(&mut self) -> &mut Tables {
+        self.0.get_or_insert_with(|| Box::new(Tables::empty()))
     }
 
     fn slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
@@ -187,7 +208,7 @@ impl NameLists {
         proto: Option<ObjectId>,
         epoch: u32,
     ) -> Option<ObjectId> {
-        let entry = self.0.for_in[Self::slot(shape, proto)];
+        let entry = self.tables()?.for_in[Self::slot(shape, proto)];
         let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
         entry.list.filter(|_| same)
     }
@@ -199,7 +220,7 @@ impl NameLists {
         epoch: u32,
         list: ObjectId,
     ) {
-        self.0.for_in[Self::slot(shape, proto)] = Entry {
+        self.tables_mut().for_in[Self::slot(shape, proto)] = Entry {
             shape,
             proto,
             epoch,
@@ -211,7 +232,7 @@ impl NameLists {
     /// Stamped with `gc_count` so a freed and reused `StringId` can never false-match.
     #[inline(always)]
     pub(crate) fn set_hint(&mut self, shape: ShapeId, key: StringId, offset: u16, gc_count: u32) {
-        self.0.hint = ForInHint {
+        self.tables_mut().hint = ForInHint {
             shape,
             key,
             gc_count,
@@ -223,7 +244,7 @@ impl NameLists {
     /// `for-in` step, letting `o[k]` skip `key_atom` and `proto_cache::place`.
     #[inline(always)]
     pub(crate) fn hint_slot(&self, shape: ShapeId, key: StringId, gc_count: u32) -> Option<u16> {
-        let hint = self.0.hint;
+        let hint = self.tables()?.hint;
         let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
         matched.then_some(hint.offset)
     }
@@ -231,7 +252,8 @@ impl NameLists {
 
 #[inline]
 pub(crate) fn find_own_keys(vm: &Vm, shape: ShapeId) -> Option<(ObjectId, ElementsId)> {
-    let entry = vm.name_lists.0.own_keys[NameLists::shape_slot(shape)];
+    let tables = vm.name_lists.tables()?;
+    let entry = tables.own_keys[NameLists::shape_slot(shape)];
     let epoch = vm.heap.shapes.global_proto_epoch();
     entry
         .cached
@@ -244,7 +266,7 @@ pub(crate) fn insert_own_keys(vm: &mut Vm, shape: ShapeId, list: ObjectId, eleme
     }
     let epoch = vm.heap.shapes.global_proto_epoch();
     let slot = NameLists::shape_slot(shape);
-    vm.name_lists.0.own_keys[slot] = OwnKeyEntry {
+    vm.name_lists.tables_mut().own_keys[slot] = OwnKeyEntry {
         shape,
         cached: Some((list, elements)),
         epoch,
@@ -259,7 +281,7 @@ pub(crate) fn find_split(
     sep: StringId,
     lim: u32,
 ) -> Option<(ObjectId, ElementsId)> {
-    let entry = vm.name_lists.0.split_cache[NameLists::split_slot(input, sep, lim)];
+    let entry = vm.name_lists.tables()?.split_cache[NameLists::split_slot(input, sep, lim)];
     let same = entry.input == input
         && entry.sep == sep
         && entry.lim == lim
@@ -272,7 +294,7 @@ pub(crate) fn find_split(
 pub(crate) fn mark_split_seen(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> bool {
     let slot = NameLists::split_slot(input, sep, lim);
     let gc_count = vm.heap.gc_count();
-    let entry = &mut vm.name_lists.0.split_cache[slot];
+    let entry = &mut vm.name_lists.tables_mut().split_cache[slot];
     if entry.input == input && entry.sep == sep && entry.lim == lim && entry.gc_count == gc_count {
         return true;
     }
@@ -303,7 +325,7 @@ pub(crate) fn insert_split(
     elements: ElementsId,
 ) {
     let slot = NameLists::split_slot(input, sep, lim);
-    vm.name_lists.0.split_cache[slot] = SplitEntry {
+    vm.name_lists.tables_mut().split_cache[slot] = SplitEntry {
         input,
         sep,
         lim,
@@ -319,8 +341,9 @@ pub(crate) fn own_shape_keys(vm: &mut Vm, shape: ShapeId) -> Option<Arc<[ShapeKe
         return None;
     }
     let slot = NameLists::shape_slot(shape);
-    let entry = &vm.name_lists.0.shape_keys[slot];
-    if entry.shape == shape {
+    if let Some(entry) = vm.name_lists.tables().map(|t| &t.shape_keys[slot])
+        && entry.shape == shape
+    {
         return match &entry.keys {
             ShapeKeys::Plain(keys) => Some(Arc::clone(keys)),
             ShapeKeys::Unsuitable | ShapeKeys::Empty => None,
@@ -329,7 +352,7 @@ pub(crate) fn own_shape_keys(vm: &mut Vm, shape: ShapeId) -> Option<Arc<[ShapeKe
     let built = build_shape_keys(vm, shape);
     let result = built.as_ref().map(Arc::clone);
     let keys = built.map_or(ShapeKeys::Unsuitable, ShapeKeys::Plain);
-    vm.name_lists.0.shape_keys[slot] = ShapeKeyEntry { shape, keys };
+    vm.name_lists.tables_mut().shape_keys[slot] = ShapeKeyEntry { shape, keys };
     result
 }
 
@@ -379,7 +402,7 @@ pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &
         return true;
     };
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    if vm.name_lists.0.plain_desc_proto == Some((proto, epoch)) {
+    if vm.name_lists.tables().and_then(|t| t.plain_desc_proto) == Some((proto, epoch)) {
         return true;
     }
     if !check_no_desc_fields(vm, proto, fields) {
@@ -387,7 +410,7 @@ pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &
     }
     watch(vm, proto, None);
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    vm.name_lists.0.plain_desc_proto = Some((proto, epoch));
+    vm.name_lists.tables_mut().plain_desc_proto = Some((proto, epoch));
     true
 }
 
@@ -424,8 +447,12 @@ pub(crate) fn plain_assign_count(
     }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     let slot = NameLists::slot(shape, dest_proto);
-    let entry = vm.name_lists.0.assign_shapes[slot];
-    if entry.shape == shape && entry.proto == dest_proto && entry.epoch == epoch {
+    let entry = vm.name_lists.tables().map(|t| t.assign_shapes[slot]);
+    if let Some(entry) = entry
+        && entry.shape == shape
+        && entry.proto == dest_proto
+        && entry.epoch == epoch
+    {
         return Some(entry.count);
     }
     let count = check_plain_assign(vm, shape, dest_proto)?;
@@ -433,7 +460,7 @@ pub(crate) fn plain_assign_count(
         watch(vm, proto, None);
     }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    vm.name_lists.0.assign_shapes[slot] = AssignEntry {
+    vm.name_lists.tables_mut().assign_shapes[slot] = AssignEntry {
         shape,
         proto: dest_proto,
         epoch,
@@ -483,7 +510,10 @@ fn adds_freely(vm: &Vm, start: Option<ObjectId>, atom: Atom) -> bool {
 /// Used by unit tests to verify survival across young collections and bounded eviction.
 #[cfg(test)]
 pub(crate) fn has_cached_shape_keys(vm: &Vm, shape: ShapeId) -> bool {
+    let Some(tables) = vm.name_lists.tables() else {
+        return false;
+    };
     let slot = NameLists::shape_slot(shape);
-    let entry = &vm.name_lists.0.shape_keys[slot];
+    let entry = &tables.shape_keys[slot];
     entry.shape == shape && matches!(entry.keys, ShapeKeys::Plain(_))
 }

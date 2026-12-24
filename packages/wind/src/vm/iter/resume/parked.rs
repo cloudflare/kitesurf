@@ -108,11 +108,9 @@ impl SavedPin {
         );
         #[cfg(not(target_pointer_width = "32"))]
         let (body, regs, upvals, upvals_len) = (self.body, self.regs, self.upvals, self.upvals_len);
+        crate::vm::slot::set_active_frame(body, upvals, upvals_len);
         Pin {
-            body: core::ptr::with_exposed_provenance(body),
             regs: core::ptr::with_exposed_provenance_mut(regs),
-            upvals: core::ptr::with_exposed_provenance(upvals),
-            upvals_len,
         }
     }
 }
@@ -317,9 +315,9 @@ pub(super) fn park_on_stack(
     Some(ExtOutcome::Caught)
 }
 
-/// Resumes a parked `for-of` generator without touching the arena or calling `resume_plain`.
-/// Returns `None` on any miss so `step_object_iter` handles spilling and fallback.
-#[inline(never)]
+/// Resumes a parked `for-of` generator in `run_u32` without touching the arena or calling
+/// `resume_plain`; kept inlined to fold `parked_gen`/`frames`/`regs` to static addresses.
+#[inline(always)]
 pub(crate) fn resume_parked_fast(vm: &mut Vm, ipc: *const u32) -> Option<NonNull<u32>> {
     let state_and_reg = vm.parked_gen.state_and_reg;
     if state_and_reg as u16 != PARKED_READY {
@@ -358,9 +356,9 @@ pub(crate) fn resume_parked_fast(vm: &mut Vm, ipc: *const u32) -> Option<NonNull
     NonNull::new(core::ptr::with_exposed_provenance_mut(vm.parked_gen.gen_pc))
 }
 
-/// Parks a yielding `for-of` generator without touching the arena and returns the caller's resume.
-/// Returns `None` on any miss so `cold_ops::exec_ext` handles the general case.
-#[inline(never)]
+/// Parks a yielding `for-of` generator in `run_u32` and returns the caller's resume, kept inlined
+/// so a step pays no call and folds `parked_gen`/`frames`/`regs` to static addresses.
+#[inline(always)]
 pub(crate) fn yield_parked_fast(
     vm: &mut Vm,
     word: u32,

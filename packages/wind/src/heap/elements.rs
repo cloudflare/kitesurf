@@ -391,6 +391,17 @@ impl ElementsArena {
         Self::default()
     }
 
+    /// Builds a zero-allocation placeholder arena for the static VM swap slot.
+    /// Avoids allocating sentinel slot zero before swapping the active VM in.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            slots: Arena::empty_placeholder(),
+            #[cfg(any(test, debug_assertions))]
+            shared: rustc_hash::FxHashSet::default(),
+        }
+    }
+
     #[cfg(any(test, debug_assertions))]
     #[inline(always)]
     fn assert_mutable(&self, id: ElementsId) {
