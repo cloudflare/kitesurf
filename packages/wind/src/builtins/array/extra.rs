@@ -748,7 +748,6 @@ fn dense_concat_kind(vm: &Vm, item: Value, len: u64) -> Option<&ElementsKind> {
     }
 }
 
-#[optimize(size)]
 fn array_concat(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

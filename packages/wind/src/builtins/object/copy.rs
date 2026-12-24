@@ -56,7 +56,6 @@ fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
 
 /// Lists the enumerable string keys (`mode` 0), their values (1) or pairs of both (2), as
 /// `Object.keys`, `Object.values` and `Object.entries` do.
-#[optimize(size)]
 pub(super) fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Value> {
     let target = nn(arg(args, 0))?;
     with_roots(vm, |vm| {
@@ -189,7 +188,6 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
     Ok(Some(result))
 }
 
-#[optimize(size)]
 pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     let target = if target.is_object() {
@@ -229,7 +227,6 @@ pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
 
 /// Copies the properties of a plain object. After the first one that calls something, the
 /// source may have changed, so all others are looked up again.
-#[optimize(size)]
 fn assign_plain(vm: &mut Vm, host: Host<'_>, target: Value, source: Value) -> R<bool> {
     let (Some(id), Some(from)) = (target.as_object(), source.as_object()) else {
         return Ok(false);
@@ -266,7 +263,6 @@ fn assign_plain(vm: &mut Vm, host: Host<'_>, target: Value, source: Value) -> R<
 
 /// Copies all own slots and the shape of `source` onto an empty ordinary `dest`.
 /// Returns false when prototypes, flags or keys require property-by-property assignment.
-#[optimize(size)]
 fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
     if vm.global_object == Some(dest) || vm.global_object == Some(source) {
         return false;

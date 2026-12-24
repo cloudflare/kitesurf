@@ -99,3 +99,90 @@ fn unlink_view(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
         heap.external.unlink_view(slot, view);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{RootScope, collect};
+    use crate::heap::{
+        ElementsKind, FLAG_TRACE, Heap, ObjHeader, ObjectKind, SlabClass, StackTraceData,
+    };
+    use crate::host::NoopHostHooks;
+    use crate::shape::DictObject;
+    use crate::value::{ShapeId, Value};
+
+    #[test]
+    fn sweep_frees_plain_and_complex_arrays_and_bumps_proto_epochs() {
+        let mut heap = Heap::new();
+        let (plain_elems, dict_elems, dict_raw, traced_arr, traced_elems, trace_raw) = {
+            let mut scope = RootScope::new(&mut heap);
+            let plain_arr = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(plain_arr);
+            let plain_elems = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedI32(vec![1, 2, 3]));
+            let mut h = scope.heap().header(plain_arr);
+            h.elements = Some(plain_elems);
+            scope.heap_mut().set_header(plain_arr, &h);
+
+            let dict_arr = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(dict_arr);
+            let dict_elems = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedI32(vec![4]));
+            let dict_raw = scope.heap_mut().dicts.alloc_raw(DictObject::new());
+            let mut h = scope.heap().header(dict_arr);
+            h.elements = Some(dict_elems);
+            h.shape = ShapeId::DICT;
+            h.aux = dict_raw;
+            scope.heap_mut().set_header(dict_arr, &h);
+
+            let traced_arr = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(traced_arr);
+            let traced_elems = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedI32(vec![5]));
+            let trace_raw = scope
+                .heap_mut()
+                .stack_traces
+                .alloc_raw(StackTraceData::Override(Value::from_i32(7)));
+            scope
+                .heap_mut()
+                .stack_trace_objects
+                .insert(traced_arr, trace_raw);
+            let mut h = scope.heap().header(traced_arr);
+            h.elements = Some(traced_elems);
+            h.flags |= FLAG_TRACE;
+            scope.heap_mut().set_header(traced_arr, &h);
+
+            let empty_arr = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(empty_arr);
+            (
+                plain_elems,
+                dict_elems,
+                dict_raw,
+                traced_arr,
+                traced_elems,
+                trace_raw,
+            )
+        };
+        let epoch = heap.shapes.global_proto_epoch();
+        let stats = collect(&mut heap, &[], &mut NoopHostHooks);
+        assert_eq!(stats.objects_freed, 4);
+        assert!(heap.shapes.global_proto_epoch() > epoch);
+        assert!(heap.elements.get(plain_elems).is_none());
+        assert!(heap.elements.get(dict_elems).is_none());
+        assert!(heap.elements.get(traced_elems).is_none());
+        assert!(heap.dicts.get_raw(dict_raw).is_none());
+        assert!(heap.stack_traces.get_raw(trace_raw).is_none());
+        assert!(!heap.stack_trace_objects.contains_key(&traced_arr));
+        assert_eq!(heap.miscounted(), []);
+    }
+}

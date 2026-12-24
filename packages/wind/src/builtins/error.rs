@@ -133,7 +133,6 @@ type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
 /// Called without `new`, an error constructor ignores `this`, which old class code passes along.
 /// With `new` it is the constructor, or stands for the class that extends it.
-#[optimize(size)]
 fn make_error(
     vm: &mut Vm,
     host: Host<'_>,
@@ -187,7 +186,6 @@ fn make_error(
 
 
 
-#[optimize(size)]
 fn build(
     vm: &mut Vm,
     host: Host<'_>,
