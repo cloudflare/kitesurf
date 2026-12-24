@@ -79,6 +79,14 @@ struct FaceKey {
     ligatures: bool,
 }
 
+/// Whether one face's table scaled from a unit size matches every size, once checked.
+#[derive(Debug)]
+enum UnitLut {
+    Untried,
+    Usable(Box<AsciiAdvanceLut>),
+    Unusable,
+}
+
 /// Pair interaction verdicts and neutral neighbours, shared by every size of one face.
 #[derive(Debug)]
 struct FaceEntry {
@@ -91,11 +99,12 @@ struct FaceEntry {
     neutral_before: [u8; COUNT],
     /// Neutral neighbour after a character, 0 unknown, 0xff none found.
     neutral_after: [u8; COUNT],
-    /// Reusable buffers of the pair probe, so a probe allocates nothing.
+    /// Reusable buffer of the pair probe, so a probe allocates nothing.
     joined: ShapedBuffer,
-    apart: ShapedBuffer,
-    /// First verified size and its table, for scaling and single-glyph pair probes.
-    reference: Option<(f32, AsciiAdvanceLut)>,
+    /// Table of one unit of font size, scaled to each size when it matches.
+    unit: UnitLut,
+    /// Unit advances of the two glyphs of each interacting pair, for every size to scale.
+    unit_pairs: FxHashMap<u16, (f32, f32)>,
     /// Pair and size whose joined glyphs are in `joined`, so a kern build reuses them.
     joined_probe: Option<(u16, u32)>,
 }
@@ -109,8 +118,8 @@ impl FaceEntry {
             neutral_before: [0; COUNT],
             neutral_after: [0; COUNT],
             joined: ShapedBuffer::default(),
-            apart: ShapedBuffer::default(),
-            reference: None,
+            unit: UnitLut::Untried,
+            unit_pairs: FxHashMap::default(),
             joined_probe: None,
         }
     }
@@ -124,6 +133,7 @@ impl FaceEntry {
         params: &ShapeRunParams<'_>,
         first: u8,
         second: u8,
+        lut: &AsciiAdvanceLut,
     ) -> bool {
         let (word, mask) = pair_bit(first, second);
         if self.no_interact[word] & mask != 0 {
@@ -132,7 +142,7 @@ impl FaceEntry {
         if self.interacts[word] & mask != 0 {
             return true;
         }
-        let interacts = self.shape_interacts(shaper, params, first, second);
+        let interacts = self.shape_interacts(shaper, params, first, second, lut);
         if interacts {
             self.interacts[word] |= mask;
         } else {
@@ -141,7 +151,7 @@ impl FaceEntry {
         interacts
     }
 
-    /// Shape the pair joined, and apart only when the joined pair differs from its two singles.
+    /// Shape the pair joined and compare it with the table's singles, which match apart shaping.
     #[cold]
     #[inline(never)]
     fn shape_interacts(
@@ -150,6 +160,7 @@ impl FaceEntry {
         params: &ShapeRunParams<'_>,
         first: u8,
         second: u8,
+        lut: &AsciiAdvanceLut,
     ) -> bool {
         if first == b' ' || second == b' ' {
             let pair = [first, second];
@@ -171,54 +182,21 @@ impl FaceEntry {
         };
         let pair = u16::from(first) << 8 | u16::from(second);
         self.joined_probe = Some((pair, params.font_size_px.to_bits()));
-        let (joined, apart) = (&mut self.joined, &mut self.apart);
+        let joined = &mut self.joined;
         joined.clear();
-        apart.clear();
         shaper.shape_run_with_features(joined_params, &features, joined);
         for glyph in joined.glyphs.iter_mut() {
             glyph.flags = 0;
         }
-        if let Some((size, lut)) = self.reference.as_ref() {
-            if size.to_bits() == params.font_size_px.to_bits() {
-                if let [first_glyph, second_glyph] = joined.glyphs.as_slice() {
-                    let first_single = &lut.glyphs[ascii_index(first)];
-                    let second_single = &lut.glyphs[ascii_index(second)];
-                    if first_glyph.cluster == 0
-                        && second_glyph.cluster == 1
-                        && single_matches(first_glyph, first_single)
-                        && single_matches(second_glyph, second_single)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        let first_bytes = [first];
-        let second_bytes = [second];
-        let (Ok(first_text), Ok(second_text)) = (
-            std::str::from_utf8(&first_bytes),
-            std::str::from_utf8(&second_bytes),
-        ) else {
+        let [first_glyph, second_glyph] = joined.glyphs.as_slice() else {
             return true;
         };
-        let first_params = ShapeRunParams {
-            text: first_text,
-            source_offset: 0,
-            word_spacing: 1.0,
-            ..*params
-        };
-        let second_params = ShapeRunParams {
-            text: second_text,
-            source_offset: 1,
-            word_spacing: 1.0,
-            ..*params
-        };
-        shaper.shape_run_with_features(first_params, &features, apart);
-        shaper.shape_run_with_features(second_params, &features, apart);
-        for glyph in apart.glyphs.iter_mut() {
-            glyph.flags = 0;
-        }
-        joined.glyphs != apart.glyphs
+        let first_single = &lut.glyphs[ascii_index(first)];
+        let second_single = &lut.glyphs[ascii_index(second)];
+        !(first_glyph.cluster == 0
+            && second_glyph.cluster == 1
+            && single_matches(first_glyph, first_single)
+            && single_matches(second_glyph, second_single))
     }
 
     /// A printable non-space byte that shapes apart from a character on the given side.
@@ -230,6 +208,7 @@ impl FaceEntry {
         params: &ShapeRunParams<'_>,
         ch: u8,
         before: bool,
+        lut: &AsciiAdvanceLut,
     ) -> Option<u8> {
         let index = usize::from(ch - FIRST);
         let slot = if before {
@@ -248,7 +227,7 @@ impl FaceEntry {
                 } else {
                     (ch, candidate)
                 };
-                if !self.pair_interacts(shaper, params, left, right) {
+                if !self.pair_interacts(shaper, params, left, right, lut) {
                     found = candidate;
                     break;
                 }
@@ -556,7 +535,9 @@ fn resolve_pairs(
         if face.no_interact[word] & mask != 0 {
             continue;
         }
-        if face.interacts[word] & mask == 0 && !face.pair_interacts(shaper, params, first, second) {
+        if face.interacts[word] & mask == 0
+            && !face.pair_interacts(shaper, params, first, second, lut)
+        {
             continue;
         }
         if entry.state.verified[word] & mask != 0 {
@@ -707,7 +688,7 @@ fn key_of(params: &ShapeRunParams<'_>) -> LutKey {
     }
 }
 
-/// Build and verify the table for a size, scaling the first size's table when it fits.
+/// Build and verify the table for a size, scaling the face's unit table when it fits.
 #[cold]
 #[inline(never)]
 fn build_and_verify(
@@ -717,46 +698,67 @@ fn build_and_verify(
     face: &mut FaceEntry,
     scratch: &mut ShapedBuffer,
 ) -> Option<AsciiAdvanceLut> {
-    if let Some((ref_size, ref_lut)) = face.reference.as_ref() {
-        if let Some(scaled) = scale_lut(*ref_size, ref_lut, params) {
-            if probes_ok(shaper, params, features, &scaled, face, scratch) {
-                return Some(scaled);
+    let scaled = match &face.unit {
+        UnitLut::Usable(unit) => Some(scale_unit_lut(unit, params.font_size_px)),
+        UnitLut::Unusable => None,
+        UnitLut::Untried => {
+            let unit = build_unit_lut(shaper, params, features, scratch);
+            if let Some(unit) = unit {
+                let scaled = scale_unit_lut(&unit, params.font_size_px);
+                if probes_ok(shaper, params, features, &scaled, face, scratch) {
+                    face.unit = UnitLut::Usable(Box::new(unit));
+                    return Some(scaled);
+                }
             }
+            face.unit = UnitLut::Unusable;
+            face.no_interact = [0; PAIR_WORDS];
+            face.interacts = [0; PAIR_WORDS];
+            None
+        }
+    };
+    if let Some(scaled) = scaled {
+        if probes_ok(shaper, params, features, &scaled, face, scratch) {
+            return Some(scaled);
         }
     }
     let built = build_lut(shaper, params, features, scratch)?;
     if !probes_ok(shaper, params, features, &built, face, scratch) {
         return None;
     }
-    if face.reference.is_none() {
-        face.reference = Some((params.font_size_px, built));
-    }
     Some(built)
 }
 
-/// Scale the first size's table to another size; `probes_ok` verifies the result.
+/// Shape every printable ASCII character alone at one pixel of font size.
 #[cold]
 #[inline(never)]
-fn scale_lut(
-    ref_size: f32,
-    reference: &AsciiAdvanceLut,
+fn build_unit_lut(
+    shaper: &mut Shaper,
     params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    scratch: &mut ShapedBuffer,
 ) -> Option<AsciiAdvanceLut> {
-    let scale = params.font_size_px / ref_size;
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    let mut lut = *reference;
+    let unit_params = ShapeRunParams {
+        font_size_px: 1.0,
+        ..*params
+    };
+    build_lut(shaper, &unit_params, features, scratch)
+}
+
+/// Scale the unit table to a font size, as shaping scales each glyph's unit advance.
+#[cold]
+#[inline(never)]
+fn scale_unit_lut(unit: &AsciiAdvanceLut, font_size_px: f32) -> AsciiAdvanceLut {
+    let mut lut = *unit;
     for advance in &mut lut.advances {
-        *advance *= scale;
+        *advance *= font_size_px;
     }
     for glyph in &mut lut.glyphs {
-        glyph.x_advance *= scale;
-        glyph.y_advance *= scale;
-        glyph.x_offset *= scale;
-        glyph.y_offset *= scale;
+        glyph.x_advance *= font_size_px;
+        glyph.y_advance *= font_size_px;
+        glyph.x_offset *= font_size_px;
+        glyph.y_offset *= font_size_px;
     }
-    Some(lut)
+    lut
 }
 
 /// Shape every printable ASCII character alone; one glyph each keeps the sum additive.
@@ -830,7 +832,7 @@ fn probes_ok(
             return probe_runs_match(shaper, params, features, lut, probe, face, scratch);
         }
         probe_matches(shaper, params, features, lut, probe, scratch)
-            || has_pair_interaction(shaper, params, probe, face)
+            || has_pair_interaction(shaper, params, probe, face, lut)
     })
 }
 
@@ -853,7 +855,7 @@ fn probe_runs_match(
     let bytes = probe.as_bytes();
     let mut start = 0;
     for offset in 0..bytes.len().saturating_sub(1) {
-        if !face.pair_interacts(shaper, params, bytes[offset], bytes[offset + 1]) {
+        if !face.pair_interacts(shaper, params, bytes[offset], bytes[offset + 1], lut) {
             continue;
         }
         if !probe_matches(
@@ -906,10 +908,11 @@ fn has_pair_interaction(
     params: &ShapeRunParams<'_>,
     probe: &str,
     face: &mut FaceEntry,
+    lut: &AsciiAdvanceLut,
 ) -> bool {
     let bytes = probe.as_bytes();
     for offset in 0..bytes.len().saturating_sub(1) {
-        if face.pair_interacts(shaper, params, bytes[offset], bytes[offset + 1]) {
+        if face.pair_interacts(shaper, params, bytes[offset], bytes[offset + 1], lut) {
             return true;
         }
     }
@@ -1031,7 +1034,7 @@ fn build_pair(
     }
     let (first_advance, second_advance) = match joined_pair_advances(face, params, first, second) {
         Some(advances) => advances,
-        None => pair_advances(shaper, params, features, first, second, scratch)?,
+        None => face.pair_advances(shaper, params, features, first, second, scratch)?,
     };
     let mut flags = 0u8;
     if first_advance.to_bits() != advance_at(lut, first).to_bits() {
@@ -1045,8 +1048,8 @@ fn build_pair(
         second: second_advance,
         flags,
     };
-    let before = face.neutral_neighbor(shaper, params, first, true)?;
-    let after = face.neutral_neighbor(shaper, params, second, false)?;
+    let before = face.neutral_neighbor(shaper, params, first, true, lut)?;
+    let after = face.neutral_neighbor(shaper, params, second, false, lut)?;
     let base_before = advance_at(lut, before);
     let base_after = advance_at(lut, after);
     let ok = probe_three(
@@ -1088,6 +1091,39 @@ fn joined_pair_advances(
         return None;
     }
     Some((glyphs[0].x_advance, glyphs[1].x_advance))
+}
+
+impl FaceEntry {
+    /// Advances of a joined pair at this size, scaled from the face's unit advances when known.
+    #[cold]
+    #[inline(never)]
+    fn pair_advances(
+        &mut self,
+        shaper: &mut Shaper,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        first: u8,
+        second: u8,
+        scratch: &mut ShapedBuffer,
+    ) -> Option<(f32, f32)> {
+        if !matches!(&self.unit, UnitLut::Usable(_)) {
+            return pair_advances(shaper, params, features, first, second, scratch);
+        }
+        let pair = u16::from(first) << 8 | u16::from(second);
+        let unit = match self.unit_pairs.get(&pair).copied() {
+            Some(unit) => unit,
+            None => {
+                let unit_params = ShapeRunParams {
+                    font_size_px: 1.0,
+                    ..*params
+                };
+                let unit = pair_advances(shaper, &unit_params, features, first, second, scratch)?;
+                self.unit_pairs.insert(pair, unit);
+                unit
+            }
+        };
+        Some((unit.0 * params.font_size_px, unit.1 * params.font_size_px))
+    }
 }
 
 /// Scaled advances of the two glyphs that the pair shapes to, when it does not ligate.
