@@ -319,7 +319,7 @@ impl WordWidths {
     }
 
     fn para_bytes(&self) -> usize {
-        self.para_items.chunks.len() * std::mem::size_of::<ParaChunk>()
+        self.para_items.bytes()
             + self.para_variants.len() * std::mem::size_of::<ParaVariant>()
             + self.para_align.len() * std::mem::size_of::<AlignGroup>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
@@ -370,11 +370,11 @@ impl WordWidths {
             let index = mark.0 + written;
             let at = index % PARA_CHUNK;
             if at == 0 {
-                self.para_items.chunks.push(Box::new(EMPTY_CHUNK));
+                self.para_items.chunks.push(Vec::with_capacity(PARA_CHUNK));
             }
             let take = (PARA_CHUNK - at).min(items.len() - written);
             let chunk = &mut self.para_items.chunks[index / PARA_CHUNK];
-            for (slot, item) in chunk.items[at..at + take].iter_mut().zip(&items[written..]) {
+            for item in &items[written..written + take] {
                 let (shift, group) = item.base.bits();
                 let wanted = ParaVariant {
                     shift,
@@ -382,6 +382,7 @@ impl WordWidths {
                     over: item.over.to_bits(),
                     under: item.under.to_bits(),
                     line_height: item.line_height.to_bits(),
+                    trail: item.trailing.to_bits(),
                 };
                 let variant = match last {
                     Some((prev, at)) if prev == wanted => at,
@@ -405,12 +406,11 @@ impl WordWidths {
                     | (u8::from(item.break_after) << 4)
                     | ((item.flags & Q_OPAQUE) << 5)
                     | (u8::from(item.kept_space != 0.0) << 6);
-                *slot = ParaItem {
+                chunk.push(ParaItem {
                     width: item.width,
-                    trail: item.trailing,
                     variant,
                     meta,
-                };
+                });
             }
             written += take;
         }
@@ -634,31 +634,16 @@ const PARA_CHUNK: usize = 1024;
 #[derive(Clone, Copy, Debug)]
 struct ParaItem {
     width: f32,
-    trail: f32,
     variant: u16,
     meta: u8,
 }
 
-const EMPTY_ITEM: ParaItem = ParaItem {
-    width: 0.0,
-    trail: 0.0,
-    variant: 0,
-    meta: 0,
-};
-
-#[derive(Debug)]
-struct ParaChunk {
-    items: [ParaItem; PARA_CHUNK],
-}
-
-const EMPTY_CHUNK: ParaChunk = ParaChunk {
-    items: [EMPTY_ITEM; PARA_CHUNK],
-};
+const _: () = assert!(std::mem::size_of::<ParaItem>() == 8);
 
 /// Paragraph items in chunks that never move, indexed by the item's place in the table.
 #[derive(Debug, Default)]
 struct ParaItems {
-    chunks: Vec<Box<ParaChunk>>,
+    chunks: Vec<Vec<ParaItem>>,
     len: usize,
 }
 
@@ -667,9 +652,19 @@ impl ParaItems {
         self.len
     }
 
+    fn bytes(&self) -> usize {
+        self.chunks.len() * PARA_CHUNK * std::mem::size_of::<ParaItem>()
+    }
+
     fn truncate(&mut self, len: usize) {
         if len <= self.len {
             self.chunks.truncate(len.div_ceil(PARA_CHUNK));
+            let tail = len % PARA_CHUNK;
+            if tail != 0 {
+                if let Some(chunk) = self.chunks.last_mut() {
+                    chunk.truncate(tail);
+                }
+            }
             self.len = len;
         }
     }
@@ -680,7 +675,7 @@ impl ParaItems {
     }
 
     /// The chunk that holds at, the offset in it, and how many of len items it holds.
-    fn run(&self, at: usize, len: usize) -> Option<(&ParaChunk, usize, usize)> {
+    fn run(&self, at: usize, len: usize) -> Option<(&[ParaItem], usize, usize)> {
         let chunk = self.chunks.get(at / PARA_CHUNK)?;
         let from = at % PARA_CHUNK;
         Some((chunk, from, (PARA_CHUNK - from).min(len)))
@@ -695,6 +690,7 @@ struct ParaVariant {
     over: u32,
     under: u32,
     line_height: u32,
+    trail: u32,
 }
 
 /// A start and length in a paragraph table.
@@ -834,11 +830,11 @@ impl ItemView for (&ParaItem, &ParaVariant) {
         self.0.width
     }
     fn trailing(&self) -> f32 {
-        self.0.trail
+        f32::from_bits(self.1.trail)
     }
     fn kept_space(&self) -> f32 {
         if self.0.meta & 64 != 0 {
-            self.0.trail
+            f32::from_bits(self.1.trail)
         } else {
             0.0
         }
@@ -894,14 +890,15 @@ impl QItemSource for [QItem] {
 }
 
 #[inline(always)]
-fn para_item(chunk: &ParaChunk, offset: usize, variants: &[ParaVariant]) -> QItem {
-    let item = &chunk.items[offset];
+fn para_item(chunk: &[ParaItem], offset: usize, variants: &[ParaVariant]) -> QItem {
+    let item = &chunk[offset];
     let variant = &variants[item.variant as usize];
+    let trail = f32::from_bits(variant.trail);
     QItem {
         kind: kind_from_code(item.meta & 7),
         width: item.width,
-        trailing: item.trail,
-        kept_space: if item.meta & 64 != 0 { item.trail } else { 0.0 },
+        trailing: trail,
+        kept_space: if item.meta & 64 != 0 { trail } else { 0.0 },
         visible: item.meta & 8 != 0,
         break_after: item.meta & 16 != 0,
         flags: (item.meta >> 5) & 1,
@@ -957,14 +954,18 @@ impl QItemSource for ParaView<'_> {
     #[inline(never)]
     fn item_at(&self, at: usize) -> QItem {
         let index = self.start + at;
-        let chunk = &self.items.chunks[index / PARA_CHUNK];
-        para_item(chunk, index % PARA_CHUNK, self.variants)
+        para_item(
+            &self.items.chunks[index / PARA_CHUNK],
+            index % PARA_CHUNK,
+            self.variants,
+        )
     }
 
     #[inline(always)]
     fn kind_at(&self, at: usize) -> Kind {
         let index = self.start + at;
-        kind_from_code(self.items.chunks[index / PARA_CHUNK].items[index % PARA_CHUNK].meta & 7)
+        let chunk = &self.items.chunks[index / PARA_CHUNK];
+        kind_from_code(chunk[index % PARA_CHUNK].meta & 7)
     }
 
     #[inline(always)]
@@ -973,7 +974,7 @@ impl QItemSource for ParaView<'_> {
         let chunk = &self.items.chunks[index / PARA_CHUNK];
         let from = index % PARA_CHUNK;
         let count = (PARA_CHUNK - from).min(len.min(self.len - at));
-        (&chunk.items[from..from + count], count)
+        (&chunk[from..from + count], count)
     }
 
     #[inline(always)]
@@ -3062,10 +3063,10 @@ fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
             break;
         };
         for at in from..from + count {
-            let item = &chunk.items[at];
+            let item = &chunk[at];
             let meta = item.meta;
             let variant = &kinds[item.variant as usize];
-            let trailing = item.trail;
+            let trailing = f32::from_bits(variant.trail);
             quick.items.push(QItem {
                 kind: kind_from_code(meta & 7),
                 width: item.width,
@@ -4600,8 +4601,9 @@ fn break_line_plain_para(
             } else {
                 edge_hangs(items, index, tail, len, wrap, &mut state.gap)
             };
-            let kept = if meta & 64 != 0 { item.trail } else { 0.0 };
-            let trail = item.trail
+            let item_trail = f32::from_bits(items.variants[item.variant as usize].trail);
+            let kept = if meta & 64 != 0 { item_trail } else { 0.0 };
+            let trail = item_trail
                 + if width > 0.0 && kept >= width {
                     tail
                 } else {
@@ -4671,7 +4673,7 @@ fn break_line_plain_para(
             if kind == Kind::Text {
                 let lh = f32::from_bits(items.variants[item.variant as usize].line_height);
                 plan_height = plan_height.max(lh);
-                if !(item.trail > 0.0 && item.trail >= width) {
+                if !(item_trail > 0.0 && item_trail >= width) {
                     state.content_break = state.last_break;
                     flags &= !FLAG_HAS_OPENED;
                 }
