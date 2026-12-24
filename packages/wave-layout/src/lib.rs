@@ -202,7 +202,10 @@ struct SimpleEvicted {
 struct EvictedInlines {
     simple: Vec<SimpleEvicted>,
     simple_max_height: f32,
-    simple_sorted: bool,
+    /// Whether a push left `simple` out of ascending `y` order.
+    simple_unsorted: bool,
+    /// Queries served from this cache, saturating. Bands pay only on repeated views.
+    simple_queries: u8,
     complex_ids: FragmentBits,
     complex_subtrees: FragmentBits,
 }
@@ -230,8 +233,10 @@ impl EvictedInlines {
     ) {
         if !is_complex {
             self.simple_max_height = self.simple_max_height.max(height);
+            if self.simple.last().is_some_and(|last| y < last.y) {
+                self.simple_unsorted = true;
+            }
             self.simple.push(SimpleEvicted { id, y, height });
-            self.simple_sorted = false;
             return;
         }
         self.complex_ids.insert(id);
@@ -271,16 +276,9 @@ impl EvictedInlines {
     }
 
     /// Sort the simple entries by y so a band query scans only entries that can overlap it.
-    fn ensure_sorted(&mut self) {
-        if self.simple_sorted {
-            return;
-        }
+    fn sort_simple(&mut self) {
         self.simple.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
-        self.simple_max_height = self
-            .simple
-            .iter()
-            .fold(0.0, |max, entry| max.max(entry.height.max(0.0)));
-        self.simple_sorted = true;
+        self.simple_unsorted = false;
     }
 }
 
@@ -375,6 +373,10 @@ const ALL_ROWS: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
 
 /// Dead line bytes that print eviction lets pile up before compacting line storage.
 const PRINT_COMPACT_BYTES: usize = 4 * 1024 * 1024;
+
+/// A cache needs this many queries and entries before sorting and band search beat a linear scan.
+const BAND_QUERY_MIN: u8 = 2;
+const BAND_MIN_ENTRIES: usize = 64;
 
 fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
     y + height >= range.0 && y <= range.1
@@ -1900,27 +1902,38 @@ impl LayoutEngine {
         };
         let root_scroll = self.scroll.get(root).y;
         let root_band = self.root_frame().band;
-        cache.ensure_sorted();
-        let mut rows = [(0.0f32, 0.0f32); 2];
-        let row_count = self.near_rows(root_scroll, root_band, &mut rows);
-        let max_height = cache.simple_max_height;
+        cache.simple_queries = cache.simple_queries.saturating_add(1);
+        let use_bands =
+            cache.simple_queries >= BAND_QUERY_MIN && cache.simple.len() > BAND_MIN_ENTRIES;
         let mut ranges = [(0usize, 0usize); 2];
-        let mut range_count = 0usize;
-        for &(top, bottom) in &rows[..row_count] {
-            let lo = cache
-                .simple
-                .partition_point(|entry| entry.y < top - max_height);
-            let hi = cache.simple.partition_point(|entry| entry.y <= bottom);
-            if lo >= hi {
-                continue;
+        let range_count = if use_bands {
+            if cache.simple_unsorted {
+                cache.sort_simple();
             }
-            if range_count > 0 && lo <= ranges[range_count - 1].1 {
-                ranges[range_count - 1].1 = ranges[range_count - 1].1.max(hi);
-                continue;
+            let mut rows = [(0.0f32, 0.0f32); 2];
+            let row_count = self.near_rows(root_scroll, root_band, &mut rows);
+            let max_height = cache.simple_max_height;
+            let mut count = 0usize;
+            for &(top, bottom) in &rows[..row_count] {
+                let lo = cache
+                    .simple
+                    .partition_point(|entry| entry.y < top - max_height);
+                let hi = cache.simple.partition_point(|entry| entry.y <= bottom);
+                if lo >= hi {
+                    continue;
+                }
+                if count > 0 && lo <= ranges[count - 1].1 {
+                    ranges[count - 1].1 = ranges[count - 1].1.max(hi);
+                    continue;
+                }
+                ranges[count] = (lo, hi);
+                count += 1;
             }
-            ranges[range_count] = (lo, hi);
-            range_count += 1;
-        }
+            count
+        } else {
+            ranges[0] = (0, cache.simple.len());
+            1
+        };
         for &(lo, hi) in &ranges[..range_count] {
             for entry in &cache.simple[lo..hi] {
                 if !self.is_near_at(entry.y, entry.height, root_scroll, root_band) {
