@@ -1,0 +1,461 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Array-facing glue for V8-parity PowerSort: element collection, writeback, and comparison.
+
+use core::cmp::Ordering;
+
+use super::*;
+use crate::builtins::convert::to_string_value;
+use crate::builtins::sort::{power_sort_steps, power_sort_values};
+use crate::value::StringId;
+
+pub(super) fn sort_generic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    comparator: Value,
+    len: u64,
+) -> R<()> {
+    with_roots(vm, |vm| {
+        vm.root_temp(target);
+        let (mut values, undefined_count) = match collect_dense(vm, target, len)? {
+            Some(collected) => collected,
+            None => collect_generic(vm, host, target, len)?,
+        };
+        sort_defined_values(vm, host, &mut values, comparator)?;
+        write_sorted_values(vm, host, target, len, values, undefined_count)?;
+        Ok(())
+    })
+}
+
+fn collect_generic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    len: u64,
+) -> R<(Vec<Value>, u64)> {
+    let mut values: Vec<Value> = Vec::new();
+    let mut undefined_count: u64 = 0;
+    for index in 0..len {
+        match present_at(vm, host, target, index)? {
+            None => {}
+            Some(value) if value.is_undefined() => undefined_count += 1,
+            Some(value) => {
+                vm.root_temp(value);
+                values.push(value);
+            }
+        }
+    }
+    Ok((values, undefined_count))
+}
+
+fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, u64)>> {
+    let Some(id) = target.as_object() else {
+        return Ok(None);
+    };
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
+        return Ok(None);
+    }
+    let Some(elements) = header.elements else {
+        return Ok(None);
+    };
+    let Some(kind) = vm.heap.elements.get(elements) else {
+        return Ok(None);
+    };
+    if u64::from(kind.len()) != len {
+        return Ok(None);
+    }
+    let (values, undefined_count, root) = match kind {
+        ElementsKind::Empty => (Vec::new(), 0, false),
+        ElementsKind::PackedI32(data) => {
+            let mut values = Vec::with_capacity(data.len());
+            values.extend(data.iter().map(|&value| Value::from_i32(value)));
+            (values, 0, false)
+        }
+        ElementsKind::PackedF64(data) => {
+            let mut values = Vec::with_capacity(data.len());
+            values.extend(data.iter().map(|&value| Value::from_f64(value)));
+            (values, 0, false)
+        }
+        ElementsKind::PackedValues(data) => {
+            if data.iter().any(|value| value.is_empty()) {
+                return Ok(None);
+            }
+            let mut values = Vec::with_capacity(data.len());
+            let mut undefined_count = 0u64;
+            for &value in data {
+                if value.is_undefined() {
+                    undefined_count += 1;
+                } else {
+                    values.push(value);
+                }
+            }
+            (values, undefined_count, true)
+        }
+        ElementsKind::Sparse(_) => return Ok(None),
+    };
+    if vm.fuel != u64::MAX && len > 0 {
+        vm.charge_work(len.saturating_mul(2 * ELEMENT_ACCESS_WORK))?;
+    }
+    if root {
+        for &value in &values {
+            if value.is_gc_managed() {
+                vm.root_temp(value);
+            }
+        }
+    }
+    Ok(Some((values, undefined_count)))
+}
+
+/// Collects rooted defined values plus the count of `undefined` entries.
+pub(super) fn collect_sortable(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    len: u64,
+    skip_holes: bool,
+) -> R<(Vec<Value>, u64)> {
+    let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
+    let mut undefined_count: u64 = 0;
+    for index in 0..len {
+        let found = if skip_holes {
+            present_at(vm, host, source, index)?
+        } else {
+            Some(get_at(vm, host, source, index)?)
+        };
+        let Some(value) = found else {
+            continue;
+        };
+        if value.is_undefined() {
+            undefined_count += 1;
+        } else {
+            vm.root_temp(value);
+            values.push(value);
+        }
+    }
+    Ok((values, undefined_count))
+}
+
+/// Sorts rooted values, none of them undefined, in the order in which V8 compares them.
+pub(super) fn sort_defined_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: &mut [Value],
+    comparator: Value,
+) -> R<()> {
+    if !comparator.is_undefined() {
+        let this = Value::UNDEFINED;
+        return with_callback(vm, host, comparator, this, |vm, host, comparator| {
+            let mut error = None;
+            let sorted = power_sort_steps(values, |left, right| {
+                comparator.order_step(vm, host, left, right, &mut error)
+            });
+            if sorted {
+                Ok(())
+            } else {
+                Err(error
+                    .unwrap_or_else(|| err(ErrorKind::InternalError, "sort comparator failed")))
+            }
+        });
+    }
+    if values
+        .iter()
+        .any(|value| value.is_object() || value.is_symbol())
+    {
+        return power_sort_values(values, |left, right| {
+            compare_default_sort(vm, host, left, right)
+        });
+    }
+    sort_primitives_by_text(vm, host, values)
+}
+
+/// Converting a primitive runs no page code, so each value is converted once.
+fn sort_primitives_by_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: &mut [Value],
+) -> R<()> {
+    if values.len() < 2 {
+        return Ok(());
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    for &value in values.iter() {
+        entries.push((sort_text(vm, host, value)?, value));
+    }
+    let strings = &vm.heap.strings;
+    let order = array_ops::sort_indices_stable(entries.len(), |left, right| {
+        array_ops::str_cmp(strings, entries[left].0, entries[right].0)
+    });
+    for (slot, &index) in values.iter_mut().zip(&order) {
+        *slot = entries[index].1;
+    }
+    Ok(())
+}
+
+/// The flattened and rooted text of a value.
+fn sort_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<StringId> {
+    let text = to_string_value(vm, host, value)?;
+    vm.root_temp(text);
+    let id = text
+        .as_string()
+        .ok_or_else(|| err(ErrorKind::TypeError, "string conversion failed"))?;
+    vm.heap.strings.flatten(id);
+    Ok(id)
+}
+
+fn compare_default_sort(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    left: Value,
+    right: Value,
+) -> R<Ordering> {
+    with_roots(vm, |vm| {
+        let left = sort_text(vm, host, left)?;
+        let right = sort_text(vm, host, right)?;
+        Ok(array_ops::str_cmp(&vm.heap.strings, left, right))
+    })
+}
+
+fn write_dense_in_place(vm: &mut Vm, id: ObjectId, values: &[Value], undefined_count: u64) -> bool {
+    if undefined_count != 0 {
+        return false;
+    }
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return false;
+    };
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+        return false;
+    };
+    match &mut *kind {
+        ElementsKind::PackedI32(data)
+            if data.len() == values.len() && values.iter().all(|value| value.is_i32()) =>
+        {
+            for (slot, &value) in data.iter_mut().zip(values) {
+                *slot = value.as_i32_unchecked();
+            }
+            true
+        }
+        ElementsKind::PackedF64(data)
+            if data.len() == values.len() && values.iter().all(|value| value.is_number()) =>
+        {
+            for (slot, &value) in data.iter_mut().zip(values) {
+                *slot = value.as_f64().unwrap_or(f64::NAN);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn write_sorted_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    len: u64,
+    mut values: Vec<Value>,
+    undefined_count: u64,
+) -> R<()> {
+    let undefined_end = values.len() as u64 + undefined_count;
+    if let Some(id) = target.as_object().filter(|&id| {
+        dense_mutable(vm, id)
+            && !super::generic::elements_have_holes(vm, id)
+            && u64::from(array_len(vm, id)) == len
+    }) && let Ok(len32) = u32::try_from(len)
+        && undefined_end == len
+    {
+        if write_dense_in_place(vm, id, &values, undefined_count) {
+            return Ok(());
+        }
+        values.resize(len32 as usize, Value::UNDEFINED);
+        if let Some(elements) = vm.heap.elements_of(id)
+            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
+        {
+            *kind = crate::builtins::elements_from_owned(values);
+        }
+        return Ok(());
+    }
+    for (index, &value) in values.iter().enumerate() {
+        put_at(vm, host, target, index as u64, value)?;
+    }
+    for index in values.len() as u64..undefined_end {
+        put_at(vm, host, target, index, Value::UNDEFINED)?;
+    }
+    for index in undefined_end..len {
+        delete_at(vm, host, target, index)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiler::lazy_store::LazyPolicy;
+    use crate::realm::RealmOptions;
+    use crate::vm::FUEL_EXHAUSTED_MESSAGE;
+    use crate::{ElementsKind, Engine, eval_fresh};
+
+    #[test]
+    fn dense_sort_preserves_representations_and_accounting() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var ints = [5, 3, 1, 4, 2]; \
+                 var flts = [2.5, -0, 1.5, 0.5]; \
+                 var undefs = [3, undefined, 1, undefined, 2]; \
+                 var big = []; for (let i = 0; i < 64; i++) big.push((i * 37) % 64); 0",
+            )
+            .expect("setup");
+        let ints_id = engine
+            .eval_value("ints")
+            .expect("ints")
+            .as_object()
+            .expect("array");
+        let ints_elem_before = engine.realm().vm.heap.elements_of(ints_id);
+        assert_eq!(
+            engine
+                .eval_script("ints.sort((a, b) => a - b).join()")
+                .expect("ints sort"),
+            "1,2,3,4,5"
+        );
+        let ints_elem_after = engine.realm().vm.heap.elements_of(ints_id);
+        assert_eq!(ints_elem_before, ints_elem_after);
+        let ints_kind = engine
+            .realm()
+            .vm
+            .heap
+            .elements
+            .get(ints_elem_after.expect("elements"))
+            .expect("kind");
+        assert!(matches!(ints_kind, ElementsKind::PackedI32(data) if data == &[1, 2, 3, 4, 5]));
+
+        assert_eq!(
+            engine
+                .eval_script(
+                    "flts.sort((a, b) => a - b); \
+                     [Object.is(flts[0], -0), flts[1], flts[2], flts[3]].join()"
+                )
+                .expect("flts sort"),
+            "true,0.5,1.5,2.5"
+        );
+        let flts_id = engine
+            .eval_value("flts")
+            .expect("flts")
+            .as_object()
+            .expect("array");
+        let flts_kind = engine
+            .realm()
+            .vm
+            .heap
+            .elements
+            .get(
+                engine
+                    .realm()
+                    .vm
+                    .heap
+                    .elements_of(flts_id)
+                    .expect("elements"),
+            )
+            .expect("kind");
+        assert!(matches!(flts_kind, ElementsKind::PackedF64(data) if data.len() == 4));
+
+        assert_eq!(
+            engine
+                .eval_script(
+                    "undefs.sort((a, b) => a - b); \
+                     [undefs.length, undefs.join(), undefs[3] === undefined, undefs[4] === undefined].join('|')"
+                )
+                .expect("undefs sort"),
+            "5|1,2,3,,|true|true"
+        );
+        assert_eq!(
+            engine
+                .eval_script(
+                    "big.sort((a, b) => a - b); \
+                     [big.length, big[0], big[63], big.every((v, i) => v === i)].join()"
+                )
+                .expect("big sort"),
+            "64,0,63,true"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
+    }
+
+    #[test]
+    fn sort_order_step_handles_lazy_extra_params_tier_up_and_fuel() {
+        let lazy_source = "(() => {
+            const a = []; for (let i = 0; i < 30; i++) a.push((i * 17) % 30);
+            let bad = 0;
+            a.sort((x, y, extra) => {
+                if (extra !== undefined) bad++;
+                extra = 99;
+                return x - y;
+            });
+            return [bad, a.every((v, i) => v === i)].join();
+        })()";
+        let options = RealmOptions {
+            lazy: LazyPolicy {
+                min_bytes: 0,
+                force: true,
+            },
+            ..RealmOptions::default()
+        };
+        let actual = crate::eval_fresh_with_options(lazy_source, options)
+            .unwrap_or_else(|error| error.to_string());
+        assert_eq!(actual, "0,true");
+
+        let tier_up = "(() => {
+            const a = [4, 2, 5, 1, 3];
+            a.sort((x, y) => {
+                let s = 0;
+                for (let i = 0; i < 5000; i++) s += i & 1;
+                return (x - y) + (s - 2500);
+            });
+            return a.join();
+        })()";
+        assert_eq!(eval_fresh(tier_up).expect("tier_up"), "1,2,3,4,5");
+
+        let mutated = "(() => {
+            const a = [3, 1, 2];
+            a.sort((x, y) => { a[0] = 'str'; return x - y });
+            return a.join();
+        })()";
+        assert_eq!(eval_fresh(mutated).expect("mutated"), "1,2,3");
+
+        let mut engine = Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(100);
+        assert_eq!(
+            engine
+                .eval_script("var out = [5, 3, 1, 4, 2].sort((a, b) => a - b); out[0]")
+                .expect("fuel 100"),
+            "1"
+        );
+        assert_eq!(engine.realm().vm.fuel, 96);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine.eval_script("out.join()").expect("sorted 100"),
+            "1,2,3,4,5"
+        );
+
+        engine.realm_mut().vm.reset_fuel(5);
+        assert_eq!(
+            engine
+                .eval_script("out = [5, 3, 1, 4, 2].sort((a, b) => a - b); out[4]")
+                .expect("fuel 5"),
+            "5"
+        );
+        assert_eq!(engine.realm().vm.fuel, 1);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine.eval_script("out.join()").expect("sorted 5"),
+            "1,2,3,4,5"
+        );
+
+        engine.realm_mut().vm.reset_fuel(4);
+        let error = engine
+            .eval_script("[5, 3, 1, 4, 2].sort((a, b) => a - b)")
+            .expect_err("fuel 4");
+        assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(engine.realm().vm.fuel, 0);
+    }
+}

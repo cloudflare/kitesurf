@@ -1,0 +1,625 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! DataView, ArrayBuffer, and SharedArrayBuffer prototype builtins.
+
+use super::bytes::{copy_between, copy_bytes};
+use super::view::{
+    TAG_AB, TAG_DV, TAG_SAB, VIEW_KIND, VIEW_TRACKING, alloc_buffer, alloc_buffer_parts,
+    alloc_immutable_buffer_parts, alloc_view_flags, bounded_trunc, buffer_byte_len,
+    buffer_is_immutable, buffer_is_shared, buffer_meta, buffer_mut, buffer_ref, buffer_state,
+    ctor_or_super_proto, dv_bounds, element_to_value, external_buffer_call, external_buffer_handle,
+    norm_rel, re, require_ctor_context, species_constructor, sync_buffer_views,
+    sync_external_buffer, te, to_index, value_to_element,
+};
+use crate::builtins::meta::{MethodSpec, install_methods};
+use crate::builtins::object::b;
+use crate::builtins::proxy::is_constructor_value;
+use crate::builtins::typed_array_ops::data_view;
+use crate::builtins::typed_array_ops::{TypedArrayKind as Kind, TypedElement};
+use crate::builtins::{R, arg, to_bool, with_roots};
+use crate::heap::ObjectKind;
+use crate::host::HostHooks;
+use crate::value::{ObjectId, Value};
+use crate::vm::{Vm, construct_value_inner, get_property};
+
+type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
+const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
+const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
+
+pub(super) fn dv_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let source = arg(args, 0);
+    let default = vm.intrinsics.data_view_proto;
+    require_ctor_context(vm, this, TAG_DV, default)?;
+    let Some(buf) = source
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::ArrayBuffer)
+    else {
+        return Err(te(
+            "First argument to DataView constructor must be an ArrayBuffer",
+        ));
+    };
+    sync_external_buffer(vm, host, buf);
+    with_roots(vm, |vm| {
+        vm.root_temp(source);
+        let offset = if arg(args, 1).is_undefined() {
+            0
+        } else {
+            to_index(vm, host, arg(args, 1))?
+        };
+        let (total, detached) = buffer_state(vm, buf)?;
+        if detached {
+            return Err(te("detached ArrayBuffer"));
+        }
+        let explicit = !arg(args, 2).is_undefined();
+        let length = if explicit {
+            to_index(vm, host, arg(args, 2))?
+        } else {
+            total.saturating_sub(offset as usize) as u32
+        };
+        let end = (offset as usize)
+            .checked_add(length as usize)
+            .ok_or_else(|| re("DataView bounds out of range"))?;
+        if offset as usize > total || end > total {
+            return Err(re("DataView bounds out of range"));
+        }
+        let (resizable, _, growable, _) = buffer_meta(vm, buf);
+        let tracking = !explicit && (resizable || growable);
+        let proto = ctor_or_super_proto(vm, host, this, TAG_DV, default)?;
+        let (current, detached) = buffer_state(vm, buf)?;
+        if detached {
+            return Err(te("detached ArrayBuffer"));
+        }
+        let current = current as u32;
+        if tracking && offset > current {
+            return Err(re("DataView bounds out of range"));
+        }
+        if !tracking && end > current as usize {
+            return Err(re("DataView bounds out of range"));
+        }
+        let length = if tracking {
+            current.saturating_sub(offset)
+        } else {
+            length
+        };
+        let flags = if tracking { VIEW_TRACKING } else { 0 };
+        let view = alloc_view_flags(vm, buf, offset, length, VIEW_KIND, Some(proto), flags);
+        Ok(Value::from_object(view))
+    })
+}
+
+pub(super) fn dv_buffer(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    Ok(Value::from_object(buf))
+}
+
+pub(super) fn dv_byte_length(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let view = dv_bounds(vm, buf, view, tracking)?;
+    Ok(Value::from_number(f64::from(view.length)))
+}
+
+pub(super) fn dv_byte_offset(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let view = dv_bounds(vm, buf, view, tracking)?;
+    Ok(Value::from_number(f64::from(view.byte_offset)))
+}
+
+#[derive(Clone, Copy)]
+enum DvOp {
+    Get,
+    Set(TypedElement),
+}
+
+fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
+    let Some(kind) = Kind::from_code((magic / 2) as u8) else {
+        return Err(te("invalid DataView kind"));
+    };
+    let set = magic & 1 != 0;
+    let (buf, _, _) = super::view::resolve_dv(vm, this)?;
+    if set && buffer_is_immutable(vm, buf) {
+        return Err(te("immutable ArrayBuffer"));
+    }
+    let offset = bounded_trunc(vm, host, arg(args, 0), MAX_INDEX, "invalid integer index")?;
+    let little_arg = if set { 2 } else { 1 };
+    let little = args.len() > little_arg && to_bool(vm, arg(args, little_arg));
+    let op = if set {
+        DvOp::Set(value_to_element(vm, host, kind, arg(args, 1))?)
+    } else {
+        DvOp::Get
+    };
+    sync_external_buffer(vm, host, buf);
+    let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
+    let view = dv_bounds(vm, buf, view, tracking)?;
+    if offset > f64::from(u32::MAX) {
+        return Err(re(OFFSET_OOB));
+    }
+    let offset = offset as u32;
+    if let Some(handle) = external_buffer_handle(vm, buf) {
+        let size = kind.elem_size() as usize;
+        let start = view.byte_offset as usize + offset as usize;
+        if start
+            .checked_add(size)
+            .is_none_or(|end| end > buffer_byte_len(vm, buf))
+        {
+            return Err(re(OFFSET_OOB));
+        }
+        let mut bytes = [0u8; 8];
+        match op {
+            DvOp::Get => {
+                if !host.host_buffer_read(vm, handle, start as u32, &mut bytes[..size]) {
+                    return Err(re(OFFSET_OOB));
+                }
+                let element = data_view::get_value_bytes(kind, &bytes[..size], little);
+                return element_to_value(vm, kind, element);
+            }
+            DvOp::Set(element) => {
+                data_view::set_value_bytes(kind, element, &mut bytes[..size], little)?;
+                if !host.host_buffer_write(vm, handle, start as u32, &bytes[..size]) {
+                    return Err(re(OFFSET_OOB));
+                }
+                return Ok(Value::UNDEFINED);
+            }
+        }
+    }
+    match op {
+        DvOp::Get => {
+            let data = buffer_ref(vm, buf)?;
+            let element = data_view::get_value(data, &view, offset, kind, little)?;
+            element_to_value(vm, kind, element)
+        }
+        DvOp::Set(element) => {
+            let mut data = buffer_mut(vm, buf)?;
+            data_view::set_value(&mut data, &view, offset, kind, little, element)?;
+            Ok(Value::UNDEFINED)
+        }
+    }
+}
+
+const fn dv_magic(kind: Kind, set: bool) -> u16 {
+    kind.code() as u16 * 2 + if set { 1 } else { 0 }
+}
+
+/// DataView accessors in installation order; magic is `kind * 2 + is_set`.
+const DV_METHODS: &[MethodSpec] = &[
+    MethodSpec::magic_named("getInt8", dv_access, dv_magic(Kind::Int8, false), 1),
+    MethodSpec::magic_named("setInt8", dv_access, dv_magic(Kind::Int8, true), 2),
+    MethodSpec::magic_named("getUint8", dv_access, dv_magic(Kind::Uint8, false), 1),
+    MethodSpec::magic_named("setUint8", dv_access, dv_magic(Kind::Uint8, true), 2),
+    MethodSpec::magic_named("getInt16", dv_access, dv_magic(Kind::Int16, false), 1),
+    MethodSpec::magic_named("setInt16", dv_access, dv_magic(Kind::Int16, true), 2),
+    MethodSpec::magic_named("getUint16", dv_access, dv_magic(Kind::Uint16, false), 1),
+    MethodSpec::magic_named("setUint16", dv_access, dv_magic(Kind::Uint16, true), 2),
+    MethodSpec::magic_named("getInt32", dv_access, dv_magic(Kind::Int32, false), 1),
+    MethodSpec::magic_named("setInt32", dv_access, dv_magic(Kind::Int32, true), 2),
+    MethodSpec::magic_named("getUint32", dv_access, dv_magic(Kind::Uint32, false), 1),
+    MethodSpec::magic_named("setUint32", dv_access, dv_magic(Kind::Uint32, true), 2),
+    MethodSpec::magic_named("getFloat16", dv_access, dv_magic(Kind::Float16, false), 1),
+    MethodSpec::magic_named("setFloat16", dv_access, dv_magic(Kind::Float16, true), 2),
+    MethodSpec::magic_named("getFloat32", dv_access, dv_magic(Kind::Float32, false), 1),
+    MethodSpec::magic_named("setFloat32", dv_access, dv_magic(Kind::Float32, true), 2),
+    MethodSpec::magic_named("getFloat64", dv_access, dv_magic(Kind::Float64, false), 1),
+    MethodSpec::magic_named("setFloat64", dv_access, dv_magic(Kind::Float64, true), 2),
+    MethodSpec::magic_named("getBigInt64", dv_access, dv_magic(Kind::BigInt64, false), 1),
+    MethodSpec::magic_named("setBigInt64", dv_access, dv_magic(Kind::BigInt64, true), 2),
+    MethodSpec::magic_named(
+        "getBigUint64",
+        dv_access,
+        dv_magic(Kind::BigUint64, false),
+        1,
+    ),
+    MethodSpec::magic_named(
+        "setBigUint64",
+        dv_access,
+        dv_magic(Kind::BigUint64, true),
+        2,
+    ),
+];
+
+pub(super) fn register_dv_methods(vm: &mut Vm, host: HostRef<'_>, p: Value) {
+    install_methods(vm, host, p, DV_METHODS);
+}
+
+fn buffer_receiver(vm: &Vm, this: Value, shared: bool) -> R<ObjectId> {
+    let id = this
+        .as_object()
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::ArrayBuffer)
+        .ok_or_else(|| te("receiver is not an ArrayBuffer"))?;
+    if buffer_is_shared(vm, id) != shared {
+        return Err(te("receiver has the wrong buffer kind"));
+    }
+    Ok(id)
+}
+
+/// ToIndex that keeps the full 2^53 - 1 range for buffer lengths.
+fn to_index_wide(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
+    Ok(bounded_trunc(vm, host, value, MAX_INDEX, "Invalid array buffer length")? as u64)
+}
+
+fn max_option(vm: &mut Vm, host: HostRef<'_>, options: Value, len: u64) -> R<Option<u64>> {
+    if !options.is_object() {
+        return Ok(None);
+    }
+    let atom = vm.atoms.intern("maxByteLength");
+    let value = get_property(vm, host, options, atom)?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let max = to_index_wide(vm, host, value)?;
+    if max < len {
+        return Err(re("maxByteLength is too small"));
+    }
+    Ok(Some(max))
+}
+
+fn buffer_ctor(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+    shared: bool,
+    tag: u64,
+) -> R<Value> {
+    let len = if args.is_empty() {
+        0
+    } else {
+        to_index_wide(vm, host, arg(args, 0))?
+    };
+    let max = max_option(vm, host, arg(args, 1), len)?;
+    let default = if shared {
+        vm.intrinsics.shared_array_buffer_proto
+    } else {
+        vm.intrinsics.array_buffer_proto
+    };
+    let proto = ctor_or_super_proto(vm, host, this, tag, default)?;
+    let message = if shared {
+        "SharedArrayBuffer allocation failed"
+    } else {
+        "ArrayBuffer allocation failed"
+    };
+    let len = u32::try_from(len).map_err(|_| re(message))?;
+    let max = max
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| re(message))?;
+    let resizable = !shared && max.is_some();
+    let growable = shared && max.is_some();
+    let id = alloc_buffer(
+        vm,
+        len,
+        max.unwrap_or(len),
+        resizable,
+        shared,
+        growable,
+        Some(proto),
+    )?;
+    Ok(Value::from_object(id))
+}
+
+pub(super) fn ab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    buffer_ctor(vm, host, this, args, false, TAG_AB)
+}
+
+pub(super) fn sab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    buffer_ctor(vm, host, this, args, true, TAG_SAB)
+}
+
+fn buffer_info(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    shared: bool,
+) -> R<(usize, bool, bool, bool, u32)> {
+    let id = buffer_receiver(vm, this, shared)?;
+    sync_external_buffer(vm, host, id);
+    let (len, detached) = buffer_state(vm, id)?;
+    let (resizable, _, growable, max) = buffer_meta(vm, id);
+    Ok((len, detached, resizable, growable, max))
+}
+
+/// Reads a buffer field by magic tag: 0/5 byteLength, 1/6 maxByteLength,
+/// 2 resizable, 3 detached, 4 immutable, 7 growable.
+pub(super) fn buffer_field_getter(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    _: &[Value],
+    magic: u16,
+) -> R<Value> {
+    if magic == 4 {
+        let id = buffer_receiver(vm, this, false)?;
+        return Ok(b(buffer_is_immutable(vm, id)));
+    }
+    let shared = magic >= 5;
+    let (len, detached, resizable, growable, max) = buffer_info(vm, host, this, shared)?;
+    Ok(match magic {
+        0 => Value::from_number(if detached { 0.0 } else { len as f64 }),
+        1 => {
+            let max = if resizable { max } else { len as u32 };
+            Value::from_number(f64::from(if detached { 0 } else { max }))
+        }
+        2 => b(resizable),
+        3 => b(detached),
+        5 => Value::from_number(len as f64),
+        6 => {
+            let max = if growable { max } else { len as u32 };
+            Value::from_number(f64::from(max))
+        }
+        _ => b(growable),
+    })
+}
+
+fn buffer_slice(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+    shared: bool,
+) -> R<Value> {
+    let id = buffer_receiver(vm, this, shared)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "slice", args) {
+        return result;
+    }
+    sync_external_buffer(vm, host, id);
+    let (total, detached) = buffer_state(vm, id)?;
+    if !shared && detached {
+        return Err(te("detached ArrayBuffer"));
+    }
+    let total = total as u32;
+    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
+    let new_len = end.saturating_sub(start);
+    if !shared && buffer_ref(vm, id)?.is_detached() {
+        return Err(te("detached ArrayBuffer"));
+    }
+    let ctor = if shared {
+        vm.intrinsics.shared_array_buffer_ctor
+    } else {
+        vm.intrinsics.array_buffer_ctor
+    };
+    let default = ctor
+        .map(Value::from_object)
+        .ok_or_else(|| te("missing buffer constructor"))?;
+    let species = species_constructor(vm, host, this, default, is_constructor_value)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        vm.root_temp(species);
+        let length_value = Value::from_number(f64::from(new_len));
+        let result = construct_value_inner(vm, host, species, &[length_value])?;
+        vm.root_temp(result);
+        let kind_name = if shared {
+            "SharedArrayBuffer"
+        } else {
+            "ArrayBuffer"
+        };
+        if result.as_object() == Some(id) {
+            return Err(te(&format!("species returned the same {kind_name}")));
+        }
+        let new_id = result
+            .as_object()
+            .filter(|&id| vm.heap.kind_of(id) == ObjectKind::ArrayBuffer)
+            .ok_or_else(|| te(&format!("species constructor returned a non-{kind_name}")))?;
+        if shared && !buffer_is_shared(vm, new_id) {
+            return Err(te("species returned a non-SharedArrayBuffer"));
+        }
+        if !shared && buffer_is_shared(vm, new_id) {
+            return Err(te("species returned a SharedArrayBuffer"));
+        }
+        let data = buffer_ref(vm, new_id)?;
+        if !shared && data.is_detached() {
+            return Err(te("detached ArrayBuffer"));
+        }
+        sync_external_buffer(vm, host, new_id);
+        let (new_total, new_detached) = buffer_state(vm, new_id)?;
+        if new_detached {
+            return Err(te("detached ArrayBuffer"));
+        }
+        if !shared && buffer_is_immutable(vm, new_id) {
+            return Err(te("immutable ArrayBuffer"));
+        }
+        if new_total < new_len as usize {
+            let what = if shared {
+                "a SharedArrayBuffer"
+            } else {
+                "an ArrayBuffer"
+            };
+            return Err(te(&format!("species returned {what} that is too small")));
+        }
+        sync_external_buffer(vm, host, id);
+        let (avail, detached) = buffer_state(vm, id)?;
+        if detached {
+            return Err(te("detached ArrayBuffer"));
+        }
+        let from = (start as usize).min(avail);
+        let to = (start as usize).saturating_add(new_len as usize).min(avail);
+        if to > from {
+            copy_between(vm, host, id, from, new_id, 0, to - from)?;
+        }
+        Ok(result)
+    })
+}
+
+pub(super) fn ab_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    buffer_slice(vm, host, this, args, false)
+}
+
+pub(super) fn sab_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    buffer_slice(vm, host, this, args, true)
+}
+
+pub(super) fn ab_slice_to_immutable(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let id = buffer_receiver(vm, this, false)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "sliceToImmutable", args) {
+        return result;
+    }
+    sync_external_buffer(vm, host, id);
+    let (detached, total) = {
+        let data = buffer_ref(vm, id)?;
+        (data.is_detached(), buffer_byte_len(vm, id) as u32)
+    };
+    if detached {
+        return Err(te("detached ArrayBuffer"));
+    }
+    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
+    let new_len = end.saturating_sub(start);
+    sync_external_buffer(vm, host, id);
+    let (detached, current) = {
+        let data = buffer_ref(vm, id)?;
+        (data.is_detached(), buffer_byte_len(vm, id) as u32)
+    };
+    if detached {
+        return Err(te("detached ArrayBuffer"));
+    }
+    if current < end {
+        return Err(re("ArrayBuffer length is smaller than resolved end"));
+    }
+    let bytes = if new_len == 0 {
+        Vec::new()
+    } else {
+        copy_bytes(vm, host, id, start as usize, new_len as usize)?
+    };
+    let proto = vm.intrinsics.array_buffer_proto;
+    let id = alloc_immutable_buffer_parts(vm, bytes, new_len, proto);
+    Ok(Value::from_object(id))
+}
+
+pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let id = buffer_receiver(vm, this, false)?;
+    if external_buffer_handle(vm, id).is_some() {
+        if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
+            return result;
+        }
+        return Err(te("host cannot resize ArrayBuffer"));
+    }
+    let (resizable, _, _, max) = buffer_meta(vm, id);
+    if !resizable {
+        return Err(te("ArrayBuffer is not resizable"));
+    }
+    let new_len = to_index(vm, host, arg(args, 0))?;
+    data_view::resize(&mut *buffer_mut(vm, id)?, new_len, Some(max))?;
+    sync_buffer_views(vm, id);
+    Ok(Value::UNDEFINED)
+}
+
+fn transfer_state(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<(ObjectId, u32)> {
+    let id = buffer_receiver(vm, this, false)?;
+    sync_external_buffer(vm, host, id);
+    let current = buffer_byte_len(vm, id) as u32;
+    let new_len = if arg(args, 0).is_undefined() {
+        current
+    } else {
+        to_index(vm, host, arg(args, 0))?
+    };
+    sync_external_buffer(vm, host, id);
+    if buffer_ref(vm, id)?.is_detached() {
+        return Err(te("detached ArrayBuffer"));
+    }
+    if buffer_is_immutable(vm, id) {
+        return Err(te("immutable ArrayBuffer"));
+    }
+    Ok((id, new_len))
+}
+
+#[derive(Clone, Copy)]
+enum TransferMode {
+    Resizable,
+    Fixed,
+    Immutable,
+}
+
+fn transfer_builtin(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+    mode: TransferMode,
+) -> R<Value> {
+    let external_method = match mode {
+        TransferMode::Resizable => "transfer",
+        TransferMode::Fixed => "transferToFixedLength",
+        TransferMode::Immutable => "transferToImmutable",
+    };
+    if let Ok(id) = buffer_receiver(vm, this, false)
+        && external_buffer_handle(vm, id).is_some()
+    {
+        if let Some(result) = external_buffer_call(vm, host, this, external_method, args) {
+            return result;
+        }
+        return Err(te("host cannot transfer ArrayBuffer"));
+    }
+    let (id, new_len) = transfer_state(vm, host, this, args)?;
+    let (resizable, _, _, max) = buffer_meta(vm, id);
+    let keep = matches!(mode, TransferMode::Resizable) && resizable;
+    let moved = data_view::transfer(&mut *buffer_mut(vm, id)?, new_len, keep.then_some(max))?;
+    sync_buffer_views(vm, id);
+    let proto = vm.intrinsics.array_buffer_proto;
+    let next = if matches!(mode, TransferMode::Immutable) {
+        alloc_immutable_buffer_parts(vm, moved, new_len, proto)
+    } else {
+        let (out_max, out_resizable) = if keep { (max, true) } else { (new_len, false) };
+        alloc_buffer_parts(vm, moved, out_max, out_resizable, false, false, proto)
+    };
+    Ok(Value::from_object(next))
+}
+
+pub(super) fn ab_transfer_immutable(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    transfer_builtin(vm, host, this, args, TransferMode::Immutable)
+}
+
+pub(super) fn ab_transfer(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    transfer_builtin(vm, host, this, args, TransferMode::Resizable)
+}
+
+pub(super) fn ab_to_fixed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    transfer_builtin(vm, host, this, args, TransferMode::Fixed)
+}
+
+pub(super) fn ab_is_view(vm: &mut Vm, _: HostRef<'_>, _: Value, args: &[Value]) -> R<Value> {
+    let is_view = arg(args, 0)
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::TypedArray);
+    Ok(b(is_view))
+}
+
+pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let id = buffer_receiver(vm, this, true)?;
+    if external_buffer_handle(vm, id).is_some() {
+        if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
+            return result;
+        }
+        return Err(te("host cannot grow SharedArrayBuffer"));
+    }
+    let (_, _, growable, max) = buffer_meta(vm, id);
+    if !growable {
+        return Err(te("SharedArrayBuffer is not growable"));
+    }
+    let new_len = to_index(vm, host, arg(args, 0))?;
+    let current = buffer_byte_len(vm, id) as u32;
+    if new_len < current || new_len > max {
+        return Err(re("invalid SharedArrayBuffer length"));
+    }
+    data_view::resize(&mut *buffer_mut(vm, id)?, new_len, Some(max))?;
+    sync_buffer_views(vm, id);
+    Ok(Value::UNDEFINED)
+}

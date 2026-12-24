@@ -1,0 +1,328 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::{STATIC_LATIN1, StringArena, StringKind, ascii};
+use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_low_surrogate};
+use crate::value::StringId;
+
+/// A string as the regular expression engines read it. Text outside ASCII is always UTF-16, so
+/// that a match offset is a string index and never needs a translation pass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TextView<'a> {
+    Ascii(&'a str),
+    Wide(&'a [u16]),
+}
+
+impl TextView<'_> {
+    /// Where a global loop resumes after an empty match. Unicode patterns must not restart in the
+    /// middle of a surrogate pair.
+    pub(crate) fn after_empty(self, index: u32, unicode: bool) -> u32 {
+        match self {
+            Self::Wide(units) if unicode => advance_string_index(units, index, true),
+            _ => index.saturating_add(1),
+        }
+    }
+
+    /// Where a unicode match starts when it is asked to start at `index`. A surrogate pair is one
+    /// character, and regress runs off the front of a text that it enters halfway through one.
+    pub(crate) fn character_start(self, index: usize) -> usize {
+        let Self::Wide(units) = self else {
+            return index;
+        };
+        match (index.checked_sub(1), units.get(index)) {
+            (Some(before), Some(&unit))
+                if is_low_surrogate(unit) && is_high_surrogate(units[before]) =>
+            {
+                before
+            }
+            _ => index,
+        }
+    }
+}
+
+/// The text of a string in the form the heap keeps it. A slice lends its range of the string it
+/// was cut from, so no kind of string is copied or checked for this.
+#[derive(Clone, Copy)]
+enum Stored<'a> {
+    Ascii(&'a str),
+    Latin1(&'a [u8]),
+    Utf16(&'a [u16]),
+}
+
+pub(super) const STATIC_TEXT: &str = match core::str::from_utf8(&STATIC_LATIN1) {
+    Ok(text) => text,
+    Err(_) => "",
+};
+
+/// The last long string that had to be widened. A script that calls `exec` in a loop would
+/// otherwise widen its whole subject for every match, which is quadratic in the subject.
+#[derive(Clone, Debug)]
+pub(super) struct ViewCache {
+    id: StringId,
+    units: Box<[u16]>,
+}
+
+impl Default for ViewCache {
+    fn default() -> Self {
+        Self {
+            id: StringId::EMPTY,
+            units: Box::default(),
+        }
+    }
+}
+
+impl ViewCache {
+    /// Strings never change, so a copy is only wrong once its id names another string.
+    /// The arena drops it when it frees this one.
+    pub(super) fn id(&self) -> StringId {
+        self.id
+    }
+}
+
+/// Shorter text is widened on the stack, which costs less than keeping a copy of it. Skipping it
+/// also stops short tokens from evicting the long subject they were cut from.
+const CACHED_LENGTH: usize = 128;
+
+impl StringArena {
+    fn stored(&mut self, id: StringId) -> Stored<'_> {
+        let (root, offset, len) = self.resolve_flat(id);
+        let range = offset as usize..offset as usize + len as usize;
+        let Some(data) = self.get(root) else {
+            // The other strings are static. They are empty or one ASCII character, and their id
+            // is the character plus one.
+            let end = root.0 as usize;
+            let text = STATIC_TEXT.get(end.saturating_sub(1)..end);
+            return Stored::Ascii(text.unwrap_or(""));
+        };
+        let stored = match &data.kind {
+            StringKind::Ascii(text) => text.get(range).map(Stored::Ascii),
+            StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => self
+                .shared_text(*start)
+                .and_then(|text| text.get(range))
+                .map(Stored::Ascii),
+            StringKind::Latin1(bytes) => bytes.get(range).map(Stored::Latin1),
+            StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
+            StringKind::Slice { .. } | StringKind::Rope { .. } => None,
+        };
+        stored.unwrap_or(Stored::Ascii(""))
+    }
+
+    /// Fast path for slicing a flat string into a slice view or inline short ASCII copy.
+    /// Returns `None` for ropes, nested slices, full-string slices, or larger copies.
+    #[inline(always)]
+    pub(super) fn fast_flat_slice(
+        &mut self,
+        parent: StringId,
+        start: u32,
+        len: u32,
+    ) -> Option<StringId> {
+        let data = self.get(parent)?;
+        if matches!(
+            data.kind,
+            StringKind::Slice { .. } | StringKind::Rope { .. }
+        ) {
+            return None;
+        }
+        let parent_len = data.kind.len();
+        if start >= parent_len || len == 0 {
+            return None;
+        }
+        let clamped = len.min(parent_len - start);
+        let small = !matches!(data.kind, StringKind::Utf16(_))
+            && parent_len > 64
+            && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
+        if !small && !(start == 0 && clamped == parent_len) {
+            let ascii = data.traits.is_ascii();
+            let kind = StringKind::Slice {
+                parent,
+                start,
+                len: clamped,
+            };
+            return Some(self.alloc_with_ascii(kind, ascii));
+        }
+        if small
+            && clamped > 1
+            && clamped as usize <= ascii::SHORT
+            && let StringKind::Ascii(text) = &data.kind
+            && let Some(bytes) = text
+                .as_bytes()
+                .get(start as usize..start as usize + clamped as usize)
+            && let Some(short) = ascii::AsciiText::short_ascii(bytes)
+        {
+            return Some(self.alloc_with_ascii(StringKind::Ascii(short), true));
+        }
+        None
+    }
+
+    /// Lends `id` to a matcher, as UTF-16 if `wide` is set. Only Latin-1 text outside ASCII has
+    /// to be converted without that, because UTF-8 and UTF-16 both store it differently.
+    pub(crate) fn with_view<T>(
+        &mut self,
+        id: StringId,
+        wide: bool,
+        read: impl FnOnce(TextView<'_>) -> T,
+    ) -> T {
+        if let Some(data) = self.get(id) {
+            match &data.kind {
+                StringKind::Ascii(text) if !wide => return read(TextView::Ascii(text.as_str())),
+                StringKind::Utf16(units) => return read(TextView::Wide(units)),
+                _ => {}
+            }
+        }
+        let widened = self.view.id == id;
+        let bytes = match self.stored(id) {
+            Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),
+            Stored::Utf16(units) => return read(TextView::Wide(units)),
+            Stored::Ascii(text) => text.as_bytes(),
+            Stored::Latin1(bytes) => bytes,
+        };
+        if bytes.len() < CACHED_LENGTH {
+            let mut units = [0u16; CACHED_LENGTH];
+            for (unit, &byte) in units.iter_mut().zip(bytes) {
+                *unit = u16::from(byte);
+            }
+            return read(TextView::Wide(&units[..bytes.len()]));
+        }
+        if !widened {
+            let units = bytes.iter().map(|&byte| u16::from(byte)).collect();
+            self.view = ViewCache { id, units };
+        }
+        read(TextView::Wide(&self.view.units))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::string::Text;
+
+    fn latin1(arena: &mut StringArena, id: StringId) -> Option<&[u8]> {
+        match arena.read(id) {
+            Text::Latin1(bytes) => Some(bytes),
+            Text::Utf16(_) => None,
+        }
+    }
+
+    fn text(arena: &mut StringArena, id: StringId, wide: bool) -> (bool, Vec<u16>) {
+        arena.with_view(id, wide, |view| match view {
+            TextView::Ascii(text) => (true, text.encode_utf16().collect()),
+            TextView::Wide(units) => (false, units.to_vec()),
+        })
+    }
+
+    fn address(arena: &mut StringArena, id: StringId) -> usize {
+        arena.with_view(id, false, |view| match view {
+            TextView::Ascii(text) => text.as_ptr() as usize,
+            TextView::Wide(units) => units.as_ptr() as usize,
+        })
+    }
+
+    #[test]
+    fn views_agree_with_code_units_on_every_repeat() {
+        let mut arena = StringArena::new();
+        let ascii = "ab".repeat(CACHED_LENGTH);
+        for source in ["", "a", "\0", "abc", "caf\u{e9}", "\u{3b1}b", &ascii] {
+            for source in [source.to_owned(), format!("{ascii}\u{e9}{source}")] {
+                let whole = arena.intern_str(&source);
+                let len = arena.len(whole);
+                let tail = arena.slice_view(whole, 1, len);
+                let rope = arena.rope(tail, whole);
+                for id in [whole, tail, rope, whole] {
+                    let expected = arena.code_units(id);
+                    let is_plain = expected.iter().all(|&unit| unit < 0x80);
+                    for wide in [false, false, false, true, true, false] {
+                        let (is_ascii, units) = text(&mut arena, id, wide);
+                        assert_eq!(units, expected);
+                        assert!(!is_ascii || (is_plain && !wide));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_and_utf16_text_is_lent_from_where_it_is_stored() {
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_latin1(&[b'x'; 1000]);
+        let wide = arena.intern_utf16(&[0x3b1; 1000]);
+        for (whole, unit_size) in [(ascii, 1), (wide, 2)] {
+            let slice = arena.slice_view(whole, 300, 500);
+            let inner = arena.slice_view(slice, 100, 200);
+            let start = address(&mut arena, whole);
+            let bytes = arena.live_bytes();
+            for (id, offset) in [(whole, 0), (slice, 300), (inner, 400)] {
+                assert_eq!(address(&mut arena, id), start + offset * unit_size);
+            }
+            assert_eq!(arena.live_bytes(), bytes);
+            assert!(arena.view.units.is_empty());
+        }
+    }
+
+    #[test]
+    fn matches_start_at_the_front_of_a_surrogate_pair() {
+        let view = TextView::Wide(&[0xd83d, 0xde00, 0xde00, 0x61, 0xd83d]);
+        let starts = [0, 1, 2, 3, 4, 5].map(|index| view.character_start(index));
+        assert_eq!(starts, [0, 0, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_long_text_is_widened_once() {
+        let mut arena = StringArena::new();
+        let long = arena.intern_latin1(&[0xe9; CACHED_LENGTH]);
+        let first = address(&mut arena, long);
+        let short = arena.intern_latin1(b"caf\xe9");
+        assert_eq!(text(&mut arena, short, false).1, [0x63, 0x61, 0x66, 0xe9]);
+        let ascii = arena.intern_latin1(&[b'x'; CACHED_LENGTH]);
+        assert!(text(&mut arena, ascii, false).0);
+        assert!(arena.view.id == long);
+        assert_eq!(address(&mut arena, long), first);
+    }
+
+    #[test]
+    fn a_freed_id_drops_its_view() {
+        let mut arena = StringArena::new();
+        let first = arena.intern_latin1(&[0xe9; CACHED_LENGTH]);
+        text(&mut arena, first, false);
+        assert!(!arena.view.units.is_empty());
+        arena.sweep(true, drop);
+        assert!(arena.view.units.is_empty());
+        let second = arena.intern_latin1(&[0xe8; CACHED_LENGTH]);
+        assert_eq!(first, second);
+        assert_eq!(text(&mut arena, second, false).1, [0xe8; CACHED_LENGTH]);
+    }
+
+    #[test]
+    fn adopted_text_equals_interned_text() {
+        let mut arena = StringArena::new();
+        for bytes in [&b""[..], b"a", b"\xe9", b"abc", b"caf\xe9", b"\xc3\xa9"] {
+            let interned = arena.intern_latin1(bytes);
+            let before = arena.live_bytes();
+            let adopted = arena.adopt_latin1(bytes.to_vec());
+            assert_eq!(arena.code_units(adopted), arena.code_units(interned));
+            assert_eq!(arena.is_ascii(adopted), arena.is_ascii(interned));
+            assert_eq!(latin1(&mut arena, adopted), Some(bytes));
+            let added = if adopted.is_gc_managed() {
+                bytes.len()
+            } else {
+                0
+            };
+            assert_eq!(arena.live_bytes(), before + added);
+        }
+    }
+
+    #[test]
+    fn slices_flatten_from_their_own_range() {
+        let mut arena = StringArena::new();
+        let latin = arena.intern_latin1(b"xxcaf\xe9yy");
+        let cut = arena.slice(latin, 2, 4);
+        assert_eq!(latin1(&mut arena, cut), Some(&b"caf\xe9"[..]));
+        assert_eq!(arena.code_units(cut), [0x63, 0x61, 0x66, 0xe9]);
+        assert_eq!(arena.as_latin1(cut), Some(&b"caf\xe9"[..]));
+        let wide = arena.intern_utf16(&[0x3b1, 0x61, 0x62, 0x3b2]);
+        let narrow = arena.slice(wide, 1, 2);
+        assert_eq!(latin1(&mut arena, narrow), None);
+        assert_eq!(arena.code_units(narrow), [0x61, 0x62]);
+        assert_eq!(arena.as_latin1(narrow), Some(&b"ab"[..]));
+    }
+}

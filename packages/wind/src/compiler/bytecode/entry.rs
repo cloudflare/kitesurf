@@ -1,0 +1,346 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! What a call has to know about a function. Working it out once per function leaves a single
+//! word to read per call, which matters for functions that do little more than return.
+
+use super::{Chunk, ChunkBody, ChunkFlags, ExtOp, Opcode, decode_a, decode_op};
+
+/// Set in the operand `c` of `Call` when no register holds a receiver. The call fills it in,
+/// which saves an instruction in front of every call that is not a method call.
+pub(crate) const NO_RECEIVER: u8 = 1;
+/// The operand `bx` of a `Return` that ignores its register. Most functions that return nothing
+/// would otherwise load `undefined` first.
+pub(crate) const RETURN_UNDEFINED: u16 = 1;
+
+/// The number of registers, the number of parameters and the flags below. Zero stands for a
+/// function that has not run since its code was loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Entry(u64);
+
+impl Entry {
+    /// Set for every function that can run. The other kinds of call start with it when they
+    /// have checked the function in their own way.
+    pub(crate) const RUNS: u64 = 1 << 32;
+    /// A plain call only needs a frame. It does more for generators, async functions and bound
+    /// functions, and it throws for classes, which only their closure tells apart.
+    pub(crate) const CALLS: u64 = 1 << 33;
+    /// `new` only needs an instance and a frame. For the constructor of a class that is true
+    /// once `CreateClass` has marked the closure, hence the second flag.
+    pub(crate) const CONSTRUCTS: u64 = 1 << 34;
+    pub(crate) const CONSTRUCTS_CLASS: u64 = 1 << 35;
+    pub(crate) const STRICT: u64 = 1 << 36;
+    /// The function sees the global object or a wrapper when its receiver is not an object.
+    /// Strict functions take any receiver as it is, and arrow functions ignore theirs.
+    pub(crate) const CONVERTS_THIS: u64 = 1 << 37;
+    pub(crate) const CAPTURES: u64 = 1 << 38;
+    /// The frame can go on after it was suspended: a generator in the loop that asks for its next
+    /// value, an async function in a job. Async generators do more, and go another way.
+    pub(crate) const RESUMES: u64 = 1 << 39;
+    /// Stands for another function. Its own code only runs for `new`.
+    pub(crate) const BINDS: u64 = 1 << 40;
+    /// A derived class constructor with code of its own rather than the empty default.
+    /// `new` starts it with an empty `this` and leaves allocation to `super()`.
+    pub(crate) const CONSTRUCTS_DERIVED: u64 = 1 << 41;
+    /// The function reads `new.target`, calls `super()`, or runs direct `eval`.
+    /// Callers with a different `new.target` then have to keep it in a cold frame.
+    pub(crate) const NEEDS_NEW_TARGET: u64 = 1 << 42;
+    pub(crate) const ASYNC_SYNC: u64 = 1 << 43;
+
+    /// Returns `None` for code that could run past its end. The interpreter loop relies on the
+    /// last instruction, as comparing the position with the length each time would cost more.
+    fn of(body: &ChunkBody) -> Option<Self> {
+        if !ends_safely(body) {
+            return None;
+        }
+        const UNUSUAL: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::BOUND;
+        const NEVER_NEW: u16 =
+            UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD | ChunkFlags::DERIVED_CTOR;
+        let flags = body.flags;
+        let resumes = flags.has(ChunkFlags::GENERATOR) != flags.has(ChunkFlags::ASYNC);
+        let derived = flags.has(ChunkFlags::DERIVED_CTOR)
+            && !flags.has(UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD)
+            && !is_default_derived_body(body);
+        let constructible = !flags.has(UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD);
+        // A lazy stub hides the code that reads `new.target` until the first call, so it
+        // has to keep the cold frame that a function reading it may need.
+        let needs_new_target = flags.has(ChunkFlags::BOUND)
+            || (constructible && (body.lazy_id().is_some() || reads_new_target(body)));
+        let constructs = if flags.has(ChunkFlags::CONSTRUCTOR) {
+            Self::CONSTRUCTS_CLASS
+        } else {
+            Self::CONSTRUCTS
+        };
+        let async_sync = flags.has(ChunkFlags::ASYNC)
+            && !flags.has(ChunkFlags::GENERATOR | ChunkFlags::BOUND)
+            && body.lazy_id().is_none()
+            && !has_await(body);
+        let mut word = u64::from(body.max_regs) | (u64::from(body.param_count) << 16) | Self::RUNS;
+        for (applies, bit) in [
+            (!flags.has(UNUSUAL), Self::CALLS),
+            (!flags.has(NEVER_NEW), constructs),
+            (flags.has(ChunkFlags::STRICT), Self::STRICT),
+            (
+                !flags.has(ChunkFlags::STRICT | ChunkFlags::ARROW),
+                Self::CONVERTS_THIS,
+            ),
+            (!body.upvalues.is_empty(), Self::CAPTURES),
+            (resumes, Self::RESUMES),
+            (flags.has(ChunkFlags::BOUND), Self::BINDS),
+            (derived, Self::CONSTRUCTS_DERIVED),
+            (needs_new_target, Self::NEEDS_NEW_TARGET),
+            (async_sync, Self::ASYNC_SYNC),
+        ] {
+            word |= if applies { bit } else { 0 };
+        }
+        Some(Self(word))
+    }
+
+    /// Whether any flag in `flags` is set.
+    #[inline(always)]
+    pub(crate) const fn has(self, flags: u64) -> bool {
+        self.0 & flags != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn registers(self) -> usize {
+        self.0 as u16 as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn parameters(self) -> usize {
+        (self.0 >> 16) as u16 as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn from_raw(bits: u64) -> Self {
+        Self(bits)
+    }
+}
+
+fn is_default_derived_body(body: &ChunkBody) -> bool {
+    body.code.len() == 2
+        && decode_op(body.code[0]) == Opcode::LoadPrim
+        && decode_op(body.code[1]) == Opcode::Return
+        && body.param_count == 0
+        && body.consts.is_empty()
+        && body.atoms.is_empty()
+        && body.ics.is_empty()
+        && body.upvalues.is_empty()
+        && body.handlers.is_empty()
+        && body.child_chunks.is_empty()
+}
+
+fn has_await(body: &ChunkBody) -> bool {
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::Await as u8 {
+            return true;
+        }
+        pc += crate::compiler::verify::instruction_words(word);
+    }
+    false
+}
+
+fn reads_new_target(body: &ChunkBody) -> bool {
+    if body.flags.has(ChunkFlags::DERIVED_CTOR | ChunkFlags::BOUND) {
+        return true;
+    }
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Ext {
+            let op = decode_a(word);
+            let reads = op == ExtOp::GetNewTarget as u8
+                || op == ExtOp::CallDirectEval as u8
+                || op == ExtOp::SuperConstruct as u8;
+            if reads {
+                return true;
+            }
+        }
+        pc += crate::compiler::verify::instruction_words(word);
+    }
+    false
+}
+
+pub(crate) fn ends_safely_code(code: &[u32]) -> bool {
+    let mut pc = 0usize;
+    let mut last = None;
+    while pc < code.len() {
+        let word = code[pc];
+        let width = crate::compiler::instruction_words(word);
+        if pc + width > code.len() {
+            return false;
+        }
+        last = Some((pc, word));
+        pc += width;
+    }
+    let Some((last_pc, word)) = last else {
+        return false;
+    };
+    match decode_op(word) {
+        Opcode::Return => true,
+        Opcode::Ext => last_pc + 2 == code.len() && decode_a(word) == ExtOp::Throw as u8,
+        _ => false,
+    }
+}
+
+fn ends_safely(body: &ChunkBody) -> bool {
+    ends_safely_code(&body.code)
+}
+
+impl Chunk {
+    /// Returns the code when one of `flags` is set for it, together with all that is known
+    /// about it. Code that was evicted and loaded again is looked at again.
+    #[inline(always)]
+    pub(crate) fn enter(&mut self, flags: u64) -> Option<(Entry, &ChunkBody)> {
+        if !self.entry.has(flags) {
+            self.first_entry(flags)?;
+        }
+        Some((self.entry, self.as_resident()?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_entry(&mut self, flags: u64) -> Option<()> {
+        if self.entry.has(Entry::RUNS) {
+            return None;
+        }
+        let body = self.as_resident_mut()?;
+        let entry = Entry::of(body)?;
+        body.flags.0 |= ChunkFlags::HAS_RUN;
+        self.entry = entry;
+        entry.has(flags).then_some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::bytecode::{UpvalueDesc, encode_abc, encode_abx};
+
+    fn entry(flags: u16) -> Entry {
+        let mut chunk = Chunk::resident(ChunkBody {
+            flags: ChunkFlags(flags),
+            max_regs: 300,
+            param_count: 7,
+            code: vec![encode_abx(Opcode::Return, 0, 0)],
+            ..ChunkBody::default()
+        });
+        chunk.enter(Entry::RUNS).expect("code that returns").0
+    }
+
+    #[test]
+    fn each_kind_of_function_can_be_entered_its_own_way() {
+        const WAYS: [u64; 3] = [Entry::CALLS, Entry::CONSTRUCTS, Entry::CONSTRUCTS_CLASS];
+        for (flags, expected) in [
+            (0, [true, true, false]),
+            (ChunkFlags::STRICT, [true, true, false]),
+            (ChunkFlags::ARROW, [true, false, false]),
+            (ChunkFlags::METHOD, [true, false, false]),
+            (ChunkFlags::CONSTRUCTOR, [true, false, true]),
+            (ChunkFlags::DERIVED_CTOR, [true, false, false]),
+            (ChunkFlags::GENERATOR, [false; 3]),
+            (ChunkFlags::ASYNC | ChunkFlags::ARROW, [false; 3]),
+            (ChunkFlags::ASYNC | ChunkFlags::GENERATOR, [false; 3]),
+            (ChunkFlags::BOUND, [false; 3]),
+        ] {
+            let entry = entry(flags);
+            assert_eq!(WAYS.map(|way| entry.has(way)), expected, "{flags:#x}");
+            assert_eq!((entry.registers(), entry.parameters()), (300, 7));
+            const SUSPENDS: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC;
+            let resumes = !matches!(flags & SUSPENDS, 0 | SUSPENDS);
+            assert_eq!(entry.has(Entry::RESUMES), resumes, "{flags:#x}");
+            assert_eq!(entry.has(Entry::BINDS), flags == ChunkFlags::BOUND);
+        }
+        assert!(entry(0).has(Entry::CONVERTS_THIS));
+        assert!(!entry(ChunkFlags::ARROW).has(Entry::CONVERTS_THIS));
+        assert!(!entry(ChunkFlags::STRICT).has(Entry::CONVERTS_THIS));
+    }
+
+    #[test]
+    fn derived_and_new_target_entry_flags() {
+        let ret = encode_abx(Opcode::Return, 0, 0);
+        let load = encode_abx(Opcode::LoadPrim, 0, 0);
+        let ext = |op: ExtOp| [encode_abx(Opcode::Ext, op as u8, 0), 0];
+        let make = |flags: u16, param_count: u16, code: Vec<u32>| {
+            let mut chunk = Chunk::resident(ChunkBody {
+                flags: ChunkFlags(flags),
+                max_regs: 300,
+                param_count,
+                code,
+                ..ChunkBody::default()
+            });
+            chunk.enter(Entry::RUNS).expect("code that ends").0
+        };
+        let derived = make(
+            ChunkFlags::DERIVED_CTOR,
+            7,
+            [ext(ExtOp::SuperConstruct), [load, ret]].concat(),
+        );
+        assert!(derived.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(derived.has(Entry::NEEDS_NEW_TARGET));
+
+        let default = make(ChunkFlags::DERIVED_CTOR, 0, vec![load, ret]);
+        assert!(!default.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(default.has(Entry::NEEDS_NEW_TARGET));
+
+        let base = make(ChunkFlags::CONSTRUCTOR, 7, vec![ret]);
+        assert!(!base.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(!base.has(Entry::NEEDS_NEW_TARGET));
+
+        let add_wrap = encode_abx(Opcode::AddWrap, 0, 0);
+        let payload = encode_abx(Opcode::Ext, ExtOp::GetNewTarget as u8, 0);
+        let skipped = make(ChunkFlags::CONSTRUCTOR, 7, vec![add_wrap, payload, ret]);
+        assert!(!skipped.has(Entry::NEEDS_NEW_TARGET));
+        for op in [ExtOp::GetNewTarget, ExtOp::CallDirectEval] {
+            let body = [vec![add_wrap, 0], ext(op).to_vec(), vec![ret]].concat();
+            let entry = make(ChunkFlags::CONSTRUCTOR, 7, body);
+            assert!(!entry.has(Entry::CONSTRUCTS_DERIVED));
+            assert!(entry.has(Entry::NEEDS_NEW_TARGET));
+        }
+
+        let bound = make(ChunkFlags::BOUND, 7, vec![ret]);
+        assert!(!bound.has(Entry::CONSTRUCTS_DERIVED));
+        assert!(bound.has(Entry::NEEDS_NEW_TARGET));
+    }
+
+    #[test]
+    fn only_code_that_ends_can_run() {
+        let mut chunk = Chunk::resident(ChunkBody::default());
+        assert!(chunk.enter(Entry::RUNS).is_none());
+        let body = chunk.as_resident_mut().expect("resident");
+        body.code.push(encode_abx(Opcode::Return, 0, 0));
+        body.upvalues.push(UpvalueDesc {
+            is_local: true,
+            index: 0,
+        });
+        assert!(chunk.enter(Entry::CONSTRUCTS_CLASS).is_none());
+        let (entry, body) = chunk.enter(Entry::CALLS).expect("code that returns");
+        assert!(entry.has(Entry::CAPTURES) && body.flags.has(ChunkFlags::HAS_RUN));
+    }
+
+    #[test]
+    fn a_two_word_ext_payload_is_not_a_final_instruction() {
+        let body = ChunkBody {
+            code: vec![
+                encode_abc(Opcode::Ext, ExtOp::Nop as u8, 0, 0),
+                Opcode::Return as u32,
+            ],
+            ..ChunkBody::default()
+        };
+        assert!(!ends_safely(&body));
+        let throwing = ChunkBody {
+            code: vec![encode_abc(Opcode::Ext, ExtOp::Throw as u8, 0, 0), 0],
+            ..ChunkBody::default()
+        };
+        assert!(ends_safely(&throwing));
+    }
+}

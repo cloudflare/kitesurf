@@ -147,6 +147,7 @@ cargo_workspaces.patched(
         "icu_segmenter-2.4.0": "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710",
         "jpeg-encoder-0.7.0": "0b0b36cbb4e6704f12f5b5d7b01dac593982c6550859ebd5a66fb15c9ea27fd5",
         "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
+        "regress-0.12.0": "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1",
         "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
         "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
         "stylo-0.25.0": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
@@ -166,11 +167,17 @@ cargo_workspaces.workspace(
     lockfile = "//:Cargo.lock",
     members = {
         "packages/core": "//packages/core:Cargo.toml",
+        "packages/wind": "//packages/wind:Cargo.toml",
         "packages/wave-dom": "//packages/wave-dom:Cargo.toml",
         "packages/wave-layout": "//packages/wave-layout:Cargo.toml",
         "packages/wave-paint": "//packages/wave-paint:Cargo.toml",
         "packages/wave-text": "//packages/wave-text:Cargo.toml",
     },
+)
+cargo_workspaces.workspace(
+    name = "cargo_ws_wind",
+    lockfile = "//:Cargo.lock",
+    members = {"packages/wind": "//packages/wind:Cargo.toml"},
 )
 cargo_workspaces.workspace(
     name = "cargo_ws_renderer",
@@ -210,6 +217,7 @@ use_repo(
     "cargo_vendor",
     "cargo_ws_memprof",
     "cargo_ws_core",
+    "cargo_ws_wind",
     "cargo_ws_renderer",
     "cargo_ws_scene_host",
     "cargo_ws_wasm_bindgen",
@@ -221,6 +229,14 @@ crate.from_cargo(
     cargo_lockfile = "@cargo_ws_core//:Cargo.lock",
     host_tools = "@rust_tools",
     manifests = ["@cargo_ws_core//:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
+)
+crate.from_cargo(
+    name = "crates_wind",
+    cargo_lockfile = "@cargo_ws_wind//:Cargo.lock",
+    host_tools = "@rust_tools",
+    manifests = ["@cargo_ws_wind//:Cargo.toml"],
     skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = RUST_HOST_TRIPLES + ["wasm32-unknown-unknown"],
 )
@@ -335,6 +351,7 @@ use_repo(
     "crates_rust_check",
     "crates_scene_host",
     "crates_wasm_bindgen",
+    "crates_wind",
 )
 use_repo(
     crate,
@@ -700,6 +717,15 @@ bazelflare_profiles.profile(
         "instance": "standard-4",
         "max-vcpu": "400",
         "slots": "2",
+    },
+)
+bazelflare_profiles.profile(
+    name = "rust_lto",
+    exec_properties = {
+        "idle-ms": "120000",
+        "instance": "standard-4",
+        "max-vcpu": "400",
+        "slots": "1",
     },
 )
 bazelflare_profiles.profile(

@@ -20,6 +20,7 @@
 resolver = "2"
 members = [
   "packages/core",
+  "packages/wind",
   "packages/wave-dom",
   "packages/wave-layout",
   "packages/wave-paint",
@@ -62,6 +63,7 @@ crc32fast = "1"
 wuff = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 smallvec = "1"
+talc = { version = "=4.4.3", default-features = false }
 # `float_roundtrip` is what `boa_engine` enables, so the workspace unifies on the same
 # serde_json build and `JSON.parse` keeps its exact IEEE-754 rounding.
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -122,6 +124,8 @@ wasm-bindgen = { path = "packages/core/target/vendor-patched/wasm-bindgen-0.2.13
 wasm-bindgen-macro-support = { path = "packages/core/target/vendor-patched/wasm-bindgen-macro-support-0.2.130" }
 wasm-bindgen-cli-support = { path = "packages/core/target/vendor-patched/wasm-bindgen-cli-support-0.2.130" }
 js-sys = { path = "packages/core/target/vendor-patched/js-sys-0.3.107" }
+# Patched so regex matching takes a step budget and charges VM fuel.
+regress = { path = "packages/core/target/vendor-patched/regress-0.12.0" }
 
 [profile.release]
 opt-level = 3

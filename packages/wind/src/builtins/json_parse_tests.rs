@@ -1,0 +1,280 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::atom::AtomTable;
+use crate::builtins::json_codec::json_parse_into_heap;
+use crate::heap::Heap;
+
+fn eval(source: &str) -> String {
+    crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn parse_error_message(json: &str) -> String {
+    let source =
+        format!("var m = ''; try {{ JSON.parse('{json}') }} catch (e) {{ m = e.message }} m");
+    eval(&source)
+}
+
+#[test]
+fn parse_borrows_and_restores_ascii_strings_slices_ropes_and_errors() {
+    assert_eq!(
+        eval(
+            "var s = '{\"alpha\":1,\"beta\":[2,3],\"gamma\":\"long-string-value-here\"}'; var o = JSON.parse(s); [s === '{\"alpha\":1,\"beta\":[2,3],\"gamma\":\"long-string-value-here\"}', o.alpha, o.beta.join(','), o.gamma].join('|')"
+        ),
+        "true|1|2,3|long-string-value-here"
+    );
+    assert_eq!(
+        eval(
+            "var s = '{\"alpha\":1,\"broken\":01,\"tail\":\"aaaaaaaaaaaaaaaaaaaa\"}'; var msg = ''; try { JSON.parse(s); } catch (e) { msg = e.name + ':' + e.message; } (s === '{\"alpha\":1,\"broken\":01,\"tail\":\"aaaaaaaaaaaaaaaaaaaa\"}') + '|' + msg"
+        ),
+        "true|SyntaxError:Unexpected number in JSON at position 21 (line 1 column 22)"
+    );
+    assert_eq!(
+        eval(
+            "var s = '{\"alpha\":123456,\"beta\":\"hello-world-long\"}'; var seen = ''; var o = JSON.parse(s, function(k, v, ctx) { if (k === 'alpha') seen = s + '|' + ctx.source; return v; }); seen + '|' + o.beta"
+        ),
+        "{\"alpha\":123456,\"beta\":\"hello-world-long\"}|123456|hello-world-long"
+    );
+    let x80 = "x".repeat(80);
+    let slice = format!(
+        "var s = 'PREFIX{{\"v\":42,\"p\":\"{x80}\"}}'; var j = s.slice(6); var o = JSON.parse(j); [s === 'PREFIX{{\"v\":42,\"p\":\"{x80}\"}}', j === '{{\"v\":42,\"p\":\"{x80}\"}}', o.p.length, o.v].join('|')"
+    );
+    assert_eq!(eval(&slice), "true|true|80|42");
+    let rope = "var part = 'y'.repeat(30); var s = '{\"a\":123456,\"s\":\"' + part + '\"}'; var o = JSON.parse(s); [s === '{\"a\":123456,\"s\":\"' + part + '\"}', o.s.length, o.a].join('|')";
+    assert_eq!(eval(rope), "true|30|123456");
+    assert_eq!(
+        eval(
+            r#"[JSON.parse('0'), JSON.parse('5'), JSON.parse('"caf\u00e9"'), JSON.parse('"\ud800"').charCodeAt(0)].join('|')"#
+        ),
+        "0|5|caf\u{e9}|55296"
+    );
+}
+
+#[test]
+fn parse_numbers_fast_int_boundaries_and_floats() {
+    assert_eq!(
+        eval(
+            "[1/JSON.parse('0') === Infinity, 1/JSON.parse('-0') === -Infinity, 1/JSON.parse('0.0') === Infinity, 1/JSON.parse('-0.0') === -Infinity, JSON.parse('2147483647'), JSON.parse('-2147483648'), JSON.parse('2147483648'), JSON.parse('-2147483649'), JSON.parse('9999999999'), JSON.parse('-9999999999'), JSON.parse('9007199254740993'), JSON.parse('1e400'), JSON.parse('-1e400')].join('|')"
+        ),
+        "true|true|true|true|2147483647|-2147483648|2147483648|-2147483649|9999999999|-9999999999|9007199254740992|Infinity|-Infinity"
+    );
+    let mut heap = Heap::new();
+    let mut atoms = AtomTable::new();
+    let mut parse =
+        |input: &str| json_parse_into_heap(input, &mut heap, &mut atoms, None, None).expect("json");
+    assert!(parse("2147483647").is_i32());
+    assert!(parse("-2147483648").is_i32());
+    assert!(parse("-0").is_f64());
+    assert!(parse("2147483648").is_f64());
+    assert!(parse("-2147483649").is_f64());
+}
+
+#[test]
+fn parse_shape_cache_hits_mismatches_nested_and_special_keys() {
+    assert_eq!(
+        eval(
+            r#"JSON.parse('[{"i":1,"n":{"x":10,"y":20},"s":"a"},{"i":2,"n":{"x":30,"y":40},"s":"b"},{"i":3,"n":{"x":50,"y":60},"s":"c"},{"i":4,"n":{"x":70,"y":80},"s":"d"},{"i":5,"n":{"x":90,"y":100},"s":"e"}]').map(function(o){return o.i + ':' + o.s + ':' + o.n.x + ',' + o.n.y}).join('|')"#
+        ),
+        "1:a:10,20|2:b:30,40|3:c:50,60|4:d:70,80|5:e:90,100"
+    );
+    assert_eq!(
+        eval(
+            r#"JSON.stringify(JSON.parse('[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6},{"a":7,"b":8},{"a":9,"b":10,"c":11,"d":12},{"a":13,"z":14},{"a":15,"b":16,"c":17},{"a":20,"b":19}]'))"#
+        ),
+        r#"[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6},{"a":7,"b":8},{"a":9,"b":10,"c":11,"d":12},{"a":13,"z":14},{"a":15,"b":16,"c":17},{"a":20,"b":19}]"#
+    );
+    assert_eq!(
+        eval(
+            r#"JSON.stringify(JSON.parse('[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6},{"a":7,"\\u0062":8},{"a":9,"a":10,"b":11}]'))"#
+        ),
+        r#"[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6},{"a":7,"b":8},{"a":10,"b":11}]"#
+    );
+    assert_eq!(
+        eval(
+            r#"JSON.stringify(JSON.parse('[{"k":1,"a":2},{"k":3,"b":4},{"k":5,"a":6},{"k":7,"b":8},{"k":9,"a":10},{"k":11,"b":12}]'))"#
+        ),
+        r#"[{"k":1,"a":2},{"k":3,"b":4},{"k":5,"a":6},{"k":7,"b":8},{"k":9,"a":10},{"k":11,"b":12}]"#
+    );
+    assert_eq!(
+        eval(
+            r#"var a = JSON.parse('[{"2":"a","1":"b","__proto__":{"p":0}},{"2":"c","1":"d","__proto__":{"p":1}},{"2":"f","1":"e","__proto__":{"p":4}}]'); var o = a[2]; [Object.getPrototypeOf(o) === Object.prototype, Object.keys(o).join(','), JSON.stringify(o)].join('|')"#
+        ),
+        r#"true|1,2,__proto__|{"1":"e","2":"f","__proto__":{"p":4}}"#
+    );
+    assert_eq!(
+        parse_error_message(r#"[{"a":1,"b":2},{"a":3,"b":4},{"a":5,}]"#),
+        "Expected double-quoted property name in JSON at position 36 (line 1 column 37)"
+    );
+    assert_eq!(
+        parse_error_message(r#"[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b" 6}]"#),
+        "Expected ':' after property name in JSON at position 40 (line 1 column 41)"
+    );
+    assert_eq!(
+        parse_error_message(r#"[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6 7}]"#),
+        "Expected ',' or '}' after property value in JSON at position 42 (line 1 column 43)"
+    );
+}
+
+#[test]
+fn parse_wide_outside_dict_reviver_and_gc_accounting() {
+    assert_eq!(
+        eval(
+            "var log=[]; JSON.parse('[{\"a\":1,\"a\":2},[10,20]]', function(k,v,ctx){ if (ctx && ctx.source) log.push(k+':'+ctx.source); return v; }); log.join(',')"
+        ),
+        "a:2,0:10,1:20"
+    );
+    let mut array = String::from("[");
+    for i in 0..10 {
+        if i > 0 {
+            array.push(',');
+        }
+        array.push_str(&format!("{{\"a\":{i},\"b\":{}}}", i + 1));
+    }
+    array.push(']');
+    let mut wide = String::from("{");
+    for i in 0..16 {
+        if i > 0 {
+            wide.push(',');
+        }
+        wide.push_str(&format!("\"p{i}\":{i}"));
+    }
+    wide.push_str(",\"p12\":999}");
+    let mut dict = String::from("{");
+    for i in 0..70 {
+        if i > 0 {
+            dict.push(',');
+        }
+        dict.push_str(&format!("\"q{i}\":{i}"));
+    }
+    dict.push_str(",\"q65\":777}");
+    let json = format!("[{array},{wide},{dict}]");
+    let mut wide_expected = String::from("{");
+    for i in 0..16 {
+        if i > 0 {
+            wide_expected.push(',');
+        }
+        let value = if i == 12 { 999 } else { i };
+        wide_expected.push_str(&format!("\"p{i}\":{value}"));
+    }
+    wide_expected.push('}');
+    let mut dict_expected = String::from("{");
+    for i in 0..70 {
+        if i > 0 {
+            dict_expected.push(',');
+        }
+        let value = if i == 65 { 777 } else { i };
+        dict_expected.push_str(&format!("\"q{i}\":{value}"));
+    }
+    dict_expected.push('}');
+    let expected = format!("[{array},{wide_expected},{dict_expected}]");
+    let mut engine = crate::Engine::new().expect("engine");
+    let source = format!("var s = '{json}'; var r = JSON.parse(s); s === '{json}'");
+    assert_eq!(engine.eval_script(&source).expect("parse"), "true");
+    assert_eq!(
+        engine.eval_script("JSON.stringify(r)").expect("stringify"),
+        expected
+    );
+    assert_eq!(
+        engine
+            .eval_script(
+                "[r[0].length, r[0][9].a, r[0][9].b, r[1].p12, r[2].q65, Object.keys(r[1]).length, Object.keys(r[2]).length].join('|')"
+            )
+            .expect("values"),
+        "10|9|10|999|777|16|70"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn parse_objects_at_shape_table_cap_use_correct_dictionaries() {
+    use crate::atom::Atom;
+    use crate::shape::{MAX_TOTAL_SHAPES, PropertyFlags};
+    use crate::value::ShapeId;
+
+    let mut engine = crate::Engine::new().expect("engine");
+    let mut raw = 1_000_000u32;
+    {
+        let shapes = &mut engine.realm_mut().vm.heap.shapes;
+        while shapes.len() < MAX_TOTAL_SHAPES {
+            shapes.transition(ShapeId::EMPTY, Atom(raw), PropertyFlags::DEFAULT);
+            raw += 1;
+        }
+    }
+    let before = engine.realm().vm.heap.shapes.len();
+    let input = r#"[{"cap!b":1,"cap!a":2,"cap!c":3},{"cap!b":4,"cap!a":5,"cap!c":6},{"cap!b":7,"cap!a":8,"cap!c":9}]"#;
+    let source = format!(
+        "JSON.stringify(JSON.parse('{input}')) + '|' + \
+         Object.keys(JSON.parse('{input}')[0]).join(',') + '|' + \
+         JSON.parse('{input}')[1]['cap!a']"
+    );
+    assert_eq!(
+        engine.eval_script(&source).expect("parse at cap"),
+        format!("{input}|cap!b,cap!a,cap!c|5")
+    );
+    let object = engine
+        .eval_value("JSON.parse('{\"cap!b\":1,\"cap!a\":2,\"cap!c\":3}')")
+        .expect("object");
+    let id = object.as_object().expect("object id");
+    assert_eq!(engine.realm().vm.heap.shape_of(id), ShapeId::DICT);
+    assert_eq!(engine.realm().vm.heap.shapes.len(), before);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn parse_large_json_shares_repeated_ascii_values_and_preserves_reviver_and_keys() {
+    let mut json = String::from("[");
+    for i in 0..40 {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str(
+            r#"{"kind":"EventDispatch","url":"https://example.com/resource/app-bundle-main.js","esc":"line\nbreak","uni":"café","one":"x","empty":""}"#,
+        );
+    }
+    json.push(']');
+    assert!(json.len() >= 1024);
+
+    let mut heap = Heap::new();
+    let mut atoms = AtomTable::new();
+    let before = heap.strings.iter_dynamic().count();
+    let parsed = json_parse_into_heap(&json, &mut heap, &mut atoms, None, None).expect("json");
+    let after = heap.strings.iter_dynamic().count();
+    assert!(parsed.is_object());
+    assert_eq!(after - before, 82);
+    assert!(heap.miscounted().is_empty());
+
+    let script = r#"
+        var items = [];
+        for (var i = 0; i < 40; i++) {
+            items.push('{"k":"EventDispatch","u":"https://example.com/resource/app-bundle-main.js","e":"\\u0045ventDispatch"}');
+        }
+        var text = '[' + items.join(',') + ']';
+        var parsed = JSON.parse(text);
+        var map = {};
+        for (var j = 0; j < parsed.length; j++) {
+            map[parsed[j].k] = (map[parsed[j].k] || 0) + 1;
+            map[parsed[j].u] = (map[parsed[j].u] || 0) + 1;
+        }
+        var sources = [];
+        JSON.parse(text, function(k, v, ctx) {
+            if (sources.length < 3 && (k === 'k' || k === 'e')) {
+                sources.push(k + ':' + ctx.source);
+            }
+            return v;
+        });
+        [
+            parsed.length,
+            parsed[0].k === parsed[39].k,
+            parsed[0].u === parsed[39].u,
+            parsed[0].k === parsed[0].e,
+            map.EventDispatch,
+            map['https://example.com/resource/app-bundle-main.js'],
+            sources.join('|')
+        ].join(',')
+    "#;
+    assert_eq!(
+        eval(script),
+        r#"40,true,true,true,40,40,k:"EventDispatch"|e:"\u0045ventDispatch"|k:"EventDispatch""#
+    );
+}

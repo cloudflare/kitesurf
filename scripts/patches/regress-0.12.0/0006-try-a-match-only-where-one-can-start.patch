@@ -1,0 +1,574 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Lu=C3=ADs=20Duarte?= <lduarte@cloudflare.com>
+Date: Tue, 22 Dec 2026 15:32:12 +0000
+Subject: [PATCH] try a match only where one can start
+
+Compute for each instruction which characters can be next for the match to go on. At the first
+instruction these are the characters a match can start with. A few of them are searched with memchr,
+a literal in a long text with a substring search, and larger sets with a table.
+
+The set for index zero is separate, because a `^` can only match there. Such a pattern has no other
+start, so a failure at index zero ends the search. Sticky patterns only try the position they are given.
+
+Passing over text costs one step for eight characters.
+---
+ src/api.rs                |  13 +-
+ src/classicalbacktrack.rs |  24 ++-
+ src/emit.rs               |   6 +
+ src/hints.rs              | 392 ++++++++++++++++++++++++++++++++++++++
+ src/insn.rs               |   4 +
+ src/lib.rs                |   3 +
+ 6 files changed, 440 insertions(+), 2 deletions(-)
+ create mode 100644 src/hints.rs
+
+diff --git a/src/api.rs b/src/api.rs
+index 4a8bbff..d85896e 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -1,6 +1,7 @@
+ use crate::classicalbacktrack::{self, BacktrackExecutor, MatchAttempter};
+ use crate::emit;
+ use crate::exec::{self, MatchProducer};
++use crate::hints::Hints;
+ use crate::indexing::{self, AsciiInput, InputIndexer, Utf8Input};
+ use crate::insn::{CompiledRegex, Insn};
+ use crate::ir;
+@@ -108,7 +109,7 @@ pub struct Flags {
+     /// Equivalent to the 'v' flag in JavaScript.
+     pub unicode_sets: bool,
+
+-    /// If set, the caller enforces sticky start positions; skip optimization is disabled.
++    /// If set, a match can only start at the position where the search starts.
+     pub sticky: bool,
+ }
+
+@@ -497,6 +498,16 @@ impl Regex {
+         Ok(Regex { cr })
+     }
+
++    /// Forgets what this regex knows about its pattern and about being sticky, so that it tries
++    /// every position. Tests compare the result with the regex itself.
++    #[doc(hidden)]
++    pub fn without_hints(mut self) -> Self {
++        self.cr.hints = Hints::default();
++        self.cr.leading_loop_ip = None;
++        self.cr.flags.sticky = false;
++        self
++    }
++
+     /// Searches `text` to find the first match.
+     pub fn find(&self, text: &str) -> Option<Match> {
+         self.find_iter(text).next()
+diff --git a/src/classicalbacktrack.rs b/src/classicalbacktrack.rs
+index 857fce8..a953847 100644
+--- a/src/classicalbacktrack.rs
++++ b/src/classicalbacktrack.rs
+@@ -1151,6 +1151,24 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+         }
+     }
+
++    /// \return the first position from `pos` on where a match can start. A sticky regex only has
++    /// `pos` itself.
++    #[cfg(feature = "utf16")]
++    fn next_viable_start(&mut self, pos: Input::Position) -> Option<Input::Position> {
++        let re = self.matcher.re;
++        if re.flags.sticky {
++            return re.hints.starts.allow(&self.input, pos).then_some(pos);
++        }
++        let start = re.hints.starts.find(&self.input, pos);
++        let (Ok(reached) | Err(reached)) = start;
++        // Passing over text takes far less work than trying it, but it is not free.
++        let passed = (reached - pos) as u64;
++        if !self.matcher.charge(passed / 8) {
++            return None;
++        }
++        start.ok()
++    }
++
+     /// \return the next match, searching the remaining bytes using the given
+     /// prefix searcher to quickly find the first potential match location.
+     fn next_match_with_prefix_search<PrefixSearch: bytesearch::ByteSearcher>(
+@@ -1167,6 +1185,10 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+             if Input::CODE_UNITS_ARE_BYTES {
+                 pos = inp.find_bytes(pos, prefix_search)?;
+             }
++            #[cfg(feature = "utf16")]
++            {
++                pos = self.next_viable_start(pos)?;
++            }
+             self.matcher.leading_loop_end = None;
+             if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
+                 // If we matched the empty string, we have to increment.
+@@ -1177,7 +1199,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+                 }
+                 return Some(self.successful_match(pos, end));
+             }
+-            if !self.matcher.charge(1) {
++            if !self.matcher.charge(1) || self.matcher.re.flags.sticky {
+                 return None;
+             }
+             // Didn't find it at this position, try the next one. If a leading char loop
+diff --git a/src/emit.rs b/src/emit.rs
+index 22c46f1..f9f6d56 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -1,6 +1,7 @@
+ //! Regex compiler back-end: transforms IR into a CompiledRegex
+
+ use crate::bytesearch::{AsciiBitmap, ByteArraySet};
++use crate::hints::Hints;
+ use crate::insn::{CompiledRegex, Insn, LoopFields, MAX_BYTE_SEQ_LENGTH, MAX_CHAR_SET_LENGTH};
+ use crate::ir;
+ use crate::ir::Node;
+@@ -455,6 +456,7 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
+             flags: n.flags,
+             start_pred: startpredicate::predicate_for_re(n),
+             leading_loop_ip: None,
++            hints: Hints::default(),
+         },
+     };
+     emitter.emit_node(&n.node);
+@@ -470,5 +472,9 @@ pub fn emit(n: &ir::Regex) -> CompiledRegex {
+     debug_assert!(
+         result.group_names.is_empty() || result.group_names.len() == result.groups as usize
+     );
++    #[cfg(feature = "utf16")]
++    {
++        result.hints = Hints::new(&result);
++    }
+     result
+ }
+diff --git a/src/hints.rs b/src/hints.rs
+new file mode 100644
+index 0000000..d9c7437
+--- /dev/null
++++ b/src/hints.rs
+@@ -0,0 +1,392 @@
++//! What the instructions of a regex tell in advance about the characters they need.
++//!
++//! For every instruction this computes which characters can be next at a position for the match to
++//! go on from there. The matcher then passes over positions where no match can start.
++
++use crate::bytesearch::ByteSet;
++use crate::indexing::{ElementType, InputIndexer};
++use crate::insn::{CompiledRegex, Insn, LoopFields};
++use crate::types::{BracketContents, IP};
++#[cfg(not(feature = "std"))]
++use alloc::{boxed::Box, vec::Vec};
++use memchr::memmem::Finder;
++
++/// How often the sets are recomputed before giving up. Each level of nested loops takes one pass.
++const MAX_PASSES: usize = 8;
++
++/// How many instructions are followed to find the starts after index zero.
++const MAX_START_INSNS: usize = 64;
++
++/// With less text left than this, looking for the first character of a literal costs less than
++/// setting up a search for the whole literal.
++const MIN_TEXT_FOR_LITERAL: usize = 256;
++
++/// The characters that can be next at a position. It may hold too many, but never too few.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct NextSet {
++    ascii: [u32; 4],
++
++    /// Whether any character outside ASCII is possible. They are not told apart.
++    other: bool,
++
++    /// Whether the end of the input is possible.
++    end: bool,
++}
++
++impl NextSet {
++    const NONE: Self = Self {
++        ascii: [0; 4],
++        other: false,
++        end: false,
++    };
++
++    const ANY: Self = Self {
++        ascii: [u32::MAX; 4],
++        other: true,
++        end: true,
++    };
++
++    fn add(&mut self, c: u32) {
++        match self.ascii.get_mut((c / 32) as usize) {
++            Some(word) => *word |= 1 << (c % 32),
++            None => self.other = true,
++        }
++    }
++
++    fn union(self, rhs: Self) -> Self {
++        Self {
++            ascii: core::array::from_fn(|idx| self.ascii[idx] | rhs.ascii[idx]),
++            other: self.other || rhs.other,
++            end: self.end || rhs.end,
++        }
++    }
++
++    fn intersection(self, rhs: Self) -> Self {
++        Self {
++            ascii: core::array::from_fn(|idx| self.ascii[idx] & rhs.ascii[idx]),
++            other: self.other && rhs.other,
++            end: self.end && rhs.end,
++        }
++    }
++
++    /// \return whether the match can go on when `next` follows, where None is the end of the input.
++    #[inline(always)]
++    pub fn allows(&self, next: Option<u32>) -> bool {
++        match next {
++            Some(c) if c < 128 => (self.ascii[(c >> 5) as usize & 3] >> (c & 31)) & 1 != 0,
++            Some(_) => self.other,
++            None => self.end,
++        }
++    }
++
++    /// \return the only characters of this set, if there are at most `N` and all are ASCII.
++    /// The last one is repeated to fill the array.
++    fn as_bytes<const N: usize>(&self) -> Option<[u8; N]> {
++        let count: u32 = self.ascii.iter().map(|word| word.count_ones()).sum();
++        if self.other || self.end || count == 0 || count as usize > N {
++            return None;
++        }
++        let mut members = (0..128u8).filter(|&c| self.allows(Some(u32::from(c))));
++        let mut last = members.next()?;
++        Some(core::array::from_fn(|idx| {
++            if idx > 0 {
++                last = members.next().unwrap_or(last);
++            }
++            last
++        }))
++    }
++}
++
++fn bracket(bc: &BracketContents) -> NextSet {
++    let mut set = NextSet::NONE;
++    for iv in bc.cps.intervals() {
++        for c in iv.first..=iv.last.min(127) {
++            set.add(c);
++        }
++        set.other |= iv.last > 127;
++    }
++    if bc.invert {
++        set.ascii = set.ascii.map(|word| !word);
++        // Whether anything outside ASCII is left does not have to be exact.
++        set.other = true;
++    }
++    set
++}
++
++/// \return the characters an instruction consumes, or None if it does not match one character.
++/// The ASCII part is exact.
++fn consumed(re: &CompiledRegex, insn: &Insn) -> Option<NextSet> {
++    let mut set = NextSet::NONE;
++    match insn {
++        &Insn::Char(c) => set.add(c),
++        Insn::CharSet(chars) => chars.iter().for_each(|&c| set.add(c)),
++        &Insn::Bracket(idx) => set = bracket(&re.brackets[idx]),
++        Insn::AsciiBracket(bitmap) => (0..128u8)
++            .filter(|&c| bitmap.contains(c))
++            .for_each(|c| set.add(u32::from(c))),
++        Insn::MatchAny | Insn::MatchAnyExceptLineTerminator => {
++            set = NextSet::ANY;
++            set.end = false;
++            if matches!(insn, Insn::MatchAnyExceptLineTerminator) {
++                set.ascii[0] &= !(1 << 0x0A | 1 << 0x0D);
++            }
++        }
++        _ => return None,
++    }
++    Some(set)
++}
++
++fn end_of_line(multiline: bool) -> NextSet {
++    let mut set = NextSet::NONE;
++    set.end = true;
++    if multiline {
++        for c in [0x0A, 0x0D, 0x2028, 0x2029] {
++            set.add(c);
++        }
++    }
++    set
++}
++
++/// \return for each instruction what can be next when the matcher reaches it going forwards, or
++/// None if the loops are nested too deeply to find out.
++fn next_sets(re: &CompiledRegex) -> Option<Vec<NextSet>> {
++    let insns = &re.insns;
++    let classes = insns.iter().map(|insn| consumed(re, insn));
++    let mut sets: Vec<NextSet> = classes.map(|set| set.unwrap_or(NextSet::NONE)).collect();
++    // The sets only grow from pass to pass, and they are complete once a pass changes nothing.
++    for _ in 0..MAX_PASSES {
++        let mut changed = false;
++        for ip in (0..insns.len()).rev() {
++            let at = |ip: IP| sets.get(ip).copied().unwrap_or(NextSet::ANY);
++            let set = match &insns[ip] {
++                Insn::Char(_)
++                | Insn::CharSet(_)
++                | Insn::Bracket(_)
++                | Insn::AsciiBracket(_)
++                | Insn::MatchAny
++                | Insn::MatchAnyExceptLineTerminator
++                | Insn::JustFail => continue,
++                Insn::StartOfLine { .. }
++                | Insn::WordBoundary { .. }
++                | Insn::WordBoundaryUnicodeICase { .. }
++                | Insn::BeginCaptureGroup(_)
++                | Insn::EndCaptureGroup(_)
++                | Insn::ResetCaptureGroup(_) => at(ip + 1),
++                &Insn::EndOfLine { multiline } => end_of_line(multiline).intersection(at(ip + 1)),
++                &Insn::Jump { target } => at(target as IP),
++                &Insn::Alt { secondary } => at(ip + 1).union(at(secondary as IP)),
++                Insn::EnterLoop(LoopFields {
++                    min_iters, exit, ..
++                }) => match min_iters {
++                    0 => at(ip + 1).union(at(*exit as IP)),
++                    _ => at(ip + 1),
++                },
++                &Insn::LoopAgain { begin } => match &insns[begin as IP] {
++                    Insn::EnterLoop(fields) => at(begin as IP + 1).union(at(fields.exit as IP)),
++                    _ => NextSet::ANY,
++                },
++                Insn::Loop1CharBody { min_iters, .. } => match min_iters {
++                    0 => at(ip + 1).union(at(ip + 2)),
++                    _ => at(ip + 1),
++                },
++                // A lookaround consumes nothing, and what it looks for is not taken into account.
++                &Insn::Lookahead { continuation, .. } | &Insn::Lookbehind { continuation, .. } => {
++                    at(continuation as IP)
++                }
++                _ => NextSet::ANY,
++            };
++            changed |= sets[ip] != set;
++            sets[ip] = set;
++        }
++        if !changed {
++            return Some(sets);
++        }
++    }
++    None
++}
++
++/// \return what can be next at the start of a match that does not start at index zero, where a `^`
++/// without the multiline flag cannot match.
++fn later_starts(re: &CompiledRegex, sets: &[NextSet]) -> NextSet {
++    let mut result = NextSet::NONE;
++    let mut seen: Vec<IP> = Vec::new();
++    let mut todo: Vec<IP> = vec![0];
++    while let Some(ip) = todo.pop() {
++        if seen.contains(&ip) {
++            continue;
++        }
++        if seen.len() == MAX_START_INSNS {
++            return sets[0];
++        }
++        seen.push(ip);
++        match &re.insns[ip] {
++            Insn::StartOfLine { multiline: false } => {}
++            Insn::StartOfLine { .. }
++            | Insn::WordBoundary { .. }
++            | Insn::WordBoundaryUnicodeICase { .. }
++            | Insn::BeginCaptureGroup(_)
++            | Insn::EndCaptureGroup(_)
++            | Insn::ResetCaptureGroup(_) => todo.push(ip + 1),
++            &Insn::Jump { target } => todo.push(target as IP),
++            &Insn::Alt { secondary } => todo.extend([ip + 1, secondary as IP]),
++            &Insn::Lookahead { continuation, .. } | &Insn::Lookbehind { continuation, .. } => {
++                todo.push(continuation as IP)
++            }
++            Insn::EnterLoop(fields) => {
++                todo.push(ip + 1);
++                if fields.min_iters == 0 {
++                    todo.push(fields.exit as IP);
++                }
++            }
++            Insn::Loop1CharBody { min_iters: 0, .. } => {
++                result = result.union(sets[ip + 1]);
++                todo.push(ip + 2);
++            }
++            _ => result = result.union(sets[ip]),
++        }
++    }
++    result
++}
++
++/// \return the ASCII text that every match starts with.
++fn literal_prefix(re: &CompiledRegex) -> Vec<u8> {
++    let mut text = Vec::new();
++    for insn in &re.insns {
++        match insn {
++            &Insn::Char(c) if c < 128 => text.push(c as u8),
++            Insn::BeginCaptureGroup(_) | Insn::EndCaptureGroup(_) | Insn::WordBoundary { .. } => {}
++            _ => break,
++        }
++    }
++    text
++}
++
++/// A few bytes to search for.
++#[derive(Clone, Debug)]
++enum Needle {
++    One([u8; 1]),
++    Two([u8; 2]),
++    Three([u8; 3]),
++}
++
++/// Where matches can start.
++#[derive(Clone, Debug)]
++pub struct Starts {
++    /// What must be next at index zero.
++    first: NextSet,
++
++    /// What must be next everywhere else.
++    later: NextSet,
++
++    /// The same as `later`, if that is only a few characters.
++    needle: Option<Needle>,
++
++    /// The literal text that every match starts with, if it has several characters.
++    literal: Option<Box<Finder<'static>>>,
++}
++
++impl Starts {
++    fn new(re: &CompiledRegex, sets: &[NextSet]) -> Self {
++        let later = later_starts(re, sets);
++        let needle = later.as_bytes().map(Needle::One);
++        let needle = needle.or_else(|| later.as_bytes().map(Needle::Two));
++        let needle = needle.or_else(|| later.as_bytes().map(Needle::Three));
++        let prefix = literal_prefix(re);
++        Self {
++            first: sets[0],
++            later,
++            needle,
++            literal: (prefix.len() > 1).then(|| Box::new(Finder::new(&prefix).into_owned())),
++        }
++    }
++
++    /// \return whether a match can start at `pos`.
++    #[inline(always)]
++    pub fn allow<Input: InputIndexer>(&self, input: &Input, pos: Input::Position) -> bool {
++        let set = if pos == input.left_end() {
++            &self.first
++        } else {
++            &self.later
++        };
++        set.allows(input.peek_right(pos).map(ElementType::as_u32))
++    }
++
++    /// \return the first position from `pos` on where a match can start, or else the position at
++    /// which the search for it ended.
++    #[inline(always)]
++    pub fn find<Input: InputIndexer>(
++        &self,
++        input: &Input,
++        pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        if self.allow(input, pos) {
++            return Ok(pos);
++        }
++        if self.later == NextSet::NONE {
++            return Err(pos);
++        }
++        self.find_later(input, input.next_right_pos(pos).ok_or(pos)?)
++    }
++
++    fn find_later<Input: InputIndexer>(
++        &self,
++        input: &Input,
++        mut pos: Input::Position,
++    ) -> Result<Input::Position, Input::Position> {
++        let end = input.right_end();
++        if Input::CODE_UNITS_ARE_BYTES {
++            if let Some(literal) = self.literal.as_deref()
++                && end - pos >= MIN_TEXT_FOR_LITERAL
++            {
++                return input.find_bytes(pos, literal).ok_or(end);
++            }
++            match &self.needle {
++                Some(Needle::One(bytes)) => return input.find_bytes(pos, bytes).ok_or(end),
++                Some(Needle::Two(bytes)) => return input.find_bytes(pos, bytes).ok_or(end),
++                Some(Needle::Three(bytes)) => return input.find_bytes(pos, bytes).ok_or(end),
++                None => {}
++            }
++        }
++        loop {
++            let mut after = pos;
++            let next = input.next_right(&mut after).map(ElementType::as_u32);
++            if self.later.allows(next) {
++                return Ok(pos);
++            }
++            if next.is_none() {
++                return Err(pos);
++            }
++            pos = after;
++        }
++    }
++}
++
++/// What is known about a regex. The default knows nothing, so the matcher tries everything.
++#[derive(Clone, Debug)]
++pub struct Hints {
++    pub starts: Starts,
++}
++
++impl Default for Hints {
++    fn default() -> Self {
++        Self {
++            starts: Starts {
++                first: NextSet::ANY,
++                later: NextSet::ANY,
++                needle: None,
++                literal: None,
++            },
++        }
++    }
++}
++
++impl Hints {
++    pub fn new(re: &CompiledRegex) -> Self {
++        let Some(sets) = next_sets(re).filter(|sets| !sets.is_empty()) else {
++            return Self::default();
++        };
++        Self {
++            starts: Starts::new(re, &sets),
++        }
++    }
++}
+diff --git a/src/insn.rs b/src/insn.rs
+index b4b3868..5a59a75 100644
+--- a/src/insn.rs
++++ b/src/insn.rs
+@@ -5,6 +5,7 @@ use alloc::{boxed::Box, vec::Vec};
+
+ use crate::api;
+ use crate::bytesearch::{AsciiBitmap, ByteArraySet, ByteBitmap};
++use crate::hints::Hints;
+ use crate::types::{BracketContents, CaptureGroupID, LoopID};
+ extern crate memchr;
+ use memchr::memmem;
+@@ -201,6 +202,9 @@ pub struct CompiledRegex {
+     // character run, or None when that optimization is ineligible.
+     pub leading_loop_ip: Option<usize>,
+
++    // What the instructions tell in advance about the characters they need.
++    pub hints: Hints,
++
+     // Number of loops, used to populate loop data.
+     pub loops: u32,
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 404cbc7..35e9473 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -175,6 +175,9 @@ mod codepointset;
+ mod cursor;
+ mod emit;
+ mod exec;
++// Only UTF-16 builds use the hints. Other builds find their starts with a StartPredicate.
++#[cfg_attr(not(feature = "utf16"), allow(dead_code))]
++mod hints;
+ mod indexing;
+ mod insn;
+ mod ir;

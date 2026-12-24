@@ -1,0 +1,271 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use crate::builtins::promise::drain_microtasks;
+use crate::realm::Realm;
+use crate::DefaultHost;
+
+fn run_settled(setup: &str, expr: &str) -> String {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    realm
+        .vm
+        .eval_source(setup, &mut host)
+        .unwrap_or_else(|e| panic!("{setup}: {e}"));
+    drain_microtasks(&mut realm.vm, &mut host, 4096).expect("drain");
+    let value = realm
+        .vm
+        .eval_source(expr, &mut host)
+        .unwrap_or_else(|e| panic!("{expr}: {e}"));
+    let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+        .expect("toString");
+    let id = text.as_string().expect("string");
+    String::from_utf16_lossy(&realm.vm.heap.string_code_units(id))
+}
+
+#[test]
+#[rustfmt::skip]
+fn spread_and_iterator_protocol_validate_methods_and_results() {
+    let rows: &[(&str, &str)] = &[
+        ("try{[...{}];'no'}catch(e){e.name}", "TypeError"),
+        ("try{(function(){}(...{}));'no'}catch(e){e.name}", "TypeError"),
+        ("try{new (function(){})(...{});'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator]:'potato'};try{[...it];'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator](){return 1}};try{[...it];'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator](){return {next(){return 1}}}};try{[...it];'no'}catch(e){e.name}", "TypeError"),
+        ("var it=[][Symbol.iterator]();try{Object.create(it).next();'no'}catch(e){e.name}", "TypeError"),
+        ("var it={[Symbol.iterator]:null};try{for(var v of it){};'no'}catch(e){e.name}", "TypeError"),
+        ("try{[...null];'no'}catch(e){e.name}", "TypeError"),
+        ("try{[...undefined];'no'}catch(e){e.name}", "TypeError"),
+        ("function f(){};try{f(...null);'no'}catch(e){e.name}", "TypeError"),
+        ("function F(){};try{new F(...null);'no'}catch(e){e.name}", "TypeError"),
+        ("try{[1,...null];'no'}catch(e){e.name}", "TypeError"),
+        ("try{var [a]={[Symbol.iterator](){return 1}};'no'}catch(e){e.name}", "TypeError"),
+        ("try{var [a]={[Symbol.iterator](){return {next(){return 1}}}};'no'}catch(e){e.name}", "TypeError"),
+        ("[...'ab'].join('|')", "a|b"),
+        ("[...new Map([['a',1],['b',2]])].map(function(e){return e[0]+'='+e[1]}).join('|')", "a=1|b=2"),
+        ("var a=[1,,3];[...a].map(function(v){return String(v)}).join('|')", "1|undefined|3"),
+        ("function* g(){yield 1;yield 2};[...g()].join('|')", "1|2"),
+    ];
+    for (source, expected) in rows {
+        let result = crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(result, *expected, "{source}");
+    }
+}
+
+#[test]
+#[rustfmt::skip]
+fn async_from_sync_continuation_and_return_ticks() {
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            r#"var result = ""; var closed = 0; var it = { [Symbol.iterator]() { return { next() { var p = Promise.resolve(1); Object.defineProperty(p, "constructor", { get() { throw new Error("x"); } }); return { done: false, value: p }; }, return() { closed++; return {}; } }; } }; (async () => { try { for await (var x of it) {} } catch (e) {} result = String(closed); })();"#,
+            "result",
+            "1",
+        ),
+        (
+            r#"var result = ""; var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { done: false, get value() { throw new Error("v"); } }; }, return() { closed++; return {}; } }; } }; (async () => { try { for await (var x of it) {} } catch (e) {} result = String(closed); })();"#,
+            "result",
+            "1",
+        ),
+        (
+            r#"var result = ""; var p = Promise.resolve(42); var iter = { [Symbol.asyncIterator]() { var d = false; return { next() { if (d) return { done: true }; d = true; return { done: false, value: p }; } }; } }; (async () => { for await (var x of iter) { result = String(x === p); return; } })();"#,
+            "result",
+            "true",
+        ),
+        (
+            r#"var result = ""; var it = { [Symbol.iterator]() { return { next() { return { done: false, value: 1 }; }, return() { throw new Error("r"); } }; } }; (async () => { try { for await (var x of it) { break; } } catch (e) { result = e.message; } })();"#,
+            "result",
+            "r",
+        ),
+        (
+            r#"var actual = []; async function* g1() {} async function* g2() { return; } async function* g3() { return undefined; } async function* g4() { return void 0; } Promise.resolve(0).then(() => actual.push("tick 1")).then(() => actual.push("tick 2")); g1().next().then(() => actual.push("g1 ret")); g2().next().then(() => actual.push("g2 ret")); g3().next().then(() => actual.push("g3 ret")); g4().next().then(() => actual.push("g4 ret"));"#,
+            "actual.join(',')",
+            "tick 1,g1 ret,g2 ret,tick 2,g3 ret,g4 ret",
+        ),
+        (
+            r#"var result = ""; var p = Promise.resolve(1); var ai = { [Symbol.asyncIterator]() { return this; }, next() { return { done: false, value: p }; }, get return() { throw new Error("return"); }, get throw() { throw new Error("throw"); } }; async function* f() { yield* ai; } (async () => { var r = await f().next(); result = String(r.value === p); })();"#,
+            "result",
+            "true",
+        ),
+        (
+            r#"var result = ""; async function* f() { yield* [Promise.resolve(5)]; } (async () => { var r = await f().next(); result = String(r.value); })();"#,
+            "result",
+            "5",
+        ),
+    ];
+    for (setup, query, expected) in rows {
+        assert_eq!(run_settled(setup, query), *expected, "{setup}");
+    }
+}
+
+#[test]
+fn await_suspends_an_async_generator() {
+    let rows = [
+        (
+            r#"var actual = [];
+            async function pushAwait() { actual.push('await'); }
+            async function* callAsync() { for (let i = 0; i < 2; i++) { await pushAwait(); } return 0; }
+            callAsync().next();
+            new Promise(function(resolve){ actual.push(1); resolve(); }).then(function(){ actual.push(2); });"#,
+            "actual.join(',')",
+            "await,1,await,2",
+        ),
+        (
+            r#"var disposed = false;
+            var release;
+            var p = new Promise(function(r){ release = r; });
+            var resource = { [Symbol.dispose]() { disposed = true; } };
+            async function* f() { using _ = resource; yield; await p; }
+            var g = f();
+            var before = disposed;
+            var afterFirst;
+            var afterSecond;
+            g.next().then(function(){ afterFirst = disposed; var n = g.next(); afterSecond = disposed; release(); return n; });"#,
+            "[before, afterFirst, afterSecond, disposed].join(',')",
+            "false,false,false,true",
+        ),
+        (
+            r#"var log = [];
+            var release;
+            var p = new Promise(function(r){ release = r; });
+            async function* f(){ log.push('before'); await p; log.push('after'); }
+            var g = f();
+            g.next();"#,
+            "log.join(',')",
+            "before",
+        ),
+        (
+            r#"var actual = [];
+            async function* g(){ yield Promise.resolve(3); }
+            g().next().then(function(r){ actual.push(r.value); });"#,
+            "String(actual[0])",
+            "3",
+        ),
+        (
+            r#"var out = [];
+            function* g(){ yield 1; return 2; }
+            var it = g();
+            out.push(it.next().value, it.next().value);"#,
+            "out.join(',')",
+            "1,2",
+        ),
+    ];
+    for (setup, query, expected) in rows {
+        assert_eq!(run_settled(setup, query), expected, "{setup}");
+    }
+}
+
+#[test]
+fn async_generator_return_rows_match_v8() {
+    let rows: &[(&str, &str, &str)] = &[
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } catch(e){ log.push("caught"); yield 3; } finally { log.push("cleanup"); } }
+            var it=g();
+            (async function(){ out.push(await it.next()); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "log.join(',')+'|'+JSON.stringify(out[1])+'|'+JSON.stringify(out[2])",
+            r#"cleanup|{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } finally { log.push("cleanup "+await Promise.resolve(1)); } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "log.join(',')+'|'+JSON.stringify(out[0])+'|'+JSON.stringify(out[1])",
+            r#"cleanup 1|{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var out=[];
+            async function* g(){ try { yield 1; } finally { yield 9; } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); out.push(await it.next()); })();"#,
+            "out.map(JSON.stringify).join('|')",
+            r#"{"value":9,"done":false}|{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var out=[];
+            async function* g(){ try { yield 1; } finally { return 5; } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "out.map(JSON.stringify).join('|')",
+            r#"{"value":5,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var msg="";
+            async function* g(){ try { yield 1; } finally { throw new Error("fin"); } }
+            var it=g();
+            (async function(){ await it.next(); try { await it.return(8); } catch(e) { msg=e.message; } })();"#,
+            "msg",
+            "fin",
+        ),
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } catch(e){ log.push("caught "+e.message); yield "caught:"+e.message; } }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(Promise.reject(new Error("rej")))); out.push(await it.next()); })();"#,
+            "log.join(',')+'|'+JSON.stringify(out[0])+'|'+JSON.stringify(out[1])",
+            r#"caught rej|{"value":"caught:rej","done":false}|{"done":true}"#,
+        ),
+        (
+            r#"var out=[];
+            async function* g(){ yield 1; yield 2; }
+            var it=g();
+            (async function(){ await it.next(); out.push(await it.return(8)); out.push(await it.next()); })();"#,
+            "out.map(JSON.stringify).join('|')",
+            r#"{"value":8,"done":true}|{"done":true}"#,
+        ),
+        (
+            r#"var log=[]; var ready=false;
+            async function* g(){ try { yield 1; } finally { log.push("fin"); } }
+            var it=g();
+            (async function(){
+              await it.next();
+              Promise.resolve().then(function(){ log.push("p1"); });
+              var r=it.return(8);
+              r.then(function(){ log.push("ret"); });
+              Promise.resolve().then(function(){ log.push("p2"); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("p3"); }); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("p4"); }); }); });
+              await r;
+              await Promise.resolve().then(function(){ return Promise.resolve().then(function(){ return Promise.resolve().then(function(){}); }).then(function(){}); });
+              ready=true;
+            })();"#,
+            "log.join(',')",
+            "p1,fin,p2,ret,p3,p4",
+        ),
+        (
+            r#"var log=[];
+            async function* g(){ yield 1; }
+            var it=g();
+            (async function(){
+              await it.next();
+              var p=it.return({then:function(res){ log.push("then"); res(8); }});
+              p.then(function(){ log.push("resolved"); });
+              Promise.resolve().then(function(){ log.push("m1"); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("m2"); }); });
+              await p;
+            })();"#,
+            "log.join(',')",
+            "then,m1,m2,resolved",
+        ),
+        (
+            r#"var log=[]; var out=[];
+            async function* g(){ try { yield 1; } finally { return {then:function(res){ log.push("fthen"); res(5); }}; } }
+            var it=g();
+            (async function(){
+              await it.next();
+              var p=it.return(8);
+              p.then(function(r){ log.push("done:"+JSON.stringify(r)); });
+              Promise.resolve().then(function(){ log.push("m1"); });
+              Promise.resolve().then(function(){ return Promise.resolve().then(function(){ log.push("m2"); }); });
+              await p;
+            })();"#,
+            "log.join(',')",
+            r#"m1,fthen,m2,done:{"value":5,"done":true}"#,
+        ),
+    ];
+    for (setup, query, expected) in rows {
+        assert_eq!(run_settled(setup, query), *expected, "{setup}");
+    }
+}

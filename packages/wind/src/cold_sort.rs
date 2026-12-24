@@ -1,0 +1,60 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at
+// https://opensource.org/licenses/Apache-2.0
+
+//! Size-first sorts for cold paths, so each caller does not instantiate the slice quicksort.
+
+use core::cmp::Ordering;
+
+/// Sorts indices in place with a heap sort: no allocation, no generic comparator.
+#[cold]
+#[optimize(size)]
+pub(crate) fn cold_sort_indices(
+    indices: &mut [usize],
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) {
+    heapsort(indices, cmp);
+}
+
+/// Sorts `u32` keys in place with the same heap sort.
+#[cold]
+#[optimize(size)]
+pub(crate) fn cold_sort_u32(slice: &mut [u32], cmp: &mut dyn FnMut(u32, u32) -> Ordering) {
+    heapsort(slice, cmp);
+}
+
+fn heapsort<T: Copy>(slice: &mut [T], cmp: &mut dyn FnMut(T, T) -> Ordering) {
+    let len = slice.len();
+    for root in (0..len / 2).rev() {
+        sift_down(slice, root, len, cmp);
+    }
+    for end in (1..len).rev() {
+        slice.swap(0, end);
+        sift_down(slice, 0, end, cmp);
+    }
+}
+
+fn sift_down<T: Copy>(
+    slice: &mut [T],
+    mut root: usize,
+    end: usize,
+    cmp: &mut dyn FnMut(T, T) -> Ordering,
+) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            return;
+        }
+        let right = left + 1;
+        let child = if right < end && cmp(slice[right], slice[left]) == Ordering::Greater {
+            right
+        } else {
+            left
+        };
+        if cmp(slice[child], slice[root]) != Ordering::Greater {
+            return;
+        }
+        slice.swap(root, child);
+        root = child;
+    }
+}

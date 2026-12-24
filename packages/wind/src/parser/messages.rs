@@ -1,0 +1,101 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Syntax errors that name a token or an identifier, in the words that V8 uses.
+
+use super::Parser;
+use super::lexer::{Kw, Token, TokenKind};
+use super::{PError, kw_name, punct_name};
+use crate::atom::{Atom, AtomTable};
+use crate::error::Span;
+
+pub(super) const BAD_TARGET: &str = "Invalid left-hand side in assignment";
+
+/// Joins string parts into one message without `core::fmt`.
+#[cold]
+fn join_parts(parts: &[&str]) -> String {
+    let mut message = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        message.push_str(part);
+    }
+    message
+}
+
+/// The error for a second declaration of `name` in one scope.
+#[cold]
+pub(super) fn redeclared(atoms: &AtomTable, name: Atom, span: Span) -> PError {
+    let name = atoms.resolve(name).unwrap_or("");
+    let message = join_parts(&["Identifier '", name, "' has already been declared"]);
+    PError::syntax(message, span)
+}
+
+/// The error for a private name that no class around it declares.
+#[cold]
+pub(super) fn undeclared_private(atoms: &AtomTable, name: Atom, span: Span) -> PError {
+    let name = atoms.resolve(name).unwrap_or("").trim_start_matches('#');
+    let parts = [
+        "Private field '#",
+        name,
+        "' must be declared in an enclosing class",
+    ];
+    PError::syntax(join_parts(&parts), span)
+}
+
+impl Parser<'_> {
+    #[cold]
+    pub(super) fn redeclared(&self, name: Atom, span: Span) -> PError {
+        redeclared(self.atoms, name, span)
+    }
+
+    /// The error for the current token where the grammar allows no such token.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unexpected(&self) -> PError {
+        self.unexpected_token(self.cur)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unexpected_token(&self, token: Token) -> PError {
+        let text = self.slice(token.span);
+        let message = match token.kind {
+            TokenKind::Eof => "Unexpected end of input".to_owned(),
+            TokenKind::Ident { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
+            TokenKind::PrivateIdent { .. } => join_parts(&["Unexpected identifier '", text, "'"]),
+            TokenKind::Keyword(Kw::Enum) => "Unexpected reserved word".to_owned(),
+            TokenKind::Keyword(word) => join_parts(&["Unexpected token '", kw_name(word), "'"]),
+            TokenKind::Number { .. } | TokenKind::BigInt => "Unexpected number".to_owned(),
+            TokenKind::String => "Unexpected string".to_owned(),
+            TokenKind::TemplateNoSub
+            | TokenKind::TemplateHead
+            | TokenKind::TemplateMiddle
+            | TokenKind::TemplateTail => "Unexpected template string".to_owned(),
+            TokenKind::RegExp { .. } => "Unexpected regular expression".to_owned(),
+            TokenKind::Punct(sign) => join_parts(&["Unexpected token '", punct_name(sign), "'"]),
+        };
+        PError::syntax(message, token.span)
+    }
+
+    /// The error for a statement that goes on where it has to end. After an `await` outside
+    /// of an async function that is its operand.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unfinished_statement(&self) -> PError {
+        let before = &self.source[..self.prev_end as usize];
+        let is_await = before.strip_suffix("await").is_some_and(|rest| {
+            !rest.ends_with(|last: char| last.is_alphanumeric() || matches!(last, '_' | '$' | '.'))
+        });
+        if is_await {
+            return PError::syntax(
+                "await is only valid in async functions and the top level bodies of modules",
+                self.cur.span,
+            );
+        }
+        self.unexpected()
+    }
+}
+
+#[cfg(test)]
+#[path = "messages_tests.rs"]
+mod tests;

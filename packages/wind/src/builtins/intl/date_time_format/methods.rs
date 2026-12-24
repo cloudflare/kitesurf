@@ -1,0 +1,250 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `DateTimeFormat` prototype methods, bound formatting, and range formatting.
+
+use std::rc::Rc;
+
+use super::format::{assemble_parts, local_components};
+use super::temporal::{check_temporal_range, format_temporal_value, temporal_kind};
+use super::{Config, build_config, date_for_format};
+use crate::builtins::intl::formatter::{branded, has_builtin_format, resolved};
+use crate::builtins::intl::parts::{Parts, TaggedParts};
+use crate::builtins::intl::{
+    BRAND_DATE_TIME_FORMAT, Host, alloc_intl_instance, canonicalize_locale_list, default_proto,
+    get_option_enum, get_prop, make_array_owned, make_bound_function, new_object, object_proto,
+    options_object, set_data_prop,
+};
+use crate::builtins::{R, arg, err, sval, with_roots};
+use crate::error::ErrorKind;
+use crate::value::Value;
+use crate::vm::Vm;
+
+pub(super) fn format_config_parts(
+    vm: &mut Vm,
+    host: Host<'_>,
+    config: &Config,
+    value: Value,
+) -> R<Parts> {
+    if let Some(kind) = temporal_kind(vm, value) {
+        let (parts, _) = format_temporal_value(vm, config, value, kind)?;
+        return Ok(parts);
+    }
+    let time = date_for_format(vm, host, value)?;
+    let parts = local_components(config, time);
+    Ok(assemble_parts(config, parts, true))
+}
+fn config_of(vm: &mut Vm, host: Host<'_>, this: Value) -> R<Rc<Config>> {
+    resolved(vm, host, this, BRAND_DATE_TIME_FORMAT, Config::decode)
+}
+fn dtf_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let config = config_of(vm, host, this)?;
+    let parts = format_config_parts(vm, host, &config, arg(args, 0))?;
+    Ok(parts.into_value(vm))
+}
+
+/// Formats a date as a new formatter would. It only becomes an object if the page could notice
+/// that, because `toLocaleString` runs in loops and the object is garbage at once.
+pub(in crate::builtins::intl) fn to_locale_string(
+    vm: &mut Vm,
+    host: Host<'_>,
+    time: f64,
+    locales: Value,
+    options: Value,
+) -> R<Value> {
+    let config = build_config(vm, host, locales, options)?;
+    let proto = default_proto(vm, host, "DateTimeFormat")?;
+    if has_builtin_format(vm, proto, format_getter) {
+        let parts = format_config_parts(vm, host, &config, Value::from_number(time))?;
+        return Ok(parts.into_value(vm));
+    }
+    let formatter = alloc_intl_instance(vm, proto, BRAND_DATE_TIME_FORMAT, &config.encode())?;
+    vm.root_temp(formatter);
+    let format = get_prop(vm, host, formatter, "format")?;
+    vm.root_temp(format);
+    vm.call_value(format, formatter, &[Value::from_number(time)], host)
+}
+pub(super) fn format_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
+    let (id, _) = branded(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
+    make_bound_function(vm, id, dtf_format_call, 1)
+}
+pub(super) fn format_to_parts(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let config = config_of(vm, host, this)?;
+    let parts = format_config_parts(vm, host, &config, arg(args, 0))?;
+    parts.to_array(vm)
+}
+/// Combines two dates, and tells for each part whether it belongs to one or to both. What both
+/// have in common is written once if the format has a pattern for that.
+fn range_sourced_parts(config: &Config, start: &Parts, end: &Parts) -> TaggedParts {
+    const SHARED: Option<&str> = Some("shared");
+    let mut out = TaggedParts::default();
+    if start == end {
+        out.copy(start, 0..start.len(), SHARED);
+        return out;
+    }
+    let month_name_pattern = config.date_style.is_empty()
+        && config.time_style.is_empty()
+        && !config.has_hour
+        && config.weekday.is_empty()
+        && config.era.is_empty()
+        && !config.day.is_empty()
+        && !config.year.is_empty()
+        && matches!(config.month.as_str(), "short" | "long" | "narrow");
+    let same = |index: usize| start.get(index).1 == end.get(index).1;
+    let (prefix, suffix) = if month_name_pattern && start.len() == 5 && end.len() == 5 && same(4) {
+        (if same(0) { 2 } else { 0 }, 2)
+    } else {
+        common_ends(start, end)
+    };
+    out.copy(start, 0..prefix, SHARED);
+    out.copy(start, prefix..start.len() - suffix, Some("startRange"));
+    out.push("literal", " – ", SHARED);
+    out.copy(end, prefix..end.len() - suffix, Some("endRange"));
+    out.copy(end, end.len() - suffix..end.len(), SHARED);
+    out
+}
+/// How many parts at the start and at the end of two dates are the same.
+/// Formats with only a date or only a time repeat them.
+fn common_ends(start: &Parts, end: &Parts) -> (usize, usize) {
+    let has_date = start.iter().any(|(kind, _)| {
+        matches!(
+            kind,
+            "weekday" | "era" | "year" | "month" | "day" | "relatedYear" | "yearName"
+        )
+    });
+    let has_time = start.iter().any(|(kind, _)| {
+        matches!(
+            kind,
+            "dayPeriod" | "hour" | "minute" | "second" | "fractionalSecond" | "timeZoneName"
+        )
+    });
+    if !has_date || !has_time {
+        return (0, 0);
+    }
+    let shorter = start.len().min(end.len());
+    let differs = |&index: &usize| start.get(index) != end.get(index);
+    let prefix = (0..shorter).find(differs).unwrap_or(shorter);
+    let last = |parts: &Parts| parts.len() - 1;
+    let differs = |&index: &usize| start.get(last(start) - index) != end.get(last(end) - index);
+    let rest = shorter - prefix;
+    (prefix, (0..rest).find(differs).unwrap_or(rest))
+}
+fn format_both(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+    method: &str,
+) -> R<TaggedParts> {
+    let config = config_of(vm, host, this)?;
+    let start_value = arg(args, 0);
+    let end_value = arg(args, 1);
+    if start_value.is_undefined() || end_value.is_undefined() {
+        let message = format!("{method} requires two dates");
+        return Err(err(ErrorKind::TypeError, &message));
+    }
+    check_temporal_range(vm, host, start_value, end_value)?;
+    let first = format_config_parts(vm, host, &config, start_value)?;
+    let second = format_config_parts(vm, host, &config, end_value)?;
+    Ok(range_sourced_parts(&config, &first, &second))
+}
+pub(super) fn format_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
+    let parts = format_both(vm, host, this, args, "formatRange")?;
+    Ok(parts.into_value(vm))
+}
+pub(super) fn format_range_to_parts(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    format_both(vm, host, this, args, "formatRangeToParts")?.to_array(vm, "source")
+}
+pub(super) fn resolved_options(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    _args: &[Value],
+) -> R<Value> {
+    let config = config_of(vm, host, this)?;
+    with_roots(vm, |vm| {
+        let id = new_object(vm, object_proto(vm));
+        let object = Value::from_object(id);
+        vm.root_temp(object);
+        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
+            if text.is_empty() {
+                return Ok(());
+            }
+            let value = sval(vm, text);
+            vm.root_temp(value);
+            set_data_prop(vm, object, name, value)
+        };
+        put(vm, "locale", &config.locale)?;
+        put(vm, "calendar", &config.calendar)?;
+        put(vm, "numberingSystem", &config.numbering_system)?;
+        put(vm, "timeZone", &config.time_zone)?;
+        if config.has_hour {
+            put(vm, "hourCycle", &config.hour_cycle)?;
+            set_data_prop(
+                vm,
+                object,
+                "hour12",
+                if config.hour12 {
+                    Value::TRUE
+                } else {
+                    Value::FALSE
+                },
+            )?;
+        }
+        put(vm, "weekday", &config.weekday)?;
+        put(vm, "era", &config.era)?;
+        put(vm, "year", &config.year)?;
+        put(vm, "month", &config.month)?;
+        put(vm, "day", &config.day)?;
+        put(vm, "dayPeriod", &config.day_period)?;
+        put(vm, "hour", &config.hour)?;
+        put(vm, "minute", &config.minute)?;
+        put(vm, "second", &config.second)?;
+        if config.fractional > 0 {
+            set_data_prop(
+                vm,
+                object,
+                "fractionalSecondDigits",
+                Value::from_i32(config.fractional as i32),
+            )?;
+        }
+        put(vm, "timeZoneName", &config.time_zone_name)?;
+        put(vm, "dateStyle", &config.date_style)?;
+        put(vm, "timeStyle", &config.time_style)?;
+        Ok(object)
+    })
+}
+pub(super) fn supported_locales_of(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
+    let options = options_object(vm, arg(args, 1))?;
+    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    let supported: Vec<String> = requested
+        .into_iter()
+        .filter(|tag| tag.split('-').next() != Some("zxx"))
+        .collect();
+    with_roots(vm, |vm| {
+        let mut values = Vec::with_capacity(supported.len());
+        for tag in supported {
+            let value = sval(vm, &tag);
+            vm.root_temp(value);
+            values.push(value);
+        }
+        make_array_owned(vm, values)
+    })
+}

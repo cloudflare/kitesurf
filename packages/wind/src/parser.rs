@@ -1,0 +1,990 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Recursive-descent Pratt parser producing the flat arena AST.
+
+pub mod ast;
+mod class;
+pub(crate) mod decl_scope;
+mod expr;
+mod import_scripts;
+mod lazy_state;
+mod lexer;
+pub(crate) mod skip_scan;
+mod messages;
+mod module;
+mod pattern;
+mod stmt;
+#[cfg(test)]
+mod tests;
+
+pub use ast::*;
+pub use import_scripts::import_scripts_literals;
+
+use crate::atom::{Atom, AtomTable};
+use crate::error::{JsError, Span};
+use crate::string::StringArena;
+use crate::value::StringId;
+use lazy_state::LazyRefs;
+use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
+use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
+use stmt::FunctionSpec;
+
+/// Base of a private-use range that carries lone surrogates through parser input.
+pub(crate) const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
+
+fn has_lone_surrogate(units: &[u16]) -> bool {
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && let Some(&low) = units.get(index + 1)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            index += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&unit) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Returns the parser input for a string, and whether it has placeholders for lone surrogates.
+/// Going through UTF-16 for all strings would take as long as reading the tokens.
+pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, bool) {
+    match strings.latin1_to_utf8(id) {
+        Some(text) => (text, false),
+        None => parser_source(&strings.code_units(id)),
+    }
+}
+
+/// Converts UTF-16 source units into parser input, mapping lone surrogates only when present.
+fn parser_source(units: &[u16]) -> (String, bool) {
+    if !has_lone_surrogate(units) {
+        return (String::from_utf16_lossy(units), false);
+    }
+    (crate::names::from_units(units), true)
+}
+
+/// Returns the lone surrogate carrying code unit for a placeholder character.
+pub(crate) fn surrogate_placeholder_unit(ch: char) -> Option<u16> {
+    let cp = ch as u32;
+    (SURROGATE_PLACEHOLDER_BASE..SURROGATE_PLACEHOLDER_BASE + 0x800)
+        .contains(&cp)
+        .then(|| 0xD800 + (cp - SURROGATE_PLACEHOLDER_BASE) as u16)
+}
+
+/// Decodes parser text back to UTF-16, restoring lone surrogates from placeholders.
+pub(crate) fn parser_units(text: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if let Some(unit) = surrogate_placeholder_unit(ch) {
+            out.push(unit);
+        } else {
+            let mut buf = [0u16; 2];
+            out.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    out
+}
+
+/// Compact parser error handle; the inner `JsError` is boxed to keep `Ok` returns small.
+pub(crate) struct PError(JsError);
+
+impl PError {
+    #[inline]
+    pub(crate) fn syntax(message: impl Into<String>, span: Span) -> Self {
+        Self(JsError::syntax(message, span))
+    }
+
+    pub(crate) fn new(kind: crate::error::ErrorKind, message: impl Into<String>) -> Self {
+        Self(JsError::new(kind, message))
+    }
+
+    pub(crate) fn with_span(mut self, span: Span) -> Self {
+        self.0.span = Some(span);
+        self
+    }
+
+    /// Whether the compiler gave up only because it ran out of registers.
+    pub(crate) fn is_register_limit(&self) -> bool {
+        use crate::compiler::spill::{OUT_OF_LOCALS, OUT_OF_REGISTERS};
+        [OUT_OF_REGISTERS, OUT_OF_LOCALS].contains(&self.0.message.as_str())
+    }
+
+    pub(crate) fn into_inner(self) -> JsError {
+        self.0
+    }
+}
+
+impl From<JsError> for PError {
+    fn from(error: JsError) -> Self {
+        Self(error)
+    }
+}
+
+type PResult<T> = Result<T, PError>;
+
+/// Maximum prefix/right-assoc chain operators. Chains parse iteratively; the AST still
+/// recurses in the compiler, whose wasm32 limit is measured at 3874 unary / 5168 `**` nodes.
+pub(crate) const MAX_CHAIN_LENGTH: u32 = 1024;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FuncContext {
+    /// Inside a non-arrow function or class initializer, where `new.target` is allowed.
+    pub(crate) in_function: bool,
+    /// Inside a class field initializer or static block, where `arguments` is not.
+    pub(crate) class_init: bool,
+    pub(crate) in_generator: bool,
+    pub(crate) allow_await: bool,
+    pub(crate) await_reserved: bool,
+    pub(crate) yield_reserved: bool,
+    pub(crate) allow_super: bool,
+    pub(crate) allow_super_call: bool,
+    pub(crate) in_arrow: bool,
+    pub(crate) in_loop: u16,
+    pub(crate) in_switch: u16,
+    pub(crate) allow_return: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScopeEnter {
+    pub(crate) strict: bool,
+    pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
+    pub(crate) is_arrow: bool,
+    pub(crate) allow_super: bool,
+    pub(crate) allow_super_call: bool,
+    pub(crate) allow_return: bool,
+    pub(crate) bind_arguments: bool,
+}
+
+impl ScopeEnter {
+    /// A plain function scope: no `super` and `return` allowed.
+    pub(crate) fn new(strict: bool, is_async: bool, is_generator: bool) -> Self {
+        Self {
+            strict,
+            is_async,
+            is_generator,
+            is_arrow: false,
+            allow_super: false,
+            allow_super_call: false,
+            allow_return: true,
+            bind_arguments: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SavedContext {
+    strict: bool,
+    ctx: FuncContext,
+    labels: SmallVec<[(Atom, bool); 4]>,
+    label_names: FxHashSet<Atom>,
+    allow_in: bool,
+    module_top_level: bool,
+    mentions_arguments: bool,
+    mentions_new_target: bool,
+    has_direct_eval: bool,
+    has_var: bool,
+    inner_is_arrow: bool,
+    lazy_depth: u16,
+    lazy_refs_len: u32,
+    lazy_declared_len: u32,
+    lazy_vars_len: u32,
+    lazy_flags: u8,
+}
+
+#[derive(Clone)]
+pub(crate) struct Checkpoint {
+    lexer: LexerState,
+    cur: Token,
+    prev_end: u32,
+    arena: ArenaMark,
+    depth: u32,
+    saved: SavedContext,
+    private_uses_len: u32,
+    pending_obj_errors_len: u32,
+    var_scopes_len: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ObjEarlyError {
+    CoverInit(Span),
+    DupProto(Span),
+}
+
+pub(crate) struct Parser<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) atoms: &'a mut AtomTable,
+    pub(crate) lexer: Lexer<'a>,
+    pub(crate) cur: Token,
+    pub(crate) prev_end: u32,
+    pub(crate) arena: AstArena,
+    pub(crate) strict: bool,
+    pub(crate) is_module: bool,
+    pub(crate) module_top_level: bool,
+    pub(crate) ctx: FuncContext,
+    pub(crate) allow_in: bool,
+    pub(crate) depth: u32,
+    pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
+    pub(crate) label_names: FxHashSet<Atom>,
+    pub(crate) mentions_arguments: bool,
+    pub(crate) mentions_new_target: bool,
+    pub(crate) mentions_super: bool,
+    pub(crate) has_direct_eval: bool,
+    pub(crate) has_var: bool,
+    pub(crate) eval_privates: Vec<Atom>,
+    pub(crate) failed_arrows: FxHashSet<u64>,
+    /// Opens in this byte range were scanned and cannot start an arrow.
+    pub(crate) no_arrow_range: (u32, u32),
+    pub(crate) decode_surrogates: bool,
+    pub(crate) proposals: bool,
+    pub(crate) skip_lazy_blocks: bool,
+    pub(crate) lazy_refs: Option<Box<LazyRefs>>,
+    pub(crate) lazy_depth: u32,
+    pub(crate) has_dynamic: bool,
+    pub(crate) has_with: bool,
+    pub(crate) has_private: bool,
+    /// Private name uses recorded during parsing, checked when the program is finished.
+    pub(crate) private_uses: Vec<(Atom, Span)>,
+    /// Object literal early errors that an assignment target may yet cancel.
+    pub(crate) pending_obj_errors: Vec<(ExprId, ObjEarlyError)>,
+    /// Earliest scope error of a construct that cannot return one.
+    pub(crate) pending_scope_error: Option<PError>,
+    /// Var declarations tracked per open scope as they are parsed.
+    pub(crate) var_scopes: decl_scope::VarScopeTracker,
+}
+
+/// Parses a script with the given initial strictness.
+pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
+    parse_script_inner(source, atoms, strict, EvalRules::default()).map_err(PError::into_inner)
+}
+
+/// Parses a script, enabling or disabling proposal syntax.
+pub fn parse_script_with_proposals(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    proposals: bool,
+) -> Result<Program, JsError> {
+    let rules = EvalRules {
+        proposals,
+        ..EvalRules::default()
+    };
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+}
+
+/// What direct eval or lazy function source may name, taken from enclosing code.
+#[derive(Clone, Default)]
+pub(crate) struct EvalRules {
+    pub(crate) allow_super: bool,
+    pub(crate) allow_super_call: bool,
+    pub(crate) allow_new_target: bool,
+    pub(crate) class_init: bool,
+    pub(crate) privates: Vec<Atom>,
+    pub(crate) decode_surrogates: bool,
+    pub(crate) is_module: bool,
+    pub(crate) await_reserved: bool,
+    pub(crate) yield_reserved: bool,
+    pub(crate) proposals: bool,
+    pub(crate) skip_lazy_blocks: bool,
+}
+
+pub(crate) fn parse_script_rules(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: EvalRules,
+) -> Result<Program, JsError> {
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+}
+
+pub(crate) use self::parse_script_rules as parse_direct_eval;
+
+fn parse_script_inner(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: EvalRules,
+) -> PResult<Program> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new(source, atoms, strict, rules.is_module)?;
+    parser.ctx.allow_super = rules.allow_super;
+    parser.ctx.allow_super_call = rules.allow_super_call;
+    parser.ctx.in_function = rules.allow_new_target || rules.class_init;
+    parser.ctx.class_init = rules.class_init;
+    parser.ctx.await_reserved |= rules.await_reserved;
+    parser.ctx.yield_reserved |= rules.yield_reserved;
+    parser.eval_privates = rules.privates;
+    parser.decode_surrogates = rules.decode_surrogates;
+    parser.proposals = rules.proposals;
+    parser.skip_lazy_blocks = rules.skip_lazy_blocks;
+    parser.parse_script_program()
+}
+
+/// Parses the text of an expression that compiled before, to name it in an error message.
+pub(crate) fn parse_site_text(text: &str, atoms: &mut AtomTable) -> Option<(AstArena, ExprId)> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new(text, atoms, false, false).ok()?;
+    parser.ctx.in_function = true;
+    parser.ctx.allow_super = true;
+    parser.ctx.allow_super_call = true;
+    parser.ctx.allow_await = true;
+    let expr = parser.parse_expression().ok()?;
+    (parser.prev_end as usize == text.len()).then(|| (std::mem::take(&mut parser.arena), expr))
+}
+
+/// Parses an ES module (always strict).
+pub fn parse_module(source: &str, atoms: &mut AtomTable) -> Result<Program, JsError> {
+    parse_module_inner(source, atoms, false).map_err(PError::into_inner)
+}
+
+/// Parses an ES module, enabling or disabling proposal syntax.
+pub fn parse_module_with_proposals(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+) -> Result<Program, JsError> {
+    parse_module_inner(source, atoms, proposals).map_err(PError::into_inner)
+}
+
+fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> PResult<Program> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new(source, atoms, true, true)?;
+    parser.proposals = proposals;
+    parser.parse_module_program()
+}
+
+/// Parses `(function (<params>\n) {\n<body>\n})` for `new Function` in one pass.
+/// Checking the body braces rejects parameters or bodies that close the wrapper early.
+pub(crate) fn parse_dynamic_function(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+    expected_body_open: u32,
+) -> Result<(Program, FnId), JsError> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new(source, atoms, false, false).map_err(PError::into_inner)?;
+    parser.proposals = proposals;
+    parser
+        .parse_dynamic_function_program(expected_body_open)
+        .map_err(PError::into_inner)
+}
+
+impl<'a> Parser<'a> {
+    pub(crate) fn new(
+        source: &'a str,
+        atoms: &'a mut AtomTable,
+        strict: bool,
+        is_module: bool,
+    ) -> PResult<Self> {
+        if source.len() > u32::MAX as usize {
+            let span = Span::new(0, 0);
+            return Err(PError::syntax(
+                "Source exceeds maximum parser input size",
+                span,
+            ));
+        }
+        atoms.reserve(source.len() / 256);
+        let mut lexer = if is_module {
+            Lexer::new_module(source)
+        } else {
+            Lexer::new(source)
+        };
+        let cur = lexer.next_token()?;
+        let ctx = FuncContext {
+            allow_await: is_module,
+            await_reserved: is_module,
+            yield_reserved: strict || is_module,
+            ..FuncContext::default()
+        };
+        Ok(Self {
+            source,
+            atoms,
+            lexer,
+            cur,
+            prev_end: 0,
+            arena: AstArena::with_source_hint(source.len()),
+            strict: strict || is_module,
+            is_module,
+            module_top_level: true,
+            ctx,
+            allow_in: true,
+            depth: 0,
+            labels: SmallVec::new(),
+            label_names: FxHashSet::default(),
+            mentions_arguments: false,
+            mentions_new_target: false,
+            mentions_super: false,
+            has_direct_eval: false,
+            has_var: false,
+            eval_privates: Vec::new(),
+            failed_arrows: FxHashSet::default(),
+            no_arrow_range: (0, 0),
+            decode_surrogates: false,
+            proposals: false,
+            skip_lazy_blocks: false,
+            lazy_refs: None,
+            lazy_depth: 0,
+            has_dynamic: false,
+            has_with: false,
+            has_private: false,
+            private_uses: Vec::new(),
+            pending_obj_errors: Vec::new(),
+            pending_scope_error: None,
+            var_scopes: decl_scope::VarScopeTracker::default(),
+        })
+    }
+
+    fn parse_script_program(&mut self) -> PResult<Program> {
+        self.var_scopes.push();
+        let (stmts, _) = self.parse_statement_list(false)?;
+        let single_expr = match stmts.as_slice() {
+            [stmt] => match self.arena.stmt(*stmt).kind {
+                StmtKind::Expr { expr } => Some(expr),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(expr) = single_expr
+            && self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE
+        {
+            self.mark_immediate_function(expr);
+        }
+        let body = self.arena.append_stmts(&stmts);
+        let expr_error = self.take_pending_expr_error(&self.eval_privates);
+        self.check_top_level_scope(&stmts, expr_error)?;
+        Ok(Program {
+            arena: std::mem::take(&mut self.arena),
+            body,
+            module_body: Range::EMPTY,
+            is_module: false,
+            strict: self.strict,
+        })
+    }
+
+    fn parse_dynamic_function_program(
+        &mut self,
+        expected_body_open: u32,
+    ) -> PResult<(Program, FnId)> {
+        let invalid = |span| PError::syntax("invalid function constructor source", span);
+        let open_paren = self.expect_punct(Punct::LParen)?;
+        let fn_start = self.expect_kw(Kw::Function)?.start;
+        let saved = self.enter_function_scope(ScopeEnter::new(false, false, false));
+        let params = self.parse_formal_parameters()?;
+        if !self.at_punct(Punct::LBrace) || self.cur.span.start != expected_body_open {
+            return Err(invalid(self.cur.span));
+        }
+        self.push_lazy_body_scope();
+        let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
+        if body_span.end != (self.source.len() - 1) as u32 {
+            return Err(invalid(body_span));
+        }
+        let final_strict = self.strict;
+        self.validate_params(&params, final_strict, false, had_use_strict)?;
+        let fn_span = Span::new(fn_start, body_span.end);
+        let func = self.finish_function(
+            FunctionSpec {
+                name: None,
+                params: params.range,
+                body: body_range,
+                expr_body: ExprId::NONE,
+                strict: final_strict,
+                is_async: false,
+                is_generator: false,
+                kind: FunctionKind::Expression,
+                span: fn_span,
+                lazy_allowed: true,
+            },
+            saved,
+        );
+        if self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE {
+            self.arena.functions[func.0 as usize]
+                .lazy
+                .set(LazyBits::IMMEDIATE);
+        }
+        let inner = self.arena.push_expr(ExprKind::Function(func), fn_span);
+        let close_paren = self.expect_punct(Punct::RParen)?;
+        if !self.at_eof() || close_paren.end != self.source.len() as u32 {
+            return Err(invalid(self.cur.span));
+        }
+        let expr_span = Span::new(open_paren.start, close_paren.end);
+        let expr = self.arena.push_expr(ExprKind::Paren { inner }, expr_span);
+        let stmt = self.arena.push_stmt(StmtKind::Expr { expr }, expr_span);
+        let stmts = [stmt];
+        let body = self.arena.append_stmts(&stmts);
+        let expr_error = self.take_pending_expr_error(&[]);
+        self.check_top_level_scope(&stmts, expr_error)?;
+        let program = Program {
+            arena: std::mem::take(&mut self.arena),
+            body,
+            module_body: Range::EMPTY,
+            is_module: false,
+            strict: false,
+        };
+        Ok((program, func))
+    }
+
+    fn parse_module_program(&mut self) -> PResult<Program> {
+        self.var_scopes.push();
+        let items = self.parse_module_statement_list()?;
+        let module_body = self.arena.append_module_items(&items);
+        let expr_error = self.take_pending_expr_error(&[]);
+        self.check_module_scope(&items, expr_error)?;
+        Ok(Program {
+            arena: std::mem::take(&mut self.arena),
+            body: Range::EMPTY,
+            module_body,
+            is_module: true,
+            strict: true,
+        })
+    }
+
+    pub(crate) fn enter_function_scope(&mut self, enter: ScopeEnter) -> SavedContext {
+        let labels = std::mem::take(&mut self.labels);
+        let label_names = std::mem::take(&mut self.label_names);
+        let saved = self.snapshot(labels, label_names, enter.is_arrow);
+        self.mentions_arguments = false;
+        self.mentions_new_target = false;
+        self.mentions_super = false;
+        self.has_direct_eval = false;
+        self.has_var = false;
+        self.enter_lazy_scope();
+        if !enter.is_arrow {
+            self.declare_lazy_specials(enter.bind_arguments);
+        }
+        self.has_dynamic = false;
+        self.has_with = false;
+        self.has_private = false;
+        let outer_await_reserved = self.ctx.await_reserved;
+        let outer_yield_reserved = self.ctx.yield_reserved || self.ctx.in_generator;
+        let outer_super = self.ctx.allow_super;
+        let outer_super_call = self.ctx.allow_super_call;
+        self.strict = enter.strict;
+        self.allow_in = true;
+        self.module_top_level = false;
+        self.ctx = FuncContext {
+            in_function: !enter.is_arrow || self.ctx.in_function,
+            class_init: enter.is_arrow && self.ctx.class_init,
+            in_generator: if enter.is_arrow {
+                false
+            } else {
+                enter.is_generator
+            },
+            allow_await: if enter.is_arrow {
+                false
+            } else {
+                enter.is_async
+            },
+            await_reserved: if enter.is_arrow {
+                enter.is_async || outer_await_reserved
+            } else {
+                enter.is_async || self.is_module
+            },
+            yield_reserved: if enter.is_arrow {
+                outer_yield_reserved
+            } else {
+                enter.strict || enter.is_generator
+            },
+            allow_super: if enter.is_arrow {
+                outer_super
+            } else {
+                enter.allow_super
+            },
+            allow_super_call: if enter.is_arrow {
+                outer_super_call
+            } else {
+                enter.allow_super_call
+            },
+            in_arrow: enter.is_arrow,
+            in_loop: 0,
+            in_switch: 0,
+            allow_return: enter.allow_return,
+        };
+        saved
+    }
+
+    pub(crate) fn enter_arrow_body_context(&mut self, is_async: bool) {
+        self.ctx.in_generator = false;
+        self.ctx.allow_await = is_async;
+        self.ctx.await_reserved = is_async || self.is_module;
+        self.ctx.yield_reserved = false;
+        self.ctx.allow_return = true;
+        self.ctx.in_loop = 0;
+        self.ctx.in_switch = 0;
+    }
+
+    fn snapshot(
+        &self,
+        labels: SmallVec<[(Atom, bool); 4]>,
+        label_names: FxHashSet<Atom>,
+        inner_is_arrow: bool,
+    ) -> SavedContext {
+        let (lazy_refs_len, lazy_declared_len, lazy_vars_len) = self.lazy_lens();
+        SavedContext {
+            strict: self.strict,
+            ctx: self.ctx,
+            labels,
+            label_names,
+            allow_in: self.allow_in,
+            module_top_level: self.module_top_level,
+            mentions_arguments: self.mentions_arguments,
+            mentions_new_target: self.mentions_new_target,
+            has_direct_eval: self.has_direct_eval,
+            has_var: self.has_var,
+            inner_is_arrow,
+            lazy_depth: self.lazy_depth as u16,
+            lazy_refs_len,
+            lazy_declared_len,
+            lazy_vars_len,
+            lazy_flags: self.lazy_flags(),
+        }
+    }
+
+    /// Restores the fields a function scope and a checkpoint share, returning the lazy state.
+    fn restore_common(&mut self, saved: SavedContext) -> (u32, (usize, usize, usize), u8) {
+        self.strict = saved.strict;
+        self.ctx = saved.ctx;
+        self.labels = saved.labels;
+        self.label_names = saved.label_names;
+        self.allow_in = saved.allow_in;
+        self.module_top_level = saved.module_top_level;
+        self.mentions_arguments = saved.mentions_arguments;
+        self.mentions_new_target = saved.mentions_new_target;
+        self.has_direct_eval = saved.has_direct_eval;
+        self.has_var = saved.has_var;
+        let lazy_lens = (
+            saved.lazy_refs_len as usize,
+            saved.lazy_declared_len as usize,
+            saved.lazy_vars_len as usize,
+        );
+        (u32::from(saved.lazy_depth), lazy_lens, saved.lazy_flags)
+    }
+
+    pub(crate) fn restore_scope(
+        &mut self,
+        saved: SavedContext,
+        body: Range,
+        sloppy: bool,
+        own_name: Option<Atom>,
+    ) -> Range {
+        // Direct eval in an arrow can name `arguments` and `new.target`, which resolve outside
+        // the arrow; the enclosing function must store both so the arrow can capture them.
+        let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
+        let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
+        let is_arrow = saved.inner_is_arrow;
+        self.restore_scope_flags(saved.lazy_flags, is_arrow);
+        let (depth, _lazy_lens, _flags) = self.restore_common(saved);
+        self.mentions_arguments |= is_arrow && inner_mentions_arguments;
+        self.mentions_new_target |= is_arrow && inner_mentions_new_target;
+        self.finish_lazy_function_scope(depth, body, sloppy, own_name, is_arrow)
+    }
+
+    pub(crate) fn checkpoint(&mut self) -> Checkpoint {
+        let labels = self.labels.clone();
+        let label_names = self.label_names.clone();
+        Checkpoint {
+            lexer: self.lexer.state(),
+            cur: self.cur,
+            prev_end: self.prev_end,
+            arena: self.arena.mark(),
+            depth: self.depth,
+            saved: self.snapshot(labels, label_names, false),
+            private_uses_len: self.private_uses.len() as u32,
+            pending_obj_errors_len: self.pending_obj_errors.len() as u32,
+            var_scopes_len: self.var_scopes.depth() as u32,
+        }
+    }
+
+    pub(crate) fn restore_checkpoint(&mut self, cp: Checkpoint) {
+        self.lexer.restore(cp.lexer);
+        self.cur = cp.cur;
+        self.prev_end = cp.prev_end;
+        self.arena.rewind(cp.arena);
+        self.private_uses.truncate(cp.private_uses_len as usize);
+        self.pending_obj_errors
+            .truncate(cp.pending_obj_errors_len as usize);
+        self.var_scopes.truncate(cp.var_scopes_len as usize);
+        self.depth = cp.depth;
+        let (depth, (refs_len, declared_len, vars_len), flags) = self.restore_common(cp.saved);
+        self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len);
+        self.restore_checkpoint_flags(flags);
+    }
+
+    #[inline]
+    pub(crate) fn bump(&mut self) -> PResult<Span> {
+        let prev = self.cur;
+        self.prev_end = prev.span.end;
+        self.lexer.next_token_into(&mut self.cur)?;
+        Ok(prev.span)
+    }
+
+    #[inline]
+    pub(crate) fn at_eof(&self) -> bool {
+        matches!(self.cur.kind, TokenKind::Eof)
+    }
+
+    #[inline]
+    pub(crate) fn at_punct(&self, p: Punct) -> bool {
+        matches!(self.cur.kind, TokenKind::Punct(q) if q == p)
+    }
+
+    #[inline]
+    pub(crate) fn at_kw(&self, k: Kw) -> bool {
+        matches!(self.cur.kind, TokenKind::Keyword(q) if q == k)
+    }
+
+    #[inline]
+    pub(crate) fn at_ident(&self) -> bool {
+        matches!(self.cur.kind, TokenKind::Ident { .. })
+    }
+
+    pub(crate) fn at_contextual(&self, name: &str) -> bool {
+        if !matches!(self.cur.kind, TokenKind::Ident { has_escape: false }) {
+            return false;
+        }
+        self.slice(self.cur.span) == name
+    }
+
+    /// Whether the current token is the contextual keyword `async`, checked without a compare.
+    #[inline]
+    pub(crate) fn at_async_keyword(&self) -> bool {
+        let span = self.cur.span;
+        span.end - span.start == 5
+            && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
+            && self.at_contextual("async")
+    }
+
+    pub(crate) fn slice(&self, span: Span) -> &'a str {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        &self.source[start..end]
+    }
+
+    #[inline]
+    pub(crate) fn eat_punct(&mut self, p: Punct) -> PResult<bool> {
+        if self.at_punct(p) {
+            self.bump()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    pub(crate) fn expect_punct(&mut self, p: Punct) -> PResult<Span> {
+        if self.at_punct(p) {
+            return self.bump();
+        }
+        Err(self.unexpected())
+    }
+
+    #[inline]
+    pub(crate) fn eat_kw(&mut self, k: Kw) -> PResult<bool> {
+        if self.at_kw(k) {
+            self.bump()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    pub(crate) fn expect_kw(&mut self, k: Kw) -> PResult<Span> {
+        if self.at_kw(k) {
+            return self.bump();
+        }
+        Err(self.unexpected())
+    }
+
+    pub(crate) fn eat_contextual(&mut self, name: &str) -> PResult<bool> {
+        if self.at_contextual(name) {
+            self.bump()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn peek(&mut self) -> PResult<Token> {
+        let state = self.lexer.state();
+        let token = self.lexer.next_token();
+        self.lexer.restore(state);
+        token
+    }
+
+    pub(crate) fn expect_semicolon(&mut self) -> PResult<()> {
+        if self.at_punct(Punct::Semicolon) {
+            self.bump()?;
+            return Ok(());
+        }
+        if self.at_eof() || self.at_punct(Punct::RBrace) || self.cur.line_terminator_before {
+            return Ok(());
+        }
+        Err(self.unfinished_statement())
+    }
+
+    pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
+        if !has_escape {
+            return Ok(self.atoms.intern(self.slice(span)));
+        }
+        let text = lexer::decode_identifier(self.source, span)?;
+        Ok(self.atoms.intern(&text))
+    }
+
+    /// Interns the name of a private identifier token, without its leading `#`.
+    pub(crate) fn intern_private_name(&mut self, token: Token, has_escape: bool) -> PResult<Atom> {
+        let inner = Span::new(token.span.start + 1, token.span.end);
+        if has_escape {
+            return self.intern_ident_span(inner, true);
+        }
+        Ok(self.atoms.intern(self.slice(inner)))
+    }
+
+    pub(crate) fn atom_text(&self, atom: Atom) -> &str {
+        self.atoms.resolve(atom).unwrap_or("")
+    }
+
+    pub(crate) fn atom_is(&self, atom: Atom, text: &str) -> bool {
+        self.atom_text(atom) == text
+    }
+
+    /// Builds a `MetaProperty` expression from the names of its two halves.
+    pub(crate) fn push_meta(&mut self, meta: &str, property: &str, span: Span) -> ExprId {
+        let meta = self.atoms.intern(meta);
+        let property = self.atoms.intern(property);
+        self.arena
+            .push_expr(ExprKind::MetaProperty { meta, property }, span)
+    }
+
+    #[inline]
+    pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
+        self.depth += 1;
+        if !crate::nesting::check_level(self.depth) {
+            self.depth -= 1;
+            return Err(self.depth_limit_error(span));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
+        let kind = crate::nesting::limit_error_kind();
+        PError::new(kind, "Maximum parser nesting depth exceeded").with_span(span)
+    }
+    #[inline]
+    pub(crate) fn pop_depth(&mut self) {
+        self.depth -= 1;
+    }
+
+    pub(crate) fn current_is_string_token(&self) -> bool {
+        matches!(self.cur.kind, TokenKind::String)
+    }
+}
+
+fn kw_name(k: Kw) -> &'static str {
+    match k {
+        Kw::Break => "break",
+        Kw::Case => "case",
+        Kw::Catch => "catch",
+        Kw::Class => "class",
+        Kw::Const => "const",
+        Kw::Continue => "continue",
+        Kw::Debugger => "debugger",
+        Kw::Default => "default",
+        Kw::Delete => "delete",
+        Kw::Do => "do",
+        Kw::Else => "else",
+        Kw::Enum => "enum",
+        Kw::Export => "export",
+        Kw::Extends => "extends",
+        Kw::False => "false",
+        Kw::Finally => "finally",
+        Kw::For => "for",
+        Kw::Function => "function",
+        Kw::If => "if",
+        Kw::Import => "import",
+        Kw::In => "in",
+        Kw::Instanceof => "instanceof",
+        Kw::New => "new",
+        Kw::Null => "null",
+        Kw::Return => "return",
+        Kw::Super => "super",
+        Kw::Switch => "switch",
+        Kw::This => "this",
+        Kw::Throw => "throw",
+        Kw::True => "true",
+        Kw::Try => "try",
+        Kw::Typeof => "typeof",
+        Kw::Var => "var",
+        Kw::Void => "void",
+        Kw::While => "while",
+        Kw::With => "with",
+    }
+}
+
+fn punct_name(p: Punct) -> &'static str {
+    match p {
+        Punct::LBrace => "{",
+        Punct::RBrace => "}",
+        Punct::LParen => "(",
+        Punct::RParen => ")",
+        Punct::LBracket => "[",
+        Punct::RBracket => "]",
+        Punct::Dot => ".",
+        Punct::Ellipsis => "...",
+        Punct::Semicolon => ";",
+        Punct::Comma => ",",
+        Punct::Lt => "<",
+        Punct::Gt => ">",
+        Punct::Le => "<=",
+        Punct::Ge => ">=",
+        Punct::EqEq => "==",
+        Punct::Neq => "!=",
+        Punct::EqEqEq => "===",
+        Punct::NeqEq => "!==",
+        Punct::Plus => "+",
+        Punct::Minus => "-",
+        Punct::Star => "*",
+        Punct::Slash => "/",
+        Punct::Percent => "%",
+        Punct::StarStar => "**",
+        Punct::PlusPlus => "++",
+        Punct::MinusMinus => "--",
+        Punct::Shl => "<<",
+        Punct::Shr => ">>",
+        Punct::Ushr => ">>>",
+        Punct::BitAnd => "&",
+        Punct::BitOr => "|",
+        Punct::BitXor => "^",
+        Punct::Not => "!",
+        Punct::Tilde => "~",
+        Punct::AndAnd => "&&",
+        Punct::OrOr => "||",
+        Punct::Question => "?",
+        Punct::QuestionQuestion => "??",
+        Punct::QuestionDot => "?.",
+        Punct::Colon => ":",
+        Punct::Arrow => "=>",
+        Punct::Assign => "=",
+        Punct::PlusAssign => "+=",
+        Punct::MinusAssign => "-=",
+        Punct::StarAssign => "*=",
+        Punct::SlashAssign => "/=",
+        Punct::PercentAssign => "%=",
+        Punct::StarStarAssign => "**=",
+        Punct::ShlAssign => "<<=",
+        Punct::ShrAssign => ">>=",
+        Punct::UshrAssign => ">>>=",
+        Punct::BitAndAssign => "&=",
+        Punct::BitOrAssign => "|=",
+        Punct::BitXorAssign => "^=",
+        Punct::AndAndAssign => "&&=",
+        Punct::OrOrAssign => "||=",
+        Punct::NullishAssign => "??=",
+    }
+}

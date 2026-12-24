@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 23 Dec 2026 22:08:27 +0000
+Subject: [PATCH] expand a negated class before the complement
+
+With the i flag and u or v, a class such as [\W_] took the complement of \w and then added the other
+cases of it. The long s and the Kelvin sign are in that complement, so it matched s and k.
+---
+ src/parse.rs | 64 ++++++++++++++++++++++------------------------------
+ 1 file changed, 27 insertions(+), 37 deletions(-)
+
+diff --git a/src/parse.rs b/src/parse.rs
+index d04e146..fef25c6 100644
+--- a/src/parse.rs
++++ b/src/parse.rs
+@@ -337,39 +337,32 @@ fn codepoints_from_class_positive(ct: CharacterClassType) -> CodePointSet {
+     cps
+ }
+
+-/// Returns code points for a character class, optionally inverted.
+-fn codepoints_from_class(ct: CharacterClassType, positive: bool) -> CodePointSet {
+-    let cps = codepoints_from_class_positive(ct);
++/// Returns code points for a character class, optionally inverted. With `flags.icase` the positive
++/// set is expanded first: the other order puts `s` and `k` into `\W`, as they fold together with
++/// characters outside of `\w`.
++fn codepoints_from_class(ct: CharacterClassType, positive: bool, flags: api::Flags) -> CodePointSet {
++    let mut cps = codepoints_from_class_positive(ct);
++    if flags.icase {
++        cps = unicode::add_icase_code_points(cps, flags.unicode || flags.unicode_sets);
++    }
+     if positive { cps } else { cps.inverted() }
+ }
+
+ /// \return a Bracket for a given character escape (positive or negative).
+ /// For icase mode, we expand the positive set first, then invert if needed.
+-fn make_bracket_class(
+-    ct: CharacterClassType,
+-    positive: bool,
+-    icase: bool,
+-    unicode: bool,
+-) -> ir::Node {
+-    // Get the positive (non-inverted) set, perform any icase expansion, then maybe invert.
+-    let mut cps = codepoints_from_class_positive(ct);
+-    if icase {
+-        cps = unicode::add_icase_code_points(cps, unicode);
+-    }
+-    if !positive {
+-        cps = cps.inverted();
+-    }
++fn make_bracket_class(ct: CharacterClassType, positive: bool, flags: api::Flags) -> ir::Node {
++    let cps = codepoints_from_class(ct, positive, flags);
+     ir::Node::Bracket(BracketContents { invert: false, cps })
+ }
+
+-fn add_class_atom(bc: &mut BracketContents, atom: ClassAtom) {
++fn add_class_atom(bc: &mut BracketContents, atom: ClassAtom, flags: api::Flags) {
+     match atom {
+         ClassAtom::CodePoint(c) => bc.cps.add_one(c),
+         ClassAtom::CharacterClass {
+             class_type,
+             positive,
+         } => {
+-            bc.cps.add_set(codepoints_from_class(class_type, positive));
++            bc.cps.add_set(codepoints_from_class(class_type, positive, flags));
+         }
+         ClassAtom::Range { iv, negate } => {
+             if negate {
+@@ -888,14 +881,14 @@ where
+
+             // Check for a dash; we may have a range.
+             if !self.try_consume('-') {
+-                add_class_atom(&mut result, first);
++                add_class_atom(&mut result, first, self.flags);
+                 continue;
+             }
+
+             let Some(second) = self.try_consume_bracket_class_atom()? else {
+                 // No second atom. For example: [a-].
+-                add_class_atom(&mut result, first);
+-                add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')));
++                add_class_atom(&mut result, first, self.flags);
++                add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')), self.flags);
+                 continue;
+             };
+
+@@ -920,9 +913,9 @@ where
+             }
+
+             // If it does not match a range treat as any match single characters.
+-            add_class_atom(&mut result, first);
+-            add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')));
+-            add_class_atom(&mut result, second);
++            add_class_atom(&mut result, first, self.flags);
++            add_class_atom(&mut result, ClassAtom::CodePoint(u32::from('-')), self.flags);
++            add_class_atom(&mut result, second, self.flags);
+         }
+     }
+
+@@ -1261,32 +1254,32 @@ where
+                     // CharacterClassEscape :: d
+                     0x64 /* d */ => {
+                         self.consume('d');
+-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Digits, true)))
++                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Digits, true, self.flags)))
+                     }
+                     // CharacterClassEscape :: D
+                     0x44 /* D */ => {
+                         self.consume('D');
+-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Digits, false)))
++                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Digits, false, self.flags)))
+                     }
+                     // CharacterClassEscape :: s
+                     0x73 /* s */ => {
+                         self.consume('s');
+-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Spaces, true)))
++                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Spaces, true, self.flags)))
+                     }
+                     // CharacterClassEscape :: S
+                     0x53 /* S */ => {
+                         self.consume('S');
+-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Spaces, false)))
++                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Spaces, false, self.flags)))
+                     }
+                     // CharacterClassEscape :: w
+                     0x77 /* w */ => {
+                         self.consume('w');
+-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Words, true)))
++                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Words, true, self.flags)))
+                     }
+                     // CharacterClassEscape :: W
+                     0x57 /* W */ => {
+                         self.consume('W');
+-                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Words, false)))
++                        Ok(CharacterClassEscape(codepoints_from_class(CharacterClassType::Words, false, self.flags)))
+                     }
+                     // CharacterClassEscape :: [+UnicodeMode] p{ UnicodePropertyValueExpression }
+                     0x70 /* p */ => {
+@@ -1620,8 +1613,7 @@ where
+                 Ok(make_bracket_class(
+                     CharacterClassType::Digits,
+                     c == 'd' as u32,
+-                    self.flags.icase,
+-                    self.flags.unicode,
++                    self.flags,
+                 ))
+             }
+
+@@ -1630,8 +1622,7 @@ where
+                 Ok(make_bracket_class(
+                     CharacterClassType::Spaces,
+                     c == 's' as u32,
+-                    self.flags.icase,
+-                    self.flags.unicode,
++                    self.flags,
+                 ))
+             }
+
+@@ -1640,7 +1631,6 @@ where
+                 Ok(make_bracket_class(
+                     CharacterClassType::Words,
+                     c == 'w' as u32,
+-                    self.flags.icase,
+-                    self.flags.unicode,
++                    self.flags,
+                 ))
+             }

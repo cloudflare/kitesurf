@@ -1,0 +1,446 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Construction of the per-call `arguments` object and its parameter map.
+
+use crate::atom::Atom;
+use crate::builtins::symbol::SYMBOL_ITERATOR;
+use crate::error::JsError;
+use crate::heap::{ArgumentsData, ElementsKind, ObjectKind, ObjHeader, SlabClass};
+use crate::host::HostHooks;
+use crate::shape::{DictObject, PropertyFlags};
+use crate::value::{ObjectId, ShapeId, UpvalId, Value};
+
+use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
+use crate::vm::iter::object_with;
+use crate::vm::{exception, upvalue, OpResult, Vm};
+
+/// Payload bit 0 of `CreateArguments` requests a mapped object.
+pub(crate) const MAPPED_REQUEST: u32 = 1;
+/// Set for a function with defaults, patterns or a rest parameter. Its `callee` throws.
+pub(crate) const RESTRICTED_CALLEE: u32 = 1 << 31;
+pub(crate) const ARG_INDEX_IMM: u32 = 1 << 16;
+pub(crate) const ARG_REST: u32 = 1 << 31;
+
+fn data(vm: &Vm, id: ObjectId) -> Option<&ArgumentsData> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Arguments {
+        return None;
+    }
+    vm.heap.arguments.get_raw(header.payload as u32)
+}
+
+/// The upvalue cell mapped to element `index`, if any.
+pub(crate) fn cell_of(vm: &Vm, id: ObjectId, index: u32) -> Option<UpvalId> {
+    data(vm, id)?.map.get(index as usize).copied().flatten()
+}
+
+pub(crate) fn is_mapped(vm: &Vm, id: ObjectId, index: u32) -> bool {
+    cell_of(vm, id, index).is_some()
+}
+
+/// Reads a mapped element, `None` when the index is not mapped.
+pub(crate) fn read_mapped(vm: &Vm, id: ObjectId, index: u32) -> Option<Value> {
+    Some(upvalue::read_cell(vm, cell_of(vm, id, index)?))
+}
+
+/// Writes a mapped element, `false` when the index is not mapped.
+pub(crate) fn write_mapped(vm: &mut Vm, id: ObjectId, index: u32, value: Value) -> bool {
+    let Some(cell) = cell_of(vm, id, index) else {
+        return false;
+    };
+    upvalue::write_cell(vm, cell, value)
+}
+
+/// Flags and live value of a mapped element. Attributes live in the dictionary when they
+/// differ from the default, otherwise they are the default data attributes.
+pub(crate) fn mapped_props(
+    vm: &mut Vm,
+    id: ObjectId,
+    index: u32,
+) -> Option<(PropertyFlags, Value)> {
+    let cell = cell_of(vm, id, index)?;
+    let value = upvalue::read_cell(vm, cell);
+    let atom = vm.atoms.intern_u32(index);
+    let flags = super::property::own_private(vm, id, atom)
+        .map_or(PropertyFlags::DEFAULT, |(flags, _, _)| flags);
+    Some((flags, value))
+}
+
+/// Removes the mapping at `index`; the property keeps existing as an ordinary property.
+pub(crate) fn clear_mapping(vm: &mut Vm, id: ObjectId, index: u32) {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Arguments {
+        return;
+    }
+    if let Some(mut data) = vm.heap.arguments.get_raw_mut(header.payload as u32)
+        && let Some(slot) = data.map.get_mut(index as usize)
+    {
+        *slot = None;
+    }
+}
+
+/// All currently mapped indices, ascending.
+pub(crate) fn mapped_indices(vm: &Vm, id: ObjectId) -> Vec<u32> {
+    let Some(data) = data(vm, id) else {
+        return Vec::new();
+    };
+    data.map
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cell)| cell.map(|_| index as u32))
+        .collect()
+}
+
+fn arguments_thrower(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    super::call_cold::fail("restricted property access on strict arguments object")
+}
+
+fn strict_thrower(vm: &mut Vm) -> Value {
+    if let Some(id) = vm.intrinsics.throw_type_error {
+        return Value::from_object(id);
+    }
+    let value = vm.register_native(Atom::CALLEE, arguments_thrower);
+    vm.intrinsics.throw_type_error = value.as_object();
+    value
+}
+
+/// Copies the frame's argument registers and roots them for the build.
+fn rooted_values(vm: &mut Vm, base: usize, argc: usize) -> (Vec<Value>, usize) {
+    let start = base.saturating_add(1);
+    let end = start.saturating_add(argc).min(vm.regs.len());
+    let values = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
+    let root = vm.enter_roots();
+    for &value in &values {
+        vm.root_temp(value);
+    }
+    (values, root)
+}
+
+/// Builds an unmapped arguments object from the frame's current registers.
+pub(crate) fn for_legacy_frame(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+) -> Result<Value, JsError> {
+    let (mut values, root) = rooted_values(vm, frame.reg_base as usize, usize::from(frame.argc));
+    let param_count = vm
+        .chunk_body(frame.chunk)
+        .map_or(0, |body| usize::from(body.param_count));
+    // Locals may have overwritten the arguments that have no parameter.
+    for value in values.iter_mut().skip(param_count) {
+        *value = Value::UNDEFINED;
+    }
+    let result = build(vm, host, frame, values, Vec::new(), false);
+    vm.exit_roots(root);
+    result
+}
+
+/// Leaves the arguments in their registers, where `apply_arguments` finds them. When there are
+/// more than `kept`, the variables are about to overwrite the rest, so the object cannot wait.
+#[inline(never)]
+pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc: u32) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    if frame.argc <= u16::from(kept) {
+        return OpResult::Value(Value::UNDEFINED);
+    }
+    match create(vm, host, frame.reg_base as usize, frame, 0) {
+        Ok(object) => OpResult::Value(object),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+/// Reads `arguments.length` or a kept rest parameter's `length`. When `list_reg` is
+/// non-zero and holds a materialized array, reads the live `length` property instead.
+pub(crate) fn get_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    arg0: u16,
+    payload: u32,
+    instr_pc: u32,
+) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    let list_reg = (arg0 >> 8) as u8;
+    if list_reg != 0 {
+        let list = vm
+            .regs
+            .get(base + usize::from(list_reg))
+            .copied()
+            .unwrap_or_default();
+        if !list.is_undefined() {
+            return match super::property::get_property(vm, host, list, Atom::LENGTH) {
+                Ok(value) => OpResult::Value(value),
+                Err(error) => exception::raise_error(vm, instr_pc, error),
+            };
+        }
+    }
+    let len = usize::from(frame.argc).saturating_sub(payload as usize) as i32;
+    OpResult::Value(Value::from_i32(len))
+}
+
+fn materialize_element_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    frame: CallFrame,
+    list_reg: u8,
+    list: Value,
+    rest_leading: Option<usize>,
+) -> Result<Value, JsError> {
+    if !list.is_undefined() {
+        return Ok(list);
+    }
+    let obj = if let Some(leading) = rest_leading {
+        let end = base + 1 + usize::from(frame.argc);
+        let start = (base + 1 + leading).min(end);
+        super::iter::array_from_registers(vm, start..end)
+    } else {
+        create(vm, host, base, frame, 0)?
+    };
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(list_reg)) {
+        *slot = obj;
+    }
+    Ok(obj)
+}
+
+/// Reads `arguments[key]` from kept registers when `key` is an in-bounds integer and no
+/// object was needed yet; otherwise falls back to the materialized `arguments` object.
+pub(crate) fn get_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    list_reg: u8,
+    payload: u32,
+    instr_pc: u32,
+) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    let list = vm
+        .regs
+        .get(base + usize::from(list_reg))
+        .copied()
+        .unwrap_or_default();
+    let key = if payload & ARG_INDEX_IMM != 0 {
+        Value::from_i32((payload & 0xFFFF) as i32)
+    } else {
+        vm.regs
+            .get(base + usize::from(payload as u8))
+            .copied()
+            .unwrap_or_default()
+    };
+    let rest_leading = (payload & ARG_REST != 0).then_some(((payload >> 23) & 0xFF) as usize);
+    let leading = rest_leading.unwrap_or(0);
+    if list.is_undefined()
+        && let Some(index) = key.as_i32()
+        && index >= 0
+        && (index as usize) < usize::from(frame.argc).saturating_sub(leading)
+    {
+        let value = vm
+            .regs
+            .get(base + 1 + leading + index as usize)
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        return OpResult::Value(value);
+    }
+    let roots = vm.enter_roots();
+    vm.root_temp(key);
+    let outcome = materialize_element_list(vm, host, base, frame, list_reg, list, rest_leading)
+        .and_then(|obj| super::property::get_element(vm, host, obj, key));
+    vm.exit_roots(roots);
+    match outcome {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+/// Builds the arguments object for the frame at `base`; `payload` is `CreateArguments`' word.
+pub(crate) fn create(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    frame: CallFrame,
+    payload: u32,
+) -> Result<Value, JsError> {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::ArgumentsObject);
+    let argc = usize::from(frame.argc);
+    let (mut values, root) = rooted_values(vm, base, argc);
+    let mut mapping: Vec<Option<UpvalId>> = Vec::new();
+    if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
+        let const_index = (payload >> 1) as usize;
+        let map_text = vm
+            .chunk_body(frame.chunk)
+            .ok()
+            .and_then(|body| body.consts.get(const_index))
+            .and_then(|value| value.as_string());
+        let units: Vec<u16> = map_text
+            .map(|id| vm.heap.strings.code_units(id))
+            .unwrap_or_default();
+        let mut slots: Vec<Option<UpvalId>> = vec![None; argc];
+        for (index, slot) in units.iter().enumerate().take(argc) {
+            if *slot == 0 {
+                continue;
+            }
+            let register = base.saturating_add(usize::from(*slot));
+            slots[index] = Some(upvalue::capture_upvalue(vm, register as u32));
+        }
+        if slots.iter().any(Option::is_some) {
+            for (value, cell) in values.iter_mut().zip(&slots) {
+                if cell.is_some() {
+                    *value = Value::EMPTY;
+                }
+            }
+            mapping = slots;
+        }
+    }
+    let restricted = frame.has_flag(FRAME_IS_STRICT) || payload & RESTRICTED_CALLEE != 0;
+    let result = build(vm, host, frame, values, mapping, restricted);
+    vm.exit_roots(root);
+    result
+}
+
+/// Builds the arguments object from rooted register values and parameter mappings.
+fn build(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    frame: CallFrame,
+    values: Vec<Value>,
+    mapping: Vec<Option<UpvalId>>,
+    restricted: bool,
+) -> Result<Value, JsError> {
+    let argc = usize::from(frame.argc);
+    let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+    let array_iter = vm
+        .intrinsics
+        .array_values
+        .map_or(Value::UNDEFINED, Value::from_object);
+    let elements =
+        (!values.is_empty()).then(|| vm.heap.alloc_elements(ElementsKind::PackedValues(values)));
+    let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+    let length = Value::from_i32(argc as i32);
+    let callee = Value::from_object(frame.closure);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.elements = elements;
+    header.proto = vm.intrinsics.object_proto;
+    // Only the other two kinds need a dictionary: the strict one has an accessor, and the
+    // mapped one keeps attributes per index.
+    if !restricted && mapping.is_empty() {
+        let properties = [
+            (Atom::LENGTH, length),
+            (Atom::CALLEE, callee),
+            (iter_atom, array_iter),
+        ];
+        let id = object_with(vm, SlabClass::Class2, header, hidden, properties);
+        return Ok(Value::from_object(id));
+    }
+    let mut dict = DictObject::new();
+    dict.insert(Atom::LENGTH, hidden, length, Value::UNDEFINED);
+    if restricted {
+        let thrower = strict_thrower(vm);
+        vm.root_temp(thrower);
+        dict.insert(Atom::CALLEE, PropertyFlags::ACCESSOR, thrower, thrower);
+    } else {
+        dict.insert(Atom::CALLEE, hidden, callee, Value::UNDEFINED);
+    }
+    dict.insert(iter_atom, hidden, array_iter, Value::UNDEFINED);
+    header.shape = ShapeId::DICT;
+    header.aux = vm.heap.alloc_dict(dict).raw();
+    if !mapping.is_empty() {
+        header.kind = ObjectKind::Arguments;
+        header.payload = u64::from(vm.heap.alloc_arguments(ArgumentsData { map: mapping }));
+    }
+    let id = vm.rooted_alloc_object(SlabClass::Class3, header);
+    Ok(Value::from_object(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::eval_fresh;
+
+    const DESCRIBE: &str = "
+        const describe = (list) => Reflect.ownKeys(list).map((key) => {
+            const { value, get, set, ...flags } = Object.getOwnPropertyDescriptor(list, key);
+            const held = get ? get === set : typeof value;
+            return [String(key), held, ...Object.values(flags).map(Number)].join(' ');
+        }).join();
+        const describeEach = (...lists) => lists.map(describe).join(' | ');
+    ";
+
+    fn check(source: &str, expected: &str) {
+        let source = format!("{DESCRIBE}{source}");
+        let actual = eval_fresh(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(actual, expected, "{source}");
+    }
+
+    #[test]
+    fn every_kind_of_arguments_object_has_the_specified_properties() {
+        let rest = "Symbol(Symbol.iterator) function 1 0 1";
+        let sloppy = format!("0 number 1 1 1,length number 1 0 1,callee function 1 0 1,{rest}");
+        let strict = format!("0 number 1 1 1,length number 1 0 1,callee true 0 0,{rest}");
+        check(
+            "describeEach(
+                (function () { return arguments })(1),
+                (function (a) { a = 2; return arguments })(1),
+                (function () { 'use strict'; return arguments })(1))",
+            &format!("{sloppy} | {sloppy} | {strict}"),
+        );
+    }
+
+    #[test]
+    fn arguments_objects_do_not_share_later_changes() {
+        check(
+            "function make() { return arguments }
+             const [a, b, c] = [make(1, 2), make(3), make()];
+             a.length = 9;
+             b.extra = 'e'; b.other = 'o';
+             delete c.callee;
+             Object.defineProperty(b, 'length', { get: () => 'got' });
+             const d = make(4, 5);
+             [a.length, b.length, b.extra, b.other, 'callee' in c, d.length, d.callee === make,
+              Object.keys(d).join('')].join()",
+            "9,got,e,o,false,2,true,01",
+        );
+    }
+
+    #[test]
+    fn strict_arguments_shares_realm_throw_type_error() {
+        check(
+            "const a = (function () { 'use strict'; return arguments })(1);
+             const b = (function () { 'use strict'; return arguments })(2);
+             const ca = Object.getOwnPropertyDescriptor(a, 'callee');
+             const cb = Object.getOwnPropertyDescriptor(b, 'callee');
+             const caller = Object.getOwnPropertyDescriptor(Function.prototype, 'caller');
+             [ca.get === cb.get, ca.set === cb.set, ca.get === caller.get,
+              ca.get === caller.set, ca.get.name, Object.isFrozen(ca.get),
+              (() => { try { new ca.get() } catch (error) { return error.name } })()].join()",
+            "true,true,true,true,,true,TypeError",
+        );
+    }
+
+    #[test]
+    fn a_page_cannot_change_how_arguments_iterate() {
+        check(
+            "const original = Array.prototype.values;
+             Array.prototype[Symbol.iterator] = function* () { yield 'patched' };
+             delete Array.prototype.values;
+             Symbol = null;
+             (function () {
+                 return [arguments[Object.getOwnPropertySymbols(arguments)[0]] === original,
+                     Array.from(arguments).join('')].join()
+             })(1, 2)",
+            "true,12",
+        );
+    }
+}

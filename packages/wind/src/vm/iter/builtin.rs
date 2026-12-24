@@ -1,0 +1,545 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Built-in iterators, advanced without a call of `next` and without a result object. A loop
+//! over an array has no iterator at all: it keeps a position where others keep an object.
+
+use core::num::NonZeroI32;
+
+use super::resume::Step;
+use super::*;
+use crate::builtins::object::own_entry;
+use crate::builtins::{array, collections};
+use crate::compiler::bytecode::{ExtOp, decode_bx};
+use crate::realm::IteratorIds;
+use crate::vm::ic;
+
+#[cfg(test)]
+mod tests;
+
+/// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
+/// its `next` method or the array, and the one after that whether it is done.
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltinIter {
+    pub value: usize,
+    pub iter: usize,
+}
+
+/// What became of an iterator instruction. The code after it does the same work with calls,
+/// and `Skip` jumps over that because everything is done.
+pub(crate) enum Advanced {
+    Skip,
+    Call,
+    /// A generator runs in the top frame. It completes the instruction when it yields, so the
+    /// loop must not touch the registers any more.
+    Pushed,
+    Unhandled,
+}
+
+impl BuiltinIter {
+    /// Stores the result of one step. A loop without an item has ended, and it must not close
+    /// the iterator then.
+    pub(super) fn store(self, vm: &mut Vm, item: Option<Value>) {
+        write(vm, self.value, item.unwrap_or(Value::UNDEFINED));
+        if item.is_none() {
+            write(vm, self.iter + 2, Value::TRUE);
+        }
+    }
+}
+
+fn read(vm: &Vm, slot: usize) -> Value {
+    vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED)
+}
+
+fn write(vm: &mut Vm, slot: usize, value: Value) {
+    if let Some(register) = vm.regs.get_mut(slot) {
+        *register = value;
+    }
+}
+
+/// Runs one of the iterator instructions. They take two words, and a generator that runs in
+/// between continues after both.
+pub(crate) fn run_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: ExtOp,
+    regs: BuiltinIter,
+    instr_pc: u32,
+) -> Result<Advanced, JsError> {
+    let done = match op {
+        ExtOp::IterOpen => open(vm, regs),
+        ExtOp::IterStepPair => step_pair(vm, regs),
+        ExtOp::IterStep => return step(vm, host, regs, instr_pc + 2),
+        _ => skip_close(vm, host, regs)?,
+    };
+    Ok(if done { Advanced::Skip } else { Advanced::Call })
+}
+
+fn open(vm: &mut Vm, regs: BuiltinIter) -> bool {
+    let source = read(vm, regs.value);
+    if let Some(id) = source.as_object() {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array {
+            if open_array(vm, id, header) {
+                write(vm, regs.iter, Value::from_i32(0));
+                write(vm, regs.iter + 1, source);
+                return true;
+            }
+            return false;
+        }
+        if header.kind == ObjectKind::Map {
+            return open_map(vm, id, header, regs);
+        }
+    }
+    let Some(next) = resume::iterates_itself(vm, source) else {
+        return false;
+    };
+    write(vm, regs.iter, source);
+    write(vm, regs.iter + 1, next);
+    true
+}
+
+fn open_array(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> bool {
+    header.proto == vm.intrinsics.array_proto
+        && (header.shape == ShapeId::DENSE_ARRAY || own_entry(vm, id, iterator_atom()).is_none())
+        && (is_intact(vm)
+            || (creates_iterators(vm)
+                && inherits_no_return(vm, vm.intrinsics.array_iterator.proto)))
+}
+
+#[inline(never)]
+fn open_map(vm: &mut Vm, id: ObjectId, header: ObjHeader, regs: BuiltinIter) -> bool {
+    let plain = header.proto == vm.intrinsics.map_proto
+        && own_entry(vm, id, iterator_atom()).is_none()
+        && map_is_intact(vm);
+    if plain {
+        write(vm, regs.iter, encode_map_cursor(0));
+        write(vm, regs.iter + 1, Value::from_object(id));
+    }
+    plain
+}
+
+pub(super) const ARRAY_INTACT: u8 = 1;
+pub(super) const MAP_INTACT: u8 = 2;
+pub(crate) const ARRAY_SPECIES_INTACT: u8 = 4;
+pub(crate) const ARRAY_CONCAT_INTACT: u8 = 8;
+
+/// Cached epoch and bitmask for unchanged built-in array and map iteration prototypes.
+/// Any write to a watched prototype bumps the epoch and invalidates this entry.
+pub(crate) type KnownIteration = Option<(u64, ObjectId, u8)>;
+
+/// Encodes a `Map` sequence cursor as a negative number so `Array` positions (`>= 0`)
+/// stay distinguishable without loading the iterable's heap header on every step.
+#[inline(always)]
+fn encode_map_cursor(cursor: u64) -> Value {
+    if let Ok(int) = i32::try_from(cursor) {
+        Value::from_i32(!int)
+    } else {
+        Value::from_f64(-((cursor + 1) as f64))
+    }
+}
+
+#[inline(always)]
+fn decode_map_cursor(value: Value) -> Option<u64> {
+    if let Some(int) = value.as_i32() {
+        (int < 0).then_some((!int) as u64)
+    } else if value.is_f64() {
+        let num = value.as_f64_unchecked();
+        (num < 0.0).then_some((-num) as u64 - 1)
+    } else {
+        None
+    }
+}
+
+/// Whether nothing has changed how `id` iterates: a page may replace the method that creates
+/// the iterator, on the array or its prototype, or the `next` method of all array iterators.
+pub(super) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Array
+        && header.proto == vm.intrinsics.array_proto
+        && (header.shape == ShapeId::DENSE_ARRAY || own_entry(vm, id, iterator_atom()).is_none())
+        && (is_intact(vm) || creates_iterators(vm))
+}
+
+/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
+/// `return` method unless a page adds one.
+fn has_no_return(vm: &mut Vm) -> bool {
+    let start = vm.intrinsics.array_iterator.proto;
+    is_intact(vm) || inherits_no_return(vm, start)
+}
+
+/// Whether built-in array and map iteration prototypes are unchanged since the last check.
+/// Returns a `u8` bitmask so the cold check stays in one Wasm register without a stack slot.
+#[inline]
+fn iteration_flags(vm: &mut Vm) -> u8 {
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    match vm.array_iteration {
+        Some((seen, proto, flags)) if seen == epoch && Some(proto) == vm.intrinsics.array_proto => {
+            flags
+        }
+        _ => check(vm),
+    }
+}
+
+#[inline]
+pub(crate) fn is_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_INTACT != 0
+}
+
+#[inline]
+fn map_is_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & MAP_INTACT != 0
+}
+
+#[inline]
+pub(crate) fn array_species_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_SPECIES_INTACT != 0
+}
+
+#[inline]
+pub(crate) fn array_concat_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_CONCAT_INTACT != 0
+}
+
+#[inline(never)]
+fn check(vm: &mut Vm) -> u8 {
+    let (Some(arrays), Some(array_iter)) = (
+        vm.intrinsics.array_proto,
+        vm.intrinsics.array_iterator.proto,
+    ) else {
+        return 0;
+    };
+    let mut flags = 0u8;
+    if creates_iterators(vm) && inherits_no_return(vm, Some(array_iter)) {
+        flags |= ARRAY_INTACT;
+    }
+    let map_iter = vm.intrinsics.map_iterator.proto;
+    if creates_map_iterators(vm) && inherits_no_return(vm, map_iter) {
+        flags |= MAP_INTACT;
+    }
+    let (species_flags, array_ctor) = array::check_array_protocol_flags(vm, arrays);
+    flags |= species_flags;
+    if species_flags & ARRAY_CONCAT_INTACT != 0 {
+        ic::watch(vm, arrays, None);
+    } else {
+        ic::watch(vm, arrays, Some(arrays));
+    }
+    if let Some(ctor) = array_ctor {
+        ic::watch(vm, ctor, Some(ctor));
+    }
+    ic::watch(vm, array_iter, None);
+    if let Some(map_proto) = vm.intrinsics.map_proto {
+        ic::watch(vm, map_proto, Some(map_proto));
+    }
+    if let Some(iter) = map_iter {
+        ic::watch(vm, iter, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    vm.array_iteration = Some((epoch, arrays, flags));
+    flags
+}
+
+fn holds_method(vm: &Vm, owner: ObjectId, name: Atom, expected: Option<ObjectId>) -> bool {
+    own_entry(vm, owner, name).is_some_and(|entry| {
+        !entry.flags.is_accessor() && entry.value.is_object() && entry.value.as_object() == expected
+    })
+}
+
+fn creates_iterators(vm: &Vm) -> bool {
+    let Some(array_proto) = vm.intrinsics.array_proto else {
+        return false;
+    };
+    let IteratorIds { proto, next } = vm.intrinsics.array_iterator;
+    holds_method(vm, array_proto, iterator_atom(), vm.intrinsics.array_values)
+        && proto.is_some_and(|proto| holds_method(vm, proto, Atom::NEXT, next))
+}
+
+fn creates_map_iterators(vm: &Vm) -> bool {
+    let Some(map_proto) = vm.intrinsics.map_proto else {
+        return false;
+    };
+    holds_method(vm, map_proto, iterator_atom(), vm.intrinsics.map_entries)
+        && vm.intrinsics.map_iterator.proto.is_some_and(|proto| {
+            holds_method(vm, proto, Atom::NEXT, vm.intrinsics.map_iterator.next)
+        })
+}
+
+fn inherits_no_return(vm: &Vm, start: Option<ObjectId>) -> bool {
+    let mut current = start;
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if !header.kind.is_ordinary_like() || own_entry(vm, id, Atom::RETURN).is_some() {
+            return false;
+        }
+        current = header.proto;
+    }
+    true
+}
+
+/// Steps a register-backed `Map` or `Map.prototype.entries()` iterator into `(k, v)`.
+/// Returns `true` when a pair was written; `false` falls back or marks exhaustion.
+#[inline(never)]
+pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
+    let (iterator, source) = (read(vm, regs.iter), read(vm, regs.iter + 1));
+    let pair = if let Some(mut cursor) = decode_map_cursor(iterator) {
+        if !is_intact(vm) {
+            return false;
+        }
+        let Some(id) = source.as_object() else {
+            return false;
+        };
+        let (kind, payload) = vm.heap.kind_payload_of(id);
+        if kind != ObjectKind::Map {
+            return false;
+        }
+        let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
+        write(vm, regs.iter, encode_map_cursor(cursor));
+        entry
+    } else if source.as_object() == vm.intrinsics.map_iterator.next && is_intact(vm) {
+        let Some(entry) = collections::keyed::map_entries_pair_step(vm, iterator) else {
+            return false;
+        };
+        entry
+    } else {
+        return false;
+    };
+    let Some((key, value)) = pair else {
+        write(vm, regs.iter + 2, Value::TRUE);
+        return false;
+    };
+    write(vm, regs.value, key);
+    write(vm, regs.value + 1, value);
+    true
+}
+
+#[inline(never)]
+fn step_map_cursor(vm: &mut Vm, iter_slot: usize, source: Value, mut cursor: u64) -> Option<Value> {
+    let id = source.as_object()?;
+    let (kind, payload) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::Map {
+        return None;
+    }
+    let entry = collections::keyed::next_entry(vm, payload, &mut cursor);
+    write(vm, iter_slot, encode_map_cursor(cursor));
+    entry.map(|(k, v)| array_from_values(vm, &[k, v]))
+}
+
+fn step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    regs: BuiltinIter,
+    resume_pc: u32,
+) -> Result<Advanced, JsError> {
+    let (iterator, next) = (read(vm, regs.iter), read(vm, regs.iter + 1));
+    // An iterator from a page is always an object, so only a loop over an array has a number.
+    let item = if let Some(position) = iterator.as_i32().filter(|&pos| pos >= 0) {
+        write(vm, regs.iter, Value::from_i32(position.saturating_add(1)));
+        array_item(vm, host, next, position)?
+    } else if let Some(cursor) = decode_map_cursor(iterator) {
+        step_map_cursor(vm, regs.iter, next, cursor)
+    } else if let Some(generator) = resume::original(vm, iterator, next) {
+        match resume::step_loop(vm, host, generator, resume_pc)? {
+            Step::Item(item) => item,
+            Step::Running => return Ok(Advanced::Pushed),
+            Step::Call => return Ok(Advanced::Call),
+            Step::Unhandled => return Ok(Advanced::Unhandled),
+        }
+    } else {
+        let Some(item) = advance_builtin(vm, host, iterator, next)? else {
+            return Ok(Advanced::Call);
+        };
+        item
+    };
+    regs.store(vm, item);
+    Ok(Advanced::Skip)
+}
+
+/// Returns the next item of a built-in iterator, which is `None` at its end. The outer `None`
+/// stands for a `next` method of the page, which has to be called.
+#[inline]
+pub(crate) fn advance_builtin(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+    next: Value,
+) -> Result<Option<Option<Value>>, JsError> {
+    let intrinsics = &vm.intrinsics;
+    let item = match next.as_object() {
+        None => return Ok(None),
+        id if id == intrinsics.array_iterator.next => array::iterator_step(vm, host, iterator)?,
+        id if id == intrinsics.map_iterator.next => collections::map_iterator_step(vm, iterator)?,
+        id if id == intrinsics.set_iterator.next => collections::set_iterator_step(vm, iterator)?,
+        Some(_) => {
+            let Some(generator) = resume::original(vm, iterator, next) else {
+                return Ok(None);
+            };
+            return resume::advance(vm, host, generator);
+        }
+    };
+    Ok(Some(item))
+}
+
+pub(super) fn array_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    position: i32,
+) -> Result<Option<Value>, JsError> {
+    let stored = array
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .and_then(|elements| vm.heap.elements.get_elem(elements, position as u32))
+        .filter(|value| !value.is_empty());
+    if stored.is_some() {
+        return Ok(stored);
+    }
+    let length = property::get_property(vm, host, array, Atom::LENGTH)?;
+    if f64::from(position) >= length.as_f64().unwrap_or(0.0) {
+        return Ok(None);
+    }
+    property::get_element(vm, host, array, Value::from_i32(position)).map(Some)
+}
+
+/// A `return` method that appeared during the loop has to run on a real iterator, which then
+/// continues where the loop stopped.
+fn skip_close(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    regs: BuiltinIter,
+) -> Result<bool, JsError> {
+    let raw = read(vm, regs.iter);
+    if let Some(position) = raw.as_i32().filter(|&pos| pos >= 0) {
+        if has_no_return(vm) {
+            return Ok(true);
+        }
+        let array = read(vm, regs.iter + 1);
+        let iterator = array::iterator_at(vm, host, array, position)?;
+        write(vm, regs.iter, iterator);
+        return Ok(false);
+    }
+    Ok(skip_close_map(vm, raw, regs))
+}
+
+#[inline(never)]
+fn skip_close_map(vm: &mut Vm, raw: Value, regs: BuiltinIter) -> bool {
+    let Some(cursor) = decode_map_cursor(raw) else {
+        return false;
+    };
+    let map_iter_proto = vm.intrinsics.map_iterator.proto;
+    if map_is_intact(vm) || inherits_no_return(vm, map_iter_proto) {
+        return true;
+    }
+    let map = read(vm, regs.iter + 1);
+    let iterator = collections::keyed::map_iterator_at(vm, map, cursor);
+    write(vm, regs.iter, iterator);
+    false
+}
+
+/// Remembers an iterator prototype while its `next` method is still the original.
+pub(crate) fn iterator_ids(vm: &Vm, proto: ObjectId) -> IteratorIds {
+    let next = own_entry(vm, proto, Atom::NEXT).and_then(|entry| entry.value.as_object());
+    IteratorIds {
+        proto: Some(proto),
+        next,
+    }
+}
+
+/// Opens an untouched dense array cursor without `exec_ext` or `own_entry` lookup.
+/// Returns the jump distance past the fallback, or `None` for any other iterable.
+#[inline]
+pub(in crate::vm) fn open_array_fast(
+    vm: &mut Vm,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    let arg0 = decode_bx(word);
+    let source = *vm.regs.get(base + usize::from(arg0 as u8))?;
+    let id = source.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != vm.intrinsics.array_proto
+        || !is_intact(vm)
+    {
+        return None;
+    }
+    let iter_slot = base + usize::from(arg0 >> 8);
+    let step = NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)?;
+    if iter_slot + 1 >= vm.regs.len() {
+        return None;
+    }
+    vm.regs[iter_slot] = Value::from_i32(0);
+    vm.regs[iter_slot + 1] = source;
+    Some(step)
+}
+
+/// Skips `IteratorClose` for an active array cursor when no `return` method exists.
+/// Falls back to `exec_ext` when prototypes changed or the iterator is not an array.
+#[inline]
+pub(in crate::vm) fn skip_close_array_fast(
+    vm: &mut Vm,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    let iter_slot = base + usize::from(decode_bx(word) >> 8);
+    let pos = vm.regs.get(iter_slot)?.as_i32()?;
+    if pos < 0 || !is_intact(vm) {
+        return None;
+    }
+    NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)
+}
+
+/// Steps a packed array cursor straight from dispatch without `exec_ext` or `Result`.
+/// Holes, sparse arrays, dict-shaped lengths, and other iterators fall back to `exec_ext`.
+#[inline(never)]
+pub(in crate::vm) fn step_array_iter(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let arg0 = decode_bx(word);
+    let base = vm.top_reg_base();
+    let iter_slot = base + usize::from(arg0 >> 8);
+    let pair = vm.regs.get(iter_slot..iter_slot + 2)?;
+    let pos = pair[0].as_i32()?;
+    if pos < 0 {
+        return None;
+    }
+    let id = pair[1].as_object()?;
+    let index = pos as usize;
+    let item = match vm
+        .heap
+        .elements_of(id)
+        .and_then(|eid| vm.heap.elements.get(eid))
+    {
+        Some(ElementsKind::PackedI32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::PackedF64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
+        Some(ElementsKind::PackedValues(data)) => match data.get(index) {
+            Some(&v) if !v.is_empty() => Some(v),
+            Some(_) => return None,
+            None => None,
+        },
+        Some(ElementsKind::Empty) | None => None,
+        Some(ElementsKind::Sparse(_)) => return None,
+    };
+    let val_slot = base + usize::from(arg0 as u8);
+    let step = NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)?;
+    if let Some(value) = item {
+        if val_slot >= vm.regs.len() {
+            return None;
+        }
+        vm.regs[iter_slot] = Value::from_i32(pos.saturating_add(1));
+        vm.regs[val_slot] = value;
+        return Some(step);
+    }
+    if vm.heap.kind_of(id) != ObjectKind::Array
+        || vm.heap.shape_of(id) == ShapeId::DICT
+        || val_slot >= vm.regs.len()
+        || iter_slot + 2 >= vm.regs.len()
+    {
+        return None;
+    }
+    vm.regs[iter_slot] = Value::from_i32(pos.saturating_add(1));
+    vm.regs[val_slot] = Value::UNDEFINED;
+    vm.regs[iter_slot + 2] = Value::TRUE;
+    Some(step)
+}

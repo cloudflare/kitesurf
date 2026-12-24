@@ -1,0 +1,247 @@
+load("@crates_wind//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+cargo_toml_env_vars(
+    name = "cargo_env",
+    src = "Cargo.toml",
+)
+
+rust_library(
+    name = "wind",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = ["annex-b", "host-delegation"],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    visibility = [
+        "//packages/core:__pkg__",
+        "//packages/wind-bench:__pkg__",
+    ],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_library(
+    name = "wind_standalone",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = [
+        "annex-b",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    visibility = [
+        "//packages/wave-wind:__pkg__",
+        "//packages/wind-bench:__pkg__",
+    ],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_library(
+    name = "wind_full",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = [
+        "annex-b",
+        "intl",
+        "temporal",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "wind_test262",
+    srcs = glob(["src/bin/wind_test262/*.rs"]),
+    aliases = aliases(),
+    crate_root = "src/bin/wind_test262/main.rs",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    visibility = ["//tests/test262:__pkg__"],
+    deps = all_crate_deps(normal = True) + [":wind_full"],
+)
+
+rust_test(
+    name = "wind_test",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = [
+        "annex-b",
+        "intl",
+        "temporal",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "wind_test_shipped",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = [
+        "annex-b",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "wind_test_forced",
+    size = "medium",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = [
+        "annex-b",
+        "intl",
+        "temporal",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    env = {"WIND_FORCE_LAZY": "1"},
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_test(
+    name = "wind_gc_zeal_test",
+    size = "large",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = [
+        "annex-b",
+        "gc_zeal",
+        "intl",
+        "temporal",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = [
+        "wind",
+        "wind_full",
+        "wind_gc_zeal_test",
+        "wind_test",
+        "wind_test_shipped",
+        "wind_test262",
+    ],
+)

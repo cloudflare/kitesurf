@@ -1,0 +1,482 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Properties of an object without a shape, in the order they were added. Objects used as maps
+//! end up here, so adding and removing names has to stay cheap at any size.
+
+use core::hash::BuildHasher;
+
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
+use rustc_hash::FxBuildHasher;
+
+use super::PropertyFlags;
+use crate::atom::{Atom, table_hasher};
+use crate::value::Value;
+
+/// One insertion-ordered dictionary property entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DictEntry {
+    /// Property key atom.
+    pub atom: Atom,
+    /// Property attributes.
+    pub flags: PropertyFlags,
+    /// Data value, or accessor getter when `flags` has `ACCESSOR`.
+    pub value: Value,
+    /// Accessor setter; ignored for data properties.
+    pub setter: Value,
+}
+
+/// Insertion-ordered property dictionary used by `ShapeId::DICT` objects. Most of them are
+/// small, and then a scan of the entries finds a name before a hash table would.
+#[derive(Clone, Debug, Default)]
+pub struct DictObject {
+    entries: Vec<DictEntry>,
+    index: HashTable<u32>,
+    live: usize,
+}
+
+/// Slot atom marking a removed entry whose order position is no longer used.
+const REMOVED_ATOM: Atom = Atom::INVALID;
+/// Smallest slot array that is compacted after removals.
+const DICT_COMPACT_MIN: usize = 32;
+/// Largest number of entries that has no index. Hashing a name and probing for it takes about
+/// as long as comparing it with this many.
+const DICT_SCAN_MAX: usize = 8;
+
+const REMOVED: DictEntry = DictEntry {
+    atom: REMOVED_ATOM,
+    flags: PropertyFlags::NONE,
+    value: Value::UNDEFINED,
+    setter: Value::UNDEFINED,
+};
+
+fn hash_atom(atom: Atom) -> u64 {
+    FxBuildHasher.hash_one(atom)
+}
+
+fn hash_at(entries: &[DictEntry], position: u32) -> u64 {
+    entries
+        .get(position as usize)
+        .map_or(0, |entry| hash_atom(entry.atom))
+}
+
+fn is_at(entries: &[DictEntry], position: u32, atom: Atom) -> bool {
+    entries
+        .get(position as usize)
+        .is_some_and(|entry| entry.atom == atom)
+}
+
+impl DictObject {
+    /// Creates an empty dictionary.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an empty dictionary with room for `count` properties, for an object whose shape
+    /// already tells how many it needs.
+    pub(crate) fn with_capacity(count: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(count),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the number of properties.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    /// Returns `true` when no properties are present.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    /// An index can also be out of capacity when every name was removed. Either way no removed
+    /// entry is left, so a scan meets only names.
+    #[inline]
+    fn is_indexed(&self) -> bool {
+        self.index.capacity() != 0
+    }
+
+    /// Returns where the entry for `atom` is. It moves when the dictionary drops the gaps that
+    /// removed entries leave, so `overwrite_at` has to check it.
+    #[inline]
+    pub(crate) fn position(&self, atom: Atom) -> Option<usize> {
+        let entries = &self.entries;
+        if !self.is_indexed() {
+            return entries.iter().position(|entry| entry.atom == atom);
+        }
+        let found = self
+            .index
+            .find(hash_atom(atom), |&position| is_at(entries, position, atom))?;
+        Some(*found as usize)
+    }
+
+    /// Returns the entry for `atom`.
+    #[inline]
+    pub fn get(&self, atom: Atom) -> Option<&DictEntry> {
+        self.entries.get(self.position(atom)?)
+    }
+
+    /// Returns a mutable entry for `atom`.
+    #[inline]
+    pub fn get_mut(&mut self, atom: Atom) -> Option<&mut DictEntry> {
+        let position = self.position(atom)?;
+        self.entries.get_mut(position)
+    }
+
+    /// Returns the entry that `position` has found.
+    #[inline]
+    pub(crate) fn entry_mut(&mut self, position: usize) -> Option<&mut DictEntry> {
+        self.entries.get_mut(position)
+    }
+
+    /// All entries by position. Removed ones hold no value.
+    pub(crate) fn slots(&self) -> &[DictEntry] {
+        &self.entries
+    }
+
+    /// Writes a value without looking `atom` up, or returns false when `position` does not hold
+    /// a plain writable property of that name.
+    #[inline(always)]
+    pub(crate) fn overwrite_at(&mut self, position: usize, atom: Atom, value: Value) -> bool {
+        match self.entries.get_mut(position) {
+            Some(entry)
+                if entry.atom == atom
+                    && entry.flags.is_writable()
+                    && !entry.flags.is_accessor() =>
+            {
+                entry.value = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when `atom` is present.
+    #[inline]
+    pub fn contains_key(&self, atom: Atom) -> bool {
+        self.position(atom).is_some()
+    }
+
+    /// Iterates live entries in insertion order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &DictEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.atom != REMOVED_ATOM)
+    }
+
+    /// Iterates live entries mutably in insertion order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut DictEntry> {
+        self.entries
+            .iter_mut()
+            .filter(|entry| entry.atom != REMOVED_ATOM)
+    }
+
+    /// Inserts or replaces a property, preserving the original position on replace.
+    pub fn insert(
+        &mut self,
+        atom: Atom,
+        flags: PropertyFlags,
+        value: Value,
+        setter: Value,
+    ) -> Option<DictEntry> {
+        let entry = DictEntry {
+            atom,
+            flags,
+            value,
+            setter,
+        };
+        let position = self.claim(atom);
+        if let Some(existing) = self.entries.get_mut(position) {
+            return Some(core::mem::replace(existing, entry));
+        }
+        self.entries.push(entry);
+        self.live += 1;
+        if !self.is_indexed() && self.entries.len() > DICT_SCAN_MAX {
+            self.rebuild_index();
+        }
+        None
+    }
+
+    /// Adds a data property that is not there yet. The caller has just looked for it, so this does
+    /// not search again.
+    pub(crate) fn append(&mut self, atom: Atom, flags: PropertyFlags, value: Value) {
+        debug_assert!(!self.contains_key(atom));
+        let end = self.entries.len() as u32;
+        let is_indexed = self.is_indexed();
+        if is_indexed {
+            let entries = &self.entries;
+            self.index.insert_unique(
+                hash_atom(atom),
+                end,
+                table_hasher(&|&position| hash_at(entries, position)),
+            );
+        }
+        self.entries.push(DictEntry {
+            atom,
+            flags,
+            value,
+            setter: Value::UNDEFINED,
+        });
+        self.live += 1;
+        if !is_indexed && self.entries.len() > DICT_SCAN_MAX {
+            self.rebuild_index();
+        }
+    }
+
+    /// Returns where the entry of `atom` is. For a new name that is the end, where the caller
+    /// has to push the entry, because the index already refers to it.
+    fn claim(&mut self, atom: Atom) -> usize {
+        let end = self.entries.len();
+        if !self.is_indexed() {
+            return self.position(atom).unwrap_or(end);
+        }
+        let entries = &self.entries;
+        let slot = self.index.entry(
+            hash_atom(atom),
+            |&position| is_at(entries, position, atom),
+            table_hasher(&|&position| hash_at(entries, position)),
+        );
+        match slot {
+            Entry::Occupied(found) => *found.get() as usize,
+            Entry::Vacant(free) => {
+                free.insert(end as u32);
+                end
+            }
+        }
+    }
+
+    /// Removes `atom` while keeping the insertion order of remaining entries.
+    pub fn remove(&mut self, atom: Atom) -> Option<DictEntry> {
+        self.remove_if(atom, |_| true)?.ok()
+    }
+
+    /// Removes `atom` unless `allowed` rejects its attributes, which gives an error. Asking
+    /// for the attributes first would search for the name twice.
+    pub(crate) fn remove_if(
+        &mut self,
+        atom: Atom,
+        allowed: impl Fn(PropertyFlags) -> bool,
+    ) -> Option<Result<DictEntry, PropertyFlags>> {
+        if !self.is_indexed() {
+            let position = self.position(atom)?;
+            let flags = self.entries[position].flags;
+            if !allowed(flags) {
+                return Some(Err(flags));
+            }
+            self.live -= 1;
+            return Some(Ok(self.entries.remove(position)));
+        }
+        let entries = &mut self.entries;
+        let slot = self
+            .index
+            .find_entry(hash_atom(atom), |&position| is_at(entries, position, atom))
+            .ok()?;
+        let entry = entries.get_mut(*slot.get() as usize)?;
+        if !allowed(entry.flags) {
+            return Some(Err(entry.flags));
+        }
+        slot.remove();
+        let removed = core::mem::replace(entry, REMOVED);
+        self.live -= 1;
+        self.drop_removed();
+        Some(Ok(removed))
+    }
+
+    /// Entries that are added and removed again would otherwise fill the array with gaps, and
+    /// every so often all the others would have to move.
+    fn drop_removed(&mut self) {
+        while self
+            .entries
+            .last()
+            .is_some_and(|entry| entry.atom == REMOVED_ATOM)
+        {
+            self.entries.pop();
+        }
+        if self.entries.len() >= DICT_COMPACT_MIN && self.live * 2 < self.entries.len() {
+            self.entries.retain(|entry| entry.atom != REMOVED_ATOM);
+            self.rebuild_index();
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        let entries = &self.entries;
+        let entry_hash = |&position: &u32| hash_at(entries, position);
+        let hash = table_hasher(&entry_hash);
+        self.index.clear();
+        self.index.reserve(entries.len(), hash);
+        for (position, entry) in (0u32..).zip(entries) {
+            self.index
+                .insert_unique(hash_atom(entry.atom), position, hash);
+        }
+    }
+}
+
+impl crate::heap::arena::BufferBytes for DictObject {
+    fn entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline(always)]
+    fn buffer_bytes(&self) -> usize {
+        self.entries.capacity() * core::mem::size_of::<DictEntry>()
+            + self.index.num_buckets() * (core::mem::size_of::<u32>() + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(raw: u32) -> Atom {
+        Atom(raw)
+    }
+
+    #[test]
+    fn dict_object_preserves_insertion_order_and_reindexes_removals() {
+        let mut dict = DictObject::new();
+        let flags = PropertyFlags::DEFAULT;
+        assert!(dict.is_empty());
+        assert_eq!(
+            dict.insert(atom(1), flags, Value::from_i32(1), Value::UNDEFINED),
+            None
+        );
+        assert_eq!(
+            dict.insert(atom(2), flags, Value::from_i32(2), Value::UNDEFINED),
+            None
+        );
+        assert_eq!(
+            dict.insert(atom(3), flags, Value::from_i32(3), Value::UNDEFINED),
+            None
+        );
+        let replaced = dict.insert(atom(1), flags, Value::from_i32(9), Value::UNDEFINED);
+        assert_eq!(replaced.map(|e| e.value), Some(Value::from_i32(1)));
+        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+        assert_eq!(order, vec![1, 2, 3]);
+        assert_eq!(dict.get_mut(atom(2)).map(|e| e.atom), Some(atom(2)));
+        assert!(dict.contains_key(atom(3)));
+        let removed = dict.remove(atom(2));
+        assert_eq!(removed.map(|e| e.value), Some(Value::from_i32(2)));
+        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+        assert_eq!(order, vec![1, 3]);
+        assert_eq!(dict.get(atom(3)).map(|e| e.value), Some(Value::from_i32(3)));
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict.remove(atom(99)), None);
+        for entry in dict.iter_mut() {
+            entry.value = Value::TRUE;
+        }
+        assert_eq!(dict.get(atom(1)).map(|e| e.value), Some(Value::TRUE));
+    }
+
+    #[test]
+    fn dict_object_removal_keeps_order_and_compacts() {
+        let mut dict = DictObject::new();
+        let flags = PropertyFlags::DEFAULT;
+        for index in 1..=200u32 {
+            dict.insert(
+                atom(index),
+                flags,
+                Value::from_i32(index as i32),
+                Value::UNDEFINED,
+            );
+        }
+        assert_eq!(dict.len(), 200);
+        for index in 1..=150u32 {
+            assert!(dict.remove(atom(index)).is_some());
+        }
+        assert_eq!(dict.len(), 50);
+        let order: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+        assert_eq!(order, (151..=200u32).collect::<Vec<_>>());
+        assert_eq!(dict.get(atom(150)), None);
+        assert_eq!(
+            dict.get(atom(151)).map(|e| e.value),
+            Some(Value::from_i32(151))
+        );
+        dict.insert(atom(201), flags, Value::from_i32(201), Value::UNDEFINED);
+        let all: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+        assert_eq!(&all[all.len() - 2..], &[200, 201]);
+        assert_eq!(dict.len(), 51);
+        for entry in dict.iter_mut() {
+            entry.value = Value::TRUE;
+        }
+        assert_eq!(dict.get(atom(201)).map(|e| e.value), Some(Value::TRUE));
+    }
+
+    #[test]
+    fn every_size_behaves_like_an_ordered_list() {
+        let flags = PropertyFlags::DEFAULT;
+        for size in [1u32, 7, 8, 9, 31, 32, 33, 200] {
+            let mut dict = DictObject::new();
+            let mut expected: Vec<(u32, i32)> = Vec::new();
+            let mut seed = size;
+            for step in 0..2000 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let name = (seed >> 16) % size;
+                let known = expected.iter().position(|entry| entry.0 == name);
+                let old = known.map(|position| Value::from_i32(expected[position].1));
+                if (seed >> 8).is_multiple_of(3) {
+                    let removed = dict.remove(atom(name));
+                    assert_eq!(removed.map(|entry| entry.value), old);
+                    expected.retain(|entry| entry.0 != name);
+                } else if known.is_none() && step % 2 == 0 {
+                    dict.append(atom(name), flags, Value::from_i32(step));
+                    expected.push((name, step));
+                } else {
+                    let value = Value::from_i32(step);
+                    let replaced = dict.insert(atom(name), flags, value, Value::UNDEFINED);
+                    assert_eq!(replaced.map(|entry| entry.value), old);
+                    match known {
+                        Some(position) => expected[position].1 = step,
+                        None => expected.push((name, step)),
+                    }
+                }
+                assert_eq!(dict.len(), expected.len());
+                let found = dict.get(atom(name)).and_then(|entry| entry.value.as_i32());
+                let wanted = expected.iter().find(|entry| entry.0 == name);
+                assert_eq!(found, wanted.map(|entry| entry.1));
+            }
+            let listed: Vec<u32> = dict.iter().map(|entry| entry.atom.0).collect();
+            let wanted: Vec<u32> = expected.iter().map(|entry| entry.0).collect();
+            assert_eq!(listed, wanted, "{size} names");
+        }
+    }
+
+    #[test]
+    fn a_name_that_comes_and_goes_leaves_no_gaps() {
+        let mut dict = DictObject::new();
+        let flags = PropertyFlags::DEFAULT;
+        for name in 0..100 {
+            dict.insert(atom(name), flags, Value::NULL, Value::UNDEFINED);
+        }
+        let entries = dict.entries.capacity();
+        for name in 100..5000 {
+            dict.insert(atom(name), flags, Value::NULL, Value::UNDEFINED);
+            assert!(dict.remove(atom(name)).is_some());
+        }
+        assert_eq!(dict.entries.len(), 100);
+        assert_eq!(dict.entries.capacity(), entries);
+        assert_eq!(dict.remove(Atom::INVALID), None);
+        assert!(!dict.contains_key(Atom::INVALID));
+    }
+
+    #[test]
+    fn a_rejected_removal_changes_nothing() {
+        for size in [3u32, 30] {
+            let mut dict = DictObject::new();
+            for name in 0..size {
+                dict.insert(atom(name), PropertyFlags::NONE, Value::NULL, Value::NULL);
+            }
+            let configurable = |flags: PropertyFlags| flags.contains(PropertyFlags::CONFIGURABLE);
+            let refused = dict.remove_if(atom(1), configurable);
+            assert_eq!(refused, Some(Err(PropertyFlags::NONE)));
+            assert_eq!(dict.remove_if(atom(size), configurable), None);
+            assert_eq!(dict.len(), size as usize);
+            assert!(dict.contains_key(atom(1)));
+        }
+    }
+}

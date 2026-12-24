@@ -1,0 +1,475 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Bytecode compiler pipeline: scope analysis, destination-driven emission, verifier, and swap.
+
+mod buffers;
+pub mod bytecode;
+
+pub(crate) mod case_table;
+mod class;
+pub(crate) use class::private_atom;
+mod const_fold;
+mod dynamic_scope;
+mod emit;
+pub(crate) mod expr;
+mod function;
+mod ic_slots;
+pub mod lazy;
+pub mod lazy_store;
+mod lazy_snapshot;
+mod local_facts;
+mod module;
+mod operand_order;
+mod pattern;
+mod private_names;
+mod retarget;
+pub(crate) mod scope;
+mod segment;
+pub(crate) mod spill;
+mod stmt;
+mod swap;
+mod verify;
+#[cfg(test)]
+mod tests;
+
+pub use emit::verify_chunk;
+pub use swap::{
+    crc32, deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk,
+};
+pub(crate) use verify::{instruction_words, jump_target};
+
+use crate::atom::AtomTable;
+use crate::cold_sort::cold_sort_indices;
+use crate::compiler::bytecode::{ChunkArena, ChunkFlags};
+use crate::compiler::emit::Compiler;
+use crate::compiler::module::ModulePart;
+use crate::error::JsError;
+use crate::module::tla::contains_module_top_level_await;
+use crate::heap::Heap;
+use crate::parser::PError;
+use crate::parser::ast::Program;
+use crate::value::ChunkId;
+
+type CResult<T> = Result<T, PError>;
+
+pub(crate) fn label_pos(f: &emit::FuncCtx, label: usize) -> CResult<usize> {
+    f.labels
+        .get(label)
+        .copied()
+        .flatten()
+        .ok_or_else(|| PError::new(crate::error::ErrorKind::InternalError, "unbound label"))
+}
+
+fn target_delta(f: &emit::FuncCtx, fixup: &emit::Fixup) -> CResult<i64> {
+    Ok(label_pos(f, fixup.label)? as i64 - (fixup.pc as i64 + 1))
+}
+
+/// Jumps to follow before a chain of them is left alone. Nested statements rarely end in more
+/// than two or three, and a loop without a body jumps in a circle.
+const MAX_HOPS: usize = 4;
+
+/// Lets each jump to another jump go where that one goes. Iterator instructions stay as they are,
+/// because only the jumps of the interpreter loop count a round when they go back.
+fn thread_jumps(f: &mut emit::FuncCtx) {
+    // A generator finds the end of its parameters by the jumps over their default values, which
+    // must not lead into its body.
+    let resumes = f.flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0;
+    if !crate::tuning::LOOP_AT_END || resumes {
+        return;
+    }
+    for index in 0..f.fixups.len() {
+        let fixup = f.fixups[index];
+        let op = f.code.get(fixup.pc).map(|&word| bytecode::decode_op(word));
+        if op.is_none_or(|op| op == bytecode::Opcode::Ext) {
+            continue;
+        }
+        let distance =
+            |label| label_pos(f, label).map_or(i64::MAX, |at| at as i64 - fixup.pc as i64);
+        // These two do not count the rounds of a loop, so they have to leave that to the jump they
+        // lead to. A test for a text at the end of a loop body leads to one that goes back.
+        let only_ahead = matches!(fixup.kind, emit::FixupKind::Case)
+            || op == Some(bytecode::Opcode::CmpConstJmp);
+        let mut label = fixup.label;
+        for _ in 0..MAX_HOPS {
+            let next = jump_behind(f, label);
+            let Some(next) = next.filter(|&next| !only_ahead || distance(next) > 0) else {
+                break;
+            };
+            label = next;
+        }
+        // A short comparison would need a longer form to jump further.
+        let short = matches!(fixup.kind, emit::FixupKind::Fused { .. });
+        if !short || distance(label).unsigned_abs() <= i8::MAX as u64 / 2 {
+            f.fixups[index].label = label;
+        }
+    }
+}
+
+/// Returns the target of the plain jump that `label` marks.
+/// The fixups are in the order of the code, since each is noted as its jump is emitted.
+fn jump_behind(f: &emit::FuncCtx, label: usize) -> Option<usize> {
+    let at = f.labels.get(label).copied().flatten()?;
+    if bytecode::decode_op(*f.code.get(at)?) != bytecode::Opcode::Jmp {
+        return None;
+    }
+    let index = f.fixups.binary_search_by_key(&at, |fixup| fixup.pc).ok()?;
+    Some(f.fixups[index].label)
+}
+
+struct PendingExpansion {
+    old_pc: usize,
+    replacement: u32,
+    inserted: u32,
+    label: usize,
+    kind: emit::FixupKind,
+    new_pc: usize,
+}
+
+fn expansion_words(kind: emit::FixupKind) -> (u32, u32, emit::FixupKind) {
+    match kind {
+        emit::FixupKind::Fused { op, a, b } => {
+            let test = match op {
+                bytecode::Opcode::LeJmpFalse => bytecode::CompareTest::Le,
+                bytecode::Opcode::EqJmpFalse => bytecode::CompareTest::StrictEq,
+                _ => bytecode::CompareTest::Lt,
+            };
+            (
+                bytecode::encode_abc(bytecode::Opcode::CmpJmp, a, b, 0),
+                test.payload(false),
+                emit::FixupKind::ExtRel24,
+            )
+        }
+        emit::FixupKind::Rel16 { op, a } => {
+            let invert = match op {
+                bytecode::Opcode::JmpIfFalse => bytecode::Opcode::JmpIfTrue,
+                bytecode::Opcode::JmpIfTrue => bytecode::Opcode::JmpIfFalse,
+                _ => bytecode::Opcode::JmpIfTrue,
+            };
+            (
+                bytecode::encode_abx(invert, a, 1),
+                bytecode::encode_sjx(bytecode::Opcode::Jmp, 0),
+                emit::FixupKind::Rel24,
+            )
+        }
+        _ => unreachable!("only fused and 16-bit fixups expand"),
+    }
+}
+
+fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
+    // Most functions are too short for any jump to be out of reach, and looking at each jump to
+    // find that out would show up when a page loads code.
+    let reach = if fused {
+        i8::MAX as usize
+    } else {
+        i16::MAX as usize
+    };
+    if f.code.len() <= reach {
+        return Ok(false);
+    }
+    let old_fixups = std::mem::take(&mut f.fixups);
+    let mut expansions: Vec<PendingExpansion> = Vec::new();
+    let mut expansion_of: Vec<Option<usize>> = vec![None; old_fixups.len()];
+    for (index, fixup) in old_fixups.iter().enumerate() {
+        let matching = match fixup.kind {
+            emit::FixupKind::Fused { .. } => fused,
+            emit::FixupKind::Rel16 { .. } => !fused,
+            _ => false,
+        };
+        if !matching {
+            continue;
+        }
+        let delta = target_delta(f, fixup).unwrap_or(0);
+        let fits = if fused {
+            (i8::MIN as i64..=i8::MAX as i64).contains(&delta)
+        } else {
+            (i16::MIN as i64..=i16::MAX as i64).contains(&delta)
+        };
+        if fits {
+            continue;
+        }
+        let (replacement, inserted, kind) = expansion_words(fixup.kind);
+        expansion_of[index] = Some(expansions.len());
+        expansions.push(PendingExpansion {
+            old_pc: fixup.pc,
+            replacement,
+            inserted,
+            label: fixup.label,
+            kind,
+            new_pc: 0,
+        });
+    }
+    if expansions.is_empty() {
+        f.fixups = old_fixups;
+        return Ok(false);
+    }
+    let mut order: Vec<usize> = (0..expansions.len()).collect();
+    cold_sort_indices(&mut order, &mut |left, right| {
+        (expansions[left].old_pc, left).cmp(&(expansions[right].old_pc, right))
+    });
+    let old_len = f.code.len();
+    let mut new_code = Vec::with_capacity(old_len + expansions.len());
+    let mut new_spans = Vec::with_capacity(old_len + expansions.len());
+    let mut remap = vec![0usize; old_len + 1];
+    let mut next = 0usize;
+    for (pc, remap_slot) in remap.iter_mut().enumerate().take(old_len) {
+        *remap_slot = new_code.len();
+        let span = f.spans.get(pc).copied().unwrap_or_default();
+        while next < order.len() && expansions[order[next]].old_pc < pc {
+            next += 1;
+        }
+        let expanded = if next < order.len() && expansions[order[next]].old_pc == pc {
+            let index = order[next];
+            // The inserted word is either the second one of an instruction or a jump of its own.
+            let jumps_itself = !matches!(expansions[index].kind, emit::FixupKind::ExtRel24);
+            expansions[index].new_pc = new_code.len() + usize::from(jumps_itself);
+            new_code.push(expansions[index].replacement);
+            new_spans.push(span);
+            new_code.push(expansions[index].inserted);
+            new_spans.push(span);
+            next += 1;
+            true
+        } else {
+            false
+        };
+        if !expanded {
+            new_code.push(f.code[pc]);
+            new_spans.push(span);
+        }
+    }
+    remap[old_len] = new_code.len();
+    let mut new_fixups = Vec::with_capacity(old_fixups.len());
+    for (index, fixup) in old_fixups.into_iter().enumerate() {
+        let Some(exp_index) = expansion_of[index] else {
+            let pc = fixup.pc.min(old_len);
+            new_fixups.push(emit::Fixup {
+                pc: remap[pc],
+                ..fixup
+            });
+            continue;
+        };
+        let expansion = &expansions[exp_index];
+        new_fixups.push(emit::Fixup {
+            pc: expansion.new_pc,
+            label: expansion.label,
+            kind: expansion.kind,
+        });
+    }
+    for label in f.labels.iter_mut().flatten() {
+        if *label <= old_len {
+            *label = remap[*label];
+        }
+    }
+    f.code = new_code;
+    f.spans = new_spans;
+    f.fixups = smallvec::SmallVec::from_vec(new_fixups);
+    Ok(true)
+}
+
+pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
+    thread_jumps(f);
+    while expand_unfit_pass(f, true)? {}
+    while expand_unfit_pass(f, false)? {}
+    for index in 0..f.fixups.len() {
+        let fixup = f.fixups[index];
+        let target = label_pos(f, fixup.label)? as i64;
+        let delta = target - (fixup.pc as i64 + 1);
+        match fixup.kind {
+            emit::FixupKind::Fused { op, a, b } => {
+                if !(i8::MIN as i64..=i8::MAX as i64).contains(&delta) {
+                    return Err(PError::new(
+                        crate::error::ErrorKind::InternalError,
+                        "fused jump delta out of range",
+                    ));
+                }
+                f.code[fixup.pc] = bytecode::encode_abci(op, a, b, delta as i8);
+            }
+            emit::FixupKind::Rel16 { op, a } => {
+                if !(i16::MIN as i64..=i16::MAX as i64).contains(&delta) {
+                    return Err(PError::new(
+                        crate::error::ErrorKind::InternalError,
+                        "conditional jump delta out of range",
+                    ));
+                }
+                f.code[fixup.pc] = bytecode::encode_abx(op, a, delta as i16 as u16);
+            }
+            emit::FixupKind::Rel24 | emit::FixupKind::Case => {
+                if !(-(1 << 23)..=(1 << 23) - 1).contains(&delta) {
+                    return Err(PError::new(
+                        crate::error::ErrorKind::InternalError,
+                        "jump delta out of 24-bit range",
+                    ));
+                }
+                f.code[fixup.pc] = bytecode::encode_sjx(bytecode::Opcode::Jmp, delta as i32);
+            }
+            emit::FixupKind::ExtRel24 => {
+                let delta = target - (fixup.pc as i64 + 2);
+                if !(-(1 << 23)..=(1 << 23) - 1).contains(&delta) {
+                    return Err(PError::new(
+                        crate::error::ErrorKind::InternalError,
+                        "ext jump delta out of 24-bit range",
+                    ));
+                }
+                if let Some(word) = f.code.get_mut(fixup.pc + 1) {
+                    *word = (*word & 0xFF00_0000) | ((delta as i32 as u32) & 0x00FF_FFFF);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compiles a parsed script into a new entry chunk.
+pub fn compile_script(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+) -> Result<ChunkId, JsError> {
+    compile_script_inner(program, heap, atoms, chunks, strict).map_err(PError::into_inner)
+}
+
+fn compile_script_inner(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+) -> CResult<ChunkId> {
+    let _nesting = crate::nesting::start();
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        Compiler::new(arena, strings, heap, atoms, chunks, spill)
+            .compile_root(program, None, strict)
+    })
+}
+
+/// Compiles a parsed script with a lazy store attached to the compiler.
+pub fn compile_script_in_vm(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    strict: bool,
+    store: &mut Box<lazy_store::LazyStore>,
+    script: u32,
+) -> Result<ChunkId, JsError> {
+    let _nesting = crate::nesting::start();
+    store.begin();
+    let policy = store.policy;
+    let proposals = store.proposals;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        store.undo_pending();
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.lazy_script = script;
+        compiler.lazy_origin = 0;
+        compiler.lazy_policy = policy;
+        compiler.proposals = proposals;
+        compiler.lazy_store = Some(std::mem::take(store));
+        let result = compiler.compile_root(program, None, strict);
+        *store = compiler.lazy_store.take().unwrap_or_default();
+        result
+    });
+    result.map_err(PError::into_inner)
+}
+
+/// Compiles one parsed function node directly without a one-shot script wrapper chunk.
+/// Used by `new Function` so each created closure needs no wrapper chunk or call frame.
+pub(crate) fn compile_function_chunk(
+    program: &Program,
+    fn_id: crate::parser::ast::FnId,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> Result<ChunkId, JsError> {
+    let _nesting = crate::nesting::start();
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
+        compiler.compile_child_function(fn_id, 0, 0)
+    })
+    .map_err(PError::into_inner)
+}
+
+/// Compiles one parsed function node with the lazy store attached, deferring when eligible.
+/// Mirrors `compile_script_in_vm` so `new Function` keeps 4 KB deferral without a wrapper.
+pub(crate) fn compile_function_in_vm(
+    program: &Program,
+    fn_id: crate::parser::ast::FnId,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+    store: &mut Box<lazy_store::LazyStore>,
+    script: u32,
+) -> Result<ChunkId, JsError> {
+    let _nesting = crate::nesting::start();
+    store.begin();
+    let policy = store.policy;
+    let proposals = store.proposals;
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let result = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        store.undo_pending();
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.lazy_script = script;
+        compiler.lazy_origin = 0;
+        compiler.lazy_policy = policy;
+        compiler.proposals = proposals;
+        compiler.lazy_store = Some(std::mem::take(store));
+        compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
+        let result = compiler.compile_child_function(fn_id, 0, 0);
+        *store = compiler.lazy_store.take().unwrap_or_default();
+        result
+    });
+    result.map_err(PError::into_inner)
+}
+
+/// Compiles a parsed ES module into a new entry chunk (always strict).
+pub fn compile_module(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> Result<ChunkId, JsError> {
+    compile_module_part(program, ModulePart::Whole, heap, atoms, chunks).map_err(PError::into_inner)
+}
+
+/// Compiles a parsed ES module into a link chunk and the body chunk that must run after it.
+pub(crate) fn compile_linked_module(
+    program: &Program,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> Result<(ChunkId, ChunkId), JsError> {
+    let mut part =
+        |part| compile_module_part(program, part, heap, atoms, chunks).map_err(PError::into_inner);
+    Ok((part(ModulePart::Link)?, part(ModulePart::Body)?))
+}
+
+fn compile_module_part(
+    program: &Program,
+    part: ModulePart,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    chunks: &mut ChunkArena,
+) -> CResult<ChunkId> {
+    let _nesting = crate::nesting::start();
+    let (arena, strings) = (&program.arena, &program.arena.strings);
+    let id = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
+        Compiler::new(arena, strings, heap, atoms, chunks, spill).compile_root(
+            program,
+            Some(part),
+            true,
+        )
+    })?;
+    if part != ModulePart::Link
+        && contains_module_top_level_await(program)?
+        && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut())
+    {
+        body.flags.0 |= ChunkFlags::ASYNC;
+    }
+    Ok(id)
+}
