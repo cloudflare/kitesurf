@@ -16,6 +16,7 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{
     Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
+    watch,
 };
 use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
@@ -530,6 +531,46 @@ pub(crate) fn get_prop_ic(
     prop_ic_common(vm, host, Some(chunk), ic_index, obj, pc, 0, false)
 }
 
+/// Caches own object methods on String.prototype / Number.prototype directly in the IC slot.
+/// Prototype writes and object-freeing sweeps bump the epoch and force a refill.
+fn fill_primitive_member(
+    vm: &mut Vm,
+    cache: InlineCache,
+    kind: IcKind,
+    obj: Value,
+    value: Value,
+) -> InlineCache {
+    let mut next = cache;
+    next.shape = ShapeId::EMPTY;
+    next.slot_or_pic = 0;
+    next.aux = pack_kind(kind);
+    let start = if obj.is_string() {
+        vm.intrinsics.string_proto
+    } else {
+        vm.intrinsics.number_proto
+    };
+    let (Some(start), Some(callee)) = (start, value.as_object()) else {
+        return next;
+    };
+    let header = vm.heap.header(start);
+    if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
+        || header.shape == ShapeId::PROXY
+        || vm.global_object == Some(start)
+    {
+        return next;
+    }
+    if let Some((flags, own_val, _)) = property::own_private(vm, start, cache.atom)
+        && !flags.is_accessor()
+        && own_val.to_bits() == value.to_bits()
+    {
+        watch(vm, start, Some(start));
+        next.shape = ShapeId(vm.heap.shapes.global_proto_epoch() as u32);
+        next.slot_or_pic = callee.raw();
+        next.aux = InlineCache::pack_aux(kind, 1);
+    }
+    next
+}
+
 fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
     if answered_by_kind(vm, atom) {
         return None;
@@ -602,11 +643,10 @@ fn get_prop_ic_with(
                     let next = add_pic_entry(vm, chunk, fresh, entry);
                     ic.store(vm, next);
                 }
-            } else if cache.kind() == IcKind::Uninitialized
-                && let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
+            } else if let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
+                && (cache.kind() == IcKind::Uninitialized || cache.kind() == kind)
             {
-                let mut next = cache;
-                next.aux = pack_kind(kind);
+                let next = fill_primitive_member(vm, cache, kind, obj, value);
                 store_ic(vm, chunk, ic_index, next);
             }
             OpResult::Value(value)

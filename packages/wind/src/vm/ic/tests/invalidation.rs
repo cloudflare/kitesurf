@@ -403,3 +403,50 @@ fn bit_identical_prototype_writes_and_array_subclass_keep_proto_epoch() {
     let check = "Object.is(sc.z, -0) && Object.is(dc.z, -0) && sc.n === 1 && dc.n === 1";
     assert_eq!(engine.eval_script(check).expect("changed"), "true");
 }
+
+#[test]
+fn string_member_ic_invalidates_on_proto_mutation_getter_delete_gc_and_poly() {
+    let source = r#"(() => {
+        const out = [];
+        const run = (s) => s.charCodeAt(0);
+        const original = String.prototype.charCodeAt;
+        out.push(run("abc"), run("xyz"));
+        String.prototype.charCodeAt = function () { return 700 };
+        out.push(run("abc"));
+        Object.defineProperty(String.prototype, "charCodeAt", {
+            configurable: true,
+            get() { return () => 800 },
+        });
+        out.push(run("abc"));
+        delete String.prototype.charCodeAt;
+        try {
+            out.push(run("abc"));
+        } catch {
+            out.push(typeof "abc".charCodeAt);
+        }
+        String.prototype.charCodeAt = original;
+        out.push(run("d"));
+        const poly = (v) => v.toString();
+        poly("hi");
+        poly(42);
+        poly({ toString() { return "obj" } });
+        out.push(poly("hi"), poly(42), poly({ toString() { return "obj" } }), poly("bye"));
+        return JSON.stringify(out);
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).as_deref(),
+        Ok(r#"[97,120,700,800,"undefined",100,"hi","42","obj","bye"]"#)
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("function f(s) { return s.charCodeAt(0); }")
+        .expect("define f");
+    assert_eq!(engine.eval_script("f('abc')").expect("first"), "97");
+    assert_eq!(engine.eval_script("f('abc')").expect("second"), "97");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    engine.realm_mut().vm.heap.shapes.bump_all_proto_epochs();
+    assert_eq!(engine.eval_script("f('xyz')").expect("after gc"), "120");
+}

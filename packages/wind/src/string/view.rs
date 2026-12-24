@@ -102,6 +102,10 @@ impl StringArena {
                 .and_then(|text| text.get(range))
                 .map(Stored::Ascii),
             StringKind::Latin1(bytes) => bytes.get(range).map(Stored::Latin1),
+            StringKind::Slice { parent, start, .. } if *parent == super::BUFFER_PARENT => self
+                .buffer_bytes(*start)
+                .and_then(|bytes| bytes.get(range))
+                .map(Stored::Latin1),
             StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
         };

@@ -785,15 +785,25 @@ pub(crate) fn fast_get_other(
             _ => None,
         };
     }
-    let (start, member_kind) = if let Some(id) = obj.as_string() {
+    let member_kind = if let Some(id) = obj.as_string() {
         if kind == IcKind::StringLength as u32 || kind == IcKind::ArrayLength as u32 {
             return Some(Value::from_u32(vm.heap.strings.len(id)));
         }
-        (vm.intrinsics.string_proto?, IcKind::StringMember as u32)
+        IcKind::StringMember as u32
     } else if obj.is_number() {
-        (vm.intrinsics.number_proto?, IcKind::NumberMember as u32)
+        IcKind::NumberMember as u32
     } else {
         return None;
+    };
+    if kind == member_kind && cache.aux > 0xFF {
+        return (vm.heap.shapes.global_proto_epoch() as u32 == cache.shape.0)
+            .then(|| ObjectId::from_raw(cache.slot_or_pic).map(Value::from_object))
+            .flatten();
+    }
+    let start = if member_kind == IcKind::StringMember as u32 {
+        vm.intrinsics.string_proto?
+    } else {
+        vm.intrinsics.number_proto?
     };
     let inherited = kind == member_kind
         || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));

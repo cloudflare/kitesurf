@@ -9,7 +9,7 @@ use smallvec::{SmallVec, smallvec};
 
 use super::ascii::{AsciiText, SHORT};
 use super::text::Text;
-use super::{Pending, Piece, StringArena, StringKind};
+use super::{Pending, StringArena, StringKind};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::error::{ErrorKind, JsError};
 use crate::value::{StringId, Value};
@@ -456,7 +456,7 @@ fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_> {
     let wide = match &data.kind {
         StringKind::Utf16(_) => true,
         StringKind::Rope { .. } => data.traits.is_wide(),
-        StringKind::Slice { parent, .. } => strings.is_utf16(*parent),
+        StringKind::Slice { parent, .. } => parent.is_gc_managed() && strings.is_utf16(*parent),
         StringKind::Ascii(_) | StringKind::Latin1(_) => false,
     };
     let flat_ascii = match &data.kind {
@@ -559,19 +559,17 @@ impl StringArena {
         if right == StringId::EMPTY {
             return Ok(left);
         }
-        if !left.is_gc_managed() && !right.is_gc_managed() {
-            debug_assert!(
-                StringArena::static_latin1(left)
-                    .is_some_and(|bytes| bytes.len() == 1 && bytes[0] == (left.0 - 1) as u8)
-            );
-            debug_assert!(
-                StringArena::static_latin1(right)
-                    .is_some_and(|bytes| bytes.len() == 1 && bytes[0] == (right.0 - 1) as u8)
-            );
-            let mut buf = [0u8; SHORT_JOIN_MAX];
-            buf[0] = (left.0 - 1) as u8;
-            buf[1] = (right.0 - 1) as u8;
-            return Ok(self.intern_short_cached(&buf, 2));
+        if !right.is_gc_managed() {
+            if !left.is_gc_managed() {
+                let mut buf = [0u8; SHORT_JOIN_MAX];
+                buf[0] = (left.0 - 1) as u8;
+                buf[1] = (right.0 - 1) as u8;
+                return Ok(self.intern_short_cached(&buf, 2));
+            }
+            let id = self.append_tail_byte(left, (right.0 - 1) as u8);
+            if id != StringId::EMPTY {
+                return Ok(id);
+            }
         }
         let a = string_meta(self, left);
         if a.len == 0 {
@@ -589,7 +587,15 @@ impl StringArena {
             return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
         };
         if total > SHORT_CONCAT {
-            let traits = super::key::Traits::new(a.ascii && b.ascii).with_wide(a.wide || b.wide);
+            let (a_ascii, a_wide, b_ascii, b_wide, b_len) =
+                (a.ascii, a.wide, b.ascii, b.wide, b.len);
+            if !a_wide && !b_wide && b_len <= TAIL_APPEND_MAX {
+                let id = self.append_tail_short(left, right, b_ascii);
+                if id != StringId::EMPTY {
+                    return Ok(id);
+                }
+            }
+            let traits = super::key::Traits::new(a_ascii && b_ascii).with_wide(a_wide || b_wide);
             let kind = StringKind::Rope {
                 left,
                 right,
@@ -810,65 +816,182 @@ impl StringArena {
         let text = AsciiText::from_short_ascii(bytes, len as u8);
         Some((self.alloc_with_ascii(StringKind::Ascii(text), true), len))
     }
+}
 
-    /// The text of a slice or rope as a string of its own. The common case holds one byte for
-    /// each character and is written once, without a detour through UTF-16.
-    pub(super) fn flat_kind(&self, id: StringId) -> StringKind {
-        match self.latin1_bytes(id) {
-            Some(bytes) => latin1_kind(bytes),
-            None => super::kind_from_units(&self.code_units(id)),
+const TAIL_APPEND_MAX: u32 = 64;
+const PROMOTE_ROPE_MAX: u32 = 256;
+
+impl StringArena {
+    fn buffer_slot_of(&self, parent: StringId) -> Option<u32> {
+        match self.get(parent).map(|data| &data.kind) {
+            Some(&StringKind::Slice {
+                parent: tag, start, ..
+            }) if tag == super::BUFFER_PARENT => Some(start),
+            _ => None,
         }
     }
 
-    /// Code for `eval` is long and nearly all of it is ASCII, which is UTF-8 already.
-    /// Returns `None` for text that is stored as UTF-16.
-    #[optimize(size)]
-    pub(crate) fn latin1_to_utf8(&self, id: StringId) -> Option<String> {
-        let bytes = self.latin1_bytes(id)?;
-        let others = bytes.iter().filter(|byte| !byte.is_ascii()).count();
-        if others == 0 {
-            return String::from_utf8(bytes).ok();
+    #[cold]
+    #[inline(never)]
+    fn update_buffer_cap(&mut self, parent: StringId, slot: u32, cap: u32) {
+        if let Some(raw) = Self::raw(parent) {
+            self.dynamic.mutate_bytes(raw, |pdata| {
+                let before = super::payload_bytes(&pdata.kind);
+                pdata.kind = StringKind::Slice {
+                    parent: super::BUFFER_PARENT,
+                    start: slot,
+                    len: cap,
+                };
+                ((), Some((before, cap as usize)))
+            });
         }
-        let mut out = String::with_capacity(bytes.len() + others);
-        for part in bytes.chunks(64) {
-            match core::str::from_utf8(part) {
-                Ok(text) if part.is_ascii() => out.push_str(text),
-                _ => out.extend(part.iter().copied().map(char::from)),
-            }
-        }
-        Some(out)
     }
 
-    /// Returns `None` for text that is stored as UTF-16.
-    /// Equal halves are copied once: doubling a string can stack thousands of them.
-    pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {
-        if self.is_utf16(id) {
-            return None;
-        }
-        let mut out = Vec::with_capacity(self.len(id) as usize);
-        let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
-        while let Some(piece) = stack.pop() {
-            let current = match piece {
-                Piece::Text(current) => current,
-                Piece::Repeat(start) => {
-                    out.extend_from_within(start..);
-                    continue;
-                }
-            };
-            match (self.text(current), self.pending_of(current)) {
-                (Some(Text::Latin1(bytes)), _) => out.extend_from_slice(bytes),
-                (None, Pending::Rope(left, right)) => {
-                    stack.push(if left == right {
-                        Piece::Repeat(out.len())
-                    } else {
-                        Piece::Text(right)
-                    });
-                    stack.push(Piece::Text(left));
-                }
-                _ => return None,
+    #[inline]
+    fn append_tail_byte(&mut self, left: StringId, byte: u8) -> StringId {
+        let Some(data) = self.get(left) else {
+            return StringId::EMPTY;
+        };
+        let left_ascii = data.traits.is_ascii();
+        let (parent, len) = match data.kind {
+            StringKind::Slice {
+                parent,
+                start: 0,
+                len,
+            } if parent.is_gc_managed() && len < super::MAX_STRING_UNITS => (parent, len),
+            StringKind::Rope {
+                left: inner, len, ..
+            } if !data.traits.is_wide()
+                && len <= PROMOTE_ROPE_MAX
+                && len < super::MAX_STRING_UNITS
+                && matches!(self.pending_of(inner), Pending::Rope(..)) =>
+            {
+                return self.promote_rope_to_buffer(left, len, &[byte], left_ascii);
             }
+            _ => return StringId::EMPTY,
+        };
+        let Some(slot) = self.buffer_slot_of(parent) else {
+            return StringId::EMPTY;
+        };
+        let Some(buf) = self.buffers.get_mut(slot as usize).and_then(Option::as_mut) else {
+            return StringId::EMPTY;
+        };
+        if buf.len() as u32 != len {
+            return StringId::EMPTY;
         }
-        Some(out)
+        let before = buf.capacity();
+        if buf.len() == before && buf.try_reserve(1).is_err() {
+            return StringId::EMPTY;
+        }
+        buf.push(byte);
+        let after = buf.capacity();
+        if after != before {
+            self.update_buffer_cap(parent, slot, after as u32);
+        }
+        let slice = StringKind::Slice {
+            parent,
+            start: 0,
+            len: len + 1,
+        };
+        self.alloc_with_ascii(slice, left_ascii)
+    }
+
+    fn append_tail_short(&mut self, left: StringId, right: StringId, ascii: bool) -> StringId {
+        let Some(Text::Latin1(src)) = self.text(right) else {
+            return StringId::EMPTY;
+        };
+        if src.len() > TAIL_APPEND_MAX as usize {
+            return StringId::EMPTY;
+        }
+        let mut copy = [0u8; TAIL_APPEND_MAX as usize];
+        let n = src.len();
+        copy[..n].copy_from_slice(src);
+        let bytes = &copy[..n];
+        let Some(data) = self.get(left) else {
+            return StringId::EMPTY;
+        };
+        let left_ascii = data.traits.is_ascii();
+        let (parent, len) = match data.kind {
+            StringKind::Slice {
+                parent,
+                start: 0,
+                len,
+            } if parent.is_gc_managed() => (parent, len),
+            StringKind::Rope {
+                left: inner, len, ..
+            } if !data.traits.is_wide()
+                && len <= PROMOTE_ROPE_MAX
+                && matches!(self.pending_of(inner), Pending::Rope(..)) =>
+            {
+                return self.promote_rope_to_buffer(left, len, bytes, left_ascii && ascii);
+            }
+            _ => return StringId::EMPTY,
+        };
+        let Some(slot) = self.buffer_slot_of(parent) else {
+            return StringId::EMPTY;
+        };
+        let Some(buf) = self.buffers.get_mut(slot as usize).and_then(Option::as_mut) else {
+            return StringId::EMPTY;
+        };
+        if buf.len() as u32 != len {
+            return StringId::EMPTY;
+        }
+        let before = buf.capacity();
+        if buf.len() + n > before && buf.try_reserve(n).is_err() {
+            return StringId::EMPTY;
+        }
+        buf.extend_from_slice(bytes);
+        let after = buf.capacity();
+        if after != before {
+            self.update_buffer_cap(parent, slot, after as u32);
+        }
+        if !ascii
+            && let Some(raw) = Self::raw(parent)
+            && let Some(mut pdata) = self.dynamic.get_raw_mut_storing(raw, Value::UNDEFINED)
+        {
+            pdata.traits = pdata.traits.with_ascii(false);
+        }
+        let slice = StringKind::Slice {
+            parent,
+            start: 0,
+            len: len + n as u32,
+        };
+        self.alloc_with_ascii(slice, left_ascii && ascii)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_rope_to_buffer(
+        &mut self,
+        left: StringId,
+        len: u32,
+        bytes: &[u8],
+        ascii: bool,
+    ) -> StringId {
+        let total = len + bytes.len() as u32;
+        let cap = (total as usize).next_power_of_two().max(64);
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(cap).is_err() {
+            return StringId::EMPTY;
+        }
+        if !self.push_latin1_into(left, &mut buf) {
+            return StringId::EMPTY;
+        }
+        buf.extend_from_slice(bytes);
+        let alloc_cap = buf.capacity() as u32;
+        let slot = super::text::alloc_buffer_slot(&mut self.buffers, &mut self.buffer_free, buf);
+        let root = StringKind::Slice {
+            parent: super::BUFFER_PARENT,
+            start: slot,
+            len: alloc_cap,
+        };
+        let parent = self.alloc_with_ascii(root, ascii);
+        let slice = StringKind::Slice {
+            parent,
+            start: 0,
+            len: total,
+        };
+        self.alloc_with_ascii(slice, ascii)
     }
 }
 
