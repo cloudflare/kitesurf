@@ -304,12 +304,14 @@ impl LayoutEngine {
         }
     }
 
-    /// Run `f` with a view over the last layout, backed by the sweep records when present.
+    /// Run `f` with a view over the last layout, backed by sweep records when no fragments exist.
     pub fn with_view<R>(&self, doc: &Document, f: impl FnOnce(LayoutView<'_>) -> R) -> R {
-        if let Some(layout) = self.records.as_deref() {
-            let read = RecordRead::of(layout, doc);
-            let source = read.source();
-            return f(LayoutView::from_records(&source, self));
+        if self.fragments().root().is_none() {
+            if let Some(layout) = self.records.as_deref() {
+                let read = RecordRead::of(layout, doc);
+                let source = read.source();
+                return f(LayoutView::from_records(&source, self));
+            }
         }
         f(self.view())
     }
