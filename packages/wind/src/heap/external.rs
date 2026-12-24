@@ -39,6 +39,7 @@ pub(crate) struct ExternalBinary {
     buffers: SmallMap<u32, ExternalBuffer>,
     views: SmallMap<u32, ExternalView>,
     bytes: usize,
+    buffer_bytes: usize,
     wrappers: usize,
     code: usize,
     /// Texts in `code` that the table of chunks has not been told of yet.
@@ -50,6 +51,11 @@ impl ExternalBinary {
     #[inline(always)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    #[inline(always)]
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
     }
 
     /// This is not part of `bytes`, because a heap with many wrappers should also have more room
@@ -101,14 +107,17 @@ impl ExternalBinary {
 
     pub(crate) fn insert_buffer(&mut self, slot: u32, buffer: ExternalBuffer) {
         self.bytes += ENTRY_BYTES + buffer.len as usize;
+        self.buffer_bytes += buffer.len as usize;
         if let Some(old) = self.buffers.insert(slot, buffer) {
             self.bytes -= ENTRY_BYTES + old.len as usize;
+            self.buffer_bytes -= old.len as usize;
         }
     }
 
     pub(crate) fn remove_buffer(&mut self, slot: u32) -> Option<ExternalBuffer> {
         let old = self.buffers.remove(&slot)?;
         self.bytes -= ENTRY_BYTES + old.len as usize;
+        self.buffer_bytes -= old.len as usize;
         Some(old)
     }
 
@@ -133,6 +142,7 @@ impl ExternalBinary {
             return false;
         }
         self.bytes = self.bytes - buffer.len as usize + len as usize;
+        self.buffer_bytes = self.buffer_bytes - buffer.len as usize + len as usize;
         buffer.len = len;
         true
     }

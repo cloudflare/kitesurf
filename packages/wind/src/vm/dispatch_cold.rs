@@ -960,7 +960,7 @@ pub(super) fn backward_slow(
     back_edges: &mut BackEdges,
 ) -> BackwardOutcome {
     let live = vm.heap.live_bytes();
-    let gc_threshold = vm.heap.gc_threshold();
+    let gc_threshold = vm.heap.effective_gc_threshold(live);
     let count = back_edges.advance(left, live, gc_threshold);
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
