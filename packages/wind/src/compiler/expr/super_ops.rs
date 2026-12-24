@@ -243,6 +243,12 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
+        if has_spread && let Some((prefix, tail)) = self.trailing_spread(arg_ids) {
+            self.emit_tail_spread_call(base, prefix, tail, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         self.emit_call_args(base + 2, arg_ids, has_spread, span)?;
         if has_spread {
             let payload = (base + 2) as u32 | ((argc as u32) << 8);

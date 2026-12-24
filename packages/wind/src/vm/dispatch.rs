@@ -1114,8 +1114,7 @@ impl Vm {
                     {
                         pc = ipc.wrapping_offset(step.get() as isize);
                         continue;
-                    } else if (op_byte == ExtOp::InitFields as u8
-                        || op_byte == ExtOp::SuperConstruct as u8)
+                    } else if super::call::pushes_ext_frame(op_byte)
                         && let Some(next) = super::call::push_class_ext_resume(
                             self,
                             op_byte,

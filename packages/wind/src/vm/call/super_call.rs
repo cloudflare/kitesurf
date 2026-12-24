@@ -138,6 +138,17 @@ fn push_construct_checked(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Opti
     Some(Resume::at_code(vm, &frame, target.code))
 }
 
+/// Reports whether an `Ext` opcode may push a callee frame directly inside `run_u32`.
+/// One bitmask test keeps `run_u32` unchanged while routing spread calls out of `exec_ext`.
+#[inline(always)]
+pub(crate) fn pushes_ext_frame(op: u8) -> bool {
+    const MASK: u64 = (1 << ExtOp::SuperConstruct as u32)
+        | (1 << ExtOp::InitFields as u32)
+        | (1 << ExtOp::CallSpread as u32)
+        | (1 << ExtOp::ConstructSpread as u32);
+    op < 64 && (MASK >> op) & 1 != 0
+}
+
 /// Enters `InitFields` or non-spread `SuperConstruct` in the running interpreter loop.
 /// Returning `None` leaves the state untouched so `cold_ops::exec_ext` takes over.
 #[inline(never)]
@@ -148,6 +159,15 @@ pub(crate) fn push_class_ext_resume(
     payload: u32,
     instr_pc: u32,
 ) -> Option<Resume> {
+    if op_byte == ExtOp::CallSpread as u8 || op_byte == ExtOp::ConstructSpread as u8 {
+        return super::spread::push_spread_resume(
+            vm,
+            op_byte == ExtOp::ConstructSpread as u8,
+            word,
+            payload,
+            instr_pc,
+        );
+    }
     if op_byte == ExtOp::InitFields as u8 {
         return push_field_init_resume(vm, instr_pc);
     }
