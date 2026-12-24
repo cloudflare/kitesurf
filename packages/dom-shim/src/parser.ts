@@ -1128,7 +1128,9 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids[0] !== undefined ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids[0] !== undefined
+      ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this)
+      : null;
   }
   get head(): ParsedElement | null {
     let ids;
@@ -1137,7 +1139,9 @@ class ParsedDocument {
     } catch {
       return null;
     }
-    return ids[0] !== undefined ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this) : null;
+    return ids[0] !== undefined
+      ? getOrCreateParsedNode(requireParsedHandle(this), ids[0], this)
+      : null;
   }
   get children(): ParsedElement[] {
     const docEl = this.documentElement;
@@ -1442,7 +1446,42 @@ function makeXmlParseErrorDocument(mime: string, baseUrl: string): ParsedDocumen
   return new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
 }
 
+const MAX_XML_ENTITY_DECLARATIONS = 1000;
+const MAX_XML_ENTITY_EXPANSION_BYTES = 1024 * 1024;
+const MAX_XML_ENTITY_NAME_LENGTH = 256;
+
+// roxmltree expands internal entities with no size bound, so refuse a document whose declarations
+// could expand past the budget, and one whose values nest or that declares parameter entities.
+function xmlEntitiesWithinBudget(xml: string): boolean {
+  const sizes = new Map<string, number>();
+  const declarations = /<!ENTITY\s+([^\s>]+)\s*(?:(["'])([\s\S]*?)\2)?/g;
+  let count = 0;
+  for (let m = declarations.exec(xml); m !== null; m = declarations.exec(xml)) {
+    count += 1;
+    if (count > MAX_XML_ENTITY_DECLARATIONS) return false;
+    const name = m[1] ?? "";
+    // Parameter entities expand inside the DTD, and a long name escapes the scan below.
+    if (name.startsWith("%") || name.length > MAX_XML_ENTITY_NAME_LENGTH) return false;
+    const value = m[3];
+    // No quoted value means an external entity (SYSTEM/PUBLIC), which expands no text.
+    if (value === undefined) continue;
+    // A value with its own reference can nest, so refuse instead of estimating its expansion.
+    if (value.includes("&")) return false;
+    sizes.set(name, Math.max(sizes.get(name) ?? 0, value.length));
+  }
+  if (sizes.size === 0) return true;
+  let expanded = 0;
+  for (const m of xml.matchAll(/&([^&;<\s]{1,256});/g)) {
+    const size = sizes.get(m[1] ?? "");
+    if (size === undefined) continue;
+    expanded += size;
+    if (expanded > MAX_XML_ENTITY_EXPANSION_BYTES) return false;
+  }
+  return true;
+}
+
 function parseXmlWithCore(input: string, mime: string, baseUrl: string): ParsedDocument {
+  if (!xmlEntitiesWithinBudget(input)) return makeXmlParseErrorDocument(mime, baseUrl);
   const parsed = coreXmlParser?.(xmlTextEncoder.encode(input), "utf-8", baseUrl);
   if (!parsed) return makeXmlParseErrorDocument(mime, baseUrl);
   // intoHandle() consumes the XmlDocument wrapper, so every other member is read first.
