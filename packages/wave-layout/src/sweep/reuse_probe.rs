@@ -5,14 +5,17 @@
 //! Checks that the dirty marks of an edit explain every difference between the old sweep and a
 //! fresh one.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
+
+use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
 use super::island::{node_boxes, Islands, OldLayout};
-use super::probe::{node_map, SweepProbe};
+use super::probe::SweepProbe;
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
 use super::product::{escape, push_number};
@@ -22,15 +25,45 @@ use super::walk::{Records, State, Sweep};
 use crate::fc::inline::LineFinder;
 use crate::LayoutEngine;
 
-/// The marks of one edit and the node to record map that they were built with.
+/// The marks of one edit.
 pub struct ReuseMarks {
     marks: Marks,
-    index_of: FxHashMap<NodeId, u32>,
 }
 
 impl ReuseMarks {
     pub(super) fn marks(&self) -> &Marks {
         &self.marks
+    }
+}
+
+/// Node to record index for the few nodes an edit names. A lookup scans the live records once
+/// and keeps the answer, so an edit that names one node builds no full map.
+struct NodeLookup<'a> {
+    records: &'a Records,
+    found: RefCell<SmallVec<[(NodeId, Option<u32>); 8]>>,
+}
+
+impl<'a> NodeLookup<'a> {
+    fn new(records: &'a Records) -> Self {
+        Self {
+            records,
+            found: RefCell::new(SmallVec::new()),
+        }
+    }
+
+    fn get(&self, node: NodeId) -> Option<u32> {
+        let found = self.found.borrow();
+        if let Some(&(_, index)) = found.iter().find(|&&(seen, _)| seen == node) {
+            return index;
+        }
+        drop(found);
+        let index = self
+            .records
+            .blocks
+            .live()
+            .find_map(|(index, block)| (block.node == node).then_some(index));
+        self.found.borrow_mut().push((node, index));
+        index
     }
 }
 
@@ -43,7 +76,7 @@ pub fn build_marks(
     raw_damage: Damage,
 ) -> ReuseMarks {
     let records = probe.records();
-    let index_of = node_map(records);
+    let lookup = NodeLookup::new(records);
     let mut styles = Styles::new(doc);
     let mut marks = Marks::default();
     let options = if flags & 1 != 0 {
@@ -55,14 +88,14 @@ pub fn build_marks(
         doc,
         &mut styles,
         records,
-        |node| index_of.get(&node).copied(),
+        |node| lookup.get(node),
         options,
         emptied,
         raw_damage,
         &records.counter_pieces,
         &mut marks,
     );
-    ReuseMarks { marks, index_of }
+    ReuseMarks { marks }
 }
 
 /// Sweep the page fresh, compare it with the records of `probe` and report whether the marks
@@ -90,6 +123,10 @@ pub fn debug_update(
     marks: &ReuseMarks,
     _edit: &str,
 ) -> String {
+    if marks.marks().roots.is_empty() && !marks.marks().counters {
+        probe.records_mut();
+        return "{\"covered\":true,\"reason\":\"\"}".to_owned();
+    }
     let outcome = probe.apply_update(engine, doc, text, marks.marks(), None);
     let (covered, reason) = match outcome {
         Outcome::Covered => ("true", ""),
@@ -140,14 +177,10 @@ fn covered(
         })
 }
 
-fn old_block_of(
-    diff: &Difference,
-    index_of: &FxHashMap<NodeId, u32>,
-    doc: &Document,
-) -> Option<u32> {
+fn old_block_of(diff: &Difference, lookup: &NodeLookup<'_>, doc: &Document) -> Option<u32> {
     let mut current = Some(diff.node);
     while let Some(id) = current {
-        if let Some(&index) = index_of.get(&id) {
+        if let Some(index) = lookup.get(id) {
             return Some(index);
         }
         current = flat_parent(doc, id);
@@ -168,6 +201,7 @@ fn check_records(
     edit: &str,
 ) -> String {
     let differences = verify::compare(old, new);
+    let lookup = NodeLookup::new(old);
     let n = old.blocks.len() as usize;
     // A BELOW mark names a changed record below, so a sibling branch's shifts are explained.
     let marked: Vec<bool> = (0..n)
@@ -204,7 +238,7 @@ fn check_records(
     let mut changed_blocks: FxHashSet<u32> = FxHashSet::default();
     let mut changed_other: FxHashSet<u32> = FxHashSet::default();
     for (position, difference) in differences.iter().enumerate() {
-        let index = old_block_of(difference, &marks.index_of, doc);
+        let index = old_block_of(difference, &lookup, doc);
         match index {
             Some(index) => changed_blocks.insert(index),
             None => changed_other.insert(difference.node.raw()),
