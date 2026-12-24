@@ -249,6 +249,7 @@ pub enum ShorthandId {
     GridColumn,
     GridRow,
     GridArea,
+    GridTemplate,
 }
 
 /// CSS-wide keywords accepted by every property.
@@ -335,6 +336,7 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("grid-column", ShorthandId::GridColumn),
     ("grid-row", ShorthandId::GridRow),
     ("grid-area", ShorthandId::GridArea),
+    ("grid-template", ShorthandId::GridTemplate),
 ];
 
 /// Look up a longhand or custom property name.

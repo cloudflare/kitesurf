@@ -332,6 +332,7 @@ field_hash!(BgImage;
 field_hash!(ClipPathSpec;
     ClipPathSpec::None => [],
     ClipPathSpec::Inset { edges, radius } => [edges, radius],
+    ClipPathSpec::Rect { edges, radius } => [edges, radius],
     ClipPathSpec::Circle { radius } => [radius],
     ClipPathSpec::Ellipse { rx, ry } => [rx, ry],
     ClipPathSpec::Polygon { points } => [points],

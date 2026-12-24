@@ -65,6 +65,10 @@ pub enum ClipPathSpec {
         edges: [LengthPct; 4],
         radius: Option<LengthPct>,
     },
+    Rect {
+        edges: [LengthPct; 4],
+        radius: Option<LengthPct>,
+    },
     Circle {
         radius: Option<LengthPct>,
     },
@@ -318,6 +322,7 @@ pub fn parse_clip_path(
     let env = Env(ctx, false, limits);
     match name.to_ascii_lowercase().as_str() {
         "inset" => inset(args, &env),
+        "rect" => rect(args, &env),
         "circle" => circle(args, &env),
         "ellipse" => ellipse(args, &env),
         "polygon" => polygon(args, &env),
@@ -346,6 +351,24 @@ fn inset(args: &str, env: &Env) -> Option<ClipPathSpec> {
         None => None,
     };
     Some(ClipPathSpec::Inset { edges, radius })
+}
+
+fn rect(args: &str, env: &Env) -> Option<ClipPathSpec> {
+    let tokens = split(args, env, char::is_whitespace)?;
+    let normalized: Vec<&str> = tokens
+        .iter()
+        .map(|token| {
+            if token.eq_ignore_ascii_case("auto") {
+                "0"
+            } else {
+                *token
+            }
+        })
+        .collect();
+    let ClipPathSpec::Inset { edges, radius } = inset(&normalized.join(" "), env)? else {
+        return None;
+    };
+    Some(ClipPathSpec::Rect { edges, radius })
 }
 
 fn circle(args: &str, env: &Env) -> Option<ClipPathSpec> {
@@ -530,5 +553,22 @@ mod tests {
         ));
         let polygon = clip("polygon(0 0, 100% 0, 100% 100%)").unwrap();
         assert!(matches!(polygon, ClipPathSpec::Polygon { points } if points.len() == 3));
+        assert!(matches!(
+            clip("rect(0 0 0 0)"),
+            Some(ClipPathSpec::Rect {
+                edges: [
+                    LengthPct::Px(0.0),
+                    LengthPct::Px(0.0),
+                    LengthPct::Px(0.0),
+                    LengthPct::Px(0.0)
+                ],
+                radius: None
+            })
+        ));
+        assert!(matches!(
+            clip("polygon(50% 0, 100% 50%, 50% 100%)"),
+            Some(ClipPathSpec::Polygon { points }) if points.len() == 3
+                && points[0] == (LengthPct::Pct(50.0), LengthPct::Px(0.0))
+        ));
     }
 }

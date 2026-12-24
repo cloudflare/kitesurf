@@ -87,6 +87,8 @@ pub struct IndexedRule {
     pub scope_root: Option<SelectorList>,
     pub scope_limit: Option<SelectorList>,
     pub bloom_safe: bool,
+    pub has_content_decl: bool,
+    pub container_query: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -236,15 +238,23 @@ struct RuleCtx<'a> {
     layer_rank: u16,
     parent: Option<&'a str>,
     scope: ScopeRef<'a>,
+    container_query: Option<String>,
 }
 
 impl<'a> RuleCtx<'a> {
-    fn new(origin: Origin, layer_rank: u16, parent: Option<&'a str>, scope: ScopeRef<'a>) -> Self {
+    fn new(
+        origin: Origin,
+        layer_rank: u16,
+        parent: Option<&'a str>,
+        scope: ScopeRef<'a>,
+        container_query: Option<String>,
+    ) -> Self {
         Self {
             origin,
             layer_rank,
             parent,
             scope,
+            container_query,
         }
     }
 }
@@ -282,7 +292,7 @@ impl<M: MediaEnv> Builder<'_, M> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let sheet = parse_stylesheet(src, self.limits);
         self.index.properties.register_from_stylesheet(src, &sheet);
-        let ctx = RuleCtx::new(origin, u16::MAX, None, None);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         self.add_rules(&sheet.rules, src, &sheet.decls, &ctx);
     }
 
@@ -328,10 +338,18 @@ impl<M: MediaEnv> Builder<'_, M> {
             }
             let len = (self.index.decls.len() as u32).saturating_sub(start);
             if len > 0 {
-                self.push_rules(ctx, selectors, (start, len));
+                let expanded = self.index.decls.get(start as usize..).unwrap_or(&[]);
+                let has_content = expanded.iter().any(|d| d.property == PropertyId::Content);
+                self.push_rules(ctx, selectors, (start, len), has_content);
             }
         }
-        let child = RuleCtx::new(ctx.origin, ctx.layer_rank, Some(&selector_text), ctx.scope);
+        let child = RuleCtx::new(
+            ctx.origin,
+            ctx.layer_rank,
+            Some(&selector_text),
+            ctx.scope,
+            ctx.container_query.clone(),
+        );
         self.add_rules(&rule.nested_rules, src, decls, &child);
     }
 
@@ -347,17 +365,43 @@ impl<M: MediaEnv> Builder<'_, M> {
             "media" if eval_media_query_list(prelude, self.media, self.limits) => {}
             "supports" if eval_supports_condition(prelude, self.limits) => {}
             "layer" => return self.add_layer(at, src, decls, ctx),
+            "container" => return self.add_container(at, src, decls, ctx),
             "scope" => {
                 let Some(scope) = self.resolve_scope(prelude, ctx.scope) else {
                     return;
                 };
-                let child = RuleCtx::new(ctx.origin, ctx.layer_rank, ctx.parent, Some(&scope));
+                let child = RuleCtx::new(
+                    ctx.origin,
+                    ctx.layer_rank,
+                    ctx.parent,
+                    Some(&scope),
+                    ctx.container_query.clone(),
+                );
                 self.add_rules(&at.nested_rules, src, decls, &child);
                 return;
             }
             _ => return,
         }
         self.add_rules(&at.nested_rules, src, decls, ctx);
+    }
+
+    fn add_container(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
+        let prelude = at.prelude_span.slice(src).trim();
+        let query = match ctx.container_query.as_deref() {
+            Some(parent) if !parent.is_empty() && !prelude.is_empty() => {
+                format!("{parent} and {prelude}")
+            }
+            Some(parent) if !parent.is_empty() => parent.to_owned(),
+            _ => prelude.to_owned(),
+        };
+        let child = RuleCtx::new(
+            ctx.origin,
+            ctx.layer_rank,
+            ctx.parent,
+            ctx.scope,
+            Some(query),
+        );
+        self.add_rules(&at.nested_rules, src, decls, &child);
     }
 
     fn add_layer(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
@@ -380,7 +424,13 @@ impl<M: MediaEnv> Builder<'_, M> {
             let full = qualify_layer(self.layer_prefix(ctx.layer_rank), prelude);
             layer_rank(&mut self.layers, &full)
         };
-        let child = RuleCtx::new(ctx.origin, rank, ctx.parent, ctx.scope);
+        let child = RuleCtx::new(
+            ctx.origin,
+            rank,
+            ctx.parent,
+            ctx.scope,
+            ctx.container_query.clone(),
+        );
         self.add_rules(&at.nested_rules, src, decls, &child);
     }
 
@@ -411,7 +461,13 @@ impl<M: MediaEnv> Builder<'_, M> {
         Some((root, limit))
     }
 
-    fn push_rules(&mut self, ctx: &RuleCtx<'_>, list: Vec<CompiledSelector>, range: (u32, u32)) {
+    fn push_rules(
+        &mut self,
+        ctx: &RuleCtx<'_>,
+        list: Vec<CompiledSelector>,
+        range: (u32, u32),
+        has_content_decl: bool,
+    ) {
         let source_order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         let scope_root = ctx.scope.map(|scope| scope.0.clone());
@@ -428,6 +484,8 @@ impl<M: MediaEnv> Builder<'_, M> {
                 scope_root: scope_root.clone(),
                 scope_limit: scope_limit.clone(),
                 bloom_safe,
+                has_content_decl,
+                container_query: ctx.container_query.clone(),
             };
             self.bucket(rule);
         }
@@ -484,7 +542,7 @@ fn qualify_layer(prefix: &str, name: &str) -> String {
     format!("{prefix}.{name}")
 }
 
-fn take_paren_group(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn take_paren_group(s: &str) -> Option<(&str, &str)> {
     s.strip_prefix('(')?;
     let (mut depth, mut quote) = (1u32, 0u8);
     for (index, &byte) in s.as_bytes().iter().enumerate().skip(1) {

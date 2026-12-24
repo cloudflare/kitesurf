@@ -7,14 +7,18 @@
 pub mod apply;
 pub mod rule_index;
 
+use std::borrow::Cow;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::cascade::apply::{apply_declarations_with_registry, ResolveEnv, WinnerDecl};
 use crate::cascade::rule_index::{
-    build_rule_index, expand_raw_decl, CascadeKey, IndexedDecl, IndexedRule, Origin, RuleIndex,
+    build_rule_index, expand_raw_decl, take_paren_group, CascadeKey, IndexedDecl, IndexedRule,
+    Origin, RuleIndex,
 };
-use crate::computed::{StyleId, StylePool};
+use crate::computed::{CustomPropsId, DisplayMode, StyleId, StylePool};
+use crate::cssom::{eval_container_query, ContainerMetrics};
 use crate::dom::{DomView, FontMetrics, MediaEnv, NodeId};
 use crate::hints::collect_presentational_hints;
 use crate::limits::{SandConfig, StyleLimits};
@@ -337,6 +341,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
+            if !self.container_matches(rule, parent_style, pool) {
+                continue;
+            }
             let Some(hops) = self.match_rule(node, rule, filter) else {
                 continue;
             };
@@ -445,6 +452,31 @@ impl<'a, D: DomView> Resolver<'a, D> {
         matches_selector(self.dom, node, &rule.selector, &ctx).then_some(hops)
     }
 
+    fn container_matches(
+        &self,
+        rule: &IndexedRule,
+        parent_style: StyleId,
+        pool: &StylePool,
+    ) -> bool {
+        let Some(prelude) = rule.container_query.as_deref() else {
+            return true;
+        };
+        let (width, height) = (self.env.viewport_width, self.env.viewport_height);
+        let metrics = ContainerMetrics {
+            name: None,
+            width: Some(width),
+            height: Some(height),
+            inline_size: Some(width),
+            block_size: Some(height),
+        };
+        let custom = pool.get(parent_style).custom_props;
+        let resolved = resolve_style_queries(prelude, custom, pool);
+        fn no_lookup(_: &str) -> Option<&str> {
+            None
+        }
+        eval_container_query(&resolved, &[metrics], &no_lookup, self.limits)
+    }
+
     fn pseudo_of(&self, idx: u32) -> Option<PseudoElement> {
         let pseudo = self
             .index
@@ -466,23 +498,34 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         styles: &mut DocumentStyles,
     ) {
-        let any_pseudo = self
-            .candidates
-            .iter()
-            .any(|&idx| self.pseudo_of(idx).is_some());
-        if !any_pseudo {
-            return;
+        let list_item = styles.pool.get(parent_style).display == DisplayMode::ListItem;
+        let mut present = [false; 3];
+        for &idx in &self.candidates {
+            let Some(pseudo) = self.pseudo_of(idx) else {
+                continue;
+            };
+            let Some(rule) = self.index.rules.get(idx as usize) else {
+                continue;
+            };
+            let slot = match pseudo {
+                PseudoElement::Before => 0,
+                PseudoElement::After => 1,
+                _ => 2,
+            };
+            if rule.has_content_decl || (slot == 2 && list_item) {
+                present[slot] = true;
+            }
         }
-        for pseudo in [
+        let pseudos = [
             PseudoElement::Before,
             PseudoElement::After,
             PseudoElement::Marker,
-        ] {
-            let present = self
-                .candidates
-                .iter()
-                .any(|&idx| self.pseudo_of(idx) == Some(pseudo));
-            if present {
+        ];
+        if !present.iter().any(|&flag| flag) && styles.pseudo_styles.is_empty() {
+            return;
+        }
+        for (slot, pseudo) in pseudos.into_iter().enumerate() {
+            if present[slot] {
                 self.resolve_pseudo_style(node, pseudo, filter, parent_style, styles);
             } else {
                 styles
@@ -505,6 +548,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(rule) = self.index.rules.get(idx as usize) else {
                 continue;
             };
+            if !self.container_matches(rule, parent_style, &styles.pool) {
+                continue;
+            }
             let Some(hops) = self.match_rule_for_pseudo(node, rule, filter, pseudo) else {
                 continue;
             };
@@ -537,6 +583,59 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
 type Candidates = SmallVec<[u32; 32]>;
 type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
+
+fn resolve_style_queries<'a>(
+    prelude: &'a str,
+    custom: CustomPropsId,
+    pool: &StylePool,
+) -> Cow<'a, str> {
+    let has_style = prelude
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"style("));
+    if !has_style {
+        return Cow::Borrowed(prelude);
+    }
+    let lower = prelude.to_ascii_lowercase();
+    let mut out = String::with_capacity(prelude.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower.get(cursor..).and_then(|s| s.find("style(")) {
+        let start = cursor + rel;
+        let prev = start.checked_sub(1).and_then(|i| prelude.as_bytes().get(i));
+        if prev.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            out.push_str(prelude.get(cursor..start + 1).unwrap_or(""));
+            cursor = start + 1;
+            continue;
+        }
+        let Some((inner, after)) = prelude.get(start + 5..).and_then(take_paren_group) else {
+            break;
+        };
+        out.push_str(prelude.get(cursor..start).unwrap_or(""));
+        let hit = style_query_matches(inner, custom, pool);
+        out.push_str(if hit {
+            "(min-width: 0px)"
+        } else {
+            "(max-width: -1px)"
+        });
+        cursor = prelude.len() - after.len();
+    }
+    if out.is_empty() && cursor == 0 {
+        return Cow::Borrowed(prelude);
+    }
+    out.push_str(prelude.get(cursor..).unwrap_or(""));
+    Cow::Owned(out)
+}
+
+fn style_query_matches(inner: &str, custom: CustomPropsId, pool: &StylePool) -> bool {
+    let Some((name, expected)) = inner.split_once(':') else {
+        return pool
+            .lookup_atom(inner.trim())
+            .is_some_and(|atom| pool.get_custom_prop(custom, atom).is_some());
+    };
+    pool.lookup_atom(name.trim())
+        .and_then(|atom| pool.get_custom_prop(custom, atom))
+        .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected.trim()))
+}
 
 fn rule_key(rule: &IndexedRule, decl: &IndexedDecl, hops: u16) -> CascadeKey {
     CascadeKey::new(
@@ -962,5 +1061,38 @@ mod tests {
                    .parent { --accent: #00ff00; } .child { color: var(--accent); }";
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(color_of(&styles, child), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn pseudo_gating_skips_rules_without_content() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[]);
+        let styles = resolve(&dom, "", &["*, ::before, ::after { color: red; }"]);
+        assert!(styles.pseudo_styles.is_empty());
+        assert_eq!(color_of(&styles, div), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn container_query_matches_viewport_width() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let css = "@container (min-width: 400px) { .card { display: flex; } }";
+        let config = SandConfig::default();
+        let wide = DefaultMediaEnv {
+            width: 800.0,
+            height: 600.0,
+            ..Default::default()
+        };
+        let styles = resolve_document(&dom, &wide, &DefaultFontMetrics, &config, &[css]);
+        assert_eq!(computed(&styles, card).display, DisplayMode::Flex);
+        let narrow = DefaultMediaEnv {
+            width: 300.0,
+            height: 600.0,
+            ..Default::default()
+        };
+        let styles = resolve_document(&dom, &narrow, &DefaultFontMetrics, &config, &[css]);
+        assert_eq!(computed(&styles, card).display, DisplayMode::Inline);
     }
 }

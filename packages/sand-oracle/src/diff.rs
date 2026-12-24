@@ -411,17 +411,17 @@ fn wave_tracks(list: &WTrackList) -> String {
 
 fn wave_track(track: &WTrack) -> String {
     match track {
-        WTrack::Px(v) => format!("{}px", fmt_num(*v)),
+        WTrack::Px(v) => format!("{}px", fmt_track_px(*v)),
         WTrack::Percent(v) => format!("{}%", fmt_num(*v * 100.0)),
         WTrack::Fr(v) => format!("{}fr", fmt_num(*v)),
         WTrack::Auto => "auto".to_owned(),
         WTrack::MinContent => "min-content".to_owned(),
         WTrack::MaxContent => "max-content".to_owned(),
         WTrack::MinMax(a, b) => format!("minmax({}, {})", wave_track(a), wave_track(b)),
-        WTrack::FitContent(lp) => format!("fit-content({})", wl(*lp).format()),
-        WTrack::Math(lp) => wl(*lp).format(),
+        WTrack::FitContent(lp) => format!("fit-content({})", fmt_track_len(wl(*lp))),
+        WTrack::Math(lp) => fmt_track_len(wl(*lp)),
         WTrack::Calc { px, pct } => {
-            format!("calc({}px + {}%)", fmt_num(*px), fmt_num(*pct * 100.0))
+            format!("calc({}px + {}%)", fmt_track_px(*px), fmt_num(*pct * 100.0))
         }
     }
 }
@@ -458,7 +458,7 @@ fn sand_track(track: &STrack) -> String {
     match track {
         STrack::Single(b) => sand_breadth(b),
         STrack::MinMax(a, b) => format!("minmax({}, {})", sand_breadth(a), sand_breadth(b)),
-        STrack::FitContent(lp) => format!("fit-content({})", sl(*lp).format()),
+        STrack::FitContent(lp) => format!("fit-content({})", fmt_track_len(sl(*lp))),
     }
 }
 
@@ -467,7 +467,7 @@ fn sand_breadth(b: &GridTrackBreadth) -> String {
         GridTrackBreadth::Auto => "auto".to_owned(),
         GridTrackBreadth::MinContent => "min-content".to_owned(),
         GridTrackBreadth::MaxContent => "max-content".to_owned(),
-        GridTrackBreadth::Px(v) => format!("{}px", fmt_num(*v)),
+        GridTrackBreadth::Px(v) => format!("{}px", fmt_track_px(*v)),
         GridTrackBreadth::Pct(v) => format!("{}%", fmt_num(*v)),
         GridTrackBreadth::Fr(v) => format!("{}fr", fmt_num(*v)),
     }
@@ -725,7 +725,7 @@ fn stylo_clip_kind(cv: &ComputedValues) -> &'static str {
 fn sand_clip_kind(spec: Option<&ClipPathSpec>) -> &'static str {
     match spec {
         None | Some(ClipPathSpec::None) => "none",
-        Some(ClipPathSpec::Inset { .. }) => "inset",
+        Some(ClipPathSpec::Inset { .. } | ClipPathSpec::Rect { .. }) => "inset",
         Some(ClipPathSpec::Circle { .. }) => "circle",
         Some(ClipPathSpec::Ellipse { .. }) => "ellipse",
         Some(ClipPathSpec::Polygon { .. }) => "polygon",
@@ -928,6 +928,21 @@ fn close(a: f32, b: f32, tol: f32) -> bool {
 
 fn fmt_num(value: f32) -> String {
     format!("{:.2}", value)
+}
+
+// Rounds track px to 0.1px so Stylo's 1/60px Au quantization matches.
+fn fmt_track_px(value: f32) -> String {
+    let rounded = if value.abs() < 0.05 { 0.0 } else { value };
+    format!("{:.1}", rounded)
+}
+
+fn fmt_track_len(v: Len) -> String {
+    match v.0 {
+        1 => format!("{}px", fmt_track_px(v.1)),
+        2 => format!("{}%", fmt_num(v.1)),
+        3 => format!("calc({}px + {}%)", fmt_track_px(v.1), fmt_num(v.2)),
+        _ => v.format(),
+    }
 }
 
 fn opt_i32(value: Option<i32>) -> String {

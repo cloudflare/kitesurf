@@ -16,6 +16,9 @@ pub fn expand_shorthand(
     raw_value: &str,
     limits: &StyleLimits,
 ) -> Option<Vec<ExpandedDecl>> {
+    if shorthand == ShorthandId::GridTemplate {
+        return expand_grid_template(raw_value, limits);
+    }
     let raw = raw_value.trim();
     if raw.is_empty() {
         return None;
@@ -120,13 +123,11 @@ longhands! {
     GridColumn "grid-column" => [GridColumnStart, GridColumnEnd];
     GridRow "grid-row" => [GridRowStart, GridRowEnd];
     GridArea "grid-area" => [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
+    GridTemplate "grid-template" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
 pub fn shorthand_longhands(name: &str) -> Option<(&'static str, &'static [PropertyId])> {
-    if name.trim().eq_ignore_ascii_case("grid-template") {
-        return Some(("grid-template", &[GridTemplateColumns, GridTemplateRows]));
-    }
     let shorthand = lookup_shorthand(name)?;
     Some((shorthand_name(shorthand), longhands_for(shorthand)))
 }
@@ -241,6 +242,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
         GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd]),
         GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd]),
         GridArea => expand_grid_area(tokens),
+        GridTemplate => None,
     }
 }
 
@@ -548,6 +550,92 @@ fn expand_grid_area(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         out.push(decl(prop, &value));
     }
     Some(out)
+}
+
+/// Expand `grid-template` into area, row, and column declarations.
+pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
+    let raw = raw_value.trim();
+    (!raw.is_empty()).then_some(())?;
+    if let Some(keyword) = parse_css_wide(raw) {
+        let text = css_wide_text(keyword);
+        return Some(grid_template_decls(None, text, text));
+    }
+    let tokens = split_components(raw, limits)?;
+    let slash = tokens.iter().position(|t| *t == "/");
+    let (row_tokens, col_tokens) = match slash {
+        Some(index) => (tokens.get(..index)?, tokens.get(index + 1..)?),
+        None => (tokens.as_slice(), &[][..]),
+    };
+    if row_tokens.is_empty() || (slash.is_some() && col_tokens.is_empty()) {
+        return None;
+    }
+    let (areas, rows) = grid_template_rows(row_tokens)?;
+    let columns = if col_tokens.is_empty() {
+        "none".to_owned()
+    } else {
+        col_tokens.join(" ")
+    };
+    Some(grid_template_decls(areas.as_deref(), &rows, &columns))
+}
+
+fn grid_template_decls(areas: Option<&str>, rows: &str, columns: &str) -> Vec<ExpandedDecl> {
+    let (props, values) = match areas {
+        Some(areas) => (
+            [GridTemplateAreas, GridTemplateRows, GridTemplateColumns],
+            [areas, rows, columns],
+        ),
+        None => (
+            [GridTemplateRows, GridTemplateColumns, GridTemplateAreas],
+            [rows, columns, "none"],
+        ),
+    };
+    props
+        .into_iter()
+        .zip(values)
+        .map(|(p, v)| decl(p, v))
+        .collect()
+}
+
+fn grid_template_rows(tokens: &[&str]) -> Option<(Option<String>, String)> {
+    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+        return Some((None, "none".to_owned()));
+    }
+    let (mut areas, mut sizes) = (Vec::new(), Vec::new());
+    let mut pending = false;
+    for &token in tokens {
+        if token.starts_with('"') || token.starts_with('\'') {
+            sizes.extend(pending.then_some("auto"));
+            let (row, rest) = split_quoted_row(token)?;
+            areas.push(row);
+            pending = rest.is_none();
+            sizes.extend(rest);
+        } else if pending {
+            sizes.push(token);
+            pending = false;
+        } else if areas.is_empty() {
+            sizes.push(token);
+        } else {
+            return None;
+        }
+    }
+    sizes.extend(pending.then_some("auto"));
+    let area_text = if areas.is_empty() {
+        None
+    } else {
+        Some(areas.join(" "))
+    };
+    Some((area_text, sizes.join(" ")))
+}
+
+fn split_quoted_row(token: &str) -> Option<(&str, Option<&str>)> {
+    let bytes = token.as_bytes();
+    let quote = *bytes.first()?;
+    let mut index = 1;
+    while index < bytes.len() && bytes[index] != quote {
+        index += if bytes[index] == b'\\' { 2 } else { 1 };
+    }
+    let row = token.get(..=index)?;
+    Some((row, token.get(index + 1..).filter(|rest| !rest.is_empty())))
 }
 
 fn is_font_style(tok: &str) -> bool {
@@ -878,6 +966,23 @@ mod tests {
     }
 
     #[test]
+    fn grid_template_shorthand_expands() {
+        let decls = expand_grid_template("\"a b\"min-content/1fr 2fr", &StyleLimits::default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.property, d.value))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decls,
+            [
+                (GridTemplateAreas, "\"a b\"".to_owned()),
+                (GridTemplateRows, "min-content".to_owned()),
+                (GridTemplateColumns, "1fr 2fr".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
     fn logical_shorthands() {
         assert_eq!(values(MarginBlock, "1px 2px"), ["1px", "2px"]);
         assert_eq!(values(PaddingInline, "3px"), ["3px", "3px"]);
@@ -907,7 +1012,7 @@ mod tests {
             template,
             Some((
                 "grid-template",
-                &[GridTemplateColumns, GridTemplateRows][..]
+                &[GridTemplateAreas, GridTemplateRows, GridTemplateColumns][..]
             ))
         );
         assert!(shorthand_longhands("margin-top").is_none());
