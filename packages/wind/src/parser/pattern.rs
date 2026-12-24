@@ -396,7 +396,7 @@ impl Parser<'_> {
             collect_pat_names(&self.arena, param, None, &mut names);
         }
         for &(atom, _) in &names {
-            self.declare_lazy_name(atom);
+            self.declare_lazy_param_name(atom);
         }
         Ok(FormalParams {
             range,

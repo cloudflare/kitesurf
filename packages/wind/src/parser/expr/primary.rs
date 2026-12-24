@@ -47,8 +47,7 @@ impl Parser<'_> {
                     ));
                 }
                 let span = self.bump()?;
-                let atom = self.atoms.intern("this");
-                self.note_lazy_ref(atom);
+                self.note_lazy_special(0);
                 let kind = if is_super {
                     ExprKind::Super
                 } else {

@@ -197,7 +197,6 @@ pub(crate) struct SavedContext {
     lazy_refs_len: u32,
     lazy_declared_len: u32,
     lazy_vars_len: u32,
-    lazy_order_len: u32,
     lazy_flags: u8,
 }
 
@@ -245,6 +244,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) no_arrow_range: (u32, u32),
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
+    pub(crate) skip_lazy_blocks: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
     pub(crate) has_dynamic: bool,
@@ -292,6 +292,7 @@ pub(crate) struct EvalRules {
     pub(crate) await_reserved: bool,
     pub(crate) yield_reserved: bool,
     pub(crate) proposals: bool,
+    pub(crate) skip_lazy_blocks: bool,
 }
 
 pub(crate) fn parse_script_rules(
@@ -322,6 +323,7 @@ fn parse_script_inner(
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
+    parser.skip_lazy_blocks = rules.skip_lazy_blocks;
     parser.parse_script_program()
 }
 
@@ -382,9 +384,10 @@ impl<'a> Parser<'a> {
         is_module: bool,
     ) -> PResult<Self> {
         if source.len() > u32::MAX as usize {
+            let span = Span::new(0, 0);
             return Err(PError::syntax(
                 "Source exceeds maximum parser input size",
-                Span::new(0, 0),
+                span,
             ));
         }
         atoms.reserve(source.len() / 256);
@@ -424,6 +427,7 @@ impl<'a> Parser<'a> {
             no_arrow_range: (0, 0),
             decode_surrogates: false,
             proposals: false,
+            skip_lazy_blocks: false,
             lazy_refs: None,
             lazy_depth: 0,
             has_dynamic: false,
@@ -475,7 +479,7 @@ impl<'a> Parser<'a> {
         if !self.at_punct(Punct::LBrace) || self.cur.span.start != expected_body_open {
             return Err(invalid(self.cur.span));
         }
-        self.push_lazy_scope();
+        self.push_lazy_body_scope();
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         if body_span.end != (self.source.len() - 1) as u32 {
             return Err(invalid(body_span));
@@ -619,7 +623,7 @@ impl<'a> Parser<'a> {
         label_names: FxHashSet<Atom>,
         inner_is_arrow: bool,
     ) -> SavedContext {
-        let (lazy_refs_len, lazy_declared_len, lazy_vars_len, lazy_order_len) = self.lazy_lens();
+        let (lazy_refs_len, lazy_declared_len, lazy_vars_len) = self.lazy_lens();
         SavedContext {
             strict: self.strict,
             ctx: self.ctx,
@@ -636,13 +640,12 @@ impl<'a> Parser<'a> {
             lazy_refs_len,
             lazy_declared_len,
             lazy_vars_len,
-            lazy_order_len,
             lazy_flags: self.lazy_flags(),
         }
     }
 
     /// Restores the fields a function scope and a checkpoint share, returning the lazy state.
-    fn restore_common(&mut self, saved: SavedContext) -> (u32, (usize, usize, usize, usize), u8) {
+    fn restore_common(&mut self, saved: SavedContext) -> (u32, (usize, usize, usize), u8) {
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
@@ -657,7 +660,6 @@ impl<'a> Parser<'a> {
             saved.lazy_refs_len as usize,
             saved.lazy_declared_len as usize,
             saved.lazy_vars_len as usize,
-            saved.lazy_order_len as usize,
         );
         (u32::from(saved.lazy_depth), lazy_lens, saved.lazy_flags)
     }
@@ -712,9 +714,8 @@ impl<'a> Parser<'a> {
             .truncate(cp.pending_obj_errors_len as usize);
         self.var_scopes.truncate(cp.var_scopes_len as usize);
         self.depth = cp.depth;
-        let (depth, (refs_len, declared_len, vars_len, order_len), flags) =
-            self.restore_common(cp.saved);
-        self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len, order_len);
+        let (depth, (refs_len, declared_len, vars_len), flags) = self.restore_common(cp.saved);
+        self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len);
         self.has_dynamic = flags & 1 != 0;
         self.has_with = flags & 2 != 0;
         self.has_private = flags & 4 != 0;
@@ -847,10 +848,6 @@ impl<'a> Parser<'a> {
         Ok(self.atoms.intern(self.slice(inner)))
     }
 
-    pub(crate) fn intern_text(&mut self, text: &str) -> Atom {
-        self.atoms.intern(text)
-    }
-
     pub(crate) fn atom_text(&self, atom: Atom) -> &str {
         self.atoms.resolve(atom).unwrap_or("")
     }
@@ -880,13 +877,9 @@ impl<'a> Parser<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
-        PError::new(
-            crate::nesting::limit_error_kind(),
-            "Maximum parser nesting depth exceeded",
-        )
-        .with_span(span)
+        let kind = crate::nesting::limit_error_kind();
+        PError::new(kind, "Maximum parser nesting depth exceeded").with_span(span)
     }
-
     #[inline]
     pub(crate) fn pop_depth(&mut self) {
         self.depth -= 1;

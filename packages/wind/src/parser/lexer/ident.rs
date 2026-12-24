@@ -304,6 +304,11 @@ const fn keyword_lengths() -> [u16; 256] {
 
 static KEYWORD_LENGTHS: [u16; 256] = keyword_lengths();
 
+#[inline(always)]
+pub(super) fn maybe_keyword(first: u8, len: usize) -> bool {
+    (2..=10).contains(&len) && (KEYWORD_LENGTHS[first as usize] & (1u16 << (len - 2))) != 0
+}
+
 pub(super) fn keyword_or_ident(bytes: &[u8]) -> TokenKind {
     let ident = TokenKind::Ident { has_escape: false };
     let Some(&first) = bytes.first() else {

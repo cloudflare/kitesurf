@@ -54,7 +54,6 @@ impl RefTracker {
     }
 
     #[inline]
-    #[optimize(size)]
     fn note(&mut self, atom: Atom, start: u32) {
         match self {
             Self::Small(entries) => {
@@ -123,7 +122,6 @@ impl RefTracker {
 }
 
 impl Visit for RefTracker {
-    #[optimize(size)]
     fn identifier(&mut self, atom: Atom, start: u32) {
         self.note(atom, start);
     }
@@ -143,7 +141,6 @@ struct MergedTracker {
 }
 
 impl Visit for MergedTracker {
-    #[optimize(size)]
     fn identifier(&mut self, atom: Atom, start: u32) {
         self.lexical.note(atom, start);
         if !self.skip_functions {

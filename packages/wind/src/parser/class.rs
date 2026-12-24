@@ -353,7 +353,7 @@ impl Parser<'_> {
             bind_arguments: false,
             ..ScopeEnter::new(true, false, false)
         });
-        self.push_lazy_scope();
+        self.push_lazy_body_scope();
         self.ctx.await_reserved = true;
         self.ctx.allow_await = false;
         self.ctx.yield_reserved = true;

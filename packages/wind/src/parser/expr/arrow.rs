@@ -283,9 +283,9 @@ impl Parser<'_> {
     ) -> Result<ExprId, JsError> {
         self.bump()?;
         for &(atom, _) in &params.names {
-            self.declare_lazy_name(atom);
+            self.declare_lazy_param_name(atom);
         }
-        self.push_lazy_scope();
+        self.push_lazy_body_scope();
         self.enter_arrow_body_context(is_async);
         self.allow_in = saved.allow_in;
         let (body_range, expr_body, body_end, had_use_strict) = self.parse_arrow_body()?;

@@ -513,6 +513,7 @@ pub(crate) fn compile_lazy_entry(
         yield_reserved: context.yield_reserved,
         decode_surrogates: false,
         proposals: context.proposals,
+        skip_lazy_blocks: false,
     };
     let parsed = if origin_offset == 0 {
         parse_script_rules(source, atoms, strict, rules)
