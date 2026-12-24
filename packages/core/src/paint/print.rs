@@ -11,7 +11,7 @@ use wave_dom::Damage;
 
 use crate::paint::pdf::{
     evict_outside_page, evict_recorded_page_layouts, max_printed_height, plan_pages,
-    record_doc_pdf_page, BandPlanner, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
+    record_doc_pdf_page, BandPlanner, PageSize, PageSizes, PdfPageBuffer, PlannedPage, EVICT_PAGES,
 };
 use crate::paint::scene_record::RecordingScene;
 use crate::paint::scene_replay::{content_box, later_page_boxes};
@@ -45,7 +45,7 @@ impl PdfSceneStream {
         };
         let page = record_stream_page(dom, planned, &mut self.scene.0, &mut self.cache)?;
         self.next += 1;
-        if self.banded {
+        if self.banded && self.next % EVICT_PAGES == 0 {
             if let Ok(mut doc) = dom.doc.try_borrow_mut() {
                 let next = self.pages.get(self.next).map(PlannedPage::shown_rows);
                 evict_outside_page(&mut doc, next);
@@ -203,7 +203,7 @@ impl DomHandle {
             while let Some(page) = planner.next_page(&mut doc) {
                 let end = page.main.rows.1;
                 pages.push(page);
-                evict_outside_page(&mut doc, Some((end, end + f64::from(sizes.tallest()))));
+                planner.evict_if_due(&mut doc, Some((end, end + f64::from(sizes.tallest()))));
             }
             pages
         } else {

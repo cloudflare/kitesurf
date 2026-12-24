@@ -11,8 +11,9 @@ use wave_layout::style_extract::{BorderCollapse, BreakValue};
 
 use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
-    collect_break_intents, collect_line_ranges, collect_orphan_guards, document_height,
-    max_printed_height, merge_break_intervals, select_band_end, walk_fragments, MAX_PAGES,
+    collect_band_breaks_at, collect_break_intents, collect_line_ranges, collect_orphan_guards,
+    document_height, evict_outside_page, max_printed_height, merge_break_intervals,
+    select_band_end, walk_fragments, BandClips, EVICT_PAGES, MAX_PAGES,
 };
 use crate::wave_doc::WaveDoc;
 
@@ -271,6 +272,7 @@ pub(crate) struct BandPlanner {
     sizes: PageSizes,
     y: f64,
     planned: usize,
+    clips: BandClips,
 }
 
 impl BandPlanner {
@@ -280,7 +282,17 @@ impl BandPlanner {
             sizes,
             y: 0.0,
             planned: 0,
+            clips: BandClips::collect(doc),
         }
+    }
+
+    /// Drops shaped rows far from the next page every few pages, then refreshes the band bounds.
+    pub(crate) fn evict_if_due(&mut self, doc: &mut WaveDoc, next_rows: Option<(f64, f64)>) {
+        if self.planned % EVICT_PAGES != 0 {
+            return;
+        }
+        evict_outside_page(doc, next_rows);
+        self.clips = BandClips::collect(doc);
     }
 
     /// Document rows the planned pages cover, for estimating the output envelope.
@@ -302,7 +314,8 @@ impl BandPlanner {
         let page_height = f64::from(size.height);
         let band = (self.y, (self.y + page_height).min(self.layout.total_height));
         shape_rows(doc, band.0, band.1);
-        let (unbreakable, guards) = collect_band_breaks(doc, band, &self.layout.tables);
+        let (unbreakable, guards) =
+            collect_band_breaks(doc, band, &self.layout.tables, &self.clips);
         let (headers, header_height) = self.layout.headers_from(self.y, page_height);
         let (end, mut footers) =
             self.layout
@@ -350,10 +363,10 @@ fn collect_band_breaks(
     doc: &WaveDoc,
     band: (f64, f64),
     tables: &[TableGroups],
+    clips: &BandClips,
 ) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
     let band = (band.0 as f32, band.1 as f32);
-    let ranges = collect_line_ranges(doc, band);
-    let mut guards = collect_orphan_guards(doc, band);
+    let (ranges, mut guards) = collect_band_breaks_at(doc, band, clips);
     guards.extend(
         tables
             .iter()

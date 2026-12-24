@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 mod page_cut;
 mod page_plan;
 
@@ -14,7 +16,8 @@ use wave_layout::box_tree::BoxKind;
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::sort::stable_by;
 use wave_layout::style_extract::DisplayMode;
-use wave_layout::view::{LayoutView, Piece};
+use wave_layout::view::{LayoutView, Piece, Rounded};
+use wave_layout::{BoxId, FragmentId};
 
 use crate::paint::render::root_scroll;
 use crate::paint::scene_record::{ImageInfo, RecordingScene};
@@ -24,6 +27,8 @@ use page_plan::lay_out_for_width;
 pub(crate) use page_plan::{plan_pages, BandPlanner, PageSize, PageSizes, PlannedPage};
 
 const MAX_PAGES: u32 = 200;
+/// Pages a print stream shapes or records before dropping text far from the next page.
+pub(crate) const EVICT_PAGES: usize = 8;
 
 /// The document rows a print of pages `page_height` tall can reach: a band is
 /// at most a page tall, and there are at most [`MAX_PAGES`] of them.
@@ -73,7 +78,7 @@ pub(crate) fn record_doc_pdf_scenes(
             if planner.has_next() {
                 writer.grow(end, total_height);
             }
-            evict_outside_page(doc, Some((end, end + f64::from(content_h))));
+            planner.evict_if_due(doc, Some((end, end + f64::from(content_h))));
         }
     }
     writer.out[0..4].copy_from_slice(&(writer.pages as u32).to_le_bytes());
@@ -250,6 +255,216 @@ fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece)) {
             stack.push(child);
         }
     }
+}
+
+/// Boxes whose fragment subtree holds a clipping box, plus the unbounded children of each parent.
+#[derive(Default)]
+pub(crate) struct BandClips {
+    boxes: FxHashSet<BoxId>,
+    specials: FxHashMap<u32, Vec<u32>>,
+}
+
+impl BandClips {
+    pub(crate) fn collect(doc: &WaveDoc) -> Self {
+        let view = doc.layout.view();
+        let mut boxes: FxHashSet<BoxId> = FxHashSet::default();
+        walk_fragments(view, &mut |piece| {
+            if !view.clips_overflow(piece) {
+                return;
+            }
+            let mut child = piece;
+            let mut child_box = view.box_id(child);
+            loop {
+                let Some(box_id) = child_box else { break };
+                if !boxes.insert(box_id) {
+                    break;
+                }
+                let Some(parent) = view.parent(child) else {
+                    break;
+                };
+                child = parent;
+                child_box = view.box_id(child);
+            }
+        });
+        let mut specials: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        walk_fragments(view, &mut |piece| {
+            if !view.box_id(piece).is_some_and(|id| boxes.contains(&id)) {
+                return;
+            }
+            for child in view.children(piece) {
+                if view.box_id(child).is_some_and(|id| boxes.contains(&id)) {
+                    specials
+                        .entry(piece.index())
+                        .or_default()
+                        .push(child.index());
+                }
+            }
+        });
+        Self { boxes, specials }
+    }
+
+    fn is_unbounded(&self, view: LayoutView<'_>, piece: Piece) -> bool {
+        view.box_id(piece)
+            .map_or(true, |box_id| self.boxes.contains(&box_id))
+    }
+
+    fn specials_for(&self, piece: Piece) -> Option<&[u32]> {
+        self.specials.get(&piece.index()).map(Vec::as_slice)
+    }
+
+    fn specials_current(&self, view: LayoutView<'_>, parent: Piece, list: &[u32]) -> bool {
+        list.iter().all(|&index| {
+            let Some(id) = FragmentId::from_index(index) else {
+                return false;
+            };
+            let child = view.piece(id);
+            view.parent(child) == Some(parent)
+                && view.border_box(child).is_some()
+                && view
+                    .box_id(child)
+                    .is_some_and(|id| self.boxes.contains(&id))
+        })
+    }
+}
+
+/// Whether the fragment's layout ink, or its whole subtree when unclipped, can meet `band`.
+fn band_hits(
+    view: LayoutView<'_>,
+    piece: Piece,
+    abs_y: f32,
+    border: PhysicalRect,
+    band: (f32, f32),
+) -> bool {
+    let ink = view.ink_overflow(piece).unwrap_or(border);
+    let (dy, height) = if ink.width <= 0.0 || ink.height <= 0.0 {
+        (0.0, border.height)
+    } else if ink == border {
+        (0.0, ink.height)
+    } else {
+        (ink.y, ink.height)
+    };
+    let top = abs_y + dy;
+    let bottom = top + height;
+    if !top.is_finite() || !bottom.is_finite() {
+        return true;
+    }
+    top < band.1 && bottom > band.0
+}
+
+fn walk_band(
+    view: LayoutView<'_>,
+    band: (f32, f32),
+    clips: &BandClips,
+    visit: &mut impl FnMut(Piece, f32, PhysicalRect),
+) {
+    let Some(root) = view.root_piece() else {
+        return;
+    };
+    let Some(Rounded(root_border)) = view.border_box(root) else {
+        return;
+    };
+    let mut stack = vec![(root, root_border.y)];
+    while let Some((piece, abs_y)) = stack.pop() {
+        let Some(Rounded(border)) = view.border_box(piece) else {
+            continue;
+        };
+        let unbounded = clips.is_unbounded(view, piece);
+        if !unbounded && !band_hits(view, piece, abs_y, border, band) {
+            continue;
+        }
+        visit(piece, abs_y, border);
+        let specials = clips.specials_for(piece);
+        let current = specials.map_or(true, |list| clips.specials_current(view, piece, list));
+        let mut used_index = false;
+        if current {
+            if let Some(id) = FragmentId::from_index(piece.index()) {
+                if let Some(index) = view.child_index().get(id) {
+                    let rel_top = band.0 - abs_y;
+                    let rel_bottom = band.1 - abs_y;
+                    index.visit_rev(rel_top, rel_bottom, |child_id| {
+                        let child = view.piece(child_id);
+                        if specials.is_some_and(|list| list.contains(&child.index())) {
+                            return;
+                        }
+                        if let Some(Rounded(child_border)) = view.border_box(child) {
+                            stack.push((child, abs_y + child_border.y));
+                        }
+                    });
+                    if let Some(list) = specials {
+                        for &child_index in list.iter().rev() {
+                            let Some(child_id) = FragmentId::from_index(child_index) else {
+                                continue;
+                            };
+                            let child = view.piece(child_id);
+                            if let Some(Rounded(child_border)) = view.border_box(child) {
+                                stack.push((child, abs_y + child_border.y));
+                            }
+                        }
+                    }
+                    used_index = true;
+                }
+            }
+        }
+        if used_index {
+            continue;
+        }
+        let children: Vec<Piece> = view.children(piece).collect();
+        for child in children.into_iter().rev() {
+            if let Some(Rounded(child_border)) = view.border_box(child) {
+                stack.push((child, abs_y + child_border.y));
+            }
+        }
+    }
+}
+
+/// Break ranges and orphan guards of one page band, from a band-pruned walk.
+pub(crate) fn collect_band_breaks_at(
+    doc: &WaveDoc,
+    band: (f32, f32),
+    clips: &BandClips,
+) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+    let mut ranges = Vec::with_capacity(1024);
+    let mut guards = Vec::new();
+    let view = doc.layout.view();
+    walk_band(view, band, clips, &mut |piece, abs_y, border| {
+        if !abs_y.is_finite() {
+            return;
+        }
+        let style = view.box_style(piece);
+        let monolithic = matches!(
+            view.box_kind(piece),
+            Some(BoxKind::Replaced | BoxKind::InlineBlock)
+        ) || matches!(
+            style.map(|style| style.display),
+            Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
+        );
+        let height = border.height;
+        if monolithic && height > 0.5 && abs_y < band.1 && abs_y + height > band.0 {
+            ranges.push((abs_y, abs_y + height));
+        }
+        let orphans = style.map_or(0, |style| usize::from(style.orphans().max(1)));
+        let mut tops = Vec::new();
+        for line in view.lines(piece) {
+            let line_rect = line.rect();
+            let l_top = abs_y + line_rect.y;
+            let l_bot = l_top + line_rect.height;
+            let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
+            if valid && l_top < band.1 && l_bot > band.0 {
+                ranges.push((l_top, l_bot));
+            }
+            if orphans >= 2 && l_top.is_finite() {
+                tops.push(l_top);
+            }
+        }
+        if orphans >= 2 && tops.len() >= orphans {
+            tops.sort_by(f32::total_cmp);
+            let guard_end = tops[orphans - 1];
+            if guard_end > abs_y + 0.5 && abs_y < band.1 && guard_end > band.0 {
+                guards.push((abs_y, guard_end));
+            }
+        }
+    });
+    (ranges, guards)
 }
 
 fn document_height(doc: &WaveDoc) -> f64 {
