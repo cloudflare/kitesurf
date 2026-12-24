@@ -518,3 +518,45 @@ fn const_array_charges_fuel_and_stops_tight_loops() {
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     assert_eq!(engine.realm().vm.fuel, 0);
 }
+
+#[test]
+fn mul_mod_emits_only_for_private_unchanged_local_modulus_and_verifies() {
+    let source = "function f(a, b, m) { return (a * b) % m; } \
+                  function g(a, m) { return (a ** 2n) % m; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    for name in ["f", "g"] {
+        let body = named_body(&chunks, &atoms, name);
+        verify_chunk(body).expect("verify");
+        assert!(has_ext_op(body, ExtOp::MulMod), "{name}");
+    }
+    let source = "function h(a) { let m = 7n; const c = () => m; \
+                  return (a * 3n) % m; } \
+                  function k(a) { let m = 7n; return ((m = 5n) * a) % m; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    for name in ["h", "k"] {
+        let body = named_body(&chunks, &atoms, name);
+        verify_chunk(body).expect("verify");
+        assert!(!has_ext_op(body, ExtOp::MulMod), "{name}");
+    }
+    let valid = ChunkBody {
+        max_regs: 1,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::MulMod as u8, 0),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&valid).is_ok());
+    let mut bad_flags = valid.clone();
+    bad_flags.code[1] = 2u32 << 24;
+    assert!(verify_chunk(&bad_flags).is_err());
+    for payload in [1u32, 1 << 8, 1 << 16] {
+        let mut bad_reg = valid.clone();
+        bad_reg.code[1] = payload;
+        assert!(verify_chunk(&bad_reg).is_err());
+    }
+    let mut bad_dst = valid;
+    bad_dst.code[0] = encode_abx(Opcode::Ext, ExtOp::MulMod as u8, 1);
+    assert!(verify_chunk(&bad_dst).is_err());
+}

@@ -6,10 +6,10 @@
 //! cut to 32 bits, constants that need no register, and conversions that change nothing.
 
 use super::{LValue, binary_const_op, unwrap_paren};
-use crate::compiler::bytecode::{CompareTest, ElemIndex, Opcode, WrapOperand};
+use crate::compiler::bytecode::{CompareTest, ElemIndex, ExtOp, Opcode, WrapOperand};
 use crate::compiler::emit::Compiler;
 use crate::compiler::local_facts::Kind;
-use crate::compiler::scope::expr_references_any;
+use crate::compiler::scope::{Resolved, expr_references_any};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -264,6 +264,86 @@ impl Compiler<'_> {
         }
         let hidden = self.locals_are_private() && !self.in_try_statement();
         Ok(!index.steps() || hidden || self.is_pure(value)?)
+    }
+
+    pub(super) fn emit_mul_mod(
+        &mut self,
+        dst: u8,
+        left: ExprId,
+        right: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if !self.locals_are_private() {
+            return Ok(false);
+        }
+        let m_expr = unwrap_paren(self.arena, right);
+        let ExprKind::Identifier(m_atom) = self.arena.expr(m_expr).kind else {
+            return Ok(false);
+        };
+        let Resolved::Local {
+            reg: m_reg,
+            needs_tdz: false,
+            ..
+        } = self.resolve_name(m_atom)?
+        else {
+            return Ok(false);
+        };
+        if !self.local_binding(m_atom).is_none_or(|b| !b.captured) {
+            return Ok(false);
+        }
+        if self.may_change_local(right, left)? {
+            return Ok(false);
+        }
+        let inner = unwrap_paren(self.arena, left);
+        match self.arena.expr(inner).kind {
+            ExprKind::Binary {
+                op: BinaryOp::Mul,
+                left: lhs,
+                right: rhs,
+            } => {
+                let mark = self.temp_mark();
+                let a_reg = self.binary_left_operand(lhs, rhs, dst, span)?;
+                let b_reg = self.operand_reg(rhs)?.0;
+                self.emit_mul_mod_ext(dst, a_reg, b_reg, m_reg, 0, span);
+                self.free_temps(mark);
+                Ok(true)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Exp,
+                left: base,
+                right: exp,
+            } => {
+                let exp = unwrap_paren(self.arena, exp);
+                let ExprKind::BigInt(id) = self.arena.expr(exp).kind else {
+                    return Ok(false);
+                };
+                if !self.arena.strings.eq_ascii(id, "2") {
+                    return Ok(false);
+                }
+                let mark = self.temp_mark();
+                let a_reg = self.operand_reg(base)?.0;
+                self.emit_mul_mod_ext(dst, a_reg, a_reg, m_reg, 1, span);
+                self.free_temps(mark);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn emit_mul_mod_ext(
+        &mut self,
+        dst: u8,
+        a_reg: u8,
+        b_reg: u8,
+        m_reg: u8,
+        flags: u8,
+        span: Span,
+    ) {
+        let payload = u32::from(a_reg)
+            | (u32::from(b_reg) << 8)
+            | (u32::from(m_reg) << 16)
+            | (u32::from(flags) << 24);
+        self.emit_ext(ExtOp::MulMod, u16::from(dst), payload, span);
     }
 
     /// Compiles `value | 0` and `(a + b) & 255` when they need fewer instructions than their

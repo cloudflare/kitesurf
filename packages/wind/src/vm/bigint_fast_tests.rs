@@ -179,3 +179,149 @@ err(function(){return 1n<Symbol()})
         "true,ab,TypeError,TypeError,TypeError",
     )]);
 }
+
+#[test]
+fn bigint_div_rem_and_pow2_fast_paths_exact() {
+    eval_cases(&[
+        (
+            r#"(function(){
+function checkDivRem(){
+var n=0;
+function t(v){if(!v)throw new Error("divrem "+n);n++;}
+var a=(1n<<383n)+(1n<<190n)+123456789n;
+var b=(1n<<382n)+(1n<<191n)+987654321n;
+t((a+b)-a===b);
+t((a-b)+b===a);
+t((a*b)%b===0n);
+t((a*b)/b===a);
+t(5n/7n===0n);
+t((-5n)/7n===0n);
+t(5n/-7n===0n);
+t((-5n)/-7n===0n);
+t(5n%7n===5n);
+t((-5n)%7n===-5n);
+t(5n%-7n===5n);
+t((-5n)%-7n===-5n);
+t(a/1n===a && (-a)/1n===-a);
+t(a/-1n===-a && (-a)/-1n===a);
+t(a%1n===0n && (-a)%1n===0n);
+t(a%-1n===0n && (-a)%-1n===0n);
+t((1n<<64n)/2n===(1n<<63n));
+t((-(1n<<64n))/2n===-(1n<<63n));
+var x9=(1n<<575n)+(1n<<320n)+0x123456789abcde3n;
+var x17=(1n<<1087n)+(1n<<700n)+0x123456789abcde3n;
+t(x9%2n===1n && x9/2n===x9>>1n);
+t(x9%-2n===1n && x9/-2n===-(x9>>1n));
+t(x9%4n===3n && x9/4n===x9>>2n);
+t(x9%(1n<<63n)===0x123456789abcde3n && x9/(1n<<63n)===x9>>63n);
+t(x17%2n===1n && x17/2n===x17>>1n);
+t(x17%-2n===1n && x17/-2n===-(x17>>1n));
+t(x17%4n===3n && x17/4n===x17>>2n);
+t(x17%(1n<<63n)===0x123456789abcde3n && x17/(1n<<63n)===x17>>63n);
+var p255=(1n<<255n)-19n;
+var p256=(1n<<256n)-(1n<<32n)-977n;
+t((p255*2n+123n)%p255===123n);
+t((p256*2n+456n)%p256===456n);
+var o={valueOf:function(){return 10n}};
+t(o/3n===3n);
+t(o%3n===1n);
+return "true:"+n;
+}
+return checkDivRem();
+})()"#,
+            "true:30",
+        ),
+        (
+            r#"(function(){
+function err(f){try{f();return "none"}catch(e){return e.name+":"+e.message}}
+return [
+err(function(){return 0n/0n}),
+err(function(){return 0n%0n}),
+err(function(){return (1n<<256n)/0n}),
+err(function(){return (1n<<256n)%0n}),
+err(function(){return 10n%3})
+].join("|");
+})()"#,
+            concat!(
+                "RangeError:BigInt division by zero|",
+                "RangeError:BigInt division by zero|",
+                "RangeError:BigInt division by zero|",
+                "RangeError:BigInt division by zero|",
+                "TypeError:Cannot mix BigInt and other types, use explicit conversions"
+            ),
+        ),
+    ]);
+}
+
+#[test]
+fn mul_mod_fused_semantics_and_guards() {
+    eval_cases(&[(
+        r#"(function(){
+function checkMulMod(){
+var n=0;
+function t(v){if(!v)throw new Error("mulmod "+n);n++;}
+function name(f){try{f();return "none"}catch(e){return e.name}}
+t((7n*6n)%5n===2n);
+t((7n**2n)%5n===4n);
+var x=7n;x=x**2n%5n;t(x===4n);
+var y=5n;y=7n*6n%y;t(y===2n);
+var r8=(1n<<500n)-1n;
+function modPow(n,e,r){
+var i=1n;
+for(;e>0n;) e%2n===1n&&(i=i*n%r), e/=2n, n=n**2n%r;
+return i;
+}
+t(modPow(r8-2n,3n,r8)===r8-8n);
+t(modPow(3n,5n,r8)===243n);
+var m255=(1n<<255n)-19n;
+t((m255-2n)*(m255-3n)%m255===6n && (m255-2n)**2n%m255===4n);
+var mbig=(1n<<700n)+17n;
+var big=mbig-1n;
+t(big*big%mbig===1n && big**2n%mbig===1n);
+t((7*6)%5===2);
+var m=7n;t(((m=5n)*3n)%m===0n);
+var m2=7n;t(((m2=5n)**2n)%m2===0n);
+var log="";
+function obj(tag,val){
+return {valueOf:function(){
+log+=tag;
+var junk={x:1};
+if(junk.x===2)log+="!";
+return val;
+}};
+}
+var a=obj("a,",2n),b=obj("b,",1n),p=obj("p",5n);
+var r1=(a*b)%p;
+var l1=log;
+log="";
+var r2=(a**2n)%p;
+var l2=log;
+t(r1===2n && l1==="a,b,p");
+t(r2===4n && l2==="a,p");
+function cap(){
+var m=5n;
+function read(){return m;}
+var o={valueOf:function(){m=3n;return 4n;}};
+var r=(o*1n)%m;
+return r===1n && read()===3n ? 1n : 0n;
+}
+t(cap()===1n);
+var errs=[
+name(function(){return (0n * 5n) % 0n;}),
+name(function(){return (0n ** 2n) % 0n;}),
+name(function(){return (2 ** 2n) % 3n;}),
+name(function(){return (2n * 3) % 4n;}),
+name(function(){return (2n * 3n) % m; let m = 5n;})
+].join(",");
+t(errs==="RangeError,RangeError,TypeError,TypeError,ReferenceError");
+t(name(function(){var m=0n;return (0n * 5n) % m;})==="RangeError"
+ && name(function(){var m=0n;return (0n ** 2n) % m;})==="RangeError"
+ && name(function(){var m=3n;return (2 ** 2n) % m;})==="TypeError"
+ && name(function(){var m=4n;return (2n * 3) % m;})==="TypeError");
+return "true:"+n;
+}
+return checkMulMod();
+})()"#,
+        "true:16",
+    )]);
+}

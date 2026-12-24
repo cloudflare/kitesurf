@@ -244,6 +244,13 @@ fn verify_ext(
         | ExtOp::Ge
         | ExtOp::In
         | ExtOp::InstanceOf => check_reg3(arg0 as u8, b0, b1, max)?,
+        ExtOp::MulMod => {
+            check_reg3(arg0 as u8, b0, b1, max)?;
+            check_reg(b2, max)?;
+            if (payload >> 24) as u8 > 1 {
+                return Err(invalid("MulMod flags out of range"));
+            }
+        }
         ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf

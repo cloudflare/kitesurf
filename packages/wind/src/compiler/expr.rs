@@ -744,6 +744,9 @@ impl<'a> Compiler<'a> {
         if self.emit_cut(dst, (op, left, right), span)? {
             return Ok(());
         }
+        if op == BinaryOp::Mod && self.emit_mul_mod(dst, left, right, span)? {
+            return Ok(());
+        }
         if let Some(imm) = self.add_imm(op, right) {
             let mark = self.temp_mark();
             let lreg = self.binary_left_operand(left, right, dst, span)?;

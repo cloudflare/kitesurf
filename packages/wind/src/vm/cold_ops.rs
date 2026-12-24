@@ -232,6 +232,7 @@ fn run_ext_step(
         ExtOp::Nop
         | ExtOp::Debugger
         | ExtOp::Pow
+        | ExtOp::MulMod
         | ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf
@@ -360,6 +361,13 @@ fn run_ops(
         ExtOp::Pow => {
             let (left, right) = read_pair(vm, base, args);
             let result = ops::pow_slow(vm, host, left, right, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::MulMod => {
+            let a = read_reg(vm, base, args.b0());
+            let b = read_reg(vm, base, args.b1());
+            let m = read_reg(vm, base, args.b2());
+            let result = super::bigint_fast::mul_mod(vm, host, a, b, m, args.b3() != 0, instr_pc);
             Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::BitNot => {

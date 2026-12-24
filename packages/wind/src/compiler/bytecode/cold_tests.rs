@@ -239,7 +239,10 @@ fn cold_tables_swap_roundtrip_and_verifier_rejections() {
     body.set_spans(&spans);
     verify_chunk(&body).expect("cold body verifies");
     let bytes = serialize_chunk(&body);
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 16);
+    assert_eq!(
+        u16::from_le_bytes([bytes[4], bytes[5]]),
+        crate::compiler::swap::SWAP_VERSION
+    );
     let decoded = deserialize_chunk(&bytes).expect("decode");
     assert_eq!(decoded.ic_count(), body.ic_count());
     assert_eq!(decoded.ic_atom(0), body.ic_atom(0));

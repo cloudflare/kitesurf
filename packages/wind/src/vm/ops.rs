@@ -672,11 +672,19 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mul)
 }
 
+#[inline(never)]
 pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::div(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Div)
 }
 
+#[inline(never)]
 pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::rem(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mod)
 }
 

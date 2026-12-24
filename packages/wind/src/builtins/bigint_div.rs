@@ -5,11 +5,14 @@
 //! BigInt division and remainder on 64-bit limbs with reusable scratch buffers and divisor
 //! caching.
 
-use crate::bigint::{BigInt, BigUint, Sign, mul_wide};
+use core::cmp::Ordering;
+
+use crate::bigint::{
+    BigInt, BigUint, Sign, mul_schoolbook_into, mul_wide, sqr_schoolbook_into, trim_slice,
+};
 
 const MAX_CACHED_LIMBS: usize = 2048;
 const MAX_DIVISOR_LIMBS: usize = 64;
-const STACK_DIV_LIMBS: usize = 16;
 
 /// Scratch buffers and cached normalized divisors kept between calls so each division allocates
 /// only its result and avoids repeating normalization for the same modulus.
@@ -45,6 +48,22 @@ impl DivisionScratch {
     }
 }
 
+fn ensure_len(buf: &mut Vec<u64>, need: usize) {
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
+}
+
+#[inline]
+pub(crate) fn rem_fast(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt) -> Option<BigInt> {
+    div_or_rem_fast(scratch, x, y, false)
+}
+
+#[inline]
+pub(crate) fn div_fast(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt) -> BigInt {
+    div_or_rem_fast(scratch, x, y, true).unwrap_or(BigInt::ZERO)
+}
+
 pub(crate) fn rem(scratch: &mut DivisionScratch, x: &BigInt, y: &BigInt) -> BigInt {
     div_or_rem(scratch, x, y, false)
 }
@@ -59,63 +78,130 @@ fn div_or_rem(
     y: &BigInt,
     want_quotient: bool,
 ) -> BigInt {
+    if y.is_zero() {
+        return if want_quotient { x / y } else { x % y };
+    }
+    if x.is_zero() {
+        return if want_quotient {
+            BigInt::ZERO
+        } else {
+            x.clone()
+        };
+    }
+    div_or_rem_fast(scratch, x, y, want_quotient).unwrap_or_else(|| x.clone())
+}
+
+fn div_or_rem_fast(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    y: &BigInt,
+    want_quotient: bool,
+) -> Option<BigInt> {
     if let Some(d) = y.magnitude().to_u64() {
-        if d == 0 {
-            return if want_quotient { x / y } else { x % y };
-        }
         if let Some(a) = x.magnitude().to_u64() {
             if a < d {
                 return if want_quotient {
-                    BigInt::ZERO
+                    Some(BigInt::ZERO)
                 } else {
-                    x.clone()
+                    None
                 };
             }
-            return if want_quotient {
+            return Some(if want_quotient {
                 from_u64_word(quotient_sign(x, y), a / d)
             } else {
                 from_u64_word(x.sign(), a % d)
-            };
+            });
         }
         let Some(x_slice) = x.magnitude().heap_limbs() else {
             unreachable!();
         };
-        let result = div_rem_by_u64(scratch, x, y, x_slice, d, want_quotient);
+        if d & (d - 1) == 0 {
+            if !want_quotient {
+                return Some(from_u64_word(x.sign(), x_slice[0] & (d - 1)));
+            }
+            if d == 1 {
+                return Some(if y.sign() == Sign::Plus {
+                    x.clone()
+                } else {
+                    -x
+                });
+            }
+            return Some(div_by_pow2_u64(
+                scratch,
+                x_slice,
+                d.trailing_zeros(),
+                quotient_sign(x, y),
+            ));
+        }
+        let result = if want_quotient {
+            div_by_u64(scratch, quotient_sign(x, y), x_slice, d)
+        } else {
+            rem_by_u64(scratch, x.sign(), x_slice, d)
+        };
         scratch.release_large_buffers();
-        return result;
+        return Some(result);
     }
     let Some(y_slice) = y.magnitude().heap_limbs() else {
-        return if want_quotient { x / y } else { x % y };
+        unreachable!();
     };
     let divisor_len = y_slice.len();
     let Some(x_slice) = x.magnitude().heap_limbs() else {
         return if want_quotient {
-            BigInt::ZERO
+            Some(BigInt::ZERO)
         } else {
-            x.clone()
+            None
         };
     };
-    if x.magnitude() < y.magnitude() {
-        return if want_quotient {
-            BigInt::ZERO
-        } else {
-            x.clone()
-        };
+    match cmp_slices(x_slice, y_slice) {
+        Ordering::Less => {
+            return if want_quotient {
+                Some(BigInt::ZERO)
+            } else {
+                None
+            };
+        }
+        Ordering::Equal => {
+            return Some(if want_quotient {
+                from_u64_word(quotient_sign(x, y), 1)
+            } else {
+                BigInt::ZERO
+            });
+        }
+        Ordering::Greater => {}
     }
     if divisor_len > MAX_DIVISOR_LIMBS {
-        return if want_quotient { x / y } else { x % y };
+        return Some(if want_quotient { x / y } else { x % y });
     }
     if !want_quotient && (2..=10).contains(&divisor_len) {
         let top = y_slice[divisor_len - 1];
         if top & top.wrapping_add(1) == 0
-            && let Some(rem) = crate::builtins::bigint_mod::rem(x, y)
+            && let Some(rem) = crate::builtins::bigint_mod::rem_slices(x.sign(), x_slice, y_slice)
         {
-            return rem;
+            return Some(rem);
         }
     }
-    let result = divide_long(scratch, x, y, x_slice, y_slice, want_quotient);
+    let result = if want_quotient {
+        div_long(scratch, quotient_sign(x, y), x_slice, y_slice)
+    } else {
+        rem_long(scratch, x.sign(), x_slice, y_slice)
+    };
     scratch.release_large_buffers();
-    result
+    Some(result)
+}
+
+#[inline(always)]
+fn cmp_slices(a: &[u64], b: &[u64]) -> Ordering {
+    if a.len() != b.len() {
+        return a.len().cmp(&b.len());
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    Ordering::Equal
 }
 
 fn quotient_sign(x: &BigInt, y: &BigInt) -> Sign {
@@ -193,27 +279,35 @@ fn div_by_reciprocal_u64(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
 }
 
 #[inline(never)]
-fn div_rem_by_u64(
-    scratch: &mut DivisionScratch,
-    x: &BigInt,
-    y: &BigInt,
-    x_slice: &[u64],
-    d: u64,
-    want_quotient: bool,
-) -> BigInt {
+fn rem_by_u64(scratch: &mut DivisionScratch, x_sign: Sign, x_slice: &[u64], d: u64) -> BigInt {
+    let shift = d.leading_zeros();
+    let d_norm = d << shift;
+    let reciprocal = scratch.u64_reciprocal_for(d_norm);
+    let mut iter = x_slice.iter().rev().copied();
+    let mut cur = iter.next().unwrap_or(0);
+    let mut rem = if shift == 0 { 0 } else { cur >> (64 - shift) };
+    for next in iter {
+        let shifted = if shift == 0 {
+            cur
+        } else {
+            (cur << shift) | (next >> (64 - shift))
+        };
+        let (_, next_rem) = div_by_reciprocal_u64(rem, shifted, d_norm, reciprocal);
+        rem = next_rem;
+        cur = next;
+    }
+    let (_, final_rem) = div_by_reciprocal_u64(rem, cur << shift, d_norm, reciprocal);
+    from_u64_word(x_sign, final_rem >> shift)
+}
+
+#[inline(never)]
+fn div_by_u64(scratch: &mut DivisionScratch, q_sign: Sign, x_slice: &[u64], d: u64) -> BigInt {
     let x_len = x_slice.len();
     let shift = d.leading_zeros();
     let d_norm = d << shift;
     let reciprocal = scratch.u64_reciprocal_for(d_norm);
-    let mut stack_quotient = [0u64; STACK_DIV_LIMBS];
-    let quotient: &mut [u64] = if !want_quotient {
-        &mut stack_quotient[..]
-    } else if x_len <= STACK_DIV_LIMBS {
-        &mut stack_quotient[..x_len]
-    } else {
-        scratch.quotient.resize(x_len, 0);
-        &mut scratch.quotient[..x_len]
-    };
+    ensure_len(&mut scratch.quotient, x_len);
+    let quotient = &mut scratch.quotient[..x_len];
     let mut iter = x_slice.iter().rev().copied();
     let mut cur = iter.next().unwrap_or(0);
     let mut rem = if shift == 0 { 0 } else { cur >> (64 - shift) };
@@ -225,20 +319,108 @@ fn div_rem_by_u64(
             (cur << shift) | (next >> (64 - shift))
         };
         let (q, next_rem) = div_by_reciprocal_u64(rem, shifted, d_norm, reciprocal);
-        if want_quotient {
-            quotient[idx] = q;
-        }
+        quotient[idx] = q;
         rem = next_rem;
         cur = next;
         idx -= 1;
     }
-    let (q0, final_rem) = div_by_reciprocal_u64(rem, cur << shift, d_norm, reciprocal);
-    if want_quotient {
-        quotient[0] = q0;
-        BigInt::from_u64_slice(quotient_sign(x, y), &quotient[..x_len])
-    } else {
-        from_u64_word(x.sign(), final_rem >> shift)
+    let (q0, _) = div_by_reciprocal_u64(rem, cur << shift, d_norm, reciprocal);
+    quotient[0] = q0;
+    BigInt::from_u64_slice(q_sign, &quotient[..x_len])
+}
+
+#[inline(never)]
+fn div_by_pow2_u64(
+    scratch: &mut DivisionScratch,
+    x_slice: &[u64],
+    shift: u32,
+    q_sign: Sign,
+) -> BigInt {
+    let x_len = x_slice.len();
+    let inv = 64 - shift;
+    let out_len = x_len - usize::from((x_slice[x_len - 1] >> shift) == 0);
+    if out_len == 1 {
+        let word = (x_slice[0] >> shift) | (x_slice[1] << inv);
+        return from_u64_word(q_sign, word);
     }
+    if out_len <= 16 {
+        let mut buf = [0u64; 16];
+        for i in 0..x_len - 1 {
+            buf[i] = (x_slice[i] >> shift) | (x_slice[i + 1] << inv);
+        }
+        if out_len == x_len {
+            buf[x_len - 1] = x_slice[x_len - 1] >> shift;
+        }
+        return BigInt::from_heap_limbs(q_sign, Box::from(&buf[..out_len]));
+    }
+    ensure_len(&mut scratch.quotient, out_len);
+    for i in 0..x_len - 1 {
+        scratch.quotient[i] = (x_slice[i] >> shift) | (x_slice[i + 1] << inv);
+    }
+    if out_len == x_len {
+        scratch.quotient[x_len - 1] = x_slice[x_len - 1] >> shift;
+    }
+    let result = BigInt::from_heap_limbs(q_sign, Box::from(&scratch.quotient[..out_len]));
+    scratch.release_large_buffers();
+    result
+}
+
+pub(crate) fn mul_mod_fast(
+    scratch: &mut DivisionScratch,
+    x: &BigInt,
+    y: &BigInt,
+    modulus: &BigInt,
+    same: bool,
+) -> Option<BigInt> {
+    if modulus.magnitude().to_u64() == Some(1) {
+        return Some(BigInt::ZERO);
+    }
+    let m_slice = modulus.magnitude().heap_limbs()?;
+    if m_slice.len() > MAX_DIVISOR_LIMBS {
+        return None;
+    }
+    let prod_sign = if same || x.sign() == y.sign() {
+        Sign::Plus
+    } else {
+        Sign::Minus
+    };
+    x.magnitude().with_u64_limbs(|x_slice| {
+        y.magnitude().with_u64_limbs(|y_slice| {
+            let cap = x_slice.len() + y_slice.len();
+            if cap > 20 {
+                return None;
+            }
+            let mut buf = [0u64; 20];
+            let len = if same {
+                sqr_schoolbook_into(x_slice, &mut buf[..2 * x_slice.len()])
+            } else {
+                let (outer, inner) = if x_slice.len() <= y_slice.len() {
+                    (x_slice, y_slice)
+                } else {
+                    (y_slice, x_slice)
+                };
+                mul_schoolbook_into(outer, inner, &mut buf[..cap])
+            };
+            let prod = trim_slice(&buf[..len]);
+            match cmp_slices(prod, m_slice) {
+                Ordering::Less => return Some(BigInt::from_u64_slice(prod_sign, prod)),
+                Ordering::Equal => return Some(BigInt::ZERO),
+                Ordering::Greater => {}
+            }
+            if (2..=10).contains(&m_slice.len()) {
+                let top = m_slice[m_slice.len() - 1];
+                if top & top.wrapping_add(1) == 0
+                    && let Some(rem) =
+                        crate::builtins::bigint_mod::rem_slices(prod_sign, prod, m_slice)
+                {
+                    return Some(rem);
+                }
+            }
+            let res = rem_long(scratch, prod_sign, prod, m_slice);
+            scratch.release_large_buffers();
+            Some(res)
+        })
+    })
 }
 
 fn normalize_divisor(raw: &[u64], shift: u32, out: &mut [u64]) {
@@ -261,8 +443,8 @@ fn prepare_divisor(scratch: &mut DivisionScratch, y_digits: &[u64], n: usize) {
     scratch.divisor_raw.extend_from_slice(y_digits);
     let shift = y_digits[n - 1].leading_zeros();
     scratch.divisor_shift = shift;
-    scratch.divisor.resize(n, 0);
-    normalize_divisor(&scratch.divisor_raw, shift, &mut scratch.divisor);
+    ensure_len(&mut scratch.divisor, n);
+    normalize_divisor(&scratch.divisor_raw, shift, &mut scratch.divisor[..n]);
     scratch.divisor_reciprocal = reciprocal_u64(scratch.divisor[n - 1]);
 }
 
@@ -345,13 +527,11 @@ fn add_back_inverted(lower: &mut [u64], divisor: &[u64]) -> u64 {
 }
 
 #[inline(never)]
-fn divide_long(
+fn rem_long(
     scratch: &mut DivisionScratch,
-    x: &BigInt,
-    y: &BigInt,
+    x_sign: Sign,
     x_slice: &[u64],
     y_digits: &[u64],
-    want_quotient: bool,
 ) -> BigInt {
     let n = y_digits.len();
     let x_len = x_slice.len();
@@ -359,27 +539,10 @@ fn divide_long(
     prepare_divisor(scratch, y_digits, n);
     let shift = scratch.divisor_shift;
     let reciprocal = scratch.divisor_reciprocal;
-    let mut stack_dividend = [0u64; STACK_DIV_LIMBS + 1];
-    let mut stack_quotient = [0u64; STACK_DIV_LIMBS];
-    let dividend: &mut [u64] = if x_len <= STACK_DIV_LIMBS {
-        load_dividend_inverted(x_slice, shift, &mut stack_dividend[..x_len + 1]);
-        &mut stack_dividend[..x_len + 1]
-    } else {
-        scratch.dividend.resize(x_len + 1, 0);
-        load_dividend_inverted(x_slice, shift, &mut scratch.dividend);
-        &mut scratch.dividend[..x_len + 1]
-    };
-    if want_quotient && m >= STACK_DIV_LIMBS {
-        scratch.quotient.resize(m + 1, 0);
-    }
+    ensure_len(&mut scratch.dividend, x_len + 1);
+    load_dividend_inverted(x_slice, shift, &mut scratch.dividend[..x_len + 1]);
+    let dividend = &mut scratch.dividend[..x_len + 1];
     let divisor: &[u64] = &scratch.divisor[..n];
-    let quotient: &mut [u64] = if !want_quotient {
-        &mut stack_quotient[..]
-    } else if m < STACK_DIV_LIMBS {
-        &mut stack_quotient[..=m]
-    } else {
-        &mut scratch.quotient[..=m]
-    };
     let d_top = divisor[n - 1];
     let d_next = divisor[n - 2];
     for j in (0..=m).rev() {
@@ -396,12 +559,6 @@ fn divide_long(
                 debug_assert_eq!(borrow - sub_borrow, u1);
             }
         }
-        if want_quotient {
-            quotient[j] = q;
-        }
-    }
-    if want_quotient {
-        return BigInt::from_u64_slice(quotient_sign(x, y), &quotient[..=m]);
     }
     let rem = &mut dividend[..n];
     if shift == 0 {
@@ -416,7 +573,47 @@ fn divide_long(
         }
         rem[n - 1] = (!rem[n - 1]) >> shift;
     }
-    BigInt::from_u64_slice(x.sign(), rem)
+    BigInt::from_u64_slice(x_sign, rem)
+}
+
+#[inline(never)]
+fn div_long(
+    scratch: &mut DivisionScratch,
+    q_sign: Sign,
+    x_slice: &[u64],
+    y_digits: &[u64],
+) -> BigInt {
+    let n = y_digits.len();
+    let x_len = x_slice.len();
+    let m = x_len - n;
+    prepare_divisor(scratch, y_digits, n);
+    let shift = scratch.divisor_shift;
+    let reciprocal = scratch.divisor_reciprocal;
+    ensure_len(&mut scratch.dividend, x_len + 1);
+    load_dividend_inverted(x_slice, shift, &mut scratch.dividend[..x_len + 1]);
+    ensure_len(&mut scratch.quotient, m + 1);
+    let dividend = &mut scratch.dividend[..x_len + 1];
+    let quotient = &mut scratch.quotient[..=m];
+    let divisor: &[u64] = &scratch.divisor[..n];
+    let d_top = divisor[n - 1];
+    let d_next = divisor[n - 2];
+    for j in (0..=m).rev() {
+        let window = &mut dividend[j..=j + n];
+        let u1 = !window[n];
+        let u0 = !window[n - 1];
+        let w2 = !window[n - 2];
+        let mut q = refine_quotient(u1, u0, w2, d_top, d_next, reciprocal);
+        if q != 0 {
+            let borrow = sub_mul_inverted(&mut window[..n], divisor, q);
+            if u1 < borrow {
+                q -= 1;
+                let sub_borrow = add_back_inverted(&mut window[..n], divisor);
+                debug_assert_eq!(borrow - sub_borrow, u1);
+            }
+        }
+        quotient[j] = q;
+    }
+    BigInt::from_u64_slice(q_sign, &quotient[..=m])
 }
 
 #[cfg(test)]
