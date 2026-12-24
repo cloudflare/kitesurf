@@ -24,8 +24,8 @@ mod quick_rtl;
 
 const SLOT_BYTES: usize = 16;
 const INITIAL_SLOTS: usize = 4096;
-/// 32,768 slots of 16 bytes is 512 KB, the most that the table may take.
-const MAX_SLOTS: usize = 1 << 15;
+/// 65,536 slots of 16 bytes is 1 MB, the most that the table may take.
+const MAX_SLOTS: usize = 1 << 16;
 const LOAD_NUM: usize = 3;
 const LOAD_DEN: usize = 4;
 
@@ -674,6 +674,14 @@ impl RareFacts {
         self.punct_last = 0;
         self.trimmed = 0.0;
     }
+
+    /// Whether this item records cluster or punctuation facts.
+    fn has_item(&self) -> bool {
+        self.cluster_widest >= 0.0
+            || self.punct_first != 0
+            || self.punct_last != 0
+            || self.trimmed != 0.0
+    }
 }
 
 /// Facts that only rare items need: anywhere clusters and CJK punctuation trim.
@@ -746,7 +754,7 @@ pub(super) enum Event {
 }
 
 /// Bytes of cached paragraph tables that a width change keeps for reuse.
-const MAX_PARA_BYTES: usize = 2 << 20;
+const MAX_PARA_BYTES: usize = 4 << 20;
 /// Paragraphs whose broken lines stay cached.
 const MAX_LINE_ENTRIES: usize = 8192;
 
@@ -2542,26 +2550,8 @@ fn push_text_item(
     rare: bool,
 ) {
     let (width, _trailing, over, under, line_height) = measured;
-    if rare {
-        let facts = quick.rare_facts;
-        if facts.cluster_widest >= 0.0
-            || facts.punct_first != 0
-            || facts.punct_last != 0
-            || facts.trimmed != 0.0
-        {
-            quick.has_punct |=
-                facts.trim_cap > 0.0 && (facts.punct_first != 0 || facts.punct_last != 0);
-            quick.rare.push(RareItem {
-                index: quick.items.len() as u32,
-                cluster_first: facts.cluster_first,
-                cluster_last: facts.cluster_last,
-                cluster_widest: facts.cluster_widest,
-                punct_first: facts.punct_first,
-                punct_last: facts.punct_last,
-                trim_cap: facts.trim_cap,
-                trimmed: facts.trimmed,
-            });
-        }
+    if rare && quick.rare_facts.has_item() {
+        push_rare_item(quick);
     }
     quick.items.push(QItem {
         kind: Kind::Text,
@@ -3700,12 +3690,35 @@ fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<ParaRange> {
     range
 }
 
+/// Record the facts of a rare item before its text item is pushed.
+#[cold]
+#[inline(never)]
+fn push_rare_item(quick: &mut Quick) {
+    let facts = quick.rare_facts;
+    quick.has_punct |= facts.trim_cap > 0.0 && (facts.punct_first != 0 || facts.punct_last != 0);
+    quick.rare.push(RareItem {
+        index: quick.items.len() as u32,
+        cluster_first: facts.cluster_first,
+        cluster_last: facts.cluster_last,
+        cluster_widest: facts.cluster_widest,
+        punct_first: facts.punct_first,
+        punct_last: facts.punct_last,
+        trim_cap: facts.trim_cap,
+        trimmed: facts.trimmed,
+    });
+}
+
+/// Byte length of the segment without its trailing collapsible whitespace.
 fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> usize {
     if (keep && !wrap) || break_spaces {
-        segment.len()
-    } else {
-        trim_end_ws_len(segment)
+        return segment.len();
     }
+    let bytes = segment.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+        end -= 1;
+    }
+    end
 }
 
 /// Shape a CJK text event and return the font and weight of its last character.
@@ -3769,6 +3782,116 @@ struct TextEvent<'a, 'b> {
     rare: bool,
 }
 
+/// Whether every byte of the text is ASCII, out of the breaker's body.
+#[inline(never)]
+fn text_is_ascii(source: &str) -> bool {
+    source.is_ascii()
+}
+
+/// Whether the text ends with a character that joins to the next piece.
+#[inline(never)]
+fn ends_joins_across(source: &str) -> bool {
+    source.chars().next_back().is_some_and(joins_across)
+}
+
+/// The visible end of a mandatory break in a text that is not ASCII.
+#[cold]
+#[inline(never)]
+fn visible_end_nonascii(source: &str, end: usize) -> usize {
+    source
+        .get(..end)
+        .and_then(|head| head.char_indices().next_back())
+        .map_or(end, |(offset, _)| offset)
+}
+
+/// The transformed text of one segment; only styles with text-transform take it.
+#[cold]
+#[inline(never)]
+fn segment_transformed<'a>(
+    style: &BoxStyle,
+    source: &str,
+    segment_start: usize,
+    segment: &'a str,
+    scratch: &'a mut String,
+) -> Result<&'a str, u8> {
+    transform_segment(
+        style,
+        true,
+        segment,
+        word_start_before(source, segment_start),
+        scratch,
+    )
+}
+
+/// The next piece that joins to the end of the event's last segment.
+#[cold]
+#[inline(never)]
+fn segment_join_after<'a>(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    event: &TextEvent<'a, '_>,
+    segment: &str,
+) -> Option<&'a str> {
+    let first = segment.chars().next().unwrap_or(' ');
+    let (font, weight) = resolve_pick(quick, text, boxes, event.style_id, event.qs, first);
+    join_after(
+        quick,
+        text,
+        boxes,
+        event.flow,
+        event.events,
+        event.index,
+        (font, weight),
+    )
+}
+
+/// Shape one bidi segment piece by piece; only paragraphs with runs take it.
+#[cold]
+#[inline(never)]
+fn measure_bidi_segment(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    event: &TextEvent<'_, '_>,
+    shaped: &str,
+    trim: usize,
+    context: ShapeContext<'_>,
+    runs: &[BidiRun],
+    segment_start: usize,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    quick_rtl::measure(
+        quick,
+        text,
+        boxes,
+        event.style_id,
+        event.qs,
+        &quick_rtl::Bidi {
+            text: shaped,
+            trim,
+            context,
+            base: event.start as u32 + segment_start as u32,
+            runs,
+        },
+    )
+}
+
+/// Push the item of a mandatory break.
+#[inline(never)]
+fn push_break_item(quick: &mut Quick) {
+    quick.items.push(newline_item());
+}
+
+/// The first character of the segment at `at`, or of the whole text when it is None.
+#[inline(never)]
+fn segment_first_char(source: &str, at: Option<usize>) -> char {
+    let tail = match at {
+        Some(at) => &source[at..],
+        None => source,
+    };
+    tail.chars().next().unwrap_or(' ')
+}
+
 /// Segment a text event by the breaker's break opportunities.
 #[inline(never)]
 fn segment_text_breaker(
@@ -3785,14 +3908,14 @@ fn segment_text_breaker(
     let wrap = event.wrap;
     let rare = event.rare;
     breaks.clear();
-    let ascii = source.is_ascii();
+    let ascii = text_is_ascii(source);
     line_break_opportunities_configured(source, ascii, event.cfg, breaks);
     breaks.push(BreakOpportunity::new(
         u32::try_from(source_len).unwrap_or(u32::MAX),
         event.keep && source.ends_with('\n'),
     ));
     let last_break = breaks.len() - 1;
-    let source_joins = source.chars().next_back().is_some_and(joins_across);
+    let source_joins = ends_joins_across(source);
     let plain_runs = runs.is_empty();
     let mut segment_start = 0usize;
     let mut last_start: Option<usize> = None;
@@ -3806,10 +3929,7 @@ fn segment_text_breaker(
             if ascii {
                 end.saturating_sub(1)
             } else {
-                source
-                    .get(..end)
-                    .and_then(|head| head.char_indices().next_back())
-                    .map_or(end, |(offset, _)| offset)
+                visible_end_nonascii(source, end)
             }
         } else {
             end
@@ -3819,13 +3939,7 @@ fn segment_text_breaker(
                 continue;
             };
             let shaped = if event.transform {
-                transform_segment(
-                    event.style,
-                    true,
-                    segment,
-                    word_start_before(source, segment_start),
-                    scratch,
-                )?
+                segment_transformed(event.style, source, segment_start, segment, scratch)?
             } else {
                 segment
             };
@@ -3837,18 +3951,7 @@ fn segment_text_breaker(
                 wrap && !br.soft_hyphen
             };
             let after = if visible_end == source_len && source_joins {
-                let first = segment.chars().next().unwrap_or(' ');
-                let (font, weight) =
-                    resolve_pick(quick, text, boxes, event.style_id, event.qs, first);
-                join_after(
-                    quick,
-                    text,
-                    boxes,
-                    event.flow,
-                    event.events,
-                    event.index,
-                    (font, weight),
-                )
+                segment_join_after(quick, text, boxes, event, segment)
             } else {
                 None
             };
@@ -3887,19 +3990,16 @@ fn segment_text_breaker(
                     )
                 }
             } else {
-                quick_rtl::measure(
+                measure_bidi_segment(
                     quick,
                     text,
                     boxes,
-                    event.style_id,
-                    event.qs,
-                    &quick_rtl::Bidi {
-                        text: shaped,
-                        trim,
-                        context,
-                        base: event.start as u32 + segment_start as u32,
-                        runs,
-                    },
+                    event,
+                    shaped,
+                    trim,
+                    context,
+                    runs,
+                    segment_start,
                 )
             }
             .ok_or(R_WORD_NONASCII)?;
@@ -3920,15 +4020,12 @@ fn segment_text_breaker(
             first_segment = false;
         }
         if br.mandatory {
-            quick.items.push(newline_item());
+            push_break_item(quick);
             first_segment = false;
         }
         segment_start = end;
     }
-    Ok(match last_start {
-        Some(at) => source[at..].chars().next().unwrap_or(' '),
-        None => source.chars().next().unwrap_or(' '),
-    })
+    Ok(segment_first_char(source, last_start))
 }
 
 /// Shape one plain ASCII word piece of a text event, join it to its neighbours, and push its item.
@@ -3948,24 +4045,15 @@ fn shape_ascii_piece(
 ) -> bool {
     let (style_id, qs, rare) = (event.style_id, event.qs, event.rare);
     let shaped = if event.transform {
-        match transform_segment(
-            event.style,
-            true,
-            segment,
-            word_start_before(event.source, offset),
-            scratch,
-        ) {
+        match segment_transformed(event.style, event.source, offset, segment, scratch) {
             Ok(shaped) => shaped,
             Err(_) => return false,
         }
     } else {
         segment
     };
-    let after = if at_end && event.source.chars().next_back().is_some_and(joins_across) {
-        let first = segment.chars().next().unwrap_or(' ');
-        let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, first);
-        let (flow, events, index) = (event.flow, event.events, event.index);
-        join_after(quick, text, boxes, flow, events, index, (font, weight))
+    let after = if at_end && ends_joins_across(event.source) {
+        segment_join_after(quick, text, boxes, event, segment)
     } else {
         None
     };
@@ -4114,7 +4202,7 @@ fn fast_ascii_words(
                     quick.items[item].break_after = false;
                 }
             }
-            quick.items.push(newline_item());
+            push_break_item(quick);
             last_item = None;
             last_char = '\n';
             first_segment = false;
