@@ -130,6 +130,31 @@ describe("DOMParser XML documents", () => {
   });
 });
 
+describe("DOMParser XML entity expansion bounds", () => {
+  it("rejects oversized, nested, parameter and too many internal entities", () => {
+    let coreCalls = 0;
+    setXmlParser(() => {
+      coreCalls += 1;
+      return coreDocument("r");
+    });
+    const parse = (xml: string) => new DOMParser().parseFromString(xml, "text/xml");
+    const oversized = `<!DOCTYPE r [<!ENTITY e "${"A".repeat(1024)}">]><r>${"&e;".repeat(2000)}</r>`;
+    const nested = `<!DOCTYPE r [<!ENTITY a "&b;"><!ENTITY b "x">]><r>&a;</r>`;
+    const parameter = `<!DOCTYPE r [<!ENTITY % p "x">]><r/>`;
+    const declarations = Array.from({ length: 1001 }, (_, i) => `<!ENTITY e${i} "x">`).join("");
+    const many = `<!DOCTYPE r [${declarations}]><r/>`;
+    for (const xml of [oversized, nested, parameter, many]) {
+      expect(parse(xml).documentElement?.localName).toBe("parsererror");
+    }
+    expect(coreCalls).toBe(0);
+    // Ordinary predefined entities and a small internal entity stay accepted.
+    const small = `<!DOCTYPE r [<!ENTITY e "abc">]><r>&amp;&e;</r>`;
+    expect(parse(small).contentType).toBe("text/xml");
+    expect(parse("<r>&amp;</r>").contentType).toBe("text/xml");
+    expect(coreCalls).toBe(2);
+  });
+});
+
 describe("coerceWriteMarkup", () => {
   it("stringifies every argument and appends a newline for writeln", () => {
     expect(coerceWriteMarkup([null])).toBe("null");

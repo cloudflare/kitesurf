@@ -28,6 +28,7 @@ import {
   type PerformanceEventTarget,
 } from "@kitesurf/page-script/performance-timeline";
 import { installWebCryptoCompat } from "@kitesurf/page-script/webcrypto-compat";
+import { isStrippedPageRequestHeader } from "@kitesurf/page-script/http-shared";
 import { installUrlStatics } from "./url-statics.ts";
 import { installXmlHttpRequest } from "./xhr.ts";
 
@@ -68,6 +69,10 @@ const nativeSetInterval = globalThis.setInterval.bind(globalThis);
 const nativeClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const nativeClearInterval = globalThis.clearInterval.bind(globalThis);
 const NativeURL = URL;
+// Captured before page-script's fetch shim replaces the globals, so a page-patched class cannot
+// hide the request's headers from the strip below.
+const NativeHeaders = Headers;
+const NativeRequest = Request;
 
 let hooks: ScopeHooks = { send: () => {} };
 let closing = false;
@@ -1091,13 +1096,38 @@ function wrapResponseBodyReads(res: unknown): unknown {
   return res;
 }
 
+// Forbidden and engine-owned carriers never leave the worker, whatever headers the script gave
+// fetch or its Request; the page's fetch shim strips them too, and this closes a bypass of it.
+function stripWorkerRequestHeaders(args: unknown[]): unknown[] {
+  const [input, init] = args;
+  const initObject =
+    typeof init === "object" && init !== null ? (init as Record<PropertyKey, unknown>) : null;
+  const initHeaders = initObject === null ? undefined : Reflect.get(initObject, "headers");
+  const source = initHeaders ?? (input instanceof NativeRequest ? input.headers : undefined);
+  if (source === undefined || source === null) return args;
+  const headers = new NativeHeaders(source as HeadersInit);
+  let stripped = false;
+  for (const name of [...headers.keys()]) {
+    if (!isStrippedPageRequestHeader(name.toLowerCase())) continue;
+    headers.delete(name);
+    stripped = true;
+  }
+  if (!stripped) return args;
+  if (initObject !== null && initHeaders !== undefined) {
+    const next = Object.assign(Object.create(Object.getPrototypeOf(initObject)), initObject);
+    next.headers = headers;
+    return [input, next];
+  }
+  return [new NativeRequest(input as Request, { headers }), init];
+}
+
 function installFetchActivityTracking(): void {
   const currentFetch: unknown = Reflect.get(globalThis, "fetch");
   if (typeof currentFetch !== "function") return;
   defineValue("fetch", function fetch(this: unknown, ...args: unknown[]): Promise<unknown> {
     return trackAsyncFetchOp(() =>
-      Promise.resolve(Reflect.apply(currentFetch, this, args)).then((res) =>
-        wrapResponseBodyReads(res),
+      Promise.resolve(Reflect.apply(currentFetch, this, stripWorkerRequestHeaders(args))).then(
+        (res) => wrapResponseBodyReads(res),
       ),
     );
   });

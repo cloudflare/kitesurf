@@ -6,6 +6,8 @@
 // XHR (page-script/xhr-idl.ts) is not reused: the package does not export it, and it builds its
 // ProgressEvents from the page's dom-shim event registry, which a worker isolate never fills.
 
+import { isStrippedPageRequestHeader } from "@kitesurf/page-script/http-shared";
+
 export interface XmlHttpRequestEnv {
   /** ProgressEvent constructor for the request and its upload. */
   readonly ProgressEvent: new (
@@ -192,6 +194,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       throw new DOMException("The object's state must be OPENED.", "InvalidStateError");
     }
     const header = String(name).toLowerCase();
+    // Forbidden and engine-owned carriers are ignored, as a browser ignores forbidden headers.
+    if (isStrippedPageRequestHeader(header)) return;
     const previous = state.requestHeaders.get(header);
     const next = String(value);
     state.requestHeaders.set(header, previous === undefined ? next : `${previous}, ${next}`);

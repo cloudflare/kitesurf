@@ -268,8 +268,11 @@ class ProcessingInstructionNode extends CharacterDataNode {
   setAttribute(name: string, value: string): void {
     const key = String(name);
     validatePseudoAttributeName(key);
+    const text = String(value);
+    // Serialized PI data must not close the instruction early, as validatePIArgs enforces.
+    validatePIArgs(piTargets.get(this) ?? "", text);
     const attrs = pseudoAttrs(this);
-    attrs.set(key, String(value));
+    attrs.set(key, text);
     writePiText(this, serializePseudoAttributes(attrs));
   }
   removeAttribute(name: string): void {

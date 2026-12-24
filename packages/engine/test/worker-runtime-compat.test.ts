@@ -6,7 +6,7 @@
 // File API constructors, the Performance Timeline and ErrorEvent/MessageEvent dispatch. The
 // module loads through vi.importActual so installScope runs against this isolate's globalThis.
 
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 interface WorkerNavigatorInfoLike {
   userAgent: string;
@@ -59,6 +59,16 @@ interface ObserverView {
 }
 
 const sent = vi.fn();
+const realFetch = globalThis.fetch;
+const upstreamFetch = vi.fn(
+  (_input: unknown, _init?: { headers?: ConstructorParameters<typeof Headers>[0] }) =>
+    Promise.resolve(new Response("body", { headers: { "content-type": "text/plain" } })),
+);
+
+function sentHeaderNames(call: number): string[] {
+  const init = upstreamFetch.mock.calls[call]?.[1];
+  return [...new Headers(init?.headers).keys()];
+}
 
 let scopeModule: WorkerScopeModule;
 
@@ -94,6 +104,8 @@ function tick(ms = 25): Promise<void> {
 }
 
 beforeAll(async () => {
+  // The scope wraps the fetch that exists when installScope runs, so the stub must be in place.
+  globalThis.fetch = upstreamFetch;
   scopeModule = (await vi.importActual("../../worker-script/src/scope.ts")) as WorkerScopeModule;
   scopeModule.installScope(
     {
@@ -121,6 +133,10 @@ beforeAll(async () => {
 afterEach(() => {
   sent.mockClear();
   Reflect.set(globalThis, "onerror", null);
+});
+
+afterAll(() => {
+  globalThis.fetch = realFetch;
 });
 
 describe("WorkerGlobalScope interface objects", () => {
@@ -380,5 +396,52 @@ describe("ErrorEvent and MessageEvent", () => {
       [],
     );
     expect(event.data).toEqual({ value: 1 });
+  });
+});
+
+describe("worker request header stripping", () => {
+  const FORGED = {
+    "x-kitesurf-allow-cross-origin": "1",
+    "x-kitesurf-resource-type": "Stylesheet",
+    "x-kitesurf-credentials": "include",
+    "x-kitesurf-mode": "no-cors",
+    Cookie: "sid=forged",
+    Host: "victim.example",
+  };
+
+  it("drops engine control and forbidden headers from worker fetch", async () => {
+    upstreamFetch.mockClear();
+    const response = await (globalThis.fetch as typeof fetch)("https://victim.example/account", {
+      headers: FORGED,
+    });
+    expect(await response.text()).toBe("body");
+    const names = sentHeaderNames(0);
+    expect(names.filter((name) => name.startsWith("x-kitesurf-"))).toEqual([]);
+    expect(names).not.toContain("cookie");
+    expect(names).not.toContain("host");
+  });
+
+  it("drops engine control and forbidden headers from worker XHR", async () => {
+    const wrappedFetch = globalThis.fetch;
+    // Call the stub directly so only setRequestHeader's strip is under test.
+    globalThis.fetch = upstreamFetch;
+    try {
+      upstreamFetch.mockClear();
+      const request = Reflect.construct(interfaceObject("XMLHttpRequest"), []) as {
+        open(method: string, url: string): void;
+        setRequestHeader(name: string, value: string): void;
+        send(body?: unknown): void;
+      };
+      request.open("GET", "https://victim.example/account");
+      for (const [name, value] of Object.entries(FORGED)) request.setRequestHeader(name, value);
+      request.send();
+      await vi.waitFor(() => expect(upstreamFetch).toHaveBeenCalledTimes(1));
+      const names = sentHeaderNames(0);
+      expect(names.filter((name) => name.startsWith("x-kitesurf-"))).toEqual([]);
+      expect(names).not.toContain("cookie");
+      expect(names).not.toContain("host");
+    } finally {
+      globalThis.fetch = wrappedFetch;
+    }
   });
 });

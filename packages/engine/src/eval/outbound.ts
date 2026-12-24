@@ -105,6 +105,11 @@ export interface OutboundProps {
   pixelFree?: boolean;
   /** Set on the page isolate's channels: page script chose the request headers. */
   pageRealm?: boolean;
+  /**
+   * Set on the isolate's globalOutbound: a raw native fetch there can carry page-supplied headers
+   * that never met the fetch shim, so it ignores the control headers and fails closed.
+   */
+  ignoreControlHeaders?: boolean;
 }
 
 const ASSET_SENTINEL_HOST = "kitesurf-fonts";
@@ -210,7 +215,10 @@ export type SandboxOutboundExports = {
 };
 
 /** Outbound props a caller supplies; the override seals in the connection's outbound hooks. */
-export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress">;
+export type CallerOutboundProps = Omit<
+  OutboundProps,
+  "externalOutbound" | "egress" | "ignoreControlHeaders"
+>;
 
 export interface SandboxOutboundOverride {
   readonly external: boolean;
@@ -381,7 +389,9 @@ export function createSandboxOutboundOverride(
       } as Fetcher;
     },
     loaded(props) {
-      return exports.SandboxOutbound({ props: { ...seal(props), pageRealm: true } });
+      return exports.SandboxOutbound({
+        props: { ...seal(props), pageRealm: true, ignoreControlHeaders: true },
+      });
     },
     session(props) {
       const sealed = { ...seal(props), pageRealm: true };
@@ -618,13 +628,17 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const sameOrigin = !opaqueOrigin && targetOriginKey === allowedOriginKey;
     let crossOriginNow = !sameOrigin;
 
-    const allowCrossOrigin = request.headers.get("x-kitesurf-allow-cross-origin") === "1";
+    // A raw sealed fetch from the isolate's globalOutbound never met the fetch shim, so its
+    // control carriers are page-supplied and ignored; every other channel is engine-controlled.
+    const controlHeader = (name: string): string | null =>
+      props?.ignoreControlHeaders === true ? null : request.headers.get(name);
+    const allowCrossOrigin = controlHeader("x-kitesurf-allow-cross-origin") === "1";
     // The page's WebSocket opens through fetch() and can label its request with any type.
     const webSocketUpgrade = (request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket";
     const resourceType = webSocketUpgrade
       ? "WebSocket"
-      : (request.headers.get("x-kitesurf-resource-type") ?? "");
-    const scriptCorsMode = request.headers.get("x-kitesurf-script-cors") ?? "";
+      : (controlHeader("x-kitesurf-resource-type") ?? "");
+    const scriptCorsMode = controlHeader("x-kitesurf-script-cors") ?? "";
     // A parser load is a read; a page can label any method with a parser resource type.
     const parserRead = request.method === "GET" || request.method === "HEAD";
     const safeCrossOriginType =
@@ -636,12 +650,10 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const opaqueResourceBypass = allowCrossOrigin && safeCrossOriginType;
 
     const stylesheetCorsMode =
-      resourceType === "Stylesheet"
-        ? (request.headers.get("x-kitesurf-stylesheet-cors") ?? "")
-        : "";
+      resourceType === "Stylesheet" ? (controlHeader("x-kitesurf-stylesheet-cors") ?? "") : "";
     const sheetWantsCors = stylesheetCorsMode === "cors" && !sameOrigin && !isCorsExemptUrl(target);
 
-    const noCorsMode = request.headers.get("x-kitesurf-mode") === "no-cors";
+    const noCorsMode = controlHeader("x-kitesurf-mode") === "no-cors";
     let opaqueNoCors = noCorsMode && !sameOrigin;
     // The redirect walkers (redirect-walk.ts, the fetch shim) refuse a non-HTTP(S) Location, as
     // Fetch does, so a CORS request cannot reach this data: exemption through a redirect.
@@ -650,7 +662,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
 
     const corpApplies = noCorsMode || (resourceType === "Script" && scriptCorsMode === "no-cors");
 
-    const credentialsHeader = request.headers.get("x-kitesurf-credentials");
+    const credentialsHeader = controlHeader("x-kitesurf-credentials");
     const credentialsMode: CredentialsMode | null =
       credentialsHeader === null
         ? null

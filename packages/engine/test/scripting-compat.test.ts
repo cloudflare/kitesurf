@@ -34,7 +34,7 @@ interface InsertedScriptsModule {
   classifyScriptElement(attrs: { type: string | null | undefined }): ScriptKind;
   resetInsertedScriptTracking(): void;
   runInsertedExternalScript(info: ScriptInfo): void;
-  processInsertedImportMap(info: ScriptInfo & { source?: string }): void;
+  processInsertedImportMap(info: ScriptInfo & { source?: string; nonce?: string }): void;
 }
 
 interface RuntimeImportMapModule {
@@ -51,6 +51,7 @@ const realFetch = globalThis.fetch;
 const realWarn = console.warn;
 let inserted: InsertedScriptsModule;
 let runtimeImportMap: RuntimeImportMapModule;
+let policy: { setNavigationScriptPolicy(input: unknown): void };
 let state: PageState;
 let events: string[] = [];
 let fetched: string[] = [];
@@ -61,6 +62,9 @@ beforeAll(async () => {
   );
   runtimeImportMap = await vi.importActual<RuntimeImportMapModule>(
     "../../page-script/src/runtime-import-map.ts",
+  );
+  policy = await vi.importActual<{ setNavigationScriptPolicy(input: unknown): void }>(
+    "../../page-script/src/script-policy.ts",
   );
   const stateModule = await vi.importActual<{
     state: PageState;
@@ -100,6 +104,7 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.fetch = realFetch;
   console.warn = realWarn;
+  policy.setNavigationScriptPolicy(undefined);
 });
 
 function quietWarnings(): void {
@@ -375,5 +380,44 @@ describe("runtime import maps", () => {
     inserted.runInsertedExternalScript({ id: 22, src: "/a.js", type: "text/javascript" });
     await Promise.resolve();
     expect(fetched).toEqual([]);
+  });
+
+  it("gates inline import maps on the script CSP and nonce", async () => {
+    quietWarnings();
+    policy.setNavigationScriptPolicy({
+      cspHeaders: ["script-src 'nonce-abc'"],
+      cspReportOnlyHeaders: [],
+      metaCsp: [],
+    });
+    const source = JSON.stringify({ imports: { pkg: "/attacker.js" } });
+    inserted.processInsertedImportMap({ id: 30, src: "", type: "importmap", source });
+    await vi.waitFor(() => expect(events).toEqual(["error"]));
+    expect(runtimeImportMap.resolveActiveRuntimeImportMap("pkg", PAGE)).toBeNull();
+    events = [];
+    inserted.processInsertedImportMap({
+      id: 31,
+      src: "",
+      type: "importmap",
+      source: JSON.stringify({ imports: { pkg: "/ok.js" } }),
+      nonce: "abc",
+    });
+    expect(runtimeImportMap.resolveActiveRuntimeImportMap("pkg", PAGE)).toBe(
+      "https://page.test/ok.js",
+    );
+    await vi.waitFor(() => expect(events).toEqual(["load"]));
+  });
+
+  it("counts scope keys and integrity entries against the import map entry budget", () => {
+    const scopes: Record<string, object> = {};
+    for (let i = 0; i <= 10_000; i++) scopes[`https://example.com/s${i}/`] = {};
+    const scoped = runtimeImportMap.parseImportMapJson(JSON.stringify({ scopes }), BASE).map;
+    expect(scoped.scopes.size).toBe(10_000);
+    const integrity: Record<string, string> = {};
+    for (let i = 0; i <= 10_000; i++) integrity[`https://example.com/i${i}.js`] = "sha384-x";
+    const withIntegrity = runtimeImportMap.parseImportMapJson(
+      JSON.stringify({ integrity }),
+      BASE,
+    ).map;
+    expect(withIntegrity.integrity.size).toBe(10_000);
   });
 });

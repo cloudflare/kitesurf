@@ -74,6 +74,16 @@ export function isForbiddenRequestHeaderName(lowerName: string): boolean {
   );
 }
 
+// Engine-owned carriers the gateway trusts; page and worker script may never send one.
+const INTERNAL_REQUEST_HEADER_PREFIX = "x-kitesurf-";
+
+// A header name a worker or XHR may never forward: forbidden Fetch names and x-kitesurf-*.
+export function isStrippedPageRequestHeader(lowerName: string): boolean {
+  return (
+    isForbiddenRequestHeaderName(lowerName) || lowerName.startsWith(INTERNAL_REQUEST_HEADER_PREFIX)
+  );
+}
+
 // A method-override header is only forbidden when it names a method Fetch refuses.
 export function isForbiddenRequestHeader(name: string, value: string): boolean {
   const lowerName = name.toLowerCase();
