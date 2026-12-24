@@ -24,13 +24,13 @@ pub(super) fn cell_base(id: ObjectId) -> u32 {
 /// What the loop keeps of the running function. V8 has few registers, so anything that one read
 /// can find through `vm` or `body` is not here, and rare instructions ask the frame.
 #[derive(Clone, Copy)]
-pub(super) struct Pin {
-    body: *const ChunkBody,
+pub(crate) struct Pin {
+    pub(crate) body: *const ChunkBody,
     /// The first register of the function. All of them move when a call makes room for more, so
     /// this is taken again after anything that may have called a function.
-    pub(super) regs: *mut Value,
-    upvals: *const crate::value::UpvalId,
-    upvals_len: u32,
+    pub(crate) regs: *mut Value,
+    pub(crate) upvals: *const crate::value::UpvalId,
+    pub(crate) upvals_len: u32,
 }
 /// A function and the instruction to continue with. What moves the loop returns one: a variable
 /// whose address leaves the loop is in memory, and then each instruction waits for the last one.

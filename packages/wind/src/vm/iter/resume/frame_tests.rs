@@ -301,3 +301,120 @@ fn parked_fast_path_state_and_spill_transitions() {
         }
     }
 }
+
+#[test]
+fn parked_running_cache_transitions() {
+    for (body, expected) in [
+        (
+            "const deep = (k) => (k <= 0 ? 1 : 1 + deep(k - 1));
+             function* g() {
+                 for (let i = 1; i <= 6; i++) {
+                     if (i === 4) deep(40);
+                     yield box(i);
+                 }
+             }
+             const pred = (o) => o.v % 2 === 1;
+             const out = [];
+             for (const o of g()) {
+                 if (o.v === 2) gc();
+                 out.push(o.v + (pred(o) ? 'o' : 'e'));
+             }
+             return out.join(',');",
+            "1o,2e,3o,4e,5o,6e",
+        ),
+        (
+            "const out = [];
+             function* withArgs() {
+                 yield 1;
+                 yield 2;
+                 yield Object.keys(arguments).length;
+                 yield 4;
+             }
+             for (const v of withArgs(10, 20)) out.push('a' + v);
+             function* withUpval() {
+                 let x = 10;
+                 yield 1;
+                 yield 2;
+                 const fn = () => x;
+                 x = 11;
+                 yield fn();
+                 yield 4;
+             }
+             for (const v of withUpval()) out.push('u' + v);
+             return out.join(',');",
+            "a1,a2,a2,a4,u1,u2,u11,u4",
+        ),
+        (
+            "function* emptyGen() { if (false) yield 0; }
+             function* innerGen() { yield 10; yield 20; }
+             function* outer() {
+                 yield 1;
+                 yield 2;
+                 for (const v of emptyGen()) yield v;
+                 yield 3;
+                 for (const v of innerGen()) yield v;
+                 yield 4;
+             }
+             const out = [];
+             for (const v of outer()) out.push(v);
+             return out.join(',');",
+            "1,2,3,10,20,4",
+        ),
+        (
+            "function* g() { for (let i = 0; i < 6; i++) yield i; }
+             const it = g();
+             it.return = undefined;
+             const out = [];
+             for (const v of it) { out.push('a' + v); if (v === 1) break; }
+             for (const v of it) { out.push('b' + v); if (v === 4) break; }
+             out.push('n' + it.next().value);
+             out.push('d' + it.next().done);
+             return out.join(',');",
+            "a0,a1,b2,b3,b4,n5,dtrue",
+        ),
+        (
+            "const out = [];
+             function* g1() { yield 1; yield 2; throw 'boom'; }
+             const it1 = g1();
+             try { for (const v of it1) out.push(v); } catch (e) { out.push('c:' + e); }
+             out.push('d1:' + it1.next().done);
+             function* g2() {
+                 yield 1; yield 2;
+                 try { throw 'in'; } catch (e) { out.push('k:' + e); }
+                 yield 3; yield 4;
+             }
+             for (const v of g2()) out.push(v);
+             return out.join(',');",
+            "1,2,c:boom,d1:true,1,2,k:in,3,4",
+        ),
+        (
+            "const log = [];
+             function* g() {
+                 try { yield 1; yield 2; yield 3; }
+                 finally { log.push('fin'); }
+             }
+             const it = g();
+             for (const v of it) {
+                 log.push('v' + v);
+                 if (v === 2) {
+                     const r = it.return('end');
+                     log.push('r:' + r.value + ':' + r.done);
+                     break;
+                 }
+             }
+             log.push('after:' + it.next().done);
+             return log.join(',');",
+            "v1,v2,fin,r:end:true,after:true",
+        ),
+    ] {
+        let wrapped = format!("(() => {{ {body} }})()");
+        for source in [wrapped.replace("gc()", "0"), wrapped] {
+            let mut eng = engine();
+            let actual = eng.eval_script(&source).unwrap_or_else(|e| e.to_string());
+            assert_eq!(actual, expected, "{source}");
+            let vm = &mut eng.realm_mut().vm;
+            assert!(vm.parked_gen.is_none(), "{source}");
+            assert!(vm.heap.miscounted().is_empty(), "{source}");
+        }
+    }
+}
