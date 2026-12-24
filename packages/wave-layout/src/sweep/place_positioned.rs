@@ -222,6 +222,8 @@ impl Answers<'_, '_, '_> {
 impl Sweep<'_, '_> {
     /// The containing block record of an out-of-flow box, found through the DOM ancestors and
     /// the record chain from `start`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::sweep) fn resolve_cb_for(
         &mut self,
         node: NodeId,
@@ -259,6 +261,8 @@ impl Sweep<'_, '_> {
     }
 
     /// Record an out-of-flow box that waits for its containing block.
+    #[cold]
+    #[inline(never)]
     pub(in crate::sweep) fn note_positioned(
         &mut self,
         node: NodeId,
@@ -303,6 +307,8 @@ impl Sweep<'_, '_> {
     }
 
     /// The logical static position in the border box of the block that holds the flow position.
+    #[cold]
+    #[inline(never)]
     fn flow_static_position(&self, frame: &super::flow::Frame, own: &BoxStyle) -> (f32, f32) {
         let index = self.state.frames.len().saturating_sub(1);
         let dir = self.styles.get(frame.style).style.direction;
@@ -350,9 +356,15 @@ impl Sweep<'_, '_> {
 
     /// Place the boxes that wait for the containing block `record`, in the order they were found.
     pub(in crate::sweep) fn place_in_cb(&mut self, record: u32, establishes: bool) {
-        if !self.records.waiting_positioned(record) {
+        if self.records.positioned_waiting.is_empty() || !self.records.waiting_positioned(record) {
             return;
         }
+        self.place_waiting_in_cb(record, establishes);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn place_waiting_in_cb(&mut self, record: u32, establishes: bool) {
         if self.work.trial {
             self.work.incomplete = true;
             return;
@@ -399,6 +411,8 @@ impl Sweep<'_, '_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn cb_geometry(
         &mut self,
         cb_record: u32,
@@ -441,6 +455,8 @@ impl Sweep<'_, '_> {
         Some((rect, mode, dir, block.node))
     }
 
+    #[cold]
+    #[inline(never)]
     fn cb_establishes(&mut self, node: NodeId, is_fixed: bool) -> bool {
         let Some(el) = self.doc.element(node) else {
             return false;
@@ -453,21 +469,13 @@ impl Sweep<'_, '_> {
             && is_cb_style(style, is_fixed)
     }
 
-    fn inline_cb_between(&mut self, node: NodeId, cb_node: NodeId, is_fixed: bool) -> bool {
-        let mut current = dom_parent(self.doc, node);
-        while let Some(ancestor) = current {
-            if ancestor == cb_node {
-                break;
-            }
-            if self.cb_establishes(ancestor, is_fixed) {
-                return true;
-            }
-            current = dom_parent(self.doc, ancestor);
-        }
-        false
-    }
-
-    fn has_multicol(&mut self, node: NodeId) -> bool {
+    /// Whether an inline containing block or a multicol ancestor sits between `node` and the root.
+    #[cold]
+    #[inline(never)]
+    fn ancestor_flags(&mut self, node: NodeId, cb_node: NodeId, is_fixed: bool) -> (bool, bool) {
+        let (mut inline_cb, mut multicol) = (false, false);
+        let mut past_cb = false;
+        let mut first = true;
         let mut current = Some(node);
         while let Some(ancestor) = current {
             if let Some(el) = self.doc.element(ancestor) {
@@ -476,15 +484,32 @@ impl Sweep<'_, '_> {
                     if !matches!(entry.role, Role::Contents | Role::None)
                         && entry.style.is_multicol()
                     {
-                        return true;
+                        multicol = true;
+                    }
+                    if !first
+                        && !past_cb
+                        && ancestor != cb_node
+                        && !matches!(
+                            entry.style.display,
+                            DisplayMode::None | DisplayMode::Contents
+                        )
+                        && is_cb_style(&entry.style, is_fixed)
+                    {
+                        inline_cb = true;
                     }
                 }
             }
+            if !first && ancestor == cb_node {
+                past_cb = true;
+            }
+            first = false;
             current = dom_parent(self.doc, ancestor);
         }
-        false
+        (inline_cb, multicol)
     }
 
+    #[cold]
+    #[inline(never)]
     fn static_position(
         &mut self,
         cb_record: u32,
@@ -543,6 +568,8 @@ impl Sweep<'_, '_> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
     fn place_one(&mut self, cb_record: u32, position: PositionedRecord) {
         let node = position.node;
         let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
@@ -561,7 +588,7 @@ impl Sweep<'_, '_> {
             self.refuse(cb_record, node, "missing", Some(&style));
             return;
         };
-        let mut inline_cb = self.inline_cb_between(node, cb_node, is_fixed);
+        let (mut inline_cb, multicol) = self.ancestor_flags(node, cb_node, is_fixed);
         if let Some(cb_box) = self.islands.layout.box_id(cb_node) {
             let boxes = self.islands.layout.boxes;
             if boxes.get(cb_box).is_some_and(|b| b.kind == BoxKind::Inline)
@@ -571,7 +598,6 @@ impl Sweep<'_, '_> {
                 inline_cb = true;
             }
         }
-        let multicol = self.has_multicol(node);
         let Some(static_pos) = self.static_position(cb_record, &position, &style) else {
             self.refuse(cb_record, node, "missing", Some(&style));
             return;
@@ -776,6 +802,8 @@ impl Sweep<'_, '_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn refuse(&mut self, cb_record: u32, node: NodeId, reason: &str, style: Option<&BoxStyle>) {
         self.records.stats.leaf(format!("positioned:{reason}"));
         let is_fixed = style.is_some_and(|s| s.position == PositionKind::Fixed);
