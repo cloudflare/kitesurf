@@ -5,7 +5,7 @@
 //! The packed list must answer like the plain one that it was made of, and those who read it must
 //! find the same as before.
 
-use super::{INDEXED_RUNS, SpanTable};
+use super::{INDEXED_RUNS, LARGE_SPAN_RUNS, SpanTable};
 use crate::compiler::bytecode::ChunkId;
 use crate::error::Span;
 use crate::{DefaultHost, Engine};
@@ -213,4 +213,17 @@ fn generators_find_the_end_of_their_parameters() {
     );
     let expected = "3|3|1,2,3,made,body";
     assert_eq!(crate::eval_fresh(&source).expect("generators"), expected);
+}
+
+#[test]
+fn large_span_table_roundtrips_with_in_place_runs_shrink() {
+    let spans: Vec<Span> = (0..100_000u32)
+        .map(|i| Span::new(i * 100, i * 100 + 3))
+        .collect();
+    let table = SpanTable::pack_with_hint(&spans, 1);
+    let copied = SpanTable::pack_with_hint(&spans, 0);
+    assert!(table.runs.len() >= LARGE_SPAN_RUNS);
+    assert_eq!(table.verify(), Ok(()));
+    assert_eq!(table, copied);
+    assert_eq!(table.unpack(), spans);
 }

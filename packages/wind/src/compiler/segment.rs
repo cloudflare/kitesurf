@@ -262,6 +262,25 @@ fn prologue_owner(prologue: &FuncBuf) -> Option<usize> {
     bindings.next().map(|binding| binding.owner)
 }
 
+const LARGE_SPAN_BYTES: usize = 256 * 1024;
+
+/// Prepends small prologue spans into a large body span buffer in place instead of allocating a
+/// second multi-megabyte copy in low-heap holes needed by the finalized bytecode and span table.
+fn merge_spans(mut prologue: Vec<Span>, mut body: Vec<Span>) -> Vec<Span> {
+    let body_bytes = body.capacity().saturating_mul(size_of::<Span>());
+    if body_bytes >= LARGE_SPAN_BYTES && body.len() > prologue.len() {
+        let shift = prologue.len();
+        let body_len = body.len();
+        body.reserve_exact(shift);
+        body.resize(body_len + shift, Span::default());
+        body.copy_within(0..body_len, shift);
+        body[..shift].copy_from_slice(&prologue);
+        return body;
+    }
+    prologue.extend(body);
+    prologue
+}
+
 /// Concatenates a prologue buffer and a body buffer with exact relocations.
 /// PCs, label indices, scope depths and registers move; jump deltas stay for
 /// `resolve_jumps` to recompute from the relocated labels.
@@ -311,7 +330,7 @@ pub(crate) fn merge_prologue_and_body(mut prologue: FuncBuf, mut body: FuncBuf) 
     prologue.last_op = body.last_op.or(prologue.last_op);
     prologue.last_label = body.last_label.or(prologue.last_label);
     prologue.code.extend(body.code);
-    prologue.spans.extend(body.spans);
+    prologue.spans = merge_spans(prologue.spans, body.spans);
     prologue.labels.extend(body.labels);
     prologue.fixups.extend(body.fixups);
     prologue.handlers_pending.extend(body.handlers_pending);
