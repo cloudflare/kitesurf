@@ -362,12 +362,14 @@ fn division_u64_fast_path_and_large_divisor() {
 fn limb_bytes_counts_only_heap_limbs() {
     assert_eq!(BigUint::ZERO.limb_bytes(), 0);
     assert_eq!(BigUint::new(vec![1, 2]).limb_bytes(), 0);
-    let two_limbs = BigUint::from(1u8) << 32u32;
+    let two_limbs = BigUint::from(1u8) << 64u32;
     assert_eq!(two_limbs.limb_bytes(), 0);
-    let three_limbs = BigUint::from(1u8) << 64u32;
-    assert_eq!(three_limbs.limb_bytes(), 16);
-    let signed = BigInt::from(1u8) << 64u32;
-    assert_eq!(signed.magnitude().limb_bytes(), 16);
+    let six_limbs = BigUint::from(1u8) << 320u32;
+    assert_eq!(six_limbs.limb_bytes(), 0);
+    let seven_limbs = BigUint::from(1u8) << 384u32;
+    assert_eq!(seven_limbs.limb_bytes(), 56);
+    let signed = BigInt::from(1u8) << 384u32;
+    assert_eq!(signed.magnitude().limb_bytes(), 56);
 }
 
 #[test]
@@ -831,13 +833,13 @@ fn bigint_pseudo_mersenne_rem_matches_python() {
 fn bigint_exact_sizing_boundaries() {
     let sum = biguint_from_limbs(&[u64::MAX, u64::MAX - 1]) + biguint_from_limbs(&[1, 0]);
     assert_eq!(sum.to_u64_digits(), vec![0, u64::MAX]);
-    assert_eq!(sum.limb_bytes(), 16);
+    assert_eq!(sum.limb_bytes(), 0);
     let sum = biguint_from_limbs(&[u64::MAX, u64::MAX]) + biguint_from_limbs(&[1, 0]);
     assert_eq!(sum.to_u64_digits(), vec![0, 0, 1]);
-    assert_eq!(sum.limb_bytes(), 24);
+    assert_eq!(sum.limb_bytes(), 0);
     let sum = biguint_from_limbs(&[u64::MAX, u64::MAX, u64::MAX]) + BigUint::from(1u8);
     assert_eq!(sum.to_u64_digits(), vec![0, 0, 0, 1]);
-    assert_eq!(sum.limb_bytes(), 32);
+    assert_eq!(sum.limb_bytes(), 0);
     let zero = biguint_from_limbs(&[5, 0, 9]) - biguint_from_limbs(&[5, 0, 9]);
     assert_eq!(zero, BigUint::ZERO);
     assert_eq!(zero.limb_bytes(), 0);
@@ -846,28 +848,28 @@ fn bigint_exact_sizing_boundaries() {
     assert_eq!(small.limb_bytes(), 0);
     let two = biguint_from_limbs(&[0, 2, 9]) - biguint_from_limbs(&[1, 0, 9]);
     assert_eq!(two.to_u64_digits(), vec![u64::MAX, 1]);
-    assert_eq!(two.limb_bytes(), 16);
+    assert_eq!(two.limb_bytes(), 0);
     let no_carry_limbs = [u64::MAX, u32::MAX as u64];
     let no_carry = biguint_from_limbs(&no_carry_limbs) * BigUint::from(u32::MAX);
     assert_eq!(
         no_carry.to_u64_digits(),
         reference_mul(&no_carry_limbs, &[u32::MAX as u64])
     );
-    assert_eq!(no_carry.limb_bytes(), 16);
+    assert_eq!(no_carry.limb_bytes(), 0);
     let carry_limbs = [u64::MAX, 1u64 << 32];
     let carry = biguint_from_limbs(&carry_limbs) * BigUint::from(u32::MAX);
     assert_eq!(
         carry.to_u64_digits(),
         reference_mul(&carry_limbs, &[u32::MAX as u64])
     );
-    assert_eq!(carry.limb_bytes(), 16);
+    assert_eq!(carry.limb_bytes(), 0);
     let square_limbs = [u64::MAX, u32::MAX as u64];
     let square = biguint_from_limbs(&square_limbs) * biguint_from_limbs(&square_limbs);
     assert_eq!(
         square.to_u64_digits(),
         reference_mul(&square_limbs, &square_limbs)
     );
-    assert_eq!(square.limb_bytes(), 24);
+    assert_eq!(square.limb_bytes(), 0);
     assert_eq!(square.to_u64_digits().len(), 3);
     let wider_a = [u64::MAX, 1u64 << 32];
     let wider = biguint_from_limbs(&wider_a) * biguint_from_limbs(&square_limbs);
@@ -875,18 +877,18 @@ fn bigint_exact_sizing_boundaries() {
         wider.to_u64_digits(),
         reference_mul(&wider_a, &square_limbs)
     );
-    assert_eq!(wider.limb_bytes(), 32);
+    assert_eq!(wider.limb_bytes(), 0);
     assert_eq!(wider.to_u64_digits().len(), 4);
     assert_eq!(mul_schoolbook(&[1], &[1]).unwrap(), vec![1]);
     let shift_62 = biguint_from_limbs(&[0, 1]) << 62u32;
-    assert_eq!(shift_62.limb_bytes(), 16);
+    assert_eq!(shift_62.limb_bytes(), 0);
     let shift_63 = biguint_from_limbs(&[0, 1]) << 63u32;
-    assert_eq!(shift_63.limb_bytes(), 16);
+    assert_eq!(shift_63.limb_bytes(), 0);
     let shift_63_carry = biguint_from_limbs(&[0, 2]) << 63u32;
-    assert_eq!(shift_63_carry.limb_bytes(), 24);
+    assert_eq!(shift_63_carry.limb_bytes(), 0);
     let right_1 = biguint_from_limbs(&[u64::MAX, 1]) >> 1u32;
     assert_eq!(right_1, BigUint::from(u64::MAX));
     assert_eq!(right_1.limb_bytes(), 0);
     let right_2 = biguint_from_limbs(&[u64::MAX, 2]) >> 1u32;
-    assert_eq!(right_2.limb_bytes(), 16);
+    assert_eq!(right_2.limb_bytes(), 0);
 }

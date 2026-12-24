@@ -51,10 +51,7 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
         return !vm.heap.strings.is_empty(id);
     }
     if let Some(id) = value.as_bigint() {
-        return vm
-            .heap
-            .bigint(id)
-            .is_some_and(|big| big != &crate::bigint::BigInt::from(0));
+        return vm.heap.bigint(id).is_some_and(|big| !big.is_zero());
     }
     !value.is_undetectable()
 }
@@ -673,10 +670,16 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
 }
 
 pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::div(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Div)
 }
 
 pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::rem(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mod)
 }
 
@@ -735,12 +738,8 @@ pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op
         Ok(value) => value,
         Err(result) => return result,
     };
-    if let Some(bigint) = value.as_bigint() {
-        let negated = vm.heap.bigint(bigint).map(|big| -big);
-        let Some(big) = negated else {
-            return exception::raise_error(vm, pc, type_error("invalid BigInt operand"));
-        };
-        return OpResult::Value(store_bigint(vm, big));
+    if value.is_bigint() {
+        return super::bigint_fast::neg(vm, value, pc);
     }
     let number = match number_arg(vm, host, value, pc) {
         Ok(number) => number,

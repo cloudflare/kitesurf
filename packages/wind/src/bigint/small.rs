@@ -2,47 +2,19 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Infallible <=4-limb BigInt arithmetic and comparisons on stack buffers.
+//! Infallible <=6-limb BigInt arithmetic and comparisons on stack buffers.
 //! Avoids temporary Vec allocations and shrink reallocations on hot VM paths.
 
 use core::cmp::Ordering;
 
 use super::arith::{mul_wide, mul_wide_split};
-use super::{BigInt, BigUint, Limbs, Sign, inline_u64};
+use super::{BigInt, BigUint, INLINE_LIMBS, Limbs, Sign};
 
 #[inline(always)]
-fn read_small(mag: &BigUint) -> Option<([u64; 4], usize)> {
+fn inline_parts(mag: &BigUint) -> Option<(&[u64; INLINE_LIMBS], usize)> {
     match &mag.limbs {
-        Limbs::Inline(0, 0) => Some(([0; 4], 0)),
-        Limbs::Inline(lo, hi) => Some(([inline_u64(*lo, *hi), 0, 0, 0], 1)),
-        Limbs::Heap(limbs) => match limbs.as_ref() {
-            [a0, a1] => Some(([*a0, *a1, 0, 0], 2)),
-            [a0, a1, a2] => Some(([*a0, *a1, *a2, 0], 3)),
-            [a0, a1, a2, a3] => Some(([*a0, *a1, *a2, *a3], 4)),
-            _ => None,
-        },
-    }
-}
-
-#[inline(always)]
-fn finish_bigint(sign: Sign, buf: &[u64], mut len: usize) -> BigInt {
-    while len > 0 && buf[len - 1] == 0 {
-        len -= 1;
-    }
-    if len == 0 || sign == Sign::Zero {
-        return BigInt::ZERO;
-    }
-    if len == 1 {
-        return BigInt {
-            sign,
-            mag: BigUint::from(buf[0]),
-        };
-    }
-    BigInt {
-        sign,
-        mag: BigUint {
-            limbs: Limbs::Heap(Box::from(&buf[..len])),
-        },
+        Limbs::Inline { limbs, len } => Some((limbs, usize::from(*len))),
+        Limbs::Heap(_) => None,
     }
 }
 
@@ -93,56 +65,125 @@ fn cmp_4(a: &[u64; 4], b: &[u64; 4]) -> Ordering {
     (a[3], a[2], a[1], a[0]).cmp(&(b[3], b[2], b[1], b[0]))
 }
 
-fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -> Option<BigInt> {
+#[inline(always)]
+fn add_6(a: &[u64; 6], b: &[u64; 6]) -> [u64; 7] {
+    let (s0, c0) = a[0].overflowing_add(b[0]);
+    let (s1, c1a) = a[1].overflowing_add(b[1]);
+    let (s1, c1b) = s1.overflowing_add(u64::from(c0));
+    let (s2, c2a) = a[2].overflowing_add(b[2]);
+    let (s2, c2b) = s2.overflowing_add(u64::from(c1a || c1b));
+    let (s3, c3a) = a[3].overflowing_add(b[3]);
+    let (s3, c3b) = s3.overflowing_add(u64::from(c2a || c2b));
+    let (s4, c4a) = a[4].overflowing_add(b[4]);
+    let (s4, c4b) = s4.overflowing_add(u64::from(c3a || c3b));
+    let (s5, c5a) = a[5].overflowing_add(b[5]);
+    let (s5, c5b) = s5.overflowing_add(u64::from(c4a || c4b));
+    let r6 = u64::from(c5a || c5b);
+    [s0, s1, s2, s3, s4, s5, r6]
+}
+
+#[inline(always)]
+fn sub_6(hi: &[u64; 6], lo: &[u64; 6]) -> [u64; 6] {
+    let (d0, b0) = hi[0].overflowing_sub(lo[0]);
+    let (d1, b1a) = hi[1].overflowing_sub(lo[1]);
+    let (d1, b1b) = d1.overflowing_sub(u64::from(b0));
+    let (d2, b2a) = hi[2].overflowing_sub(lo[2]);
+    let (d2, b2b) = d2.overflowing_sub(u64::from(b1a || b1b));
+    let (d3, b3a) = hi[3].overflowing_sub(lo[3]);
+    let (d3, b3b) = d3.overflowing_sub(u64::from(b2a || b2b));
+    let (d4, b4a) = hi[4].overflowing_sub(lo[4]);
+    let (d4, b4b) = d4.overflowing_sub(u64::from(b3a || b3b));
+    let (d5, _) = hi[5].overflowing_sub(lo[5]);
+    let (d5, _) = d5.overflowing_sub(u64::from(b4a || b4b));
+    [d0, d1, d2, d3, d4, d5]
+}
+
+#[inline(always)]
+fn cmp_6(a: &[u64; 6], b: &[u64; 6]) -> Ordering {
+    (a[5], a[4], a[3], a[2], a[1], a[0]).cmp(&(b[5], b[4], b[3], b[2], b[1], b[0]))
+}
+
+pub(crate) fn cmp_slices(a: &[u64], b: &[u64]) -> Ordering {
+    match a.len().cmp(&b.len()) {
+        Ordering::Equal => a.iter().rev().cmp(b.iter().rev()),
+        order => order,
+    }
+}
+
+fn combine_small_into(
+    a_sign: Sign,
+    a_mag: &BigUint,
+    b_sign: Sign,
+    b_mag: &BigUint,
+    out: &mut [u64; 7],
+) -> Option<(Sign, usize)> {
+    let (a_arr, a_len) = inline_parts(a_mag)?;
+    let (b_arr, b_len) = inline_parts(b_mag)?;
     if a_sign == Sign::Zero {
-        return Some(BigInt {
-            sign: b_sign,
-            mag: b_mag.clone(),
-        });
+        out[..INLINE_LIMBS].copy_from_slice(b_arr);
+        return Some((b_sign, b_len));
     }
     if b_sign == Sign::Zero {
-        return Some(BigInt {
-            sign: a_sign,
-            mag: a_mag.clone(),
-        });
+        out[..INLINE_LIMBS].copy_from_slice(a_arr);
+        return Some((a_sign, a_len));
     }
-    if let (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) = (&a_mag.limbs, &b_mag.limbs) {
-        let a = inline_u64(*alo, *ahi);
-        let b = inline_u64(*blo, *bhi);
+    if a_len <= 1 && b_len <= 1 {
+        let (a, b) = (a_arr[0], b_arr[0]);
         if a_sign == b_sign {
             let (lo, carry) = a.overflowing_add(b);
-            let mag = if carry {
-                BigUint {
-                    limbs: Limbs::Heap(Box::new([lo, 1])),
-                }
-            } else {
-                BigUint::from(lo)
-            };
-            return Some(BigInt { sign: a_sign, mag });
+            out[0] = lo;
+            out[1] = u64::from(carry);
+            return Some((a_sign, 1 + usize::from(carry)));
         }
         return Some(match a.cmp(&b) {
-            Ordering::Equal => BigInt::ZERO,
-            Ordering::Greater => BigInt {
-                sign: a_sign,
-                mag: BigUint::from(a - b),
-            },
-            Ordering::Less => BigInt {
-                sign: b_sign,
-                mag: BigUint::from(b - a),
-            },
+            Ordering::Equal => (Sign::Zero, 0),
+            Ordering::Greater => {
+                out[0] = a - b;
+                (a_sign, 1)
+            }
+            Ordering::Less => {
+                out[0] = b - a;
+                (b_sign, 1)
+            }
         });
     }
-    let (a, a_len) = read_small(a_mag)?;
-    let (b, b_len) = read_small(b_mag)?;
+    if a_len <= 4 && b_len <= 4 {
+        let a = [a_arr[0], a_arr[1], a_arr[2], a_arr[3]];
+        let b = [b_arr[0], b_arr[1], b_arr[2], b_arr[3]];
+        if a_sign == b_sign {
+            let sum = add_4(a, b);
+            out[..5].copy_from_slice(&sum);
+            return Some((a_sign, a_len.max(b_len) + 1));
+        }
+        return Some(match cmp_4(&a, &b) {
+            Ordering::Equal => (Sign::Zero, 0),
+            Ordering::Greater => {
+                let diff = sub_4(a, b);
+                out[..4].copy_from_slice(&diff);
+                (a_sign, a_len)
+            }
+            Ordering::Less => {
+                let diff = sub_4(b, a);
+                out[..4].copy_from_slice(&diff);
+                (b_sign, b_len)
+            }
+        });
+    }
     if a_sign == b_sign {
-        let buf = add_4(a, b);
-        return Some(finish_bigint(a_sign, &buf, a_len.max(b_len) + 1));
+        *out = add_6(a_arr, b_arr);
+        return Some((a_sign, a_len.max(b_len) + 1));
     }
-    match cmp_4(&a, &b) {
-        Ordering::Equal => Some(BigInt::ZERO),
-        Ordering::Greater => Some(finish_bigint(a_sign, &sub_4(a, b), a_len)),
-        Ordering::Less => Some(finish_bigint(b_sign, &sub_4(b, a), b_len)),
-    }
+    Some(match cmp_6(a_arr, b_arr) {
+        Ordering::Equal => (Sign::Zero, 0),
+        Ordering::Greater => {
+            out[..6].copy_from_slice(&sub_6(a_arr, b_arr));
+            (a_sign, a_len)
+        }
+        Ordering::Less => {
+            out[..6].copy_from_slice(&sub_6(b_arr, a_arr));
+            (b_sign, b_len)
+        }
+    })
 }
 
 #[inline(always)]
@@ -212,145 +253,284 @@ fn sqr_4(a: [u64; 4]) -> [u64; 8] {
     [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
-fn mul_small_slices(a: &[u64], b: &[u64]) -> ([u64; 8], usize) {
-    let mut out = [0u64; 8];
-    for (i, &x) in a.iter().enumerate() {
-        if x == 0 {
-            continue;
-        }
-        let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
-        let mut carry = 0u64;
-        for (j, &y) in b.iter().enumerate() {
-            let (lo, hi) = mac(out[i + j], x_lo, x_hi, y, carry);
-            out[i + j] = lo;
-            carry = hi;
-        }
-        out[i + b.len()] = carry;
-    }
-    (out, a.len() + b.len())
-}
-
-fn mul_small_by_u64(sign: Sign, limbs: &[u64], scalar: u64) -> BigInt {
-    let mut buf = [0u64; 5];
+fn mul_small_by_u64_into(
+    limbs: &[u64; INLINE_LIMBS],
+    len: usize,
+    scalar: u64,
+    out: &mut [u64; 12],
+) -> usize {
     let (s_lo, s_hi) = (scalar & 0xffff_ffff, scalar >> 32);
     let mut carry = 0u64;
     if s_hi == 0 {
-        for (slot, &limb) in buf.iter_mut().zip(limbs) {
+        for i in 0..len {
+            let limb = limbs[i];
             let p0 = (limb & 0xffff_ffff) * s_lo;
             let p1 = (limb >> 32) * s_lo;
             let mid = (p0 >> 32) + (p1 & 0xffff_ffff);
             let prod_lo = (p0 & 0xffff_ffff) | (mid << 32);
             let prod_hi = (p1 >> 32) + (mid >> 32);
             let (lo, c) = prod_lo.overflowing_add(carry);
-            *slot = lo;
+            out[i] = lo;
             carry = prod_hi + u64::from(c);
         }
     } else {
-        for (slot, &limb) in buf.iter_mut().zip(limbs) {
-            let (prod_hi, prod_lo) = mul_wide_split(limb, s_lo, s_hi);
+        for i in 0..len {
+            let (prod_hi, prod_lo) = mul_wide_split(limbs[i], s_lo, s_hi);
             let (lo, c) = prod_lo.overflowing_add(carry);
-            *slot = lo;
+            out[i] = lo;
             carry = prod_hi + u64::from(c);
         }
     }
     if carry != 0 {
-        buf[limbs.len()] = carry;
+        out[len] = carry;
+        len + 1
+    } else {
+        len
     }
-    finish_bigint(sign, &buf, limbs.len() + usize::from(carry != 0))
+}
+
+fn mul_small_slices(a: &[u64], b: &[u64], out: &mut [u64; 12]) -> usize {
+    let b_len = b.len();
+    for (i, &x) in a.iter().enumerate() {
+        if x == 0 {
+            if i == 0 {
+                for slot in &mut out[..=b_len] {
+                    *slot = 0;
+                }
+            } else {
+                out[i + b_len] = 0;
+            }
+            continue;
+        }
+        let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
+        let mut carry = 0u64;
+        if i == 0 {
+            for (j, &y) in b.iter().enumerate() {
+                let (lo, hi) = mac(0, x_lo, x_hi, y, carry);
+                out[j] = lo;
+                carry = hi;
+            }
+            out[b_len] = carry;
+        } else {
+            for (j, &y) in b.iter().enumerate() {
+                let (lo, hi) = mac(out[i + j], x_lo, x_hi, y, carry);
+                out[i + j] = lo;
+                carry = hi;
+            }
+            out[i + b_len] = carry;
+        }
+    }
+    a.len() + b_len
+}
+
+fn sqr_small_slices(a: &[u64], out: &mut [u64; 12]) -> usize {
+    let len = a.len();
+    for slot in &mut out[..2 * len] {
+        *slot = 0;
+    }
+    for i in 0..len.saturating_sub(1) {
+        let x = a[i];
+        if x == 0 {
+            continue;
+        }
+        let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
+        let mut carry = 0u64;
+        for j in i + 1..len {
+            let (p_hi, p_lo) = mul_wide_split(a[j], x_lo, x_hi);
+            let (s1, c1) = p_lo.overflowing_add(out[i + j]);
+            let (s2, c2) = s1.overflowing_add(carry);
+            out[i + j] = s2;
+            carry = p_hi + u64::from(c1) + u64::from(c2);
+        }
+        out[i + len] = carry;
+    }
+    let mut dbl_carry = 0u64;
+    for slot in &mut out[1..2 * len] {
+        let v = *slot;
+        *slot = (v << 1) | dbl_carry;
+        dbl_carry = v >> 63;
+    }
+    let mut carry = 0u64;
+    for i in 0..len {
+        let (p_hi, p_lo) = mul_wide(a[i], a[i]);
+        let (s0, c0) = out[2 * i].overflowing_add(p_lo);
+        let (s0b, c1) = s0.overflowing_add(carry);
+        out[2 * i] = s0b;
+        let (s1, c2) = out[2 * i + 1].overflowing_add(p_hi);
+        let (s1b, c3) = s1.overflowing_add(u64::from(c0) + u64::from(c1));
+        out[2 * i + 1] = s1b;
+        carry = u64::from(c2) + u64::from(c3);
+    }
+    debug_assert_eq!(carry, 0);
+    2 * len
 }
 
 fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
-    match (&a.limbs, &b.limbs) {
-        (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
-            inline_u64(*alo, *ahi).cmp(&inline_u64(*blo, *bhi))
-        }
-        (Limbs::Inline(..), Limbs::Heap(_)) => Ordering::Less,
-        (Limbs::Heap(_), Limbs::Inline(..)) => Ordering::Greater,
-        (Limbs::Heap(a), Limbs::Heap(b)) => {
-            if a.len() != b.len() {
-                return a.len().cmp(&b.len());
-            }
-            let mut i = a.len();
-            while i > 0 {
-                i -= 1;
-                if a[i] != b[i] {
-                    return a[i].cmp(&b[i]);
-                }
-            }
-            Ordering::Equal
-        }
-    }
+    cmp_slices(a.as_limbs(), b.as_limbs())
 }
 
 impl BigInt {
     #[inline(always)]
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self.mag.limbs, Limbs::Inline { .. })
+    }
+
+    #[inline(always)]
     pub(crate) fn is_one(&self) -> bool {
-        self.sign == Sign::Plus && self.mag.limbs == Limbs::Inline(1, 0)
+        self.sign == Sign::Plus
+            && matches!(&self.mag.limbs, Limbs::Inline { limbs, len: 1 } if limbs[0] == 1)
     }
 
-    pub(crate) fn try_add_small(&self, rhs: &BigInt) -> Option<BigInt> {
-        combine_small(self.sign, &self.mag, rhs.sign, &rhs.mag)
+    #[inline(always)]
+    pub(crate) fn write_slice_into(slot: &mut Option<BigInt>, sign: Sign, limbs: &[u64]) -> usize {
+        let mut len = limbs.len();
+        while len > 0 && limbs[len - 1] == 0 {
+            len -= 1;
+        }
+        if len == 0 || sign == Sign::Zero {
+            *slot = Some(BigInt::ZERO);
+            return 0;
+        }
+        let trimmed = &limbs[..len];
+        if len <= INLINE_LIMBS {
+            *slot = Some(BigInt {
+                sign,
+                mag: BigUint {
+                    limbs: Limbs::from_trimmed_inline(trimmed),
+                },
+            });
+            return 0;
+        }
+        *slot = Some(BigInt {
+            sign,
+            mag: BigUint {
+                limbs: Limbs::Heap(Box::from(trimmed)),
+            },
+        });
+        len * core::mem::size_of::<u64>()
     }
 
-    pub(crate) fn try_sub_small(&self, rhs: &BigInt) -> Option<BigInt> {
-        combine_small(self.sign, &self.mag, negate_sign(rhs.sign), &rhs.mag)
+    #[inline(always)]
+    pub(crate) fn write_u64_into(slot: &mut Option<BigInt>, sign: Sign, value: u64) -> usize {
+        if value == 0 || sign == Sign::Zero {
+            *slot = Some(BigInt::ZERO);
+            return 0;
+        }
+        *slot = Some(BigInt {
+            sign,
+            mag: BigUint {
+                limbs: Limbs::from_trimmed_inline(&[value]),
+            },
+        });
+        0
     }
 
-    pub(crate) fn try_sub_i32_small(&self, step: i32) -> Option<BigInt> {
+    pub(crate) fn try_add_small_into(
+        &self,
+        rhs: &BigInt,
+        out: &mut [u64; 7],
+    ) -> Option<(Sign, usize)> {
+        combine_small_into(self.sign, &self.mag, rhs.sign, &rhs.mag, out)
+    }
+
+    pub(crate) fn try_sub_small_into(
+        &self,
+        rhs: &BigInt,
+        out: &mut [u64; 7],
+    ) -> Option<(Sign, usize)> {
+        combine_small_into(self.sign, &self.mag, negate_sign(rhs.sign), &rhs.mag, out)
+    }
+
+    pub(crate) fn try_sub_i32_small_into(
+        &self,
+        step: i32,
+        out: &mut [u64; 7],
+    ) -> Option<(Sign, usize)> {
         if step == 0 {
-            return Some(self.clone());
+            let (arr, len) = inline_parts(&self.mag)?;
+            out[..len].copy_from_slice(&arr[..len]);
+            return Some((self.sign, len));
         }
         let b_sign = if step > 0 { Sign::Minus } else { Sign::Plus };
         let b_mag = BigUint::from(u64::from(step.unsigned_abs()));
-        combine_small(self.sign, &self.mag, b_sign, &b_mag)
+        combine_small_into(self.sign, &self.mag, b_sign, &b_mag, out)
     }
 
-    pub(crate) fn try_mul_small(&self, rhs: &BigInt) -> Option<BigInt> {
+    pub(crate) fn mul_small_into(
+        &self,
+        rhs: &BigInt,
+        out: &mut [u64; 12],
+    ) -> Option<(Sign, usize)> {
         if self.is_zero() || rhs.is_zero() {
-            return Some(BigInt::ZERO);
+            return Some((Sign::Zero, 0));
         }
+        let (a_arr, a_len) = inline_parts(&self.mag)?;
+        let (b_arr, b_len) = inline_parts(&rhs.mag)?;
         let sign = if self.sign == rhs.sign {
             Sign::Plus
         } else {
             Sign::Minus
         };
-        match (&self.mag.limbs, &rhs.mag.limbs) {
-            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
-                let a = inline_u64(*alo, *ahi);
-                let b = inline_u64(*blo, *bhi);
-                let (hi, lo) = mul_wide(a, b);
-                let mag = if hi == 0 {
-                    BigUint::from(lo)
-                } else {
-                    BigUint {
-                        limbs: Limbs::Heap(Box::new([lo, hi])),
-                    }
-                };
-                Some(BigInt { sign, mag })
-            }
-            (Limbs::Heap(limbs), Limbs::Inline(lo, hi))
-            | (Limbs::Inline(lo, hi), Limbs::Heap(limbs)) => {
-                if limbs.len() > 4 {
-                    return None;
-                }
-                Some(mul_small_by_u64(sign, limbs, inline_u64(*lo, *hi)))
-            }
-            (Limbs::Heap(a), Limbs::Heap(b)) => {
-                if a.len() > 4 || b.len() > 4 {
-                    return None;
-                }
-                if core::ptr::eq(self, rhs) && a.len() == 4 {
-                    let buf = sqr_4([a[0], a[1], a[2], a[3]]);
-                    return Some(finish_bigint(sign, &buf, 8));
-                }
-                if a.len() == 4 && b.len() == 4 {
-                    let buf = mul_4x4([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]);
-                    return Some(finish_bigint(sign, &buf, 8));
-                }
-                let (buf, len) = mul_small_slices(a, b);
-                Some(finish_bigint(sign, &buf, len))
-            }
+        if a_len <= 1 && b_len <= 1 {
+            let (hi, lo) = mul_wide(a_arr[0], b_arr[0]);
+            out[0] = lo;
+            out[1] = hi;
+            return Some((sign, 1 + usize::from(hi != 0)));
         }
+        if b_len == 1 {
+            return Some((sign, mul_small_by_u64_into(a_arr, a_len, b_arr[0], out)));
+        }
+        if a_len == 1 {
+            return Some((sign, mul_small_by_u64_into(b_arr, b_len, a_arr[0], out)));
+        }
+        if a_len == 4 && b_len == 4 {
+            let a = [a_arr[0], a_arr[1], a_arr[2], a_arr[3]];
+            let b = [b_arr[0], b_arr[1], b_arr[2], b_arr[3]];
+            let buf = if core::ptr::eq(self, rhs) {
+                sqr_4(a)
+            } else {
+                mul_4x4(a, b)
+            };
+            out[..8].copy_from_slice(&buf);
+            return Some((sign, 8));
+        }
+        let len = if core::ptr::eq(self, rhs) {
+            sqr_small_slices(&a_arr[..a_len], out)
+        } else {
+            mul_small_slices(&a_arr[..a_len], &b_arr[..b_len], out)
+        };
+        Some((sign, len))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_add_small(&self, rhs: &BigInt) -> Option<BigInt> {
+        let mut buf = [0u64; 7];
+        let (sign, len) = self.try_add_small_into(rhs, &mut buf)?;
+        Some(BigInt::from_u64_slice(sign, &buf[..len]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_sub_small(&self, rhs: &BigInt) -> Option<BigInt> {
+        let mut buf = [0u64; 7];
+        let (sign, len) = self.try_sub_small_into(rhs, &mut buf)?;
+        Some(BigInt::from_u64_slice(sign, &buf[..len]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_sub_i32_small(&self, step: i32) -> Option<BigInt> {
+        if step == 0 {
+            return Some(self.clone());
+        }
+        let mut buf = [0u64; 7];
+        let (sign, len) = self.try_sub_i32_small_into(step, &mut buf)?;
+        Some(BigInt::from_u64_slice(sign, &buf[..len]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_mul_small(&self, rhs: &BigInt) -> Option<BigInt> {
+        let mut buf = [0u64; 12];
+        let (sign, len) = self.mul_small_into(rhs, &mut buf)?;
+        Some(BigInt::from_u64_slice(sign, &buf[..len]))
     }
 
     pub(crate) fn cmp_fast(&self, other: &BigInt) -> Ordering {
@@ -364,14 +544,7 @@ impl BigInt {
     }
 
     pub(crate) fn eq_fast(&self, other: &BigInt) -> bool {
-        if self.sign != other.sign {
-            return false;
-        }
-        match (&self.mag.limbs, &other.mag.limbs) {
-            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => alo == blo && ahi == bhi,
-            (Limbs::Heap(a), Limbs::Heap(b)) => a == b,
-            _ => false,
-        }
+        self.sign == other.sign && self.mag.as_limbs() == other.mag.as_limbs()
     }
 
     pub(crate) fn cmp_i32(&self, n: i32) -> Ordering {

@@ -2,12 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Fast VM paths for <=4-limb BigInt arithmetic and comparisons.
+//! Fast VM paths for <=6-limb BigInt arithmetic and comparisons.
 //! Skips coercion wrappers and checks operand tags once before the kernel.
 
 use core::cmp::Ordering;
 
-use crate::bigint::BigInt;
+use crate::bigint::{BigInt, Sign};
+use crate::builtins::bigint_div::{self, DivFastErr};
 use crate::builtins::bigint_ops;
 use crate::compiler::bytecode::CompareTest;
 use crate::error::{ErrorKind, JsError};
@@ -96,22 +97,25 @@ fn sub_i32_large(vm: &mut Vm, left: Value, step: i32, pc: u32) -> OpResult {
 
 #[inline]
 pub(super) fn add(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
-    let small = {
-        let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
-            return mix_error(vm, pc);
-        };
-        if a.is_zero() {
-            return OpResult::Value(right);
-        }
-        if b.is_zero() {
-            return OpResult::Value(left);
-        }
-        a.try_add_small(b)
+    let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
+        return mix_error(vm, pc);
     };
-    match small {
-        Some(big) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
-        None => add_large(vm, left, right, pc),
+    if a.is_zero() {
+        return OpResult::Value(right);
     }
+    if b.is_zero() {
+        return OpResult::Value(left);
+    }
+    if !a.is_inline() || !b.is_inline() {
+        return add_large(vm, left, right, pc);
+    }
+    let mut buf = [0u64; 7];
+    let Some((sign, len)) = a.try_add_small_into(b, &mut buf) else {
+        return add_large(vm, left, right, pc);
+    };
+    OpResult::Value(Value::from_bigint(
+        vm.heap.alloc_bigint_from_slice(sign, &buf[..len]),
+    ))
 }
 
 pub(super) fn add_checked(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
@@ -124,49 +128,58 @@ pub(super) fn add_checked(vm: &mut Vm, left: Value, right: Value, pc: u32) -> Op
 
 #[inline]
 pub(super) fn sub(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
-    let small = {
-        let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
-            return mix_error(vm, pc);
-        };
-        if b.is_zero() {
-            return OpResult::Value(left);
-        }
-        if left.to_bits() == right.to_bits() {
-            Some(BigInt::ZERO)
-        } else {
-            a.try_sub_small(b)
-        }
+    let equal = left.to_bits() == right.to_bits();
+    let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
+        return mix_error(vm, pc);
     };
-    match small {
-        Some(big) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
-        None => sub_large(vm, left, right, pc),
+    if b.is_zero() {
+        return OpResult::Value(left);
     }
+    if equal {
+        let id = vm.heap.alloc_bigint_u64(Sign::Zero, 0);
+        return OpResult::Value(Value::from_bigint(id));
+    }
+    if !a.is_inline() || !b.is_inline() {
+        return sub_large(vm, left, right, pc);
+    }
+    let mut buf = [0u64; 7];
+    let Some((sign, len)) = a.try_sub_small_into(b, &mut buf) else {
+        return sub_large(vm, left, right, pc);
+    };
+    OpResult::Value(Value::from_bigint(
+        vm.heap.alloc_bigint_from_slice(sign, &buf[..len]),
+    ))
 }
 
 #[inline]
 pub(super) fn mul(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
-    let small = {
-        let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
-            return mix_error(vm, pc);
-        };
-        if a.is_zero() {
-            return OpResult::Value(left);
-        }
-        if b.is_zero() {
-            return OpResult::Value(right);
-        }
-        if a.is_one() {
-            return OpResult::Value(right);
-        }
-        if b.is_one() {
-            return OpResult::Value(left);
-        }
-        a.try_mul_small(b)
+    let same = left.to_bits() == right.to_bits();
+    let Some((a, b)) = lookup_pair(&vm.heap, left, right) else {
+        return mix_error(vm, pc);
     };
-    match small {
-        Some(big) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(big))),
-        None => mul_large(vm, left, right, pc),
+    if a.is_zero() {
+        return OpResult::Value(left);
     }
+    if b.is_zero() {
+        return OpResult::Value(right);
+    }
+    if a.is_one() {
+        return OpResult::Value(right);
+    }
+    if b.is_one() {
+        return OpResult::Value(left);
+    }
+    if !a.is_inline() || !b.is_inline() {
+        return mul_large(vm, left, right, pc);
+    }
+    let mut buf = [0u64; 12];
+    let Some((sign, len)) = a.mul_small_into(b, &mut buf) else {
+        return mul_large(vm, left, right, pc);
+    };
+    let _ = same;
+    OpResult::Value(Value::from_bigint(
+        vm.heap.alloc_bigint_from_slice(sign, &buf[..len]),
+    ))
 }
 
 #[inline]
@@ -177,16 +190,73 @@ pub(super) fn sub_i32(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResu
     if step == 0 {
         return OpResult::Value(left);
     }
-    let small = {
-        let Some(big) = vm.heap.bigints.get_raw(left.bigint_raw_unchecked()) else {
-            return mix_error(vm, pc);
-        };
-        big.try_sub_i32_small(step)
+    let Some(big) = vm.heap.bigints.get_raw(left.bigint_raw_unchecked()) else {
+        return mix_error(vm, pc);
     };
-    match small {
-        Some(res) => OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(res))),
-        None => sub_i32_large(vm, left, step, pc),
+    if !big.is_inline() {
+        return sub_i32_large(vm, left, step, pc);
     }
+    let mut buf = [0u64; 7];
+    let Some((sign, len)) = big.try_sub_i32_small_into(step, &mut buf) else {
+        return sub_i32_large(vm, left, step, pc);
+    };
+    OpResult::Value(Value::from_bigint(
+        vm.heap.alloc_bigint_from_slice(sign, &buf[..len]),
+    ))
+}
+
+pub(super) fn neg(vm: &mut Vm, value: Value, pc: u32) -> OpResult {
+    let Some(big) = vm.heap.bigints.get_raw(value.bigint_raw_unchecked()) else {
+        return mix_error(vm, pc);
+    };
+    if big.is_zero() {
+        return OpResult::Value(value);
+    }
+    let sign = match big.sign() {
+        Sign::Plus => Sign::Minus,
+        Sign::Minus => Sign::Plus,
+        Sign::Zero => Sign::Zero,
+    };
+    if big.is_inline() {
+        let mut buf = [0u64; 7];
+        let len = big.magnitude().with_u64_limbs(|limbs| {
+            buf[..limbs.len()].copy_from_slice(limbs);
+            limbs.len()
+        });
+        return OpResult::Value(Value::from_bigint(
+            vm.heap.alloc_bigint_from_slice(sign, &buf[..len]),
+        ));
+    }
+    let negated = -big;
+    OpResult::Value(Value::from_bigint(vm.heap.alloc_bigint(negated)))
+}
+
+pub(super) fn div(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
+    match bigint_div::div_or_rem_into_heap(&mut vm.heap, &mut vm.bigint_scratch, left, right, true)
+    {
+        Ok(value) => OpResult::Value(value),
+        Err(DivFastErr::DivByZero) => div_zero_error(vm, pc),
+        Err(DivFastErr::Invalid) => mix_error(vm, pc),
+    }
+}
+
+pub(super) fn rem(vm: &mut Vm, left: Value, right: Value, pc: u32) -> OpResult {
+    match bigint_div::div_or_rem_into_heap(&mut vm.heap, &mut vm.bigint_scratch, left, right, false)
+    {
+        Ok(value) => OpResult::Value(value),
+        Err(DivFastErr::DivByZero) => div_zero_error(vm, pc),
+        Err(DivFastErr::Invalid) => mix_error(vm, pc),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn div_zero_error(vm: &mut Vm, pc: u32) -> OpResult {
+    exception::raise_error(
+        vm,
+        pc,
+        JsError::new(ErrorKind::RangeError, "BigInt division by zero"),
+    )
 }
 
 #[inline]

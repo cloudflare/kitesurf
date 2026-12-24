@@ -275,7 +275,7 @@ impl ArenaMeta {
 
     #[inline(always)]
     fn live_len(&self, slots_len: usize) -> usize {
-        slots_len - 1 - self.unused
+        slots_len.saturating_sub(1 + self.unused)
     }
 }
 
@@ -385,13 +385,24 @@ impl<T: BufferBytes> Arena<T> {
     /// Kept out of line so the common append path only checks `len == capacity`.
     #[cold]
     #[inline(never)]
-    fn push_slot_cold(&mut self, value: T) -> u32 {
+    fn grow_slots_cold(&mut self) {
+        if self.slots.is_empty() {
+            self.slots.push(None);
+        }
         let len = self.slots.len();
         if len.saturating_mul(Self::SLOT_BYTES) >= QUARTER_GROW_BYTES {
             self.slots.reserve_exact((len / 4).max(1));
         } else {
             self.slots.reserve(1);
         }
+    }
+
+    /// Grows `slots` by a quarter once large so multi-megabyte arenas do not double into holes.
+    /// Kept out of line so the common append path only checks `len == capacity`.
+    #[cold]
+    #[inline(never)]
+    fn push_slot_cold(&mut self, value: T) -> u32 {
+        self.grow_slots_cold();
         self.slots.push(Some(value));
         (self.slots.len() - 1) as u32
     }
@@ -442,12 +453,37 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
     pub(crate) fn buffer_bytes_with_pending(&self, free_pending: usize) -> usize {
-        let live = (self.slots.len() - 1).saturating_sub(self.meta.unused + free_pending);
+        let live = self
+            .slots
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(self.meta.unused + free_pending);
         self.meta.bytes.saturating_sub(live * Self::SLOT_BYTES)
     }
     /// Allocates a slot and returns its nonzero one-based index.
     pub fn alloc_id(&mut self, value: T) -> core::num::NonZeroU32 {
         let raw = self.alloc_raw(value);
+        core::num::NonZeroU32::new(raw).expect("arena slots are one-based")
+    }
+
+    /// Allocates a slot and initializes it in place, returning its nonzero one-based index.
+    #[inline(always)]
+    pub fn alloc_slot_with(
+        &mut self,
+        init: impl FnOnce(&mut Option<T>) -> usize,
+    ) -> core::num::NonZeroU32 {
+        let raw = if let Some(last) = self.meta.unused.checked_sub(1) {
+            self.meta.unused = last;
+            self.meta.free[last]
+        } else {
+            if self.slots.len() == self.slots.capacity() {
+                self.grow_slots_cold();
+            }
+            self.slots.push(None);
+            (self.slots.len() - 1) as u32
+        };
+        let bytes = init(&mut self.slots[raw as usize]);
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
         core::num::NonZeroU32::new(raw).expect("arena slots are one-based")
     }
 
@@ -606,6 +642,9 @@ impl<T: BufferBytes> Arena<T> {
     /// Prepares for a collection and passes on what was written since the last one. A slot can
     /// have a new owner by now, but then it only refers to what was alive after that write.
     pub(crate) fn begin_collection(&mut self, full: bool, mut revisit: impl FnMut(u32, &T)) {
+        if self.slots.is_empty() {
+            return;
+        }
         let Some(written) = self.meta.prepare_collection(self.slots.len(), full) else {
             return;
         };
@@ -671,6 +710,9 @@ impl<T: BufferBytes> Arena<T> {
     /// Frees the slots that the collection did not reach, hands their values to `freed` and
     /// returns how many there were.
     pub(crate) fn sweep(&mut self, full: bool, mut freed: impl FnMut(T)) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
         let Self { slots, meta } = self;
         let len = slots.len();
         let before = meta.live_len(len);
@@ -688,6 +730,39 @@ impl<T: BufferBytes> Arena<T> {
                 if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
                     *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
                     freed(value);
+                }
+                free.push(raw);
+            };
+            ArenaMeta::sweep_candidates(clean, swept_len, scratch.as_slice(), len, full, release);
+        }
+        meta.finish_sweep(len);
+        before - meta.live_len(len)
+    }
+
+    /// Frees the slots that the collection did not reach and drops their values in place.
+    pub(crate) fn sweep_drop(&mut self, full: bool) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let Self { slots, meta } = self;
+        let len = slots.len();
+        let before = meta.live_len(len);
+        meta.prepare_sweep(full);
+        let swept_len = meta.swept_len;
+        {
+            let ArenaMeta {
+                free,
+                clean,
+                bytes,
+                scratch,
+                ..
+            } = meta;
+            let release = |raw: u32| {
+                if let Some(slot) = slots.get_mut(raw as usize)
+                    && let Some(value) = slot.as_ref()
+                {
+                    *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
+                    *slot = None;
                 }
                 free.push(raw);
             };

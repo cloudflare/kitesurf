@@ -16,7 +16,7 @@ fn check_canonical(v: &BigInt) {
         assert!(v.magnitude().heap_limbs().is_none());
     }
     if let Some(limbs) = v.magnitude().heap_limbs() {
-        assert!(limbs.len() >= 2);
+        assert!(limbs.len() > INLINE_LIMBS);
         assert_ne!(*limbs.last().unwrap(), 0);
     }
     if v.magnitude().to_u64().is_some() {
@@ -98,24 +98,24 @@ fn small_sub_i32_and_cmp_i32_cover_boundaries() {
 }
 
 #[test]
-fn five_limb_operands_fall_back_for_arith_and_compare_exact() {
-    let big5 = from_limbs(Sign::Plus, &[1, 0, 0, 0, 1]);
-    let big5_neg = from_limbs(Sign::Minus, &[1, 0, 0, 0, 1]);
-    let big5_hi = from_limbs(Sign::Plus, &[1, 0, 0, 0, 2]);
+fn seven_limb_operands_fall_back_for_arith_and_compare_exact() {
+    let big7 = from_limbs(Sign::Plus, &[1, 0, 0, 0, 0, 0, 1]);
+    let big7_neg = from_limbs(Sign::Minus, &[1, 0, 0, 0, 0, 0, 1]);
+    let big7_hi = from_limbs(Sign::Plus, &[1, 0, 0, 0, 0, 0, 2]);
     let one = BigInt::ONE;
-    assert!(big5.try_add_small(&one).is_none());
-    assert!(one.try_add_small(&big5).is_none());
-    assert!(big5.try_sub_small(&one).is_none());
-    assert!(big5.try_mul_small(&BigInt::from(2)).is_none());
-    assert!(big5.try_mul_small(&big5).is_none());
-    assert!(big5.try_sub_i32_small(1).is_none());
-    assert_eq!(big5.try_sub_i32_small(0), Some(big5.clone()));
-    assert_eq!(big5.cmp_fast(&big5_hi), Ordering::Less);
-    assert_eq!(big5_hi.cmp_fast(&big5), Ordering::Greater);
-    assert_eq!(big5.cmp_fast(&big5), Ordering::Equal);
-    assert_eq!(big5_neg.cmp_fast(&big5), Ordering::Less);
-    assert!(big5.eq_fast(&big5));
-    assert!(!big5.eq_fast(&big5_hi));
-    assert_eq!(big5.cmp_i32(i32::MAX), Ordering::Greater);
-    assert_eq!(big5_neg.cmp_i32(i32::MIN), Ordering::Less);
+    assert!(big7.try_add_small(&one).is_none());
+    assert!(one.try_add_small(&big7).is_none());
+    assert!(big7.try_sub_small(&one).is_none());
+    assert!(big7.try_mul_small(&BigInt::from(2)).is_none());
+    assert!(big7.try_mul_small(&big7).is_none());
+    assert!(big7.try_sub_i32_small(1).is_none());
+    assert_eq!(big7.try_sub_i32_small(0), Some(big7.clone()));
+    assert_eq!(big7.cmp_fast(&big7_hi), Ordering::Less);
+    assert_eq!(big7_hi.cmp_fast(&big7), Ordering::Greater);
+    assert_eq!(big7.cmp_fast(&big7), Ordering::Equal);
+    assert_eq!(big7_neg.cmp_fast(&big7), Ordering::Less);
+    assert!(big7.eq_fast(&big7));
+    assert!(!big7.eq_fast(&big7_hi));
+    assert_eq!(big7.cmp_i32(i32::MAX), Ordering::Greater);
+    assert_eq!(big7_neg.cmp_i32(i32::MIN), Ordering::Less);
 }

@@ -9,55 +9,31 @@ use super::{BigIntOverflow, try_vec_with_capacity, try_vec_zeroed};
 
 const KARATSUBA_THRESHOLD: usize = 24;
 
-enum U32DigitsSource<'a> {
-    Inline([u32; 2]),
-    Heap(&'a [u64]),
-}
-
 pub struct U32Digits<'a> {
-    source: U32DigitsSource<'a>,
+    limbs: &'a [u64],
     front: usize,
     back: usize,
 }
 
 impl<'a> U32Digits<'a> {
-    pub(super) fn from_inline(lo: u32, hi: u32) -> Self {
-        U32Digits {
-            source: U32DigitsSource::Inline([lo, hi]),
-            front: 0,
-            back: if hi != 0 { 2 } else { usize::from(lo != 0) },
-        }
-    }
-
-    pub(super) fn from_heap(limbs: &'a [u64]) -> Self {
+    pub(super) fn from_limbs(limbs: &'a [u64]) -> Self {
         let back = match limbs.last() {
             None => 0,
             Some(&top) => limbs.len() * 2 - usize::from(top <= u64::from(u32::MAX)),
         };
         U32Digits {
-            source: U32DigitsSource::Heap(limbs),
+            limbs,
             front: 0,
             back,
         }
     }
 
     fn digit_at(&self, index: usize) -> u32 {
-        match &self.source {
-            U32DigitsSource::Inline([lo, hi]) => {
-                if index.is_multiple_of(2) {
-                    *lo
-                } else {
-                    *hi
-                }
-            }
-            U32DigitsSource::Heap(limbs) => {
-                let limb = limbs[index / 2];
-                if index.is_multiple_of(2) {
-                    limb as u32
-                } else {
-                    (limb >> 32) as u32
-                }
-            }
+        let limb = self.limbs[index / 2];
+        if index.is_multiple_of(2) {
+            limb as u32
+        } else {
+            (limb >> 32) as u32
         }
     }
 }
@@ -307,6 +283,97 @@ pub(super) fn sqr_schoolbook(a: &[u64]) -> Result<Vec<u64>, BigIntOverflow> {
     }
     debug_assert_eq!(carry, 0);
     Ok(out)
+}
+
+pub(super) fn mul_schoolbook_into(outer: &[u64], inner: &[u64], out: &mut [u64]) -> usize {
+    if outer.is_empty() || inner.is_empty() {
+        return 0;
+    }
+    let x = outer[0];
+    if x == 0 {
+        for slot in &mut out[..=inner.len()] {
+            *slot = 0;
+        }
+    } else {
+        let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
+        let mut carry = 0u64;
+        for (slot, &y) in out[..inner.len()].iter_mut().zip(inner) {
+            let (prod_hi, prod_lo) = mul_wide_split(y, x_lo, x_hi);
+            let (res_lo, c) = prod_lo.overflowing_add(carry);
+            *slot = res_lo;
+            carry = prod_hi + u64::from(c);
+        }
+        out[inner.len()] = carry;
+    }
+    for (i, &x) in outer.iter().enumerate().skip(1) {
+        if x == 0 {
+            out[i + inner.len()] = 0;
+            continue;
+        }
+        let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
+        let (head, rest) = out.split_at_mut(i + inner.len());
+        let mut carry = 0u64;
+        for (slot, &y) in head[i..].iter_mut().zip(inner) {
+            let (prod_hi, prod_lo) = mul_wide_split(y, x_lo, x_hi);
+            let (s1, c1) = prod_lo.overflowing_add(*slot);
+            let (s2, c2) = s1.overflowing_add(carry);
+            *slot = s2;
+            carry = prod_hi + u64::from(c1) + u64::from(c2);
+        }
+        if let Some(slot) = rest.first_mut() {
+            *slot = carry;
+        }
+    }
+    outer.len() + inner.len()
+}
+
+pub(super) fn sqr_schoolbook_into(a: &[u64], out: &mut [u64]) -> usize {
+    if a.is_empty() {
+        return 0;
+    }
+    let n = a.len();
+    let out = &mut out[..2 * n];
+    for slot in out.iter_mut() {
+        *slot = 0;
+    }
+    for i in 0..n - 1 {
+        let x = a[i];
+        if x == 0 {
+            continue;
+        }
+        let (x_lo, x_hi) = (x & 0xffff_ffff, x >> 32);
+        let (head, rest) = out.split_at_mut(i + n);
+        let mut carry = 0u64;
+        for (slot, &y) in head[2 * i + 1..].iter_mut().zip(&a[i + 1..]) {
+            let (prod_hi, prod_lo) = mul_wide_split(y, x_lo, x_hi);
+            let (s1, c1) = prod_lo.overflowing_add(*slot);
+            let (s2, c2) = s1.overflowing_add(carry);
+            *slot = s2;
+            carry = prod_hi + u64::from(c1) + u64::from(c2);
+        }
+        if let Some(slot) = rest.first_mut() {
+            *slot = carry;
+        }
+    }
+    let mut dbl_carry = 0u64;
+    for slot in &mut out[1..] {
+        let v = *slot;
+        *slot = (v << 1) | dbl_carry;
+        dbl_carry = v >> 63;
+    }
+    let mut carry = 0u64;
+    for (pair, &x) in out.chunks_exact_mut(2).zip(a) {
+        let (p_hi, p_lo) = mul_wide(x, x);
+        let (s0, c0) = pair[0].overflowing_add(p_lo);
+        let (s0b, c1) = s0.overflowing_add(carry);
+        pair[0] = s0b;
+        let (s1, c2) = pair[1].overflowing_add(p_hi);
+        let (s1b, c3) = s1.overflowing_add(u64::from(c0) + u64::from(c1));
+        pair[1] = s1b;
+        carry = u64::from(c2) + u64::from(c3);
+    }
+    debug_assert_eq!(carry, 0);
+    2 * n
 }
 
 fn add_into(out: &mut [u64], src: &[u64], offset: usize) {

@@ -8,7 +8,7 @@
 use arrayvec::ArrayVec;
 use crate::bigint::{BigInt, mul_wide};
 
-const MAX_MODULUS_LIMBS: usize = 10;
+pub(crate) const MAX_MODULUS_LIMBS: usize = 10;
 
 #[derive(Clone, Copy)]
 struct PseudoMersenne {
@@ -169,7 +169,7 @@ pub(crate) fn reduce_slices(
 /// $1 \le c < 2^{64}$) and `|x| < 2^(2b)`; exits on a single top-limb bit check otherwise.
 #[inline(never)]
 pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
-    let y_buf = y.magnitude().heap_limbs()?;
+    let y_buf = y.magnitude().as_limbs();
     let n = y_buf.len();
     if !(2..=MAX_MODULUS_LIMBS).contains(&n) {
         return None;
@@ -178,16 +178,15 @@ pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
     if top & top.wrapping_add(1) != 0 {
         return None;
     }
-    x.magnitude().with_u64_limbs(|x_buf| {
-        if x_buf.len() > 2 * n {
-            return None;
-        }
-        let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
-        if !reduce_slices(x_buf, y_buf, &mut out) {
-            return None;
-        }
-        Some(BigInt::from_u64_slice(x.sign(), &out))
-    })
+    let x_buf = x.magnitude().as_limbs();
+    if x_buf.len() > 2 * n {
+        return None;
+    }
+    let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
+    if !reduce_slices(x_buf, y_buf, &mut out) {
+        return None;
+    }
+    Some(BigInt::from_u64_slice(x.sign(), &out))
 }
 
 #[cfg(test)]

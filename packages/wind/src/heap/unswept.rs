@@ -117,7 +117,7 @@ impl Heap {
         // Distinct closures keep young-GC `Arena::sweep` monomorphizations single-caller.
         // Small side arenas sweep eagerly so lazy steps only track slab pages and strings.
         self.symbols.sweep(true, |_| {});
-        self.bigints.sweep(true, |_| {});
+        self.bigints.sweep_drop(true);
         self.upvalues.sweep(true, |_| {});
         let spare = &mut self.spare_lists;
         self.closures.sweep(true, |c| spare.keep(c.upvalues));

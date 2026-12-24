@@ -548,8 +548,42 @@ impl super::arena::BufferBytes for ArrayBufferData {
 impl super::arena::BufferBytes for TypedArrayData {}
 
 impl super::arena::BufferBytes for crate::bigint::BigInt {
+    const HOLDS_VALUES: bool = false;
+
     fn buffer_bytes(&self) -> usize {
         self.magnitude().limb_bytes()
+    }
+}
+
+impl super::Heap {
+    #[inline]
+    pub(crate) fn alloc_bigint_from_slice(
+        &mut self,
+        sign: crate::bigint::Sign,
+        limbs: &[u64],
+    ) -> crate::value::BigIntId {
+        let raw = self
+            .bigints
+            .alloc_slot_with(|slot| crate::bigint::BigInt::write_slice_into(slot, sign, limbs));
+        if self.bigints.has_grown() {
+            self.ask_for_look();
+        }
+        crate::value::BigIntId::new(raw)
+    }
+
+    #[inline]
+    pub(crate) fn alloc_bigint_u64(
+        &mut self,
+        sign: crate::bigint::Sign,
+        value: u64,
+    ) -> crate::value::BigIntId {
+        let raw = self
+            .bigints
+            .alloc_slot_with(|slot| crate::bigint::BigInt::write_u64_into(slot, sign, value));
+        if self.bigints.has_grown() {
+            self.ask_for_look();
+        }
+        crate::value::BigIntId::new(raw)
     }
 }
 

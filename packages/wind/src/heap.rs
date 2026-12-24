@@ -240,7 +240,7 @@ impl Heap {
             key_strings: FxHashMap::default(),
             shapes: ShapeTable::new(),
             symbols: Arena::new(),
-            bigints: Arena::new(),
+            bigints: Arena::empty_placeholder(),
             elements: ElementsArena::new(),
             buffers: outside::Buffers::default(),
             dicts: Arena::new(),
