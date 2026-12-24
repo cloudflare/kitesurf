@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
-use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
 use super::property::{typed_view, write_own_slot};
@@ -511,7 +511,9 @@ fn view_array_length(view: RawView, vm: &Vm, cache: &InlineCache, id: ObjectId) 
 }
 
 /// Reads a property of a dictionary object. `EMPTY` leaves the read to the general path.
+#[cold]
 #[inline(never)]
+#[optimize(size)]
 fn view_dictionary(vm: &mut Vm, view: RawView, cache: &InlineCache, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: same as header_word: the cell never shrinks.
@@ -547,15 +549,12 @@ fn view_dictionary(vm: &mut Vm, view: RawView, cache: &InlineCache, id: ObjectId
 /// Every typed array has its length in its view when its lookup reaches the original getter.
 /// Callers have checked its shape, which would show a property of that name.
 #[inline(never)]
-fn typed_length(vm: &Vm, id: ObjectId) -> Option<Value> {
+fn typed_length(vm: &Vm, id: ObjectId, proto: Option<ObjectId>, flags: u16) -> Option<Value> {
     let view = typed_view(vm, id)?;
-    let header = vm.heap.header(id);
-    if view.kind == crate::realm::TYPED_DATA_VIEW
-        || !proto_cache::typed_length_valid(vm, header.proto)
-    {
+    if view.kind == crate::realm::TYPED_DATA_VIEW || !proto_cache::typed_length_valid(vm, proto) {
         return None;
     }
-    let oob = header.flags & crate::builtins::typed_array::view::VIEW_OOB != 0;
+    let oob = flags & crate::builtins::typed_array::view::VIEW_OOB != 0;
     let detached = view.buffer.is_some_and(|buffer| {
         vm.heap.kind_of(buffer) == ObjectKind::ArrayBuffer
             && vm
@@ -630,6 +629,15 @@ fn fast_native_getter(vm: &Vm, id: ObjectId, proto: Option<ObjectId>, atom: Atom
     super::call::run_fast_getter(vm, callee, id)
 }
 
+/// Reads the length of a closure or typed array from the header the caller already loaded.
+#[inline(always)]
+fn typed_length_value(vm: &Vm, id: ObjectId, header: ObjHeader) -> Value {
+    if let Some(length) = super::upvalue::unasked_length(vm, header) {
+        return length;
+    }
+    typed_length(vm, id, header.proto, header.flags).unwrap_or(Value::EMPTY)
+}
+
 #[inline(always)]
 fn read_typed_length_inline(
     vm: &Vm,
@@ -642,10 +650,7 @@ fn read_typed_length_inline(
         return fast_native_getter(vm, id, proto, atom);
     }
     let header = vm.heap.header(id);
-    if let Some(length) = super::upvalue::unasked_length(vm, header) {
-        return length;
-    }
-    typed_length(vm, id).unwrap_or(Value::EMPTY)
+    typed_length_value(vm, id, header)
 }
 
 #[inline(never)]
@@ -661,22 +666,42 @@ fn pic_typed_length(vm: &Vm, entry: &PicEntry, cache: &InlineCache, id: ObjectId
 /// Reads what the cell of the object says little about. One call for all of these keeps the
 /// main loop small. It gets the parts of the cache, which as a whole would go through memory.
 #[inline(never)]
-fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectId) -> Value {
+fn view_elsewhere(
+    vm: &mut Vm,
+    view: RawView,
+    aux: u32,
+    shape: ShapeId,
+    atom: Atom,
+    id: ObjectId,
+) -> Value {
     let kind = aux & 0xFF;
-    let word0 = vm.heap.get_word(id.raw(), 0);
-    let current = ShapeId(word0 as u32);
     if kind == IcKind::TypedLength as u32 {
-        if current != shape {
+        if aux >> 8 != 0 {
+            let word0 = header_word(view, id, 0);
+            if ShapeId(word0 as u32) != shape {
+                return Value::EMPTY;
+            }
+            let proto = ObjectId::from_raw((word0 >> 32) as u32);
+            return fast_native_getter(vm, id, proto, atom);
+        }
+        let header = vm.heap.header(id);
+        if header.shape != shape {
             return Value::EMPTY;
         }
-        let proto = ObjectId::from_raw((word0 >> 32) as u32);
-        return read_typed_length_inline(vm, aux, atom, id, proto);
+        return typed_length_value(vm, id, header);
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
-        proto_cache::find_by_name(vm, id, atom)
-    } else {
-        Value::EMPTY
+        return view_megamorphic(vm, id, atom);
     }
+    Value::EMPTY
+}
+
+/// Named reads at a site that has met too many shapes to remember them.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn view_megamorphic(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
+    proto_cache::find_by_name(vm, id, atom)
 }
 
 /// While the first prototype keeps the shape the site saw, the slot holds the current value,
@@ -698,7 +723,7 @@ fn view_proto_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId)
 #[inline(always)]
 fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
     let table_index = cache.slot_or_pic;
-    let (shape_word, word3) = (header_word(view, id, 0), header_word(view, id, 3));
+    let shape_word = header_word(view, id, 0);
     // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
     let table = unsafe { &*view.pics.add(table_index as usize) };
     let shape = shape_word as u32;
@@ -714,6 +739,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -
         match entry.aux & 0xFF {
             kind if is_own(kind) => {
                 let slot = entry.slot_or_target & 0x7FFF;
+                let word3 = header_word(view, id, 3);
                 let value = own_value(vm, view, id, word3, slot);
                 if value.is_some() {
                     return value;
@@ -731,6 +757,7 @@ fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -
                 return answer(view_dictionary(vm, view, cache, id));
             }
             kind if kind == IcKind::ArrayLength as u32 => {
+                let word3 = header_word(view, id, 3);
                 if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
                     continue;
                 }
@@ -775,7 +802,7 @@ pub(crate) fn fast_get_other(
         return match kind {
             k if k == IcKind::Dictionary as u32 => answer(view_dictionary(vm, view, cache, id)),
             k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
-                answer(view_elsewhere(vm, cache.aux, shape, atom, id))
+                answer(view_elsewhere(vm, view, cache.aux, shape, atom, id))
             }
             _ => None,
         };

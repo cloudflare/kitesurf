@@ -12,7 +12,7 @@ use super::{
 
 /// Read-only visitor over arena-allocated AST nodes. Override only the hooks needed and call the
 /// corresponding `walk_*` helper to descend into children.
-pub trait AstVisitor: Sized {
+pub trait AstVisitor {
     /// Called around each list of statements, declarators, properties or template parts, so a
     /// visitor that limits its depth can count the list as a level.
     fn enter_list(&mut self) {}
@@ -20,43 +20,52 @@ pub trait AstVisitor: Sized {
     fn leave_list(&mut self) {}
 
     fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
-        walk_stmt(self, arena, id);
+        let mut v = self;
+        walk_stmt(&mut v, arena, id);
     }
 
     fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
-        walk_expr(self, arena, id);
+        let mut v = self;
+        walk_expr(&mut v, arena, id);
     }
 
     fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
-        walk_pat(self, arena, id);
+        let mut v = self;
+        walk_pat(&mut v, arena, id);
     }
 
     fn visit_function(&mut self, arena: &AstArena, id: FnId) {
-        walk_function(self, arena, id);
+        let mut v = self;
+        walk_function(&mut v, arena, id);
     }
 
     fn visit_class(&mut self, arena: &AstArena, id: ClassId) {
-        walk_class(self, arena, id);
+        let mut v = self;
+        walk_class(&mut v, arena, id);
     }
 
     fn visit_prop_key(&mut self, arena: &AstArena, key: &PropKey) {
-        walk_prop_key(self, arena, key);
+        let mut v = self;
+        walk_prop_key(&mut v, arena, key);
     }
 
     fn visit_for_init(&mut self, arena: &AstArena, init: &ForInit) {
-        walk_for_init(self, arena, init);
+        let mut v = self;
+        walk_for_init(&mut v, arena, init);
     }
 
     fn visit_for_head(&mut self, arena: &AstArena, head: &ForHead) {
-        walk_for_head(self, arena, head);
+        let mut v = self;
+        walk_for_head(&mut v, arena, head);
     }
 
     fn visit_declarator(&mut self, arena: &AstArena, decl: &VarDeclarator) {
-        walk_declarator(self, arena, decl);
+        let mut v = self;
+        walk_declarator(&mut v, arena, decl);
     }
 }
 
-pub fn walk_stmts<V: AstVisitor>(v: &mut V, arena: &AstArena, range: Range) {
+pub fn walk_stmts(v: &mut dyn AstVisitor, arena: &AstArena, range: Range) {
     v.enter_list();
     for &stmt in arena.stmt_items(range) {
         v.visit_stmt(arena, stmt);
@@ -64,13 +73,13 @@ pub fn walk_stmts<V: AstVisitor>(v: &mut V, arena: &AstArena, range: Range) {
     v.leave_list();
 }
 
-pub fn walk_exprs<V: AstVisitor>(v: &mut V, arena: &AstArena, range: Range) {
+pub fn walk_exprs(v: &mut dyn AstVisitor, arena: &AstArena, range: Range) {
     for &expr in arena.expr_items(range) {
         v.visit_expr(arena, expr);
     }
 }
 
-pub fn walk_declarators<V: AstVisitor>(v: &mut V, arena: &AstArena, range: Range) {
+pub fn walk_declarators(v: &mut dyn AstVisitor, arena: &AstArena, range: Range) {
     v.enter_list();
     for decl in arena.declarators(range) {
         v.visit_declarator(arena, decl);
@@ -78,20 +87,20 @@ pub fn walk_declarators<V: AstVisitor>(v: &mut V, arena: &AstArena, range: Range
     v.leave_list();
 }
 
-pub fn walk_declarator<V: AstVisitor>(v: &mut V, arena: &AstArena, decl: &VarDeclarator) {
+pub fn walk_declarator(v: &mut dyn AstVisitor, arena: &AstArena, decl: &VarDeclarator) {
     v.visit_pat(arena, decl.pat);
     if !decl.init.is_none() {
         v.visit_expr(arena, decl.init);
     }
 }
 
-pub fn walk_prop_key<V: AstVisitor>(v: &mut V, arena: &AstArena, key: &PropKey) {
+pub fn walk_prop_key(v: &mut dyn AstVisitor, arena: &AstArena, key: &PropKey) {
     if let PropKey::Computed(expr) = key {
         v.visit_expr(arena, *expr);
     }
 }
 
-pub fn walk_for_init<V: AstVisitor>(v: &mut V, arena: &AstArena, init: &ForInit) {
+pub fn walk_for_init(v: &mut dyn AstVisitor, arena: &AstArena, init: &ForInit) {
     match init {
         ForInit::None => {}
         ForInit::Expr(expr) => v.visit_expr(arena, *expr),
@@ -99,14 +108,14 @@ pub fn walk_for_init<V: AstVisitor>(v: &mut V, arena: &AstArena, init: &ForInit)
     }
 }
 
-pub fn walk_for_head<V: AstVisitor>(v: &mut V, arena: &AstArena, head: &ForHead) {
+pub fn walk_for_head(v: &mut dyn AstVisitor, arena: &AstArena, head: &ForHead) {
     match head {
         ForHead::Expr(expr) => v.visit_expr(arena, *expr),
         ForHead::Var(_, decls) => walk_declarators(v, arena, *decls),
     }
 }
 
-pub fn walk_stmt<V: AstVisitor>(v: &mut V, arena: &AstArena, id: StmtId) {
+pub fn walk_stmt(v: &mut dyn AstVisitor, arena: &AstArena, id: StmtId) {
     if id.is_none() {
         return;
     }
@@ -199,7 +208,7 @@ pub fn walk_stmt<V: AstVisitor>(v: &mut V, arena: &AstArena, id: StmtId) {
     }
 }
 
-pub fn walk_expr<V: AstVisitor>(v: &mut V, arena: &AstArena, id: ExprId) {
+pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
     if id.is_none() {
         return;
     }
@@ -283,7 +292,7 @@ pub fn walk_expr<V: AstVisitor>(v: &mut V, arena: &AstArena, id: ExprId) {
     }
 }
 
-pub fn walk_template<V: AstVisitor>(v: &mut V, arena: &AstArena, parts: Range) {
+pub fn walk_template(v: &mut dyn AstVisitor, arena: &AstArena, parts: Range) {
     v.enter_list();
     for part in arena.template_parts(parts) {
         if let TemplatePart::Expr(expr) = part {
@@ -293,7 +302,7 @@ pub fn walk_template<V: AstVisitor>(v: &mut V, arena: &AstArena, parts: Range) {
     v.leave_list();
 }
 
-pub fn walk_prop<V: AstVisitor>(v: &mut V, arena: &AstArena, prop: &PropAst) {
+pub fn walk_prop(v: &mut dyn AstVisitor, arena: &AstArena, prop: &PropAst) {
     match prop {
         PropAst::Init { key, value, .. } => {
             v.visit_prop_key(arena, key);
@@ -308,7 +317,7 @@ pub fn walk_prop<V: AstVisitor>(v: &mut V, arena: &AstArena, prop: &PropAst) {
     }
 }
 
-pub fn walk_pat<V: AstVisitor>(v: &mut V, arena: &AstArena, id: PatId) {
+pub fn walk_pat(v: &mut dyn AstVisitor, arena: &AstArena, id: PatId) {
     if id.is_none() {
         return;
     }
@@ -345,7 +354,7 @@ pub fn walk_pat<V: AstVisitor>(v: &mut V, arena: &AstArena, id: PatId) {
     }
 }
 
-pub fn walk_function<V: AstVisitor>(v: &mut V, arena: &AstArena, id: FnId) {
+pub fn walk_function(v: &mut dyn AstVisitor, arena: &AstArena, id: FnId) {
     let Some(func) = arena.functions.get(id.0 as usize) else {
         return;
     };
@@ -359,7 +368,7 @@ pub fn walk_function<V: AstVisitor>(v: &mut V, arena: &AstArena, id: FnId) {
     }
 }
 
-pub fn walk_class<V: AstVisitor>(v: &mut V, arena: &AstArena, id: ClassId) {
+pub fn walk_class(v: &mut dyn AstVisitor, arena: &AstArena, id: ClassId) {
     let Some(class) = arena.classes.get(id.0 as usize) else {
         return;
     };
@@ -371,7 +380,7 @@ pub fn walk_class<V: AstVisitor>(v: &mut V, arena: &AstArena, id: ClassId) {
     }
 }
 
-pub fn walk_class_element<V: AstVisitor>(v: &mut V, arena: &AstArena, elem: &ClassElementAst) {
+pub fn walk_class_element(v: &mut dyn AstVisitor, arena: &AstArena, elem: &ClassElementAst) {
     match elem {
         ClassElementAst::Method { key, func, .. } => {
             v.visit_prop_key(arena, key);
@@ -384,5 +393,53 @@ pub fn walk_class_element<V: AstVisitor>(v: &mut V, arena: &AstArena, elem: &Cla
             }
         }
         ClassElementAst::StaticBlock { body, .. } => walk_stmts(v, arena, *body),
+    }
+}
+
+// A trait object is the concrete visitor walkers dispatch through; the reference wrapper lets
+// default methods coerce `&mut Self` without a `Sized` bound.
+impl<T: AstVisitor + ?Sized> AstVisitor for &mut T {
+    fn enter_list(&mut self) {
+        (**self).enter_list();
+    }
+
+    fn leave_list(&mut self) {
+        (**self).leave_list();
+    }
+
+    fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
+        (**self).visit_stmt(arena, id);
+    }
+
+    fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
+        (**self).visit_expr(arena, id);
+    }
+
+    fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
+        (**self).visit_pat(arena, id);
+    }
+
+    fn visit_function(&mut self, arena: &AstArena, id: FnId) {
+        (**self).visit_function(arena, id);
+    }
+
+    fn visit_class(&mut self, arena: &AstArena, id: ClassId) {
+        (**self).visit_class(arena, id);
+    }
+
+    fn visit_prop_key(&mut self, arena: &AstArena, key: &PropKey) {
+        (**self).visit_prop_key(arena, key);
+    }
+
+    fn visit_for_init(&mut self, arena: &AstArena, init: &ForInit) {
+        (**self).visit_for_init(arena, init);
+    }
+
+    fn visit_for_head(&mut self, arena: &AstArena, head: &ForHead) {
+        (**self).visit_for_head(arena, head);
+    }
+
+    fn visit_declarator(&mut self, arena: &AstArena, decl: &VarDeclarator) {
+        (**self).visit_declarator(arena, decl);
     }
 }

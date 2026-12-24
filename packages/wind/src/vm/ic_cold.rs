@@ -10,8 +10,8 @@ use crate::compiler::bytecode::{
 };
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, ObjHeader};
-use crate::host::HostHooks;
-use crate::shape::PropertyFlags;
+use crate::host::{HostHandle, HostHooks};
+use crate::shape::{PropSlot, PropertyFlags};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{
@@ -32,11 +32,13 @@ pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
 use elements::set_elsewhere;
 
+#[inline]
 pub(super) fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     body.ics.get(index).copied()
 }
 
+#[inline]
 pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineCache) {
     if let Some(body) = vm
         .chunks
@@ -66,6 +68,16 @@ impl IcWrite {
         cache
     }
 
+    fn store_changed(self, vm: &mut Vm, current: InlineCache, next: InlineCache) {
+        if next.atom != current.atom
+            || next.shape != current.shape
+            || next.slot_or_pic != current.slot_or_pic
+            || next.aux != current.aux
+        {
+            self.store(vm, next);
+        }
+    }
+
     fn once(self, vm: &mut Vm, shape: ShapeId, slot_or_pic: u32, aux: u32) {
         if self.cache.kind() == IcKind::Uninitialized {
             let next = InlineCache {
@@ -84,21 +96,21 @@ fn load_pic(vm: &Vm, chunk: ChunkId, index: u32) -> Option<PicTable> {
     body.pics.get(index as usize).cloned()
 }
 
-fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: &PicTable) {
+fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: PicTable) {
     if let Some(body) = vm
         .chunks
         .get_mut(chunk)
         .and_then(|entry| entry.as_resident_mut())
         && let Some(slot) = body.pics.get_mut(index as usize)
     {
-        *slot = table.clone();
+        *slot = table;
     }
 }
 
-fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
+fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: PicTable) -> Option<u32> {
     let body = vm.chunks.get_mut(chunk)?.as_resident_mut()?;
     let index = body.pics.len() as u32;
-    body.pics.push(table.clone());
+    body.pics.push(table);
     Some(index)
 }
 
@@ -116,6 +128,13 @@ fn make_entry(shape: ShapeId, slot_or_target: u32, aux: u32) -> PicEntry {
         slot_or_target,
         aux,
     }
+}
+
+#[derive(Clone, Copy)]
+struct ObjectView {
+    id: ObjectId,
+    kind: ObjectKind,
+    payload: u32,
 }
 
 /// One shape can need two entries: its objects differ in inline capacity, and a site that
@@ -152,13 +171,14 @@ pub(super) fn add_pic_entry(
         };
     }
     let polymorphic = cache.kind() == IcKind::Polymorphic;
-    let mut table = PicTable::default();
-    if polymorphic {
-        table = load_pic(vm, chunk, cache.slot_or_pic).unwrap_or_default();
+    let mut table = if polymorphic {
+        load_pic(vm, chunk, cache.slot_or_pic).unwrap_or_default()
     } else {
+        let mut table = PicTable::default();
         table.entries[0] = current;
         table.len = 1;
-    }
+        table
+    };
     let len = usize::from(table.len);
     let known = table.entries[..len]
         .iter()
@@ -178,15 +198,35 @@ pub(super) fn add_pic_entry(
     table.entries[0] = entry;
     table.len = table.len.max(position as u8 + 1);
     if polymorphic {
-        store_pic(vm, chunk, cache.slot_or_pic, &table);
+        store_pic(vm, chunk, cache.slot_or_pic, table);
     } else {
-        let Some(index) = alloc_pic(vm, chunk, &table) else {
+        let Some(index) = alloc_pic(vm, chunk, table) else {
             return cache;
         };
         next.slot_or_pic = index;
     }
     next.aux = pack_kind(IcKind::Polymorphic);
     next
+}
+
+fn describe_slot(vm: &Vm, id: ObjectId, header: ObjHeader, slot: PropSlot) -> (IcKind, u32, bool) {
+    // Global bindings mirror the global object, and only the slow path updates both. A fast
+    // write would leave the binding behind.
+    let writable = slot.flags.is_writable() && vm.global_object != Some(id);
+    let offset = u32::from(slot.offset);
+    if slot.offset < u16::from(header.inline_cap) {
+        (IcKind::OwnInline, offset, writable)
+    } else {
+        (IcKind::OwnOverflow, offset | OVERFLOW_BIT, writable)
+    }
+}
+
+fn own_entry(vm: &Vm, id: ObjectId, header: ObjHeader, slot: PropSlot) -> PicEntry {
+    // `x = x + 1` reads and writes through one slot, so the read must record what the
+    // write needs. Otherwise the write finds a filled slot it cannot use, every time.
+    let (kind, slot_bits, writable) = describe_slot(vm, id, header, slot);
+    let aux = pack_kind(kind) | (u32::from(writable) << 8);
+    make_entry(header.shape, slot_bits, aux)
 }
 
 pub(super) fn describe_own_get(
@@ -199,19 +239,32 @@ pub(super) fn describe_own_get(
     if slot.flags.is_accessor() {
         return None;
     }
-    // Global bindings mirror the global object, and only the slow path updates both. A fast
-    // write would leave the binding behind.
-    let writable = slot.flags.is_writable() && vm.global_object != Some(id);
-    let inline = slot.offset < u16::from(header.inline_cap);
-    if inline {
-        Some((IcKind::OwnInline, u32::from(slot.offset), writable))
-    } else {
-        Some((
-            IcKind::OwnOverflow,
-            u32::from(slot.offset) | OVERFLOW_BIT,
-            writable,
-        ))
+    Some(describe_slot(vm, id, header, slot))
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn describe_dict(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: crate::atom::Atom,
+) -> Option<PicEntry> {
+    let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
+    if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
+        return None;
     }
+    let kind = match find(vm, id, atom)? {
+        Found::Data(_) => IcKind::Dictionary,
+        Found::Accessor(_) => IcKind::Accessor,
+    };
+    let slot = if kind == IcKind::Accessor {
+        u32::MAX
+    } else {
+        0
+    };
+    Some(make_entry(ShapeId::DICT, slot, pack_kind(kind)))
 }
 
 fn describe_get(
@@ -220,11 +273,11 @@ fn describe_get(
     header: ObjHeader,
     atom: crate::atom::Atom,
 ) -> Option<PicEntry> {
-    if let Some((kind, slot, writable)) = describe_own_get(vm, id, header, atom) {
-        // `x = x + 1` reads and writes through one slot, so the read must record what the
-        // write needs. Otherwise the write finds a filled slot it cannot use, every time.
-        let aux = pack_kind(kind) | (u32::from(writable) << 8);
-        return Some(make_entry(header.shape, slot, aux));
+    let own = vm.heap.shapes.lookup(header.shape, atom);
+    if let Some(slot) = own
+        && !slot.flags.is_accessor()
+    {
+        return Some(own_entry(vm, id, header, slot));
     }
     if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && atom == Atom::LENGTH {
         let aux = pack_kind(IcKind::ArrayLength);
@@ -239,22 +292,9 @@ fn describe_get(
         return Some(make_entry(header.shape, 0, aux));
     }
     if header.shape == ShapeId::DICT {
-        let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
-        if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
-            return None;
-        }
-        let kind = match find(vm, id, atom)? {
-            Found::Data(_) => IcKind::Dictionary,
-            Found::Accessor(_) => IcKind::Accessor,
-        };
-        let slot = if kind == IcKind::Accessor {
-            u32::MAX
-        } else {
-            0
-        };
-        return Some(make_entry(ShapeId::DICT, slot, pack_kind(kind)));
+        return describe_dict(vm, id, header, atom);
     }
-    if header.kind == ObjectKind::Proxy || property::shape_has_prop(vm, header.shape, atom) {
+    if header.kind == ObjectKind::Proxy || own.is_some() {
         return None;
     }
     if creates_on_first_use(vm, header, atom) {
@@ -427,6 +467,52 @@ fn populate_set_ic(
     cache
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn read_private_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    site: PrivateSite,
+    obj: Value,
+    dest: Option<u8>,
+) -> OpResult {
+    private_ops::read(vm, host, site, obj, dest)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn read_host_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ic: IcWrite,
+    view: ObjectView,
+    obj: Value,
+    atom: Atom,
+    instr_pc: u32,
+) -> OpResult {
+    let shape = vm.heap.shape_of(view.id);
+    ic.once(vm, shape, 0, pack_kind(IcKind::HostDirect));
+    match host.host_get_prop(vm, HostHandle::new(view.payload), obj, atom) {
+        Ok(value) => OpResult::Value(value),
+        Err(error) => exception::raise_error(vm, instr_pc, error),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn call_failed_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    getter: Value,
+    obj: Value,
+    instr_pc: u32,
+) -> OpResult {
+    call_getter(vm, host, getter, obj, instr_pc)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn prop_ic_common(
@@ -460,16 +546,21 @@ fn prop_ic_common(
         );
     };
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
-        return private_ops::read(vm, host, site, obj, live.then_some(dest));
+        return read_private_prop(vm, host, site, obj, live.then_some(dest));
     }
+    let object = obj.as_object().map(|id| {
+        let (kind, payload) = vm.heap.kind_payload_of(id);
+        ObjectView { id, kind, payload }
+    });
     if live
-        && let Some(id) = obj.as_object()
-        && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
-        && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
+        && let Some(view) = object
+        && view.kind == ObjectKind::Proxy
+        && let Some(result) =
+            enter_get_direct(vm, obj, view.payload, cache.atom, dest, instr_pc + 1)
     {
         return result;
     }
-    let entered = if may_have_accessor(cache.aux) {
+    let entered = if object.is_some() && may_have_accessor(cache.aux) {
         if live {
             match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
                 Entered::Entered => return OpResult::Caught,
@@ -489,6 +580,7 @@ fn prop_ic_common(
         ic_index,
         cache,
         obj,
+        object,
         instr_pc,
         entered,
         live.then_some(dest),
@@ -538,6 +630,40 @@ fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
     obj.is_number().then_some(IcKind::NumberMember)
 }
 
+/// Fills an own data property of a plain object without the general property walk.
+/// A shape that holds the name is the whole answer when the object has no elements.
+fn try_fill_own_get(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    ic: IcWrite,
+    view: ObjectView,
+    atom: Atom,
+) -> Option<OpResult> {
+    if !matches!(view.kind, ObjectKind::Ordinary | ObjectKind::Array)
+        || is_private_atom(atom)
+        || (view.kind == ObjectKind::Array && atom == Atom::LENGTH)
+    {
+        return None;
+    }
+    let shape = vm.heap.shape_of(view.id);
+    if shape == ShapeId::DICT || shape == ShapeId::PROXY || !shape.is_dynamic() {
+        return None;
+    }
+    let slot = vm.heap.shapes.lookup(shape, atom)?;
+    if slot.flags.is_accessor() {
+        return None;
+    }
+    let header = vm.heap.header(view.id);
+    if header.elements.is_some() {
+        return None;
+    }
+    let value = property::read_own_slot(vm, view.id, header, slot.offset);
+    let entry = own_entry(vm, view.id, header, slot);
+    let next = add_pic_entry(vm, chunk, ic.cache, entry);
+    ic.store_changed(vm, ic.cache, next);
+    Some(OpResult::Value(value))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_prop_ic_with(
     vm: &mut Vm,
@@ -546,6 +672,7 @@ fn get_prop_ic_with(
     ic_index: usize,
     cache: InlineCache,
     obj: Value,
+    object: Option<ObjectView>,
     instr_pc: u32,
     entered: Entered,
     dest: Option<u8>,
@@ -566,39 +693,39 @@ fn get_prop_ic_with(
         let length = vm.heap.strings.len(id);
         return OpResult::Value(Value::from_number(f64::from(length)));
     }
-    let id = obj.as_object();
-    if let Some(id) = id {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Host {
-            ic.once(vm, header.shape, 0, pack_kind(IcKind::HostDirect));
-            return match host.host_get_prop(vm, header.host_handle(), obj, cache.atom) {
-                Ok(value) => OpResult::Value(value),
-                Err(error) => exception::raise_error(vm, instr_pc, error),
-            };
+    if let Some(view) = object {
+        if view.kind == ObjectKind::Host {
+            return read_host_prop(vm, host, ic, view, obj, cache.atom, instr_pc);
         }
-        if header.kind == ObjectKind::Proxy
+        if view.kind == ObjectKind::Proxy
             && let Some(result) = enter_get(vm, obj, cache.atom, dest, instr_pc + 1)
         {
             return result;
         }
         if cache.atom == Atom::LENGTH
-            && let Some(length) = super::upvalue::unasked_length(vm, header)
+            && let Some(length) = super::upvalue::unasked_length(vm, vm.heap.header(view.id))
         {
             ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::TypedLength));
             return OpResult::Value(length);
         }
         if let Entered::Failed(getter) = entered {
-            return call_getter(vm, host, getter, obj, instr_pc);
+            return call_failed_getter(vm, host, getter, obj, instr_pc);
+        }
+        if dest.is_some()
+            && cache.kind() != IcKind::ProtoConst
+            && let Some(result) = try_fill_own_get(vm, chunk, ic, view, cache.atom)
+        {
+            return result;
         }
     }
     match property::get_property(vm, host, obj, cache.atom) {
         Ok(value) => {
-            if let Some(id) = id {
+            if let Some(view) = object {
                 let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
-                let header = vm.heap.header(id);
-                if let Some(entry) = describe_get(vm, id, header, fresh.atom) {
+                let header = vm.heap.header(view.id);
+                if let Some(entry) = describe_get(vm, view.id, header, fresh.atom) {
                     let next = add_pic_entry(vm, chunk, fresh, entry);
-                    ic.store(vm, next);
+                    ic.store_changed(vm, fresh, next);
                 }
             } else if cache.kind() == IcKind::Uninitialized
                 && let Some(kind) = primitive_member_kind(vm, obj, cache.atom)

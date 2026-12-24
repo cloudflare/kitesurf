@@ -8,6 +8,8 @@
 use super::{GRANULE_BYTES, Heap, ObjHeader, PAGE_GRANULES, PAGE_SHIFT};
 #[cfg(test)]
 use super::{ObjectKind, SlabClass};
+#[cfg(test)]
+use crate::cold_sort::cold_sort_indices;
 use crate::shape::MAX_NAMED_SHAPE_PROPS;
 use crate::value::{DEAD_POISON_BITS, ObjectId, OverflowId, ShapeId, Value};
 
@@ -381,9 +383,12 @@ impl Heap {
                 }
             }
         }
-        buffers.sort_unstable_by_key(|&(start, _, _)| start);
-        for pair in buffers.windows(2) {
-            let ((start, size, owner), (next, _, other)) = (pair[0], pair[1]);
+        let mut order: Vec<usize> = (0..buffers.len()).collect();
+        cold_sort_indices(&mut order, &mut |left, right| {
+            buffers[left].0.cmp(&buffers[right].0)
+        });
+        for pair in order.windows(2) {
+            let ((start, size, owner), (next, _, other)) = (buffers[pair[0]], buffers[pair[1]]);
             assert!(
                 start + granules_of(size) <= next,
                 "{owner:?} and {other:?} have one buffer, where None stands for a free one"

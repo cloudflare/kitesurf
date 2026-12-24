@@ -93,27 +93,32 @@ impl TextBuilder {
         }
     }
 
+    #[inline]
     pub(crate) fn push_text(&mut self, text: Text<'_>) {
+        if let (Units::Latin1(out), Text::Latin1(bytes)) = (&mut self.units, text) {
+            out.extend_from_slice(bytes);
+            return;
+        }
+        self.push_text_slow(text);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn push_text_slow(&mut self, text: Text<'_>) {
         if let (Units::Latin1(bytes), Text::Utf16(units)) = (&self.units, text) {
             let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + units.len()));
             wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            wide.extend_from_slice(units);
             self.units = Units::Utf16(wide);
+            return;
         }
         match (&mut self.units, text) {
-            // Separators, digits and most parts of a template are a few bytes, and a bulk copy in
-            // Wasm leaves the compiled code even for one.
-            (Units::Latin1(out), Text::Latin1(&[byte])) => out.push(byte),
-            (Units::Latin1(out), Text::Latin1(bytes)) if bytes.len() <= FEW => {
-                for &byte in bytes {
-                    out.push(byte);
-                }
-            }
-            (Units::Latin1(out), Text::Latin1(bytes)) => out.extend_from_slice(bytes),
             (Units::Utf16(out), Text::Latin1(bytes)) => {
                 out.extend(bytes.iter().map(|&byte| u16::from(byte)));
             }
             (Units::Utf16(out), Text::Utf16(units)) => out.extend_from_slice(units),
-            (Units::Latin1(_), Text::Utf16(_)) => {}
+            (Units::Latin1(_), _) => {}
         }
     }
 

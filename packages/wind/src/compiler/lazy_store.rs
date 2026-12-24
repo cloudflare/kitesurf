@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use crate::atom::Atom;
+use crate::cold_sort::cold_sort_indices;
 use crate::compiler::bytecode::{
     ChunkArena, ChunkBody, ChunkFlags, Opcode, UpvalueDesc, encode_abx, trim_list,
 };
@@ -314,14 +315,16 @@ impl LazyStore {
     /// Returns approximate retained bytes and live counts for measurement.
     pub fn mem_stats(&self) -> LazyMemStats {
         let mut stats = LazyMemStats::default();
-        let mut snapshots: Vec<&LazyCompilerSnapshot> = self
+        let snapshots: Vec<&LazyCompilerSnapshot> = self
             .entries
             .iter()
             .flatten()
             .filter_map(|entry| entry.span.context.compiler.as_deref())
             .collect();
-        snapshots.sort_unstable_by_key(|snapshot| *snapshot as *const LazyCompilerSnapshot);
-        snapshots.dedup_by_key(|snapshot| *snapshot as *const LazyCompilerSnapshot);
+        let mut order: Vec<usize> = (0..snapshots.len()).collect();
+        cold_sort_indices(&mut order, &mut |left, right| {
+            std::ptr::from_ref(snapshots[left]).cmp(&std::ptr::from_ref(snapshots[right]))
+        });
         for script in self.scripts.iter().flatten() {
             if script.live > 0 {
                 stats.script_bytes += script.source.len() as u64;
@@ -335,7 +338,14 @@ impl LazyStore {
                 + entry.span.context.privates.capacity() * 4)
                 as u64;
         }
-        for snapshot in snapshots {
+        let mut last: Option<*const LazyCompilerSnapshot> = None;
+        for &index in &order {
+            let snapshot = snapshots[index];
+            let pointer = std::ptr::from_ref(snapshot);
+            if last == Some(pointer) {
+                continue;
+            }
+            last = Some(pointer);
             stats.snapshot_count += 1;
             stats.snapshot_bytes += snapshot_bytes(snapshot);
         }
