@@ -762,6 +762,19 @@ impl ElementsArena {
                 converted.push(value);
                 *kind = ElementsKind::PackedValues(converted);
             }
+            ElementsKind::PackedF64(data) if value.is_number() => {
+                let cap = data.capacity();
+                let next = if cap < 16 {
+                    16
+                } else if cap < 64 {
+                    64
+                } else {
+                    cap.saturating_mul(2)
+                };
+                let target = next.min(MAX_DENSE_ARRAY_LEN as usize);
+                data.reserve_exact(target.saturating_sub(data.len()));
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+            }
             other => other.set(len, value),
         }
         Value::from_i32((len + 1) as i32)
@@ -927,8 +940,8 @@ impl ElementsArena {
 }
 
 impl crate::vm::Vm {
-    /// Overwrites a dense array element, or fills a `PackedValues` hole when `id` inherits from
-    /// `Array.prototype` and the shape table still knows that chain to be free of index names.
+    /// Overwrites a dense array element, fills a `PackedValues` hole, or appends to a `PackedF64`
+    /// array with spare capacity when `Array.prototype` is verified free of index names.
     #[inline(always)]
     pub(crate) fn overwrite_or_fill_array_slot(
         &mut self,
@@ -940,7 +953,20 @@ impl crate::vm::Vm {
         self.heap.elements.assert_mutable(elements);
         let position = index as usize;
         match self.heap.elements.slots.slot_mut(elements.raw())? {
-            ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
+            ElementsKind::PackedF64(data) => {
+                let number = value.as_f64()?;
+                if let Some(slot) = data.get_mut(position) {
+                    *slot = number;
+                } else if position == data.len()
+                    && position < MAX_DENSE_ARRAY_LEN as usize
+                    && Self::plain_array_hole_clear(&self.heap.cells, &self.heap.shapes, id)
+                    && data.len() < data.capacity()
+                {
+                    data.push(number);
+                } else {
+                    return None;
+                }
+            }
             ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
             ElementsKind::PackedValues(data) => {
                 let slot = data.get_mut(position)?;

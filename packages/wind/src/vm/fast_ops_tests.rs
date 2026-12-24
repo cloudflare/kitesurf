@@ -840,3 +840,152 @@ fn hole_writes_rewarm_after_gc_and_keep_young_values_alive() {
     );
     assert_eq!(engine.realm().vm.heap.miscounted(), []);
 }
+
+#[test]
+fn packed_f64_in_capacity_appends_match_v8_guards() {
+    let source = r#"(() => {
+        const out = [];
+        const make6 = () => {
+            const a = [1.5, 2.5];
+            for (let i = 2; i < 6; i++) a[i] = i + 0.5;
+            return a;
+        };
+        make6();
+        const a = [0x80000001, 1.5];
+        a[2] = -0; a[3] = NaN; a[4] = Infinity;
+        for (let i = 5; i < 70; i++) a[i] = i * 2 + 0.5;
+        out.push("A:" + [
+            a.length, a[0], a[1], Object.is(a[2], -0), Number.isNaN(a[3]), a[4], a[16], a[69],
+        ].join(","));
+        const p1 = make6(); p1[6] = "str"; p1[7] = { k: 7 };
+        const p2 = make6(); p2[8] = 9.5;
+        out.push("B:" + [
+            p1.length, p1[0], p1[6], p1[7].k, p2.length,
+            Object.hasOwn(p2, 6), Object.hasOwn(p2, 7), p2[8],
+        ].join(","));
+        let apLog = "";
+        const c1 = make6(), c2 = make6();
+        Object.defineProperty(Array.prototype, 6, {
+            set(v) { apLog += v + "/"; }, configurable: true,
+        });
+        c1[6] = 5.5;
+        (() => { "use strict"; c2[6] = 6.5; })();
+        const cOut = [c1.length, Object.hasOwn(c1, 6), c2.length, Object.hasOwn(c2, 6), apLog];
+        delete Array.prototype[6]; Array.prototype.length = 0;
+        out.push("C:" + cOut.join(","));
+        make6();
+        let opLog = "";
+        const d1 = make6();
+        Object.defineProperty(Object.prototype, 6, {
+            set(v) { opLog += v + "/"; }, configurable: true,
+        });
+        d1[6] = 7.5;
+        const d1Out = [d1.length, Object.hasOwn(d1, 6), opLog];
+        delete Object.prototype[6];
+        const d2 = make6(), d3 = make6();
+        Object.defineProperty(Array.prototype, 6, {
+            value: 99, writable: false, configurable: true,
+        });
+        d2[6] = 8.5;
+        const d2Own = Object.hasOwn(d2, 6), d2Len = d2.length, d2Val = d2[6];
+        let d3Err = "none";
+        try { (() => { "use strict"; d3[6] = 8.5; })(); } catch (e) { d3Err = e.name; }
+        delete Array.prototype[6]; Array.prototype.length = 0;
+        out.push("D:" + [...d1Out, d2Len, d2Own, d2Val, d3Err].join(","));
+        make6();
+        let spLog = "";
+        const e1 = make6();
+        Object.setPrototypeOf(Array.prototype, Object.defineProperty({}, 6, {
+            set(v) { spLog += v + "/"; }, configurable: true,
+        }));
+        e1[6] = 10.5;
+        const e1Out = [e1.length, Object.hasOwn(e1, 6), spLog];
+        Object.setPrototypeOf(Array.prototype, Object.prototype);
+        class Sub extends Array {}
+        let subLog = "";
+        const e2 = new Sub(1.5, 2.5);
+        for (let i = 2; i < 6; i++) e2[i] = i + 0.5;
+        Object.defineProperty(Sub.prototype, 6, {
+            set(v) { subLog += v + "/"; }, configurable: true,
+        });
+        e2[6] = 3.5;
+        const e3 = make6(); Object.setPrototypeOf(e3, null); e3[6] = 3.5;
+        out.push("E:" + [
+            ...e1Out, e2.length, Object.hasOwn(e2, 6), subLog, e3.length, e3[6],
+        ].join(","));
+        make6();
+        const f = [];
+        for (const make of [Object.preventExtensions, Object.seal, Object.freeze]) {
+            const fa = make(make6()); fa[6] = 3.5;
+            f.push(fa.length, Object.hasOwn(fa, 6));
+            let err = "none";
+            try { (() => { "use strict"; const fb = make(make6()); fb[6] = 3.5; })(); }
+            catch (e) { err = e.name; }
+            f.push(err);
+        }
+        const roLen = make6(); Object.defineProperty(roLen, "length", { writable: false });
+        roLen[6] = 3.5;
+        let roLenErr = "none";
+        try { (() => { "use strict"; roLen[6] = 3.5; })(); } catch (e) { roLenErr = e.name; }
+        const base = make6(), child = Object.create(base), read = () => child[6];
+        const j0 = String(read()), j1 = String(read());
+        base[6] = 3.5;
+        out.push("F:" + [...f, roLen.length, roLenErr, j0, j1, read()].join(","));
+        return out.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "A:70,2147483649,1.5,true,true,Infinity,32.5,138.5|B:8,1.5,str,7,9,false,false,9.5\
+         |C:6,false,6,false,5.5/6.5/|D:6,false,7.5/,6,false,99,TypeError\
+         |E:6,false,10.5/,6,false,3.5/,7,3.5\
+         |F:6,false,TypeError,6,false,TypeError,6,false,TypeError,6,TypeError,\
+         undefined,undefined,3.5"
+    );
+}
+
+#[test]
+fn packed_f64_append_rewarms_after_gc_and_promotes_young_values() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "(() => { const w = [1.5, 2.5]; for (let i = 2; i < 6; i++) w[i] = i + 0.5; })(); \
+             var aged = [1.5, 2.5]; for (let i = 2; i < 6; i++) aged[i] = i + 0.5; 0",
+        )
+        .expect("setup");
+    let array_proto = engine.realm().vm.intrinsics.array_proto.unwrap();
+    let plain = |engine: &crate::Engine| {
+        engine
+            .realm()
+            .vm
+            .heap
+            .shapes
+            .is_plain_array_proto(array_proto)
+    };
+    if !cfg!(feature = "gc_zeal") {
+        assert!(plain(&engine));
+    }
+    let stats = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    if stats.objects_freed > 0 {
+        assert!(!plain(&engine));
+    }
+    engine
+        .eval_script("aged[6] = 6.5; aged[7] = 7.5; aged[8] = 8.5; 0")
+        .expect("append");
+    if !cfg!(feature = "gc_zeal") {
+        assert!(plain(&engine));
+    }
+    engine
+        .eval_script("aged[9] = { n: 99 }; 0")
+        .expect("promote");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("[aged.length, aged[6], aged[8], aged[9].n].join()")
+            .expect("read"),
+        "10,6.5,8.5,99"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
