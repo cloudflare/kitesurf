@@ -139,14 +139,25 @@ impl Document {
         content.filter(|content| !content.is_empty())
     }
 
-    /// Whether any element is an HTML `<meta>`, checked by a sequential element-arena scan.
-    fn has_meta_element(&self) -> bool {
+    /// Whether any element is an HTML `<meta http-equiv="default-style">` with content.
+    fn has_default_style_meta(&self) -> bool {
         let meta = local_name!("meta");
+        let equiv = local_name!("http-equiv");
+        let content = local_name!("content");
+        let pool = self.attr_pool();
+        let strings = self.strings();
         let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
         (0..count).any(|index| {
-            self.elements
-                .get(index)
-                .is_some_and(|el| el.local_name == meta && el.ns.is_html())
+            self.elements.get(index).is_some_and(|el| {
+                el.local_name == meta
+                    && el.ns.is_html()
+                    && el
+                        .attr(pool, strings, &equiv)
+                        .is_some_and(|value| value.eq_ignore_ascii_case("default-style"))
+                    && el
+                        .attr(pool, strings, &content)
+                        .is_some_and(|value| !value.is_empty())
+            })
         })
     }
 
@@ -155,11 +166,27 @@ impl Document {
         let style = local_name!("style");
         let link = local_name!("link");
         let title = local_name!("title");
+        let rel = local_name!("rel");
+        let pool = self.attr_pool();
+        let strings = self.strings();
         let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
         (0..count).any(|index| {
             self.elements.get(index).is_some_and(|el| {
-                (el.local_name == style || el.local_name == link)
-                    && el.has_attr(self.attr_pool(), &title)
+                let titled = el
+                    .attr(pool, strings, &title)
+                    .is_some_and(|value| !value.is_empty());
+                if !titled {
+                    return false;
+                }
+                if el.local_name == style {
+                    return true;
+                }
+                el.local_name == link
+                    && el.attr(pool, strings, &rel).is_some_and(|value| {
+                        value
+                            .split_ascii_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                    })
             })
         })
     }
@@ -167,7 +194,7 @@ impl Document {
     /// Walk light-DOM elements in tree order (skipping `<template>` contents) to find the last
     /// non-empty `<meta http-equiv="default-style" content="...">` pragma.
     fn meta_default_style(&self) -> Option<String> {
-        if !self.has_meta_element() {
+        if !self.has_default_style_meta() {
             return None;
         }
         let mut stack = vec![self.root()];
