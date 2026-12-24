@@ -229,6 +229,16 @@ pub(super) fn extended_shortcut(
     first: Value,
     second: Value,
 ) -> u64 {
+    if shortcut.0 >= Shortcut::PROMISE_THEN.0 && shortcut.0 <= Shortcut::PROMISE_RESOLVE.0 {
+        return crate::builtins::promise::call_shortcut(
+            vm,
+            host,
+            shortcut.0 - Shortcut::PROMISE_THEN.0,
+            this,
+            first,
+            second,
+        );
+    }
     if shortcut == Shortcut::BIND {
         return crate::builtins::function::bind_plain_closure(
             vm, window, argc, this, first, second,

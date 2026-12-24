@@ -52,7 +52,7 @@ enum Owner {
 }
 
 #[rustfmt::skip]
-const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 22] = [
     (
         Owner::Global,
         &[
@@ -209,6 +209,9 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
         Owner::Prototype("ArrayBuffer"),
         &[("byteLength", Shortcut::AB_BYTE_LENGTH)],
     ),
+    (Owner::Prototype("Promise"),
+        &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)]),
+    (Owner::Object("Promise"), &[("resolve", Shortcut::PROMISE_RESOLVE)]),
 ];
 
 /// Marks the built-ins of a new realm. This has to happen before a script can run, because the
@@ -619,7 +622,7 @@ fn take_shortcut(
         if shortcut.0 >= Shortcut::REGEXP_EXEC.0 && shortcut.0 <= Shortcut::REGEXP_TEST.0 {
             return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
         }
-        if shortcut.0 >= Shortcut::ARRAY_SLICE.0 {
+        if shortcut.0 >= Shortcut::ARRAY_SLICE.0 && shortcut.0 <= Shortcut::ARRAY_CONCAT.0 {
             return crate::builtins::array::concat::array_copy_shortcut(
                 vm,
                 shortcut == Shortcut::ARRAY_SLICE,

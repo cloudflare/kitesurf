@@ -100,6 +100,16 @@ pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
+/// Builds an inline-fulfilled promise for a caller that already keeps `value` rooted.
+/// Skips the root frame that `new_fulfilled_promise` opens for arbitrary values.
+pub(super) fn new_fulfilled_promise_rooted(vm: &mut Vm, value: Value) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::Promise);
+    header.proto = vm.intrinsics.promise.proto;
+    header.payload = value.to_bits();
+    header.aux_u32 = PROMISE_INLINE_FULFILLED;
+    vm.rooted_alloc_object(SlabClass::Class0, header)
+}
+
 pub(crate) fn new_resolved_promise(vm: &mut Vm, host: Host<'_>, value: Value) -> ObjectId {
     if !value.is_object() {
         return new_fulfilled_promise(vm, value);
@@ -188,8 +198,84 @@ fn settle(vm: &mut Vm, host: Host<'_>, promise: ObjectId, outcome: Result<Value,
     }
 }
 
-pub(super) fn settle_fulfilled(vm: &mut Vm, host: Host<'_>, promise: ObjectId, value: Value) {
-    settle(vm, host, promise, Ok(value));
+#[cold]
+#[inline(never)]
+fn settle_many(vm: &mut Vm, host: Host<'_>, index: u32, value: Value) {
+    let mut reactions = Reactions::None;
+    let mut did_settle = false;
+    vm.heap.promises.mutate_bytes(index, |data| {
+        let Phase::Pending(pending) = &mut data.phase else {
+            return ((), None);
+        };
+        let before = reactions_bytes(pending);
+        reactions = core::mem::take(pending);
+        data.phase = Phase::Fulfilled(value);
+        did_settle = true;
+        ((), (before != 0).then_some((before, 0)))
+    });
+    if !did_settle {
+        return;
+    }
+    if value.is_gc_managed() {
+        vm.heap.promises.note_write(index);
+    }
+    for &reaction in reactions.as_slice() {
+        enqueue(vm, host, Job::react(reaction, Ok(value)));
+    }
+}
+
+crate::vm::slot::slot_dispatch!(
+    pub(super) fn settle_fulfilled -> (
+        settle_fulfilled_slot,
+        settle_fulfilled_slow,
+        settle_fulfilled_body
+    )(
+        vm: &mut Vm,
+        host: Host<'_>,
+        promise: ObjectId,
+        value: Value,
+    ) -> ()
+);
+
+#[inline(always)]
+fn settle_fulfilled_body(vm: &mut Vm, host: Host<'_>, promise: ObjectId, value: Value) {
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+        return;
+    }
+    let index = payload as u32;
+    let mut many = false;
+    let reaction = match vm.heap.promises.slot_mut(index) {
+        Some(data) => match &mut data.phase {
+            Phase::Pending(Reactions::None) => {
+                data.phase = Phase::Fulfilled(value);
+                None
+            }
+            Phase::Pending(Reactions::One(reaction)) => {
+                let taken = *reaction;
+                data.phase = Phase::Fulfilled(value);
+                Some(taken)
+            }
+            Phase::Pending(Reactions::Many(_)) => {
+                many = true;
+                None
+            }
+            _ => return,
+        },
+        None => return,
+    };
+    if many {
+        settle_many(vm, host, index, value);
+        return;
+    }
+    if value.is_gc_managed() {
+        vm.heap.promises.note_write(index);
+    }
+    if let Some(reaction) = reaction {
+        enqueue(vm, host, Job::react(reaction, Ok(value)));
+    }
 }
 
 pub(crate) fn reject_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reason: Value) {
@@ -244,6 +330,34 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
         return;
     }
     let index = payload as u32;
+    let action = {
+        let Some(data) = vm.heap.promises.slot_mut(index) else {
+            return;
+        };
+        match &mut data.phase {
+            Phase::Pending(Reactions::None) => {
+                data.handled = true;
+                data.phase = Phase::Pending(Reactions::One(reaction));
+                Ok(None)
+            }
+            Phase::Fulfilled(value) => {
+                let v = *value;
+                data.handled = true;
+                Ok(Some(v))
+            }
+            _ => Err(()),
+        }
+    };
+    match action {
+        Ok(None) => vm.heap.promises.note_write(index),
+        Ok(Some(value)) => enqueue(vm, host, Job::react(reaction, Ok(value))),
+        Err(()) => react_to_slow(vm, host, promise, index, reaction),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn react_to_slow(vm: &mut Vm, host: Host<'_>, promise: ObjectId, index: u32, reaction: Reaction) {
     let outcome = vm.heap.promises.mutate_bytes(index, |data| {
         data.handled = true;
         match &mut data.phase {
@@ -251,8 +365,7 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
                 let before = reactions_bytes(reactions);
                 reactions.push(reaction);
                 let after = reactions_bytes(reactions);
-                let delta = (after != before).then_some((before, after));
-                (None, delta)
+                (None, (after != before).then_some((before, after)))
             }
             Phase::Fulfilled(value) => {
                 let was_reported = core::mem::take(&mut data.reported);
@@ -272,9 +385,42 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
         return;
     };
     if was_reported {
-        host.on_promise_rejection(vm, promise, RejectionOp::Handle);
+        let _ = with_roots(vm, |vm| -> R<()> {
+            vm.root_temp(Value::from_object(promise));
+            reaction.visit(&mut |value| vm.root_temp(value));
+            if let Err(reason) = outcome {
+                vm.root_temp(reason);
+            }
+            host.on_promise_rejection(vm, promise, RejectionOp::Handle);
+            Ok(())
+        });
     }
     enqueue(vm, host, Job::react(reaction, outcome));
+}
+
+/// Subscribes to a pending promise that has no reaction yet, without the slow path.
+/// Returns `false` when the promise is settled or already has reactions.
+#[inline(always)]
+pub(super) fn react_to_pending_fast(vm: &mut Vm, promise: ObjectId, reaction: Reaction) -> bool {
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return false;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+        return false;
+    }
+    let index = payload as u32;
+    {
+        let Some(data) = vm.heap.promises.slot_mut(index) else {
+            return false;
+        };
+        if !matches!(&data.phase, Phase::Pending(Reactions::None)) {
+            return false;
+        }
+        data.handled = true;
+        data.phase = Phase::Pending(Reactions::One(reaction));
+    }
+    vm.heap.promises.note_write(index);
+    true
 }
 
 /// Whether the host still has to hear about this rejection; asking marks it as reported.

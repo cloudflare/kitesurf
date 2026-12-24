@@ -477,7 +477,7 @@ impl<T: BufferBytes> Arena<T> {
     /// The caller has to call `note_write` itself when it stores something that the collector
     /// has to know about.
     #[inline(always)]
-    pub(super) fn slot_mut(&mut self, raw: u32) -> Option<&mut T> {
+    pub(crate) fn slot_mut(&mut self, raw: u32) -> Option<&mut T> {
         self.slots.get_mut(raw as usize)?.as_mut()
     }
 

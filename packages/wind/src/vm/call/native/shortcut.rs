@@ -94,6 +94,9 @@ impl Shortcut {
     pub(super) const ARRAY_SLICE: Self = Self(81);
     pub(super) const ARRAY_CONCAT: Self = Self(82);
     pub(super) const WEAK_SET_HAS: Self = Self(83);
+    pub(super) const PROMISE_THEN: Self = Self(84);
+    pub(super) const PROMISE_CATCH: Self = Self(85);
+    pub(super) const PROMISE_RESOLVE: Self = Self(86);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
