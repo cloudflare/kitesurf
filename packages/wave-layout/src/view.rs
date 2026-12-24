@@ -44,6 +44,7 @@ pub struct LayoutView<'a> {
     scroll: Option<&'a ScrollState>,
     engine: Option<&'a LayoutEngine>,
     records: Option<&'a RecordSource<'a>>,
+    read: Option<&'a RecordRead<'a>>,
     glyphs: Option<&'a [FragmentGlyph]>,
 }
 
@@ -308,6 +309,7 @@ impl LayoutEngine {
             scroll: Some(self.scroll()),
             engine: Some(self),
             records: None,
+            read: None,
             glyphs: None,
         }
     }
@@ -317,7 +319,7 @@ impl LayoutEngine {
         if self.fragments().root().is_none() {
             if let Some(read) = self.record_read(doc) {
                 let source = read.source();
-                return f(LayoutView::from_records(&source, self));
+                return f(LayoutView::from_read(&source, &read, self));
             }
         }
         f(self.view())
@@ -334,6 +336,7 @@ impl<'a> LayoutView<'a> {
             scroll: None,
             engine: None,
             records: None,
+            read: None,
             glyphs: None,
         }
     }
@@ -347,8 +350,20 @@ impl<'a> LayoutView<'a> {
             scroll: Some(engine.scroll()),
             engine: Some(engine),
             records: Some(source),
+            read: None,
             glyphs: None,
         }
+    }
+
+    /// A view over one page's records and the read tables that answer geometry from them.
+    pub fn from_read(
+        source: &'a RecordSource<'a>,
+        read: &'a RecordRead<'a>,
+        engine: &'a LayoutEngine,
+    ) -> Self {
+        let mut view = Self::from_records(source, engine);
+        view.read = Some(read);
+        view
     }
 
     /// A copy of this view whose glyph lookups read `glyphs`, such as a record line cache's.
@@ -362,6 +377,7 @@ impl<'a> LayoutView<'a> {
             scroll: self.scroll,
             engine: self.engine,
             records: self.records,
+            read: self.read,
             glyphs: Some(glyphs),
         }
     }
@@ -913,6 +929,11 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn box_kind(self, piece: Piece) -> Option<BoxKind> {
+        if let (Some(id), Some(read)) = (piece.record(), self.read) {
+            if let Some(kind) = read.box_kind(id) {
+                return Some(kind);
+            }
+        }
         let boxes = self.boxes?;
         let fragment = self.fragment(piece)?;
         Some(boxes.get(fragment.box_id)?.kind)
@@ -1135,6 +1156,12 @@ impl<'a> LayoutView<'a> {
         start_matrix: [f32; 6],
         mut visit: impl FnMut(Piece, [f32; 6]) -> bool,
     ) {
+        if let (Some(id), Some(read)) = (start.record(), self.read) {
+            read.visit_placed(id, start_matrix, &mut |id, matrix| {
+                visit(Piece::of_record(id), matrix)
+            });
+            return;
+        }
         let Some(start) = self.fragment_id(start) else {
             return;
         };
@@ -1150,6 +1177,11 @@ impl<'a> LayoutView<'a> {
         node: NodeId,
         scroll: &ScrollState,
     ) -> Option<query::ScrollMetrics> {
+        if let Some(read) = self.read {
+            if let Some(metrics) = read.scroll_metrics(node, scroll) {
+                return Some(metrics);
+            }
+        }
         query::scroll_metrics(self.fragments, node, scroll)
     }
 
@@ -1159,6 +1191,11 @@ impl<'a> LayoutView<'a> {
         node: NodeId,
         metrics: query::ScrollMetrics,
     ) -> Option<(f32, f32)> {
+        if let Some(read) = self.read {
+            if let Some(excess) = read.scroll_excess_from_metrics(node, metrics) {
+                return Some(excess);
+            }
+        }
         query::scroll_excess_from_metrics(self.fragments, node, metrics)
     }
 
@@ -1355,6 +1392,11 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn resize_observer_boxes(self, node: NodeId) -> Option<[f32; 4]> {
+        if let Some(read) = self.read {
+            if let Some(boxes) = read.resize_observer_boxes(node) {
+                return Some(boxes);
+            }
+        }
         query::resize_observer_boxes(self.fragments, node)
     }
 
@@ -1387,6 +1429,9 @@ impl<'a> LayoutView<'a> {
     /// The pseudo-element a hit on `piece` landed in.
     #[inline]
     pub fn hit_pseudo(self, piece: Piece) -> Option<PseudoElement> {
+        if let (Some(id), Some(read)) = (piece.record(), self.read) {
+            return read.hit_pseudo(id);
+        }
         let fragment = self.fragment(piece)?;
         Some(self.enclosing_pseudo_box(fragment.box_id)?.pseudo)
     }

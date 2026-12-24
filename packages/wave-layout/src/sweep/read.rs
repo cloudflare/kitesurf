@@ -20,14 +20,19 @@ use super::record::{
 };
 use super::walk::Records;
 use crate::box_tree::{is_inline_level_box, BoxKind, PseudoSource};
+use super::read_scroll::ScrollView;
+use super::read_transform::RecordTransform;
 use crate::fc::block::resolve_edges;
 use crate::fragment::{inset_rect, FragmentTree};
-use crate::FragmentId;
-use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
+use crate::geometry::{
+    Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode,
+};
+use crate::query::{self, ScrollMetrics, ScrollState};
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, DisplayMode, FloatSide, PositionKind,
 };
-use crate::view::{Edges, Rounded};
+use crate::view::{Edges, RecordRead, Rounded};
+use crate::FragmentId;
 
 const EMPTY: u32 = u32::MAX;
 
@@ -818,5 +823,241 @@ impl<'a> RecordView<'a> {
             width: rect.width,
             height: rect.height,
         })
+    }
+}
+
+fn axis_overflow_excess(extent: f32, border_box: f32, border_end: f32, raw: f32) -> f32 {
+    if extent > border_box {
+        return (extent - border_box + border_end).max(0.0);
+    }
+    if border_end > 0.0 && raw >= border_box - 0.01 {
+        return border_end;
+    }
+    0.0
+}
+
+/// Record answers for the queries that the old fragment tree still serves.
+impl<'a> RecordRead<'a> {
+    fn view(&self) -> RecordView<'a> {
+        RecordView::new(self.doc, self.styles, self.records, self.index, None)
+    }
+
+    fn transform(&self, view: RecordView<'a>) -> RecordTransform<'a> {
+        RecordTransform::new(self.doc, view, self.records, self.index)
+    }
+
+    /// The box kind of a record piece, from its node, style and children.
+    pub(crate) fn box_kind(&self, id: u32) -> Option<BoxKind> {
+        let block = self.records.blocks.get(id)?;
+        if block.flags & RECORD_DEAD != 0 {
+            return None;
+        }
+        if self.doc.text(block.node).is_some() {
+            return Some(BoxKind::Text);
+        }
+        let view = self.view();
+        let style = view.style(id)?;
+        let display = style.display;
+        if block.flags & RECORD_ANONYMOUS != 0 && block.flags & (RECORD_BEFORE | RECORD_AFTER) == 0
+        {
+            return Some(BoxKind::AnonymousBlock);
+        }
+        let Some(el) = self.doc.element(block.node) else {
+            return BoxKind::from_display(display);
+        };
+        let holds = view.all_children(RecordPiece(id)).next().is_some();
+        crate::box_builder::box_kind_for_element(self.doc, block.node, el, display, holds)
+    }
+
+    /// The pseudo-element that generated a record piece or wraps it.
+    pub(crate) fn hit_pseudo(&self, id: u32) -> Option<PseudoElement> {
+        let view = self.view();
+        let mut current = Some(RecordPiece(id));
+        while let Some(piece) = current {
+            if let Some(source) = view.pseudo_source(piece) {
+                return Some(source.pseudo);
+            }
+            if view.style_node(piece).is_some() {
+                return None;
+            }
+            let block = view.block(piece)?;
+            current = (block.parent != NO_RECORD).then_some(RecordPiece(block.parent));
+        }
+        None
+    }
+
+    /// ResizeObserver boxes `[content_w, content_h, border_w, border_h]` from the records.
+    pub(crate) fn resize_observer_boxes(&self, node: NodeId) -> Option<[f32; 4]> {
+        let view = self.view();
+        let piece = view.first_piece(node)?;
+        let Rounded(rect) = view.border_box(piece)?;
+        let edges = view.edges(piece)?;
+        let content_w = (rect.width
+            - edges.border.left
+            - edges.border.right
+            - edges.padding.left
+            - edges.padding.right)
+            .max(0.0);
+        let content_h = (rect.height
+            - edges.border.top
+            - edges.border.bottom
+            - edges.padding.top
+            - edges.padding.bottom)
+            .max(0.0);
+        Some([content_w, content_h, rect.width, rect.height])
+    }
+
+    /// Visit the records below `start` with the matrix that places each one, composed on the way
+    /// down from `start_matrix`.
+    pub(crate) fn visit_placed(
+        &self,
+        start: u32,
+        start_matrix: [f32; 6],
+        visit: &mut dyn FnMut(u32, [f32; 6]) -> bool,
+    ) {
+        let view = self.view();
+        let transform = self.transform(view);
+        let root = RecordPiece(start);
+        let mut stack: Vec<(RecordPiece, [f32; 6])> = view
+            .all_children(root)
+            .map(|child| (child, start_matrix))
+            .collect();
+        while let Some((piece, outer)) = stack.pop() {
+            let Some(Rounded(rect)) = view.border_box(piece) else {
+                continue;
+            };
+            let position = query::mat_translate(rect.x, rect.y);
+            let own = match transform.transform_of(piece) {
+                Some(matrix) => {
+                    let origin = transform.transform_origin_pct(piece).unwrap_or([0.5, 0.5]);
+                    let (ox, oy) = (rect.width * origin[0], rect.height * origin[1]);
+                    query::mat_mul(position, query::transform_about(matrix, ox, oy))
+                }
+                None => position,
+            };
+            let matrix = query::mat_mul(outer, own);
+            if visit(piece.0, matrix) {
+                stack.extend(view.all_children(piece).map(|child| (child, matrix)));
+            }
+        }
+    }
+
+    fn transformed_scroll_extent(
+        &self,
+        container: RecordPiece,
+        view: RecordView<'a>,
+        scroll_view: &ScrollView<'_, '_>,
+    ) -> (f32, f32) {
+        let transform = self.transform(view);
+        let mut max_x = 0.0f32;
+        let mut max_y = 0.0f32;
+        let mut has_transform = false;
+        self.visit_placed(container.0, query::IDENTITY, &mut |id, matrix| {
+            let piece = RecordPiece(id);
+            if scroll_view.is_fixed_position(piece).unwrap_or(false) {
+                return false;
+            }
+            if transform.transform_of(piece).is_some() {
+                has_transform = true;
+            }
+            let Some(Rounded(rect)) = view.border_box(piece) else {
+                return false;
+            };
+            let local = query::rect(0.0, 0.0, rect.width, rect.height);
+            let bbox = query::transform_local_rect(matrix, local);
+            max_x = max_x.max(bbox.x + bbox.width);
+            max_y = max_y.max(bbox.y + bbox.height);
+            !scroll_view.clips_overflow(piece).unwrap_or(false)
+        });
+        if has_transform {
+            (max_x, max_y)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Client and scroll metrics of a node from the records.
+    pub(crate) fn scroll_metrics(
+        &self,
+        node: NodeId,
+        scroll: &ScrollState,
+    ) -> Option<ScrollMetrics> {
+        let view = self.view();
+        let piece = view.first_piece(node)?;
+        let Rounded(rect) = view.border_box(piece)?;
+        let edges = view.edges(piece)?;
+        let scroll_view: ScrollView<'a, 'static> =
+            ScrollView::without_text(self.doc, self.records, view);
+        let fallback = PhysicalSize {
+            width: rect.width,
+            height: rect.height,
+        };
+        let mut overflow = scroll_view.scroll_overflow(piece).unwrap_or(fallback);
+        let (extent_w, extent_h) = self.transformed_scroll_extent(piece, view, &scroll_view);
+        overflow.width = overflow.width.max(extent_w);
+        overflow.height = overflow.height.max(extent_h);
+        let border = edges.border;
+        let client_width = (rect.width - border.left - border.right).max(0.0);
+        let client_height = (rect.height - border.top - border.bottom).max(0.0);
+        let offset =
+            FragmentId::from_index(piece.0).map_or(PhysicalPoint::default(), |id| scroll.get(id));
+        Some(ScrollMetrics {
+            client_width,
+            client_height,
+            scroll_width: overflow.width.max(client_width),
+            scroll_height: overflow.height.max(client_height),
+            scroll_left: offset.x,
+            scroll_top: offset.y,
+        })
+    }
+
+    /// Scrollable overflow excess of a node's children, as the old fragment answer gives it.
+    pub(crate) fn scroll_excess_from_metrics(
+        &self,
+        node: NodeId,
+        metrics: ScrollMetrics,
+    ) -> Option<(f32, f32)> {
+        let view = self.view();
+        let piece = view.first_piece(node)?;
+        let Rounded(rect) = view.border_box(piece)?;
+        let border = view.edges(piece)?.border;
+        let scroll_view: ScrollView<'a, 'static> =
+            ScrollView::without_text(self.doc, self.records, view);
+        let (raw_w, raw_h) = if border.right > 0.0 || border.bottom > 0.0 {
+            let mut max_x = 0.0f32;
+            let mut max_y = 0.0f32;
+            for child in view.all_children(piece) {
+                if scroll_view.is_fixed_position(child).unwrap_or(false) {
+                    continue;
+                }
+                let Some(Rounded(child_rect)) = view.border_box(child) else {
+                    continue;
+                };
+                let scroll = scroll_view.scroll_overflow(child).unwrap_or(PhysicalSize {
+                    width: child_rect.width,
+                    height: child_rect.height,
+                });
+                let clips = scroll_view.clips_overflow(child).unwrap_or(false);
+                let (content_w, content_h) = if clips {
+                    (child_rect.width, child_rect.height)
+                } else {
+                    (scroll.width, scroll.height)
+                };
+                let margin = view.margin(child).unwrap_or_default();
+                max_x = max_x
+                    .max(child_rect.x + content_w)
+                    .max(child_rect.x + child_rect.width + margin.right);
+                max_y = max_y
+                    .max(child_rect.y + content_h)
+                    .max(child_rect.y + child_rect.height + margin.bottom);
+            }
+            (max_x, max_y)
+        } else {
+            (0.0, 0.0)
+        };
+        Some((
+            axis_overflow_excess(metrics.scroll_width, rect.width, border.right, raw_w),
+            axis_overflow_excess(metrics.scroll_height, rect.height, border.bottom, raw_h),
+        ))
     }
 }
