@@ -69,6 +69,16 @@ impl StringArena {
         }
     }
 
+    pub(super) fn forget_dead_literals(&mut self) {
+        let dynamic = &self.dynamic;
+        self.literals.retain(|&hash, &mut id| {
+            Self::raw(id)
+                .filter(|&raw| dynamic.is_clean(raw))
+                .and_then(|raw| dynamic.get_raw(raw))
+                .is_some_and(|data| data.hash == hash)
+        });
+    }
+
     /// Only keeps the table from growing for ever, as nothing trusts an old id. So it is enough
     /// after a full collection, while the frequent small ones would visit every literal.
     pub(super) fn forget_freed_literals(&mut self) {

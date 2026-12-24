@@ -11,7 +11,8 @@ use crate::value::{ObjectId, Value};
 
 pub(crate) use code::{Code, ReachedCode};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
-pub(crate) use mark::Work;
+pub(crate) use mark::{Begin, Work};
+pub(crate) use steps::Marking;
 
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod burst_tests;
@@ -28,6 +29,7 @@ mod mark;
 mod pace_tests;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod part_tests;
+pub(crate) mod steps;
 mod sweep;
 mod weak;
 #[cfg(test)]
@@ -309,7 +311,13 @@ fn run<V>(
     kind: Kind,
     code: Option<Code<'_>>,
 ) -> GcStats {
+    if heap.phases.unswept.is_some() {
+        heap.complete_sweep();
+    }
     let full = kind != Kind::Young;
+    if full {
+        heap.phases.marking = None;
+    }
     #[cfg(test)]
     if !full {
         check::every_write_was_noted(heap);
@@ -328,10 +336,21 @@ fn run<V>(
     };
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
+    if kind == Kind::Full
+        && let Some(stats) =
+            sweep::begin_lazy_sweep(heap, &work, host, bytes_before, young_died, chunks_freed)
+    {
+        work.cap_retained();
+        heap.roots.mark_work = work;
+        return stats;
+    }
     let stats = GcStats {
         chunks_freed,
         ..sweep::sweep(heap, &work, host)
     };
+    if !heap.phases.watched.ids.is_empty() {
+        heap.prune_watched(full);
+    }
     work.cap_retained();
     heap.roots.mark_work = work;
     if full {

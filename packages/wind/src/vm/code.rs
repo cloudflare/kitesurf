@@ -83,6 +83,7 @@ impl Vm {
             && live.saturating_add(compile) >= self.heap.full_gc_threshold()
         {
             self.collect_all(host, false);
+            self.heap.complete_sweep();
             self.heap.note_pre_compile_collection(live);
             return;
         }

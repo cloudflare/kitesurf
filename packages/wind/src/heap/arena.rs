@@ -12,6 +12,10 @@ use super::parts::Parts;
 use super::trim::MIN_TRIM_BYTES;
 use crate::value::Value;
 
+mod pieces;
+
+pub(crate) use pieces::{ArenaSweep, PIECE};
+
 /// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
 /// a fraction of what a small heap may gain between two collections.
 const UNNOTICED_BYTES: usize = 128 * 1024;
@@ -382,6 +386,62 @@ impl<T: BufferBytes> Arena<T> {
         }
         self.slots.push(Some(value));
         (self.slots.len() - 1) as u32
+    }
+
+    #[inline(always)]
+    fn pop_free(&mut self) -> Option<(u32, &mut Option<T>)> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        self.meta.unused = last;
+        Some((raw, slot))
+    }
+
+    #[inline(always)]
+    pub(crate) fn alloc_with_fallback(
+        &mut self,
+        value: T,
+        bytes: usize,
+        fallback: impl FnOnce(&mut Self),
+    ) -> u32 {
+        self.meta.bytes += bytes + Self::SLOT_BYTES;
+        if let Some((raw, slot)) = self.pop_free() {
+            *slot = Some(value);
+            return raw;
+        }
+        self.alloc_fallback_slow(value, fallback)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_fallback_slow(&mut self, value: T, fallback: impl FnOnce(&mut Self)) -> u32 {
+        fallback(self);
+        if let Some((raw, slot)) = self.pop_free() {
+            *slot = Some(value);
+            return raw;
+        }
+        if self.slots.len() == self.slots.capacity() {
+            return self.push_slot_cold(value);
+        }
+        self.slots.push(Some(value));
+        (self.slots.len() - 1) as u32
+    }
+
+    pub(super) fn cover_new_slots(&mut self) {
+        self.meta.clean.resize(self.slots.len());
+    }
+
+    pub(super) fn has_written(&self) -> bool {
+        !self.meta.written.is_empty() || !self.meta.parts.is_empty()
+    }
+
+    pub(crate) fn clean_count(&self) -> usize {
+        self.meta.clean.count()
+    }
+
+    pub(crate) fn buffer_bytes_with_pending(&self, free_pending: usize) -> usize {
+        let live = (self.slots.len() - 1).saturating_sub(self.meta.unused + free_pending);
+        self.meta.bytes.saturating_sub(live * Self::SLOT_BYTES)
     }
 
     /// Allocates a slot and returns its nonzero one-based index.

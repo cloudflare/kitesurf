@@ -20,10 +20,13 @@ pub mod promise;
 pub(crate) mod room;
 mod trace;
 mod trim;
+mod unswept;
+mod watched;
 #[cfg(test)]
 mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
+pub(crate) use arena::ArenaSweep;
 pub use data::{
     ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
     FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackFrame,
@@ -366,7 +369,8 @@ pub struct Heap {
     freed_count: u64,
     gc_count: u64,
     gc_threshold: usize,
-    pace: pace::Pace,
+    pub(crate) pace: pace::Pace,
+    pub(crate) phases: unswept::Phases,
 }
 
 impl Default for Heap {
@@ -428,6 +432,7 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            phases: unswept::Phases::default(),
         }
     }
 
@@ -497,20 +502,9 @@ impl Heap {
     }
 
     pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
-        self.gc_count += 1;
-        self.allocs_since_gc = [0; 4];
+        self.note_collection();
         let live = self.live_bytes();
-        if full {
-            self.pace
-                .after_full(live, self.external.bytes(), young_died);
-            if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
-                self.pace.clear_compile_backoff();
-            }
-        } else {
-            self.pace.after_young(bytes_before, live);
-        }
-        self.gc_threshold = self.pace.next_at();
-        self.expect_growth();
+        self.set_pace(full, bytes_before, live, self.external.bytes(), young_died);
     }
 
     /// Tells the next young collection to read an old object again. Only the first write after
@@ -785,7 +779,7 @@ impl Heap {
         if self.class_of_granule(id.raw()).is_none() {
             return false;
         }
-        self.kind_of(id) != ObjectKind::Free
+        self.kind_of(id) != ObjectKind::Free && !self.is_condemned(id)
     }
 
     /// Allocates an object cell of `class` with `header`.

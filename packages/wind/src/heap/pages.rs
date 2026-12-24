@@ -149,6 +149,9 @@ impl Heap {
         self.ask_for_look();
         self.ensure_arena_room();
         let index = class.index();
+        if self.pages.free[index].is_empty() && self.phases.unswept.is_some() {
+            self.sweep_for_page(class);
+        }
         if let Some(head) = self.pages.free[index].pop() {
             self.pages.used.push(head >> PAGE_SHIFT);
             self.free_heads[index] = self.cells[head as usize][0] as u32;
@@ -233,6 +236,165 @@ impl Heap {
         swept
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reset_active_pages_for_full_sweep(&mut self) {
+        self.free_heads = [0; 4];
+        self.bump_next = [0; 4];
+        self.bump_end = [0; 4];
+        self.pages.used.clear();
+        self.pages.free = Default::default();
+    }
+
+    pub(super) fn free_early(
+        &mut self,
+        id: ObjectId,
+        dispose: &mut impl FnMut(&mut Self, ObjectId, &ObjHeader),
+    ) -> bool {
+        let Some(class) = self.class_of_granule(id.raw()) else {
+            return false;
+        };
+        let header = self.read_header_raw(id.raw());
+        if header.kind == ObjectKind::Free {
+            return false;
+        }
+        dispose(self, id, &header);
+        let start = id.raw() as usize;
+        if cfg!(feature = "gc_zeal") {
+            let end = start + class.granules_per_cell() as usize;
+            self.cells[start..end].fill([DEAD_POISON_BITS; 2]);
+        }
+        let free_word3 =
+            (u64::from(ObjectKind::Free.as_u8()) << 16) | (u64::from(class.inline_slots()) << 24);
+        self.cells[start + 1][1] = free_word3;
+        self.cells[start][0] = 0;
+        self.live_bytes = self.live_bytes.saturating_sub(class.cell_bytes() as usize);
+        self.freed_count += 1;
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_swept_cell_lazy(
+        &mut self,
+        granule: u32,
+        class: SlabClass,
+        free_word3: u64,
+        head: u32,
+    ) {
+        let start = granule as usize;
+        if cfg!(feature = "gc_zeal") {
+            let end = start + class.granules_per_cell() as usize;
+            self.cells[start..end].fill([DEAD_POISON_BITS; 2]);
+        }
+        self.cells[start + 1][1] = free_word3;
+        self.cells[start][0] = u64::from(head);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sweep_page_eager(
+        &mut self,
+        page: u32,
+        dispose: &mut impl FnMut(&mut Self, ObjectId, &ObjHeader),
+    ) -> Swept {
+        let mut swept = Swept::default();
+        let class = self.page_class.get(page as usize).copied();
+        let Some(class) = class.and_then(SlabClass::from_u8) else {
+            return swept;
+        };
+        let free_word3 =
+            (u64::from(ObjectKind::Free.as_u8()) << 16) | (u64::from(class.inline_slots()) << 24);
+        let starts = &CELL_STARTS[class.index()];
+        let page_base = page << PAGE_SHIFT;
+        let mark_base = page as usize * PAGE_WORDS;
+        let mut head = 0u32;
+        for at in (0..PAGE_WORDS).rev() {
+            let marks = self.marks.word(mark_base + at);
+            let mut absent = starts[at] & !marks;
+            let word_base = page_base + at as u32 * 64;
+            while absent != 0 {
+                let Self {
+                    cells, elements, ..
+                } = self;
+                let Some((granule, header)) = sweep_word_fast(
+                    cells.as_mut_slice(),
+                    elements,
+                    &mut absent,
+                    word_base,
+                    free_word3,
+                    &mut head,
+                    &mut swept,
+                ) else {
+                    break;
+                };
+                if let Some(id) = ObjectId::from_raw(granule) {
+                    dispose(self, id, &header);
+                }
+                self.clear_swept_cell_lazy(granule, class, free_word3, head);
+                head = granule;
+                swept.freed += 1;
+            }
+        }
+        if head != 0 {
+            self.pages.free[class.index()].push(head);
+        }
+        let bytes = swept.freed * class.cell_bytes() as usize;
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.freed_count += swept.freed as u64;
+        swept
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sweep_lazy_page(&mut self, page: u32) -> Swept {
+        let mut swept = Swept::default();
+        let class = self.page_class.get(page as usize).copied();
+        let Some(class) = class.and_then(SlabClass::from_u8) else {
+            return swept;
+        };
+        let free_word3 =
+            (u64::from(ObjectKind::Free.as_u8()) << 16) | (u64::from(class.inline_slots()) << 24);
+        let starts = &CELL_STARTS[class.index()];
+        let page_base = page << PAGE_SHIFT;
+        let mark_base = page as usize * PAGE_WORDS;
+        let mut head = 0u32;
+        for at in (0..PAGE_WORDS).rev() {
+            let marks = self.marks.word(mark_base + at);
+            let mut absent = starts[at] & !marks;
+            let word_base = page_base + at as u32 * 64;
+            while absent != 0 {
+                let Self {
+                    cells, elements, ..
+                } = self;
+                let Some((granule, header)) = sweep_word_fast(
+                    cells.as_mut_slice(),
+                    elements,
+                    &mut absent,
+                    word_base,
+                    free_word3,
+                    &mut head,
+                    &mut swept,
+                ) else {
+                    break;
+                };
+                if let Some(id) = ObjectId::from_raw(granule) {
+                    self.free_slots_lazy(id, &header);
+                }
+                self.clear_swept_cell_lazy(granule, class, free_word3, head);
+                head = granule;
+                swept.freed += 1;
+            }
+        }
+        if head != 0 {
+            self.pages.free[class.index()].push(head);
+        }
+        let bytes = swept.freed * class.cell_bytes() as usize;
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.freed_count += swept.freed as u64;
+        swept
+    }
+
     /// Drops the pages behind the last live object, which only the marks of a full collection can
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
     pub(super) fn trim_pages(&mut self, at_once: bool) {
@@ -241,7 +403,8 @@ impl Heap {
         if bytes < MIN_TRIM_BYTES || (!at_once && needed * 2 > bytes) {
             return;
         }
-        let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
+        let last = (self.marks.last().unwrap_or(0) >> PAGE_SHIFT)
+            .max(self.pages.used.iter().copied().max().unwrap_or(0));
         let len_for = |last: u32| (last as usize + 1) * PAGE_GRANULES as usize;
         if len_for(last) * 2 > self.cells.capacity() {
             return;

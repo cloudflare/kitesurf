@@ -28,11 +28,20 @@ const PLAIN_PROMISE_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Begin {
+    Afresh,
+    WithWritten,
+}
+
 /// What a collection still has to look at, and the weak collections it came across. Those are
 /// dealt with at the end, when it is known what has died.
+#[derive(Clone)]
 pub(crate) struct Work {
-    values: Vec<Value>,
-    upvalues: Vec<UpvalId>,
+    pub(super) values: Vec<Value>,
+    pub(super) upvalues: Vec<UpvalId>,
+    pub(super) followed: usize,
+    pub(super) again: Vec<ObjectId>,
     pub(super) visited: usize,
     pub(crate) full: bool,
     /// Set while a full collection also finds out which code is alive.
@@ -110,6 +119,8 @@ impl Work {
         Self {
             values: Vec::new(),
             upvalues: Vec::new(),
+            followed: 0,
+            again: Vec::new(),
             visited: 0,
             full: false,
             code: None,
@@ -129,6 +140,8 @@ impl Work {
     pub(super) fn clear(&mut self) {
         self.values.clear();
         self.upvalues.clear();
+        self.followed = 0;
+        self.again.clear();
         self.visited = 0;
         self.full = false;
         self.code = None;
@@ -150,6 +163,7 @@ impl Work {
         self.clear();
         cap_list(&mut self.values);
         cap_list(&mut self.upvalues);
+        cap_list(&mut self.again);
         cap_list(&mut self.weak_maps);
         cap_list(&mut self.weak_sets);
         cap_list(&mut self.weak_refs);
@@ -163,6 +177,7 @@ impl Work {
     pub(crate) fn trim(&mut self) {
         crate::heap::trim_list(&mut self.values);
         crate::heap::trim_list(&mut self.upvalues);
+        crate::heap::trim_list(&mut self.again);
         crate::heap::trim_list(&mut self.weak_maps);
         crate::heap::trim_list(&mut self.weak_sets);
         crate::heap::trim_list(&mut self.weak_refs);
@@ -259,9 +274,138 @@ impl Drop for RestoreWork<'_> {
     }
 }
 
+pub(super) fn step_roots(heap: &mut Heap, work: &mut Work, begin: Begin, roots: &[Value]) {
+    let written = heap.begin_step_collection(work, begin);
+    work.again.extend(written);
+    for roots in [heap.roots.values(), roots, &heap.keep_during_job] {
+        for &value in roots {
+            work.value(value);
+        }
+    }
+}
+
+pub(super) fn hold_shared(heap: &Heap, work: &mut Work) {
+    hold_open_cells(heap, work);
+    let symbols = &heap.symbols;
+    for raw in symbols.candidates(work.full) {
+        let id = SymbolId(raw + SymbolId::WELL_KNOWN_COUNT - 1);
+        if symbols.get_raw(raw).is_some_and(|symbol| symbol.pinned) || heap.shapes.names_symbol(id)
+        {
+            work.value(Value::from_symbol(id));
+        }
+    }
+}
+
 enum Pending {
     Scan(ObjectId),
     Other(Value),
+}
+
+#[inline(never)]
+pub(super) fn drain_some(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
+    MARK_WORK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        core::mem::swap(&mut *guard, work);
+        let restore = RestoreWork {
+            slot: &mut guard,
+            caller: work,
+        };
+        drain_some_in(heap, restore.slot, end)
+    })
+}
+
+#[inline(always)]
+fn drain_some_in(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
+    if work.values.capacity() == 0 {
+        work.values.reserve(256);
+    }
+    loop {
+        if work.followed >= end {
+            return false;
+        }
+        let budget = end - work.followed;
+        let (newly_old, visited, followed, pending) = {
+            let Heap {
+                cells,
+                marks,
+                strings,
+                elements,
+                promises,
+                ..
+            } = heap;
+            drain_fast_to(
+                cells.as_mut_slice(),
+                marks.words_mut(),
+                strings,
+                elements,
+                promises,
+                work,
+                budget,
+            )
+        };
+        heap.became_old += newly_old;
+        work.visited += visited;
+        work.followed += followed;
+        if let Some(pending) = pending {
+            match pending {
+                Pending::Scan(id) => {
+                    let mut header = heap.read_header_raw(id.raw());
+                    scan(heap, work, id, &mut header);
+                }
+                Pending::Other(value) => mark_other(heap, work, value),
+            }
+            continue;
+        }
+        if work.followed >= end {
+            return false;
+        }
+        if let Some(id) = work.upvalues.pop() {
+            if let Some(cell) = heap.upvalues.settle(id.raw()) {
+                cell.trace(work);
+            }
+            work.followed += 1;
+            continue;
+        }
+        if let Some(id) = work.again.pop() {
+            read_again(heap, work, id);
+            work.followed += 1;
+            continue;
+        }
+        return true;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_again(heap: &mut Heap, work: &mut Work, id: ObjectId) {
+    let raw = id.raw();
+    if !heap.marks.contains(raw) {
+        return;
+    }
+    let index = raw as usize;
+    let Some([first, second]) = heap.cells.get(index..index + 2) else {
+        return;
+    };
+    let (word0, word1, word3) = (first[0], first[1], second[1]);
+    if word3 & u64::from(FLAG_CLEAN) != 0 {
+        return;
+    }
+    heap.mark_clean(id);
+    if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_ORDINARY {
+        work.visited += 1;
+        scan_plain_fast(
+            &heap.cells,
+            heap.marks.words(),
+            &heap.strings,
+            work,
+            index,
+            word0,
+            word3,
+        );
+        return;
+    }
+    let mut header = heap.read_header_raw(raw);
+    scan(heap, work, id, &mut header);
 }
 
 #[inline(never)]
@@ -369,6 +513,50 @@ fn drain_fast(
         }
     }
     (newly_old, visited, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn drain_fast_to(
+    cells: &mut [[u64; 2]],
+    marks: &mut [u64],
+    strings: &mut StringArena,
+    elements: &mut ElementsArena,
+    promises: &mut Arena<PromiseData>,
+    work: &mut Work,
+    budget: usize,
+) -> (i64, usize, usize, Option<Pending>) {
+    let mut newly_old = 0i64;
+    let mut visited = 0usize;
+    let mut followed = 0usize;
+    while followed < budget {
+        let Some(value) = work.values.pop() else {
+            break;
+        };
+        followed += 1;
+        if let Some(id) = value.as_object() {
+            let pending = mark_object_fast(
+                cells,
+                marks,
+                strings,
+                elements,
+                promises,
+                work,
+                id,
+                value,
+                &mut newly_old,
+                &mut visited,
+            );
+            if let Some(pending) = pending {
+                return (newly_old, visited, followed, Some(pending));
+            }
+        } else if let Some(id) = value.as_string() {
+            mark_string_fast(strings, work, id);
+        } else {
+            return (newly_old, visited, followed, Some(Pending::Other(value)));
+        }
+    }
+    (newly_old, visited, followed, None)
 }
 
 #[allow(clippy::too_many_arguments)]

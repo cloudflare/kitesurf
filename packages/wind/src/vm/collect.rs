@@ -8,6 +8,7 @@
 use super::Vm;
 use super::frame::{FRAME_IS_GENERATOR, MAX_CALL_DEPTH, PendingCompletion};
 use crate::gc::GcStats;
+use crate::gc::steps;
 use crate::host::HostHooks;
 use crate::value::Value;
 
@@ -47,13 +48,35 @@ impl Vm {
 
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        if self.heap.phases.unswept.is_some() {
+            self.heap.sweep_step();
+            self.adopt_texts();
+            return GcStats::default();
+        }
+        if let Some(count) = self.heap.next_step() {
+            return self.mark_some(host, count);
+        }
         if !self.heap.wants_full_collection() {
             return self.collect_young(host);
+        }
+        if !self.installing_builtins
+            && let Some(limit) = self.heap.limit_of_steps()
+        {
+            host.before_gc(self);
+            self.drop_unused_registers();
+            let mut roots = Vec::new();
+            self.visit_roots(&mut |value| roots.push(value));
+            self.chunks.constants_are_marked();
+            steps::start(&mut self.heap, &roots, limit);
+            return GcStats::default();
         }
         self.collect_all(host, false)
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        if self.heap.phases.marking.is_some() {
+            return self.collect_all(host, false);
+        }
         host.before_gc(self);
         self.drop_unused_registers();
         let mut roots = Vec::new();
@@ -78,6 +101,26 @@ impl Vm {
             roots.retain(|value| !heap.is_settled(*value));
         }
         let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
+        self.adopt_texts();
+        stats
+    }
+
+    fn mark_some(&mut self, host: &mut dyn HostHooks<Vm>, count: usize) -> GcStats {
+        if !steps::advance(&mut self.heap, count) {
+            return GcStats::default();
+        }
+        host.before_gc(self);
+        self.drop_unused_registers();
+        let mut roots = Vec::new();
+        let mut add = |value| {
+            if cfg!(test) || !self.heap.is_settled(value) {
+                roots.push(value);
+            }
+        };
+        self.visit_data_roots(&mut add);
+        self.chunks.visit_new_constants(&mut add);
+        self.chunks.constants_are_marked();
+        let stats = steps::finish(&mut self.heap, &roots, host);
         self.adopt_texts();
         stats
     }
