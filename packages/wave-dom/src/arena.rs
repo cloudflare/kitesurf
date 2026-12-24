@@ -71,6 +71,7 @@ impl<T> ChunkStore<T> {
         let offset = self.slots_allocated & Self::CHUNK_MASK;
         if offset == 0 {
             let capacity = if self.chunks.is_empty() {
+                self.chunks.reserve_exact(8);
                 Self::CHUNK_LEN.min(32)
             } else {
                 Self::CHUNK_LEN
@@ -80,7 +81,8 @@ impl<T> ChunkStore<T> {
         let chunk = &mut self.chunks[chunk_index];
         debug_assert!(chunk.len() < Self::CHUNK_LEN);
         if chunk_index == 0 && chunk.len() == chunk.capacity() && chunk.len() < Self::CHUNK_LEN {
-            let target = chunk.capacity().saturating_mul(2).min(Self::CHUNK_LEN);
+            // Grow fourfold so the first chunk reaches its full size in fewer moves and copies.
+            let target = chunk.capacity().saturating_mul(4).min(Self::CHUNK_LEN);
             chunk.reserve_exact(target - chunk.len());
         }
         chunk.push(value);

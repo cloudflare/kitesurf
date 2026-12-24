@@ -76,8 +76,9 @@ impl SelectorVisitor for SelectorFeatures {
 
     fn visit_simple_selector(&mut self, component: &Component<SelectorImpl>) -> bool {
         self.has_relative |= matches!(component, Component::Has(_));
-        self.counts_some |= matches!(component, Component::NthOf(_));
-        self.has_sibling |= self.counts_some;
+        let nth_of = matches!(component, Component::NthOf(_));
+        self.counts_some |= nth_of;
+        self.has_sibling |= nth_of;
         let end = match component {
             Component::Nth(data) => EndReach::of(data.ty, data.an_plus_b),
             // The siblings that count can be anywhere, with any number of others between them.

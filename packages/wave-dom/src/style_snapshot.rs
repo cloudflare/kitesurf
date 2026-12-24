@@ -126,31 +126,27 @@ impl Document {
         false
     }
 
+    fn any_origin(&self, check: impl Fn(&style::stylist::CascadeData) -> bool) -> bool {
+        self.stylist.iter_origins().any(|(data, _)| check(data))
+    }
+
     fn has_nth_of_attribute_dependency(&self, local: &LocalName) -> bool {
         let local = style::LocalName::from(&**local);
-        self.stylist
-            .iter_origins()
-            .any(|(data, _)| data.might_have_nth_of_attribute_dependency(&local))
+        self.any_origin(|data| data.might_have_nth_of_attribute_dependency(&local))
     }
 
     fn has_nth_of_class_dependency(&self, class: &str) -> bool {
         let atom = style::Atom::from(class);
-        self.stylist
-            .iter_origins()
-            .any(|(data, _)| data.might_have_nth_of_class_dependency(&atom))
+        self.any_origin(|data| data.might_have_nth_of_class_dependency(&atom))
     }
 
     fn has_nth_of_id_dependency(&self, id: &str) -> bool {
         let atom = style::Atom::from(id);
-        self.stylist
-            .iter_origins()
-            .any(|(data, _)| data.might_have_nth_of_id_dependency(&atom))
+        self.any_origin(|data| data.might_have_nth_of_id_dependency(&atom))
     }
 
     fn has_nth_of_state_dependency(&self, state: ElementState) -> bool {
-        self.stylist
-            .iter_origins()
-            .any(|(data, _)| data.has_nth_of_state_dependency(state))
+        self.any_origin(|data| data.has_nth_of_state_dependency(state))
     }
 
     fn has_any_nth_of_state_dependency(&self) -> bool {
