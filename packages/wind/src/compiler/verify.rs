@@ -273,9 +273,7 @@ fn second_word(code: &[u32], pc: usize, missing: &str) -> Result<u32, JsError> {
     code.get(pc + 1).copied().ok_or_else(|| invalid(missing))
 }
 
-#[cold]
 #[inline(never)]
-#[optimize(size)]
 fn verify_ext(
     code: &[u32],
     limits: VerifyLimits<'_>,
@@ -539,7 +537,7 @@ fn verify_ext(
     Ok(())
 }
 
-#[optimize(size)]
+#[inline]
 pub(crate) fn sign_extend_24(value: u32) -> i64 {
     let raw = (value & 0x00FF_FFFF) as i32;
     i64::from((raw << 8) >> 8)
@@ -813,9 +811,6 @@ fn switch_table_error(pc: usize) -> JsError {
     invalid(message)
 }
 
-#[cold]
-#[inline(never)]
-#[optimize(size)]
 fn verify_switch(
     code: &[u32],
     consts: &[Value],
@@ -867,23 +862,47 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
 }
 
 #[inline]
-#[optimize(size)]
 fn is_boundary(boundaries: &[u64], pc: usize) -> bool {
     boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0
+}
+
+#[inline]
+fn ends_with_safe_op(code_len: usize, last_pc: usize, word: u32) -> bool {
+    match decode_op(word) {
+        Opcode::Return => true,
+        Opcode::Ext => last_pc + 2 == code_len && decode_a(word) == ExtOp::Throw as u8,
+        _ => false,
+    }
 }
 
 #[cold]
 #[inline(never)]
 #[optimize(size)]
+fn max_regs_error(max_regs: u16) -> JsError {
+    let mut message = String::with_capacity(48);
+    message.push_str("invalid max_regs ");
+    push_u64(&mut message, u64::from(max_regs));
+    message.push_str(" (expected 1..=65535)");
+    invalid(message)
+}
+
+#[inline]
 fn verify_header(body: &ChunkBody) -> Result<(), JsError> {
     if body.max_regs == 0 {
-        let mut message = String::with_capacity(48);
-        message.push_str("invalid max_regs ");
-        push_u64(&mut message, u64::from(body.max_regs));
-        message.push_str(" (expected 1..=65535)");
-        return Err(invalid(message));
+        return Err(max_regs_error(body.max_regs));
     }
-    if !ends_safely_code(&body.code) {
+    let code = &body.code;
+    let last = match code.last() {
+        Some(&word) => word,
+        None => return Err(invalid("code does not end with a return or throw")),
+    };
+    // The verifier loop confirms the last instruction, so common endings skip a second scan.
+    let quick_end = decode_op(last) == Opcode::Return
+        || code
+            .len()
+            .checked_sub(2)
+            .is_some_and(|index| ends_with_safe_op(code.len(), index, code[index]));
+    if !quick_end && !ends_safely_code(code) {
         return Err(invalid("code does not end with a return or throw"));
     }
     if !body.spans.is_empty() && body.spans.len() != body.code.len() {
@@ -895,43 +914,60 @@ fn verify_header(body: &ChunkBody) -> Result<(), JsError> {
 #[cold]
 #[inline(never)]
 #[optimize(size)]
+fn body_start_error(body_start: usize) -> JsError {
+    let mut message = String::with_capacity(40);
+    message.push_str("invalid body start ");
+    push_u64(&mut message, body_start as u64);
+    invalid(message)
+}
+
+#[inline]
 fn verify_body_start(body_start: usize, len: usize, boundaries: &[u64]) -> Result<(), JsError> {
-    if body_start >= len || !is_boundary(boundaries, body_start) {
-        let mut message = String::with_capacity(40);
-        message.push_str("invalid body start ");
-        push_u64(&mut message, body_start as u64);
-        return Err(invalid(message));
+    if body_start < len && is_boundary(boundaries, body_start) {
+        return Ok(());
     }
-    Ok(())
+    Err(body_start_error(body_start))
 }
 
 #[cold]
 #[inline(never)]
 #[optimize(size)]
+fn jump_oob_error(pc: usize, target: i64) -> JsError {
+    let mut message = String::with_capacity(48);
+    message.push_str("jump at pc ");
+    push_u64(&mut message, pc as u64);
+    message.push_str(" targets ");
+    if target < 0 {
+        message.push('-');
+    }
+    push_u64(&mut message, target.unsigned_abs());
+    message.push_str(" outside code");
+    invalid(message)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn jump_boundary_error(pc: usize, target: i64) -> JsError {
+    let mut message = String::with_capacity(64);
+    message.push_str("jump at pc ");
+    push_u64(&mut message, pc as u64);
+    message.push_str(" targets non-instruction boundary ");
+    if target < 0 {
+        message.push('-');
+    }
+    push_u64(&mut message, target.unsigned_abs());
+    invalid(message)
+}
+
+#[inline]
 fn verify_jumps(jumps: &[(usize, i64)], len: usize, boundaries: &[u64]) -> Result<(), JsError> {
     for &(pc, target) in jumps {
-        if target < 0 || target >= len as i64 {
-            let mut message = String::with_capacity(48);
-            message.push_str("jump at pc ");
-            push_u64(&mut message, pc as u64);
-            message.push_str(" targets ");
-            if target < 0 {
-                message.push('-');
-            }
-            push_u64(&mut message, target.unsigned_abs());
-            message.push_str(" outside code");
-            return Err(invalid(message));
+        if target as u64 >= len as u64 {
+            return Err(jump_oob_error(pc, target));
         }
         if !is_boundary(boundaries, target as usize) {
-            let mut message = String::with_capacity(64);
-            message.push_str("jump at pc ");
-            push_u64(&mut message, pc as u64);
-            message.push_str(" targets non-instruction boundary ");
-            if target < 0 {
-                message.push('-');
-            }
-            push_u64(&mut message, target.unsigned_abs());
-            return Err(invalid(message));
+            return Err(jump_boundary_error(pc, target));
         }
     }
     Ok(())
@@ -940,6 +976,37 @@ fn verify_jumps(jumps: &[(usize, i64)], len: usize, boundaries: &[u64]) -> Resul
 #[cold]
 #[inline(never)]
 #[optimize(size)]
+fn handler_range_error(index: usize) -> JsError {
+    let mut message = String::with_capacity(48);
+    message.push_str("exception handler ");
+    push_u64(&mut message, index as u64);
+    message.push_str(" range out of bounds");
+    invalid(message)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn handler_boundary_error(index: usize) -> JsError {
+    let mut message = String::with_capacity(64);
+    message.push_str("exception handler ");
+    push_u64(&mut message, index as u64);
+    message.push_str(" range not on instruction boundary");
+    invalid(message)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn handler_pc_error(index: usize) -> JsError {
+    let mut message = String::with_capacity(48);
+    message.push_str("exception handler ");
+    push_u64(&mut message, index as u64);
+    message.push_str(" handler_pc invalid");
+    invalid(message)
+}
+
+#[inline]
 fn verify_handlers(body: &ChunkBody, boundaries: &[u64]) -> Result<(), JsError> {
     let len = body.code.len();
     for (index, handler) in body.handlers.iter().enumerate() {
@@ -947,34 +1014,20 @@ fn verify_handlers(body: &ChunkBody, boundaries: &[u64]) -> Result<(), JsError> 
         let end = handler.try_end as usize;
         let handler_pc = handler.handler_pc as usize;
         if start > end || end > len {
-            let mut message = String::with_capacity(48);
-            message.push_str("exception handler ");
-            push_u64(&mut message, index as u64);
-            message.push_str(" range out of bounds");
-            return Err(invalid(message));
+            return Err(handler_range_error(index));
         }
         if !is_boundary(boundaries, start) || !is_boundary(boundaries, end) {
-            let mut message = String::with_capacity(64);
-            message.push_str("exception handler ");
-            push_u64(&mut message, index as u64);
-            message.push_str(" range not on instruction boundary");
-            return Err(invalid(message));
+            return Err(handler_boundary_error(index));
         }
         if handler_pc >= len || !is_boundary(boundaries, handler_pc) {
-            let mut message = String::with_capacity(48);
-            message.push_str("exception handler ");
-            push_u64(&mut message, index as u64);
-            message.push_str(" handler_pc invalid");
-            return Err(invalid(message));
+            return Err(handler_pc_error(index));
         }
         check_reg(handler.catch_reg, body.max_regs)?;
     }
     Ok(())
 }
 
-#[cold]
-#[inline(never)]
-#[optimize(size)]
+#[inline]
 fn verify_ic_tables(body: &ChunkBody) -> Result<(), JsError> {
     for (index, ic) in body.ics.iter().enumerate() {
         if ic.kind() == IcKind::Polymorphic {
@@ -1013,6 +1066,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     boundaries.resize(words, 0);
     let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
     let mut pc = 0usize;
+    let mut last = None;
     {
         let boundary_slice: &mut [u64] = &mut boundaries;
         // Hold the word that pc falls in and write it out only when pc leaves it.
@@ -1027,16 +1081,29 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
                 boundary_word = 0;
             }
             boundary_word |= 1u64 << (pc & 63);
-            pc = verify_instruction(code, pc, word, limits, &mut jumps)?;
+            let next = verify_instruction(code, pc, word, limits, &mut jumps)?;
+            last = Some((pc, word));
+            pc = next;
         }
         boundary_slice[boundary_index] = boundary_word;
         if pc != len {
             return Err(invalid("instruction extends past end of code"));
         }
+        let ends_safely = last.is_some_and(|(last_pc, word)| ends_with_safe_op(len, last_pc, word));
+        if !ends_safely {
+            return Err(invalid("code does not end with a return or throw"));
+        }
         boundary_slice[len >> 6] |= 1u64 << (len & 63);
     }
     verify_body_start(body.body_start as usize, len, &boundaries)?;
-    verify_jumps(&jumps, len, &boundaries)?;
-    verify_handlers(body, &boundaries)?;
-    verify_ic_tables(body)
+    if !jumps.is_empty() {
+        verify_jumps(&jumps, len, &boundaries)?;
+    }
+    if !body.handlers.is_empty() {
+        verify_handlers(body, &boundaries)?;
+    }
+    if !body.ics.is_empty() || !body.pics.is_empty() {
+        verify_ic_tables(body)?;
+    }
+    Ok(())
 }

@@ -217,6 +217,46 @@ fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
     Some(false)
 }
 
+#[inline]
+fn is_assignable_lhs(lhs: Lhs, strict: bool) -> bool {
+    matches!(lhs, Lhs::Ident | Lhs::Member)
+        || (!strict && matches!(lhs, Lhs::Eval | Lhs::Arguments))
+}
+
+#[inline]
+fn is_binary_op(kind: TokenKind, allow_in: bool) -> bool {
+    match kind {
+        TokenKind::Punct(
+            Punct::QuestionQuestion
+            | Punct::OrOr
+            | Punct::AndAnd
+            | Punct::BitOr
+            | Punct::BitXor
+            | Punct::BitAnd
+            | Punct::EqEq
+            | Punct::Neq
+            | Punct::EqEqEq
+            | Punct::NeqEq
+            | Punct::Lt
+            | Punct::Le
+            | Punct::Gt
+            | Punct::Ge
+            | Punct::Shl
+            | Punct::Shr
+            | Punct::Ushr
+            | Punct::Plus
+            | Punct::Minus
+            | Punct::Star
+            | Punct::Slash
+            | Punct::Percent
+            | Punct::StarStar,
+        ) => true,
+        TokenKind::Keyword(Kw::Instanceof) => true,
+        TokenKind::Keyword(Kw::In) => allow_in,
+        _ => false,
+    }
+}
+
 fn check_lex(
     atoms: &crate::atom::AtomTable,
     lex: &[BoundName],
@@ -1594,9 +1634,7 @@ impl Parser<'_> {
                     | Punct::NullishAssign
             )
         ) {
-            if !matches!(lhs, Lhs::Ident | Lhs::Member)
-                && !(!self.strict && matches!(lhs, Lhs::Eval | Lhs::Arguments))
-            {
+            if !is_assignable_lhs(lhs, self.strict) {
                 return self.pp_expr_bail();
             }
             self.bump()?;
@@ -1605,40 +1643,26 @@ impl Parser<'_> {
         Ok(Some(if was_cond { Lhs::Other } else { lhs }))
     }
 
+    #[inline]
     fn pp_binary(&mut self, pp: &mut PpState, allow_in: bool) -> PResult<Option<Lhs>> {
-        let (Some(mut lhs), mut unary) = self.pp_unary(pp)? else {
+        let (Some(lhs), unary) = self.pp_unary(pp)? else {
             return self.pp_expr_bail();
         };
+        if !is_binary_op(self.cur.kind, allow_in) {
+            return Ok(Some(lhs));
+        }
+        self.pp_binary_rest(pp, allow_in, unary)
+    }
+
+    #[inline(never)]
+    fn pp_binary_rest(
+        &mut self,
+        pp: &mut PpState,
+        allow_in: bool,
+        mut unary: bool,
+    ) -> PResult<Option<Lhs>> {
         let (mut nullish, mut logic) = (false, false);
-        while matches!(
-            self.cur.kind,
-            TokenKind::Punct(
-                Punct::QuestionQuestion
-                    | Punct::OrOr
-                    | Punct::AndAnd
-                    | Punct::BitOr
-                    | Punct::BitXor
-                    | Punct::BitAnd
-                    | Punct::EqEq
-                    | Punct::Neq
-                    | Punct::EqEqEq
-                    | Punct::NeqEq
-                    | Punct::Lt
-                    | Punct::Le
-                    | Punct::Gt
-                    | Punct::Ge
-                    | Punct::Shl
-                    | Punct::Shr
-                    | Punct::Ushr
-                    | Punct::Plus
-                    | Punct::Minus
-                    | Punct::Star
-                    | Punct::Slash
-                    | Punct::Percent
-                    | Punct::StarStar
-            ) | TokenKind::Keyword(Kw::Instanceof)
-        ) || (allow_in && self.at_kw(Kw::In))
-        {
+        loop {
             match self.cur.kind {
                 TokenKind::Punct(Punct::StarStar) if unary => return self.pp_expr_bail(),
                 TokenKind::Punct(Punct::QuestionQuestion) => {
@@ -1659,62 +1683,73 @@ impl Parser<'_> {
             let (Some(_), u) = self.pp_unary(pp)? else {
                 return self.pp_expr_bail();
             };
-            lhs = Lhs::Other;
             unary = u;
+            if !is_binary_op(self.cur.kind, allow_in) {
+                return Ok(Some(Lhs::Other));
+            }
         }
-        Ok(Some(lhs))
     }
 
+    #[inline]
     fn pp_unary(&mut self, pp: &mut PpState) -> PResult<(Option<Lhs>, bool)> {
-        if matches!(
-            self.cur.kind,
+        match self.cur.kind {
             TokenKind::Punct(Punct::Plus | Punct::Minus | Punct::Tilde | Punct::Not)
-                | TokenKind::Keyword(Kw::Typeof | Kw::Void)
-        ) || (self.ctx.allow_await && self.at_contextual("await"))
-        {
-            self.bump()?;
-            return Ok((self.pp_unary(pp)?.0.map(|_| Lhs::Other), true));
+            | TokenKind::Keyword(Kw::Typeof | Kw::Void) => return self.pp_unary_prefix(pp),
+            TokenKind::Keyword(Kw::Delete) => return self.pp_unary_delete(pp),
+            TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus) => {
+                return self.pp_unary_update(pp);
+            }
+            _ => {}
         }
-        if self.eat_kw(Kw::Delete)? {
-            let (Some(i), _) = self.pp_unary(pp)? else {
-                return Ok((None, true));
-            };
-            return Ok((
-                (!(self.strict && matches!(i, Lhs::Ident | Lhs::Eval | Lhs::Arguments)))
-                    .then_some(Lhs::Other),
-                true,
-            ));
-        }
-        if matches!(
-            self.cur.kind,
-            TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus)
-        ) {
-            self.bump()?;
-            let (Some(i), _) = self.pp_unary(pp)? else {
-                return Ok((None, true));
-            };
-            let ok = matches!(i, Lhs::Ident | Lhs::Member)
-                || (!self.strict && matches!(i, Lhs::Eval | Lhs::Arguments));
-            return Ok((ok.then_some(Lhs::Other), true));
+        if self.ctx.allow_await && self.at_contextual("await") {
+            return self.pp_unary_prefix(pp);
         }
         let Some(lhs) = self.pp_postfix(pp, false)? else {
             return Ok((None, false));
         };
-        if !self.cur.line_terminator_before
-            && matches!(
-                self.cur.kind,
-                TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus)
-            )
+        if matches!(
+            self.cur.kind,
+            TokenKind::Punct(Punct::PlusPlus | Punct::MinusMinus)
+        ) && !self.cur.line_terminator_before
         {
-            let ok = matches!(lhs, Lhs::Ident | Lhs::Member)
-                || (!self.strict && matches!(lhs, Lhs::Eval | Lhs::Arguments));
-            if !ok {
+            if !is_assignable_lhs(lhs, self.strict) {
                 return Ok((None, false));
             }
             self.bump()?;
             return Ok((Some(Lhs::Other), false));
         }
         Ok((Some(lhs), false))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_unary_prefix(&mut self, pp: &mut PpState) -> PResult<(Option<Lhs>, bool)> {
+        self.bump()?;
+        Ok((self.pp_unary(pp)?.0.map(|_| Lhs::Other), true))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_unary_delete(&mut self, pp: &mut PpState) -> PResult<(Option<Lhs>, bool)> {
+        self.bump()?;
+        let (Some(i), _) = self.pp_unary(pp)? else {
+            return Ok((None, true));
+        };
+        let ok = !(self.strict && matches!(i, Lhs::Ident | Lhs::Eval | Lhs::Arguments));
+        Ok((ok.then_some(Lhs::Other), true))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_unary_update(&mut self, pp: &mut PpState) -> PResult<(Option<Lhs>, bool)> {
+        self.bump()?;
+        let (Some(i), _) = self.pp_unary(pp)? else {
+            return Ok((None, true));
+        };
+        Ok((
+            is_assignable_lhs(i, self.strict).then_some(Lhs::Other),
+            true,
+        ))
     }
 
     fn pp_postfix(&mut self, pp: &mut PpState, in_new: bool) -> PResult<Option<Lhs>> {
@@ -1769,6 +1804,7 @@ impl Parser<'_> {
         }
     }
 
+    #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn pp_optional_chain(&mut self, pp: &mut PpState, in_new: bool) -> PResult<bool> {
@@ -1796,8 +1832,16 @@ impl Parser<'_> {
         Ok(true)
     }
 
+    #[inline]
     fn pp_args(&mut self, pp: &mut PpState) -> PResult<bool> {
-        while !self.at_punct(Punct::RParen) && !self.at_eof() {
+        loop {
+            if self.at_punct(Punct::RParen) {
+                self.bump()?;
+                return Ok(true);
+            }
+            if self.at_eof() {
+                break;
+            }
             let _ = self.eat_punct(Punct::Ellipsis)?;
             if self.pp_assign(pp, true)?.is_none() {
                 return Ok(false);
@@ -2048,6 +2092,7 @@ impl Parser<'_> {
         Ok(Some(Lhs::Destruct))
     }
 
+    #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn pp_template(&mut self, pp: &mut PpState, tagged: bool) -> PResult<bool> {

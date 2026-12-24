@@ -207,6 +207,9 @@ impl ScopeFrame {
 
     #[inline(always)]
     pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
+        if self.atoms.is_empty() {
+            return None;
+        }
         if let Some((index, _)) = &self.index {
             return index
                 .get(&atom)
@@ -617,10 +620,8 @@ pub(crate) fn collect_function_vars(
 /// Finds `atom` in the innermost scope frame of `ctx`.
 #[inline]
 fn find_in_scopes(ctx: &FuncCtx, atom: Atom) -> Option<(Binding, usize)> {
-    let mut frame_idx = ctx.scopes.len();
-    while frame_idx > 0 {
-        frame_idx -= 1;
-        if let Some(binding) = ctx.scopes[frame_idx].find(atom) {
+    for (frame_idx, frame) in ctx.scopes.iter().enumerate().rev() {
+        if let Some(binding) = frame.find(atom) {
             return Some((binding, frame_idx));
         }
     }

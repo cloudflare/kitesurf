@@ -217,20 +217,26 @@ fn close_upvalues_where(
     if vm.open_upvals_top <= down_to {
         return;
     }
-    for index in (0..vm.open_upvals.len()).rev() {
-        let entry = vm.open_upvals[index];
-        if entry.slot < down_to {
-            break;
-        }
+    let saved_start = saved.as_ref().map_or(0, |saved| saved.len());
+    // The list is sorted, so only its suffix from `down_to` closes or gets kept.
+    let start = vm.open_upvals.partition_point(|entry| entry.slot < down_to);
+    let mut write = start;
+    for read in start..vm.open_upvals.len() {
+        let entry = vm.open_upvals[read];
         if entry.slot >= fast_end && entry.slot < wide_from {
+            vm.open_upvals[write] = entry;
+            write += 1;
             continue;
         }
-        vm.open_upvals.remove(index);
         if let Some(saved) = saved.as_deref_mut() {
             let offset = (entry.slot - down_to).min(u32::from(u16::MAX)) as u16;
             saved.push((offset, entry.upval));
         }
         close(vm, entry);
+    }
+    vm.open_upvals.truncate(write);
+    if let Some(saved) = saved {
+        saved[saved_start..].reverse();
     }
     let last = vm.open_upvals.last();
     vm.open_upvals_top = last.map_or(0, |entry| entry.slot.saturating_add(1));
