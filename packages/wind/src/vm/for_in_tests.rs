@@ -626,6 +626,47 @@ fn for_in_state_survives_young_gc_and_updates_cursor_cleanly() {
 }
 
 #[test]
+fn for_in_cached_list_respects_proto_elements_and_releases_state_on_exit() {
+    let source = r#"
+        (() => {
+          const o = { a: 1, b: 2, c: 3 };
+          function run(x) {
+            const r = [];
+            for (const k in x) r.push(k + ":" + x[k]);
+            return r.join(",");
+          }
+          const r1 = run(o);
+          const r2 = run(o);
+          Object.prototype[0] = "z";
+          const r3 = run(o);
+          delete Object.prototype[0];
+          const r4 = run(o);
+          let stopped = "";
+          for (const k in o) { stopped += k; if (k === "b") break; }
+          return [r1, r2, r3, r4, stopped].join("|");
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        "a:1,b:2,c:3|a:1,b:2,c:3|a:1,b:2,c:3,0:z|a:1,b:2,c:3|ab"
+    );
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var o = { a: 1, b: 2, c: 3 };
+        function run(n) {
+            var s = 0;
+            for (var i = 0; i < n; i++) {
+                for (var k in o) s += o[k];
+                for (var k in o) { if (k === 'b') break }
+            }
+            return s;
+        }
+        run(20); 0";
+    let before = live_after(&mut engine, setup);
+    let after = live_after(&mut engine, "run(300); 0");
+    assert!(after <= before, "{before} then {after}");
+}
+
+#[test]
 fn for_in_empty_nullish_and_proto_mutations() {
     let source = r#"
         (() => {

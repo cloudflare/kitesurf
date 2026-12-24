@@ -62,17 +62,25 @@ pub(crate) fn for_in_start(
 fn new_state(vm: &mut Vm, target: Value, list: Value) -> Value {
     let header = ObjHeader::new(ObjectKind::Ordinary);
     let first = Value::from_i32(FIRST_ITEM as i32);
+    let elems = list
+        .as_object()
+        .and_then(|id| vm.heap.elements_of(id))
+        .map_or(Value::UNDEFINED, |e| Value::from_i32(e.raw() as i32));
     #[cfg(feature = "gc_zeal")]
     let state = {
         let base = vm.enter_roots();
         vm.root_temp(target);
         vm.root_temp(list);
-        let id = vm.heap.alloc_class2_inline3(header, target, first, list);
+        let id = vm
+            .heap
+            .alloc_class2_inline4(header, target, first, list, elems);
         vm.exit_roots(base);
         id
     };
     #[cfg(not(feature = "gc_zeal"))]
-    let state = vm.heap.alloc_class2_inline3(header, target, first, list);
+    let state = vm
+        .heap
+        .alloc_class2_inline4(header, target, first, list, elems);
     Value::from_object(state)
 }
 
@@ -383,14 +391,16 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
     if !shape.is_dynamic() {
         return false;
     }
-    if !crate::vm::name_lists::proto_is_empty_for_in(vm, proto) && !inherits_no_elements(vm, proto)
-    {
-        return false;
-    }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let Some(list) = vm.name_lists.find(shape, proto, epoch) else {
+    let Some((list, proto_empty)) = vm.name_lists.find_for_in(shape, proto, epoch) else {
         return false;
     };
+    let clear = (proto_empty && proto.is_none_or(|p| vm.heap.elements_of(p).is_none()))
+        || crate::vm::name_lists::proto_is_empty_for_in(vm, proto)
+        || inherits_no_elements(vm, proto);
+    if !clear {
+        return false;
+    }
     let state = new_state(vm, source, Value::from_object(list));
     if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
         *slot = state;
@@ -413,11 +423,10 @@ pub(crate) fn for_in_next_fast(
         return core::num::NonZeroI32::new(2 + delta);
     }
     let state = state_val.as_object()?;
-    let (target_val, cursor_val, list_val) = vm.heap.inline_values3(state)?;
+    let (target_val, cursor_val, _list_val, elems_val) = vm.heap.inline_values4(state)?;
     let target_id = target_val.as_object()?;
-    let cursor = cursor_val.as_i32()? as usize;
-    let list_id = list_val.as_object()?;
-    let elements_id = vm.heap.elements_of(list_id)?;
+    let cursor = usize::try_from(cursor_val.as_i32()?).ok()?;
+    let elements_id = ElementsId::from_raw(elems_val.as_i32()? as u32)?;
     let ElementsKind::PackedValues(items) = vm.heap.elements.get(elements_id)? else {
         return None;
     };
@@ -426,12 +435,13 @@ pub(crate) fn for_in_next_fast(
     if listed != shape.0 as i32 {
         return None;
     }
-    if cursor >= items.len() {
-        let delta = super::super::sign_extend_24(payload) as i32;
-        return core::num::NonZeroI32::new(2 + delta);
-    }
-    let key = *items.get(cursor)?;
-    let offset = *items.get(cursor + 1)?;
+    let Some(&[key, offset]) = items.get(cursor..cursor + 2) else {
+        if cursor >= items.len() {
+            let delta = super::super::sign_extend_24(payload) as i32;
+            return core::num::NonZeroI32::new(2 + delta);
+        }
+        return None;
+    };
     let key_id = key.as_string()?;
     vm.heap
         .set_inline_primitive(state, CURSOR, Value::from_i32((cursor + 2) as i32));

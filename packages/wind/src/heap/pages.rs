@@ -335,15 +335,16 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
-    /// Allocates a `Class2` cell with three inline slots populated directly.
+    /// Allocates a `Class2` cell with all four inline slots populated directly.
     /// Skips write barriers and redundant undefined fills for freshly born cells.
     #[inline]
-    pub(crate) fn alloc_class2_inline3(
+    pub(crate) fn alloc_class2_inline4(
         &mut self,
         header: ObjHeader,
         v0: Value,
         v1: Value,
         v2: Value,
+        v3: Value,
     ) -> ObjectId {
         #[cfg(feature = "gc_zeal")]
         crate::gc::collect_before_allocation(self);
@@ -355,7 +356,7 @@ impl Heap {
         cells[0] = first;
         cells[1] = second;
         cells[2] = [v0.0, v1.0];
-        cells[3] = [v2.0, Value::UNDEFINED.to_bits()];
+        cells[3] = [v2.0, v3.0];
         self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
         self.alloc_count += 1;
         self.allocs_since_gc[SlabClass::Class2.index()] =
@@ -363,15 +364,20 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
-    /// Reads the first three inline slots of a `Class2` cell under one slice check.
-    /// Avoids three separate bounds checks when stepping `for-in` state objects.
+    /// Reads all four inline slots of a `Class2` cell under one slice check.
+    /// Avoids separate bounds checks when stepping `for-in` state objects.
     #[inline(always)]
-    pub(crate) fn inline_values3(&self, id: ObjectId) -> Option<(Value, Value, Value)> {
+    pub(crate) fn inline_values4(&self, id: ObjectId) -> Option<(Value, Value, Value, Value)> {
         let pair = self
             .cells
             .get(id.raw() as usize + 2..)?
             .first_chunk::<2>()?;
-        Some((Value(pair[0][0]), Value(pair[0][1]), Value(pair[1][0])))
+        Some((
+            Value(pair[0][0]),
+            Value(pair[0][1]),
+            Value(pair[1][0]),
+            Value(pair[1][1]),
+        ))
     }
 
     /// Writes inline slot `slot` on a freshly allocated or already-dirty cell.
@@ -661,21 +667,23 @@ mod tests {
     #[test]
     fn fresh_alloc_and_write_helpers_populate_slots_and_leave_clean_clear() {
         let mut heap = Heap::new();
-        let id = heap.alloc_class2_inline3(
+        let id = heap.alloc_class2_inline4(
             ObjHeader::new(ObjectKind::Ordinary),
             Value::from_i32(10),
             Value::from_i32(20),
             Value::from_i32(30),
+            Value::from_i32(40),
         );
         assert_eq!(
-            heap.inline_values3(id),
+            heap.inline_values4(id),
             Some((
                 Value::from_i32(10),
                 Value::from_i32(20),
-                Value::from_i32(30)
+                Value::from_i32(30),
+                Value::from_i32(40)
             ))
         );
-        assert_eq!(heap.inline_value(id, 3), Value::UNDEFINED);
+        assert_eq!(heap.inline_value(id, 3), Value::from_i32(40));
         assert_eq!(heap.header(id).inline_cap, 4);
         assert_eq!(heap.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
         heap.set_inline_fresh(id, 2, Value::from_i32(99));

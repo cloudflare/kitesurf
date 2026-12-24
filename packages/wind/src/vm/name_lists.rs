@@ -364,6 +364,23 @@ impl NameLists {
         entry.list.filter(|_| same)
     }
 
+    /// Looks up a cached `for-in` list and whether `proto` is known empty in one table read.
+    /// Avoids a second table lookup and an out-of-line `proto_is_empty_for_in` call on hits.
+    #[inline(always)]
+    pub(crate) fn find_for_in(
+        &self,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        epoch: u32,
+    ) -> Option<(ObjectId, bool)> {
+        let tables = self.tables()?;
+        let entry = tables.for_in[Self::for_in_slot(shape, proto)];
+        let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
+        let list = entry.list.filter(|_| same)?;
+        let empty_proto = proto.is_none_or(|p| tables.empty_enum_proto == Some((p, epoch)));
+        Some((list, empty_proto))
+    }
+
     pub(crate) fn insert(
         &mut self,
         shape: ShapeId,
@@ -383,12 +400,14 @@ impl NameLists {
     /// Stamped with `gc_count` so a freed and reused `StringId` can never false-match.
     #[inline(always)]
     pub(crate) fn set_hint(&mut self, shape: ShapeId, key: StringId, offset: u16, gc_count: u32) {
-        self.tables_mut().hint = ForInHint {
-            shape,
-            key,
-            gc_count,
-            offset,
-        };
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.hint = ForInHint {
+                shape,
+                key,
+                gc_count,
+                offset,
+            };
+        }
     }
 
     /// Returns the cached slot offset when `shape`, `key`, and `gc_count` all match the last
