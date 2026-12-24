@@ -5,6 +5,7 @@
 use smallvec::SmallVec;
 
 use super::engine::Matches;
+use super::literal;
 use super::*;
 use crate::builtins::regexp_cache::regexp_shape;
 pub(super) use crate::builtins::regexp_cache::last_index_atom;
@@ -50,6 +51,7 @@ pub(super) fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
 
 /// Every write to a prototype moves the epoch that inline caches depend on, so the ten lookups
 /// run again only after a write to this one or to the few others that share its epoch.
+#[inline(always)]
 pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return RegExpProtocol::default();
@@ -61,6 +63,12 @@ pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
     {
         return verdict;
     }
+    protocol_slow(vm, proto, epoch)
+}
+
+#[cold]
+#[inline(never)]
+fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     // The lookups behind `exec`, `flags` and the flag getters that scripts can replace or
     // observe. While all of them are built in, skipping them changes nothing a script can see.
     let exec = [
@@ -105,7 +113,7 @@ pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
 /// Where `lastIndex` is, if it takes no script to read or write it. A RegExp that serves as a
 /// prototype is left out, because writes to those have to reach the inline caches.
 #[derive(Clone, Copy)]
-enum LastIndex {
+pub(super) enum LastIndex {
     Inline0,
     Slot(u16),
     Entry,
@@ -116,8 +124,8 @@ pub(super) struct PlainRx {
     pub(super) id: Oid,
     pub(super) data: RegExpData,
     pub(super) flags: Flags,
-    place: LastIndex,
-    last_index_raw: V,
+    pub(super) place: LastIndex,
+    pub(super) last_index_raw: V,
     last_index: f64,
     pub(super) protocol: RegExpProtocol,
 }
@@ -149,7 +157,7 @@ fn last_index(vm: &mut Vm, id: Oid) -> Option<(LastIndex, V, f64)> {
     Some((place, value, number))
 }
 
-fn store_last_index_direct(
+pub(super) fn store_last_index_direct(
     vm: &mut Vm,
     id: Oid,
     place: LastIndex,
@@ -246,13 +254,14 @@ struct FastRx {
 }
 
 #[inline(always)]
-fn store_inline_li(vm: &mut Vm, id: Oid, current: V, next_index: u32) {
+pub(super) fn store_inline_li(vm: &mut Vm, id: Oid, current: V, next_index: u32) {
     let next = num(next_index);
     if current.0 != next.0 {
         vm.heap.set_inline_primitive(id, 0, next);
     }
 }
 
+#[inline(always)]
 fn fast_rx(vm: &mut Vm, rx: V, input_val: V, check_protocol: bool) -> Option<FastRx> {
     let input = input_val.as_string()?;
     let id = rx.as_object()?;
@@ -270,18 +279,24 @@ fn fast_rx(vm: &mut Vm, rx: V, input_val: V, check_protocol: bool) -> Option<Fas
         return None;
     }
     let raw_li = vm.heap.inline_value(id, 0);
-    let start_u32 = if let Some(int) = raw_li.as_i32() {
-        int.max(0) as u32
-    } else {
-        u32::try_from(length_of(raw_li.as_f64()?)).ok()?
-    };
+    if !raw_li.is_number() {
+        return None;
+    }
     let &data = vm.heap.regexps.get_raw(header.payload as u32)?;
     if data.flags_bits & RegExpData::PARSED == 0 {
         return None;
     }
     let flags = Flags(data.flags_bits as u16);
     let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
-    let start = if tracked { start_u32 } else { 0 };
+    let start = if tracked {
+        if let Some(int) = raw_li.as_i32() {
+            int.max(0) as u32
+        } else {
+            u32::try_from(length_of(raw_li.as_f64()?)).ok()?
+        }
+    } else {
+        0
+    };
     Some(FastRx {
         id,
         input,
@@ -294,17 +309,17 @@ fn fast_rx(vm: &mut Vm, rx: V, input_val: V, check_protocol: bool) -> Option<Fas
     })
 }
 
-/// Fast path for `RegExp.prototype.exec` called from the native shortcut.
-/// Returns `Value::EMPTY` for non-plain receivers, non-string inputs, or complex patterns.
-pub(crate) fn exec_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
-    let Some(fast) = fast_rx(vm, rx, input_val, false) else {
+/// Runs `RegExp.prototype.exec` or `test` directly when the receiver and pattern are plain.
+/// Returns `Value::EMPTY` for complex patterns, non-string inputs, or overridden protocols.
+pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: bool) -> R<V> {
+    let Some(fast) = fast_rx(vm, rx, input_val, is_test) else {
         return Ok(V::EMPTY);
     };
     if fast.start > vm.heap.strings.len(fast.input) {
         if fast.tracked {
             store_inline_li(vm, fast.id, fast.raw_li, 0);
         }
-        return Ok(V::NULL);
+        return Ok(if is_test { FALSE } else { V::NULL });
     }
     let out = engine::exec_simple_cached(
         vm,
@@ -318,7 +333,7 @@ pub(crate) fn exec_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
                 if fast.tracked {
                     store_inline_li(vm, fast.id, fast.raw_li, 0);
                 }
-                Ok(V::NULL)
+                Ok(if is_test { FALSE } else { V::NULL })
             }
             Some(range) => {
                 if fast.tracked {
@@ -327,45 +342,11 @@ pub(crate) fn exec_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
                 if fast.intrinsic_proto {
                     legacy::record_scratch(vm, fast.input, &range, captures);
                 }
-                build_simple_match_array(vm, fast.input, &range, captures)
-            }
-        },
-    )?;
-    Ok(out.unwrap_or(V::EMPTY))
-}
-
-/// Fast path for `RegExp.prototype.test` called from the native shortcut.
-/// Returns `Value::EMPTY` when `RegExp.prototype.exec` may be overridden or pattern is complex.
-pub(crate) fn test_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
-    let Some(fast) = fast_rx(vm, rx, input_val, true) else {
-        return Ok(V::EMPTY);
-    };
-    if fast.start > vm.heap.strings.len(fast.input) {
-        if fast.tracked {
-            store_inline_li(vm, fast.id, fast.raw_li, 0);
-        }
-        return Ok(FALSE);
-    }
-    let out = engine::exec_simple_cached(
-        vm,
-        fast.id,
-        &fast.data,
-        fast.flags,
-        fast.input,
-        fast.start,
-        |vm, range, captures| match range {
-            None => {
-                if fast.tracked {
-                    store_inline_li(vm, fast.id, fast.raw_li, 0);
+                if is_test {
+                    Ok(TRUE)
+                } else {
+                    build_simple_match_array(vm, fast.input, &range, captures)
                 }
-                Ok(FALSE)
-            }
-            Some(range) => {
-                if fast.tracked {
-                    store_inline_li(vm, fast.id, fast.raw_li, range.end as u32);
-                }
-                legacy::record_scratch(vm, fast.input, &range, captures);
-                Ok(TRUE)
             }
         },
     )?;
@@ -477,6 +458,7 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
     })
 }
 
+#[inline(never)]
 fn build_simple_match_array(
     vm: &mut Vm,
     input: Sid,
@@ -843,107 +825,6 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     out.finish(vm, input)
 }
 
-fn is_plain_ascii_literal(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|&b| b < 0x80 && !b"^$\\.*+?()[]{}|".contains(&b))
-}
-
-fn finish_literal_miss(
-    vm: &mut Vm,
-    plain: PlainRx,
-    global: bool,
-    input: Sid,
-    input_len: usize,
-) -> R<V> {
-    vm.charge_work(input_len as u64)?;
-    if global {
-        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
-    }
-    Ok(sv(input))
-}
-
-fn finish_literal_hit(
-    vm: &mut Vm,
-    plain: PlainRx,
-    global: bool,
-    input: Sid,
-    result: Sid,
-    last: Range<u32>,
-    work: u64,
-) -> R<V> {
-    vm.charge_work(work)?;
-    if global {
-        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
-    }
-    legacy::record_plain(vm, input, last, &[]);
-    Ok(sv(result))
-}
-
-/// Replaces a plain ASCII literal whose template has no `$`, skipping compilation and match
-/// lists while preserving `lastIndex`, fuel accounting, and legacy `RegExp` statics.
-fn replace_literal(vm: &mut Vm, plain: PlainRx, input: Sid, template: Sid) -> Option<R<V>> {
-    if plain.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
-        return None;
-    }
-    let global = plain.flags.0 & Flags::GLOBAL != 0;
-    let (Some(Text::Latin1(pat)), Some(Text::Latin1(with)), Some(Text::Latin1(haystack))) = (
-        vm.heap.strings.text(plain.data.source),
-        vm.heap.strings.text(template),
-        vm.heap.strings.text(input),
-    ) else {
-        return None;
-    };
-    if !is_plain_ascii_literal(pat) || with.contains(&(DOLLAR as u8)) {
-        return None;
-    }
-    let input_len = haystack.len();
-    let Some(first) = crate::builtins::string_ops::find_bytes(haystack, pat) else {
-        return Some(finish_literal_miss(vm, plain, global, input, input_len));
-    };
-    let mut out = TextBuilder::with_capacity(input_len);
-    let mut from = 0usize;
-    let mut pos = first;
-    let mut last_start;
-    loop {
-        let add = (pos - from) + with.len();
-        if out.len() as u64 + add as u64 > u64::from(MAX_STRING_UNITS) || !out.try_reserve(add) {
-            return Some(Err(err(ErrorKind::RangeError, "Invalid string length")));
-        }
-        out.push_text(Text::Latin1(&haystack[from..pos]));
-        out.push_text(Text::Latin1(with));
-        last_start = pos;
-        from = pos + pat.len();
-        if !global {
-            break;
-        }
-        let Some(rel) = crate::builtins::string_ops::find_bytes(&haystack[from..], pat) else {
-            break;
-        };
-        pos = from + rel;
-    }
-    let tail = &haystack[from..];
-    if out.len() as u64 + tail.len() as u64 > u64::from(MAX_STRING_UNITS)
-        || !out.try_reserve(tail.len())
-    {
-        return Some(Err(err(ErrorKind::RangeError, "Invalid string length")));
-    }
-    out.push_text(Text::Latin1(tail));
-    let last_end = (last_start + pat.len()) as u32;
-    let work = (input_len + out.len()) as u64;
-    let result = out.finish(&mut vm.heap.strings);
-    Some(finish_literal_hit(
-        vm,
-        plain,
-        global,
-        input,
-        result,
-        last_start as u32..last_end,
-        work,
-    ))
-}
-
 /// The caller keeps the input and the replacement alive.
 /// Both are read again after a replacer has run code of the page.
 pub(super) fn replace(
@@ -954,10 +835,21 @@ pub(super) fn replace(
     replacement: Replacement,
 ) -> R<V> {
     if let Replacement::Template(template) = replacement
-        && let Some(result) = replace_literal(vm, plain, input, template)
+        && let Some(result) = literal::replace_literal(vm, plain, input, template)
     {
         return result;
     }
+    replace_complex(vm, host, plain, input, replacement)
+}
+
+#[inline(never)]
+fn replace_complex(
+    vm: &mut Vm,
+    host: H<'_>,
+    plain: PlainRx,
+    input: Sid,
+    replacement: Replacement,
+) -> R<V> {
     let global = plain.flags.0 & Flags::GLOBAL != 0;
     let found: Matches = if global {
         exec_all(vm, plain, input)?

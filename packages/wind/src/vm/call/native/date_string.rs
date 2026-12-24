@@ -47,22 +47,25 @@ pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Valu
     let Some(this) = this.as_string() else {
         return Value::EMPTY;
     };
-    let Some(search) = search.as_string() else {
-        return Value::EMPTY;
-    };
     let Some(with) = with.as_string() else {
         return Value::EMPTY;
     };
-    let ids = [this, search, with];
-    let Some((result, work)) =
-        crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)
-    else {
-        return Value::EMPTY;
-    };
-    if vm.charge_work(work).is_err() {
-        return Value::EMPTY;
+    if let Some(search) = search.as_string() {
+        let ids = [this, search, with];
+        let Some((result, work)) =
+            crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)
+        else {
+            return Value::EMPTY;
+        };
+        if vm.charge_work(work).is_err() {
+            return Value::EMPTY;
+        }
+        return Value::from_string(result);
     }
-    Value::from_string(result)
+    if search.is_object() {
+        return regexp::replace_literal_shortcut(vm, search, this, with);
+    }
+    Value::EMPTY
 }
 
 #[inline]
@@ -337,11 +340,7 @@ pub(super) fn regexp_packed(
     instr_pc: u32,
     resume_pc: u32,
 ) -> u64 {
-    let result = if shortcut == Shortcut::REGEXP_EXEC {
-        regexp::exec_shortcut(vm, this, first)
-    } else {
-        regexp::test_shortcut(vm, this, first)
-    };
+    let result = regexp::exec_or_test_shortcut(vm, this, first, shortcut != Shortcut::REGEXP_EXEC);
     match result {
         Ok(value) => value.to_bits(),
         Err(error) => {

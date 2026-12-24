@@ -40,10 +40,12 @@ mod backtrack;
 mod engine;
 mod iterator;
 mod legacy;
+mod literal;
 mod plain;
 mod split;
 
-pub(crate) use plain::{exec_shortcut, match_text, replace_text, search_text, test_shortcut};
+pub(crate) use literal::replace_literal_shortcut;
+pub(crate) use plain::{exec_or_test_shortcut, match_text, replace_text, search_text};
 pub(crate) use split::split_text;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;
