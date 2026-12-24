@@ -794,7 +794,10 @@ fn block_overflow(
     let content_x = edges.border[3] + edges.padding[3];
     let content_y = edges.border[0] + edges.padding[0];
     let content_w = content_width(edges, block.width);
-    let left = style.text_indent.resolve_or_zero(Some(content_w)).min(0.0);
+    let left = style
+        .text_indent()
+        .resolve_or_zero(Some(content_w))
+        .min(0.0);
     for &p_index in list {
         let Some(para) = records.paragraphs.get(p_index) else {
             continue;

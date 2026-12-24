@@ -119,7 +119,7 @@ pub(super) fn rowless_inline_size(
         edges: (inset_i, inset_b),
         border_box: ratio_border_box(style),
         vertical: mode.is_vertical(),
-        ratio: style.aspect_ratio.unwrap_or(1.0),
+        ratio: style.aspect_ratio().unwrap_or(1.0),
     };
     input.size().0
 }

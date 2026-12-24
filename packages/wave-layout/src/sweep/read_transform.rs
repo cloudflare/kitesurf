@@ -1019,7 +1019,7 @@ impl<'a> RecordTransform<'a> {
         let cb_dir = cb_style.map_or(style.direction, |style| style.direction);
         let port_h = self.scrollport_axis_size(vertical_box, vertical, false, cb_rect);
         let port_w = self.scrollport_axis_size(horizontal_box, horizontal, true, cb_rect);
-        let [top, right, bottom, left] = style.inset;
+        let [top, right, bottom, left] = style.inset();
         let mut top = resolve_length(top, port_h);
         let mut bottom = resolve_length(bottom, port_h);
         let mut right = resolve_length(right, port_w);
@@ -1121,7 +1121,7 @@ impl<'a> RecordTransform<'a> {
         let cb = constraint.containing_block;
         let port_w = self.scrollport_size(horizontal, true, cb.width.max(0.0), viewport);
         let port_h = self.scrollport_size(vertical, false, cb.height.max(0.0), viewport);
-        let [top, right, bottom, left] = style.inset;
+        let [top, right, bottom, left] = style.inset();
         Some([
             resolve_sticky_inset(top, port_h),
             resolve_sticky_inset(right, port_w),

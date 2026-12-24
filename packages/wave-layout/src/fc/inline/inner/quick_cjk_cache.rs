@@ -216,7 +216,7 @@ pub(super) fn char_adv(
         } else {
             1.0
         };
-        return Some((pick, ratio * style.font_size + style.letter_spacing));
+        return Some((pick, ratio * style.font_size + style.letter_spacing()));
     }
     if quick.cjk.adv_slot == NO_SLOT {
         quick.cjk.adv_slot = slot_of(&mut quick.cjk.advs, quick.cjk.adv_key, Pages::new);

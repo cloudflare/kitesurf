@@ -79,7 +79,7 @@ impl ScrollView<'_, '_> {
 }
 
 fn has_percent_inset(style: &BoxStyle) -> bool {
-    style.inset.iter().any(|value| {
+    style.inset().iter().any(|value| {
         matches!(
             value,
             LengthPctAuto::Percent(_)
@@ -484,8 +484,8 @@ impl<'a, 't> ScrollView<'a, 't> {
     fn scroll_flex(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
         let (flow, positioned) = self.direct_children(id)?;
         let content_w = self.content_width(block, facts);
-        let is_row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-        let cross_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+        let is_row = matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
+        let cross_reverse = style.flex_wrap() == FlexWrap::WrapReverse;
         let scroll_end = ScrollEnd::new(style, facts.padding.right, facts.padding.bottom);
         let height_basis = self.parent_height_basis(id, facts);
         let (mut max_x, mut max_y, mut min_x, mut min_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);

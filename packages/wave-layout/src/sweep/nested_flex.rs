@@ -118,7 +118,7 @@ fn write_item_space(
     if cfg.is_row {
         if !known
             && (is_table(kind) || matches!(kind, BoxKind::Grid | BoxKind::Flex))
-            && [s.height, s.min_height, s.max_height]
+            && [s.height, s.min_height(), s.max_height()]
                 .iter()
                 .any(|v| v.has_percentage())
         {
@@ -126,13 +126,13 @@ fn write_item_space(
         }
         space.definite_block = known && s.height.is_auto();
     } else if !known {
-        if !s.height.is_auto() || s.aspect_ratio.is_some() || is_table(kind) {
+        if !s.height.is_auto() || s.aspect_ratio().is_some() || is_table(kind) {
             space.content_sized = Some(child.id);
         }
     } else {
-        let has_basis = s.flex_basis.resolve(cfg.content_block).is_some()
+        let has_basis = s.flex_basis().resolve(cfg.content_block).is_some()
             || s.height.resolve(cfg.content_block).is_some();
-        let grown = cfg.content_block.is_none() && (!has_basis || s.flex_basis.has_percentage());
+        let grown = cfg.content_block.is_none() && (!has_basis || s.flex_basis().has_percentage());
         space.grown_box = grown.then_some(child.id);
         space.definite_block = !grown;
     }
@@ -239,7 +239,7 @@ pub(in crate::sweep) fn config<'a>(
 ) -> Cfg<'a> {
     let style = container.style;
     let is_row = matches!(
-        style.flex_direction,
+        style.flex_direction(),
         FlexDirection::Row | FlexDirection::RowReverse
     );
     Cfg {
@@ -252,9 +252,9 @@ pub(in crate::sweep) fn config<'a>(
         content_block: container.block,
         content_origin_block: container.origin.1,
         main_gap: if is_row {
-            style.column_gap.resolve(container.inline)
+            style.column_gap().resolve(container.inline)
         } else {
-            style.row_gap.resolve(container.block.unwrap_or(0.0))
+            style.row_gap().resolve(container.block.unwrap_or(0.0))
         },
         is_grown: false,
         max_block: f32::INFINITY,
@@ -419,7 +419,7 @@ impl Adapter for Scratch {
         let origin = if style.direction == Direction::Ltr {
             used.edge_left
         } else {
-            style.border[1] + style.padding[1].resolve(items.space.pct_inline.unwrap_or(0.0))
+            style.border[1] + style.padding()[1].resolve(items.space.pct_inline.unwrap_or(0.0))
         };
         let container = Container {
             style,
@@ -434,10 +434,10 @@ impl Adapter for Scratch {
                 height: used.height.unwrap_or(0.0) + used.edges_y,
             },
             main_reverse: matches!(
-                style.flex_direction,
+                style.flex_direction(),
                 FlexDirection::RowReverse | FlexDirection::ColumnReverse
             ),
-            cross_reverse: style.flex_wrap == FlexWrap::WrapReverse,
+            cross_reverse: style.flex_wrap() == FlexWrap::WrapReverse,
         };
         let count = items.children.len();
         let space = items.space;

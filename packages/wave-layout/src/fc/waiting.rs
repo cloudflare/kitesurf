@@ -102,7 +102,7 @@ pub(crate) fn used_position(
 }
 
 pub(crate) fn static_axes(style: &BoxStyle) -> [bool; 2] {
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let are_auto = |a: LengthPctAuto, b: LengthPctAuto| a.is_auto() && b.is_auto();
     [are_auto(left, right), are_auto(top, bottom)]
 }

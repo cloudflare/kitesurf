@@ -327,7 +327,7 @@ impl Sweep<'_, '_> {
         let margins = margins_of(style, inline);
         let content_bottom = control.then(|| {
             root.height
-                - style.padding[2].resolve_or_zero(Some(inline)).max(0.0)
+                - style.padding()[2].resolve_or_zero(Some(inline)).max(0.0)
                 - style.border[2].max(0.0)
         });
         let (first, last) = if style.hides_baselines() {

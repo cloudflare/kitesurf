@@ -518,22 +518,22 @@ fn room_free_style(style: &BoxStyle) -> bool {
         ) || style.display.is_ruby_part());
     !style_uses_room(style)
         && !style.display.is_ruby_part()
-        && style.aspect_ratio.is_none()
+        && style.aspect_ratio().is_none()
         && !inline_relative
         && style.float == FloatSide::None
-        && matches!(style.text_indent, LengthPct::Px(_))
-        && matches!(style.row_gap, LengthPct::Px(_))
-        && matches!(style.column_gap, LengthPct::Px(_))
+        && matches!(style.text_indent(), LengthPct::Px(_))
+        && matches!(style.row_gap(), LengthPct::Px(_))
+        && matches!(style.column_gap(), LengthPct::Px(_))
         && !matches!(
             style.overflow_wrap,
             OverflowWrap::BreakWord | OverflowWrap::Anywhere
         )
         && !stretch(style.width)
-        && !stretch(style.min_width)
-        && !stretch(style.max_width)
+        && !stretch(style.min_width())
+        && !stretch(style.max_width())
         && !stretch(style.height)
-        && !stretch(style.min_height)
-        && !stretch(style.max_height)
+        && !stretch(style.min_height())
+        && !stretch(style.max_height())
 }
 
 fn room_free_kind(boxes: &BoxTree, id: BoxId, node: &BoxNode, style: &BoxStyle) -> bool {
@@ -548,17 +548,17 @@ fn room_free_kind(boxes: &BoxTree, id: BoxId, node: &BoxNode, style: &BoxStyle) 
 
 fn room_free_flex(boxes: &BoxTree, id: BoxId, style: &BoxStyle) -> bool {
     let is_row = matches!(
-        style.flex_direction,
+        style.flex_direction(),
         FlexDirection::Row | FlexDirection::RowReverse
     );
-    if !is_row && style.flex_wrap != FlexWrap::NoWrap {
+    if !is_row && style.flex_wrap() != FlexWrap::NoWrap {
         return false;
     }
     boxes.children(id).all(|child| {
         let Some(child_style) = boxes.style(child) else {
             return false;
         };
-        let basis = child_style.flex_basis;
+        let basis = child_style.flex_basis();
         !basis.has_stretch_basis()
             && !basis.is_auto_basis_calc()
             && !matches!(basis, LengthPctAuto::CalcSize { .. })
@@ -566,10 +566,10 @@ fn room_free_flex(boxes: &BoxTree, id: BoxId, style: &BoxStyle) -> bool {
 }
 
 fn room_free_grid(style: &BoxStyle) -> bool {
-    tracks_room_free(&style.grid_template_columns)
-        && tracks_room_free(&style.grid_template_rows)
-        && track_room_free(&style.grid_auto_columns)
-        && track_room_free(&style.grid_auto_rows)
+    tracks_room_free(style.grid_template_columns())
+        && tracks_room_free(style.grid_template_rows())
+        && track_room_free(style.grid_auto_columns())
+        && track_room_free(style.grid_auto_rows())
 }
 
 fn tracks_room_free(list: &GridTrackList) -> bool {

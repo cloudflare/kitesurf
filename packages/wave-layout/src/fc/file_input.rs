@@ -98,7 +98,7 @@ fn button(doc: &Document, node: NodeId, fonts: Option<&FontRegistry>) -> Option<
     let mut above = face.ascent + gap_above + ((line - normal) * 0.5).floor();
 
     let [pad_top, pad_right, pad_bottom, pad_left] =
-        style.padding.map(|side| side.resolve_or_zero(None));
+        style.padding().map(|side| side.resolve_or_zero(None));
     let [border_top, border_right, border_bottom, border_left] = style.border;
     let frame = pad_top + pad_bottom + border_top + border_bottom;
     let given = |size: LengthPctAuto| {
@@ -111,7 +111,7 @@ fn button(doc: &Document, node: NodeId, fonts: Option<&FontRegistry>) -> Option<
         })
     };
     let content = given(style.height).unwrap_or(line);
-    let content = given(style.min_height).map_or(content, |min| content.max(min));
+    let content = given(style.min_height()).map_or(content, |min| content.max(min));
     // A button centers its text, and text that is too tall starts at the top.
     above += ((content - line) * 0.5).max(0.0);
 

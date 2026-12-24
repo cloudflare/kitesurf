@@ -536,8 +536,8 @@ impl LayoutEngine {
             let parent = *self.fragments.get(parent_id)?;
             let node = self.boxes.get(parent.box_id)?;
             let style = self.boxes.style_by_id(node.style_id);
-            let own = self.boxes.style(child.box_id)?.align_self;
-            let is_aligned = [style.align_items, own].contains(&AlignValue::LastBaseline);
+            let own = self.boxes.style(child.box_id)?.align_self();
+            let is_aligned = [style.align_items(), own].contains(&AlignValue::LastBaseline);
             match node.kind {
                 // It starts and ends with the first baselines of its items, so the last one of an
                 // item goes no further.

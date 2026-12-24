@@ -112,7 +112,7 @@ pub(crate) fn shape(
             inline,
             block_origin: 0.0,
             exclusion_inline_origin: 0.0,
-            indent: style.text_indent.resolve_or_zero(Some(inline)),
+            indent: style.text_indent().resolve_or_zero(Some(inline)),
             strut_height: strut_line_height(style, &ctx.text.fonts),
             first_line_style: None,
             wrap: style.white_space.allows_wrap(),
@@ -130,7 +130,7 @@ pub(crate) fn shape(
         exclusions,
         &mut s.plans,
     );
-    clamp(&mut s.plans, style.line_clamp);
+    clamp(&mut s.plans, style.line_clamp());
     let container = PhysicalSize {
         width: border_inline,
         height: 0.0,

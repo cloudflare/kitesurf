@@ -81,7 +81,7 @@ fn check(input: &Input<'_>) -> Result<(), Refusal> {
     {
         return Err(Refusal::Anchor);
     }
-    if !default_align(input.style.align_self) || !default_align(input.style.justify_self) {
+    if !default_align(input.style.align_self()) || !default_align(input.style.justify_self()) {
         return Err(Refusal::Alignment);
     }
     if input.cb_inline_or_split {
@@ -146,7 +146,7 @@ impl<'a> Ctx<'a> {
         let extra_w = padding.left + padding.right + border.left + border.right;
         let extra_h = padding.top + padding.bottom + border.top + border.bottom;
         let margin = style.margin.map(|value| resolve_length(value, basis));
-        let [top, right, bottom, left] = style.inset;
+        let [top, right, bottom, left] = style.inset();
         let h_insets = [
             resolve_length(left, Some(cb_w)),
             resolve_length(right, Some(cb_w)),
@@ -219,16 +219,16 @@ fn limits(c: &Ctx<'_>) -> (f32, f32, f32, f32, Option<f32>, Option<f32>) {
     let style = c.style;
     let sizing = style.box_sizing;
     let (cb_w, cb_h) = (Some(c.cb_w), Some(c.cb_h));
-    let min_w = resolve_size(style.min_width, cb_w, c.extra_w, sizing)
+    let min_w = resolve_size(style.min_width(), cb_w, c.extra_w, sizing)
         .unwrap_or(0.0)
         .max(0.0);
-    let max_w = resolve_size(style.max_width, cb_w, c.extra_w, sizing)
+    let max_w = resolve_size(style.max_width(), cb_w, c.extra_w, sizing)
         .unwrap_or(f32::INFINITY)
         .max(min_w);
-    let min_h = resolve_size(style.min_height, cb_h, c.extra_h, sizing)
+    let min_h = resolve_size(style.min_height(), cb_h, c.extra_h, sizing)
         .unwrap_or(0.0)
         .max(0.0);
-    let max_h = resolve_size(style.max_height, cb_h, c.extra_h, sizing)
+    let max_h = resolve_size(style.max_height(), cb_h, c.extra_h, sizing)
         .unwrap_or(f32::INFINITY)
         .max(min_h);
     let spec_w = resolve_size(style.width, cb_w, c.extra_w, sizing).map(|w| w.clamp(min_w, max_w));
@@ -331,7 +331,7 @@ fn stretched(
         |own: AlignValue| !c.is_table && (!c.is_replaced || own == AlignValue::Stretch);
     let stretched_w = stretch_content(c.cb_w, c.h_insets, c.margin[3], c.margin[1], c.extra_w);
     let stretched_h = stretch_content(c.cb_h, c.v_insets, c.margin[0], c.margin[2], c.extra_h);
-    if style.width.is_auto() && can_stretch(style.justify_self) {
+    if style.width.is_auto() && can_stretch(style.justify_self()) {
         content_w = if c.is_replaced {
             stretched_w.or(content_w)
         } else {
@@ -341,7 +341,7 @@ fn stretched(
         let insets = c.h_insets.map(|inset| inset.or(Some(0.0)));
         content_w = stretch_content(c.cb_w, insets, c.margin[3], c.margin[1], c.extra_w);
     }
-    if style.height.is_auto() && can_stretch(style.align_self) {
+    if style.height.is_auto() && can_stretch(style.align_self()) {
         content_h = if c.is_replaced {
             stretched_h.or(content_h)
         } else {

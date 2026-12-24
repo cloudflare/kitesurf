@@ -330,7 +330,7 @@ impl Sweep<'_, '_> {
             let local_start = local_start.clamp(0.0, used.width);
             let local_end = local_end.clamp(local_start, used.width);
             let indent = if frame.cursor == 0.0 {
-                own.text_indent.resolve_or_zero(Some(used.width))
+                own.text_indent().resolve_or_zero(Some(used.width))
             } else {
                 0.0
             };

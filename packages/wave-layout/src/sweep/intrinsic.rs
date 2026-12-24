@@ -237,10 +237,15 @@ pub(super) fn cell_widths<'a>(
             style.display,
             style.writing_mode,
             style.width,
-            matches!(style.min_width, LengthPctAuto::Auto | LengthPctAuto::Px(_))
-                && matches!(style.max_width, LengthPctAuto::Auto | LengthPctAuto::Px(_)),
+            matches!(
+                style.min_width(),
+                LengthPctAuto::Auto | LengthPctAuto::Px(_)
+            ) && matches!(
+                style.max_width(),
+                LengthPctAuto::Auto | LengthPctAuto::Px(_)
+            ),
             styles.get(style_id).flat,
-            style.aspect_ratio.is_some(),
+            style.aspect_ratio().is_some(),
             style.has_inline_size_containment(),
         )
     };
@@ -293,10 +298,10 @@ pub(super) fn cell_widths<'a>(
                 style.writing_mode.is_vertical(),
                 style.margin.iter().any(|value| value.has_percentage())
                     || style
-                        .padding
+                        .padding()
                         .iter()
                         .any(|value| !matches!(value, LengthPct::Px(_)))
-                    || style.aspect_ratio.is_some(),
+                    || style.aspect_ratio().is_some(),
             )
         };
         if child_display == DisplayMode::None || is_oof(&styles.get(child_id).style) {
@@ -334,7 +339,7 @@ pub(super) fn cell_widths<'a>(
                 !entry.flat
                     && nested_key(style).is_none()
                     && matches!(
-                        style.align_content,
+                        style.align_content(),
                         AlignValue::Normal | AlignValue::LastBaseline
                     )
                     && !matches!(style.overflow_wrap, OverflowWrap::BreakWord)
@@ -514,7 +519,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let style = &self.styles.get(style_id).style;
             (
                 style.display == DisplayMode::ListItem || style.is_inline_list_item(),
-                style.list_style_inside
+                style.list_style_inside()
                     || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock),
             )
         };
@@ -1000,8 +1005,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 return Err(Reason::Multicol);
             }
             if !plain_width(style.width)
-                || !plain_width(style.min_width)
-                || !plain_width(style.max_width)
+                || !plain_width(style.min_width())
+                || !plain_width(style.max_width())
             {
                 return Err(Reason::Width);
             }
@@ -1022,7 +1027,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         let edges_room = {
             let style = &self.styles.get(style_id).style;
             style
-                .padding
+                .padding()
                 .iter()
                 .any(|value| !matches!(value, LengthPct::Px(_)))
                 || style.margin.iter().any(|value| value.has_percentage())
@@ -1193,7 +1198,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 style.width
             };
             if let (true, Some(ratio), Some(block)) =
-                (inline_style.is_auto(), style.aspect_ratio, explicit_block)
+                (inline_style.is_auto(), style.aspect_ratio(), explicit_block)
             {
                 let inline = ratio_inline_from_block(
                     ratio,

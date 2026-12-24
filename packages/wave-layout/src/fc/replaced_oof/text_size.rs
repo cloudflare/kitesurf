@@ -110,7 +110,7 @@ pub(super) fn field_size(
     let mut from_left = style.clone();
     from_left.direction = Direction::Ltr;
     from_left.text_align = TextAlign::Left;
-    from_left.text_align_last = None;
+    from_left.set_rare(|rare| rare.text_align_last = None);
     let field = Field {
         doc,
         node,
@@ -142,8 +142,8 @@ pub(super) fn field_size(
         .and_then(length);
     let width = space.used_inline.unwrap_or_else(|| {
         let width = own.unwrap_or_else(|| longest.min(room));
-        let width = width.min(length(style.max_width).unwrap_or(f32::INFINITY));
-        width.max(length(style.min_width).unwrap_or(0.0))
+        let width = width.min(length(style.max_width()).unwrap_or(f32::INFINITY));
+        width.max(length(style.min_width()).unwrap_or(0.0))
     });
     let height = if text.is_multiline() && width < longest {
         let wrapped = Field { width, ..field }.lay_out(ctx.text, None, None)?;

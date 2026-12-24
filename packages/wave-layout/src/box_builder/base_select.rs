@@ -83,19 +83,22 @@ impl Builder<'_> {
     #[inline(never)]
     pub(super) fn base_select_style(&mut self, base: StyleId) -> StyleId {
         let computed = self.tree.style_by_id(base);
-        let floors = [computed.min_width.is_auto(), computed.min_height.is_auto()];
+        let floors = [
+            computed.min_width().is_auto(),
+            computed.min_height().is_auto(),
+        ];
         if floors == [false, false] {
             return base;
         }
         let mut style = computed.clone();
         if floors[0] {
-            style.min_width = LengthPctAuto::Px(layout_length(MIN_SIZE));
+            style.rare_mut().min_width = LengthPctAuto::Px(layout_length(MIN_SIZE));
         }
         if floors[1] {
             let line = style
                 .line_height
                 .unwrap_or_else(|| text_field_box(self.fonts, &style).3);
-            style.min_height = LengthPctAuto::Px(layout_length(line.max(MIN_SIZE)));
+            style.rare_mut().min_height = LengthPctAuto::Px(layout_length(line.max(MIN_SIZE)));
         }
         style.set_keeps_auto_min(floors);
         self.tree.push_style(style)
@@ -156,9 +159,9 @@ impl Builder<'_> {
                 *size = advance;
             }
             icon.white_space = WhiteSpaceMode::Pre;
-            icon.list_style_type = ListStyleType::DisclosureOpen;
+            icon.rare_mut().list_style_type = ListStyleType::DisclosureOpen;
         } else {
-            icon.list_style_type = ListStyleType::None;
+            icon.rare_mut().list_style_type = ListStyleType::None;
         }
         let text = own_text.unwrap_or_else(|| ICON.to_owned());
         let icon_style = self.tree.push_style(icon);

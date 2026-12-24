@@ -134,8 +134,8 @@ fn compute_style_ink(doc: &Document, node: NodeId, style: &BoxStyle) -> StyleInk
     let mut right = font_size;
     let mut top = font_size;
     let mut bottom = font_size;
-    if style.letter_spacing < 0.0 {
-        let spacing = -style.letter_spacing;
+    if style.letter_spacing() < 0.0 {
+        let spacing = -style.letter_spacing();
         left = left.max(spacing);
         right = right.max(spacing);
     }
@@ -151,13 +151,13 @@ fn compute_style_ink(doc: &Document, node: NodeId, style: &BoxStyle) -> StyleInk
     right = right.max(text_edges[1]);
     top = top.max(text_edges[2]);
     bottom = bottom.max(text_edges[3]);
-    let marker = matches!(style.display, DisplayMode::ListItem) && !style.list_style_inside;
+    let marker = matches!(style.display, DisplayMode::ListItem) && !style.list_style_inside();
     let px = |value: LengthPct| match value {
         LengthPct::Px(px) => px,
         _ => 0.0,
     };
     let percent_padding = style
-        .padding
+        .padding()
         .iter()
         .any(|value| !matches!(value, LengthPct::Px(_)));
     StyleInk {
@@ -173,10 +173,10 @@ fn compute_style_ink(doc: &Document, node: NodeId, style: &BoxStyle) -> StyleInk
             left: style.border[3],
         },
         padding: PhysicalEdges {
-            top: px(style.padding[0]),
-            right: px(style.padding[1]),
-            bottom: px(style.padding[2]),
-            left: px(style.padding[3]),
+            top: px(style.padding()[0]),
+            right: px(style.padding()[1]),
+            bottom: px(style.padding()[2]),
+            left: px(style.padding()[3]),
         },
         clips: style.overflow_x != OverflowMode::Visible
             || style.overflow_y != OverflowMode::Visible
@@ -345,7 +345,7 @@ fn paragraph_ink(
     let content_w =
         (block.width - border.left - border.right - padding.left - padding.right).max(0.0);
     let indent = style
-        .map(|style| style.text_indent.resolve_or_zero(Some(content_w)))
+        .map(|style| style.text_indent().resolve_or_zero(Some(content_w)))
         .unwrap_or(0.0);
     let left = indent.min(0.0);
     let mut rect = PhysicalRect {

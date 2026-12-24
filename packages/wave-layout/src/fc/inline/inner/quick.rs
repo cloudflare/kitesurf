@@ -824,7 +824,10 @@ fn push_flat_children(doc: &Document, node: NodeId, out: &mut Vec<NodeId>) {
 
 /// Whether the inline edges of a style resolve to the same width at every paragraph width.
 fn fixed_inline_edges(style: &BoxStyle) -> bool {
-    style.padding.iter().all(|v| matches!(v, LengthPct::Px(_)))
+    style
+        .padding()
+        .iter()
+        .all(|v| matches!(v, LengthPct::Px(_)))
         && style
             .margin
             .iter()
@@ -866,13 +869,13 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.uses_central_baseline() {
         return fail(fails, 10);
     }
-    if style.indented_lines != crate::style_extract::IndentedLines::First {
+    if style.indented_lines() != crate::style_extract::IndentedLines::First {
         return fail(fails, 11);
     }
-    if !matches!(style.text_indent, LengthPct::Px(_)) {
+    if !matches!(style.text_indent(), LengthPct::Px(_)) {
         return fail(fails, 11);
     }
-    if style.line_clamp.is_some() {
+    if style.line_clamp().is_some() {
         return fail(fails, 12);
     }
     None
@@ -931,17 +934,17 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
     shape_key = wave_text::font_choice::fnv1a(shape_key, style_bytes.into_iter());
     shape_key = wave_text::font_choice::fnv1a(
         shape_key,
-        style.letter_spacing.to_bits().to_le_bytes().into_iter(),
+        style.letter_spacing().to_bits().to_le_bytes().into_iter(),
     );
     shape_key = wave_text::font_choice::fnv1a(
         shape_key,
-        style.word_spacing.to_bits().to_le_bytes().into_iter(),
+        style.word_spacing().to_bits().to_le_bytes().into_iter(),
     );
     shape_key = wave_text::font_choice::fnv1a(
         shape_key,
         [
-            style.font_kerning as u8,
-            style.font_ligatures as u8,
+            style.font_kerning() as u8,
+            style.font_ligatures() as u8,
             style.font_variant_caps() as u8,
             style.text_spacing_trim() as u8,
         ]
@@ -967,8 +970,8 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         font_size: style.font_size,
         extents,
         font_weight: style.font_weight,
-        kerning: style.font_kerning,
-        ligatures: style.font_ligatures,
+        kerning: style.font_kerning(),
+        ligatures: style.font_ligatures(),
         white_space: style.white_space,
         transform: style.text_transform_uppercase()
             || style.text_transform_lowercase()
@@ -1653,8 +1656,8 @@ fn measure_segment_miss<const RARE: bool>(
         source_offset: 0,
         is_rtl: level & 1 == 1,
         is_vertical: false,
-        letter_spacing: style.letter_spacing,
-        word_spacing: style.word_spacing,
+        letter_spacing: style.letter_spacing(),
+        word_spacing: style.word_spacing(),
         options: ShapeRunOptions {
             weight,
             optical_size: true,
@@ -3822,7 +3825,7 @@ fn break_para(
         let qs = &style_list[block_qs as usize];
         (
             qs.extents,
-            match style.text_indent {
+            match style.text_indent() {
                 LengthPct::Px(px) => px,
                 _ => 0.0,
             },
@@ -3910,7 +3913,7 @@ pub(super) fn saved_lines(
         let qs = &style_list[block_qs as usize];
         (
             qs.extents,
-            match style.text_indent {
+            match style.text_indent() {
                 LengthPct::Px(px) => px,
                 _ => 0.0,
             },
@@ -3965,7 +3968,7 @@ pub(super) fn find(
             style.text_align,
             crate::style_extract::TextAlign::Start | crate::style_extract::TextAlign::Left
         ) || matches!(
-            style.text_align_last,
+            style.text_align_last(),
             Some(
                 crate::style_extract::TextAlign::Center
                     | crate::style_extract::TextAlign::Right
@@ -4038,7 +4041,7 @@ pub(super) fn find(
             let qs = &quick.style_list[block_qs as usize];
             (
                 qs.extents,
-                match style.text_indent {
+                match style.text_indent() {
                     LengthPct::Px(px) => px,
                     _ => 0.0,
                 },
@@ -4205,13 +4208,13 @@ fn text_params<'a>(
         source_offset: 0,
         is_rtl: false,
         is_vertical: false,
-        letter_spacing: style.letter_spacing,
-        word_spacing: style.word_spacing,
+        letter_spacing: style.letter_spacing(),
+        word_spacing: style.word_spacing(),
         options: ShapeRunOptions {
             weight,
             optical_size: true,
-            kerning: style.font_kerning,
-            ligatures: style.font_ligatures,
+            kerning: style.font_kerning(),
+            ligatures: style.font_ligatures(),
         },
     }
 }

@@ -1417,10 +1417,10 @@ impl Sweep<'_, '_> {
     ) -> f32 {
         let (min_w, max_w, explicit, mode) = {
             let style = &self.styles.get(style_id).style;
-            let min_w = bound_content(style.min_width, Some(basis), pb_inline, style.box_sizing)
+            let min_w = bound_content(style.min_width(), Some(basis), pb_inline, style.box_sizing)
                 .unwrap_or(0.0)
                 .max(0.0);
-            let max_w = bound_content(style.max_width, Some(basis), pb_inline, style.box_sizing)
+            let max_w = bound_content(style.max_width(), Some(basis), pb_inline, style.box_sizing)
                 .unwrap_or(f32::INFINITY)
                 .max(min_w);
             let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);

@@ -388,7 +388,7 @@ impl LayoutCtx<'_> {
         }
         // With insets on both sides, one gives way to the size of the box and to the direction
         // of its container, and neither is kept with the constraint.
-        let [top, right, bottom, left] = self.boxes.style_by_id(node.style_id).inset;
+        let [top, right, bottom, left] = self.boxes.style_by_id(node.style_id).inset();
         let are_set = |a: LengthPctAuto, b: LengthPctAuto| !a.is_auto() && !b.is_auto();
         let gives_way = are_set(top, bottom) || are_set(left, right);
         (is_inside(vertical) || !gives_way).then_some(is_inside(vertical))

@@ -332,7 +332,7 @@ impl LayoutEngine {
         );
         lays_out_blocks
             && !has_legend(doc, parent)
-            && is_stretched(self.boxes.style_by_id(parent.style_id).justify_items)
+            && is_stretched(self.boxes.style_by_id(parent.style_id).justify_items())
             && fills_its_container(child, self.boxes.style_by_id(child.style_id))
     }
 
@@ -405,12 +405,12 @@ fn fills_its_container(node: &BoxNode, style: &BoxStyle) -> bool {
         );
     matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock)
         && is_in_flow
-        && style.aspect_ratio.is_none()
-        && [style.width, style.min_width, style.max_width]
+        && style.aspect_ratio().is_none()
+        && [style.width, style.min_width(), style.max_width()]
             .into_iter()
             .all(is_outer)
         && !crate::fc::keyword_limits::has_block_limits(style)
-        && is_stretched(style.justify_self)
+        && is_stretched(style.justify_self())
 }
 
 fn is_stretched(justify: AlignValue) -> bool {

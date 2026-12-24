@@ -11,6 +11,7 @@ use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHasher};
+use thin_vec::ThinVec;
 
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
 use wave_text::bidi_segment::WhiteSpaceMode;
@@ -228,20 +229,20 @@ pub const FLAG_HAS_MIX_BLEND_MODE: u32 = 1 << 5;
 pub const FLAG_HAS_CLIP_PATH: u32 = 1 << 6;
 pub const FLAG_HAS_MASK: u32 = 1 << 7;
 pub const FLAG_HAS_PERSPECTIVE: u32 = 1 << 8;
-pub const FLAG_HAS_WILL_CHANGE_CB: u32 = 1 << 9;
+pub const FLAG_GRID_AUTO_FLOW_COLUMN: u32 = 1 << 9;
 pub const FLAG_HAS_CONTAIN_CB: u32 = 1 << 10;
-pub const FLAG_HAS_WILL_CHANGE_STACKING: u32 = 1 << 11;
-pub const FLAG_CLIPS_PAINT_CONTAIN: u32 = 1 << 12;
-pub const FLAG_ASPECT_RATIO_AUTO: u32 = 1 << 13;
+pub const FLAG_GRID_AUTO_FLOW_DENSE: u32 = 1 << 11;
+pub const FLAG_VISIBILITY_HIDDEN: u32 = 1 << 12;
+pub const FLAG_POINTER_EVENTS_NONE: u32 = 1 << 13;
 pub const FLAG_INLINE_LIST_ITEM: u32 = 1 << 14;
 pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 15;
 pub const FLAG_IS_SIZE_CONTAINER: u32 = 1 << 16;
-pub const FLAG_SAFE_ALIGN_ITEMS: u32 = 1 << 17;
-pub const FLAG_SAFE_ALIGN_SELF: u32 = 1 << 18;
-pub const FLAG_SAFE_ALIGN_CONTENT: u32 = 1 << 19;
-pub const FLAG_SAFE_JUSTIFY_CONTENT: u32 = 1 << 20;
-pub const FLAG_SAFE_JUSTIFY_ITEMS: u32 = 1 << 21;
-pub const FLAG_SAFE_JUSTIFY_SELF: u32 = 1 << 22;
+pub const FLAG_FONT_KERNING: u32 = 1 << 17;
+pub const FLAG_FONT_LIGATURES: u32 = 1 << 18;
+pub const FLAG_HYPHENS_NONE: u32 = 1 << 19;
+pub const FLAG_TAB_SIZE_IS_LENGTH: u32 = 1 << 20;
+pub const FLAG_LIST_STYLE_INSIDE: u32 = 1 << 21;
+pub const FLAG_RUBY_UNDER: u32 = 1 << 22;
 pub const FLAG_TEXT_TRANSFORM_UPPERCASE: u32 = 1 << 23;
 pub const FLAG_TEXT_TRANSFORM_LOWERCASE: u32 = 1 << 24;
 pub const FLAG_TEXT_TRANSFORM_CAPITALIZE: u32 = 1 << 25;
@@ -251,10 +252,18 @@ pub const FLAG_COLUMN_GAP_NORMAL: u32 = 1 << 28;
 pub const FLAG_ROW_GAP_NORMAL: u32 = 1 << 29;
 pub const FLAG_HAS_SIZE_CONTAINMENT: u32 = 1 << 30;
 pub const FLAG_SKIPS_CONTENTS: u32 = 1 << 31;
-const INHERITED_TEXT_TRANSFORM_FLAGS: u32 = FLAG_TEXT_TRANSFORM_UPPERCASE
+const INHERITED_FLAGS: u32 = FLAG_TEXT_TRANSFORM_UPPERCASE
     | FLAG_TEXT_TRANSFORM_LOWERCASE
     | FLAG_TEXT_TRANSFORM_CAPITALIZE
-    | FLAG_TEXT_SPACING_TRIM_NONE;
+    | FLAG_TEXT_SPACING_TRIM_NONE
+    | FLAG_VISIBILITY_HIDDEN
+    | FLAG_POINTER_EVENTS_NONE
+    | FLAG_FONT_KERNING
+    | FLAG_FONT_LIGATURES
+    | FLAG_HYPHENS_NONE
+    | FLAG_TAB_SIZE_IS_LENGTH
+    | FLAG_LIST_STYLE_INSIDE
+    | FLAG_RUBY_UNDER;
 
 /// Length or percentage resolved against an optional percentage basis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -619,21 +628,24 @@ pub enum GridLine {
 /// Grid template track list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridTrackList {
-    Tracks(Vec<TrackSize>),
+    Tracks(ThinVec<TrackSize>),
     AutoRepeat {
         auto_fit: bool,
-        before: Vec<TrackSize>,
-        repeated: Vec<TrackSize>,
-        after: Vec<TrackSize>,
+        before: ThinVec<TrackSize>,
+        repeated: ThinVec<TrackSize>,
+        after: ThinVec<TrackSize>,
     },
     Subgrid,
 }
 
 impl Default for GridTrackList {
     fn default() -> Self {
-        Self::Tracks(Vec::new())
+        Self::Tracks(ThinVec::new())
     }
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<GridTrackList>() == 16);
 
 /// One entry of a CSS `font-family` list in declaration order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -764,6 +776,12 @@ pub struct NamedGridLine {
 /// Cold grid metadata kept out of line to keep [`BoxStyle`] small.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GridRareStyle {
+    pub template_columns: GridTrackList,
+    pub template_rows: GridTrackList,
+    pub auto_column: TrackSize,
+    pub auto_row: TrackSize,
+    pub column_line: (GridLine, GridLine),
+    pub row_line: (GridLine, GridLine),
     pub col_names: GridLineNameList,
     pub row_names: GridLineNameList,
     pub areas: Vec<GridArea>,
@@ -876,7 +894,7 @@ impl AnchorRare {
 }
 
 /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RareBoxStyle {
     pub transform: Option<[f32; 6]>,
     pub transform_perspective: Option<Box<[f32; 16]>>,
@@ -888,6 +906,16 @@ pub struct RareBoxStyle {
     pub align_content_unsafe: bool,
     pub align_self_unsafe: bool,
     pub justify_self_unsafe: bool,
+    pub safe_align_items: bool,
+    pub safe_align_self: bool,
+    pub safe_align_content: bool,
+    pub safe_justify_content: bool,
+    pub safe_justify_items: bool,
+    pub safe_justify_self: bool,
+    pub will_change_cb: bool,
+    pub will_change_stacking: bool,
+    pub clips_paint_contain: bool,
+    pub aspect_ratio_auto: bool,
     pub grid: Option<Box<GridRareStyle>>,
     pub column_count: u16,
     pub column_width: Option<f32>,
@@ -911,6 +939,148 @@ pub struct RareBoxStyle {
     /// Whether layout containment hides the baselines inside the box.
     pub hides_baselines: bool,
     pub anchor: Option<Box<AnchorRare>>,
+    pub padding: [LengthPct; 4],
+    pub inset: [LengthPctAuto; 4],
+    pub min_width: LengthPctAuto,
+    pub min_height: LengthPctAuto,
+    pub max_width: LengthPctAuto,
+    pub max_height: LengthPctAuto,
+    pub aspect_ratio: Option<f32>,
+    pub z_index: Option<i32>,
+    pub opacity: f32,
+    pub order: i32,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: LengthPctAuto,
+    pub align_items: AlignValue,
+    pub align_self: AlignValue,
+    pub align_content: AlignValue,
+    pub justify_content: AlignValue,
+    pub justify_items: AlignValue,
+    pub justify_self: AlignValue,
+    pub row_gap: LengthPct,
+    pub column_gap: LengthPct,
+    pub table_layout: TableLayoutMode,
+    pub border_collapse: BorderCollapse,
+    pub border_spacing: (f32, f32),
+    pub caption_side: CaptionSide,
+    pub font_stretch: f32,
+    pub text_align_last: Option<TextAlign>,
+    pub text_indent: LengthPct,
+    pub indented_lines: IndentedLines,
+    pub orphans: u8,
+    pub widows: u8,
+    pub tab_size: f32,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub list_style_type: ListStyleType,
+    pub ruby_align: RubyAlign,
+    pub ruby_overhang: RubyOverhang,
+    pub line_clamp: Option<NonZeroU32>,
+    pub text_box: TextBox,
+    pub break_before: BreakValue,
+    pub break_after: BreakValue,
+    pub break_inside: BreakValue,
+}
+
+impl Default for RareBoxStyle {
+    fn default() -> Self {
+        Self {
+            transform: None,
+            transform_perspective: None,
+            transform_origin_pct: [0.5, 0.5],
+            content_text: None,
+            content_pieces: Vec::new().into_boxed_slice(),
+            content_none: false,
+            content_image: false,
+            align_content_unsafe: false,
+            align_self_unsafe: false,
+            justify_self_unsafe: false,
+            safe_align_items: false,
+            safe_align_self: false,
+            safe_align_content: false,
+            safe_justify_content: false,
+            safe_justify_items: false,
+            safe_justify_self: false,
+            will_change_cb: false,
+            will_change_stacking: false,
+            clips_paint_contain: false,
+            aspect_ratio_auto: false,
+            grid: None,
+            column_count: 0,
+            column_width: None,
+            column_height: None,
+            column_fill: ColumnFill::Balance,
+            column_wrap: ColumnWrap::Auto,
+            column_span: ColumnSpan::None,
+            text_overflow_ellipsis: false,
+            clone_decoration: false,
+            block_align: None,
+            contain_intrinsic_width: None,
+            contain_intrinsic_height: None,
+            contain_intrinsic_width_auto: false,
+            contain_intrinsic_height_auto: false,
+            keeps_auto_min: [false; 2],
+            hides_baselines: false,
+            anchor: None,
+            padding: [LengthPct::Px(0.0); 4],
+            inset: [LengthPctAuto::Auto; 4],
+            min_width: LengthPctAuto::Auto,
+            min_height: LengthPctAuto::Auto,
+            max_width: LengthPctAuto::Auto,
+            max_height: LengthPctAuto::Auto,
+            aspect_ratio: None,
+            z_index: None,
+            opacity: 1.0,
+            order: 0,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: LengthPctAuto::Auto,
+            align_items: AlignValue::Normal,
+            align_self: AlignValue::Auto,
+            align_content: AlignValue::Normal,
+            justify_content: AlignValue::Normal,
+            justify_items: AlignValue::Normal,
+            justify_self: AlignValue::Auto,
+            row_gap: LengthPct::Px(0.0),
+            column_gap: LengthPct::Px(0.0),
+            table_layout: TableLayoutMode::Auto,
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: (0.0, 0.0),
+            caption_side: CaptionSide::Top,
+            font_stretch: 100.0,
+            text_align_last: None,
+            text_indent: LengthPct::Px(0.0),
+            indented_lines: IndentedLines::First,
+            orphans: 2,
+            widows: 2,
+            tab_size: 8.0,
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            list_style_type: ListStyleType::Disc,
+            ruby_align: RubyAlign::SpaceAround,
+            ruby_overhang: RubyOverhang::Auto,
+            line_clamp: None,
+            text_box: TextBox::default(),
+            break_before: BreakValue::Auto,
+            break_after: BreakValue::Auto,
+            break_inside: BreakValue::Auto,
+        }
+    }
+}
+
+impl RareBoxStyle {
+    fn into_shared(self) -> Option<Arc<Self>> {
+        if self == Self::default() {
+            None
+        } else {
+            Some(Arc::new(self))
+        }
+    }
 }
 
 /// Deferred transform coefficients in border-box width and height.
@@ -960,91 +1130,30 @@ pub struct BoxStyle {
     pub direction: Direction,
     pub width: LengthPctAuto,
     pub height: LengthPctAuto,
-    pub min_width: LengthPctAuto,
-    pub min_height: LengthPctAuto,
-    pub max_width: LengthPctAuto,
-    pub max_height: LengthPctAuto,
-    pub aspect_ratio: Option<f32>,
     pub margin: [LengthPctAuto; 4],
-    pub padding: [LengthPct; 4],
     pub border: [f32; 4],
-    pub inset: [LengthPctAuto; 4],
     pub overflow_x: OverflowMode,
     pub overflow_y: OverflowMode,
-    pub z_index: Option<i32>,
-    pub opacity: f32,
     pub flags: u32,
-    pub order: i32,
-    pub flex_direction: FlexDirection,
-    pub flex_wrap: FlexWrap,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-    pub flex_basis: LengthPctAuto,
-    pub align_items: AlignValue,
-    pub align_self: AlignValue,
-    pub align_content: AlignValue,
-    pub justify_content: AlignValue,
-    pub justify_items: AlignValue,
-    pub justify_self: AlignValue,
-    pub row_gap: LengthPct,
-    pub column_gap: LengthPct,
-    pub grid_template_columns: GridTrackList,
-    pub grid_template_rows: GridTrackList,
-    pub grid_auto_columns: TrackSize,
-    pub grid_auto_rows: TrackSize,
-    pub grid_auto_flow_column: bool,
-    pub grid_auto_flow_dense: bool,
-    pub grid_column: (GridLine, GridLine),
-    pub grid_row: (GridLine, GridLine),
-    pub table_layout: TableLayoutMode,
-    pub border_collapse: BorderCollapse,
-    pub border_spacing: (f32, f32),
-    pub caption_side: CaptionSide,
     pub font_size: f32,
     pub line_height: Option<f32>,
     pub font_families: FontFamilies,
     pub generic_family: GenericFamily,
     pub font_weight: f32,
     pub font_style: FontStyle,
-    pub font_stretch: f32,
-    pub font_kerning: bool,
-    pub font_ligatures: bool,
     pub text_align: TextAlign,
-    /// How the last line and lines with a forced break are aligned, unless that is `auto`.
-    pub text_align_last: Option<TextAlign>,
     pub white_space: WhiteSpaceMode,
     /// How lines are distributed in the block, as `text-wrap-style` asks.
     pub text_wrap: TextWrapStyle,
-    pub text_indent: LengthPct,
-    pub indented_lines: IndentedLines,
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreakStrictnessMode,
-    /// `hyphens: none`, which also turns off the breaks at soft hyphens.
-    pub hyphens_none: bool,
-    pub orphans: u8,
-    pub widows: u8,
     pub vertical_align: VerticalAlign,
-    pub tab_size: f32,
-    pub tab_size_is_length: bool,
-    pub letter_spacing: f32,
-    pub word_spacing: f32,
-    pub visibility_hidden: bool,
-    pub pointer_events_none: bool,
-    pub list_style_type: ListStyleType,
-    pub list_style_inside: bool,
-    /// Whether ruby annotations go under their base.
-    pub ruby_under: bool,
-    /// How ruby base and annotation content is aligned within their box.
-    pub ruby_align: RubyAlign,
-    pub ruby_overhang: RubyOverhang,
     pub rare: Option<Arc<RareBoxStyle>>,
-    pub line_clamp: Option<NonZeroU32>,
-    pub text_box: TextBox,
-    pub break_before: BreakValue,
-    pub break_after: BreakValue,
-    pub break_inside: BreakValue,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<BoxStyle>() == 156);
 
 impl Default for BoxStyle {
     fn default() -> Self {
@@ -1059,90 +1168,199 @@ impl Default for BoxStyle {
             direction: Direction::Ltr,
             width: LengthPctAuto::Auto,
             height: LengthPctAuto::Auto,
-            min_width: LengthPctAuto::Auto,
-            min_height: LengthPctAuto::Auto,
-            max_width: LengthPctAuto::Auto,
-            max_height: LengthPctAuto::Auto,
-            aspect_ratio: None,
             margin: [LengthPctAuto::Px(0.0); 4],
-            padding: [LengthPct::Px(0.0); 4],
             border: [0.0; 4],
-            inset: [LengthPctAuto::Auto; 4],
             overflow_x: OverflowMode::Visible,
             overflow_y: OverflowMode::Visible,
-            z_index: None,
-            opacity: 1.0,
-            flags: FLAG_COLUMN_GAP_NORMAL | FLAG_ROW_GAP_NORMAL,
-            order: 0,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::NoWrap,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: LengthPctAuto::Auto,
-            align_items: AlignValue::Normal,
-            align_self: AlignValue::Auto,
-            align_content: AlignValue::Normal,
-            justify_content: AlignValue::Normal,
-            justify_items: AlignValue::Normal,
-            justify_self: AlignValue::Auto,
-            row_gap: LengthPct::Px(0.0),
-            column_gap: LengthPct::Px(0.0),
-            grid_template_columns: GridTrackList::Tracks(Vec::new()),
-            grid_template_rows: GridTrackList::Tracks(Vec::new()),
-            grid_auto_columns: TrackSize::Auto,
-            grid_auto_rows: TrackSize::Auto,
-            grid_auto_flow_column: false,
-            grid_auto_flow_dense: false,
-            grid_column: (GridLine::Auto, GridLine::Auto),
-            grid_row: (GridLine::Auto, GridLine::Auto),
-            table_layout: TableLayoutMode::Auto,
-            border_collapse: BorderCollapse::Separate,
-            border_spacing: (0.0, 0.0),
-            caption_side: CaptionSide::Top,
+            flags: FLAG_COLUMN_GAP_NORMAL
+                | FLAG_ROW_GAP_NORMAL
+                | FLAG_FONT_KERNING
+                | FLAG_FONT_LIGATURES,
             font_size: 16.0,
             line_height: None,
             font_families: FontFamilies::default(),
             generic_family: GenericFamily::Serif,
             font_weight: 400.0,
             font_style: FontStyle::Normal,
-            font_stretch: 100.0,
-            font_kerning: true,
-            font_ligatures: true,
             text_align: TextAlign::Start,
-            text_align_last: None,
             white_space: WhiteSpaceMode::Normal,
             text_wrap: TextWrapStyle::Auto,
-            text_indent: LengthPct::Px(0.0),
-            indented_lines: IndentedLines::First,
             word_break: WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreakStrictnessMode::Auto,
-            hyphens_none: false,
-            orphans: 2,
-            widows: 2,
             vertical_align: VerticalAlign::Baseline,
-            tab_size: 8.0,
-            tab_size_is_length: false,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            visibility_hidden: false,
-            pointer_events_none: false,
-            list_style_type: ListStyleType::Disc,
-            list_style_inside: false,
-            ruby_under: false,
-            ruby_align: RubyAlign::SpaceAround,
-            ruby_overhang: RubyOverhang::Auto,
             rare: None,
-            line_clamp: None,
-            text_box: TextBox::default(),
-            break_before: BreakValue::Auto,
-            break_after: BreakValue::Auto,
-            break_inside: BreakValue::Auto,
         }
     }
 }
 
+fn empty_grid_track_list() -> &'static GridTrackList {
+    static EMPTY: OnceLock<GridTrackList> = OnceLock::new();
+    EMPTY.get_or_init(GridTrackList::default)
+}
+
+fn auto_track_size() -> &'static TrackSize {
+    static AUTO: OnceLock<TrackSize> = OnceLock::new();
+    AUTO.get_or_init(|| TrackSize::Auto)
+}
+
+macro_rules! rare_getters {
+    ($($name:ident: $ty:ty = $default:expr),* $(,)?) => {
+        $(
+            #[inline]
+            pub fn $name(&self) -> $ty {
+                self.rare.as_ref().map_or($default, |rare| rare.$name)
+            }
+        )*
+    };
+}
+
+macro_rules! flag_accessors {
+    ($($name:ident: $set:ident = $flag:ident),* $(,)?) => {
+        $(
+            #[inline]
+            pub fn $name(&self) -> bool {
+                self.flag($flag)
+            }
+            #[inline]
+            pub fn $set(&mut self, value: bool) {
+                self.flags = if value { self.flags | $flag } else { self.flags & !$flag };
+            }
+        )*
+    };
+}
+
 impl BoxStyle {
+    rare_getters! {
+        padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
+        inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
+        min_width: LengthPctAuto = LengthPctAuto::Auto,
+        min_height: LengthPctAuto = LengthPctAuto::Auto,
+        max_width: LengthPctAuto = LengthPctAuto::Auto,
+        max_height: LengthPctAuto = LengthPctAuto::Auto,
+        aspect_ratio: Option<f32> = None,
+        z_index: Option<i32> = None,
+        opacity: f32 = 1.0,
+        order: i32 = 0,
+        flex_direction: FlexDirection = FlexDirection::Row,
+        flex_wrap: FlexWrap = FlexWrap::NoWrap,
+        flex_grow: f32 = 0.0,
+        flex_shrink: f32 = 1.0,
+        flex_basis: LengthPctAuto = LengthPctAuto::Auto,
+        align_items: AlignValue = AlignValue::Normal,
+        align_self: AlignValue = AlignValue::Auto,
+        align_content: AlignValue = AlignValue::Normal,
+        justify_content: AlignValue = AlignValue::Normal,
+        justify_items: AlignValue = AlignValue::Normal,
+        justify_self: AlignValue = AlignValue::Auto,
+        row_gap: LengthPct = LengthPct::Px(0.0),
+        column_gap: LengthPct = LengthPct::Px(0.0),
+        table_layout: TableLayoutMode = TableLayoutMode::Auto,
+        border_collapse: BorderCollapse = BorderCollapse::Separate,
+        border_spacing: (f32, f32) = (0.0, 0.0),
+        caption_side: CaptionSide = CaptionSide::Top,
+        font_stretch: f32 = 100.0,
+        text_align_last: Option<TextAlign> = None,
+        text_indent: LengthPct = LengthPct::Px(0.0),
+        indented_lines: IndentedLines = IndentedLines::First,
+        orphans: u8 = 2,
+        widows: u8 = 2,
+        tab_size: f32 = 8.0,
+        letter_spacing: f32 = 0.0,
+        word_spacing: f32 = 0.0,
+        list_style_type: ListStyleType = ListStyleType::Disc,
+        ruby_align: RubyAlign = RubyAlign::SpaceAround,
+        ruby_overhang: RubyOverhang = RubyOverhang::Auto,
+        line_clamp: Option<NonZeroU32> = None,
+        text_box: TextBox = TextBox::default(),
+        break_before: BreakValue = BreakValue::Auto,
+        break_after: BreakValue = BreakValue::Auto,
+        break_inside: BreakValue = BreakValue::Auto,
+    }
+
+    flag_accessors! {
+        visibility_hidden: set_visibility_hidden = FLAG_VISIBILITY_HIDDEN,
+        pointer_events_none: set_pointer_events_none = FLAG_POINTER_EVENTS_NONE,
+        font_kerning: set_font_kerning = FLAG_FONT_KERNING,
+        font_ligatures: set_font_ligatures = FLAG_FONT_LIGATURES,
+        hyphens_none: set_hyphens_none = FLAG_HYPHENS_NONE,
+        tab_size_is_length: set_tab_size_is_length = FLAG_TAB_SIZE_IS_LENGTH,
+        list_style_inside: set_list_style_inside = FLAG_LIST_STYLE_INSIDE,
+        ruby_under: set_ruby_under = FLAG_RUBY_UNDER,
+        grid_auto_flow_column: set_grid_auto_flow_column = FLAG_GRID_AUTO_FLOW_COLUMN,
+        grid_auto_flow_dense: set_grid_auto_flow_dense = FLAG_GRID_AUTO_FLOW_DENSE,
+    }
+
+    #[inline]
+    pub fn grid_template_columns(&self) -> &GridTrackList {
+        match self.grid_rare() {
+            Some(grid) => &grid.template_columns,
+            None => empty_grid_track_list(),
+        }
+    }
+
+    #[inline]
+    pub fn grid_template_rows(&self) -> &GridTrackList {
+        match self.grid_rare() {
+            Some(grid) => &grid.template_rows,
+            None => empty_grid_track_list(),
+        }
+    }
+
+    #[inline]
+    pub fn grid_auto_columns(&self) -> &TrackSize {
+        match self.grid_rare() {
+            Some(grid) => &grid.auto_column,
+            None => auto_track_size(),
+        }
+    }
+
+    #[inline]
+    pub fn grid_auto_rows(&self) -> &TrackSize {
+        match self.grid_rare() {
+            Some(grid) => &grid.auto_row,
+            None => auto_track_size(),
+        }
+    }
+
+    #[inline]
+    pub fn grid_column(&self) -> (GridLine, GridLine) {
+        self.grid_rare()
+            .map_or((GridLine::Auto, GridLine::Auto), |grid| grid.column_line)
+    }
+
+    #[inline]
+    pub fn grid_row(&self) -> (GridLine, GridLine) {
+        self.grid_rare()
+            .map_or((GridLine::Auto, GridLine::Auto), |grid| grid.row_line)
+    }
+
+    #[inline]
+    pub fn rare_mut(&mut self) -> &mut RareBoxStyle {
+        let rare = self
+            .rare
+            .get_or_insert_with(|| Arc::new(RareBoxStyle::default()));
+        Arc::make_mut(rare)
+    }
+
+    #[inline]
+    pub fn grid_mut(&mut self) -> &mut GridRareStyle {
+        self.rare_mut()
+            .grid
+            .get_or_insert_with(|| Box::new(GridRareStyle::default()))
+    }
+
+    pub fn set_rare(&mut self, fill: impl FnOnce(&mut RareBoxStyle)) {
+        let mut rare = self.rare.as_deref().cloned().unwrap_or_default();
+        fill(&mut rare);
+        self.rare = rare.into_shared();
+    }
+
+    pub fn with_rare_field(mut self, fill: impl FnOnce(&mut RareBoxStyle)) -> Self {
+        self.set_rare(fill);
+        self
+    }
+
     #[inline]
     fn flag(&self, bit: u32) -> bool {
         self.flags & bit != 0
@@ -1178,7 +1396,7 @@ impl BoxStyle {
             0xcbf2_9ce4_8422_2325,
             [slant, self.generic_family as u8].into_iter(),
         );
-        for value in [degrees, self.font_weight, self.font_stretch] {
+        for value in [degrees, self.font_weight, self.font_stretch()] {
             key = fnv1a(key, value.to_bits().to_le_bytes().into_iter());
         }
         for family in self.font_families.iter() {
@@ -1242,19 +1460,21 @@ impl BoxStyle {
     /// Whether will-change hints at a fixed-position containing block.
     #[inline]
     pub fn has_will_change_cb(&self) -> bool {
-        self.flag(FLAG_HAS_WILL_CHANGE_CB)
+        self.rare.as_ref().is_some_and(|rare| rare.will_change_cb)
     }
 
     /// Whether will-change hints at a fixed-position containing block.
     #[inline]
     pub fn has_will_change_fixed_cb(&self) -> bool {
-        self.flag(FLAG_HAS_WILL_CHANGE_CB)
+        self.rare.as_ref().is_some_and(|rare| rare.will_change_cb)
     }
 
     /// Whether will-change hints at a stacking context.
     #[inline]
     pub fn has_will_change_stacking(&self) -> bool {
-        self.flag(FLAG_HAS_WILL_CHANGE_STACKING)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.will_change_stacking)
     }
 
     /// Whether layout/paint containment creates a stacking context and CB.
@@ -1266,13 +1486,17 @@ impl BoxStyle {
     /// Whether paint containment clips this box's overflow.
     #[inline]
     pub fn clips_paint_contain(&self) -> bool {
-        self.flag(FLAG_CLIPS_PAINT_CONTAIN)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.clips_paint_contain)
     }
 
     /// Whether `aspect-ratio` included the `auto` keyword with a ratio.
     #[inline]
     pub fn aspect_ratio_auto(&self) -> bool {
-        self.flag(FLAG_ASPECT_RATIO_AUTO)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.aspect_ratio_auto)
     }
 
     /// Whether this box is a size container for container queries.
@@ -1385,19 +1609,21 @@ impl BoxStyle {
     /// Whether `align-items` specified the `safe` overflow keyword.
     #[inline]
     pub fn align_items_safe(&self) -> bool {
-        self.flag(FLAG_SAFE_ALIGN_ITEMS)
+        self.rare.as_ref().is_some_and(|rare| rare.safe_align_items)
     }
 
     /// Whether `align-self` specified the `safe` overflow keyword.
     #[inline]
     pub fn align_self_safe(&self) -> bool {
-        self.flag(FLAG_SAFE_ALIGN_SELF)
+        self.rare.as_ref().is_some_and(|rare| rare.safe_align_self)
     }
 
     /// Whether `align-content` specified the `safe` overflow keyword.
     #[inline]
     pub fn align_content_safe(&self) -> bool {
-        self.flag(FLAG_SAFE_ALIGN_CONTENT)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.safe_align_content)
     }
 
     /// Whether `align-content` specified the `unsafe` overflow keyword.
@@ -1427,19 +1653,25 @@ impl BoxStyle {
     /// Whether `justify-content` specified the `safe` overflow keyword.
     #[inline]
     pub fn justify_content_safe(&self) -> bool {
-        self.flag(FLAG_SAFE_JUSTIFY_CONTENT)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.safe_justify_content)
     }
 
     /// Whether `justify-items` specified the `safe` overflow keyword.
     #[inline]
     pub fn justify_items_safe(&self) -> bool {
-        self.flag(FLAG_SAFE_JUSTIFY_ITEMS)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.safe_justify_items)
     }
 
     /// Whether `justify-self` specified the `safe` overflow keyword.
     #[inline]
     pub fn justify_self_safe(&self) -> bool {
-        self.flag(FLAG_SAFE_JUSTIFY_SELF)
+        self.rare
+            .as_ref()
+            .is_some_and(|rare| rare.safe_justify_self)
     }
 
     /// Cold grid metadata when present.
@@ -1738,7 +1970,10 @@ impl BoxStyle {
     /// for edges, which no other box looks at, has to follow it.
     pub(crate) fn with_opacity_of(&self, new: &Self) -> Self {
         let mut style = self.clone();
-        style.opacity = new.opacity;
+        let opacity = new.opacity();
+        if opacity != 1.0 || style.rare.is_some() {
+            style.rare_mut().opacity = opacity;
+        }
         style.flags = (self.flags & !FLAG_HAS_INLINE_EDGES) | (new.flags & FLAG_HAS_INLINE_EDGES);
         style
     }
@@ -1746,11 +1981,11 @@ impl BoxStyle {
     /// Canonical stacking-context predicate shared by every formatting context.
     #[inline]
     pub fn creates_stacking_context(&self, is_flex_or_grid_item: bool) -> bool {
-        let z_index_creates = self.z_index.is_some()
+        let z_index_creates = self.z_index().is_some()
             && (self.position != PositionKind::Static || is_flex_or_grid_item);
         z_index_creates
             || matches!(self.position, PositionKind::Fixed | PositionKind::Sticky)
-            || self.opacity < 1.0
+            || self.opacity() < 1.0
             || self.has_transform()
             || self.has_filter()
             || self.has_backdrop_filter()
@@ -1784,55 +2019,55 @@ impl BoxStyle {
         h.hash(&self.direction);
         h.lpa(self.width);
         h.lpa(self.height);
-        h.lpa(self.min_width);
-        h.lpa(self.min_height);
-        h.lpa(self.max_width);
-        h.lpa(self.max_height);
-        h.opt_f32(self.aspect_ratio);
+        h.lpa(self.min_width());
+        h.lpa(self.min_height());
+        h.lpa(self.max_width());
+        h.lpa(self.max_height());
+        h.opt_f32(self.aspect_ratio());
         for value in self.margin {
             h.lpa(value);
         }
-        for value in self.padding {
+        for value in self.padding() {
             h.lp(value);
         }
         for value in self.border {
             h.f32(value);
         }
-        for value in self.inset {
+        for value in self.inset() {
             h.lpa(value);
         }
         h.hash(&self.overflow_x);
         h.hash(&self.overflow_y);
-        h.opt_i32(self.z_index);
-        h.f32(self.opacity);
+        h.opt_i32(self.z_index());
+        h.f32(self.opacity());
         h.u32(u32::from(self.flags));
-        h.i32(self.order);
-        h.hash(&self.flex_direction);
-        h.hash(&self.flex_wrap);
-        h.f32(self.flex_grow);
-        h.f32(self.flex_shrink);
-        h.lpa(self.flex_basis);
-        h.hash(&self.align_items);
-        h.hash(&self.align_self);
-        h.hash(&self.align_content);
-        h.hash(&self.justify_content);
-        h.hash(&self.justify_items);
-        h.hash(&self.justify_self);
-        h.lp(self.row_gap);
-        h.lp(self.column_gap);
-        h.track_list(&self.grid_template_columns);
-        h.track_list(&self.grid_template_rows);
-        h.track(&self.grid_auto_columns);
-        h.track(&self.grid_auto_rows);
-        h.bool(self.grid_auto_flow_column);
-        h.bool(self.grid_auto_flow_dense);
-        h.hash(&self.grid_column);
-        h.hash(&self.grid_row);
-        h.hash(&self.table_layout);
-        h.hash(&self.border_collapse);
-        h.f32(self.border_spacing.0);
-        h.f32(self.border_spacing.1);
-        h.hash(&self.caption_side);
+        h.i32(self.order());
+        h.hash(&self.flex_direction());
+        h.hash(&self.flex_wrap());
+        h.f32(self.flex_grow());
+        h.f32(self.flex_shrink());
+        h.lpa(self.flex_basis());
+        h.hash(&self.align_items());
+        h.hash(&self.align_self());
+        h.hash(&self.align_content());
+        h.hash(&self.justify_content());
+        h.hash(&self.justify_items());
+        h.hash(&self.justify_self());
+        h.lp(self.row_gap());
+        h.lp(self.column_gap());
+        h.track_list(self.grid_template_columns());
+        h.track_list(self.grid_template_rows());
+        h.track(self.grid_auto_columns());
+        h.track(self.grid_auto_rows());
+        h.bool(self.grid_auto_flow_column());
+        h.bool(self.grid_auto_flow_dense());
+        h.hash(&self.grid_column());
+        h.hash(&self.grid_row());
+        h.hash(&self.table_layout());
+        h.hash(&self.border_collapse());
+        h.f32(self.border_spacing().0);
+        h.f32(self.border_spacing().1);
+        h.hash(&self.caption_side());
         h.f32(self.font_size);
         h.opt_f32(self.line_height);
         h.u32(self.font_families.len() as u32);
@@ -1842,9 +2077,9 @@ impl BoxStyle {
         h.hash(&self.generic_family);
         h.f32(self.font_weight);
         h.font_style(self.font_style);
-        h.f32(self.font_stretch);
-        h.bool(self.font_kerning);
-        h.bool(self.font_ligatures);
+        h.f32(self.font_stretch());
+        h.bool(self.font_kerning());
+        h.bool(self.font_ligatures());
         h.hash(&self.font_variant_caps());
         h.u32(self.font_feature_settings().len() as u32);
         for (tag, value) in self.font_feature_settings().iter() {
@@ -1852,29 +2087,29 @@ impl BoxStyle {
             h.u32(*value);
         }
         h.hash(&self.text_align);
-        h.hash(&self.text_align_last);
+        h.hash(&self.text_align_last());
         h.white_space(self.white_space);
         h.hash(&self.text_wrap);
-        h.lp(self.text_indent);
-        h.hash(&self.indented_lines);
+        h.lp(self.text_indent());
+        h.hash(&self.indented_lines());
         h.word_break(self.word_break);
         h.overflow_wrap(self.overflow_wrap);
         h.line_break(self.line_break);
-        h.bool(self.hyphens_none);
-        h.u8(self.orphans);
-        h.u8(self.widows);
+        h.bool(self.hyphens_none());
+        h.u8(self.orphans());
+        h.u8(self.widows());
         h.vertical_align(self.vertical_align);
-        h.f32(self.tab_size);
-        h.bool(self.tab_size_is_length);
-        h.f32(self.letter_spacing);
-        h.f32(self.word_spacing);
-        h.bool(self.visibility_hidden);
-        h.bool(self.pointer_events_none);
-        h.hash(&self.list_style_type);
-        h.bool(self.list_style_inside);
-        h.bool(self.ruby_under);
-        h.u8(self.ruby_align as u8);
-        h.u8(self.ruby_overhang as u8);
+        h.f32(self.tab_size());
+        h.bool(self.tab_size_is_length());
+        h.f32(self.letter_spacing());
+        h.f32(self.word_spacing());
+        h.bool(self.visibility_hidden());
+        h.bool(self.pointer_events_none());
+        h.hash(&self.list_style_type());
+        h.bool(self.list_style_inside());
+        h.bool(self.ruby_under());
+        h.u8(self.ruby_align() as u8);
+        h.u8(self.ruby_overhang() as u8);
         h.rare(self.rare.as_deref());
         let deferred = self.rare.as_ref().and_then(|rare| {
             let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
@@ -1902,23 +2137,21 @@ impl BoxStyle {
             }
             None => h.u8(0),
         }
-        h.opt_u32(self.line_clamp.map(NonZeroU32::get));
-        h.hash(&self.text_box);
-        h.hash(&self.break_before);
-        h.hash(&self.break_after);
-        h.hash(&self.break_inside);
+        h.opt_u32(self.line_clamp().map(NonZeroU32::get));
+        h.hash(&self.text_box());
+        h.hash(&self.break_before());
+        h.hash(&self.break_after());
+        h.hash(&self.break_inside());
         h.finish()
     }
 
     /// Style of the anonymous flex or grid container for the content of a fieldset: how it
     /// arranges its items comes from the fieldset, everything else is initial or inherited.
     pub fn for_fieldset_content(fieldset: &Self) -> Self {
-        const CONTAINER_FLAGS: u32 = FLAG_SAFE_ALIGN_ITEMS
-            | FLAG_SAFE_ALIGN_CONTENT
-            | FLAG_SAFE_JUSTIFY_CONTENT
-            | FLAG_SAFE_JUSTIFY_ITEMS
-            | FLAG_COLUMN_GAP_NORMAL
-            | FLAG_ROW_GAP_NORMAL;
+        const CONTAINER_FLAGS: u32 = FLAG_COLUMN_GAP_NORMAL
+            | FLAG_ROW_GAP_NORMAL
+            | FLAG_GRID_AUTO_FLOW_COLUMN
+            | FLAG_GRID_AUTO_FLOW_DENSE;
         let display = match fieldset.display {
             DisplayMode::InlineFlex => DisplayMode::Flex,
             DisplayMode::InlineGrid => DisplayMode::Grid,
@@ -1926,32 +2159,33 @@ impl BoxStyle {
         };
         let mut style = Self::inherited_for_anonymous(fieldset, display);
         style.flags |= fieldset.flags & CONTAINER_FLAGS;
-        style.flex_direction = fieldset.flex_direction;
-        style.flex_wrap = fieldset.flex_wrap;
-        style.align_items = fieldset.align_items;
-        style.align_content = fieldset.align_content;
-        style.justify_content = fieldset.justify_content;
-        style.justify_items = fieldset.justify_items;
-        style.row_gap = fieldset.row_gap;
-        style.column_gap = fieldset.column_gap;
-        style.grid_template_columns = fieldset.grid_template_columns.clone();
-        style.grid_template_rows = fieldset.grid_template_rows.clone();
-        style.grid_auto_columns = fieldset.grid_auto_columns.clone();
-        style.grid_auto_rows = fieldset.grid_auto_rows.clone();
-        style.grid_auto_flow_column = fieldset.grid_auto_flow_column;
-        style.grid_auto_flow_dense = fieldset.grid_auto_flow_dense;
-        if let Some(source) = fieldset.rare.as_ref() {
-            let mut rare = RareBoxStyle::default();
-            rare.grid = source.grid.clone();
-            rare.align_content_unsafe = source.align_content_unsafe;
-            style.rare = Some(Arc::new(rare));
-        }
+        let source = fieldset.rare.as_deref();
+        style.set_rare(|rare| {
+            rare.flex_direction = fieldset.flex_direction();
+            rare.flex_wrap = fieldset.flex_wrap();
+            rare.align_items = fieldset.align_items();
+            rare.align_content = fieldset.align_content();
+            rare.justify_content = fieldset.justify_content();
+            rare.justify_items = fieldset.justify_items();
+            rare.row_gap = fieldset.row_gap();
+            rare.column_gap = fieldset.column_gap();
+            rare.grid = fieldset.grid_rare().cloned().map(Box::new);
+            if let Some(source) = source {
+                rare.align_content_unsafe = source.align_content_unsafe;
+                rare.safe_align_items = source.safe_align_items;
+                rare.safe_align_self = source.safe_align_self;
+                rare.safe_align_content = source.safe_align_content;
+                rare.safe_justify_content = source.safe_justify_content;
+                rare.safe_justify_items = source.safe_justify_items;
+                rare.safe_justify_self = source.safe_justify_self;
+            }
+        });
         style
     }
 
     /// Build an anonymous box style inheriting only CSS inherited properties.
     pub fn inherited_for_anonymous(parent: &BoxStyle, display: DisplayMode) -> Self {
-        Self {
+        let mut style = Self {
             display,
             font_size: parent.font_size,
             line_height: parent.line_height,
@@ -1959,39 +2193,34 @@ impl BoxStyle {
             generic_family: parent.generic_family,
             font_weight: parent.font_weight,
             font_style: parent.font_style,
-            font_stretch: parent.font_stretch,
-            font_kerning: parent.font_kerning,
-            font_ligatures: parent.font_ligatures,
             text_align: parent.text_align,
-            text_align_last: parent.text_align_last,
             white_space: parent.white_space,
             text_wrap: parent.text_wrap,
-            text_indent: parent.text_indent,
-            indented_lines: parent.indented_lines,
             word_break: parent.word_break,
             overflow_wrap: parent.overflow_wrap,
             line_break: parent.line_break,
-            hyphens_none: parent.hyphens_none,
-            orphans: parent.orphans,
-            widows: parent.widows,
             direction: parent.direction,
             writing_mode: parent.writing_mode,
             text_orientation: parent.text_orientation,
-            tab_size: parent.tab_size,
-            tab_size_is_length: parent.tab_size_is_length,
-            letter_spacing: parent.letter_spacing,
-            word_spacing: parent.word_spacing,
-            visibility_hidden: parent.visibility_hidden,
-            pointer_events_none: parent.pointer_events_none,
-            list_style_type: parent.list_style_type,
-            list_style_inside: parent.list_style_inside,
-            ruby_under: parent.ruby_under,
-            ruby_align: parent.ruby_align,
-            ruby_overhang: parent.ruby_overhang,
-            flags: parent.flags & INHERITED_TEXT_TRANSFORM_FLAGS,
-            text_box: parent.text_box.without_trim(),
+            flags: parent.flags & INHERITED_FLAGS,
             ..BoxStyle::default()
-        }
+        };
+        style.set_rare(|rare| {
+            rare.font_stretch = parent.font_stretch();
+            rare.text_align_last = parent.text_align_last();
+            rare.text_indent = parent.text_indent();
+            rare.indented_lines = parent.indented_lines();
+            rare.orphans = parent.orphans();
+            rare.widows = parent.widows();
+            rare.tab_size = parent.tab_size();
+            rare.letter_spacing = parent.letter_spacing();
+            rare.word_spacing = parent.word_spacing();
+            rare.list_style_type = parent.list_style_type();
+            rare.ruby_align = parent.ruby_align();
+            rare.ruby_overhang = parent.ruby_overhang();
+            rare.text_box = parent.text_box().without_trim();
+        });
+        style
     }
 }
 
@@ -2390,9 +2619,68 @@ impl StyleHasher {
         self.bool(rare.align_content_unsafe);
         self.bool(rare.align_self_unsafe);
         self.bool(rare.justify_self_unsafe);
+        self.bool(rare.safe_align_items);
+        self.bool(rare.safe_align_self);
+        self.bool(rare.safe_align_content);
+        self.bool(rare.safe_justify_content);
+        self.bool(rare.safe_justify_items);
+        self.bool(rare.safe_justify_self);
+        self.bool(rare.will_change_cb);
+        self.bool(rare.will_change_stacking);
+        self.bool(rare.clips_paint_contain);
+        self.bool(rare.aspect_ratio_auto);
         self.bool(rare.keeps_auto_min[0]);
         self.bool(rare.keeps_auto_min[1]);
         self.bool(rare.hides_baselines);
+        for value in rare.padding {
+            self.lp(value);
+        }
+        for value in rare.inset {
+            self.lpa(value);
+        }
+        self.lpa(rare.min_width);
+        self.lpa(rare.min_height);
+        self.lpa(rare.max_width);
+        self.lpa(rare.max_height);
+        self.opt_f32(rare.aspect_ratio);
+        self.opt_i32(rare.z_index);
+        self.f32(rare.opacity);
+        self.i32(rare.order);
+        self.hash(&rare.flex_direction);
+        self.hash(&rare.flex_wrap);
+        self.f32(rare.flex_grow);
+        self.f32(rare.flex_shrink);
+        self.lpa(rare.flex_basis);
+        self.hash(&rare.align_items);
+        self.hash(&rare.align_self);
+        self.hash(&rare.align_content);
+        self.hash(&rare.justify_content);
+        self.hash(&rare.justify_items);
+        self.hash(&rare.justify_self);
+        self.lp(rare.row_gap);
+        self.lp(rare.column_gap);
+        self.hash(&rare.table_layout);
+        self.hash(&rare.border_collapse);
+        self.f32(rare.border_spacing.0);
+        self.f32(rare.border_spacing.1);
+        self.hash(&rare.caption_side);
+        self.f32(rare.font_stretch);
+        self.hash(&rare.text_align_last);
+        self.lp(rare.text_indent);
+        self.hash(&rare.indented_lines);
+        self.u8(rare.orphans);
+        self.u8(rare.widows);
+        self.f32(rare.tab_size);
+        self.f32(rare.letter_spacing);
+        self.f32(rare.word_spacing);
+        self.hash(&rare.list_style_type);
+        self.u8(rare.ruby_align as u8);
+        self.u8(rare.ruby_overhang as u8);
+        self.opt_u32(rare.line_clamp.map(NonZeroU32::get));
+        self.hash(&rare.text_box);
+        self.hash(&rare.break_before);
+        self.hash(&rare.break_after);
+        self.hash(&rare.break_inside);
         match &rare.grid {
             Some(grid) => {
                 self.u8(1);
@@ -2497,6 +2785,12 @@ impl StyleHasher {
     }
 
     fn grid_rare(&mut self, grid: &GridRareStyle) {
+        self.track_list(&grid.template_columns);
+        self.track_list(&grid.template_rows);
+        self.track(&grid.auto_column);
+        self.track(&grid.auto_row);
+        self.hash(&grid.column_line);
+        self.hash(&grid.row_line);
         self.line_names(&grid.col_names);
         self.line_names(&grid.row_names);
         self.u32(grid.areas.len() as u32);
@@ -2778,12 +3072,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if !matches!(box_style.perspective, Perspective::None) {
         flags |= FLAG_HAS_PERSPECTIVE;
     }
-    if will_change_fixed_cb(&box_style.will_change) {
-        flags |= FLAG_HAS_WILL_CHANGE_CB;
-    }
-    if will_change_stacking(&box_style.will_change) {
-        flags |= FLAG_HAS_WILL_CHANGE_STACKING;
-    }
+    let will_change_cb = will_change_fixed_cb(&box_style.will_change);
+    let will_change_stacking = will_change_stacking(&box_style.will_change);
     let contain = box_style.contain;
     let content_visibility = *box_style.get_content_visibility();
     let skips_contents = content_visibility == ContentVisibility::Hidden;
@@ -2806,9 +3096,6 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || contain.contains(Contain::STRICT)
         || contain.contains(Contain::CONTENT)
         || content_visibility_contained;
-    if clips_paint_contain {
-        flags |= FLAG_CLIPS_PAINT_CONTAIN;
-    }
     let containment_applies = containment_applies_to_display(display);
     let block_size_containment = containment_applies
         && (contain.contains(Contain::BLOCK_SIZE)
@@ -2827,9 +3114,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if skips_contents {
         flags |= FLAG_SKIPS_CONTENTS;
     }
-    if pos.aspect_ratio.auto && aspect_ratio_value.is_some() {
-        flags |= FLAG_ASPECT_RATIO_AUTO;
-    }
+    let aspect_ratio_auto = pos.aspect_ratio.auto && aspect_ratio_value.is_some();
     if container_type.is_size_container_type() {
         flags |= FLAG_IS_SIZE_CONTAINER;
     }
@@ -2849,23 +3134,45 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let justify_content_flags = pos.justify_content.primary();
     let justify_items_flags = (pos.justify_items.computed.0).0;
     let justify_self_flags = pos.justify_self.0;
-    if align_items_flags.contains(AlignFlags::SAFE) {
-        flags |= FLAG_SAFE_ALIGN_ITEMS;
+    let safe_align_items = align_items_flags.contains(AlignFlags::SAFE);
+    let safe_align_self = align_self_flags.contains(AlignFlags::SAFE);
+    let safe_align_content = align_content_flags.contains(AlignFlags::SAFE);
+    let safe_justify_content = justify_content_flags.contains(AlignFlags::SAFE);
+    let safe_justify_items = justify_items_flags.contains(AlignFlags::SAFE);
+    let safe_justify_self = justify_self_flags.contains(AlignFlags::SAFE);
+    if !pos.grid_auto_flow.contains(GridAutoFlow::ROW) {
+        flags |= FLAG_GRID_AUTO_FLOW_COLUMN;
     }
-    if align_self_flags.contains(AlignFlags::SAFE) {
-        flags |= FLAG_SAFE_ALIGN_SELF;
+    if pos.grid_auto_flow.contains(GridAutoFlow::DENSE) {
+        flags |= FLAG_GRID_AUTO_FLOW_DENSE;
     }
-    if align_content_flags.contains(AlignFlags::SAFE) {
-        flags |= FLAG_SAFE_ALIGN_CONTENT;
+    if !matches!(font.font_kerning, FontKerning::None) {
+        flags |= FLAG_FONT_KERNING;
     }
-    if justify_content_flags.contains(AlignFlags::SAFE) {
-        flags |= FLAG_SAFE_JUSTIFY_CONTENT;
+    if font_ligatures(font.font_variant_ligatures) {
+        flags |= FLAG_FONT_LIGATURES;
     }
-    if justify_items_flags.contains(AlignFlags::SAFE) {
-        flags |= FLAG_SAFE_JUSTIFY_ITEMS;
+    if matches!(text.hyphens, Hyphens::None) {
+        flags |= FLAG_HYPHENS_NONE;
     }
-    if justify_self_flags.contains(AlignFlags::SAFE) {
-        flags |= FLAG_SAFE_JUSTIFY_SELF;
+    if tab_size_is_length {
+        flags |= FLAG_TAB_SIZE_IS_LENGTH;
+    }
+    if matches!(list.list_style_position, ListStylePosition::Inside) {
+        flags |= FLAG_LIST_STYLE_INSIDE;
+    }
+    if matches!(
+        text.ruby_position,
+        style::values::computed::RubyPosition::Under
+            | style::values::computed::RubyPosition::AlternateUnder
+    ) {
+        flags |= FLAG_RUBY_UNDER;
+    }
+    if !matches!(inherited_box.visibility, Visibility::Visible) {
+        flags |= FLAG_VISIBILITY_HIDDEN;
+    }
+    if matches!(inherited_ui.pointer_events, PointerEvents::None) {
+        flags |= FLAG_POINTER_EVENTS_NONE;
     }
     let white_space_value = text_white_space(cv);
     if matches!(text.text_spacing_trim, StyloTextSpacingTrim::SpaceAll) {
@@ -2897,6 +3204,21 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     }
     let auto_columns = implicit_tracks(&pos.grid_auto_columns);
     let auto_rows = implicit_tracks(&pos.grid_auto_rows);
+    let subgrid_allowed = !matches!(
+        position_kind(box_style.position),
+        PositionKind::Absolute | PositionKind::Fixed
+    ) && !(box_style.contain.contains(Contain::LAYOUT)
+        || box_style.contain.contains(Contain::PAINT)
+        || box_style.contain.contains(Contain::STRICT)
+        || box_style.contain.contains(Contain::CONTENT))
+        && !box_style.get_container_type().is_size_container_type();
+    let grid_template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
+    let grid_template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
+    let grid_column_value = (
+        grid_line(&pos.grid_column_start),
+        grid_line(&pos.grid_column_end),
+    );
+    let grid_row_value = (grid_line(&pos.grid_row_start), grid_line(&pos.grid_row_end));
     let grid_rare = build_grid_rare(
         &pos.grid_template_columns,
         &pos.grid_template_rows,
@@ -2907,6 +3229,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         &pos.grid_column_end,
         &pos.grid_row_start,
         &pos.grid_row_end,
+        grid_template_columns,
+        grid_template_rows,
+        auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
+        auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
+        grid_column_value,
+        grid_row_value,
     );
     let reference_size = transform_reference_size(
         size_value(&pos.width),
@@ -3023,6 +3351,69 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         _ => None,
     };
     let hides_baselines = contain.contains(Contain::LAYOUT) || content_visibility_contained;
+    let inset_values = [
+        inset_value(&pos.top),
+        inset_value(&pos.right),
+        inset_value(&pos.bottom),
+        inset_value(&pos.left),
+    ];
+    let min_width_value = size_value(&pos.min_width);
+    let min_height_value = size_value(&pos.min_height);
+    let max_width_value = max_size_value(&pos.max_width);
+    let max_height_value = max_size_value(&pos.max_height);
+    let opacity_value = effects.opacity;
+    let order_value = *cv.get_order();
+    let flex_wrap_value = flex_wrap(pos.flex_wrap);
+    let flex_grow_value = pos.flex_grow.0;
+    let flex_shrink_value = pos.flex_shrink.0;
+    let flex_basis_value = flex_basis(&pos.flex_basis);
+    let align_items_value = align_value(align_items_flags);
+    let align_self_value = align_value(align_self_flags);
+    let align_content_value = align_value(align_content_flags);
+    let justify_content_value = align_value(justify_content_flags);
+    let justify_items_value = align_value(justify_items_flags);
+    let justify_self_value = align_value(justify_self_flags);
+    let row_gap_value = gap_length(&pos.row_gap);
+    let column_gap_value = gap_length(&pos.column_gap);
+    let table_layout_value = table_layout(*cv.get_table_layout());
+    let border_collapse_value = border_collapse(inherited_table.border_collapse);
+    let border_spacing_value = (
+        layout_length(inherited_table.border_spacing.0.width.px()),
+        layout_length(inherited_table.border_spacing.0.height.px()),
+    );
+    let caption_side_value = caption_side(inherited_table.caption_side);
+    let font_stretch_value = font.font_width.to_percentage().0 * 100.0;
+    let text_align_last_value = text_align_last(text.text_align_last);
+    let text_indent_value = length_pct(&text.text_indent.length);
+    let indented_lines_value =
+        IndentedLines::new(text.text_indent.hanging, text.text_indent.each_line);
+    let orphans_value = inherited_box.orphans.clamp(1, 255) as u8;
+    let widows_value = inherited_box.widows.clamp(1, 255) as u8;
+    let letter_spacing_value =
+        clamp_used_length(text.letter_spacing.0.resolve(Length::new(font_size)).px());
+    let word_spacing_value =
+        clamp_used_length(text.word_spacing.resolve(Length::new(font_size)).px());
+    let list_style_type_value = list_style_type(&list.list_style_type.0);
+    let ruby_overhang_value = match text.ruby_overhang {
+        style::values::computed::RubyOverhang::Auto => RubyOverhang::Auto,
+        style::values::computed::RubyOverhang::Spaces => RubyOverhang::Spaces,
+        style::values::computed::RubyOverhang::None => RubyOverhang::None,
+    };
+    let ruby_align_value = match text.ruby_align {
+        style::values::computed::RubyAlign::Start => RubyAlign::Start,
+        style::values::computed::RubyAlign::Center => RubyAlign::Center,
+        style::values::computed::RubyAlign::SpaceBetween => RubyAlign::SpaceBetween,
+        style::values::computed::RubyAlign::SpaceAround => RubyAlign::SpaceAround,
+    };
+    // Other boxes than a vertical `-webkit-box` show all their lines.
+    let line_clamp_value = line_clamp(&clamp).filter(|_| {
+        cv.flags
+            .contains(style::computed_value_flags::ComputedValueFlags::IS_WEBKIT_LINE_CLAMP_CONTEXT)
+    });
+    let text_box_style = text_box_value(cv.get_text().text_box_trim, text.text_box_edge);
+    let break_before_value = break_between(box_style.break_before);
+    let break_after_value = break_between(box_style.break_after);
+    let break_inside_value = break_within(box_style.break_inside);
     let has_rare = transform.is_some()
         || transform_perspective.is_some()
         || transform_state.is_some()
@@ -3034,6 +3425,16 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || align_content_unsafe
         || align_self_unsafe
         || justify_self_unsafe
+        || safe_align_items
+        || safe_align_self
+        || safe_align_content
+        || safe_justify_content
+        || safe_justify_items
+        || safe_justify_self
+        || will_change_cb
+        || will_change_stacking
+        || clips_paint_contain
+        || aspect_ratio_auto
         || grid_rare.is_some()
         || column_count > 0
         || column_width.is_some()
@@ -3049,7 +3450,51 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         || contain_intrinsic_width_auto
         || contain_intrinsic_height_auto
         || hides_baselines
-        || anchor_rare_value.is_some();
+        || anchor_rare_value.is_some()
+        || padding_values != [LengthPct::Px(0.0); 4]
+        || inset_values != [LengthPctAuto::Auto; 4]
+        || min_width_value != LengthPctAuto::Auto
+        || min_height_value != LengthPctAuto::Auto
+        || max_width_value != LengthPctAuto::Auto
+        || max_height_value != LengthPctAuto::Auto
+        || aspect_ratio_value.is_some()
+        || z_index.is_some()
+        || opacity_value != 1.0
+        || order_value != 0
+        || flex_dir != FlexDirection::Row
+        || flex_wrap_value != FlexWrap::NoWrap
+        || flex_grow_value != 0.0
+        || flex_shrink_value != 1.0
+        || flex_basis_value != LengthPctAuto::Auto
+        || align_items_value != AlignValue::Normal
+        || align_self_value != AlignValue::Auto
+        || align_content_value != AlignValue::Normal
+        || justify_content_value != AlignValue::Normal
+        || justify_items_value != AlignValue::Normal
+        || justify_self_value != AlignValue::Auto
+        || row_gap_value != LengthPct::Px(0.0)
+        || column_gap_value != LengthPct::Px(0.0)
+        || table_layout_value != TableLayoutMode::Auto
+        || border_collapse_value != BorderCollapse::Separate
+        || border_spacing_value != (0.0, 0.0)
+        || caption_side_value != CaptionSide::Top
+        || font_stretch_value != 100.0
+        || text_align_last_value.is_some()
+        || text_indent_value != LengthPct::Px(0.0)
+        || indented_lines_value != IndentedLines::First
+        || orphans_value != 2
+        || widows_value != 2
+        || tab_size != 8.0
+        || letter_spacing_value != 0.0
+        || word_spacing_value != 0.0
+        || list_style_type_value != ListStyleType::Disc
+        || ruby_align_value != RubyAlign::SpaceAround
+        || ruby_overhang_value != RubyOverhang::Auto
+        || line_clamp_value.is_some()
+        || text_box_style != TextBox::default()
+        || break_before_value != BreakValue::Auto
+        || break_after_value != BreakValue::Auto
+        || break_inside_value != BreakValue::Auto;
     let rare = has_rare.then(|| {
         Arc::new(RareBoxStyle {
             transform,
@@ -3062,6 +3507,16 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             align_content_unsafe,
             align_self_unsafe,
             justify_self_unsafe,
+            safe_align_items,
+            safe_align_self,
+            safe_align_content,
+            safe_justify_content,
+            safe_justify_items,
+            safe_justify_self,
+            will_change_cb,
+            will_change_stacking,
+            clips_paint_contain,
+            aspect_ratio_auto,
             grid: grid_rare,
             column_count,
             column_width,
@@ -3079,6 +3534,50 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             keeps_auto_min: [false; 2],
             hides_baselines,
             anchor: anchor_rare_value,
+            padding: padding_values,
+            inset: inset_values,
+            min_width: min_width_value,
+            min_height: min_height_value,
+            max_width: max_width_value,
+            max_height: max_height_value,
+            aspect_ratio: aspect_ratio_value,
+            z_index,
+            opacity: opacity_value,
+            order: order_value,
+            flex_direction: flex_dir,
+            flex_wrap: flex_wrap_value,
+            flex_grow: flex_grow_value,
+            flex_shrink: flex_shrink_value,
+            flex_basis: flex_basis_value,
+            align_items: align_items_value,
+            align_self: align_self_value,
+            align_content: align_content_value,
+            justify_content: justify_content_value,
+            justify_items: justify_items_value,
+            justify_self: justify_self_value,
+            row_gap: row_gap_value,
+            column_gap: column_gap_value,
+            table_layout: table_layout_value,
+            border_collapse: border_collapse_value,
+            border_spacing: border_spacing_value,
+            caption_side: caption_side_value,
+            font_stretch: font_stretch_value,
+            text_align_last: text_align_last_value,
+            text_indent: text_indent_value,
+            indented_lines: indented_lines_value,
+            orphans: orphans_value,
+            widows: widows_value,
+            tab_size,
+            letter_spacing: letter_spacing_value,
+            word_spacing: word_spacing_value,
+            list_style_type: list_style_type_value,
+            ruby_align: ruby_align_value,
+            ruby_overhang: ruby_overhang_value,
+            line_clamp: line_clamp_value,
+            text_box: text_box_style,
+            break_before: break_before_value,
+            break_after: break_after_value,
+            break_inside: break_inside_value,
         })
     });
     if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
@@ -3088,16 +3587,6 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         });
     }
 
-    let subgrid_allowed = !matches!(
-        position_kind(box_style.position),
-        PositionKind::Absolute | PositionKind::Fixed
-    ) && !(box_style.contain.contains(Contain::LAYOUT)
-        || box_style.contain.contains(Contain::PAINT)
-        || box_style.contain.contains(Contain::STRICT)
-        || box_style.contain.contains(Contain::CONTENT))
-        && !box_style.get_container_type().is_size_container_type();
-    let grid_template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
-    let grid_template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
     BoxStyle {
         display,
         position: position_kind(box_style.position),
@@ -3109,72 +3598,20 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         direction,
         width: size_value(&pos.width),
         height: size_value(&pos.height),
-        min_width: size_value(&pos.min_width),
-        min_height: size_value(&pos.min_height),
-        max_width: max_size_value(&pos.max_width),
-        max_height: max_size_value(&pos.max_height),
-        aspect_ratio: aspect_ratio_value,
         margin: margin_values,
-        padding: padding_values,
         border: border_values,
-        inset: [
-            inset_value(&pos.top),
-            inset_value(&pos.right),
-            inset_value(&pos.bottom),
-            inset_value(&pos.left),
-        ],
         overflow_x: overflow_x_value,
         overflow_y: overflow_mode(*cv.get_overflow_y()),
-        z_index,
-        opacity: effects.opacity,
         flags,
-        order: *cv.get_order(),
-        flex_direction: flex_dir,
-        flex_wrap: flex_wrap(pos.flex_wrap),
-        flex_grow: pos.flex_grow.0,
-        flex_shrink: pos.flex_shrink.0,
-        flex_basis: flex_basis(&pos.flex_basis),
-        align_items: align_value(align_items_flags),
-        align_self: align_value(align_self_flags),
-        align_content: align_value(align_content_flags),
-        justify_content: align_value(justify_content_flags),
-        justify_items: align_value(justify_items_flags),
-        justify_self: align_value(justify_self_flags),
-        row_gap: gap_length(&pos.row_gap),
-        column_gap: gap_length(&pos.column_gap),
-        grid_template_columns,
-        grid_template_rows,
-        grid_auto_columns: auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
-        grid_auto_rows: auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
-        grid_auto_flow_column: !pos.grid_auto_flow.contains(GridAutoFlow::ROW),
-        grid_auto_flow_dense: pos.grid_auto_flow.contains(GridAutoFlow::DENSE),
-        grid_column: (
-            grid_line(&pos.grid_column_start),
-            grid_line(&pos.grid_column_end),
-        ),
-        grid_row: (grid_line(&pos.grid_row_start), grid_line(&pos.grid_row_end)),
-        table_layout: table_layout(*cv.get_table_layout()),
-        border_collapse: border_collapse(inherited_table.border_collapse),
-        border_spacing: (
-            layout_length(inherited_table.border_spacing.0.width.px()),
-            layout_length(inherited_table.border_spacing.0.height.px()),
-        ),
-        caption_side: caption_side(inherited_table.caption_side),
         font_size: used_font_size(adjusted_font_size),
         line_height: line_height(font.line_height, font_size),
         font_families: FontFamilies::new(font_families, font_caps, font_settings),
         generic_family,
         font_weight: font.font_weight.value(),
         font_style: font_style(font.font_style),
-        font_stretch: font.font_width.to_percentage().0 * 100.0,
-        font_kerning: !matches!(font.font_kerning, FontKerning::None),
-        font_ligatures: font_ligatures(font.font_variant_ligatures),
         text_align: text_align(*cv.get_text_align()),
-        text_align_last: text_align_last(text.text_align_last),
         white_space: white_space_value,
         text_wrap: text_wrap_style(text.text_wrap_style),
-        text_indent: length_pct(&text.text_indent.length),
-        indented_lines: IndentedLines::new(text.text_indent.hanging, text.text_indent.each_line),
         word_break: word_break(text.word_break),
         overflow_wrap: if matches!(text.word_break, StyloWordBreak::BreakWord) {
             OverflowWrap::Anywhere
@@ -3182,47 +3619,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             overflow_wrap(text.overflow_wrap)
         },
         line_break: line_break(text.line_break),
-        hyphens_none: matches!(text.hyphens, Hyphens::None),
-        orphans: inherited_box.orphans.clamp(1, 255) as u8,
-        widows: inherited_box.widows.clamp(1, 255) as u8,
         vertical_align: vertical_align(box_style.alignment_baseline, &box_style.baseline_shift),
-        tab_size,
-        tab_size_is_length,
-        letter_spacing: clamp_used_length(
-            text.letter_spacing.0.resolve(Length::new(font_size)).px(),
-        ),
-        word_spacing: clamp_used_length(text.word_spacing.resolve(Length::new(font_size)).px()),
-        visibility_hidden: !matches!(inherited_box.visibility, Visibility::Visible),
-        pointer_events_none: matches!(inherited_ui.pointer_events, PointerEvents::None),
-        list_style_type: list_style_type(&list.list_style_type.0),
-        list_style_inside: matches!(list.list_style_position, ListStylePosition::Inside),
-        ruby_under: matches!(
-            text.ruby_position,
-            style::values::computed::RubyPosition::Under
-                | style::values::computed::RubyPosition::AlternateUnder
-        ),
-        ruby_overhang: match text.ruby_overhang {
-            style::values::computed::RubyOverhang::Auto => RubyOverhang::Auto,
-            style::values::computed::RubyOverhang::Spaces => RubyOverhang::Spaces,
-            style::values::computed::RubyOverhang::None => RubyOverhang::None,
-        },
-        ruby_align: match text.ruby_align {
-            style::values::computed::RubyAlign::Start => RubyAlign::Start,
-            style::values::computed::RubyAlign::Center => RubyAlign::Center,
-            style::values::computed::RubyAlign::SpaceBetween => RubyAlign::SpaceBetween,
-            style::values::computed::RubyAlign::SpaceAround => RubyAlign::SpaceAround,
-        },
         rare,
-        // Other boxes than a vertical `-webkit-box` show all their lines.
-        line_clamp: line_clamp(&clamp).filter(|_| {
-            cv.flags.contains(
-                style::computed_value_flags::ComputedValueFlags::IS_WEBKIT_LINE_CLAMP_CONTEXT,
-            )
-        }),
-        text_box: text_box_value(cv.get_text().text_box_trim, text.text_box_edge),
-        break_before: break_between(box_style.break_before),
-        break_after: break_between(box_style.break_after),
-        break_inside: break_within(box_style.break_inside),
     }
 }
 
@@ -4543,10 +4941,10 @@ fn align_value(flags: AlignFlags) -> AlignValue {
     }
 }
 map_fn!(gap_length(value: &NonNegativeLengthPercentageOrNormal) -> LengthPct; NonNegativeLengthPercentageOrNormal::Normal => LengthPct::Px(0.0), NonNegativeLengthPercentageOrNormal::LengthPercentage(lp) => length_pct(&lp.0));
-map_fn!(grid_track_list(value: &GridTemplateComponent) -> GridTrackList; GridTemplateComponent::None => GridTrackList::Tracks(Vec::new()), GridTemplateComponent::Subgrid(_) => GridTrackList::Subgrid, GridTemplateComponent::TrackList(list) => flatten_track_list(list));
+map_fn!(grid_track_list(value: &GridTemplateComponent) -> GridTrackList; GridTemplateComponent::None => GridTrackList::default(), GridTemplateComponent::Subgrid(_) => GridTrackList::Subgrid, GridTemplateComponent::TrackList(list) => flatten_track_list(list));
 fn track_list(value: &GridTemplateComponent, subgrid_allowed: bool) -> GridTrackList {
     match grid_track_list(value) {
-        GridTrackList::Subgrid if !subgrid_allowed => GridTrackList::Tracks(Vec::new()),
+        GridTrackList::Subgrid if !subgrid_allowed => GridTrackList::default(),
         other => other,
     }
 }
@@ -4648,12 +5046,12 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
     if let Some((auto_fit, repeated, after)) = auto {
         return GridTrackList::AutoRepeat {
             auto_fit,
-            before,
-            repeated,
-            after,
+            before: before.into(),
+            repeated: repeated.into(),
+            after: after.into(),
         };
     }
-    GridTrackList::Tracks(before)
+    GridTrackList::Tracks(before.into())
 }
 
 fn expanded_track_count(
@@ -4917,6 +5315,12 @@ fn build_grid_rare(
     col_end: &StyloGridLine,
     row_start: &StyloGridLine,
     row_end: &StyloGridLine,
+    template_columns: GridTrackList,
+    template_rows: GridTrackList,
+    auto_column: TrackSize,
+    auto_row: TrackSize,
+    column_line: (GridLine, GridLine),
+    row_line: (GridLine, GridLine),
 ) -> Option<Box<GridRareStyle>> {
     let col_names = match columns {
         GridTemplateComponent::TrackList(list) => flatten_line_names(list),
@@ -4957,10 +5361,22 @@ fn build_grid_rare(
     let multi_auto = auto_columns.len() > 1 || auto_rows.len() > 1;
     let has_names = line_names_present(&col_names) || line_names_present(&row_names);
     let has_named = c_start.is_some() || c_end.is_some() || r_start.is_some() || r_end.is_some();
-    if !has_names && area_extent == (0, 0) && !multi_auto && !has_named {
+    let grid_default = template_columns == GridTrackList::default()
+        && template_rows == GridTrackList::default()
+        && auto_column == TrackSize::Auto
+        && auto_row == TrackSize::Auto
+        && column_line == (GridLine::Auto, GridLine::Auto)
+        && row_line == (GridLine::Auto, GridLine::Auto);
+    if grid_default && !has_names && area_extent == (0, 0) && !multi_auto && !has_named {
         return None;
     }
     Some(Box::new(GridRareStyle {
+        template_columns,
+        template_rows,
+        auto_column,
+        auto_row,
+        column_line,
+        row_line,
         col_names,
         row_names,
         areas: area_list,
@@ -5171,61 +5587,64 @@ mod tests {
         assert_eq!(style.direction, Direction::Rtl);
         assert_eq!(style.float, FloatSide::Left);
         assert_eq!(style.clear, ClearSide::Both);
-        assert_eq!(style.padding, [1.0, 2.0, 3.0, 4.0].map(LengthPct::Px));
+        assert_eq!(style.padding(), [1.0, 2.0, 3.0, 4.0].map(LengthPct::Px));
         assert_eq!(style.border, [5.0, 5.0, 5.0, 0.0]);
-        assert_eq!(style.inset[0], LengthPctAuto::Px(10.0));
+        assert_eq!(style.inset()[0], LengthPctAuto::Px(10.0));
         let (wpx, wpct) = calc_of(style.width);
-        let (lpx, lpct) = calc_of(style.inset[3]);
+        let (lpx, lpct) = calc_of(style.inset()[3]);
         assert!((wpx + 10.0).abs() < 1e-3 && (wpct - 0.5).abs() < 1e-3);
         assert!((lpx - 2.0).abs() < 1e-3 && (lpct - 0.1).abs() < 1e-3);
-        assert_close(style.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
-        assert_eq!((style.z_index, style.order), (Some(7), 3));
+        assert_close(style.aspect_ratio().unwrap_or(0.0), 16.0 / 9.0);
+        assert_eq!((style.z_index(), style.order()), (Some(7), 3));
         assert!(style.has_transform() && style.has_backdrop_filter());
         assert_eq!(style.transform(), Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
         assert_eq!(
-            (style.flex_direction, style.flex_wrap),
+            (style.flex_direction(), style.flex_wrap()),
             (FlexDirection::ColumnReverse, FlexWrap::Wrap)
         );
-        assert_close(style.flex_grow, 2.0);
-        assert_eq!(style.flex_basis, LengthPctAuto::Percent(0.3));
-        assert_eq!(style.align_items, AlignValue::Center);
-        assert_eq!(style.align_self, AlignValue::FlexEnd);
-        assert_eq!(style.align_content, AlignValue::SpaceBetween);
-        assert_eq!(style.justify_content, AlignValue::SpaceAround);
-        assert_eq!(style.justify_items, AlignValue::End);
-        assert_eq!(style.justify_self, AlignValue::Stretch);
+        assert_close(style.flex_grow(), 2.0);
+        assert_eq!(style.flex_basis(), LengthPctAuto::Percent(0.3));
+        assert_eq!(style.align_items(), AlignValue::Center);
+        assert_eq!(style.align_self(), AlignValue::FlexEnd);
+        assert_eq!(style.align_content(), AlignValue::SpaceBetween);
+        assert_eq!(style.justify_content(), AlignValue::SpaceAround);
+        assert_eq!(style.justify_items(), AlignValue::End);
+        assert_eq!(style.justify_self(), AlignValue::Stretch);
         assert_eq!(
-            style.grid_template_columns,
-            GridTrackList::Tracks(vec![
-                TrackSize::Px(100.0),
-                TrackSize::Fr(1.0),
-                TrackSize::MinMax(Box::new(TrackSize::Px(10.0)), Box::new(TrackSize::Fr(2.0))),
-            ])
+            style.grid_template_columns(),
+            &GridTrackList::Tracks(
+                vec![
+                    TrackSize::Px(100.0),
+                    TrackSize::Fr(1.0),
+                    TrackSize::MinMax(Box::new(TrackSize::Px(10.0)), Box::new(TrackSize::Fr(2.0))),
+                ]
+                .into()
+            )
         );
-        assert!(style.grid_auto_flow_column && style.grid_auto_flow_dense);
-        assert_eq!(style.grid_column, (GridLine::Line(2), GridLine::Span(3)));
-        assert_eq!(style.grid_row, (GridLine::Line(-1), GridLine::Line(4)));
-        assert_eq!(style.table_layout, TableLayoutMode::Fixed);
-        assert_eq!(style.border_collapse, BorderCollapse::Collapse);
+        assert!(style.grid_auto_flow_column() && style.grid_auto_flow_dense());
+        assert_eq!(style.grid_column(), (GridLine::Line(2), GridLine::Span(3)));
+        assert_eq!(style.grid_row(), (GridLine::Line(-1), GridLine::Line(4)));
+        assert_eq!(style.table_layout(), TableLayoutMode::Fixed);
+        assert_eq!(style.border_collapse(), BorderCollapse::Collapse);
         assert_close(style.font_size, 20.0);
         assert_eq!(style.line_height, Some(30.0));
         assert_eq!(style.text_align, TextAlign::Right);
         assert_eq!(style.white_space, WhiteSpaceMode::PreWrap);
-        assert_close(style.tab_size, 4.0);
-        assert_eq!(style.break_before, BreakValue::Page);
+        assert_close(style.tab_size(), 4.0);
+        assert_eq!(style.break_before(), BreakValue::Page);
         assert!(!style.aspect_ratio_auto());
     }
 
     #[test]
     fn extracts_aspect_ratio_auto_keyword() {
         let auto = style_for("aspect-ratio: auto 16 / 9");
-        assert_close(auto.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
+        assert_close(auto.aspect_ratio().unwrap_or(0.0), 16.0 / 9.0);
         assert!(auto.aspect_ratio_auto());
         let explicit = style_for("aspect-ratio: 16 / 9");
-        assert_close(explicit.aspect_ratio.unwrap_or(0.0), 16.0 / 9.0);
+        assert_close(explicit.aspect_ratio().unwrap_or(0.0), 16.0 / 9.0);
         assert!(!explicit.aspect_ratio_auto());
         let bare_auto = style_for("aspect-ratio: auto");
-        assert_eq!(bare_auto.aspect_ratio, None);
+        assert_eq!(bare_auto.aspect_ratio(), None);
         assert!(!bare_auto.aspect_ratio_auto());
     }
 
@@ -5248,17 +5667,17 @@ mod tests {
         assert_eq!(style.generic_family, GenericFamily::Monospace);
         assert_close(style.font_weight, 700.0);
         assert_eq!(style.font_style, FontStyle::Italic);
-        assert_close(style.font_stretch, 75.0);
-        assert!(!style.font_kerning);
-        assert!(!style.font_ligatures);
+        assert_close(style.font_stretch(), 75.0);
+        assert!(!style.font_kerning());
+        assert!(!style.font_ligatures());
         assert_eq!(style.vertical_align, VerticalAlign::Middle);
         assert_eq!(style.word_break, WordBreak::BreakAll);
         assert_eq!(style.overflow_wrap, OverflowWrap::Anywhere);
         assert_eq!(style.line_break, LineBreakStrictnessMode::Strict);
-        assert!(style.visibility_hidden);
-        assert!(style.pointer_events_none);
-        assert_eq!(style.list_style_type, ListStyleType::Circle);
-        assert!(style.list_style_inside);
+        assert!(style.visibility_hidden());
+        assert!(style.pointer_events_none());
+        assert_eq!(style.list_style_type(), ListStyleType::Circle);
+        assert!(style.list_style_inside());
         assert_eq!(
             style_for("vertical-align: super;").vertical_align,
             VerticalAlign::Super
@@ -5398,11 +5817,14 @@ mod tests {
     fn grid_track_calc_keeps_both_parts() {
         let style = style_for("grid-template-columns: calc(10px + 25%);");
         assert_eq!(
-            style.grid_template_columns,
-            GridTrackList::Tracks(vec![TrackSize::Calc {
-                px: 10.0,
-                pct: 0.25
-            }])
+            style.grid_template_columns(),
+            &GridTrackList::Tracks(
+                vec![TrackSize::Calc {
+                    px: 10.0,
+                    pct: 0.25
+                }]
+                .into()
+            )
         );
     }
 
@@ -5445,7 +5867,7 @@ mod tests {
             cloned.rare.as_ref().expect("rare")
         ));
         assert!(
-            std::mem::size_of::<BoxStyle>() <= 672,
+            std::mem::size_of::<BoxStyle>() <= 160,
             "BoxStyle size {}",
             std::mem::size_of::<BoxStyle>()
         );
@@ -5455,17 +5877,17 @@ mod tests {
     fn extracts_auto_repeat_grid_tracks() {
         let style = style_for("grid-template-columns: 20px repeat(auto-fill, 30px 40px) 50px;");
         assert_eq!(
-            style.grid_template_columns,
-            GridTrackList::AutoRepeat {
+            style.grid_template_columns(),
+            &GridTrackList::AutoRepeat {
                 auto_fit: false,
-                before: vec![TrackSize::Px(20.0)],
-                repeated: vec![TrackSize::Px(30.0), TrackSize::Px(40.0)],
-                after: vec![TrackSize::Px(50.0)],
+                before: vec![TrackSize::Px(20.0)].into(),
+                repeated: vec![TrackSize::Px(30.0), TrackSize::Px(40.0)].into(),
+                after: vec![TrackSize::Px(50.0)].into(),
             }
         );
         let fit = style_for("grid-template-columns: repeat(auto-fit, 10px);");
         assert!(matches!(
-            fit.grid_template_columns,
+            fit.grid_template_columns(),
             GridTrackList::AutoRepeat { auto_fit: true, .. }
         ));
     }
@@ -5476,9 +5898,9 @@ mod tests {
             "align-items: safe center; justify-content: unsafe center; \
              align-self: safe flex-end;",
         );
-        assert_eq!(style.align_items, AlignValue::Center);
-        assert_eq!(style.justify_content, AlignValue::Center);
-        assert_eq!(style.align_self, AlignValue::FlexEnd);
+        assert_eq!(style.align_items(), AlignValue::Center);
+        assert_eq!(style.justify_content(), AlignValue::Center);
+        assert_eq!(style.align_self(), AlignValue::FlexEnd);
     }
 
     #[test]
@@ -5487,10 +5909,10 @@ mod tests {
             "align-self: self-end; justify-self: left; align-content: last baseline; \
              justify-content: flex-start;",
         );
-        assert_eq!(style.align_self, AlignValue::SelfEnd);
-        assert_eq!(style.justify_self, AlignValue::Left);
-        assert_eq!(style.align_content, AlignValue::LastBaseline);
-        assert_eq!(style.justify_content, AlignValue::FlexStart);
+        assert_eq!(style.align_self(), AlignValue::SelfEnd);
+        assert_eq!(style.justify_self(), AlignValue::Left);
+        assert_eq!(style.align_content(), AlignValue::LastBaseline);
+        assert_eq!(style.justify_content(), AlignValue::FlexStart);
         assert_eq!(std::mem::size_of::<AlignValue>(), 1);
     }
 
@@ -5571,17 +5993,17 @@ mod tests {
         assert_eq!(anonymous.width, LengthPctAuto::Auto);
         assert_eq!(anonymous.height, LengthPctAuto::Auto);
         assert_eq!(anonymous.margin, [LengthPctAuto::Px(0.0); 4]);
-        assert_eq!(anonymous.padding, [LengthPct::Px(0.0); 4]);
+        assert_eq!(anonymous.padding(), [LengthPct::Px(0.0); 4]);
         assert_eq!(anonymous.border, [0.0; 4]);
-        assert_eq!(anonymous.opacity, 1.0);
-        assert_eq!(anonymous.z_index, None);
+        assert_eq!(anonymous.opacity(), 1.0);
+        assert_eq!(anonymous.z_index(), None);
         assert_eq!(anonymous.position, PositionKind::Static);
         assert!(!anonymous.has_inline_edges());
         assert_close(anonymous.font_size, 21.0);
         assert_eq!(anonymous.line_height, Some(31.5));
         assert_close(anonymous.font_weight, 700.0);
         assert_eq!(anonymous.text_align, TextAlign::Center);
-        assert!(anonymous.visibility_hidden);
-        assert!(anonymous.pointer_events_none);
+        assert!(anonymous.visibility_hidden());
+        assert!(anonymous.pointer_events_none());
     }
 }

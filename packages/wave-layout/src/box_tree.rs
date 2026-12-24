@@ -746,7 +746,7 @@ impl BoxTree {
         });
         marker
             && matches!(
-                self.style_by_id(node.style_id).list_style_type,
+                self.style_by_id(node.style_id).list_style_type(),
                 ListStyleType::Disc
                     | ListStyleType::Circle
                     | ListStyleType::Square
@@ -898,8 +898,8 @@ impl BoxTree {
     /// and no cache key holds them.
     pub(crate) fn is_subgrid(&self, id: BoxId) -> bool {
         self.style(id).is_some_and(|style| {
-            style.grid_template_columns == GridTrackList::Subgrid
-                || style.grid_template_rows == GridTrackList::Subgrid
+            *style.grid_template_columns() == GridTrackList::Subgrid
+                || *style.grid_template_rows() == GridTrackList::Subgrid
         })
     }
 

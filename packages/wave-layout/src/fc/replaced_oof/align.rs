@@ -37,12 +37,12 @@ fn held(style: &BoxStyle) -> [Held; 2] {
     };
     [
         side(
-            style.justify_self,
+            style.justify_self(),
             style.justify_self_safe(),
             anchor.is_some_and(|anchor| anchor.justify_anchor_center),
         ),
         side(
-            style.align_self,
+            style.align_self(),
             style.align_self_safe(),
             anchor.is_some_and(|anchor| anchor.align_anchor_center),
         ),
@@ -95,13 +95,13 @@ pub(super) fn between_insets(
 ) -> Option<Alignment> {
     let (value, is_safe, is_unsafe) = if cb_mode.is_vertical() == horizontal {
         (
-            style.align_self,
+            style.align_self(),
             style.align_self_safe(),
             style.align_self_unsafe(),
         )
     } else {
         (
-            style.justify_self,
+            style.justify_self(),
             style.justify_self_safe(),
             style.justify_self_unsafe(),
         )

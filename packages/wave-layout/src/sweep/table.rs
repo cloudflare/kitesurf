@@ -208,7 +208,7 @@ pub(super) fn layout(
     if input.collapsed_tracks {
         return Err(Refusal::CollapsedTrack);
     }
-    if style.border_collapse == BorderCollapse::Collapse && input.collapsed.is_none() {
+    if style.border_collapse() == BorderCollapse::Collapse && input.collapsed.is_none() {
         return Err(Refusal::CollapsedBorders);
     }
     // A percentage height of the table needs its block basis, which the probe does not know.
@@ -250,13 +250,13 @@ pub(super) fn layout(
             value
         }
     };
-    let min_h = own_limit(style.min_height)
+    let min_h = own_limit(style.min_height())
         .resolve(input.pct_block)
         .filter(|v| v.is_finite())
         .map(|v| box_border_size(style, v.max(0.0), pb_block))
         .unwrap_or(pb_block)
         .max(pb_block);
-    let max_h = own_limit(style.max_height)
+    let max_h = own_limit(style.max_height())
         .resolve(input.pct_block)
         .filter(|v| v.is_finite())
         .map(|v| box_border_size(style, v.max(0.0), pb_block))
@@ -296,13 +296,13 @@ pub(super) fn layout(
         },
     };
     let min_w = style
-        .min_width
+        .min_width()
         .resolve(Some(input.basis))
         .map(|v| box_border_size(style, v.max(0.0), bp))
         .unwrap_or(bp)
         .max(bp);
     let max_w = style
-        .max_width
+        .max_width()
         .resolve(Some(input.basis))
         .map(|v| box_border_size(style, v.max(0.0), bp))
         .unwrap_or(f32::INFINITY)
@@ -370,7 +370,7 @@ pub(super) fn layout(
     }
 
     let definite_width = width_is_definite(style.width);
-    let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
+    let fixed_layout = style.table_layout() == TableLayoutMode::Fixed && definite_width;
     let border_box_width = if fixed_layout {
         slots.clear();
         slots.resize(input.cols, None);
@@ -798,7 +798,7 @@ fn measure_columns(
         let grid_min = cached.min_sum() + spacing;
         let grid_max_probe = cached.max_sum() + spacing;
         let fixed_layout =
-            style.table_layout == TableLayoutMode::Fixed && width_is_definite(style.width);
+            style.table_layout() == TableLayoutMode::Fixed && width_is_definite(style.width);
         let min_b = (if fixed_layout { 0.0 } else { grid_min }) + bp;
         let max_b = (grid_max_probe + bp).max(min_b);
         scratch.columns = cached;
@@ -852,7 +852,7 @@ fn measure_columns(
         let cs = sizes.style(cell.item);
         let p = padding_edges(cs, 0.0);
         let b = cell_border(cs, collapsed, &cell_of(cell));
-        let (min_inline, max_inline, inline_style) = (cs.min_width, cs.max_width, cs.width);
+        let (min_inline, max_inline, inline_style) = (cs.min_width(), cs.max_width(), cs.width);
         let inset = p[1] + p[3] + b[1] + b[3];
         let content = sizes.intrinsic(cell.item);
         out.questions[0] += 1;
@@ -934,7 +934,7 @@ fn measure_columns(
         caption_min
     };
     let fixed_layout =
-        style.table_layout == TableLayoutMode::Fixed && width_is_definite(style.width);
+        style.table_layout() == TableLayoutMode::Fixed && width_is_definite(style.width);
     let min_b = ((if fixed_layout { 0.0 } else { grid_min }) + bp).max(caption_min);
     let max_b = (grid_max_probe + bp).max(caption_cap).max(min_b);
     (min_b, max_b)
@@ -1003,7 +1003,7 @@ pub(in crate::sweep) fn ask(space: &ConstraintSpace, style: &BoxStyle, is_item: 
         .unwrap_or(space.available.inline)
         .max(0.0);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let collapse = style.border_collapse == BorderCollapse::Collapse;
+    let collapse = style.border_collapse() == BorderCollapse::Collapse;
     let imposed = space
         .used_inline
         .filter(|_| {
@@ -1042,7 +1042,7 @@ impl TableParts {
         let table = effective_table(boxes, table);
         let style = boxes.style(table)?;
         let structure = collect_structure(boxes, doc, table, false);
-        let collapsed = (style.border_collapse == BorderCollapse::Collapse)
+        let collapsed = (style.border_collapse() == BorderCollapse::Collapse)
             .then(|| Collapsed::build(boxes, doc, table, &structure));
         let mut col_auto = Vec::with_capacity(structure.cols);
         let mut col_fixed = Vec::with_capacity(structure.cols);

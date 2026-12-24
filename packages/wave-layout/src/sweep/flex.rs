@@ -157,7 +157,7 @@ fn keyword_size(
 }
 
 fn stretch(item: &Item, style: &BoxStyle) -> bool {
-    effective_align(item.align_self, style.align_items) == AlignValue::Stretch
+    effective_align(item.align_self, style.align_items()) == AlignValue::Stretch
         && item.cross_auto
         && item.cross_margin.iter().all(Option::is_some)
 }
@@ -165,7 +165,7 @@ fn stretch(item: &Item, style: &BoxStyle) -> bool {
 impl Container<'_> {
     fn row(&self) -> bool {
         matches!(
-            self.style.flex_direction,
+            self.style.flex_direction(),
             FlexDirection::Row | FlexDirection::RowReverse
         )
     }
@@ -186,9 +186,12 @@ impl Container<'_> {
         measured: &mut Option<ItemSize>,
     ) -> Result<Item, Refusal> {
         let s = sizes.style(i);
-        let (grow, shrink, align_self) =
-            (s.flex_grow.max(0.0), s.flex_shrink.max(0.0), s.align_self);
-        let pad = s.padding.map(|v| v.resolve(self.inline).max(0.0));
+        let (grow, shrink, align_self) = (
+            s.flex_grow().max(0.0),
+            s.flex_shrink().max(0.0),
+            s.align_self(),
+        );
+        let pad = s.padding().map(|v| v.resolve(self.inline).max(0.0));
         let border = s.border.map(|v| v.max(0.0));
         let edge = |k: usize| pad[k] + border[k];
         let (main_pb, cross_pb) = self.axes(edge(3) + edge(1), edge(0) + edge(2));
@@ -207,17 +210,17 @@ impl Container<'_> {
         }
         let (main_basis, cross_basis) = self.axes(Some(self.inline), self.block);
         let (main_style, cross_style) = self.axes(s.width, s.height);
-        let (main_min, cross_min) = self.axes(s.min_width, s.min_height);
-        let (main_max, cross_max) = self.axes(s.max_width, s.max_height);
+        let (main_min, cross_min) = self.axes(s.min_width(), s.min_height());
+        let (main_max, cross_max) = self.axes(s.max_width(), s.max_height());
         let (overflow, _) = self.axes(s.overflow_x, s.overflow_y);
         let main = |v| resolve_box(v, main_basis, main_pb, s.box_sizing);
         let cross = |v| resolve_box(v, cross_basis, cross_pb, s.box_sizing);
         let preferred = main(main_style);
         let ratio = s
-            .aspect_ratio
+            .aspect_ratio()
             .or(info.ratio)
             .filter(|r| r.is_finite() && *r > 0.0);
-        let fixed = main(s.flex_basis).or(preferred);
+        let fixed = main(s.flex_basis()).or(preferred);
         let mut min_main = main(main_min).unwrap_or(0.0);
         let max_main = main(main_max).unwrap_or(f32::INFINITY).max(min_main);
         let mut min_cross = cross(cross_min).unwrap_or(0.0);
@@ -227,8 +230,8 @@ impl Container<'_> {
         } else {
             cross(cross_style)
         };
-        let keyword = if intrinsic_keyword(s.flex_basis) {
-            s.flex_basis
+        let keyword = if intrinsic_keyword(s.flex_basis()) {
+            s.flex_basis()
         } else {
             main_style
         };
@@ -248,7 +251,7 @@ impl Container<'_> {
         let basis = fixed
             .or(transferred)
             .or_else(|| fill.then(|| (self.inline - main_pb - margin_sum(main_margin)).max(0.0)));
-        let can_shrink = s.flex_shrink > 0.0 || fixed != preferred || preferred.is_none();
+        let can_shrink = s.flex_shrink() > 0.0 || fixed != preferred || preferred.is_none();
         let needs_min = auto_min && can_shrink && preferred != Some(0.0) && max_main > 0.0;
         let mut cross_pre = 0.0;
         let (min, max) = if self.row() {
@@ -275,10 +278,11 @@ impl Container<'_> {
             };
             (content.map_or(0.0, |v| v.0), max)
         } else {
-            let fills = effective_align(align_self, self.style.align_items) == AlignValue::Stretch
+            let fills = effective_align(align_self, self.style.align_items())
+                == AlignValue::Stretch
                 && cross_style.is_auto()
                 && cross_margin.iter().all(Option::is_some)
-                && self.style.flex_wrap == FlexWrap::NoWrap;
+                && self.style.flex_wrap() == FlexWrap::NoWrap;
             let width = if let Some(width) = cross_prop {
                 width
             } else if fills || (info.fills_available && cross_style.is_auto()) {
@@ -386,7 +390,7 @@ impl Container<'_> {
         let (mode, dir) = (self.style.writing_mode, self.style.direction);
         let edges = logical_f32(
             std::array::from_fn(|k| {
-                s.padding[k].resolve(self.inline).max(0.0) + s.border[k].max(0.0)
+                s.padding()[k].resolve(self.inline).max(0.0) + s.border[k].max(0.0)
             }),
             mode,
             dir,
@@ -407,7 +411,7 @@ impl Container<'_> {
         let w_prop = resolve_len(s.width, Some(self.inline)).map(|v| to_content(v, pb_i));
         let h_prop = resolve_len(s.height, self.pct_block).map(|v| to_content(v, pb_b));
         let (item_mode, item_dir) = (s.writing_mode, s.direction);
-        let align = effective_align(s.align_self, self.style.align_items);
+        let align = effective_align(s.align_self(), self.style.align_items());
         let safe = aligns_safely(s, self.style);
         let (min, max) = sizes.intrinsic(i, None, Intrinsic::Preferred);
         let avail = (self.inline - pb_i - m_inline[0] - m_inline[1]).max(0.0);
@@ -424,7 +428,7 @@ impl Container<'_> {
         let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
         let (justify_offset, _) = justify(
             (
-                self.style.justify_content,
+                self.style.justify_content(),
                 self.style.justify_content_safe(),
             ),
             free_main,
@@ -480,7 +484,7 @@ impl Container<'_> {
             },
         };
         let rect = margin_box.to_physical(self.physical, mode, dir);
-        let main_center = matches!(self.style.justify_content, AlignValue::Center);
+        let main_center = matches!(self.style.justify_content(), AlignValue::Center);
         let cross_center = align == AlignValue::Center;
         let (center_i, center_b) = if self.row() {
             (
@@ -530,12 +534,12 @@ impl Container<'_> {
     ) -> Result<ItemSize, Refusal> {
         let style = self.style;
         check_style(style)?;
-        if style.aspect_ratio.is_some() && self.block.is_none() {
+        if style.aspect_ratio().is_some() && self.block.is_none() {
             return Err(Refusal::Ratio);
         }
         if self.block.is_none()
             && self.resolved_limits.is_none()
-            && [style.height, style.min_height, style.max_height]
+            && [style.height, style.min_height(), style.max_height()]
                 .into_iter()
                 .any(LengthPctAuto::has_percentage)
         {
@@ -579,17 +583,17 @@ impl Container<'_> {
             tables.push(info.table);
             let item = self.item(i, sizes, info, size)?;
             stretches.push(stretch(&item, style));
-            aligns.push(effective_align(item.align_self, style.align_items));
+            aligns.push(effective_align(item.align_self, style.align_items()));
             items.push(item);
         }
         let (gap, cross_gap) = self.axes(
-            style.column_gap.resolve(self.inline).max(0.0),
-            style.row_gap.resolve(self.block.unwrap_or(0.0)).max(0.0),
+            style.column_gap().resolve(self.inline).max(0.0),
+            style.row_gap().resolve(self.block.unwrap_or(0.0)).max(0.0),
         );
         let (min, max) = self.resolved_limits.unwrap_or_else(|| {
             (
-                self.limit(style.min_height).unwrap_or(0.0),
-                self.limit(style.max_height).unwrap_or(f32::INFINITY),
+                self.limit(style.min_height()).unwrap_or(0.0),
+                self.limit(style.max_height()).unwrap_or(f32::INFINITY),
             )
         });
         let main = if self.row() {
@@ -598,7 +602,14 @@ impl Container<'_> {
             self.block
         };
         let limit = main.unwrap_or(max);
-        build_lines(items, style.flex_wrap, limit.is_finite(), limit, gap, lines);
+        build_lines(
+            items,
+            style.flex_wrap(),
+            limit.is_finite(),
+            limit,
+            gap,
+            lines,
+        );
         let main_size = main.unwrap_or_else(|| {
             let longest = lines
                 .iter()
@@ -633,21 +644,21 @@ impl Container<'_> {
                 line.main_size = block;
             }
         }
-        if style.flex_wrap == FlexWrap::NoWrap {
+        if style.flex_wrap() == FlexWrap::NoWrap {
             if let Some(line) = lines.first_mut() {
                 line.cross = cross_size;
             }
         }
         align_lines(
             lines,
-            (style.align_content, style.align_content_safe()),
+            (style.align_content(), style.align_content_safe()),
             cross_size,
             cross_gap,
-            style.flex_wrap,
+            style.flex_wrap(),
             self.cross_axis(),
         );
         // The helper uses the block axis. Rows map Left and Right to their physical side.
-        let justify = match (style.justify_content, self.row()) {
+        let justify = match (style.justify_content(), self.row()) {
             (AlignValue::Left, true) if style.direction == Direction::Ltr => AlignValue::Start,
             (AlignValue::Left, true) => AlignValue::End,
             (AlignValue::Right, true) if style.direction == Direction::Ltr => AlignValue::End,
@@ -809,14 +820,14 @@ impl Container<'_> {
             };
             let given =
                 self.block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS;
-            if self.style.flex_wrap == FlexWrap::NoWrap
+            if self.style.flex_wrap() == FlexWrap::NoWrap
                 && (item.ratio.is_none() || item.cross_prop.is_some())
                 && item.target == (m.block - item.main_pb).max(0.0)
                 && !sizes.notices_height(i, given)
             {
                 item.border_main = m.block;
             } else if given
-                || self.style.flex_wrap != FlexWrap::NoWrap
+                || self.style.flex_wrap() != FlexWrap::NoWrap
                 || item.cross != item.cross_pre
             {
                 measured[i] = None;
@@ -842,12 +853,12 @@ impl Container<'_> {
             let stretches = stretches[i];
             let known = self
                 .block
-                .filter(|_| stretches && self.style.flex_wrap == FlexWrap::NoWrap);
+                .filter(|_| stretches && self.style.flex_wrap() == FlexWrap::NoWrap);
             let floor = tables[i]
                 && item.ratio.is_none()
                 && (stretches || {
                     let own = sizes.style(i);
-                    !own.height.is_auto() || !own.max_height.is_auto()
+                    !own.height.is_auto() || !own.max_height().is_auto()
                 });
             if floor {
                 let size = sizes.at(i, item.target, None);

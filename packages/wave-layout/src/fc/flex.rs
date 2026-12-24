@@ -104,14 +104,14 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let boxes = ctx.boxes;
     let Some(container) = boxes.get(box_id) else { return IntrinsicSizes::default() };
     let style = boxes.style_by_id(container.style_id);
-    let is_row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+    let is_row = matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
     let vertical = style.writing_mode.is_vertical();
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let gap = if is_row { style.column_gap.resolve(basis) } else { style.row_gap.resolve(basis) }.max(0.0);
+    let gap = if is_row { style.column_gap().resolve(basis) } else { style.row_gap().resolve(basis) }.max(0.0);
     let block_style = if vertical { style.width } else { style.height };
     let block_basis = block_style.resolve(space.pct_block).or_else(|| space.used_block);
     let (cpad, cborder) = (
-        style.padding.map(|v| v.resolve(basis).max(0.0)),
+        style.padding().map(|v| v.resolve(basis).max(0.0)),
         style.border.map(|v| v.max(0.0)),
     );
     let block_sides = if vertical { [1, 3] } else { [0, 2] };
@@ -125,7 +125,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let Some(node) = boxes.get(child) else { continue };
         let s = boxes.style_by_id(node.style_id);
         if is_oof(s) { continue; }
-        let (pad, border) = (s.padding.map(|v| v.resolve(basis).max(0.0)), s.border.map(|v| v.max(0.0)));
+        let (pad, border) = (s.padding().map(|v| v.resolve(basis).max(0.0)), s.border.map(|v| v.max(0.0)));
         let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
         let (inline_pb, inline_m) = (pad[1] + pad[3] + border[1] + border[3], margin[1] + margin[3]);
         let mut child_space = space.clone();
@@ -142,9 +142,9 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         set_item_block_basis(&mut child_space, node.kind, s, own_block, stretched);
         let intrinsic = ctx.measure_intrinsic(child, &child_space);
         let (child_inline, child_min, child_max) = if vertical {
-            (s.height, s.min_height, s.max_height)
+            (s.height, s.min_height(), s.max_height())
         } else {
-            (s.width, s.min_width, s.max_width)
+            (s.width, s.min_width(), s.max_width())
         };
         let min_w = resolve_box(child_min, Some(basis), inline_pb, s.box_sizing)
             .or_else(|| child_min.is_auto_basis_calc().then(|| child_min.calc_size_auto(0.0, inline_pb, s.box_sizing, Some(basis))));
@@ -156,12 +156,12 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         })
             .or_else(|| child_max.is_auto_basis_calc().then(|| child_max.calc_size_auto(f32::INFINITY, inline_pb, s.box_sizing, Some(basis))));
         let explicit = non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing);
-        let flex_basis = if is_row && s.flex_basis.is_auto_basis_calc() {
+        let flex_basis = if is_row && s.flex_basis().is_auto_basis_calc() {
             let own = non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing);
             let auto = own.unwrap_or(intrinsic.max_content.max(0.0));
-            Some(s.flex_basis.calc_size_auto(auto, inline_pb, s.box_sizing, Some(basis)))
-        } else if is_row && s.flex_shrink == 0.0 {
-            non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
+            Some(s.flex_basis().calc_size_auto(auto, inline_pb, s.box_sizing, Some(basis)))
+        } else if is_row && s.flex_shrink() == 0.0 {
+            non_pct_box(s.flex_basis(), Some(basis), inline_pb, s.box_sizing)
         } else { None };
         let preferred = flex_basis.or(explicit);
         let is_table = matches!(node.kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
@@ -179,13 +179,13 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let hi = preferred.unwrap_or(content_hi).max(lo).max(lo_min).min(hi_max);
         let (outer_lo, outer_hi) = (lo + inline_pb + inline_m, hi + inline_pb + inline_m);
         if is_row {
-            min = if style.flex_wrap == FlexWrap::NoWrap { min + outer_lo } else { min.max(outer_lo) };
+            min = if style.flex_wrap() == FlexWrap::NoWrap { min + outer_lo } else { min.max(outer_lo) };
             max += outer_hi;
-        } else if style.flex_wrap != FlexWrap::NoWrap && block_basis.is_some() {
+        } else if style.flex_wrap() != FlexWrap::NoWrap && block_basis.is_some() {
             let block_pb = pad[0] + pad[2] + border[0] + border[2];
             let block_m = margin[0] + margin[2];
             let main_prop = non_pct_box(s.height, block_basis, block_pb, s.box_sizing);
-            let main_basis = non_pct_box(s.flex_basis, block_basis, block_pb, s.box_sizing).or(main_prop).unwrap_or(0.0);
+            let main_basis = non_pct_box(s.flex_basis(), block_basis, block_pb, s.box_sizing).or(main_prop).unwrap_or(0.0);
             let main_outer = (main_basis + block_pb + block_m).max(0.0);
             let limit = block_basis.map_or(0.0, |v| (box_border_size(style, v.max(0.0), block_pb) - block_pb).max(0.0));
             if has_line && line_used + gap + main_outer > limit + EPS {
@@ -211,7 +211,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         max += line_max;
     }
     if is_row && count > 1 {
-        if style.flex_wrap == FlexWrap::NoWrap { min += gap * (count - 1) as f32; }
+        if style.flex_wrap() == FlexWrap::NoWrap { min += gap * (count - 1) as f32; }
         max += gap * (count - 1) as f32;
     }
     if style.has_inline_size_containment() {
@@ -221,9 +221,9 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     }
     let inline_pb = cpad[1] + cpad[3] + cborder[1] + cborder[3];
     let (inline_style, min_inline, max_inline) = if style.writing_mode.is_vertical() {
-        (style.height, style.min_height, style.max_height)
+        (style.height, style.min_height(), style.max_height())
     } else {
-        (style.width, style.min_width, style.max_width)
+        (style.width, style.min_width(), style.max_width())
     };
     let explicit = if space.ignore_preferred_inline || (inline_style.has_percentage() && !inline_style.is_auto_basis_calc()) {
         None
@@ -286,7 +286,7 @@ impl OwnRatio {
 }
 
 fn own_ratio(style: &BoxStyle, edges: (f32, f32)) -> Option<OwnRatio> {
-    let ratio = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0)?;
+    let ratio = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0)?;
     let (vertical, border_box) = (
         style.writing_mode.is_vertical(),
         super::block::ratio_border_box(style),
@@ -312,11 +312,11 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let style = limited.as_deref().unwrap_or(style);
     let oof_mark = ctx.oof_candidates.len();
     let (is_row, main_reverse) = (
-        matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse),
-        matches!(style.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse),
+        matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse),
+        matches!(style.flex_direction(), FlexDirection::RowReverse | FlexDirection::ColumnReverse),
     );
     let (cross_reverse, (mode, dir)) = (
-        style.flex_wrap == FlexWrap::WrapReverse,
+        style.flex_wrap() == FlexWrap::WrapReverse,
         super::block::root_effective_mode_dir(ctx, box_id, style),
     );
     // The root takes its writing mode from the body, so every read below must see that one.
@@ -333,12 +333,12 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let vertical = mode.is_vertical();
     let inline_style = if vertical { style.height } else { style.width };
     let block_style = if vertical { style.width } else { style.height };
-    let min_inline_style = if vertical { style.min_height } else { style.min_width };
-    let max_inline_style = if vertical { style.max_height } else { style.max_width };
-    let min_block_style = if vertical { style.min_width } else { style.min_height };
-    let max_block_style = if vertical { style.max_width } else { style.max_height };
+    let min_inline_style = if vertical { style.min_height() } else { style.min_width() };
+    let max_inline_style = if vertical { style.max_height() } else { style.max_width() };
+    let min_block_style = if vertical { style.min_width() } else { style.min_height() };
+    let max_block_style = if vertical { style.max_width() } else { style.max_height() };
     let inline_basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let (padding, border) = (style.padding.map(|v| v.resolve(inline_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
+    let (padding, border) = (style.padding().map(|v| v.resolve(inline_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
     let margin_raw = style.margin.map(|v| resolve_len(v, Some(inline_basis)));
     let mut margin = margin_raw.map(|v| v.unwrap_or(0.0));
     let (pad_log, border_log) = (logical_f32(padding, mode, dir), logical_f32(border, mode, dir));
@@ -448,8 +448,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         Some(block.min(max_block_content).max(min_block_content))
     });
     let block_avail = content_block_explicit.unwrap_or(0.0);
-    let main_gap = if is_row { style.column_gap.resolve(content_inline) } else { style.row_gap.resolve(block_avail) }.max(0.0);
-    let cross_gap = if is_row { style.row_gap.resolve(block_avail) } else { style.column_gap.resolve(content_inline) }.max(0.0);
+    let main_gap = if is_row { style.column_gap().resolve(content_inline) } else { style.row_gap().resolve(block_avail) }.max(0.0);
+    let cross_gap = if is_row { style.row_gap().resolve(block_avail) } else { style.column_gap().resolve(content_inline) }.max(0.0);
     let (content_origin_inline, content_origin_block) = (border_log[0] + pad_log[0], border_log[2] + pad_log[2]);
     let cfg = Cfg {
         style, space, is_row, main_reverse, cross_reverse, content_inline,
@@ -468,13 +468,13 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             oof_entries.push((index, child));
         } else { child_ids.push(child); }
     }
-    child_ids.sort_by_key(|&id| boxes.style(id).map_or(0, |s| s.order));
+    child_ids.sort_by_key(|&id| boxes.style(id).map_or(0, |s| s.order()));
     items.reserve(child_ids.len());
     let mut running_col_y = 0.0f32;
     for child in child_ids.iter().copied() { resolve_item(ctx, child, &cfg, &mut running_col_y, items); }
     let (container_main_definite, container_main) = (is_row || content_block_explicit.is_some(), if is_row { content_inline } else { content_block_explicit.unwrap_or(0.0) });
     let wrap_limit = if container_main_definite { container_main } else { max_block_content };
-    build_lines(&items[..], style.flex_wrap, wrap_limit.is_finite(), wrap_limit, main_gap, lines);
+    build_lines(&items[..], style.flex_wrap(), wrap_limit.is_finite(), wrap_limit, main_gap, lines);
     // Every line of an auto-height column flexes to the container's height, set by the longest.
     let line_main = if container_main_definite { container_main } else {
         let longest = lines.iter().map(|l| line_hyp_extent(&items[..], l.start, l.end, main_gap)).fold(0.0, f32::max);
@@ -495,16 +495,16 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     };
     if !container_main_definite { for line in lines.iter_mut() { line.main_size = column_block; } }
     if !is_row {
-        assign_column_offsets(items, &lines[..], (style.justify_content, style.justify_content_safe()), column_block, main_gap, main_reverse, style.writing_mode, style.direction);
+        assign_column_offsets(items, &lines[..], (style.justify_content(), style.justify_content_safe()), column_block, main_gap, main_reverse, style.writing_mode, style.direction);
     }
     let mut waiting = if is_row { Vec::new() } else { settle_trials(ctx, &cfg, items) };
     // The only line of a row with a height is as high as the row. How high a stretched item would
     // like to be changes nothing then, and a trial layout for that would do all of it twice.
-    let has_one_line = is_row && style.flex_wrap == FlexWrap::NoWrap;
+    let has_one_line = is_row && style.flex_wrap() == FlexWrap::NoWrap;
     let row_height = content_block_explicit.filter(|_| has_one_line);
     let tried_last = if has_one_line && row_height.is_none() { largest_stretched_item(ctx, &cfg, items) } else { None };
     let mut exclusions = ExclusionSpace::new();
-    let row_advance = is_row && !cross_reverse && row_line_advance_safe(style.align_content, content_block_explicit, max_block_content, style.writing_mode, style.direction);
+    let row_advance = is_row && !cross_reverse && row_line_advance_safe(style.align_content(), content_block_explicit, max_block_content, style.writing_mode, style.direction);
     let mut line_cursor = 0.0f32;
     for line in lines.iter_mut() {
         let line_y = if is_row && row_advance { line_cursor } else { 0.0 };
@@ -519,7 +519,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
                 item.block_offset
             };
             let mut deferred_stretch = false;
-            let align = effective_align(item.align_self, style.align_items);
+            let align = effective_align(item.align_self, style.align_items());
             let stretchable = align == AlignValue::Stretch && item.cross_auto
                 && item.cross_margin[0].is_some() && item.cross_margin[1].is_some();
             if is_row {
@@ -577,7 +577,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         for item in &items[line.start..line.end] {
             let total = item.border_cross + margin_sum(item.cross_margin);
             outer = outer.max(total);
-            let align = effective_align(item.align_self, style.align_items);
+            let align = effective_align(item.align_self, style.align_items());
             if !is_row || !aligns_by_baseline(item, align) { continue; }
             let margin_start = item.cross_margin[0].unwrap_or(0.0);
             if align == AlignValue::Baseline {
@@ -606,15 +606,15 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         let auto_block = block_style.calc_size_auto(auto_block, pb_block, style.box_sizing, space.pct_block);
         clamp_size(content_block_explicit.unwrap_or(auto_block), min_block_content, max_block_content)
     } else { column_block };
-    if lines.len() == 1 && style.flex_wrap == FlexWrap::NoWrap {
+    if lines.len() == 1 && style.flex_wrap() == FlexWrap::NoWrap {
         lines[0].cross = if is_row { content_block } else { content_inline };
     }
     let container_cross = if is_row { content_block } else { content_inline };
     let cross_ctx = AxisCtx { is_inline: !is_row, reverse: cross_reverse, mode: style.writing_mode, dir: style.direction, item_mode: style.writing_mode, item_dir: style.direction };
-    align_lines(lines, (style.align_content, style.align_content_safe()), container_cross, cross_gap, style.flex_wrap, cross_ctx);
+    align_lines(lines, (style.align_content(), style.align_content_safe()), container_cross, cross_gap, style.flex_wrap(), cross_ctx);
     for line in lines.iter() {
         for item in &mut items[line.start..line.end] {
-            let align = effective_align(item.align_self, style.align_items);
+            let align = effective_align(item.align_self, style.align_items());
             let has_auto = item.cross_margin[0].is_none() || item.cross_margin[1].is_none();
             if align == AlignValue::Stretch && item.cross_auto && !has_auto {
                 if is_row { item.keeps_own = keeps_row_height(ctx, &cfg, item, line.cross); }
@@ -662,7 +662,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             .padding(pe(padding))
             .border(pe(border))
             .margin(pe(margin))
-            .z_index(style.z_index)
+            .z_index(style.z_index())
             .stacking_context(ctx.creates_stacking_context(box_id))
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
@@ -681,14 +681,14 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         let share_main = if auto_main > 0 && free_main > 0.0 { free_main / auto_main as f32 } else { 0.0 };
         if auto_main > 0 && free_main > 0.0 { free_main = 0.0; }
         let main_ctx = AxisCtx { is_inline: is_row, reverse: main_reverse, mode: style.writing_mode, dir: style.direction, item_mode: style.writing_mode, item_dir: style.direction };
-        let (justify_offset, justify_extra) = justify((style.justify_content, style.justify_content_safe()), free_main, line.end - line.start, main_ctx);
+        let (justify_offset, justify_extra) = justify((style.justify_content(), style.justify_content_safe()), free_main, line.end - line.start, main_ctx);
         let mut cursor = justify_offset;
         for item in &mut items[line.start..line.end] {
             let (main_start, main_end) = (item.main_margin[0].unwrap_or(share_main), item.main_margin[1].unwrap_or(share_main));
             cursor += main_start;
             let main_coord = cursor;
             cursor += item.border_main + main_end + main_gap + justify_extra;
-            let align = effective_align(item.align_self, style.align_items);
+            let align = effective_align(item.align_self, style.align_items());
             let free_cross = line.cross - (item.border_cross + margin_sum(item.cross_margin));
             let auto_cross = item.cross_margin.iter().filter(|m| m.is_none()).count();
             let share_cross = if auto_cross > 0 && free_cross > 0.0 { free_cross / auto_cross as f32 } else { 0.0 };
@@ -827,7 +827,7 @@ pub(crate) mod helpers {
         let style = limited.as_deref().unwrap_or(style);
         let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let pad_basis = cfg.content_inline;
-        let (pad, border) = (style.padding.map(|v| v.resolve(pad_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
+        let (pad, border) = (style.padding().map(|v| v.resolve(pad_basis).max(0.0)), style.border.map(|v| v.max(0.0)));
         let margin_phys = style.margin.map(|v| resolve_len(v, Some(pad_basis)));
         let pb_phys: E4 = std::array::from_fn(|i| pad[i] + border[i]);
         let (pb_log, margin_log) = (logical_f32(pb_phys, mode, dir), logical_margins(margin_phys, mode, dir));
@@ -848,8 +848,8 @@ pub(crate) mod helpers {
         let (main_basis, cross_basis) = if cfg.is_row { (Some(cfg.content_inline), percent_block) } else { (percent_block, Some(cfg.content_inline)) };
         let vertical = mode.is_vertical();
         let (inline_style, block_style) = if vertical { (style.height, style.width) } else { (style.width, style.height) };
-        let (min_inline_style, max_inline_style) = if vertical { (style.min_height, style.max_height) } else { (style.min_width, style.max_width) };
-        let (min_block_style, max_block_style) = if vertical { (style.min_width, style.max_width) } else { (style.min_height, style.max_height) };
+        let (min_inline_style, max_inline_style) = if vertical { (style.min_height(), style.max_height()) } else { (style.min_width(), style.max_width()) };
+        let (min_block_style, max_block_style) = if vertical { (style.min_width(), style.max_width()) } else { (style.min_height(), style.max_height()) };
         let (main_style, cross_style, min_main_style, max_main_style, min_cross_style, max_cross_style) = if cfg.is_row {
             (inline_style, block_style, min_inline_style, max_inline_style, min_block_style, max_block_style)
         } else {
@@ -861,8 +861,8 @@ pub(crate) mod helpers {
         };
         let main_prop = stretch_box(main_style, main_basis, main_pb, main_margin)
             .or_else(|| resolve_box(main_style, main_basis, main_pb, sizing));
-        let basis_prop = stretch_box(style.flex_basis, main_basis, main_pb, main_margin)
-            .or_else(|| resolve_box(style.flex_basis, main_basis, main_pb, sizing));
+        let basis_prop = stretch_box(style.flex_basis(), main_basis, main_pb, main_margin)
+            .or_else(|| resolve_box(style.flex_basis(), main_basis, main_pb, sizing));
         let cross_prop = stretch_box(cross_style, cross_basis, cross_pb, cross_margin)
             .or_else(|| resolve_box(cross_style, cross_basis, cross_pb, sizing));
         let mut min_main = stretch_box(min_main_style, main_basis, main_pb, main_margin)
@@ -879,9 +879,9 @@ pub(crate) mod helpers {
             .or_else(|| resolve_box(max_cross_style, cross_basis, cross_pb, sizing))
             .or_else(|| max_cross_style.is_auto_basis_calc().then(|| max_cross_style.calc_size_auto(f32::INFINITY, cross_pb, sizing, cross_basis)))
             .unwrap_or(f32::INFINITY).max(min_cross);
-        let ratio = style.aspect_ratio.or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
+        let ratio = style.aspect_ratio().or(boxes.meta_of(node).aspect_ratio).filter(|v| v.is_finite() && *v > 0.0);
         let cross_auto = cross_style.is_auto_sizing();
-        let align = effective_align(style.align_self, cfg.style.align_items);
+        let align = effective_align(style.align_self(), cfg.style.align_items());
         let has_auto_cross = cross_margin[0].is_none() || cross_margin[1].is_none();
         let stretched_cross = if cfg.is_row { stretched_row_cross(cfg.style, style, cfg.content_block, cross_pb, cross_margin) } else { None };
         if let Some(cross) = stretched_cross {
@@ -917,7 +917,7 @@ pub(crate) mod helpers {
         let main_axis = usize::from(!cfg.is_row);
         let min_auto_calc = min_main_style.is_auto_basis_calc();
         let main_auto_calc = main_style.is_auto_basis_calc();
-        let basis_auto_calc = style.flex_basis.is_auto_basis_calc();
+        let basis_auto_calc = style.flex_basis().is_auto_basis_calc();
         let auto_min_main = (min_main_style.is_auto_sizing() || style.keeps_auto_min(main_axis)) && main_overflow_visible;
         if auto_min_main && cfg.is_row {
             let has_content = node.kind == BoxKind::Replaced || ctx.has_only_inline_children(child) || ctx.boxes.children(child).next().is_some();
@@ -946,7 +946,7 @@ pub(crate) mod helpers {
         let fills_available = node.kind == BoxKind::Replaced && crate::fc::replaced_oof::fills_available(style, boxes.meta_of(node));
         let cross_pre = if cfg.is_row { 0.0 } else {
             let auto_cross = if let Some(value) = cross_prop { value }
-            else if align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap == FlexWrap::NoWrap {
+            else if align == AlignValue::Stretch && cross_auto && !has_auto_cross && cfg.style.flex_wrap() == FlexWrap::NoWrap {
                 (cfg.content_inline - cross_pb - margin_sum(cross_margin)).max(0.0)
             } else if ortho {
                 ortho_cross
@@ -996,7 +996,7 @@ pub(crate) mod helpers {
                 }
                 None => column_content_height(ctx, child, cfg, cross_pre, own_y, main_pb, &mut tried),
             };
-            style.flex_basis.calc_size_auto(auto_basis, main_pb, sizing, main_basis)
+            style.flex_basis().calc_size_auto(auto_basis, main_pb, sizing, main_basis)
         }
         else if let Some(value) = main_prop { value }
         else if let (Some(ratio), Some(cross)) = (ratio, cross_prop.or(stretched_cross)) {
@@ -1013,8 +1013,8 @@ pub(crate) mod helpers {
             if main_auto_calc {
                 main_style.calc_size_auto(sizes.max_content.max(0.0), main_pb, sizing, main_basis)
             } else {
-                let has_keyword = style.flex_basis.is_intrinsic_size();
-                let keyword = if has_keyword { style.flex_basis } else { main_style };
+                let has_keyword = style.flex_basis().is_intrinsic_size();
+                let keyword = if has_keyword { style.flex_basis() } else { main_style };
                 match keyword {
                     LengthPctAuto::MinContent => sizes.min_content,
                     LengthPctAuto::MaxContent => sizes.max_content,
@@ -1091,9 +1091,9 @@ pub(crate) mod helpers {
         let main_definite = basis_prop.is_some() || main_prop.is_some();
         items.push(Item {
             box_id: child, pad, border, main_pb, cross_pb, main_margin, cross_margin, base, hyp,
-            min_main, max_main, min_cross, max_cross, grow: style.flex_grow.max(0.0), shrink: style.flex_shrink.max(0.0),
+            min_main, max_main, min_cross, max_cross, grow: style.flex_grow().max(0.0), shrink: style.flex_shrink().max(0.0),
             target: hyp, cross: 0.0, cross_prop, ratio, frag: None, frozen: false, violation: 0.0,
-            align_self: style.align_self, border_main: hyp + main_pb, border_cross: cross_pb, baseline: 0.0,
+            align_self: style.align_self(), border_main: hyp + main_pb, border_cross: cross_pb, baseline: 0.0,
             last_baseline: 0.0, cross_pre, block_offset: 0.0, cross_auto, main_definite, ortho_cross: ortho_cross_value,
             tried, keeps_own: false, waiting: (0, 0),
         });
@@ -1104,13 +1104,13 @@ pub(crate) mod helpers {
     pub(crate) fn stretched_row_cross(container: &BoxStyle, item: &BoxStyle, content_block: Option<f32>, cross_pb: f32, cross_margin: [Option<f32>; 2]) -> Option<f32> {
         let content = (content_block? - cross_pb - margin_sum(cross_margin)).max(0.0);
         let (size, min_style, max_style) = if container.writing_mode.is_vertical() {
-            (item.width, item.min_width, item.max_width)
+            (item.width, item.min_width(), item.max_width())
         } else {
-            (item.height, item.min_height, item.max_height)
+            (item.height, item.min_height(), item.max_height())
         };
         let fills_line = size.is_auto_sizing()
-            && container.flex_wrap == FlexWrap::NoWrap
-            && effective_align(item.align_self, container.align_items) == AlignValue::Stretch
+            && container.flex_wrap() == FlexWrap::NoWrap
+            && effective_align(item.align_self(), container.align_items()) == AlignValue::Stretch
             && cross_margin.iter().all(Option::is_some);
         if size != LengthPctAuto::Stretch && !fills_line { return None; }
         let min = resolve_box(min_style, content_block, cross_pb, item.box_sizing)
@@ -1145,9 +1145,9 @@ pub(crate) mod helpers {
         let style = boxes.style_by_id(node.style_id);
         if !is_table(node.kind) && !matches!(node.kind, BoxKind::Grid | BoxKind::Flex) { return; }
         let (size, min, max) = if cfg.style.writing_mode.is_vertical() {
-            (style.width, style.min_width, style.max_width)
+            (style.width, style.min_width(), style.max_width())
         } else {
-            (style.height, style.min_height, style.max_height)
+            (style.height, style.min_height(), style.max_height())
         };
         if [size, min, max].iter().any(|value| value.has_percentage()) { cs.pct_block = cfg.content_block; }
     }
@@ -1161,7 +1161,7 @@ pub(crate) mod helpers {
         let Some(node) = boxes.get(item.box_id).filter(|node| is_table(node.kind)) else { return };
         let style = boxes.style_by_id(node.style_id);
         let vertical = cfg.style.writing_mode.is_vertical();
-        let (size, max) = if vertical { (style.width, style.max_width) } else { (style.height, style.max_height) };
+        let (size, max) = if vertical { (style.width, style.max_width()) } else { (style.height, style.max_height()) };
         let grows_to_content = !stretchable && size.is_auto_sizing() && max.is_auto_sizing();
         if grows_to_content || item.ratio.is_some() || style.writing_mode.is_vertical() != vertical { return; }
         let mut cs = item_child_space(ctx, cfg, item.box_id, item.target, 0.0, false);
@@ -1179,7 +1179,7 @@ pub(crate) mod helpers {
         let style = boxes.style_by_id(node.style_id);
         let vertical = cfg.style.writing_mode.is_vertical();
         if !has_block_limits(style) || !ctx.has_keyword_limits(item.box_id, style) || style.writing_mode.is_vertical() != vertical { return; }
-        let (min, max) = if vertical { (style.min_width, style.max_width) } else { (style.min_height, style.max_height) };
+        let (min, max) = if vertical { (style.min_width(), style.max_width()) } else { (style.min_height(), style.max_height()) };
         let mut cs = item_child_space(ctx, cfg, item.box_id, item.target, 0.0, false);
         cs.abs_block_y = abs_block_y;
         let content = (ctx.content_height(item.box_id, style, &cs) - item.cross_pb).max(0.0);
@@ -1196,7 +1196,7 @@ pub(crate) mod helpers {
             cs.abs_block_y = abs_block_y;
             let has_own_height = has_block_size(ctx, child);
             if has_own_height { cs.content_sized = Some(child); }
-            *tried = try_item(ctx, child, &cs, cfg.style.flex_wrap == FlexWrap::NoWrap && !has_own_height);
+            *tried = try_item(ctx, child, &cs, cfg.style.flex_wrap() == FlexWrap::NoWrap && !has_own_height);
         }
         (tried.own.unwrap_or(0.0) - main_pb).max(0.0)
     }
@@ -1205,7 +1205,7 @@ pub(crate) mod helpers {
         let Some(node) = ctx.boxes.get(id) else { return false };
         let style = ctx.boxes.style_by_id(node.style_id);
         let size = if style.writing_mode.is_vertical() { style.width } else { style.height };
-        !size.is_auto_sizing() || style.aspect_ratio.is_some() || is_table(node.kind)
+        !size.is_auto_sizing() || style.aspect_ratio().is_some() || is_table(node.kind)
     }
 
     pub(super) fn try_item(ctx: &mut Ctx<'_>, id: BoxId, cs: &ConstraintSpace, may_stay: bool) -> Tried {
@@ -1219,7 +1219,7 @@ pub(crate) mod helpers {
     pub(super) fn largest_stretched_item(ctx: &Ctx<'_>, cfg: &Cfg<'_>, items: &[Item]) -> Option<usize> {
         let boxes = ctx.boxes;
         let is_stretched = |item: &Item| {
-            let align = effective_align(item.align_self, cfg.style.align_items);
+            let align = effective_align(item.align_self, cfg.style.align_items());
             align == AlignValue::Stretch && item.cross_auto
                 && item.cross_margin.iter().all(Option::is_some)
                 && item.cross_prop.is_none() && item.ortho_cross.is_none() && item.ratio.is_none()
@@ -1252,7 +1252,7 @@ pub(crate) mod helpers {
     pub(super) fn keep_column_height(ctx: &Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item) {
         let Some(own) = item.tried.own else { return };
         let is_given = cfg.content_block.is_some() || item.main_definite || (item.target - item.base).abs() > EPS;
-        let has_same_width = cfg.style.flex_wrap == FlexWrap::NoWrap && (item.ratio.is_none() || item.cross_prop.is_some());
+        let has_same_width = cfg.style.flex_wrap() == FlexWrap::NoWrap && (item.ratio.is_none() || item.cross_prop.is_some());
         item.keeps_own = has_same_width && item.target == (own - item.main_pb).max(0.0)
             && !notices_height(ctx, cfg, item.box_id, is_given);
         if item.keeps_own { item.border_main = own; }
@@ -1293,7 +1293,7 @@ pub(crate) mod helpers {
         let mut space = item_child_space(ctx, cfg, item.box_id, inline, block, known);
         // An item that grows only because of `min-height` on the container has no definite height.
         // A flex basis in percent has nothing to refer to there either.
-        let has_basis = item.main_definite && ctx.boxes.style(item.box_id).is_some_and(|style| !style.flex_basis.has_percentage());
+        let has_basis = item.main_definite && ctx.boxes.style(item.box_id).is_some_and(|style| !style.flex_basis().has_percentage());
         let is_grown = known && !cfg.is_row && (cfg.content_block.is_none() || cfg.is_grown) && !has_basis;
         space.grown_box = is_grown.then_some(item.box_id);
         space
@@ -1507,7 +1507,7 @@ pub(crate) mod helpers {
     }
 
     pub(crate) fn aligns_safely(own: &BoxStyle, container: &BoxStyle) -> bool {
-        if own.align_self == AlignValue::Auto { container.align_items_safe() } else { own.align_self_safe() }
+        if own.align_self() == AlignValue::Auto { container.align_items_safe() } else { own.align_self_safe() }
     }
 
     pub(crate) fn align_lines(lines: &mut [Line], rule: (AlignValue, bool), container_cross: f32, gap: f32, wrap: FlexWrap, ctx: AxisCtx) {
@@ -1662,7 +1662,7 @@ pub(crate) mod helpers {
         let s = ctx.boxes.style_by_id(node.style_id);
         let (mode, dir) = (style.writing_mode, style.direction);
         let basis = cfg.content_inline;
-        let pad = s.padding.map(|v| v.resolve(basis).max(0.0));
+        let pad = s.padding().map(|v| v.resolve(basis).max(0.0));
         let border = s.border.map(|v| v.max(0.0));
         let pb_log = logical_f32(std::array::from_fn(|i| pad[i] + border[i]), mode, dir);
         let margin_log = logical_margins(s.margin.map(|v| resolve_len(v, Some(basis))), mode, dir);
@@ -1682,12 +1682,12 @@ pub(crate) mod helpers {
         let (main_size, cross_size) = if cfg.is_row { (cfg.content_inline, content_block) } else { (content_block, cfg.content_inline) };
         let (main_m, cross_m) = if cfg.is_row { (m_inline, m_block) } else { (m_block, m_inline) };
         let (main_border, cross_border) = if cfg.is_row { (border_i, border_b) } else { (border_b, border_i) };
-        let align = effective_align(s.align_self, style.align_items);
+        let align = effective_align(s.align_self(), style.align_items());
         let free_main = main_size - (main_border + main_m[0] + main_m[1]);
         let free_cross = cross_size - (cross_border + cross_m[0] + cross_m[1]);
         let main_ctx = AxisCtx { is_inline: cfg.is_row, reverse: cfg.main_reverse, mode, dir, item_mode: s.writing_mode, item_dir: s.direction };
         // Space around the only item centres it, also where it has no room.
-        let main_align = match style.justify_content {
+        let main_align = match style.justify_content() {
             AlignValue::SpaceAround | AlignValue::SpaceEvenly => AlignValue::Center,
             other => other,
         };
@@ -1704,7 +1704,7 @@ pub(crate) mod helpers {
             size: LogicalSize { inline: border_i + m_inline[0] + m_inline[1], block: border_b + m_block[0] + m_block[1] },
         };
         let rect = margin_box.to_physical(container, mode, dir);
-        let main_center = matches!(style.justify_content, AlignValue::Center);
+        let main_center = matches!(style.justify_content(), AlignValue::Center);
         let cross_center = align == AlignValue::Center;
         let (center_i, center_b) = if cfg.is_row {
             (
@@ -1740,7 +1740,7 @@ pub(crate) mod helpers {
     }
     pub(crate) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }
-        let [top, right, bottom, left] = style.inset;
+        let [top, right, bottom, left] = style.inset();
         let (left, right) = (left.resolve(Some(cb_inline)), right.resolve(Some(cb_inline)));
         let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
         let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
@@ -1853,8 +1853,21 @@ mod tests {
     #[test]
     fn row_flex_grow_with_gap() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { display: DisplayMode::Flex, width: p(400.0), column_gap: lp(10.0) });
-        let ids: Vec<BoxId> = [1.0, 2.0, 1.0].map(|grow| child_box(&mut tree, flex, style! { width: p(10.0), height: p(20.0), flex_grow: grow, flex_basis: p(0.0) })).to_vec();
+        let flex = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::Flex,
+                width: p(400.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.column_gap = lp(10.0);
+            }));
+        let ids: Vec<BoxId> = [1.0, 2.0, 1.0].map(|grow| child_box(&mut tree, flex, BoxStyle {
+                width: p(10.0),
+                height: p(20.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_grow = grow;
+                rare.flex_basis = p(0.0);
+            }))).to_vec();
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, ids[0], (0.0, 0.0, 95.0, 20.0));
         at(&frags, root, ids[1], (105.0, 0.0, 190.0, 20.0));
@@ -1866,7 +1879,13 @@ mod tests {
         let mut tree = BoxTree::new();
         let flex = flex_box(&mut tree, style! { width: p(250.0) });
         let first = child_box(&mut tree, flex, style! { width: p(200.0), height: p(20.0) });
-        let second = child_box(&mut tree, flex, style! { width: p(200.0), height: p(20.0), min_width: p(150.0) });
+        let second = child_box(&mut tree, flex, BoxStyle {
+                width: p(200.0),
+                height: p(20.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_width = p(150.0);
+            }));
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, first, (0.0, 0.0, 100.0, 20.0));
         at(&frags, root, second, (100.0, 0.0, 150.0, 20.0));
@@ -1874,10 +1893,16 @@ mod tests {
     #[test]
     fn wrap_lines_with_align_content_and_gaps() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(200.0), height: p(200.0), flex_wrap: FlexWrap::Wrap, align_content: AlignValue::SpaceBetween,
-            row_gap: lp(10.0), column_gap: lp(10.0)
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_wrap = FlexWrap::Wrap;
+                rare.align_content = AlignValue::SpaceBetween;
+                rare.row_gap = lp(10.0);
+                rare.column_gap = lp(10.0);
+            }));
         let ids: Vec<BoxId> = (0..4).map(|_| child_box(&mut tree, flex, style! { width: p(80.0), height: p(40.0) })).collect();
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, ids[0], (0.0, 0.0, 80.0, 40.0));
@@ -1889,16 +1914,50 @@ mod tests {
     #[test]
     fn column_and_row_reverse_honor_order() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(100.0), height: p(100.0), flex_direction: FlexDirection::Column });
-        let first = child_box(&mut tree, flex, style! { height: p(20.0), order: 2 });
-        let second = child_box(&mut tree, flex, style! { height: p(30.0), order: 1 });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(100.0),
+                height: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
+        let first = child_box(&mut tree, flex, BoxStyle {
+                height: p(20.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.order = 2;
+            }));
+        let second = child_box(&mut tree, flex, BoxStyle {
+                height: p(30.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.order = 1;
+            }));
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, second, (0.0, 0.0, 100.0, 30.0));
         at(&frags, root, first, (0.0, 30.0, 100.0, 20.0));
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(40.0), flex_direction: FlexDirection::RowReverse });
-        let first = child_box(&mut tree, flex, style! { width: p(50.0), height: p(40.0), order: 2 });
-        let second = child_box(&mut tree, flex, style! { width: p(50.0), height: p(40.0), order: 1 });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(40.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::RowReverse;
+            }));
+        let first = child_box(&mut tree, flex, BoxStyle {
+                width: p(50.0),
+                height: p(40.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.order = 2;
+            }));
+        let second = child_box(&mut tree, flex, BoxStyle {
+                width: p(50.0),
+                height: p(40.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.order = 1;
+            }));
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, second, (150.0, 0.0, 50.0, 40.0));
         at(&frags, root, first, (100.0, 0.0, 50.0, 40.0));
@@ -1906,9 +1965,22 @@ mod tests {
     #[test]
     fn tall_column_flex_evicts_far_below_glyphs() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { display: DisplayMode::Flex, width: p(200.0), height: p(5000.0), flex_direction: FlexDirection::Column });
+        let flex = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::Flex,
+                width: p(200.0),
+                height: p(5000.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
         let ids: Vec<BoxId> = (0..10).map(|_| {
-            let item = child_box(&mut tree, flex, style! { width: p(200.0), height: p(500.0), flex_shrink: 0.0 });
+            let item = child_box(&mut tree, flex, BoxStyle {
+                width: p(200.0),
+                height: p(500.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_shrink = 0.0;
+            }));
             text(&mut tree, item, "hello world", style! { font_size: 16.0 });
             item
         }).collect();
@@ -1922,9 +1994,21 @@ mod tests {
     #[test]
     fn tall_wrapping_row_flex_evicts_far_below_glyphs() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { display: DisplayMode::Flex, width: p(200.0), flex_wrap: FlexWrap::Wrap });
+        let flex = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::Flex,
+                width: p(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_wrap = FlexWrap::Wrap;
+            }));
         let ids: Vec<BoxId> = (0..10).map(|_| {
-            let item = child_box(&mut tree, flex, style! { width: p(200.0), height: p(500.0), flex_shrink: 0.0 });
+            let item = child_box(&mut tree, flex, BoxStyle {
+                width: p(200.0),
+                height: p(500.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_shrink = 0.0;
+            }));
             text(&mut tree, item, "hello world", style! { font_size: 16.0 });
             item
         }).collect();
@@ -1938,14 +2022,27 @@ mod tests {
     #[test]
     fn column_flex_stretches_wrapping_row_child() {
         let mut tree = BoxTree::new();
-        let column = flex_box(&mut tree, style! {
-            display: DisplayMode::Flex, width: p(200.0), flex_direction: FlexDirection::Column
-        });
-        let row = add(&mut tree, Some(column), BoxKind::Flex, style! {
-            display: DisplayMode::Flex, flex_wrap: FlexWrap::Wrap
-        });
+        let column = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::Flex,
+                width: p(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
+        let row = add(&mut tree, Some(column), BoxKind::Flex, BoxStyle {
+                display: DisplayMode::Flex,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_wrap = FlexWrap::Wrap;
+            }));
         let ids: Vec<BoxId> = (0..10).map(|_| {
-            let item = child_box(&mut tree, row, style! { width: p(200.0), height: p(500.0), flex_shrink: 0.0 });
+            let item = child_box(&mut tree, row, BoxStyle {
+                width: p(200.0),
+                height: p(500.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_shrink = 0.0;
+            }));
             text(&mut tree, item, "hello world", style! { font_size: 16.0 });
             item
         }).collect();
@@ -1961,14 +2058,24 @@ mod tests {
     fn deep_nested_flex_containers_reuse_and_drop_scratch() {
         assert!(std::mem::size_of::<FlexScratch>() < std::mem::size_of::<Item>());
         let mut tree = BoxTree::new();
-        let root = flex_box(&mut tree, style! {
-            display: DisplayMode::Flex, width: p(200.0), height: p(10.0), flex_direction: FlexDirection::Column
-        });
+        let root = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::Flex,
+                width: p(200.0),
+                height: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
         let mut parent = root;
         for _ in 0..20 {
-            parent = add(&mut tree, Some(parent), BoxKind::Flex, style! {
-                display: DisplayMode::Flex, width: p(200.0), height: p(10.0), flex_direction: FlexDirection::Column
-            });
+            parent = add(&mut tree, Some(parent), BoxKind::Flex, BoxStyle {
+                display: DisplayMode::Flex,
+                width: p(200.0),
+                height: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
         }
         let leaf = child_box(&mut tree, parent, style! { width: p(200.0), height: p(10.0) });
         let started = std::time::Instant::now();
@@ -2008,10 +2115,18 @@ mod tests {
     #[test]
     fn column_item_relayout_uses_flexed_definite_height() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(100.0), height: p(200.0), flex_direction: FlexDirection::Column
-        });
-        let item = child_box(&mut tree, flex, style! { flex_grow: 1.0 });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(100.0),
+                height: p(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
+        let item = child_box(&mut tree, flex, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_grow = 1.0;
+            }));
         let inner = child_box(&mut tree, item, style! { height: LengthPctAuto::Percent(1.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, item, (0.0, 0.0, 100.0, 200.0));
@@ -2021,9 +2136,13 @@ mod tests {
     #[test]
     fn percentage_row_gap_ignores_viewport_in_indefinite_container() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(200.0), flex_wrap: FlexWrap::Wrap, row_gap: LengthPct::Percent(0.5)
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_wrap = FlexWrap::Wrap;
+                rare.row_gap = LengthPct::Percent(0.5);
+            }));
         let first = child_box(&mut tree, flex, style! { width: p(200.0), height: p(20.0) });
         let second = child_box(&mut tree, flex, style! { width: p(200.0), height: p(20.0) });
         let (frags, root) = layout(&tree, flex);
@@ -2035,10 +2154,14 @@ mod tests {
     fn relative_offset_shifts_flex_item() {
         let mut tree = BoxTree::new();
         let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(100.0) });
-        let item = child_box(&mut tree, flex, style! {
-            width: p(50.0), height: p(20.0), position: PositionKind::Relative,
-            inset: [p(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, p(10.0)]
-        });
+        let item = child_box(&mut tree, flex, BoxStyle {
+                width: p(50.0),
+                height: p(20.0),
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [p(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, p(10.0)];
+            }));
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, item, (10.0, 5.0, 50.0, 20.0));
     }
@@ -2059,9 +2182,14 @@ mod tests {
     #[test]
     fn single_line_wrap_applies_align_content() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(200.0), height: p(100.0), flex_wrap: FlexWrap::Wrap, align_content: AlignValue::Center
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_wrap = FlexWrap::Wrap;
+                rare.align_content = AlignValue::Center;
+            }));
         let child = child_box(&mut tree, flex, style! { width: p(50.0), height: p(20.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, child, (0.0, 40.0, 50.0, 20.0));
@@ -2070,9 +2198,14 @@ mod tests {
     #[test]
     fn single_line_wrap_space_between_stays_finite() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(200.0), height: p(100.0), flex_wrap: FlexWrap::Wrap, align_content: AlignValue::SpaceBetween
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_wrap = FlexWrap::Wrap;
+                rare.align_content = AlignValue::SpaceBetween;
+            }));
         let child = child_box(&mut tree, flex, style! { width: p(50.0), height: p(20.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, child, (0.0, 0.0, 50.0, 20.0));
@@ -2081,7 +2214,12 @@ mod tests {
     #[test]
     fn min_height_stretches_single_line_items() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(200.0), min_height: p(100.0) });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_height = p(100.0);
+            }));
         let child = child_box(&mut tree, flex, style! { width: p(50.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, child, (0.0, 0.0, 50.0, 100.0));
@@ -2091,9 +2229,14 @@ mod tests {
     #[test]
     fn column_wrap_stretches_items_after_align_content() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(200.0), height: p(100.0), flex_direction: FlexDirection::Column, flex_wrap: FlexWrap::Wrap
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+                rare.flex_wrap = FlexWrap::Wrap;
+            }));
         let first = child_box(&mut tree, flex, style! { height: p(60.0) });
         let second = child_box(&mut tree, flex, style! { height: p(60.0) });
         let (frags, root) = layout(&tree, flex);
@@ -2104,9 +2247,13 @@ mod tests {
     #[test]
     fn column_non_stretch_clamps_width_to_container() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(100.0), flex_direction: FlexDirection::Column, align_items: AlignValue::Start
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+                rare.align_items = AlignValue::Start;
+            }));
         let child = child_box(&mut tree, flex, style! { height: p(20.0) });
         text(&mut tree, child, "hello world hello world hello world hello world", style! { font_size: 16.0 });
         let (frags, root) = layout(&tree, flex);
@@ -2129,10 +2276,16 @@ mod tests {
     #[test]
     fn abspos_child_static_position_follows_alignment() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(200.0), height: p(100.0), justify_content: AlignValue::Center, align_items: AlignValue::Center,
-            border: [1.0, 2.0, 3.0, 4.0], padding: [5.0, 6.0, 7.0, 8.0].map(LengthPct::Px)
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(100.0),
+                border: [1.0, 2.0, 3.0, 4.0],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.justify_content = AlignValue::Center;
+                rare.align_items = AlignValue::Center;
+                rare.padding = [5.0, 6.0, 7.0, 8.0].map(LengthPct::Px);
+            }));
         child_box(&mut tree, flex, style! {
             position: PositionKind::Absolute, width: p(20.0), height: p(10.0)
         });
@@ -2161,7 +2314,12 @@ mod tests {
     fn aspect_ratio_item_stretches_cross_axis() {
         let mut tree = BoxTree::new();
         let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(100.0) });
-        let item = child_box(&mut tree, flex, style! { width: p(50.0), aspect_ratio: Some(2.0) });
+        let item = child_box(&mut tree, flex, BoxStyle {
+                width: p(50.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(2.0);
+            }));
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, item, (0.0, 0.0, 50.0, 100.0));
     }
@@ -2169,15 +2327,31 @@ mod tests {
     #[test]
     fn column_auto_min_main_respects_explicit_height_and_basis() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(100.0), height: p(10.0), flex_direction: FlexDirection::Column });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(100.0),
+                height: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
         let item = child_box(&mut tree, flex, style! { height: p(50.0) });
         child_box(&mut tree, item, style! { height: p(80.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, item, (0.0, 0.0, 100.0, 50.0));
 
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(100.0), height: p(10.0), flex_direction: FlexDirection::Column });
-        let item = child_box(&mut tree, flex, style! { flex_basis: p(50.0) });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(100.0),
+                height: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
+        let item = child_box(&mut tree, flex, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_basis = p(50.0);
+            }));
         child_box(&mut tree, item, style! { height: p(80.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, item, (0.0, 0.0, 100.0, 80.0));
@@ -2186,8 +2360,19 @@ mod tests {
     #[test]
     fn measure_flex_includes_resolved_flex_basis() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { display: DisplayMode::InlineFlex, flex_direction: FlexDirection::Row });
-        child_box(&mut tree, flex, style! { flex_basis: p(100.0), flex_grow: 0.0, flex_shrink: 0.0 });
+        let flex = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::InlineFlex,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Row;
+            }));
+        child_box(&mut tree, flex, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_basis = p(100.0);
+                rare.flex_grow = 0.0;
+                rare.flex_shrink = 0.0;
+            }));
         let (mut text_ctx, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
         let sizes = {
@@ -2201,8 +2386,20 @@ mod tests {
     #[test]
     fn measure_flex_prefers_flex_basis_over_width() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { display: DisplayMode::InlineFlex, flex_direction: FlexDirection::Row });
-        child_box(&mut tree, flex, style! { width: p(50.0), flex_basis: p(120.0), flex_grow: 0.0, flex_shrink: 0.0 });
+        let flex = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::InlineFlex,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Row;
+            }));
+        child_box(&mut tree, flex, BoxStyle {
+                width: p(50.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_basis = p(120.0);
+                rare.flex_grow = 0.0;
+                rare.flex_shrink = 0.0;
+            }));
         let (mut text_ctx, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
         let sizes = {
@@ -2216,10 +2413,19 @@ mod tests {
     #[test]
     fn measure_flex_treats_percentage_width_and_basis_as_content() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { display: DisplayMode::InlineFlex, flex_direction: FlexDirection::Row });
+        let flex = flex_box(&mut tree, BoxStyle {
+                display: DisplayMode::InlineFlex,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Row;
+            }));
         let by_width = add(&mut tree, Some(flex), BoxKind::Grid, style! { width: LengthPctAuto::Percent(0.5) });
         child_box(&mut tree, by_width, style! { width: p(40.0), height: p(10.0) });
-        let by_basis = add(&mut tree, Some(flex), BoxKind::Grid, style! { flex_basis: LengthPctAuto::Percent(0.5) });
+        let by_basis = add(&mut tree, Some(flex), BoxKind::Grid, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_basis = LengthPctAuto::Percent(0.5);
+            }));
         child_box(&mut tree, by_basis, style! { width: p(40.0), height: p(10.0) });
         let (mut text_ctx, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(800.0, 600.0, WritingMode::HorizontalTb, Direction::Ltr, false);
@@ -2265,7 +2471,13 @@ mod tests {
     #[test]
     fn column_flex_replaced_item_keeps_intrinsic_min_height() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(100.0), height: p(10.0), flex_direction: FlexDirection::Column });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(100.0),
+                height: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.flex_direction = FlexDirection::Column;
+            }));
         let img = replaced_box(&mut tree, flex, style! {}, 40.0, 20.0);
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, img, (0.0, 0.0, 100.0, 20.0));
@@ -2286,9 +2498,8 @@ mod tests {
     fn flex_paint_contain_sets_clips_overflow() {
         let mut tree = BoxTree::new();
         let flex = flex_box(&mut tree, style! {
-            display: DisplayMode::Flex, width: p(200.0), height: p(100.0),
-            flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN
-        });
+            display: DisplayMode::Flex, width: p(200.0), height: p(100.0)
+        }.with_rare_field(|rare| rare.clips_paint_contain = true));
         let (frags, root) = layout(&tree, flex);
         assert!(frags.get(root).expect("fragment").clips_overflow());
     }
@@ -2312,14 +2523,25 @@ mod tests {
     #[test]
     fn justify_align_and_auto_margins_center() {
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! {
-            width: p(300.0), height: p(100.0), justify_content: AlignValue::Center, align_items: AlignValue::Center
-        });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(300.0),
+                height: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.justify_content = AlignValue::Center;
+                rare.align_items = AlignValue::Center;
+            }));
         let child = child_box(&mut tree, flex, style! { width: p(60.0), height: p(20.0) });
         let (frags, root) = layout(&tree, flex);
         at(&frags, root, child, (120.0, 40.0, 60.0, 20.0));
         let mut tree = BoxTree::new();
-        let flex = flex_box(&mut tree, style! { width: p(200.0), height: p(60.0), align_items: AlignValue::Center });
+        let flex = flex_box(&mut tree, BoxStyle {
+                width: p(200.0),
+                height: p(60.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.align_items = AlignValue::Center;
+            }));
         let child = child_box(&mut tree, flex, style! {
             width: p(40.0), height: p(20.0), margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto]
         });

@@ -640,7 +640,7 @@ struct LineRenderInput<'a> {
 /// The indent of the first line in a box. Only the first line of a block has it, so text that comes
 /// after another block in there has none.
 fn first_line_indent(boxes: &BoxTree, id: BoxId, style: &BoxStyle, basis: Option<f32>) -> f32 {
-    let indent = style.text_indent.resolve_or_zero(basis);
+    let indent = style.text_indent().resolve_or_zero(basis);
     let is_ruby = matches!(
         style.display,
         DisplayMode::RubyBase | DisplayMode::RubyBaseContainer | DisplayMode::RubyText | DisplayMode::RubyTextContainer
@@ -679,15 +679,15 @@ fn style_reads_room(style: &BoxStyle) -> bool {
                 | DisplayMode::RubyText
                 | DisplayMode::RubyTextContainer
         )
-        || !matches!(style.text_indent, LengthPct::Px(_))
-        || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+        || !matches!(style.text_indent(), LengthPct::Px(_))
+        || style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_)))
         || style.margin.iter().any(|value| value.has_percentage())
         || room(style.width)
-        || room(style.min_width)
-        || room(style.max_width)
+        || room(style.min_width())
+        || room(style.max_width())
         || room(style.height)
-        || room(style.min_height)
-        || room(style.max_height)
+        || room(style.min_height())
+        || room(style.max_height())
 }
 
 fn atomic_reads_room(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> bool {
@@ -717,7 +717,7 @@ fn subtree_reads_room(boxes: &BoxTree, id: BoxId) -> bool {
                         | DisplayMode::RubyTextContainer
                 )
                 || style.position == PositionKind::Relative
-                || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+                || style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_)))
                 || style.margin.iter().any(|value| value.has_percentage())
         } else {
             matches!(node.kind, BoxKind::Ruby) || style_reads_room(style)
@@ -755,9 +755,9 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
     let (pb_inline, pb_block) = extents(root_edges.logical);
     let sizing = style.box_sizing;
     let (inline_value, min_inline_value, max_inline_value) = if mode.is_vertical() {
-        (style.height, style.min_height, style.max_height)
+        (style.height, style.min_height(), style.max_height())
     } else {
-        (style.width, style.min_width, style.max_width)
+        (style.width, style.min_width(), style.max_width())
     };
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
@@ -966,12 +966,12 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         bound_inline_height(value, block_basis, pb_block, block_sizing)
             .or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, pb_block, block_sizing, block_basis)))
     };
-    let (min_h_style, max_h_style) = if vertical { (style.min_width, style.max_width) } else { (style.min_height, style.max_height) };
+    let (min_h_style, max_h_style) = if vertical { (style.min_width(), style.max_width()) } else { (style.min_height(), style.max_height()) };
     let min_h = height_limit(min_h_style, 0.0).unwrap_or(0.0).max(0.0);
     let max_h = height_limit(max_h_style, f32::INFINITY).unwrap_or(f32::INFINITY).max(min_h);
     // Limits on the height of a table cell do nothing.
     let (min_h, max_h) = if root.kind == BoxKind::TableCell { (0.0, f32::INFINITY) } else { (min_h, max_h) };
-    let (min_inline_style, max_inline_style) = if vertical { (style.min_height, style.max_height) } else { (style.min_width, style.max_width) };
+    let (min_inline_style, max_inline_style) = if vertical { (style.min_height(), style.max_height()) } else { (style.min_width(), style.max_width()) };
     let inline_min = bound_inline_height(min_inline_style, Some(basis), pb_inline, style.box_sizing)
         .or_else(|| min_inline_style.is_auto_basis_calc().then(|| min_inline_style.calc_size_auto(0.0, pb_inline, style.box_sizing, Some(basis)))).unwrap_or(0.0).max(0.0);
     let inline_max = bound_inline_height(max_inline_style, Some(basis), pb_inline, style.box_sizing)
@@ -983,13 +983,13 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         definite_block = None;
     }
     let mut ratio_derived_block = None;
-    if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
+    if let Some(ratio) = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0) {
         let border_box = ratio_border_box(style);
         let derives_inline = matches!(style.display, DisplayMode::Block | DisplayMode::ListItem | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::InlineBlock);
         if definite_block.is_some() && !inline_definite && derives_inline {
             let mut derived = ratio_inline_from_block(ratio, definite_block.unwrap_or(0.0), pb_inline, pb_block, vertical, border_box);
             let inline_overflow = if vertical { style.overflow_y } else { style.overflow_x };
-            let inline_min_style = if vertical { style.min_height } else { style.min_width };
+            let inline_min_style = if vertical { style.min_height() } else { style.min_width() };
             if inline_min_style.is_auto_sizing() && matches!(inline_overflow, OverflowMode::Visible | OverflowMode::Clip) {
                 derived = derived.max(ctx.measure_intrinsic(box_id, space).min_content);
             }
@@ -1373,7 +1373,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     if !s.rubies.is_empty() {
         ruby_lines::finish_ruby_lines(ctx, &mut s, style, &child_space);
     }
-    if clamp(&mut s.plans, style.line_clamp) {
+    if clamp(&mut s.plans, style.line_clamp()) {
         cleared_block = 0.0;
     }
     let mut end_trim = 0.0;
@@ -1406,7 +1406,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         .max(marker_block)
         .max(cleared_block);
     let auto_content = lines_extent.max(root_block_size(style, space, pb_block, mode, block_sizing));
-    let ratio_auto_min = if style.min_height.is_auto_sizing() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
+    let ratio_auto_min = if style.min_height().is_auto_sizing() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
     let auto_content = if establishes_bfc && !s.floats.is_empty() { auto_content.max(exclusions.max_float_block_end()) } else { auto_content };
     let calc_auto_height = |content: f32| style.height.calc_size_auto(content, pb_block, block_sizing, block_basis);
     let mut content_block = if style.height.is_auto_sizing() {
@@ -1597,7 +1597,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             .margin(edges.margin)
             .scroll_overflow(scroll)
             .baselines(first_baseline, last_baseline)
-            .z_index(style.z_index)
+            .z_index(style.z_index())
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !oof(style))
@@ -1710,7 +1710,7 @@ fn same_font_box(fonts: &wave_text::fonts::FontRegistry, a: &BoxStyle, b: &BoxSt
     let alike = a.font_size == b.font_size
         && a.font_weight == b.font_weight
         && a.font_style == b.font_style
-        && a.font_stretch == b.font_stretch
+        && a.font_stretch() == b.font_stretch()
         && a.generic_family == b.generic_family
         && a.font_families == b.font_families;
     alike || style_font_box(fonts, a) == style_font_box(fonts, b)
@@ -2020,11 +2020,11 @@ fn inline_cb_owner(ctx: &mut LayoutCtx<'_>, node_id: Option<NodeId>, root_node: 
 fn uses_basis(style: &BoxStyle) -> bool {
     style.position == PositionKind::Relative
         || style.margin.iter().any(|value| value.has_percentage())
-        || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+        || style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_)))
 }
 fn relative_inline_offset(style: &BoxStyle, basis: f32, block_basis: Option<f32>) -> (f32, f32) {
     if style.position != PositionKind::Relative { return (0.0, 0.0); }
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let (left, right) = (left.resolve(Some(basis)), right.resolve(Some(basis)));
     let (top, bottom) = (top.resolve(block_basis), bottom.resolve(block_basis));
     let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
@@ -2383,8 +2383,9 @@ fn dom_inline_text_style(boxes: &BoxTree, s: &mut InlineScratch, base_style: Sty
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
-    cloned.text_box = cloned.text_box.without_trim();
+    let text_box = cloned.text_box().without_trim();
     cloned.rare = None;
+    cloned.set_rare(|rare| rare.text_box = text_box);
     let id = s.push_dom_style(boxes, cloned);
     s.dom_text_styles.push((base_style, id));
     id
@@ -2743,9 +2744,9 @@ fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
     plain(a) && plain(b)
         && a.font_size.to_bits() == b.font_size.to_bits()
         && a.font_style == b.font_style
-        && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
-        && a.word_spacing.to_bits() == b.word_spacing.to_bits()
-        && (a.font_kerning, a.font_ligatures, a.writing_mode) == (b.font_kerning, b.font_ligatures, b.writing_mode)
+        && a.letter_spacing().to_bits() == b.letter_spacing().to_bits()
+        && a.word_spacing().to_bits() == b.word_spacing().to_bits()
+        && (a.font_kerning(), a.font_ligatures(), a.writing_mode) == (b.font_kerning(), b.font_ligatures(), b.writing_mode)
         && a.font_variant_caps() == b.font_variant_caps()
         && a.font_feature_settings() == b.font_feature_settings()
 }
@@ -2794,7 +2795,7 @@ fn ruby_column_space(ctx: &LayoutCtx<'_>, s: &mut InlineScratch, id: BoxId, star
         let element = node.parent.and_then(|parent| ctx.boxes.get(parent)?.node_id);
         let line_style = first_line_style_at(ctx, s, element, node.style_id, mark.start);
         if line_style != node.style_id {
-            space.ruby_under = Some(style_by_id(ctx.boxes, &s.dom_styles, line_style).ruby_under);
+            space.ruby_under = Some(style_by_id(ctx.boxes, &s.dom_styles, line_style).ruby_under());
         }
     }
     Some(space)
@@ -3099,7 +3100,7 @@ fn shape_text(
         ja_zh_locale,
     };
     line_break_opportunities_configured(source, text.is_ascii, cfg, breaks);
-    if style.hyphens_none {
+    if style.hyphens_none() {
         breaks.retain(|found| !found.soft_hyphen);
     }
     let final_mandatory = source.as_bytes().last().is_some_and(|&b| b == b'\n')
@@ -3289,7 +3290,7 @@ fn shape_text(
             }
         }
         if text.symbol_marker {
-            let is_disclosure = matches!(style.list_style_type, ListStyleType::DisclosureOpen | ListStyleType::DisclosureClosed);
+            let is_disclosure = matches!(style.list_style_type(), ListStyleType::DisclosureOpen | ListStyleType::DisclosureClosed);
             let advance = if is_disclosure {
                 style.font_size * DISCLOSURE_ADVANCE
             } else {
@@ -3349,8 +3350,8 @@ fn shape_text(
                     source_offset: u32::try_from(visible_end).unwrap_or(0),
                     is_rtl: level & 1 == 1,
                     is_vertical,
-                    letter_spacing: style.letter_spacing,
-                    word_spacing: style.word_spacing,
+                    letter_spacing: style.letter_spacing(),
+                    word_spacing: style.word_spacing(),
                     options: shape_options(style, weight),
                 };
                 let features = shape_features_for(style);
@@ -3374,7 +3375,7 @@ fn shape_text(
                     text_base: text.start,
                     span_owner: text.span_owner,
                     bidi_only: false,
-                    hidden: style.visibility_hidden,
+                    hidden: style.visibility_hidden(),
                     first_line: text.first_line,
                     spacing_trim: false,
                     trim_leading: 0.0,
@@ -3415,8 +3416,8 @@ fn shape_options(style: &BoxStyle, weight: f32) -> ShapeRunOptions {
     ShapeRunOptions {
         weight,
         optical_size: true,
-        kerning: style.font_kerning,
-        ligatures: style.font_ligatures,
+        kerning: style.font_kerning(),
+        ligatures: style.font_ligatures(),
     }
 }
 fn part_metrics(
@@ -3507,8 +3508,8 @@ fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
                 stop + 1,
                 Some(Tab {
                     space: 0.0,
-                    size: input.style.tab_size,
-                    length: input.style.tab_size_is_length,
+                    size: input.style.tab_size(),
+                    length: input.style.tab_size_is_length(),
                     seen: 0.0,
                     fixed: false,
                 }),
@@ -3708,8 +3709,8 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         source_offset: offset,
         is_rtl: level & 1 == 1,
         is_vertical: input.is_vertical,
-        letter_spacing: style.letter_spacing,
-        word_spacing: style.word_spacing,
+        letter_spacing: style.letter_spacing(),
+        word_spacing: style.word_spacing(),
         options: shape_options(style, weight),
     };
     let context = match input.joins {
@@ -3765,7 +3766,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             text_base: input.text_base,
             span_owner: input.span_owner,
             bidi_only: false,
-            hidden: style.visibility_hidden,
+            hidden: style.visibility_hidden(),
             first_line: input.first_line,
             spacing_trim: style.text_spacing_trim(),
             trim_leading: 0.0,
@@ -3829,7 +3830,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
             text_base: input.text_base,
             span_owner: input.span_owner,
             bidi_only: false,
-            hidden: style.visibility_hidden,
+            hidden: style.visibility_hidden(),
             first_line: input.first_line,
             spacing_trim: style.text_spacing_trim(),
             trim_leading: 0.0,
@@ -3877,9 +3878,9 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         let mode = style.writing_mode;
         let vertical = mode.is_vertical();
         let (inline_value, inline_min_value, inline_max_value) = if vertical {
-            (style.height, style.min_height, style.max_height)
+            (style.height, style.min_height(), style.max_height())
         } else {
-            (style.width, style.min_width, style.max_width)
+            (style.width, style.min_width(), style.max_width())
         };
         let intrinsic = ctx.measure_for_width(id, space, inline_value);
         let logical = phys_extent(padding, border, mode, style.direction);
@@ -3895,9 +3896,9 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
             intrinsic.min_content.max(intrinsic.max_content.min(available)).max(0.0)
         };
         let (block_value, block_min_value, block_max_value) = if vertical {
-            (style.width, style.min_width, style.max_width)
+            (style.width, style.min_width(), style.max_width())
         } else {
-            (style.height, style.min_height, style.max_height)
+            (style.height, style.min_height(), style.max_height())
         };
         let (inline_spec, mut inline_min, mut inline_max) = axis_spec(inline_value, inline_min_value, inline_max_value, percent_basis, pi, style.box_sizing);
         inline_min = inline_min.max(inline_min_value.calc_size_auto_limit(0.0, pi, style.box_sizing, percent_basis));
@@ -3926,7 +3927,7 @@ fn atomic_dimensions(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace
         }
         let mut inline = inline_spec.or(inline_intrinsic).unwrap_or(shrink).max(inline_min).min(inline_max);
         let mut block = block_spec.unwrap_or(0.0).max(block_min).min(block_max);
-        if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
+        if let Some(ratio) = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0) {
             let border_box = ratio_border_box(style);
             if block_spec.is_none() {
                 if inline_auto_or_intrinsic {
@@ -4294,8 +4295,8 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             strut_height
         };
         let mut plan_height = line_strut.max(0.0);
-        let is_indented = count == 0 || (style.indented_lines.is_each_line() && start > 0 && items[start - 1].mandatory());
-        let first_indent = if is_indented != style.indented_lines.is_hanging() { indent } else { 0.0 };
+        let is_indented = count == 0 || (style.indented_lines().is_each_line() && start > 0 && items[start - 1].mandatory());
+        let first_indent = if is_indented != style.indented_lines().is_hanging() { indent } else { 0.0 };
         let mut retry_advance = None;
         let line_end = line_ends.get(plans.len()).copied();
         while index < items.len() {
@@ -4769,8 +4770,8 @@ fn shape_ellipsis(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, style: &BoxSty
         source_offset: 0,
         is_rtl: false,
         is_vertical,
-        letter_spacing: style.letter_spacing,
-        word_spacing: style.word_spacing,
+        letter_spacing: style.letter_spacing(),
+        word_spacing: style.word_spacing(),
         options: shape_options(style, weight),
     };
     let glyph_start = u32::try_from(s.shaped.glyphs.len()).unwrap_or(u32::MAX);
@@ -5899,8 +5900,8 @@ pub(crate) fn control_text_size(text: &mut wave_text::TextContext, style: &BoxSt
         source_offset: 0,
         is_rtl: style.direction == Direction::Rtl,
         is_vertical: false,
-        letter_spacing: style.letter_spacing,
-        word_spacing: style.word_spacing,
+        letter_spacing: style.letter_spacing(),
+        word_spacing: style.word_spacing(),
         options: shape_options(style, resolved.map_or(style.font_weight, |face| face.weight)),
     };
     let height = part_metrics(fonts, font, style).2;
@@ -6104,11 +6105,11 @@ fn resolve_style_font_text(
         emoji_presentation: None,
     };
     if fonts.len() == 1 {
-        return fonts.resolve_ordered_detailed_cluster(&[], style.font_weight, style.font_style, style.font_stretch, text, options);
+        return fonts.resolve_ordered_detailed_cluster(&[], style.font_weight, style.font_style, style.font_stretch(), text, options);
     }
     if style.font_families.is_empty() {
         let generic = [FontFamilyRef::Generic(style.generic_family)];
-        return fonts.resolve_ordered_detailed_cluster(&generic, style.font_weight, style.font_style, style.font_stretch, text, options);
+        return fonts.resolve_ordered_detailed_cluster(&generic, style.font_weight, style.font_style, style.font_stretch(), text, options);
     }
     let mut families: SmallVec<[FontFamilyRef<'_>; 4]> = SmallVec::new();
     let mut has_generic = false;
@@ -6124,7 +6125,7 @@ fn resolve_style_font_text(
     if !has_generic {
         families.push(FontFamilyRef::Generic(style.generic_family));
     }
-    fonts.resolve_ordered_detailed_cluster(&families, style.font_weight, style.font_style, style.font_stretch, text, options)
+    fonts.resolve_ordered_detailed_cluster(&families, style.font_weight, style.font_style, style.font_stretch(), text, options)
 }
 pub(crate) fn style_font_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> wave_text::fonts::FontMetrics {
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
@@ -6239,7 +6240,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
 /// `ruby-align` moves the content of a ruby base or annotation once its line is laid out.
 fn line_align(style: &BoxStyle, plan: Plan) -> TextAlign {
     if matches!(style.display, DisplayMode::RubyBaseContainer | DisplayMode::RubyText) { return TextAlign::Start; }
-    style.text_align_last.filter(|_| !plan.wrapped).unwrap_or(style.text_align)
+    style.text_align_last().filter(|_| !plan.wrapped).unwrap_or(style.text_align)
 }
 /// Kept spaces hang where a line wraps, and on a whole line when the trailing spaces of the
 /// first box overflow it and another box carries them on.
@@ -6332,7 +6333,7 @@ fn root_margins(style: &BoxStyle, available: f32, basis: f32, content: f32, pb: 
 }
 fn root_inline_plan(style: &BoxStyle, available: f32, basis: f32, pb: f32, cb_direction: Direction, intrinsic: Option<IntrinsicSizes>, shrink: bool) -> (f32, f32, f32) {
     let vertical = style.writing_mode.is_vertical();
-    let (value, min, max) = if vertical { (style.height, style.min_height, style.max_height) } else { (style.width, style.min_width, style.max_width) };
+    let (value, min, max) = if vertical { (style.height, style.min_height(), style.max_height()) } else { (style.width, style.min_width(), style.max_width()) };
     let resolve = |value: LengthPctAuto| value.resolve(Some(basis)).filter(|v| v.is_finite()).map(|v| if style.box_sizing == BoxSizing::BorderBox { (v - pb).max(0.0) } else { v.max(0.0) });
     let auto_limit = |value: LengthPctAuto, auto_content: f32| {
         resolve(value).or_else(|| value.is_auto_basis_calc().then(|| value.calc_size_auto(auto_content, pb, style.box_sizing, Some(basis))))
@@ -6438,7 +6439,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
     over += pb_over;
     under += pb_under;
-    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity, level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: s.has_margin() }
+    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity(), level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: s.has_margin() }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {
@@ -6448,7 +6449,7 @@ fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode,
 }
 fn extents(edges: LogicalEdges) -> (f32, f32) { (edges.inline_start + edges.inline_end, edges.block_start + edges.block_end) }
 fn padding(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
-    let [top, right, bottom, left] = style.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
+    let [top, right, bottom, left] = style.padding().map(|v| v.resolve_or_zero(basis).max(0.0));
     PhysicalEdges { top, right, bottom, left }
 }
 fn margins(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
@@ -6524,7 +6525,14 @@ mod tests {
         assert!(output.len() >= 3); assert!((output[0].rect.width - 40.0).abs() < 1e-3); assert!((output[1].rect.width - 40.0).abs() < 1e-3); assert!((output[2].rect.width - 60.0).abs() < 1e-3);
     }
     #[test] fn line_clamp_truncates_four_lines_to_two() {
-        let mut tree = BoxTree::new(); let ws = WhiteSpaceMode::PreLine; let root = root(&mut tree, BoxStyle { font_size: 10.0, line_height: Some(12.0), line_clamp: std::num::NonZeroU32::new(2), white_space: ws, ..BoxStyle::default() });
+        let mut tree = BoxTree::new(); let ws = WhiteSpaceMode::PreLine; let root = root(&mut tree, BoxStyle {
+                font_size: 10.0,
+                line_height: Some(12.0),
+                white_space: ws,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.line_clamp = std::num::NonZeroU32::new(2);
+            }));
         text(&mut tree, root, "one\ntwo\nthree\nfour", BoxStyle { font_size: 10.0, white_space: ws, ..BoxStyle::default() });
         let (frags, id) = run(&tree, root, 200.0, &mut ExclusionSpace::new());
         // The lines after the limit stay for the boxes in them, but do not make the box taller.
@@ -6537,7 +6545,12 @@ mod tests {
         let (frags, id) = run(&tree, root, 100.0, &mut ExclusionSpace::new()); assert!(lines(&frags, id).is_empty());
     }
     #[test] fn intrinsic_min_content_is_at_most_max_content() {
-        let mut tree = BoxTree::new(); let root = root(&mut tree, BoxStyle { font_size: 10.0, text_indent: LengthPct::Px(3.0), ..BoxStyle::default() }); text(&mut tree, root, "two words", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
+        let mut tree = BoxTree::new(); let root = root(&mut tree, BoxStyle {
+                font_size: 10.0,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.text_indent = LengthPct::Px(3.0);
+            })); text(&mut tree, root, "two words", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
         let (mut tx, mut frags, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(100.0, 100.0, WritingMode::HorizontalTb, Direction::Ltr, false);
         let mut ctx = LayoutCtx::new(None, &tree, &mut tx, &mut frags, &mut cache); let sizes = measure_inline(&mut ctx, root, &space);
@@ -6621,7 +6634,11 @@ mod tests {
         assert_eq!([choose(&fonts, &one), choose(&fonts, &two), choose(&fonts, &one)], [Some(0), Some(1), Some(0)]);
         fonts.register_font_bytes(bytes, Some("One"), Vec::new()).expect("font registers");
         assert_eq!(choose(&fonts, &one), Some(2), "a later face of the family must win");
-        for changed in [BoxStyle { font_weight: 700.0, ..one.clone() }, BoxStyle { font_stretch: 75.0, ..one.clone() }, BoxStyle { font_style: wave_text::fonts::FontStyle::Italic, ..one.clone() }, BoxStyle { generic_family: GenericFamily::Monospace, ..one.clone() }] {
+        for changed in [BoxStyle { font_weight: 700.0, ..one.clone() }, BoxStyle {
+                ..one.clone()
+            }.with_rare_field(|rare| {
+                rare.font_stretch = 75.0;
+            }), BoxStyle { font_style: wave_text::fonts::FontStyle::Italic, ..one.clone() }, BoxStyle { generic_family: GenericFamily::Monospace, ..one.clone() }] {
             assert_ne!(changed.font_choice_key(), one.font_choice_key());
         }
         assert_eq!(BoxStyle { font_size: 40.0, ..one.clone() }.font_choice_key(), one.font_choice_key());
@@ -6682,7 +6699,16 @@ mod tests {
     }
     #[test] fn centered_inline_only_block_solves_auto_margins_and_min_height() {
         let mut tree = BoxTree::new();
-        let style = BoxStyle { display: crate::style_extract::DisplayMode::Block, width: LengthPctAuto::Px(100.0), min_height: LengthPctAuto::Px(50.0), margin: [LengthPctAuto::Px(0.0), LengthPctAuto::Auto, LengthPctAuto::Px(0.0), LengthPctAuto::Auto], font_size: 10.0, line_height: Some(12.0), ..BoxStyle::default() };
+        let style = BoxStyle {
+                display: crate::style_extract::DisplayMode::Block,
+                width: LengthPctAuto::Px(100.0),
+                margin: [LengthPctAuto::Px(0.0), LengthPctAuto::Auto, LengthPctAuto::Px(0.0), LengthPctAuto::Auto],
+                font_size: 10.0,
+                line_height: Some(12.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_height = LengthPctAuto::Px(50.0);
+            });
         let root_id = root(&mut tree, style.clone());
         text(&mut tree, root_id, "hi", style);
         let (frags, id) = run(&tree, root_id, 300.0, &mut ExclusionSpace::new());
@@ -7003,7 +7029,14 @@ mod tests {
     }
     #[test] fn measure_inline_applies_root_width_bounds() {
         let mut tree = BoxTree::new();
-        let root_id = root(&mut tree, BoxStyle { width: LengthPctAuto::Px(80.0), min_width: LengthPctAuto::Px(90.0), max_width: LengthPctAuto::Px(120.0), font_size: 10.0, ..BoxStyle::default() });
+        let root_id = root(&mut tree, BoxStyle {
+                width: LengthPctAuto::Px(80.0),
+                font_size: 10.0,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_width = LengthPctAuto::Px(90.0);
+                rare.max_width = LengthPctAuto::Px(120.0);
+            }));
         text(&mut tree, root_id, "hello world", BoxStyle { font_size: 10.0, ..BoxStyle::default() });
         let (mut tx, mut frags, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
         let space = ConstraintSpace::for_viewport(200.0, 100.0, WritingMode::HorizontalTb, Direction::Ltr, false);
@@ -7125,7 +7158,7 @@ mod tests {
         let mut ctx = LayoutCtx::new(Some(&doc), &boxes, &mut tx, &mut frags, &mut cache);
         let id = resolve_dom_style(&mut ctx, &mut s, span).expect("style");
         let style = style_by_id(&boxes, &s.dom_styles, id);
-        assert!((style.padding[0].resolve(100.0) - 10.0).abs() < 1e-3, "padding={:?}", style.padding);
+        assert!((style.padding()[0].resolve(100.0) - 10.0).abs() < 1e-3, "padding={:?}", style.padding());
     }
     #[test] fn inline_block_aspect_ratio_grows_to_auto_content_min_height() {
         let (doc, engine) = layout_document("<div id='root' style='width:200px;font-size:10px;line-height:12px'><span id='ib' style='display:inline-block;width:10px;aspect-ratio:2'>foo bar baz</span></div>");

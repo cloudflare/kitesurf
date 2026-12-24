@@ -195,8 +195,10 @@ impl Builder<'_> {
             PositionKind::Relative | PositionKind::Sticky
         ) {
             block.position = element.position;
-            block.inset = element.inset;
-            block.z_index = element.z_index;
+            block.set_rare(|rare| {
+                rare.inset = element.inset();
+                rare.z_index = element.z_index();
+            });
         }
         let id = self.tree.push_style(block);
         self.inline_split.block_styles.insert(style, id);
@@ -225,7 +227,9 @@ impl Builder<'_> {
         for (side, kept) in [top, right, bottom, left].into_iter().enumerate() {
             if kept == 0.0 {
                 piece.margin[side] = LengthPctAuto::Px(0.0);
-                piece.padding[side] = LengthPct::Px(0.0);
+                if piece.padding()[side] != LengthPct::Px(0.0) {
+                    piece.rare_mut().padding[side] = LengthPct::Px(0.0);
+                }
                 piece.border[side] = 0.0;
             }
         }

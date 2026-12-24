@@ -623,7 +623,7 @@ pub(in crate::sweep) fn children<'a>(
         if is_oof(c.style) {
             (true, 0)
         } else {
-            (false, c.style.order)
+            (false, c.style.order())
         }
     });
     Some(out.partition_point(|c| !is_oof(c.style)))

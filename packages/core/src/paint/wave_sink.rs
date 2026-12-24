@@ -267,7 +267,7 @@ fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) 
                         &families,
                         box_style.font_weight,
                         box_style.font_style,
-                        box_style.font_stretch,
+                        box_style.font_stretch(),
                         sample,
                     )
                     .map(|face| face.id)

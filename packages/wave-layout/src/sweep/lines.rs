@@ -500,7 +500,7 @@ pub(super) fn shape_paragraph(
     let el = doc.element(block.node).ok_or(Refusal::Missing)?;
     let style_id = styles.of(el).ok_or(Refusal::Missing)?;
     let style = &styles.get(style_id).style;
-    if style.display == DisplayMode::ListItem && style.list_style_inside {
+    if style.display == DisplayMode::ListItem && style.list_style_inside() {
         return Err(Refusal::ListItem);
     }
     if style.display == DisplayMode::TableCell && below_caption(records, paragraph.block) {

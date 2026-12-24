@@ -85,8 +85,8 @@ impl Builder<'_> {
                 legend.is_some()
                     || (el.ns.is_html()
                         && &*el.local_name == "fieldset"
-                        && (is_subgrid(&style.grid_template_columns)
-                            || is_subgrid(&style.grid_template_rows)))
+                        && (is_subgrid(style.grid_template_columns())
+                            || is_subgrid(style.grid_template_rows())))
             }
             _ => false,
         }
@@ -104,7 +104,7 @@ impl Builder<'_> {
             BoxKind::InlineBlock => DisplayMode::InlineBlock,
             _ => DisplayMode::FlowRoot,
         };
-        frame.align_content = AlignValue::Normal;
+        frame.set_rare(|rare| rare.align_content = AlignValue::Normal);
         (self.tree.push_style(frame), kind)
     }
 

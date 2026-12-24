@@ -219,7 +219,7 @@ impl LayoutEngine {
                 continue;
             }
             let style = self.boxes.style(fragment.box_id);
-            if !style.is_some_and(|style| has_plain_insets(&style.inset)) {
+            if !style.is_some_and(|style| has_plain_insets(&style.inset())) {
                 return false;
             }
         }

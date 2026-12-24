@@ -26,7 +26,7 @@ thread_local! {
 pub(super) fn follows_container(style: &BoxStyle) -> bool {
     let is_outer =
         |height: LengthPctAuto| height.has_percentage() || height == LengthPctAuto::Stretch;
-    let heights = [style.height, style.min_height, style.max_height];
+    let heights = [style.height, style.min_height(), style.max_height()];
     heights.into_iter().any(is_outer)
 }
 
@@ -38,11 +38,11 @@ fn is_fixed(length: &LengthPct) -> bool {
 /// percentages count from, and so can percentages in its padding while it is measured.
 fn has_plain_rows(style: &BoxStyle) -> bool {
     let has_no_template =
-        matches!(&style.grid_template_rows, GridTrackList::Tracks(tracks) if tracks.is_empty());
+        matches!(style.grid_template_rows(), GridTrackList::Tracks(tracks) if tracks.is_empty());
     has_no_template
-        && style.grid_auto_rows == TrackSize::Auto
-        && is_fixed(&style.row_gap)
-        && style.padding.iter().all(is_fixed)
+        && *style.grid_auto_rows() == TrackSize::Auto
+        && is_fixed(&style.row_gap())
+        && style.padding().iter().all(is_fixed)
 }
 
 const KNOWN_OWN: u8 = 1;
@@ -103,7 +103,7 @@ impl LayoutCtx<'_> {
             return true;
         };
         let style = self.boxes.style_by_id(node.style_id);
-        if follows_container(style) || style.aspect_ratio.is_some() {
+        if follows_container(style) || style.aspect_ratio().is_some() {
             return true;
         }
         let mut children = self.boxes.children(id);
@@ -118,11 +118,11 @@ impl LayoutCtx<'_> {
             }
             BoxKind::Flex => {
                 let is_column = matches!(
-                    style.flex_direction,
+                    style.flex_direction(),
                     FlexDirection::Column | FlexDirection::ColumnReverse
                 );
-                style.flex_wrap != FlexWrap::NoWrap
-                    || !is_fixed(&style.row_gap)
+                style.flex_wrap() != FlexWrap::NoWrap
+                    || !is_fixed(&style.row_gap())
                     || children.any(|child| {
                         self.reads_height_as_item(child, is_column, memo.as_deref_mut())
                     })
@@ -160,7 +160,7 @@ impl LayoutCtx<'_> {
         let Some(node) = self.boxes.get(id) else {
             return true;
         };
-        let basis = self.boxes.style_by_id(node.style_id).flex_basis;
+        let basis = self.boxes.style_by_id(node.style_id).flex_basis();
         let reads_own = match node.kind {
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Flex => {
                 self.reads_own_height_impl(id, memo.as_deref_mut())
@@ -196,7 +196,7 @@ impl LayoutCtx<'_> {
         };
         let style = self.boxes.style_by_id(node.style_id);
         let is_offset = style.position == PositionKind::Relative
-            && (style.inset[0].has_percentage() || style.inset[2].has_percentage());
+            && (style.inset()[0].has_percentage() || style.inset()[2].has_percentage());
         match node.kind {
             BoxKind::Text => false,
             _ if follows_container(style) || is_offset => true,

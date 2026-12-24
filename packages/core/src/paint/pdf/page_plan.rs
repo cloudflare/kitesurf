@@ -291,7 +291,7 @@ fn collect_tables(doc: &WaveDoc) -> Vec<TableGroups> {
                 view.box_kind(child) == Some(kind)
                     && view
                         .box_style(child)
-                        .is_some_and(|style| style.break_inside == BreakValue::Avoid)
+                        .is_some_and(|style| style.break_inside() == BreakValue::Avoid)
             })?;
             let rect = view.absolute_layout_rect(group)?;
             let is_visible = rect.y.is_finite() && rect.height.is_finite() && rect.height > 0.0;
@@ -311,10 +311,10 @@ fn collect_tables(doc: &WaveDoc) -> Vec<TableGroups> {
         };
         let border = edges.border;
         let (spacing, border_above, border_below) =
-            if style.border_collapse == BorderCollapse::Collapse {
+            if style.border_collapse() == BorderCollapse::Collapse {
                 (0.0, border.top, border.bottom)
             } else {
-                (style.border_spacing.1, 0.0, 0.0)
+                (style.border_spacing().1, 0.0, 0.0)
             };
         tables.push(TableGroups {
             top: rect.y,

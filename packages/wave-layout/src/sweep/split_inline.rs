@@ -46,8 +46,8 @@ impl Sweep<'_, '_> {
                     let bad = {
                         let own = &self.styles.get(id).style;
                         own.position != PositionKind::Static
-                            || own.z_index.is_some()
-                            || own.opacity != 1.0
+                            || own.z_index().is_some()
+                            || own.opacity() != 1.0
                             || own.has_transform()
                             || own.has_will_change_stacking()
                             || own.is_multicol()

@@ -131,7 +131,7 @@ fn base_ends(s: &InlineScratch, atom: Atomic) -> Option<(char, char)> {
 }
 
 pub(super) fn is_justified(style: &BoxStyle, plan: Plan) -> bool {
-    let is_stretched = plan.wrapped || style.text_align_last == Some(TextAlign::Justify);
+    let is_stretched = plan.wrapped || style.text_align_last() == Some(TextAlign::Justify);
     is_stretched && line_align(style, plan) == TextAlign::Justify
 }
 

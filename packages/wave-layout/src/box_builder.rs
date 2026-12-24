@@ -30,10 +30,9 @@ use crate::box_tree::{
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
     extract_box_style, layout_length, AlignValue, BorderCollapse, BoxSizing, BoxStyle,
-    ContentPiece, DisplayMode, FlexDirection, FloatSide, GridLine, GridTrackList, LengthPct,
-    LengthPctAuto, ListStyleType, OverflowMode, PositionKind, TextAlign, TrackSize, VerticalAlign,
-    FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT,
-    FLAG_SKIPS_CONTENTS,
+    ContentPiece, DisplayMode, FlexDirection, FloatSide, LengthPct, LengthPctAuto, ListStyleType,
+    OverflowMode, PositionKind, TextAlign, VerticalAlign, FLAG_HAS_CONTAIN_CB,
+    FLAG_HAS_INLINE_SIZE_CONTAINMENT, FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
@@ -235,26 +234,13 @@ impl Builder<'_> {
         cloned.position = PositionKind::Static;
         cloned.float = FloatSide::None;
         cloned.vertical_align = VerticalAlign::Baseline;
-        cloned.text_box = cloned.text_box.without_trim();
+        let text_box = cloned.text_box().without_trim();
         cloned.rare = None;
+        cloned.set_rare(|rare| rare.text_box = text_box);
         cloned.margin = [LengthPctAuto::Px(0.0); 4];
-        cloned.padding = [LengthPct::Px(0.0); 4];
         cloned.border = [0.0; 4];
         cloned.width = LengthPctAuto::Auto;
         cloned.height = LengthPctAuto::Auto;
-        cloned.min_width = LengthPctAuto::Auto;
-        cloned.min_height = LengthPctAuto::Auto;
-        cloned.max_width = LengthPctAuto::Auto;
-        cloned.max_height = LengthPctAuto::Auto;
-        cloned.aspect_ratio = None;
-        cloned.grid_template_columns = GridTrackList::Tracks(Vec::new());
-        cloned.grid_template_rows = GridTrackList::Tracks(Vec::new());
-        cloned.grid_auto_columns = TrackSize::Auto;
-        cloned.grid_auto_rows = TrackSize::Auto;
-        cloned.grid_auto_flow_column = false;
-        cloned.grid_auto_flow_dense = false;
-        cloned.grid_column = (GridLine::Auto, GridLine::Auto);
-        cloned.grid_row = (GridLine::Auto, GridLine::Auto);
         self.tree.push_style(cloned)
     }
 
@@ -390,7 +376,8 @@ impl Builder<'_> {
         plain.display = DisplayMode::Inline;
         plain.position = PositionKind::Static;
         plain.float = FloatSide::None;
-        plain.text_box = plain.text_box.without_trim();
+        let text_box = plain.text_box().without_trim();
+        plain.set_rare(|rare| rare.text_box = text_box);
         self.tree.push_style(plain)
     }
 
@@ -536,7 +523,7 @@ impl Builder<'_> {
         if parent.height.is_auto() {
             frame.height = LengthPctAuto::Auto;
         }
-        frame.padding = [LengthPct::Px(2.0); 4];
+        frame.rare_mut().padding = [LengthPct::Px(2.0); 4];
         let frame = self.tree.push_style(frame);
         let frame = self
             .tree
@@ -563,7 +550,7 @@ impl Builder<'_> {
             let label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Inline);
             (BoxKind::Inline, label)
         };
-        label.padding = [
+        label.rare_mut().padding = [
             LengthPct::Px(0.0),
             LengthPct::Px(8.0),
             LengthPct::Px(0.0),
@@ -587,8 +574,9 @@ impl Builder<'_> {
         let mut label_style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
         label_style.font_weight = 700.0;
         label_style.line_height = None;
-        label_style.min_height = LengthPctAuto::Px(layout_length(parent.font_size * 1.2));
-        label_style.padding = [
+        let rare = label_style.rare_mut();
+        rare.min_height = LengthPctAuto::Px(layout_length(parent.font_size * 1.2));
+        rare.padding = [
             LengthPct::Px(0.0),
             LengthPct::Px(2.0),
             LengthPct::Px(1.0),
@@ -1063,7 +1051,7 @@ impl Builder<'_> {
             if !matches!(alt, AltBox::SizedText | AltBox::SizedIcon) {
                 cloned.width = LengthPctAuto::Auto;
                 cloned.height = LengthPctAuto::Auto;
-                cloned.aspect_ratio = None;
+                cloned.set_rare(|rare| rare.aspect_ratio = None);
             }
         }
         if self.doc.is_quirks_mode() && !matches!(alt, AltBox::Text | AltBox::Icon) {
@@ -1074,8 +1062,8 @@ impl Builder<'_> {
                 cloned.width = cloned.height;
             }
         }
-        if alt == AltBox::Button && cloned.min_height.is_auto() && cloned.height.is_auto() {
-            cloned.min_height = LengthPctAuto::Px(16.0);
+        if alt == AltBox::Button && cloned.min_height().is_auto() && cloned.height.is_auto() {
+            cloned.rare_mut().min_height = LengthPctAuto::Px(16.0);
         }
         if cloned.is_multicol() {
             if let Some(rare) = cloned.rare.as_mut().map(Arc::make_mut) {
@@ -1383,7 +1371,8 @@ impl Builder<'_> {
         }
         let mut cloned = self.tree.style_by_id(style_id).clone();
         cloned.display = DisplayMode::Inline;
-        cloned.text_box = cloned.text_box.without_trim();
+        let text_box = cloned.text_box().without_trim();
+        cloned.set_rare(|rare| rare.text_box = text_box);
         let sid = self.tree.push_style(cloned);
         if let Some(node) = self.tree.get_mut(child) {
             node.style_id = sid;
@@ -1727,7 +1716,7 @@ impl Builder<'_> {
         if is_list_item {
             let marker_style = self.marker_style_for(node, Some(pseudo), style_id);
             let style_data = self.tree.style_by_id(style_id);
-            let inside = style_data.list_style_inside
+            let inside = style_data.list_style_inside()
                 || (style_data.is_inline_list_item()
                     && style_data.display != DisplayMode::InlineBlock);
             let symbol = symbol_list_style(&marker_style);
@@ -1980,7 +1969,7 @@ impl Builder<'_> {
     fn push_list_marker(&mut self, node: NodeId, style: StyleId) {
         let marker_style = self.marker_style_for(node, None, style);
         let style_data = self.tree.style_by_id(style);
-        let inside = style_data.list_style_inside
+        let inside = style_data.list_style_inside()
             || (style_data.is_inline_list_item() && style_data.display != DisplayMode::InlineBlock);
         let computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
         let marker_pseudo = computed.as_deref().map(extract_box_style);
@@ -2062,7 +2051,7 @@ impl Builder<'_> {
                     // the content.
                     style.white_space = WhiteSpaceMode::Pre;
                 }
-                style.list_style_type = symbol.unwrap_or(ListStyleType::None);
+                style.rare_mut().list_style_type = symbol.unwrap_or(ListStyleType::None);
                 self.tree.push_style(style)
             } else {
                 if symbol.is_some() {
@@ -2095,7 +2084,7 @@ impl Builder<'_> {
             None => self.doc.computed_style(node),
         };
         let Some(computed) = computed else {
-            return marker_style_from_box(self.tree.style_by_id(style).list_style_type);
+            return marker_style_from_box(self.tree.style_by_id(style).list_style_type());
         };
         let author = &mut self.counter_styles;
         let scope = author.scope(node, pseudo, LonghandId::ListStyleType);
@@ -2110,8 +2099,9 @@ impl Builder<'_> {
         style.position = PositionKind::Absolute;
         style.white_space = WhiteSpaceMode::Pre;
         style.text_align = TextAlign::Start;
-        style.text_indent = LengthPct::Px(0.0);
-        style.list_style_type = symbol.unwrap_or(ListStyleType::None);
+        let rare = style.rare_mut();
+        rare.text_indent = LengthPct::Px(0.0);
+        rare.list_style_type = symbol.unwrap_or(ListStyleType::None);
         self.tree.push_style(style)
     }
 
@@ -2131,7 +2121,7 @@ impl Builder<'_> {
         }
         .to_physical(style.writing_mode, style.direction);
         style.margin = [gap.top, gap.right, gap.bottom, gap.left].map(LengthPctAuto::Px);
-        style.list_style_type = ListStyleType::None;
+        style.rare_mut().list_style_type = ListStyleType::None;
         let style_id = self.tree.push_style(style);
         let mut node = BoxNode::new(BoxKind::Replaced, None, style_id);
         node.flags = BOX_FLAG_MARKER_IMAGE;
@@ -2173,8 +2163,9 @@ impl Builder<'_> {
             let parent = self.tree.style_by_id(base_style);
             let mut style = BoxStyle::inherited_for_anonymous(parent, display);
             if kind == BoxKind::Table {
-                style.border_collapse = parent.border_collapse;
-                style.border_spacing = parent.border_spacing;
+                let rare = style.rare_mut();
+                rare.border_collapse = parent.border_collapse();
+                rare.border_spacing = parent.border_spacing();
             }
             let id = self.tree.push_style(style);
             self.anonymous_style_cache.insert((base_style, display), id);
@@ -2379,7 +2370,7 @@ fn has_both_sizes(style: &BoxStyle) -> bool {
     match (style.width.is_auto(), style.height.is_auto()) {
         (false, false) => true,
         (true, true) => false,
-        _ => style.aspect_ratio.is_some(),
+        _ => style.aspect_ratio().is_some(),
     }
 }
 
@@ -2851,18 +2842,13 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
     cloned.position = PositionKind::Static;
     cloned.float = FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
-    cloned.text_box = cloned.text_box.without_trim();
+    let text_box = cloned.text_box().without_trim();
     cloned.rare = None;
+    cloned.set_rare(|rare| rare.text_box = text_box);
     cloned.margin = [LengthPctAuto::Px(0.0); 4];
-    cloned.padding = [LengthPct::Px(0.0); 4];
     cloned.border = [0.0; 4];
     cloned.width = LengthPctAuto::Auto;
     cloned.height = LengthPctAuto::Auto;
-    cloned.min_width = LengthPctAuto::Auto;
-    cloned.min_height = LengthPctAuto::Auto;
-    cloned.max_width = LengthPctAuto::Auto;
-    cloned.max_height = LengthPctAuto::Auto;
-    cloned.aspect_ratio = None;
     let id = tree.push_style(cloned);
     tree.cache_inline_text_style(base_id, id);
     id
@@ -2896,7 +2882,7 @@ pub(crate) fn element_box_style(
     let mut style = extract_box_style(computed);
     // The native look of a checkbox or radio button leaves no room for padding or a border.
     if computed.get_box().appearance != Appearance::None && is_checkable(doc, node, el) {
-        style.padding = [LengthPct::Px(0.0); 4];
+        style.set_rare(|rare| rare.padding = [LengthPct::Px(0.0); 4]);
         style.border = [0.0; 4];
     }
     let display = *computed.get_box().get_display();
@@ -2934,16 +2920,17 @@ pub(crate) fn element_box_style(
     }
     // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
     if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
-        && style.border_collapse == BorderCollapse::Collapse
+        && style.border_collapse() == BorderCollapse::Collapse
     {
-        style.padding = [LengthPct::Px(0.0); 4];
+        style.set_rare(|rare| rare.padding = [LengthPct::Px(0.0); 4]);
     }
     if display.inside() == DisplayInside::WebkitBox {
         style.display = DisplayMode::Flex;
-        style.flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
+        let flex_direction = match computed.get_xul().slow_clone__moz_box_orient() {
             BoxOrient::Vertical => FlexDirection::Column,
             _ => FlexDirection::Row,
         };
+        style.set_rare(|rare| rare.flex_direction = flex_direction);
     }
     if style.display == DisplayMode::Inline && el.ns.is_html() {
         style.display = inline_display_of(el);
@@ -2954,7 +2941,7 @@ pub(crate) fn element_box_style(
         DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
     );
     if flows && el.ns.is_html() && el.local_name == local_name!("button") {
-        style.align_content = AlignValue::Center;
+        style.rare_mut().align_content = AlignValue::Center;
         if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
             Arc::make_mut(rare).align_content_unsafe = false;
         }
@@ -3787,8 +3774,11 @@ mod tests {
             style.margin,
             [crate::style_extract::LengthPctAuto::Px(0.0); 4]
         );
-        assert_eq!(style.padding, [crate::style_extract::LengthPct::Px(0.0); 4]);
-        assert_eq!(style.opacity, 1.0);
+        assert_eq!(
+            style.padding(),
+            [crate::style_extract::LengthPct::Px(0.0); 4]
+        );
+        assert_eq!(style.opacity(), 1.0);
         assert_eq!(style.font_size, 21.0);
         assert_eq!(style.line_height, Some(31.5));
     }

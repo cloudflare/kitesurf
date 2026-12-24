@@ -90,7 +90,7 @@ pub(super) fn resolve_in(
     dir: Direction,
     align: Option<AlignValue>,
 ) -> Used {
-    let [pt, pr, pb, pl] = style.padding.map(|value| value.resolve(basis).max(0.0));
+    let [pt, pr, pb, pl] = style.padding().map(|value| value.resolve(basis).max(0.0));
     let [bt, br, bb, bl] = style.border.map(|value| value.max(0.0));
     let [mt, mr, mb, ml] = style.margin.map(|value| value.resolve(Some(basis)));
     let (ps, pe, bs, be, start, end) = match dir {
@@ -103,8 +103,8 @@ pub(super) fn resolve_in(
         BoxSizing::BorderBox => (edges_x, edges_y),
         BoxSizing::ContentBox => (0.0, 0.0),
     };
-    let min = bound(style.min_width, Some(basis), bound_x).unwrap_or(0.0);
-    let max = bound(style.max_width, Some(basis), bound_x).unwrap_or(f32::INFINITY);
+    let min = bound(style.min_width(), Some(basis), bound_x).unwrap_or(0.0);
+    let max = bound(style.max_width(), Some(basis), bound_x).unwrap_or(f32::INFINITY);
     let max = max.max(min);
     let (start_or_zero, end_or_zero) = (start.unwrap_or(0.0), end.unwrap_or(0.0));
     let bound_width = bound(style.width, Some(basis), bound_x);
@@ -127,8 +127,8 @@ pub(super) fn resolve_in(
         Direction::Ltr => start_margin,
         Direction::Rtl => basis - start_margin - (width + edges_x),
     };
-    let min_height = bound(style.min_height, height_basis, bound_y).unwrap_or(0.0);
-    let max_height = bound(style.max_height, height_basis, bound_y).unwrap_or(f32::INFINITY);
+    let min_height = bound(style.min_height(), height_basis, bound_y).unwrap_or(0.0);
+    let max_height = bound(style.max_height(), height_basis, bound_y).unwrap_or(f32::INFINITY);
     let max_height = max_height.max(min_height);
     let height = bound(style.height, height_basis, bound_y)
         .map(|height| height.max(min_height).min(max_height));
@@ -161,7 +161,7 @@ pub(super) fn resolve_in(
 /// `height` is the definite height of the containing block.
 #[inline(never)]
 fn relative_shift(style: &BoxStyle, width: f32, height: Option<f32>) -> (f32, f32) {
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let (left, right) = (left.resolve(Some(width)), right.resolve(Some(width)));
     let x = match style.direction {
         Direction::Ltr => left.or(right.map(|value| -value)),

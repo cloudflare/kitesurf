@@ -28,8 +28,8 @@ use crate::box_tree::BoxKind;
 use crate::counters::{format_marker, AuthorCounterStyles, CounterOp, CounterResolver};
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
-    extract_box_style, BoxStyle, ContentPiece, DisplayMode, GridLine, GridTrackList, LengthPct,
-    LengthPctAuto, ListStyleType, PositionKind, TextAlign, TrackSize, VerticalAlign,
+    extract_box_style, BoxStyle, ContentPiece, DisplayMode, LengthPct, LengthPctAuto,
+    ListStyleType, PositionKind, TextAlign, VerticalAlign,
 };
 use wave_text::bidi_segment::WhiteSpaceMode;
 
@@ -482,9 +482,9 @@ impl<'a> Walker<'a> {
                     &mut self.author,
                 )
             }
-            None => marker_style_from_box(style.list_style_type),
+            None => marker_style_from_box(style.list_style_type()),
         };
-        let inside = style.list_style_inside
+        let inside = style.list_style_inside()
             || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock);
         let symbol = symbol_list_style(&marker_style);
         let text = format_marker(&marker_style, ordinal, &mut self.author).unwrap_or_default();
@@ -558,7 +558,7 @@ impl<'a> Walker<'a> {
             scope,
             &mut self.author,
         );
-        let inside = style.list_style_inside
+        let inside = style.list_style_inside()
             || (style.is_inline_list_item() && style.display != DisplayMode::InlineBlock);
         let marker_computed = self.doc.probe_pseudo_style(node, PseudoElement::Marker);
         let marker_pseudo = marker_computed.as_deref().map(extract_box_style);
@@ -1088,15 +1088,16 @@ fn marker_text_style(base: &BoxStyle, inside: bool, symbol: Option<ListStyleType
         if symbol.is_some() {
             style.white_space = WhiteSpaceMode::Pre;
         }
-        style.list_style_type = symbol.unwrap_or(ListStyleType::None);
+        style.rare_mut().list_style_type = symbol.unwrap_or(ListStyleType::None);
         return style;
     }
     let mut style = BoxStyle::inherited_for_anonymous(base, DisplayMode::InlineBlock);
     style.position = PositionKind::Absolute;
     style.white_space = WhiteSpaceMode::Pre;
     style.text_align = TextAlign::Start;
-    style.text_indent = LengthPct::Px(0.0);
-    style.list_style_type = symbol.unwrap_or(ListStyleType::None);
+    let rare = style.rare_mut();
+    rare.text_indent = LengthPct::Px(0.0);
+    rare.list_style_type = symbol.unwrap_or(ListStyleType::None);
     style
 }
 
@@ -1116,7 +1117,7 @@ fn marker_image_style(base: &BoxStyle, inside: bool) -> BoxStyle {
     }
     .to_physical(style.writing_mode, style.direction);
     style.margin = [gap.top, gap.right, gap.bottom, gap.left].map(LengthPctAuto::Px);
-    style.list_style_type = ListStyleType::None;
+    style.rare_mut().list_style_type = ListStyleType::None;
     style
 }
 
@@ -1133,25 +1134,13 @@ pub(super) fn inline_text_style(base: &BoxStyle) -> BoxStyle {
     cloned.position = crate::style_extract::PositionKind::Static;
     cloned.float = crate::style_extract::FloatSide::None;
     cloned.vertical_align = VerticalAlign::Baseline;
+    let text_box = cloned.text_box();
     cloned.rare = None;
+    cloned.set_rare(|rare| rare.text_box = text_box);
     cloned.margin = [LengthPctAuto::Px(0.0); 4];
-    cloned.padding = [LengthPct::Px(0.0); 4];
     cloned.border = [0.0; 4];
     cloned.width = LengthPctAuto::Auto;
     cloned.height = LengthPctAuto::Auto;
-    cloned.min_width = LengthPctAuto::Auto;
-    cloned.min_height = LengthPctAuto::Auto;
-    cloned.max_width = LengthPctAuto::Auto;
-    cloned.max_height = LengthPctAuto::Auto;
-    cloned.aspect_ratio = None;
-    cloned.grid_template_columns = GridTrackList::Tracks(Vec::new());
-    cloned.grid_template_rows = GridTrackList::Tracks(Vec::new());
-    cloned.grid_auto_columns = TrackSize::Auto;
-    cloned.grid_auto_rows = TrackSize::Auto;
-    cloned.grid_auto_flow_column = false;
-    cloned.grid_auto_flow_dense = false;
-    cloned.grid_column = (GridLine::Auto, GridLine::Auto);
-    cloned.grid_row = (GridLine::Auto, GridLine::Auto);
     cloned
 }
 

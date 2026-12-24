@@ -143,7 +143,7 @@ pub(in crate::sweep) fn intrinsic_for(
         || style.direction != Direction::Ltr
         || style.writing_mode.is_vertical()
         || crate::fc::block::style_uses_room(style)
-        || (style.table_layout == TableLayoutMode::Fixed
+        || (style.table_layout() == TableLayoutMode::Fixed
             && crate::fc::table::width_is_definite(style.width))
         || boxes.children(id).any(|child| {
             boxes
@@ -194,7 +194,7 @@ pub(in crate::sweep) fn intrinsic_for(
     let bp = border[1] + border[3] + padding[1] + padding[3];
     let own_border = edges(style.border);
     let own_padding = padding_edges(style, ask.basis);
-    let subtract = if style.border_collapse == BorderCollapse::Collapse {
+    let subtract = if style.border_collapse() == BorderCollapse::Collapse {
         own_border[1] + own_border[3] + own_padding[1] + own_padding[3]
     } else {
         bp
@@ -219,22 +219,22 @@ pub(in crate::sweep) fn intrinsic_for(
         min = min.max(content);
         max = max.max(min);
     }
-    let min_w = if style.min_width.has_percentage() {
+    let min_w = if style.min_width().has_percentage() {
         0.0
     } else {
         style
-            .min_width
+            .min_width()
             .resolve(Some(ask.basis))
             .filter(|v| v.is_finite())
             .map(to_content)
             .unwrap_or(0.0)
             .max(0.0)
     };
-    let max_w = if style.max_width.has_percentage() {
+    let max_w = if style.max_width().has_percentage() {
         f32::INFINITY
     } else {
         style
-            .max_width
+            .max_width()
             .resolve(Some(ask.basis))
             .filter(|v| v.is_finite())
             .map(to_content)

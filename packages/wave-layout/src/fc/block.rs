@@ -270,7 +270,7 @@ mod inner {
 
     pub(crate) fn align_content_shift(style: &BoxStyle, free: f32) -> f32 {
         let free = if style.align_content_unsafe() { free } else { free.max(0.0) };
-        match style.align_content {
+        match style.align_content() {
             AlignValue::Center | AlignValue::SpaceAround | AlignValue::SpaceEvenly => free * 0.5,
             AlignValue::End | AlignValue::FlexEnd | AlignValue::SelfEnd => free,
             _ => 0.0,
@@ -285,9 +285,9 @@ mod inner {
     pub(crate) fn explicit_block_size(style: &BoxStyle, space: &ConstraintSpace, pb_block: f32, mode: WritingMode) -> Option<f32> {
         let basis = height_basis(space);
         let (size, min, max) = if mode.is_vertical() {
-            (style.width, style.min_width, style.max_width)
+            (style.width, style.min_width(), style.max_width())
         } else {
-            (style.height, style.min_height, style.max_height)
+            (style.height, style.min_height(), style.max_height())
         };
         let min = bound_content(min, basis, pb_block, style.box_sizing).unwrap_or(0.0).max(0.0);
         let max = bound_content(max, basis, pb_block, style.box_sizing).unwrap_or(f32::INFINITY).max(min);
@@ -307,14 +307,14 @@ mod inner {
             value.has_percentage() || matches!(value, LengthPctAuto::CalcSize { .. })
         };
         style.writing_mode.is_vertical()
-            || style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+            || style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_)))
             || style.margin.iter().any(|value| value.has_percentage())
             || room(style.width)
-            || room(style.min_width)
-            || room(style.max_width)
+            || room(style.min_width())
+            || room(style.max_width())
             || room(style.height)
-            || room(style.min_height)
-            || room(style.max_height)
+            || room(style.min_height())
+            || room(style.max_height())
     }
 
     /// Measure the content-box min-content and max-content inline sizes of a block.
@@ -355,7 +355,7 @@ mod inner {
                 if is_oof(child_style) { continue; }
                 if matches!(child_style.float, FloatSide::Left | FloatSide::Right)
                     || child_style.writing_mode.is_vertical() != mode.is_vertical()
-                    || child_style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_)))
+                    || child_style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_)))
                     || child_style.margin.iter().any(|value| value.has_percentage())
                 {
                     ctx.reads_room = true;
@@ -386,7 +386,7 @@ mod inner {
             }
         }
         let inline_style = if mode.is_vertical() { node_style.height } else { node_style.width };
-        if let (true, Some(ratio), Some(block)) = (inline_style.is_auto_sizing(), node_style.aspect_ratio, explicit_block) {
+        if let (true, Some(ratio), Some(block)) = (inline_style.is_auto_sizing(), node_style.aspect_ratio(), explicit_block) {
             let border_box = ratio_border_box(node_style);
             let inline = ratio_inline_from_block(ratio, block, pb_inline, pb_block, mode.is_vertical(), border_box);
             (accum.min, accum.max) = (inline, inline);
@@ -525,10 +525,10 @@ mod inner {
         let block_sizing = cell_block_sizing(node.kind, style, space);
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
         let block_style = if mode.is_vertical() { style.width } else { style.height };
-        let min_inline_style = if mode.is_vertical() { style.min_height } else { style.min_width };
-        let max_inline_style = if mode.is_vertical() { style.max_height } else { style.max_width };
-        let min_block_style = if mode.is_vertical() { style.min_width } else { style.min_height };
-        let max_block_style = if mode.is_vertical() { style.max_width } else { style.max_height };
+        let min_inline_style = if mode.is_vertical() { style.min_height() } else { style.min_width() };
+        let max_inline_style = if mode.is_vertical() { style.max_height() } else { style.max_width() };
+        let min_block_style = if mode.is_vertical() { style.min_width() } else { style.min_height() };
+        let max_block_style = if mode.is_vertical() { style.max_width() } else { style.max_height() };
         let overflow_inline = if mode.is_vertical() { style.overflow_y } else { style.overflow_x };
         let justify_block = space.used_inline.is_none()
             && forced_inline.is_none()
@@ -608,7 +608,7 @@ mod inner {
         let max_w = bound_content(max_inline_style, Some(basis), pb_inline, style.box_sizing).unwrap_or(f32::INFINITY).max(min_w);
         let mut ratio_derived_block = None;
         let mut inline_derived = false;
-        if let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) {
+        if let Some(ratio) = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0) {
             let border_box = ratio_border_box(style);
             if let Some(block_size) = explicit_content {
                 if !width_definite {
@@ -1191,7 +1191,7 @@ mod inner {
                 let (band_start, band_end) = self.exclusions.available_band(bfc_block, 1.0, self.own_band());
                 let local_start = (band_start - self.bfc_inline_offset).clamp(0.0, self.content_inline);
                 let local_end = (band_end - self.bfc_inline_offset).clamp(local_start, self.content_inline);
-                let indent = if self.cursor == 0.0 { style.text_indent.resolve_or_zero(Some(self.content_inline)) } else { 0.0 };
+                let indent = if self.cursor == 0.0 { style.text_indent().resolve_or_zero(Some(self.content_inline)) } else { 0.0 };
                 let free = (local_end - local_start - indent).max(0.0);
                 let align = match style.text_align {
                     TextAlign::Center => free * 0.5,
@@ -1328,8 +1328,8 @@ mod inner {
             let margins = edges.logical.margin;
             let pb_inline = logical_inline_extent(&edges);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
-            let min_style = if self.mode.is_vertical() { style.min_height } else { style.min_width };
-            let max_style = if self.mode.is_vertical() { style.max_height } else { style.max_width };
+            let min_style = if self.mode.is_vertical() { style.min_height() } else { style.min_width() };
+            let max_style = if self.mode.is_vertical() { style.max_height() } else { style.max_width() };
             let min_w = bound_auto(min_style, Some(self.content_inline), pb_inline, style.box_sizing, 0.0, Some(self.content_inline)).unwrap_or(0.0).max(0.0);
             let max_w = bound_auto(max_style, Some(self.content_inline), pb_inline, style.box_sizing, f32::INFINITY, Some(self.content_inline)).unwrap_or(f32::INFINITY).max(min_w);
             let available = (self.content_inline - margins.inline_start.unwrap_or(0.0) - margins.inline_end.unwrap_or(0.0) - pb_inline).max(0.0);
@@ -1641,7 +1641,7 @@ mod inner {
             let margins = plan.edges.logical.margin;
             let margins = (margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0));
             let pb_inline = logical_inline_extent(&plan.edges);
-            let min_style = if self.mode.is_vertical() { style.min_height } else { style.min_width };
+            let min_style = if self.mode.is_vertical() { style.min_height() } else { style.min_width() };
             let min = bound_content(min_style, Some(self.content_inline), pb_inline, style.box_sizing).unwrap_or(0.0).max(0.0) + pb_inline;
             let at = self.bfc_block_offset + top;
             let (start, end) = self.exclusions.band_edges(at, f32::INFINITY, self.own_band());
@@ -1934,7 +1934,7 @@ mod inner {
                     self.pending.append(margin_logical.block_end.unwrap_or(0.0));
                 }
             }
-            self.column_ended |= style.break_after.is_forced_in_columns();
+            self.column_ended |= style.break_after().is_forced_in_columns();
             if style.position == PositionKind::Sticky && !self.ctx.is_kept(fragment) {
                 let cb_rect = container_padding_rect(self.ctx, self.container_frag);
                 let scroll = self.ctx.scroll_container_fragment(child);
@@ -2126,11 +2126,11 @@ mod inner {
 
     /// Height of the content box that `min-height` asks for, without percentages.
     fn least_content_height(style: &BoxStyle) -> f32 {
-        let least = style.min_height.resolve(None).unwrap_or(0.0);
+        let least = style.min_height().resolve(None).unwrap_or(0.0);
         let edges = match style.box_sizing {
             BoxSizing::ContentBox => 0.0,
             BoxSizing::BorderBox => {
-                let padding = style.padding.map(|value| value.resolve_or_zero(Some(0.0)).max(0.0));
+                let padding = style.padding().map(|value| value.resolve_or_zero(Some(0.0)).max(0.0));
                 padding[0] + padding[2] + style.border[0].max(0.0) + style.border[2].max(0.0)
             }
         };
@@ -2155,7 +2155,7 @@ mod inner {
         if style.float != FloatSide::None { return true; }
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) { return true; }
         if style.has_contain_cb() || style.is_size_container() { return true; }
-        if style.align_content != AlignValue::Normal && style.align_content != AlignValue::LastBaseline { return true; }
+        if style.align_content() != AlignValue::Normal && style.align_content() != AlignValue::LastBaseline { return true; }
         matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
     }
 
@@ -2263,7 +2263,7 @@ mod inner {
             .padding(edges_to_physical(padding))
             .border(edges_to_physical(border))
             .margin(margin)
-            .z_index(style.z_index)
+            .z_index(style.z_index())
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
@@ -2271,7 +2271,7 @@ mod inner {
     }
 
     pub(crate) fn resolve_edges(style: &BoxStyle, basis: f32, mode: WritingMode, dir: Direction) -> ResolvedEdges {
-        let padding = style.padding.map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
+        let padding = style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
         let border = style.border.map(|value| value.max(0.0));
         let margin = style.margin.map(|value| value.resolve(Some(basis)));
         let logical_padding = physical_edges_to_logical(edges_to_physical(padding), mode, dir);
@@ -2357,10 +2357,10 @@ mod inner {
             .and_then(|parent| ctx.boxes.get(parent))
             .map(|parent| {
                 let s = ctx.boxes.style_by_id(parent.style_id);
-                (s.justify_items, s.justify_items_safe())
+                (s.justify_items(), s.justify_items_safe())
             })
             .unwrap_or((AlignValue::Normal, false));
-        match style.justify_self {
+        match style.justify_self() {
             AlignValue::Auto => (items, items_safe),
             value => (value, style.justify_self_safe()),
         }
@@ -2463,8 +2463,8 @@ mod inner {
         let basis = inline_basis(space);
         let pb_inline = logical_inline_extent(edges);
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
-        let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
-        let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
+        let min_inline = if mode.is_vertical() { style.min_height() } else { style.min_width() };
+        let max_inline = if mode.is_vertical() { style.max_height() } else { style.max_width() };
         let min = bound_auto(min_inline, Some(basis), pb_inline, style.box_sizing, 0.0, Some(basis)).unwrap_or(0.0).max(0.0);
         let max = bound_auto(max_inline, Some(basis), pb_inline, style.box_sizing, f32::INFINITY, Some(basis)).unwrap_or(f32::INFINITY).max(min);
         let (start, end) = (edges.logical.margin.inline_start, edges.logical.margin.inline_end);
@@ -2513,7 +2513,7 @@ mod inner {
     /// from `aspect-ratio`; the natural ratio of an image always relates the content box sides.
     pub(crate) fn ratio_border_box(style: &BoxStyle) -> bool {
         style.box_sizing == BoxSizing::BorderBox
-            && style.aspect_ratio.is_some()
+            && style.aspect_ratio().is_some()
             && !style.aspect_ratio_auto()
     }
 
@@ -2553,8 +2553,8 @@ mod inner {
 
     pub(crate) fn finalize_intrinsic(style: &BoxStyle, basis: Option<f32>, pb_inline: f32, mut accum: IntrinsicAccum, mode: WritingMode, ignore_inline_style: bool) -> IntrinsicSizes {
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
-        let min_inline = if mode.is_vertical() { style.min_height } else { style.min_width };
-        let max_inline = if mode.is_vertical() { style.max_height } else { style.max_width };
+        let min_inline = if mode.is_vertical() { style.min_height() } else { style.min_width() };
+        let max_inline = if mode.is_vertical() { style.max_height() } else { style.max_width() };
         let inline_auto = matches!(inline_style, LengthPctAuto::Auto | LengthPctAuto::Stretch | LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent | LengthPctAuto::CalcSize { .. });
         if !ignore_inline_style && inline_auto && style.is_multicol() {
             if style.column_count() > 0 {
@@ -2563,7 +2563,7 @@ mod inner {
                     let gap = if style.column_gap_normal() {
                         style.font_size.max(0.0)
                     } else {
-                        style.column_gap.resolve_or_zero(None).max(0.0)
+                        style.column_gap().resolve_or_zero(None).max(0.0)
                     };
                     let scale = |value: f32| value * count + gap * (count - 1.0);
                     accum.min = scale(accum.min);
@@ -2626,7 +2626,7 @@ mod inner {
 
     pub(crate) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
         if style.position != PositionKind::Relative { return (0.0, 0.0); }
-        let [top, right, bottom, left] = style.inset;
+        let [top, right, bottom, left] = style.inset();
         let (left, right) = (left.resolve(Some(cb_inline)), right.resolve(Some(cb_inline)));
         let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
         let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
@@ -2701,11 +2701,16 @@ mod inner {
         #[test]
         fn auto_width_and_border_box_auto_margins_center() {
             let mut tree = BoxTree::new();
-            let root = alloc(&mut tree, None, BoxKind::Block, style! {
-                width: p(200.0), height: p(50.0), box_sizing: BoxSizing::BorderBox,
-                padding: [lp(10.0); 4], border: [5.0; 4],
-                margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto]
-            });
+            let root = alloc(&mut tree, None, BoxKind::Block, BoxStyle {
+                width: p(200.0),
+                height: p(50.0),
+                box_sizing: BoxSizing::BorderBox,
+                border: [5.0; 4],
+                margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [lp(10.0); 4];
+            }));
             let result = run(&tree, root, &viewport());
             let fragment = find(&result.fragments, result.root, root);
             rect(fragment, 300.0, 0.0, 200.0, 50.0);
@@ -2714,10 +2719,15 @@ mod inner {
             close(fragment.content_rect(&result.fragments).width, 170.0);
 
             let mut tree = BoxTree::new();
-            let root = alloc(&mut tree, None, BoxKind::Block, style! {
-                width: LengthPctAuto::Auto, height: p(20.0), padding: [lp(10.0); 4],
-                border: [5.0; 4], margin: [p(0.0), p(10.0), p(0.0), p(20.0)]
-            });
+            let root = alloc(&mut tree, None, BoxKind::Block, BoxStyle {
+                width: LengthPctAuto::Auto,
+                height: p(20.0),
+                border: [5.0; 4],
+                margin: [p(0.0), p(10.0), p(0.0), p(20.0)],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [lp(10.0); 4];
+            }));
             let result = run(&tree, root, &viewport());
             let fragment = find(&result.fragments, result.root, root);
             rect(fragment, 20.0, 0.0, 770.0, 50.0);
@@ -2811,14 +2821,22 @@ mod inner {
         fn relative_shifts_but_sticky_does_not_and_oof_is_deferred() {
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let relative = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                position: PositionKind::Relative, width: p(50.0), height: p(20.0),
-                inset: [p(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, p(7.0)]
-            });
-            let sticky = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                position: PositionKind::Sticky, width: p(50.0), height: p(20.0),
-                inset: [p(10.0), LengthPctAuto::Auto, LengthPctAuto::Auto, p(10.0)]
-            });
+            let relative = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                position: PositionKind::Relative,
+                width: p(50.0),
+                height: p(20.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [p(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, p(7.0)];
+            }));
+            let sticky = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                position: PositionKind::Sticky,
+                width: p(50.0),
+                height: p(20.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [p(10.0), LengthPctAuto::Auto, LengthPctAuto::Auto, p(10.0)];
+            }));
             let absolute = alloc(&mut tree, Some(root), BoxKind::Block, style! { position: PositionKind::Absolute, width: p(30.0), height: p(10.0) });
             let fixed = alloc(&mut tree, Some(root), BoxKind::Block, style! { position: PositionKind::Fixed, width: p(30.0), height: p(10.0) });
             let result = run(&tree, root, &viewport());
@@ -2847,9 +2865,14 @@ mod inner {
             close(intrinsic.min_content, 50.0);
 
             let mut tree = BoxTree::new();
-            let box_id = alloc(&mut tree, None, BoxKind::Block, style! {
-                width: p(100.0), box_sizing: BoxSizing::BorderBox, padding: [lp(10.0); 4], border: [5.0; 4]
-            });
+            let box_id = alloc(&mut tree, None, BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                box_sizing: BoxSizing::BorderBox,
+                border: [5.0; 4],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [lp(10.0); 4];
+            }));
             let (mut text, mut fragments, mut cache) = (TextContext::new(), FragmentTree::new(), LayoutCache::new());
             let mut ctx = LayoutCtx::new(None, &tree, &mut text, &mut fragments, &mut cache);
             let intrinsic = measure_block(&mut ctx, box_id, &space);
@@ -2972,7 +2995,11 @@ mod inner {
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let parent = alloc(&mut tree, Some(root), BoxKind::Block, style! { min_height: p(40.0) });
+            let parent = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_height = p(40.0);
+            }));
             alloc(&mut tree, Some(parent), BoxKind::Block, style! { height: p(10.0), margin: [p(0.0), p(0.0), p(30.0), p(0.0)] });
             let sibling = alloc(&mut tree, Some(root), BoxKind::Block, style! { height: p(10.0) });
             let result = run(&tree, root, &viewport());
@@ -3014,19 +3041,35 @@ mod inner {
         fn non_replaced_aspect_ratio_transfers_content_box_axis() {
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! { width: p(100.0), aspect_ratio: Some(2.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(2.0);
+            }));
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 100.0, 50.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! { height: p(60.0), aspect_ratio: Some(2.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                height: p(60.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(2.0);
+            }));
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 120.0, 60.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! { width: p(100.0), max_height: p(30.0), aspect_ratio: Some(2.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.max_height = p(30.0);
+                rare.aspect_ratio = Some(2.0);
+            }));
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 100.0, 30.0);
         }
@@ -3055,16 +3098,25 @@ mod inner {
         fn aspect_ratio_auto_height_grows_to_content_before_bounds() {
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! { width: p(10.0), aspect_ratio: Some(2.0) });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(2.0);
+            }));
             alloc(&mut tree, Some(child), BoxKind::Block, style! { height: p(40.0) });
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 10.0, 40.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                width: p(10.0), aspect_ratio: Some(2.0), max_height: p(20.0)
-            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(10.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(2.0);
+                rare.max_height = p(20.0);
+            }));
             alloc(&mut tree, Some(child), BoxKind::Block, style! { height: p(40.0) });
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 10.0, 20.0);
@@ -3111,8 +3163,8 @@ mod inner {
         fn block_clips_paint_contain_sets_clips_overflow() {
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! {
-                width: p(200.0), flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN
-            });
+                width: p(200.0)
+            }.with_rare_field(|rare| rare.clips_paint_contain = true));
             let result = run(&tree, root, &viewport());
             assert!(find(&result.fragments, result.root, root).clips_overflow());
         }
@@ -3121,18 +3173,28 @@ mod inner {
         fn non_replaced_aspect_ratio_border_box_uses_border_edges() {
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                width: p(100.0), border: [20.0; 4], box_sizing: BoxSizing::BorderBox, aspect_ratio: Some(2.0)
-            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                border: [20.0; 4],
+                box_sizing: BoxSizing::BorderBox,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(2.0);
+            }));
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 100.0, 50.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                width: p(100.0), border: [20.0; 4], box_sizing: BoxSizing::BorderBox,
-                aspect_ratio: Some(2.0), flags: crate::style_extract::FLAG_ASPECT_RATIO_AUTO
-            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                border: [20.0; 4],
+                box_sizing: BoxSizing::BorderBox,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio_auto = true;
+                rare.aspect_ratio = Some(2.0);
+            }));
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 100.0, 70.0);
         }
@@ -3143,15 +3205,26 @@ mod inner {
                 let mut tree = BoxTree::new();
                 let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
                 let child = match extra {
-                    "hidden" => alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                        width: p(100.0), aspect_ratio: Some(1.0), overflow_y: OverflowMode::Hidden
-                    }),
-                    "min-zero" => alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                        width: p(100.0), aspect_ratio: Some(1.0), min_height: p(0.0)
-                    }),
-                    _ => alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                        width: p(100.0), aspect_ratio: Some(1.0)
-                    }),
+                    "hidden" => alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                overflow_y: OverflowMode::Hidden,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(1.0);
+            })),
+                    "min-zero" => alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(1.0);
+                rare.min_height = p(0.0);
+            })),
+                    _ => alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: p(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(1.0);
+            })),
                 };
                 alloc(&mut tree, Some(child), BoxKind::Block, style! { height: p(600.0) });
                 let result = run(&tree, root, &viewport());
@@ -3166,27 +3239,38 @@ mod inner {
         fn aspect_ratio_re_solves_auto_margins_and_transfers_max_height() {
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                height: p(100.0), aspect_ratio: Some(1.0),
-                margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto]
-            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                height: p(100.0),
+                margin: [p(0.0), LengthPctAuto::Auto, p(0.0), LengthPctAuto::Auto],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.aspect_ratio = Some(1.0);
+            }));
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 50.0, 0.0, 100.0, 100.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                width: LengthPctAuto::MaxContent, max_height: p(100.0), aspect_ratio: Some(1.0)
-            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: LengthPctAuto::MaxContent,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.max_height = p(100.0);
+                rare.aspect_ratio = Some(1.0);
+            }));
             alloc(&mut tree, Some(child), BoxKind::Block, style! { width: p(200.0), height: p(200.0) });
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 100.0, 100.0);
 
             let mut tree = BoxTree::new();
             let root = alloc(&mut tree, None, BoxKind::Block, style! { width: p(200.0) });
-            let child = alloc(&mut tree, Some(root), BoxKind::Block, style! {
-                width: LengthPctAuto::MaxContent, min_height: p(100.0), aspect_ratio: Some(1.0)
-            });
+            let child = alloc(&mut tree, Some(root), BoxKind::Block, BoxStyle {
+                width: LengthPctAuto::MaxContent,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_height = p(100.0);
+                rare.aspect_ratio = Some(1.0);
+            }));
             alloc(&mut tree, Some(child), BoxKind::Block, style! { width: p(50.0), height: p(50.0) });
             let result = run(&tree, root, &viewport());
             rect(find(&result.fragments, result.root, child), 0.0, 0.0, 100.0, 100.0);

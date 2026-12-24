@@ -128,15 +128,15 @@ pub(super) struct Grid {
 
 pub(super) fn align_of(s: &BoxStyle, container: &BoxStyle) -> (AlignValue, bool, AlignValue, bool) {
     let (ja, ja_safe) = effective_safe(
-        s.justify_self,
-        container.justify_items,
+        s.justify_self(),
+        container.justify_items(),
         false,
         s.justify_self_safe(),
         container.justify_items_safe(),
     );
     let (aa, aa_safe) = effective_safe(
-        s.align_self,
-        container.align_items,
+        s.align_self(),
+        container.align_items(),
         false,
         s.align_self_safe(),
         container.align_items_safe(),
@@ -154,15 +154,15 @@ fn check(s: &BoxStyle, intrinsic: bool) -> Result<(), Refusal> {
     if s.is_multicol() {
         return Err(Refusal::Multicol);
     }
-    if matches!(s.grid_template_columns, GridTrackList::Subgrid)
-        || matches!(s.grid_template_rows, GridTrackList::Subgrid)
+    if matches!(s.grid_template_columns(), GridTrackList::Subgrid)
+        || matches!(s.grid_template_rows(), GridTrackList::Subgrid)
     {
         return Err(Refusal::Subgrid);
     }
-    if s.aspect_ratio.is_some() {
+    if s.aspect_ratio().is_some() {
         return Err(Refusal::ContainerRatio);
     }
-    if !intrinsic && (keyword(s.min_height) || keyword(s.max_height)) {
+    if !intrinsic && (keyword(s.min_height()) || keyword(s.max_height())) {
         return Err(Refusal::ContainerLimits);
     }
     Ok(())
@@ -189,13 +189,13 @@ fn check_item(s: &BoxStyle, replaced: bool, intrinsic: bool) -> Result<(), Refus
     if s.writing_mode.is_vertical() {
         return Err(Refusal::ItemDirection);
     }
-    if s.aspect_ratio.is_some() {
+    if s.aspect_ratio().is_some() {
         return Err(Refusal::AspectRatio);
     }
-    if keyword(s.width) || keyword(s.min_width) || keyword(s.max_width) {
+    if keyword(s.width) || keyword(s.min_width()) || keyword(s.max_width()) {
         return Err(Refusal::ItemSize);
     }
-    if !intrinsic && (keyword(s.height) || keyword(s.min_height) || keyword(s.max_height)) {
+    if !intrinsic && (keyword(s.height) || keyword(s.min_height()) || keyword(s.max_height())) {
         return Err(Refusal::ItemSize);
     }
     Ok(())
@@ -211,7 +211,7 @@ fn contribution(
     table: bool,
     widest: Option<f32>,
 ) -> Contribution {
-    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(None).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(s.margin, None, mode, dir);
@@ -307,7 +307,7 @@ fn contribution(
 
 fn has_percentage_edges(s: &BoxStyle) -> bool {
     s.margin.iter().any(|v| v.has_percentage())
-        || s.padding.iter().any(|p| !matches!(p, LengthPct::Px(_)))
+        || s.padding().iter().any(|p| !matches!(p, LengthPct::Px(_)))
 }
 
 fn item_inline_width(
@@ -354,7 +354,7 @@ fn item_edges(
     mode: WritingMode,
     dir: Direction,
 ) -> (f32, f32, f32, f32, f32, f32) {
-    let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(s.margin, basis, mode, dir);
@@ -562,7 +562,7 @@ struct IntrinsicBases {
 
 fn intrinsic_bases(s: &BoxStyle) -> IntrinsicBases {
     let (mode, dir) = (s.writing_mode, s.direction);
-    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(None).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let col_pb = pb.inline_start + pb.inline_end;
@@ -823,7 +823,7 @@ impl Grid {
         let mut st = self.place(s, count, q, &bases, false)?;
         if let Some(n) = collapse_auto_fit(
             &mut self.items,
-            &s.grid_template_columns,
+            s.grid_template_columns(),
             Axis::Columns,
             st.co,
             &mut st.col_defs,
@@ -832,7 +832,7 @@ impl Grid {
         }
         if let Some(n) = collapse_auto_fit(
             &mut self.items,
-            &s.grid_template_rows,
+            s.grid_template_rows(),
             Axis::Rows,
             st.ro,
             &mut st.row_defs,
@@ -861,17 +861,17 @@ impl Grid {
         self.first = None;
         self.last = None;
         let (mode, dir) = (s.writing_mode, s.direction);
-        let cg = s.column_gap.resolve(bases.inline.unwrap_or(0.0)).max(0.0);
-        let rg = s.row_gap.resolve(bases.block.unwrap_or(0.0)).max(0.0);
+        let cg = s.column_gap().resolve(bases.inline.unwrap_or(0.0)).max(0.0);
+        let rg = s.row_gap().resolve(bases.block.unwrap_or(0.0)).max(0.0);
         let col_defs = track_defs(
-            &s.grid_template_columns,
+            s.grid_template_columns(),
             bases.inline,
             bases.col_max,
             bases.col_min,
             cg,
         );
         let nc = track_count(
-            &s.grid_template_columns,
+            s.grid_template_columns(),
             None,
             bases.inline,
             bases.col_max,
@@ -880,14 +880,14 @@ impl Grid {
         )
         .max(area_extent(s, Axis::Columns));
         let row_defs = track_defs(
-            &s.grid_template_rows,
+            s.grid_template_rows(),
             bases.block,
             bases.row_max,
             bases.row_min,
             rg,
         );
         let nr = track_count(
-            &s.grid_template_rows,
+            s.grid_template_rows(),
             None,
             bases.block,
             bases.row_max,
@@ -915,8 +915,14 @@ impl Grid {
         for n in 0..count {
             let c = q.style(n);
             check_item(c, q.is_replaced(n), intrinsic)?;
-            let col = resolve_axis(c.grid_column, c.grid_rare(), Axis::Columns, &col_names, nc);
-            let row = resolve_axis(c.grid_row, c.grid_rare(), Axis::Rows, &row_names, nr);
+            let col = resolve_axis(
+                c.grid_column(),
+                c.grid_rare(),
+                Axis::Columns,
+                &col_names,
+                nc,
+            );
+            let row = resolve_axis(c.grid_row(), c.grid_rare(), Axis::Rows, &row_names, nr);
             let row_start = row.start.map_or(0, |v| v.max(0) as usize);
             self.bases
                 .push(row_span_basis(&fixed_rows, row_start, row.span, rg));
@@ -980,7 +986,7 @@ impl Grid {
             st.cg,
             None,
             false,
-            s.justify_content,
+            s.justify_content(),
         );
         let max = size_tracks(
             ctracks,
@@ -992,7 +998,7 @@ impl Grid {
             st.cg,
             None,
             true,
-            s.justify_content,
+            s.justify_content(),
         );
         let sum = |v: &[f32]| v.iter().sum::<f32>() + st.cg * v.len().saturating_sub(1) as f32;
         let (min_content, max_content) = if s.has_inline_size_containment() {
@@ -1073,7 +1079,7 @@ impl Grid {
             st.cg,
             Some(st.width),
             false,
-            s.justify_content,
+            s.justify_content(),
         );
     }
 
@@ -1130,11 +1136,11 @@ impl Grid {
         let auto_b = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
         let content_b = st.height.unwrap_or(auto_b).max(min_b).min(max_b.max(min_b));
         let final_gap_r = if st.height.is_none() {
-            s.row_gap.resolve(content_b).max(0.0)
+            s.row_gap().resolve(content_b).max(0.0)
         } else {
             st.rg
         };
-        let rows_have_pct = match &s.grid_template_rows {
+        let rows_have_pct = match s.grid_template_rows() {
             GridTrackList::Tracks(v) => v.iter().any(track_pct),
             GridTrackList::AutoRepeat {
                 before,
@@ -1157,7 +1163,7 @@ impl Grid {
                 final_gap_r,
                 basis,
                 false,
-                s.align_content,
+                s.align_content(),
             );
         }
         st.rows = rows;
@@ -1186,7 +1192,7 @@ impl Grid {
             st.rg,
             st.height,
             st.height.is_none(),
-            s.align_content,
+            s.align_content(),
         );
         let rows_used = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
         let bound = if rows_used < min_b {
@@ -1196,7 +1202,7 @@ impl Grid {
         } else {
             None
         };
-        let stretch = matches!(s.align_content, AlignValue::Normal | AlignValue::Stretch);
+        let stretch = matches!(s.align_content(), AlignValue::Normal | AlignValue::Stretch);
         let Some(available) = bound.filter(|_| rows_have_flex || (rows_used < min_b && stretch))
         else {
             return rows;
@@ -1212,7 +1218,7 @@ impl Grid {
             st.rg,
             Some(available),
             st.height.is_none(),
-            s.align_content,
+            s.align_content(),
         )
     }
 
@@ -1353,7 +1359,7 @@ impl Grid {
             st.cg,
             0.0,
             st.width,
-            s.justify_content,
+            s.justify_content(),
             s.justify_content_safe(),
             true,
             st.mode,
@@ -1364,7 +1370,7 @@ impl Grid {
             st.final_gap_r,
             0.0,
             st.content_b,
-            s.align_content,
+            s.align_content(),
             s.align_content_safe(),
             false,
             st.mode,

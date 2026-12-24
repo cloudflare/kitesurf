@@ -116,17 +116,17 @@ fn resolve_replaced_size_inner(
         .and_then(|room| style.height.stretch_size(room, hb))
         .or_else(|| resolve_size(style.height, hb, extra_h, sizing));
     let min_w = stretch_w
-        .and_then(|room| style.min_width.stretch_size(room, wb))
-        .or_else(|| resolve_size(style.min_width, wb, extra_w, sizing));
+        .and_then(|room| style.min_width().stretch_size(room, wb))
+        .or_else(|| resolve_size(style.min_width(), wb, extra_w, sizing));
     let max_w = stretch_w
-        .and_then(|room| style.max_width.stretch_size(room, wb))
-        .or_else(|| resolve_size(style.max_width, wb, extra_w, sizing));
+        .and_then(|room| style.max_width().stretch_size(room, wb))
+        .or_else(|| resolve_size(style.max_width(), wb, extra_w, sizing));
     let min_h = stretch_h
-        .and_then(|room| style.min_height.stretch_size(room, hb))
-        .or_else(|| resolve_size(style.min_height, hb, extra_h, sizing));
+        .and_then(|room| style.min_height().stretch_size(room, hb))
+        .or_else(|| resolve_size(style.min_height(), hb, extra_h, sizing));
     let max_h = stretch_h
-        .and_then(|room| style.max_height.stretch_size(room, hb))
-        .or_else(|| resolve_size(style.max_height, hb, extra_h, sizing));
+        .and_then(|room| style.max_height().stretch_size(room, hb))
+        .or_else(|| resolve_size(style.max_height(), hb, extra_h, sizing));
     let clamp = |v: f32, lo: Option<f32>, hi: Option<f32>| {
         v.min(hi.unwrap_or(f32::INFINITY)).max(lo.unwrap_or(0.0))
     };
@@ -417,9 +417,9 @@ pub(crate) fn measure_replaced_of(
     let local_space;
     // A percentage of the size that is being measured counts as `auto`.
     let min_inline = if space.writing_mode.is_vertical() {
-        style.min_height
+        style.min_height()
     } else {
-        style.min_width
+        style.min_width()
     };
     let is_cyclic = has_percent_inline_size(style, space.writing_mode);
     let space = if is_cyclic || is_percent_length(min_inline) {
@@ -539,9 +539,9 @@ pub(crate) fn compressed_control(
 
 pub(crate) fn has_percent_inline_size(style: &BoxStyle, mode: WritingMode) -> bool {
     let (preferred, maximum) = if mode.is_vertical() {
-        (style.height, style.max_height)
+        (style.height, style.max_height())
     } else {
-        (style.width, style.max_width)
+        (style.width, style.max_width())
     };
     is_percent_length(preferred) || is_percent_length(maximum)
 }
@@ -618,7 +618,7 @@ pub fn layout_replaced(
             .border(resolved_border(style))
             .margin(edges(m[0], m[1], m[2], m[3]))
             .baselines(Some(baseline), Some(size.height))
-            .z_index(style.z_index)
+            .z_index(style.z_index())
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
             .float(style.float != crate::style_extract::FloatSide::None),
@@ -770,7 +770,7 @@ pub(crate) fn place_oof_candidates(
         let margin = anchors
             .margins(style.margin)
             .map(|v| resolve_length(v, basis));
-        let [top, right, bottom, left] = anchors.insets(style.inset);
+        let [top, right, bottom, left] = anchors.insets(style.inset());
         let width_lp = anchors.width(style.width);
         let height_lp = anchors.height(style.height);
         let h_insets = [
@@ -820,20 +820,20 @@ pub(crate) fn place_oof_candidates(
             block: !mode.is_vertical(),
             static_end: static_pos.y_end,
         };
-        let min_w = resolve_size(style.min_width, Some(cb_w), extra_w, style.box_sizing)
+        let min_w = resolve_size(style.min_width(), Some(cb_w), extra_w, style.box_sizing)
             .or_else(|| {
-                style.min_width.is_auto_basis_calc().then(|| {
+                style.min_width().is_auto_basis_calc().then(|| {
                     style
-                        .min_width
+                        .min_width()
                         .calc_size_auto(0.0, extra_w, style.box_sizing, Some(cb_w))
                 })
             })
             .unwrap_or(0.0)
             .max(0.0);
-        let max_w = resolve_size(style.max_width, Some(cb_w), extra_w, style.box_sizing)
+        let max_w = resolve_size(style.max_width(), Some(cb_w), extra_w, style.box_sizing)
             .or_else(|| {
-                style.max_width.is_auto_basis_calc().then(|| {
-                    style.max_width.calc_size_auto(
+                style.max_width().is_auto_basis_calc().then(|| {
+                    style.max_width().calc_size_auto(
                         f32::INFINITY,
                         extra_w,
                         style.box_sizing,
@@ -854,8 +854,8 @@ pub(crate) fn place_oof_candidates(
                 })
             })
         };
-        let min_h = limit_h(style.min_height, 0.0).unwrap_or(0.0).max(0.0);
-        let max_h = limit_h(style.max_height, f32::INFINITY)
+        let min_h = limit_h(style.min_height(), 0.0).unwrap_or(0.0).max(0.0);
+        let max_h = limit_h(style.max_height(), f32::INFINITY)
             .unwrap_or(f32::INFINITY)
             .max(min_h);
         let spec_w = resolve_size(width_lp, Some(cb_w), extra_w, style.box_sizing)
@@ -902,9 +902,9 @@ pub(crate) fn place_oof_candidates(
                 && (!(is_table || is_replaced) || own == AlignValue::Stretch)
         };
         let (own_h, own_v) = if cb_mode.is_vertical() {
-            (style.align_self, style.justify_self)
+            (style.align_self(), style.justify_self())
         } else {
-            (style.justify_self, style.align_self)
+            (style.justify_self(), style.align_self())
         };
         let stretched_w = stretch_content(cb_w, h_insets, margin[3], margin[1], extra_w);
         let stretched_h = stretch_content(cb_h, v_insets, margin[0], margin[2], extra_h);
@@ -1049,7 +1049,7 @@ pub(crate) fn place_oof_candidates(
         }
         // The box does not know its insets, so its height within such a limit is settled here.
         let has_stretch_limit =
-            [style.min_height, style.max_height].contains(&LengthPctAuto::Stretch);
+            [style.min_height(), style.max_height()].contains(&LengthPctAuto::Stretch);
         if has_stretch_limit && content_h.is_none() && !mode.is_vertical() && !is_table {
             let space = child_constraint_space(cb, style, content_w, None, false);
             let natural = ctx.content_height(candidate.box_id, style, &space) - extra_h;
@@ -1450,7 +1450,7 @@ pub(crate) fn sticky_constraint(
     let cb_dir = cb_style.map_or(style.direction, |s| s.direction);
     let port_h = scrollport_axis_size(ctx, vertical_box, vertical, false, cb_rect);
     let port_w = scrollport_axis_size(ctx, horizontal_box, horizontal, true, cb_rect);
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let mut top = resolve_length(top, port_h);
     let mut bottom = resolve_length(bottom, port_h);
     let mut right = resolve_length(right, port_w);
@@ -1862,7 +1862,7 @@ pub(crate) fn edges(top: f32, right: f32, bottom: f32, left: f32) -> PhysicalEdg
 }
 
 pub(crate) fn resolved_padding(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
-    let [t, r, b, l] = style.padding.map(|v| v.resolve_or_zero(basis));
+    let [t, r, b, l] = style.padding().map(|v| v.resolve_or_zero(basis));
     edges(t, r, b, l)
 }
 
@@ -1881,11 +1881,11 @@ pub(crate) fn padding_border_extents(style: &BoxStyle, basis: Option<f32>) -> (f
 }
 
 pub(crate) fn effective_ratio(style: &BoxStyle, meta: &BoxMetadata) -> Option<f32> {
-    if meta.is_form_control && style.aspect_ratio.is_none() {
+    if meta.is_form_control && style.aspect_ratio().is_none() {
         return None;
     }
     let natural = meta.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
-    let specified = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0);
+    let specified = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0);
     if style.aspect_ratio_auto() {
         let zero_axis = meta.natural_width.is_some_and(|v| v <= 0.0)
             || meta.natural_height.is_some_and(|v| v <= 0.0);
@@ -2039,7 +2039,7 @@ fn positioned_limits(
 ) -> Box<BoxStyle> {
     let mode = style.writing_mode;
     let mut space = ConstraintSpace::for_viewport(cb_w, cb_h, mode, style.direction, false);
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let (start, end) = if mode.is_vertical() {
         (top, bottom)
     } else {
@@ -2085,7 +2085,7 @@ pub(super) fn shrink_inline_size(
     };
     let size = size.max(intrinsic.min_content).max(0.0);
     let padding = style
-        .padding
+        .padding()
         .map(|v| v.resolve_or_zero(Some(inline_cb)).max(0.0));
     let border = style.border.map(|v| v.max(0.0));
     let extra = if mode.is_vertical() {
@@ -2437,30 +2437,55 @@ mod round2_tests {
             y: 7.0,
             ..OofStaticPosition::default()
         };
-        let padded = style! {
-            width: px(100.0), aspect_ratio: Some(2.0), padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
-        };
+        let padded = BoxStyle {
+            width: px(100.0),
+            border: [5.0; 4],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio = Some(2.0);
+            rare.padding = [LengthPct::Px(10.0); 4];
+        });
         let rect = run_oof(padded, at_cb, false);
         close(rect.x, 5.0);
         close(rect.y, 7.0);
         close(rect.width, 130.0);
         close(rect.height, 80.0);
-        let clamped = style! { width: px(200.0), max_width: px(120.0), aspect_ratio: Some(2.0) };
+        let clamped = BoxStyle {
+            width: px(200.0),
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.max_width = px(120.0);
+            rare.aspect_ratio = Some(2.0);
+        });
         let rect = run_oof(clamped, at_cb, false);
         close(rect.width, 120.0);
         close(rect.height, 60.0);
-        let border_box = style! {
-            width: px(100.0), aspect_ratio: Some(2.0), box_sizing: BoxSizing::BorderBox,
-            padding: [LengthPct::Px(10.0); 4], border: [5.0; 4]
-        };
+        let border_box = BoxStyle {
+            width: px(100.0),
+            box_sizing: BoxSizing::BorderBox,
+            border: [5.0; 4],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio = Some(2.0);
+            rare.padding = [LengthPct::Px(10.0); 4];
+        });
         let rect = run_oof(border_box, at_cb, false);
         close(rect.width, 100.0);
         close(rect.height, 50.0);
-        let auto_border_box = style! {
-            width: px(100.0), aspect_ratio: Some(2.0), box_sizing: BoxSizing::BorderBox,
-            padding: [LengthPct::Px(10.0); 4], border: [5.0; 4],
-            flags: crate::style_extract::FLAG_ASPECT_RATIO_AUTO
-        };
+        let auto_border_box = BoxStyle {
+            width: px(100.0),
+            box_sizing: BoxSizing::BorderBox,
+            border: [5.0; 4],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio_auto = true;
+            rare.aspect_ratio = Some(2.0);
+            rare.padding = [LengthPct::Px(10.0); 4];
+        });
         let rect = run_oof(auto_border_box, at_cb, false);
         close(rect.width, 100.0);
         close(rect.height, 65.0);
@@ -2486,11 +2511,14 @@ mod round2_tests {
 
     #[test]
     fn abspos_aspect_ratio_prefers_ratio_width_over_stretch() {
-        let stretched = style! {
+        let stretched = BoxStyle {
             height: px(60.0),
-            inset: [LengthPctAuto::Auto, px(0.0), LengthPctAuto::Auto, px(0.0)],
-            aspect_ratio: Some(2.0),
-        };
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.inset = [LengthPctAuto::Auto, px(0.0), LengthPctAuto::Auto, px(0.0)];
+            rare.aspect_ratio = Some(2.0);
+        });
         let rect = run_oof(stretched, OofStaticPosition::default(), false);
         close(rect.width, 120.0);
         close(rect.height, 60.0);
@@ -2498,21 +2526,27 @@ mod round2_tests {
 
     #[test]
     fn abspos_aspect_ratio_constraint_transfer_does_not_inflate_explicit_bounds() {
-        let tall = style! {
+        let tall = BoxStyle {
             height: px(50.0),
-            min_width: px(100.0),
-            max_height: px(40.0),
-            aspect_ratio: Some(2.0),
-        };
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.min_width = px(100.0);
+            rare.max_height = px(40.0);
+            rare.aspect_ratio = Some(2.0);
+        });
         let rect = run_oof(tall, OofStaticPosition::default(), false);
         close(rect.width, 100.0);
         close(rect.height, 40.0);
-        let wide = style! {
+        let wide = BoxStyle {
             width: px(100.0),
-            min_height: px(100.0),
-            max_width: px(80.0),
-            aspect_ratio: Some(2.0),
-        };
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.min_height = px(100.0);
+            rare.max_width = px(80.0);
+            rare.aspect_ratio = Some(2.0);
+        });
         let rect = run_oof(wide, OofStaticPosition::default(), false);
         close(rect.width, 80.0);
         close(rect.height, 100.0);
@@ -2528,14 +2562,26 @@ mod round2_tests {
             has_natural_size: true,
             ..BoxMetadata::default()
         };
-        let auto = style! {
-            width: px(100.0), border: [20.0; 4], aspect_ratio: Some(2.0),
-            flags: crate::style_extract::FLAG_ASPECT_RATIO_AUTO
-        };
+        let auto = BoxStyle {
+            width: px(100.0),
+            border: [20.0; 4],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio_auto = true;
+            rare.aspect_ratio = Some(2.0);
+        });
         let size = resolve_replaced_size(&auto, &natural, &space);
         close(size.width, 140.0);
         close(size.height, 290.0);
-        let explicit = style! { width: px(100.0), border: [20.0; 4], aspect_ratio: Some(2.0) };
+        let explicit = BoxStyle {
+            width: px(100.0),
+            border: [20.0; 4],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio = Some(2.0);
+        });
         let size = resolve_replaced_size(&explicit, &natural, &space);
         close(size.width, 140.0);
         close(size.height, 90.0);
@@ -2543,7 +2589,13 @@ mod round2_tests {
 
     #[test]
     fn abspos_aspect_ratio_both_auto_resolves_inline_axis_first() {
-        let stretched = style! { inset: [px(0.0); 4], aspect_ratio: Some(1.0) };
+        let stretched = BoxStyle {
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.inset = [px(0.0); 4];
+            rare.aspect_ratio = Some(1.0);
+        });
         let cb = PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -2555,7 +2607,14 @@ mod round2_tests {
         close(rect.y, 0.0);
         close(rect.width, 100.0);
         close(rect.height, 100.0);
-        let capped = style! { inset: [px(0.0); 4], max_height: px(100.0), aspect_ratio: Some(1.0) };
+        let capped = BoxStyle {
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.inset = [px(0.0); 4];
+            rare.max_height = px(100.0);
+            rare.aspect_ratio = Some(1.0);
+        });
         let cb = PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -2569,10 +2628,15 @@ mod round2_tests {
 
     #[test]
     fn abspos_ratio_derived_size_solves_auto_margins_and_rtl_overflow() {
-        let centered = style! {
-            inset: [px(0.0); 4], height: px(60.0), aspect_ratio: Some(2.0),
-            margin: [px(0.0), LengthPctAuto::Auto, px(0.0), LengthPctAuto::Auto]
-        };
+        let centered = BoxStyle {
+            height: px(60.0),
+            margin: [px(0.0), LengthPctAuto::Auto, px(0.0), LengthPctAuto::Auto],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.inset = [px(0.0); 4];
+            rare.aspect_ratio = Some(2.0);
+        });
         let cb = PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -2583,10 +2647,15 @@ mod round2_tests {
         close(rect.x, 40.0);
         close(rect.width, 120.0);
         close(rect.height, 60.0);
-        let over = style! {
-            inset: [px(0.0); 4], height: px(60.0), aspect_ratio: Some(2.0),
-            margin: [px(0.0), px(10.0), px(0.0), px(10.0)]
-        };
+        let over = BoxStyle {
+            height: px(60.0),
+            margin: [px(0.0), px(10.0), px(0.0), px(10.0)],
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.inset = [px(0.0); 4];
+            rare.aspect_ratio = Some(2.0);
+        });
         let cb = PhysicalRect {
             x: 0.0,
             y: 0.0,
@@ -2602,19 +2671,35 @@ mod round2_tests {
 
     #[test]
     fn abspos_ratio_auto_height_keeps_automatic_minimum() {
-        let auto_min = style! { width: px(160.0), aspect_ratio: Some(16.0 / 9.0) };
+        let auto_min = BoxStyle {
+            width: px(160.0),
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio = Some(16.0 / 9.0);
+        });
         let rect = run_oof_with_block_child(auto_min, 120.0);
         close(rect.width, 160.0);
         close(rect.height, 120.0);
-        let zero_min =
-            style! { width: px(160.0), aspect_ratio: Some(16.0 / 9.0), min_height: px(0.0) };
+        let zero_min = BoxStyle {
+            width: px(160.0),
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio = Some(16.0 / 9.0);
+            rare.min_height = px(0.0);
+        });
         let rect = run_oof_with_block_child(zero_min, 120.0);
         close(rect.width, 160.0);
         close(rect.height, 90.0);
-        let hidden = style! {
-            width: px(160.0), aspect_ratio: Some(16.0 / 9.0),
-            overflow_y: crate::style_extract::OverflowMode::Hidden
-        };
+        let hidden = BoxStyle {
+            width: px(160.0),
+            overflow_y: crate::style_extract::OverflowMode::Hidden,
+            ..BoxStyle::default()
+        }
+        .with_rare_field(|rare| {
+            rare.aspect_ratio = Some(16.0 / 9.0);
+        });
         let rect = run_oof_with_block_child(hidden, 120.0);
         close(rect.width, 160.0);
         close(rect.height, 90.0);
@@ -2703,7 +2788,18 @@ mod round2_tests {
         let sticky_box = alloc(
             &mut boxes,
             BoxKind::Block,
-            style! { position: PositionKind::Sticky, inset: [px(10.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto] },
+            BoxStyle {
+                position: PositionKind::Sticky,
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.inset = [
+                    px(10.0),
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Auto,
+                ];
+            }),
             BoxMetadata::default(),
         );
         let mut text = TextContext::new();
@@ -2795,12 +2891,15 @@ mod round2_tests {
         let indicator = alloc(
             &mut boxes,
             BoxKind::Block,
-            style! {
+            BoxStyle {
                 position: PositionKind::Absolute,
-                inset: [px(250.0), LengthPctAuto::Auto, LengthPctAuto::Auto, px(0.0)],
                 width: px(50.0),
                 height: px(50.0),
-            },
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.inset = [px(250.0), LengthPctAuto::Auto, LengthPctAuto::Auto, px(0.0)];
+            }),
             BoxMetadata::default(),
         );
         let sticky = alloc(
@@ -2840,29 +2939,35 @@ mod round2_tests {
         let scroller = alloc(
             &mut boxes,
             BoxKind::Block,
-            style! {
+            BoxStyle {
                 width: px(250.0),
                 height: px(150.0),
-                padding: [LengthPct::Px(10.0); 4],
                 overflow_x: OverflowMode::Auto,
                 overflow_y: OverflowMode::Hidden,
-            },
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.padding = [LengthPct::Px(10.0); 4];
+            }),
             BoxMetadata::default(),
         );
         let sticky = alloc(
             &mut boxes,
             BoxKind::Block,
-            style! {
+            BoxStyle {
                 position: PositionKind::Sticky,
-                inset: [
+                width: px(100.0),
+                height: px(100.0),
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.inset = [
                     LengthPctAuto::Auto,
                     LengthPctAuto::Auto,
                     LengthPctAuto::Auto,
                     LengthPctAuto::Percent(0.4),
-                ],
-                width: px(100.0),
-                height: px(100.0),
-            },
+                ];
+            }),
             BoxMetadata::default(),
         );
         boxes.append_child(scroller, sticky);

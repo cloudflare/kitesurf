@@ -465,7 +465,7 @@ impl<'t> LineFinder<'t> {
                 inline,
                 block_origin,
                 exclusion_inline_origin,
-                indent: style.text_indent.resolve_or_zero(Some(inline)),
+                indent: style.text_indent().resolve_or_zero(Some(inline)),
                 strut_height: strut_line_height(style, &ctx.text.fonts),
                 first_line_style: None,
                 wrap: style.white_space.allows_wrap(),
@@ -483,7 +483,7 @@ impl<'t> LineFinder<'t> {
             space,
             &mut s.plans,
         );
-        let clamped = clamp(&mut s.plans, style.line_clamp);
+        let clamped = clamp(&mut s.plans, style.line_clamp());
         if !s.dom_oof_nodes.is_empty() {
             let (inline_start, block_start, border_inline) = edges;
             let container = PhysicalSize {

@@ -76,8 +76,8 @@ pub(super) fn has_inline_baseline(
         }
         matches!(
             effective(
-                s.justify_self,
-                style.justify_items,
+                s.justify_self(),
+                style.justify_items(),
                 alignment_replaced(ctx, item.id)
             ),
             AlignValue::Baseline | AlignValue::LastBaseline
@@ -109,8 +109,8 @@ pub(super) fn grow_columns_for_baselines(
                 continue;
             }
             let align = effective(
-                s.justify_self,
-                style.justify_items,
+                s.justify_self(),
+                style.justify_items(),
                 alignment_replaced(ctx, item.id),
             );
             if !matches!(align, AlignValue::Baseline | AlignValue::LastBaseline) {

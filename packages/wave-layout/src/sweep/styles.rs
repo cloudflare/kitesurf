@@ -249,7 +249,7 @@ impl<'a> Styles<'a> {
             );
             if flows && el.ns.is_html() && &*el.local_name == "button" {
                 let style = Arc::make_mut(&mut style);
-                style.align_content = AlignValue::Center;
+                style.rare_mut().align_content = AlignValue::Center;
                 if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
                     Arc::make_mut(rare).align_content_unsafe = false;
                 }
@@ -505,10 +505,10 @@ fn size_key(style: &BoxStyle) -> Option<&'static str> {
     let sizes = [
         (style.width, "size=width"),
         (style.height, "size=height"),
-        (style.min_width, "size=min-width"),
-        (style.min_height, "size=min-height"),
-        (style.max_width, "size=max-width"),
-        (style.max_height, "size=max-height"),
+        (style.min_width(), "size=min-width"),
+        (style.min_height(), "size=min-height"),
+        (style.max_width(), "size=max-width"),
+        (style.max_height(), "size=max-height"),
     ];
     sizes.into_iter().find_map(|(value, key)| {
         matches!(
@@ -534,7 +534,7 @@ fn style_key(style: &BoxStyle) -> Option<&'static str> {
     if style.skips_contents() {
         return Some("skips");
     }
-    if style.aspect_ratio.is_some() {
+    if style.aspect_ratio().is_some() {
         return Some("aspect");
     }
     if style.spans_columns() {
@@ -557,11 +557,11 @@ fn block_condition(style: &BoxStyle) -> Option<&'static str> {
     if let Some(key) = size_key(style).or_else(|| late_key(style)) {
         return Some(key);
     }
-    if !matches!(style.justify_self, AlignValue::Auto | AlignValue::Normal) {
+    if !matches!(style.justify_self(), AlignValue::Auto | AlignValue::Normal) {
         return Some("justify-self");
     }
     if !matches!(
-        style.align_content,
+        style.align_content(),
         AlignValue::Normal | AlignValue::LastBaseline
     ) {
         return Some("align-content");
@@ -573,10 +573,10 @@ fn block_condition(style: &BoxStyle) -> Option<&'static str> {
 /// content, and lines trimmed to their text.
 pub(super) fn late_key(style: &BoxStyle) -> Option<&'static str> {
     let limits = [
-        style.min_width,
-        style.max_width,
-        style.min_height,
-        style.max_height,
+        style.min_width(),
+        style.max_width(),
+        style.min_height(),
+        style.max_height(),
     ];
     if limits
         .into_iter()
@@ -584,7 +584,7 @@ pub(super) fn late_key(style: &BoxStyle) -> Option<&'static str> {
     {
         return Some("keyword-limit");
     }
-    (style.text_box.trim_start() || style.text_box.trim_end()).then_some("text-box-trim")
+    (style.text_box().trim_start() || style.text_box().trim_end()).then_some("text-box-trim")
 }
 
 /// Whether width and height follow from the containing block and the content in the usual way.
@@ -621,7 +621,7 @@ pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
     if style.skips_contents() {
         return Some("skips");
     }
-    if style.aspect_ratio.is_some() {
+    if style.aspect_ratio().is_some() {
         return Some("aspect");
     }
     None
@@ -656,8 +656,8 @@ fn flags_of(style: &BoxStyle) -> u8 {
     let mut flags = 0;
     if style.has_contain_cb()
         || style.is_size_container()
-        || style.align_content != AlignValue::Normal
-            && style.align_content != AlignValue::LastBaseline
+        || style.align_content() != AlignValue::Normal
+            && style.align_content() != AlignValue::LastBaseline
         || matches!(
             style.display,
             DisplayMode::FlowRoot
@@ -677,12 +677,12 @@ fn flags_of(style: &BoxStyle) -> u8 {
         flags |= STYLE_CLEARS;
     }
     if style.display == DisplayMode::ListItem
-        && !style.list_style_inside
-        && style.list_style_type != ListStyleType::None
+        && !style.list_style_inside()
+        && style.list_style_type() != ListStyleType::None
     {
         flags |= STYLE_MARKER;
     }
-    if !matches!(style.justify_items, AlignValue::Normal | AlignValue::Auto) {
+    if !matches!(style.justify_items(), AlignValue::Normal | AlignValue::Auto) {
         flags |= STYLE_PLACES_ITEMS;
     }
     flags
@@ -694,7 +694,7 @@ pub(super) fn share_strut(a: &BoxStyle, b: &BoxStyle) -> bool {
         && a.line_height == b.line_height
         && a.font_weight == b.font_weight
         && a.font_style == b.font_style
-        && a.font_stretch == b.font_stretch
+        && a.font_stretch() == b.font_stretch()
         && a.generic_family == b.generic_family
         && a.font_families == b.font_families
 }

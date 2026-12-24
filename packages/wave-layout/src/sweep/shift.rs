@@ -420,7 +420,7 @@ impl Replay<'_, '_> {
                 let el = self.doc.element(node).ok_or("positioned")?;
                 let style_id = self.styles.of(el).ok_or("style")?;
                 if matches!(
-                    self.styles.get(style_id).style.inset[0],
+                    self.styles.get(style_id).style.inset()[0],
                     LengthPctAuto::Auto
                 ) {
                     return Err("positioned");

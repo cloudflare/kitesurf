@@ -272,15 +272,15 @@ pub(super) fn positioned_checks(
         let el = doc.element(record.node).ok_or("positioned")?;
         let style_id = styles.of(el).ok_or("style")?;
         let style = &styles.get(style_id).style;
-        if !matches!(style.inset[2], LengthPctAuto::Auto)
-            || !matches!(style.inset[0], LengthPctAuto::Auto | LengthPctAuto::Px(_))
+        if !matches!(style.inset()[2], LengthPctAuto::Auto)
+            || !matches!(style.inset()[0], LengthPctAuto::Auto | LengthPctAuto::Px(_))
             || pct(style.height)
-            || pct(style.min_height)
-            || pct(style.max_height)
+            || pct(style.min_height())
+            || pct(style.max_height())
         {
             return Err("positioned");
         }
-        if matches!(style.inset[0], LengthPctAuto::Auto) {
+        if matches!(style.inset()[0], LengthPctAuto::Auto) {
             auto_top.push((index, record.origin));
         }
     }
@@ -712,7 +712,7 @@ pub(super) fn check_style(
     if entry.style.writing_mode.is_vertical() {
         return Err("vertical");
     }
-    if entry.style.line_clamp.is_some() {
+    if entry.style.line_clamp().is_some() {
         return Err("lineClamp");
     }
     if entry.style.float != FloatSide::None {
@@ -813,21 +813,21 @@ pub(super) fn content_width(
                 container.display,
                 DisplayMode::Flex | DisplayMode::InlineFlex
             ) && matches!(
-                container.flex_direction,
+                container.flex_direction(),
                 FlexDirection::Column | FlexDirection::ColumnReverse
             ) && matches!(
-                container.align_items,
+                container.align_items(),
                 AlignValue::Normal | AlignValue::Stretch
             ) && item.width.is_auto()
                 && (!container.width.is_auto()
                     || !matches!(container.display, DisplayMode::InlineFlex));
-            let grow = item.flex_grow > 0.0
+            let grow = item.flex_grow() > 0.0
                 && matches!(
-                    item.flex_basis,
+                    item.flex_basis(),
                     LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
                 )
                 && matches!(
-                    item.min_width,
+                    item.min_width(),
                     LengthPctAuto::Px(_) | LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }
                 );
             if !(definite || stretch || grow) {

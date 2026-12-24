@@ -33,18 +33,21 @@ impl Container<'_> {
     ) -> Result<(f32, f32), Reason> {
         let style = self.style;
         let is_row = matches!(
-            style.flex_direction,
+            style.flex_direction(),
             FlexDirection::Row | FlexDirection::RowReverse
         );
         let vertical = style.writing_mode.is_vertical();
         let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
         let gap_style = if is_row {
-            style.column_gap
+            style.column_gap()
         } else {
-            style.row_gap
+            style.row_gap()
         };
         if !matches!(gap_style, LengthPct::Px(_))
-            || style.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
+            || style
+                .padding()
+                .iter()
+                .any(|v| !matches!(v, LengthPct::Px(_)))
         {
             *reads = true;
         }
@@ -52,7 +55,7 @@ impl Container<'_> {
         let block_style = if vertical { style.width } else { style.height };
         let block_basis = block_style.resolve(space.pct_block).or(space.used_block);
         let (cpad, cborder) = (
-            style.padding.map(|v| v.resolve(basis).max(0.0)),
+            style.padding().map(|v| v.resolve(basis).max(0.0)),
             style.border.map(|v| v.max(0.0)),
         );
         let block_sides = if vertical { [1, 3] } else { [0, 2] };
@@ -76,7 +79,7 @@ impl Container<'_> {
                     continue;
                 }
                 let (pad, border) = (
-                    s.padding.map(|v| v.resolve(basis).max(0.0)),
+                    s.padding().map(|v| v.resolve(basis).max(0.0)),
                     s.border.map(|v| v.max(0.0)),
                 );
                 let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
@@ -101,13 +104,13 @@ impl Container<'_> {
                 };
                 set_item_block_basis(&mut child_space, node_kind, s, own_block, stretched);
                 let (child_inline, child_min, child_max) = if vertical {
-                    (s.height, s.min_height, s.max_height)
+                    (s.height, s.min_height(), s.max_height())
                 } else {
-                    (s.width, s.min_width, s.max_width)
+                    (s.width, s.min_width(), s.max_width())
                 };
-                if s.padding.iter().any(|v| !matches!(v, LengthPct::Px(_)))
+                if s.padding().iter().any(|v| !matches!(v, LengthPct::Px(_)))
                     || s.margin.iter().any(|v| v.has_percentage())
-                    || s.flex_basis.has_percentage()
+                    || s.flex_basis().has_percentage()
                     || child_inline.has_percentage()
                     || child_min.has_percentage()
                     || child_max.has_percentage()
@@ -121,20 +124,20 @@ impl Container<'_> {
                 } else {
                     non_pct_box(child_inline, Some(basis), inline_pb, s.box_sizing)
                 };
-                let flex_basis = if is_row && s.flex_shrink == 0.0 {
-                    non_pct_box(s.flex_basis, Some(basis), inline_pb, s.box_sizing)
+                let flex_basis = if is_row && s.flex_shrink() == 0.0 {
+                    non_pct_box(s.flex_basis(), Some(basis), inline_pb, s.box_sizing)
                 } else {
                     None
                 };
                 let preferred = flex_basis.or(explicit);
                 let is_table = matches!(node_kind, BoxKind::Table | BoxKind::AnonymousTableWrapper);
                 let wrap_line =
-                    if !is_row && style.flex_wrap != FlexWrap::NoWrap && block_basis.is_some() {
+                    if !is_row && style.flex_wrap() != FlexWrap::NoWrap && block_basis.is_some() {
                         let block_pb = pad[0] + pad[2] + border[0] + border[2];
                         let block_m = margin[0] + margin[2];
                         let main_prop = non_pct_box(s.height, block_basis, block_pb, s.box_sizing);
                         let main_basis =
-                            non_pct_box(s.flex_basis, block_basis, block_pb, s.box_sizing)
+                            non_pct_box(s.flex_basis(), block_basis, block_pb, s.box_sizing)
                                 .or(main_prop)
                                 .unwrap_or(0.0);
                         let main_outer = (main_basis + block_pb + block_m).max(0.0);
@@ -175,7 +178,7 @@ impl Container<'_> {
                 .min(hi_max);
             let (outer_lo, outer_hi) = (lo + inline_pb + inline_m, hi + inline_pb + inline_m);
             if is_row {
-                min = if style.flex_wrap == FlexWrap::NoWrap {
+                min = if style.flex_wrap() == FlexWrap::NoWrap {
                     min + outer_lo
                 } else {
                     min.max(outer_lo)
@@ -207,7 +210,7 @@ impl Container<'_> {
             max += line_max;
         }
         if is_row && count > 1 {
-            if style.flex_wrap == FlexWrap::NoWrap {
+            if style.flex_wrap() == FlexWrap::NoWrap {
                 min += gap * (count - 1) as f32;
             }
             max += gap * (count - 1) as f32;
@@ -219,9 +222,9 @@ impl Container<'_> {
         }
         let inline_pb = cpad[1] + cpad[3] + cborder[1] + cborder[3];
         let (inline_style, min_inline, max_inline) = if style.writing_mode.is_vertical() {
-            (style.height, style.min_height, style.max_height)
+            (style.height, style.min_height(), style.max_height())
         } else {
-            (style.width, style.min_width, style.max_width)
+            (style.width, style.min_width(), style.max_width())
         };
         let explicit = if space.ignore_preferred_inline || inline_style.has_percentage() {
             None

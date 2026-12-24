@@ -734,7 +734,7 @@ fn is_rehomed_paint_child(
     if !matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
         return false;
     }
-    if style.z_index.unwrap_or(0) != 0 {
+    if style.z_index().unwrap_or(0) != 0 {
         return false;
     }
     let Some(cb) = containing_block_node(tree, boxes, child_node) else {

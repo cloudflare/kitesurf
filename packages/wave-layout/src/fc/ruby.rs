@@ -139,7 +139,7 @@ fn annotation_edges(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> 
     let sides = Sides::new(style);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
     let margin = style.margin.map(|value| value.resolve(Some(basis)).unwrap_or(0.0));
-    let mut inner = style.padding.map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
+    let mut inner = style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
     for (side, border) in inner.iter_mut().zip(style.border) {
         *side += border.max(0.0);
     }
@@ -175,7 +175,7 @@ pub(super) fn overhang(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &Constrain
     }
     let half = ctx.boxes.style(text).map_or(0.0, |style| (style.font_size * 0.5).floor());
     let (align, over_text) = ctx.boxes.style(column).map_or((RubyAlign::SpaceAround, true), |style| {
-        (style.ruby_align, style.ruby_overhang == RubyOverhang::Auto)
+        (style.ruby_align(), style.ruby_overhang() == RubyOverhang::Auto)
     });
     let limit = |side: Neighbour| if over_text { half.min(side.run * 0.5) } else { side.blank };
     let (start, end) = match align {
@@ -557,7 +557,7 @@ pub fn layout_ruby(
     let (Some(style), Some((base, text))) = (ctx.boxes.style(box_id), column_parts(ctx.boxes, box_id)) else {
         return ctx.alloc_empty_fragment(box_id);
     };
-    let (align, under, sides) = (style.ruby_align, space.ruby_under.unwrap_or(style.ruby_under), Sides::new(style));
+    let (align, under, sides) = (style.ruby_align(), space.ruby_under.unwrap_or(style.ruby_under()), Sides::new(style));
     let own = sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style));
     let (base_natural, text_natural) = natural_widths(ctx, base, text, space);
     let width = base_natural.max(text_natural) + space.ruby_extra;

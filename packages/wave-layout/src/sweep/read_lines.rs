@@ -36,7 +36,7 @@ fn usable(view: &RecordView<'_>, piece: RecordPiece) -> bool {
         .is_some_and(|block| block.flags & (RECORD_DEAD | RECORD_ISLAND) == 0)
         && view
             .style(piece.0)
-            .is_none_or(|style| style.border_collapse != BorderCollapse::Collapse)
+            .is_none_or(|style| style.border_collapse() != BorderCollapse::Collapse)
 }
 
 fn effect(view: &RecordView<'_>, paragraph: u32, piece: RecordPiece) -> bool {

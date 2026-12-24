@@ -277,7 +277,7 @@ impl Stretch {
         if let Some(style) = style.filter(|_| inside > 0.0) {
             let natural = line_size(ctx.fragments, column.note, vertical);
             let limit = font_size(ctx, column.note);
-            align_fragment(ctx, column.note, (natural + inside, natural), PartAlign::Ruby(style.ruby_align), limit, Sides::new(style));
+            align_fragment(ctx, column.note, (natural + inside, natural), PartAlign::Ruby(style.ruby_align()), limit, Sides::new(style));
             set_line_size(ctx.fragments, column.note, natural + inside, vertical);
         }
         start

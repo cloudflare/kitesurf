@@ -1220,7 +1220,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let style = &self.styles.get(frame.style).style;
         if matches!(
-            style.align_content,
+            style.align_content(),
             AlignValue::Normal | AlignValue::LastBaseline
         ) {
             return;

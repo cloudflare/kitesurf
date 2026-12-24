@@ -150,14 +150,27 @@ fn replaced_size_explicit_dimensions_and_ratio() {
 fn replaced_size_constraints_preserve_ratio() {
     let space = viewport_space();
     let image_meta = meta(Some(200.0), Some(100.0), None);
-    let max_width = style! { max_width: px(100.0) };
-    let max_height = style! { max_height: px(50.0) };
-    let border_box = style! {
+    let max_width = BoxStyle {
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.max_width = px(100.0);
+    });
+    let max_height = BoxStyle {
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.max_height = px(50.0);
+    });
+    let border_box = BoxStyle {
         width: px(100.0),
         box_sizing: BoxSizing::BorderBox,
-        padding: [LengthPct::Px(10.0); 4],
         border: [2.0; 4],
-    };
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.padding = [LengthPct::Px(10.0); 4];
+    });
     let size = resolve_replaced_size(&max_width, &image_meta, &space);
     assert_size(size, 100.0, 50.0);
     let size = resolve_replaced_size(&max_height, &image_meta, &space);
@@ -193,10 +206,13 @@ fn replaced_measure_and_layout_use_resolved_size() {
 
 #[test]
 fn oof_left_right_stretch() {
-    let style = style! {
+    let style = BoxStyle {
         height: px(40.0),
-        inset: [AUTO, px(20.0), AUTO, px(10.0)],
-    };
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.inset = [AUTO, px(20.0), AUTO, px(10.0)];
+    });
     let at = OofStaticPosition {
         y: 7.0,
         ..OofStaticPosition::default()
@@ -208,22 +224,28 @@ fn oof_left_right_stretch() {
 
 #[test]
 fn oof_auto_margins_center_and_clamp_on_overflow() {
-    let centered = style! {
+    let centered = BoxStyle {
         width: px(50.0),
         height: px(40.0),
-        inset: [px(20.0), px(10.0), px(20.0), px(10.0)],
         margin: [AUTO; 4],
-    };
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.inset = [px(20.0), px(10.0), px(20.0), px(10.0)];
+    });
     let (rect, _fragment, margin, _) = run_oof(centered, OofStaticPosition::default(), false);
     assert_rect(rect, 80.0, 37.0, 50.0, 40.0);
     assert_close(margin.left, 65.0);
     assert_close(margin.top, 10.0);
-    let overflow = style! {
+    let overflow = BoxStyle {
         width: px(300.0),
         height: px(20.0),
-        inset: [px(0.0), px(10.0), px(0.0), px(10.0)],
         margin: [AUTO; 4],
-    };
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.inset = [px(0.0), px(10.0), px(0.0), px(10.0)];
+    });
     let (rect, _fragment, margin, _) = run_oof(overflow, OofStaticPosition::default(), false);
     assert_close(rect.x, 15.0);
     assert_close(margin.left, 0.0);
@@ -240,11 +262,14 @@ fn oof_static_position_fixed_viewport_and_inline_cb() {
     };
     let (r, _, _, _) = run_oof(box_style.clone(), static_pos, false);
     assert_rect(r, 12.0, 24.0, 80.0, 30.0);
-    let fixed = style! {
+    let fixed = BoxStyle {
         width: px(100.0),
         height: px(50.0),
-        inset: [px(20.0), AUTO, AUTO, px(10.0)],
-    };
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.inset = [px(20.0), AUTO, AUTO, px(10.0)];
+    });
     let (r, _, _, _) = run_oof(fixed, OofStaticPosition::default(), true);
     assert_rect(r, 10.0, 20.0, 100.0, 50.0);
     let inline_rect = rect(30.0, 40.0, 120.0, 60.0);
@@ -285,7 +310,12 @@ fn sticky_constraint_records_resolved_insets() {
     let cb_rect = rect(2.0, 3.0, 200.0, 100.0);
     let right = LengthPctAuto::Percent(0.25);
     let left = LengthPctAuto::Calc { px: 5.0, pct: 0.1 };
-    let box_style = style! { inset: [px(10.0), right, AUTO, left] };
+    let box_style = BoxStyle {
+        ..BoxStyle::default()
+    }
+    .with_rare_field(|rare| {
+        rare.inset = [px(10.0), right, AUTO, left];
+    });
     record_sticky_constraint(&mut ctx, frag, &box_style, cb_rect, Some(scroll));
     assert_eq!(
         ctx.fragments.get(frag).expect("fragment").payload(),

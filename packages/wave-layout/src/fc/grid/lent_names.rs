@@ -74,8 +74,8 @@ pub(super) fn lend_names(
         Some(SUBGRID_NAMES.with(|map| map.borrow_mut().insert(key, sliced)))
     };
     let before = [
-        lend(&style.grid_template_columns, Axis::Columns),
-        lend(&style.grid_template_rows, Axis::Rows),
+        lend(style.grid_template_columns(), Axis::Columns),
+        lend(style.grid_template_rows(), Axis::Rows),
     ];
     LentNames { id, before }
 }
@@ -140,8 +140,8 @@ pub(super) fn placed_tracks<'a>(
             gutter,
         })
     };
-    let cols = slice(&style.grid_template_columns, Axis::Columns);
-    let rows = slice(&style.grid_template_rows, Axis::Rows);
+    let cols = slice(style.grid_template_columns(), Axis::Columns);
+    let rows = slice(style.grid_template_rows(), Axis::Rows);
     if cols.is_none() && rows.is_none() {
         return Cow::Borrowed(space);
     }

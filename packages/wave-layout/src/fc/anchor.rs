@@ -631,10 +631,10 @@ fn area_placement(
     let rect = anchor.rect;
     let (x0, x1) = track_range(area.inline_track, rect.x, rect.x + rect.width, cb.width);
     let (y0, y1) = track_range(area.block_track, rect.y, rect.y + rect.height, cb.height);
-    let left = inset_px(style.inset[3], cb.width);
-    let right = inset_px(style.inset[1], cb.width);
-    let top = inset_px(style.inset[0], cb.height);
-    let bottom = inset_px(style.inset[2], cb.height);
+    let left = inset_px(style.inset()[3], cb.width);
+    let right = inset_px(style.inset()[1], cb.width);
+    let top = inset_px(style.inset()[0], cb.height);
+    let bottom = inset_px(style.inset()[2], cb.height);
     let container = [
         (
             x0 + left.unwrap_or(0.0),
@@ -647,14 +647,14 @@ fn area_placement(
     ];
     let align = [
         area_align(
-            style.justify_self,
+            style.justify_self(),
             rare.justify_anchor_center,
             area.inline_track,
             left.is_some(),
             right.is_some(),
         ),
         area_align(
-            style.align_self,
+            style.align_self(),
             rare.align_anchor_center,
             area.block_track,
             top.is_some(),

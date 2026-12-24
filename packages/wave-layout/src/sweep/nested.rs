@@ -255,7 +255,7 @@ impl Sweep<'_, '_> {
         let mut used = resolve(own, old.rect.width, None);
         used.width = (old.rect.width - used.edges_x).max(0.0);
         let positioned = self.styles.get(style).role == crate::sweep::styles::Role::OutOfFlow;
-        let stretched = positioned && !own.inset[0].is_auto() && !own.inset[2].is_auto();
+        let stretched = positioned && !own.inset()[0].is_auto() && !own.inset()[2].is_auto();
         used.height = (!own.height.is_auto() || stretched)
             .then_some((old.rect.height - used.edges_y).max(0.0));
         let next = self.records.blocks.len();
@@ -843,9 +843,9 @@ fn keeps_natural_rows(style: &BoxStyle) -> bool {
             TrackSize::Px(_) | TrackSize::Auto | TrackSize::MinContent | TrackSize::MaxContent
         )
     };
-    matches!(style.row_gap, LengthPct::Px(_))
-        && plain(&style.grid_auto_rows)
-        && matches!(&style.grid_template_rows, GridTrackList::Tracks(rows) if rows.iter().all(plain))
+    matches!(style.row_gap(), LengthPct::Px(_))
+        && plain(style.grid_auto_rows())
+        && matches!(style.grid_template_rows(), GridTrackList::Tracks(rows) if rows.iter().all(plain))
 }
 
 /// One line of a table cell that the quick path measured, kept for the trial layout.
@@ -1235,7 +1235,7 @@ impl<'a> Sweep<'a, '_> {
             let basis = space.pct_inline.unwrap_or(0.0);
             let p = child
                 .style
-                .padding
+                .padding()
                 .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
             used.edge_left = b[3] + p[3];
             used.edge_top = b[0] + p[0];

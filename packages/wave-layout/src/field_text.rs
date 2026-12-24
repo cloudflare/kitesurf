@@ -140,7 +140,7 @@ fn text_styles(boxes: &mut BoxTree, style: &BoxStyle, is_multiline: bool) -> [St
     let mut style = style.clone();
     style.display = DisplayMode::InlineBlock;
     style.writing_mode = WritingMode::HorizontalTb;
-    style.line_clamp = None;
+    style.set_rare(|rare| rare.line_clamp = None);
     if !is_multiline {
         style.overflow_wrap = OverflowWrap::Normal;
     }
@@ -150,7 +150,7 @@ fn text_styles(boxes: &mut BoxTree, style: &BoxStyle, is_multiline: bool) -> [St
         _ => WhiteSpaceMode::PreWrap,
     };
     let mut rest = style.clone();
-    rest.text_indent = LengthPct::Px(0.0);
+    rest.set_rare(|rare| rare.text_indent = LengthPct::Px(0.0));
     [style, rest].map(|style| {
         let style = boxes.push_style(style);
         inline_text_style_id(boxes, style)

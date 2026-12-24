@@ -297,7 +297,7 @@ fn cell_steps(
         return grid;
     }
     let style = boxes.style_by_id(node.style_id);
-    if style.border_collapse != BorderCollapse::Collapse {
+    if style.border_collapse() != BorderCollapse::Collapse {
         return grid;
     }
     let step_x = if grid_x > 1.0 && fragment.border_rect.width < grid_x {

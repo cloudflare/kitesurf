@@ -708,9 +708,9 @@ impl<'a> LayoutCtx<'a> {
             style.resolve_deferred_transform(width, height);
         }
         self.fragments
-            .set_visibility_hidden(frag_id, style.visibility_hidden);
+            .set_visibility_hidden(frag_id, style.visibility_hidden());
         self.fragments
-            .set_pointer_events_none(frag_id, style.pointer_events_none);
+            .set_pointer_events_none(frag_id, style.pointer_events_none());
         self.fragments
             .set_skips_contents(frag_id, style.skips_contents());
         // Transforms have no effect on an inline box, and the parts of a ruby are inline boxes.
@@ -949,7 +949,7 @@ impl<'a> LayoutCtx<'a> {
             && a.line_height == b.line_height
             && a.font_weight == b.font_weight
             && a.font_style == b.font_style
-            && a.font_stretch == b.font_stretch
+            && a.font_stretch() == b.font_stretch()
             && a.generic_family == b.generic_family
             && a.font_families == b.font_families
     }
@@ -1268,7 +1268,7 @@ fn symbol_marker_box(
     style: &BoxStyle,
     fonts: &wave_text::fonts::FontRegistry,
 ) -> Option<(f32, f32)> {
-    let (offset, size) = match style.list_style_type {
+    let (offset, size) = match style.list_style_type() {
         ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square => {
             let ascent = inline::style_font_metrics(fonts, style).ascent.round();
             let offset = (ascent * 2.0 / 3.0).floor();

@@ -168,17 +168,17 @@ fn visit_fragment(
     let row_flex = is_row_flex(boxes, fragment.box_id);
     if let Some(style) = style {
         if !in_row_flex && !row_flex {
-            if is_forced(style.break_before) && start.is_finite() {
+            if is_forced(style.break_before()) && start.is_finite() {
                 info.forced.push(start);
             }
-            if is_forced(style.break_after) && end.is_finite() {
+            if is_forced(style.break_after()) && end.is_finite() {
                 info.forced.push(end);
             }
         }
-        if style.break_inside == BreakValue::Avoid && has_height {
+        if style.break_inside() == BreakValue::Avoid && has_height {
             info.avoid.push(avoid_span(start, end));
         }
-        let orphans = usize::from(style.orphans.max(1));
+        let orphans = usize::from(style.orphans().max(1));
         if orphans >= 2 && line_tops.len() >= orphans {
             line_tops.sort_by(f32::total_cmp);
             let guard_end = line_tops[orphans - 1];
@@ -217,7 +217,7 @@ fn is_row_flex(boxes: &BoxTree, box_id: BoxId) -> bool {
     }
     let style = boxes.style_by_id(node.style_id);
     matches!(
-        style.flex_direction,
+        style.flex_direction(),
         FlexDirection::Row | FlexDirection::RowReverse
     )
 }
@@ -236,8 +236,8 @@ fn collect_row_flex_breaks(
         return (false, false);
     };
     let style = boxes.style_by_id(node.style_id);
-    let mut prop_before = is_forced(style.break_before);
-    let mut prop_after = is_forced(style.break_after);
+    let mut prop_before = is_forced(style.break_before());
+    let mut prop_after = is_forced(style.break_after());
     let mut items: Vec<(f32, f32, bool, bool)> = Vec::new();
     for child_id in fragments.children(flex_id) {
         let Some(child) = fragments.get(child_id) else {
@@ -253,8 +253,8 @@ fn collect_row_flex_breaks(
         } else {
             let child_style = boxes.style_by_id(child_node.style_id);
             (
-                is_forced(child_style.break_before),
-                is_forced(child_style.break_after),
+                is_forced(child_style.break_before()),
+                is_forced(child_style.break_after()),
             )
         };
         items.push((top, bottom, before, after));
@@ -445,12 +445,11 @@ mod tests {
     use crate::{BoxId, FragmentId};
 
     fn breaks(before: BreakValue, after: BreakValue, inside: BreakValue) -> BoxStyle {
-        BoxStyle {
-            break_before: before,
-            break_after: after,
-            break_inside: inside,
-            ..BoxStyle::default()
-        }
+        BoxStyle::default().with_rare_field(|rare| {
+            rare.break_before = before;
+            rare.break_after = after;
+            rare.break_inside = inside;
+        })
     }
 
     fn fragment(box_id: BoxId, y: f32, h: f32) -> FragmentInit {
@@ -581,9 +580,11 @@ mod tests {
     fn orphans_moves_a_block_to_the_next_page() {
         let mut doc = Doc::new(200.0);
         let style = BoxStyle {
-            orphans: 2,
             ..BoxStyle::default()
-        };
+        }
+        .with_rare_field(|rare| {
+            rare.orphans = 2;
+        });
         let (root_box, root_fragment) = doc.2;
         let block_box = doc.0.alloc_box_with_style(BoxKind::Block, None, style);
         doc.0.append_child(root_box, block_box);

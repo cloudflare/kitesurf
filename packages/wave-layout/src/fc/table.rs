@@ -470,11 +470,6 @@ fn vertical_table_style(style: &BoxStyle, mode: WritingMode, dir: Direction) -> 
     let mut out = style.clone();
     out.width = style.height;
     out.height = style.width;
-    out.min_width = style.min_height;
-    out.min_height = style.min_width;
-    out.max_width = style.max_height;
-    out.max_height = style.max_width;
-    out.border_spacing = (style.border_spacing.1, style.border_spacing.0);
     let (is, ie, bs, be) = logical_slot_indices(mode, dir);
     let map = |values: &[f32; 4]| [values[bs], values[ie], values[be], values[is]];
     let map_lp = |values: &[crate::style_extract::LengthPct; 4]| {
@@ -483,10 +478,17 @@ fn vertical_table_style(style: &BoxStyle, mode: WritingMode, dir: Direction) -> 
     let map_auto = |values: &[crate::style_extract::LengthPctAuto; 4]| {
         [values[bs], values[ie], values[be], values[is]]
     };
-    out.padding = map_lp(&style.padding);
+    out.set_rare(|rare| {
+        rare.min_width = style.min_height();
+        rare.min_height = style.min_width();
+        rare.max_width = style.max_height();
+        rare.max_height = style.max_width();
+        rare.border_spacing = (style.border_spacing().1, style.border_spacing().0);
+        rare.padding = map_lp(&style.padding());
+        rare.inset = map_auto(&style.inset());
+    });
     out.border = map(&style.border);
     out.margin = map_auto(&style.margin);
-    out.inset = map_auto(&style.inset);
     out
 }
 
@@ -607,9 +609,9 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                     None => self.ctx.measure_cell(cell.box_id, self.space),
                 };
                 let (min_inline, max_inline, inline_style) = if vertical {
-                    (style.min_height, style.max_height, style.height)
+                    (style.min_height(), style.max_height(), style.height)
                 } else {
-                    (style.min_width, style.max_width, style.width)
+                    (style.min_width(), style.max_width(), style.width)
                 };
                 // A limit in percent has no size to refer to yet and does not count.
                 let min_bound = min_inline.resolve(None).map(|v| box_border_size(style, v.max(0.0), inset)).unwrap_or(inset).max(inset);
@@ -935,7 +937,7 @@ pub(crate) fn specified_px(value: LengthPctAuto) -> Option<f32> {
 #[rustfmt::skip]
 pub(crate) fn relative_offset_dir(style: &BoxStyle, cb_inline: Option<f32>, cb_block: Option<f32>, dir: Direction) -> (f32, f32) {
     if style.position != PositionKind::Relative { return (0.0, 0.0); }
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let (l, r) = (left.resolve(cb_inline), right.resolve(cb_inline));
     let (t, b) = (top.resolve(cb_block), bottom.resolve(cb_block));
     let x = match dir { Direction::Rtl => r.map(|v| -v).or(l), Direction::Ltr => l.or(r.map(|v| -v)) };
@@ -951,7 +953,7 @@ pub(super) fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &Con
     let Some(node) = boxes.get(box_id) else { return IntrinsicSizes::default() };
     if node.is_inline_dom_direct() {
         let style = boxes.style_by_id(node.style_id);
-        if style.width.is_auto() && style.min_width.is_auto() && style.max_width.is_auto() {
+        if style.width.is_auto() && style.min_width().is_auto() && style.max_width().is_auto() {
             return crate::fc::inline::measure_inline(ctx, box_id, space);
         }
         return measure_inline_unclamped(ctx, box_id, style, space);
@@ -961,7 +963,7 @@ pub(super) fn measure_cell_content(ctx: &mut Ctx<'_>, box_id: BoxId, space: &Con
     let non_percent_inline_bounds = {
         let style = boxes.style_by_id(node.style_id);
         let percent = |v: LengthPctAuto| matches!(v, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. });
-        !percent(style.width) && !percent(style.min_width) && !percent(style.max_width)
+        !percent(style.width) && !percent(style.min_width()) && !percent(style.max_width())
     };
     if inline_only && non_percent_inline_bounds {
         let style = boxes.style_by_id(node.style_id);
@@ -1030,7 +1032,13 @@ fn cell_child_contribution(
 fn measure_inline_unclamped(ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, space: &ConstraintSpace) -> IntrinsicSizes {
     let Some(node_id) = ctx.boxes.get(box_id).and_then(|n| n.node_id) else { return IntrinsicSizes::default() };
     let mut temp = BoxTree::new();
-    let auto_style = BoxStyle { width: LengthPctAuto::Auto, min_width: LengthPctAuto::Auto, max_width: LengthPctAuto::Auto, ..style.clone() };
+    let auto_style = BoxStyle {
+                width: LengthPctAuto::Auto,
+                ..style.clone()
+            }.with_rare_field(|rare| {
+                rare.min_width = LengthPctAuto::Auto;
+                rare.max_width = LengthPctAuto::Auto;
+            });
     let sid = temp.push_style(auto_style);
     let mut box_node = crate::box_tree::BoxNode::new(BoxKind::TableCell, Some(node_id), sid);
     box_node.flags = crate::box_tree::BOX_FLAG_INLINE_DOM_DIRECT;
@@ -1179,7 +1187,7 @@ fn measure_table_columns(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpa
     let table_id = effective_table(boxes, box_id);
     let Some(table) = boxes.get(table_id) else { return IntrinsicSizes::default() };
     let table_style = boxes.style_by_id(table.style_id);
-    let collapse = table_style.border_collapse == BorderCollapse::Collapse;
+    let collapse = table_style.border_collapse() == BorderCollapse::Collapse;
     let table_mode = table_style.writing_mode;
     let table_dir = table_style.direction;
     let owned_style;
@@ -1194,7 +1202,7 @@ fn measure_table_columns(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpa
     owned_space.ignore_preferred_inline = false;
     let space = &owned_space;
     let definite = width_is_definite(table_style.width) && !(table_style.width.has_percentage() && space.pct_inline.is_none());
-    let fixed_layout = table_style.table_layout == TableLayoutMode::Fixed && definite;
+    let fixed_layout = table_style.table_layout() == TableLayoutMode::Fixed && definite;
     let st = collect_structure(boxes, doc, table_id, fixed_layout);
     let collapsed = collapse.then(|| Collapsed::build(boxes, doc, table_id, &st));
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, percent_basis: 0.0, exclusions: ExclusionSpace::new() };
@@ -1206,7 +1214,7 @@ fn measure_table_columns(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpa
         BoxSizing::ContentBox => v.max(0.0),
     };
     let explicit = if ignore_preferred_inline || table_style.width.has_percentage() { None } else { table_style.width.resolve(Some(basis)).filter(|v| v.is_finite()) };
-    let sx = if collapse { 0.0 } else { table_style.border_spacing.0 };
+    let sx = if collapse { 0.0 } else { table_style.border_spacing().0 };
     let spacing = track_spacing(sx, visible_tracks(&st.collapsed_cols, st.cols));
     let (mut min, mut max) = if fixed_layout {
         let content = explicit.map(to_content).unwrap_or(basis);
@@ -1237,8 +1245,8 @@ fn measure_table_columns(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpa
         min = min.max(content);
         max = max.max(min);
     }
-    let min_w = if table_style.min_width.has_percentage() { 0.0 } else { table_style.min_width.resolve(Some(basis)).filter(|v| v.is_finite()).map(to_content).unwrap_or(0.0).max(0.0) };
-    let max_w = if table_style.max_width.has_percentage() { f32::INFINITY } else { table_style.max_width.resolve(Some(basis)).filter(|v| v.is_finite()).map(to_content).unwrap_or(f32::INFINITY).max(min_w) };
+    let min_w = if table_style.min_width().has_percentage() { 0.0 } else { table_style.min_width().resolve(Some(basis)).filter(|v| v.is_finite()).map(to_content).unwrap_or(0.0).max(0.0) };
+    let max_w = if table_style.max_width().has_percentage() { f32::INFINITY } else { table_style.max_width().resolve(Some(basis)).filter(|v| v.is_finite()).map(to_content).unwrap_or(f32::INFINITY).max(min_w) };
     // No limit makes a table narrower than its columns.
     let max_w = max_w.max(floor);
     min = min.max(min_w).min(max_w).max(min_w);
@@ -1257,7 +1265,8 @@ fn style_edges(style: &BoxStyle, basis: f32) -> [f32; 2] {
 /// Whether `stretch` gives a positioned table the room between its insets. `normal` does not.
 fn stretches_between_insets(style: &BoxStyle) -> bool {
     matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
-        && (style.align_self == AlignValue::Stretch || style.justify_self == AlignValue::Stretch)
+        && (style.align_self() == AlignValue::Stretch
+            || style.justify_self() == AlignValue::Stretch)
 }
 #[rustfmt::skip]
 pub(crate) fn table_is_flex_or_grid_item(boxes: &BoxTree, box_id: BoxId) -> bool {
@@ -1355,9 +1364,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         matches!(style.width, LengthPctAuto::Percent(_) | LengthPctAuto::Calc { .. }) || is_item
     });
     let definite_width = imposed_width.is_some() || width_is_definite(style.width);
-    let fixed_layout = style.table_layout == TableLayoutMode::Fixed && definite_width;
+    let fixed_layout = style.table_layout() == TableLayoutMode::Fixed && definite_width;
     let st = collect_structure(boxes, doc, table_id, fixed_layout);
-    let collapse = style.border_collapse == BorderCollapse::Collapse;
+    let collapse = style.border_collapse() == BorderCollapse::Collapse;
     let collapsed = collapse.then(|| Collapsed::build(boxes, doc, table_id, &st));
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, percent_basis: 0.0, exclusions: ExclusionSpace::new() };
     let basis = run.basis();
@@ -1369,8 +1378,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     });
     // The parent already applied percentage limits to the height it imposed.
     let own_limit = |value: LengthPctAuto| if used_block.is_some() && value.has_percentage() { LengthPctAuto::Auto } else { value };
-    let min_h = own_limit(style.min_height).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
-    let max_h = own_limit(style.max_height).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
+    let min_h = own_limit(style.min_height()).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(pb_block).max(pb_block);
+    let max_h = own_limit(style.max_height()).resolve(space.pct_block).filter(|v| v.is_finite()).map(|v| box_border_size(style, v.max(0.0), pb_block)).unwrap_or(f32::INFINITY).max(min_h);
     let block_basis = match used_block {
         Some(used) => Some(used.max(0.0)),
         None => style.height.resolve(space.pct_block).filter(|v| v.is_finite()),
@@ -1418,8 +1427,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
             }
         },
     };
-    let min_w = style.min_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(bp).max(bp);
-    let max_w = style.max_width.resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(f32::INFINITY).max(min_w);
+    let min_w = style.min_width().resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(bp).max(bp);
+    let max_w = style.max_width().resolve(Some(basis)).map(|v| box_border_size(style, v.max(0.0), bp)).unwrap_or(f32::INFINITY).max(min_w);
     let border_box_width = width.max(min_w).min(max_w.max(min_b)).max(bp);
     let content_width = (border_box_width - bp).max(0.0);
     let grid_avail = (content_width - spacing).max(0.0);
@@ -1452,7 +1461,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let has_captions = !st.top_caps.is_empty() || !st.bottom_caps.is_empty();
     let mut table_init = FragmentInit::new(table_id, table.node_id, r0)
         .margin(pe(margin))
-        .z_index(style.z_index)
+        .z_index(style.z_index())
         .stacking_context(run.ctx.creates_stacking_context(table_id))
         .positioned(style.position != PositionKind::Static)
         .float(is_float)
@@ -1461,8 +1470,8 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         table_init = table_init.padding(pe(padding)).border(pe(border));
     }
     let table_frag = run.ctx.fragments.alloc_fragment(table_init);
-    run.ctx.fragments.set_visibility_hidden(table_frag, style.visibility_hidden);
-    run.ctx.fragments.set_pointer_events_none(table_frag, style.pointer_events_none);
+    run.ctx.fragments.set_visibility_hidden(table_frag, style.visibility_hidden());
+    run.ctx.fragments.set_pointer_events_none(table_frag, style.pointer_events_none());
     let (left, top_inset) = (border[3] + padding[3], border[0] + padding[0]);
     let (_, _, block_start, block_end) = logical_slot_indices(table_mode, table_dir);
     let total = |caps: &[CapPlan]| caps.iter().map(|c| c.margin[block_start] + c.height + c.margin[block_end]).sum::<f32>();
@@ -1960,7 +1969,7 @@ pub(crate) fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: 
     for child in boxes.children(table) {
         let Some(node) = boxes.get(child) else { continue };
         match node.kind {
-            BoxKind::TableCaption => if boxes.style_by_id(node.style_id).caption_side == CaptionSide::Bottom { st.bottom_caps.push(child) } else { st.top_caps.push(child) },
+            BoxKind::TableCaption => if boxes.style_by_id(node.style_id).caption_side() == CaptionSide::Bottom { st.bottom_caps.push(child) } else { st.top_caps.push(child) },
             BoxKind::TableColumn => {
                 for _ in 0..column_span(boxes, doc, child, col_cursor) {
                     ensure_col_id(&mut st.col_ids, col_cursor, Some(child));
@@ -2113,12 +2122,12 @@ fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize
 }
 #[rustfmt::skip]
 pub(crate) fn table_edges(style: &BoxStyle, col: Option<&Collapsed>, basis: f32) -> (E4, E4, f32, f32) {
-    let (padding, sx, sy) = match style.border_collapse {
+    let (padding, sx, sy) = match style.border_collapse() {
         BorderCollapse::Collapse => ([0.0; 4], 0.0, 0.0),
-        BorderCollapse::Separate => (padding_edges(style, basis), style.border_spacing.0, style.border_spacing.1),
+        BorderCollapse::Separate => (padding_edges(style, basis), style.border_spacing().0, style.border_spacing().1),
     };
     let border = col.map_or_else(|| edges(style.border), |g| g.outer());
-    let border = if style.border_collapse == BorderCollapse::Collapse { border.map(|w| w * 0.5) } else { border };
+    let border = if style.border_collapse() == BorderCollapse::Collapse { border.map(|w| w * 0.5) } else { border };
     (border, padding, sx, sy)
 }
 #[rustfmt::skip]
@@ -2291,14 +2300,14 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
     let (Some(node), Some(style)) = (boxes.get(id), style_of(boxes, id)) else { return; };
     let frag = ctx.fragments.alloc_fragment(
         FragmentInit::new(id, node.node_id, local)
-            .z_index(style.z_index)
+            .z_index(style.z_index())
             .stacking_context(style.creates_stacking_context(false))
             .positioned(style.position != PositionKind::Static),
     );
     ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
     ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
-    ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
-    ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
+    ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
+    ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
     ctx.fragments.append_child(grid_frag, frag);
 }
 #[rustfmt::skip]
@@ -2322,14 +2331,14 @@ fn allocate_empty_group_fragments(
         let local = rect(physical.x - grid_origin.0, physical.y - grid_origin.1, physical.width, physical.height);
         let frag = ctx.fragments.alloc_fragment(
             FragmentInit::new(gid, node.node_id, local)
-                .z_index(style.z_index)
+                .z_index(style.z_index())
                 .stacking_context(style.creates_stacking_context(false))
                 .positioned(style.position != PositionKind::Static),
         );
         ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
         ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
-        ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
-        ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
+        ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
+        ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
         ctx.fragments.append_child(grid_frag, frag);
     }
 }
@@ -2348,11 +2357,11 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             let node = boxes.get(id)?;
             let style = style_of(boxes, id)?;
             let local = rect(group_rect.x - grid_origin.0, group_rect.y - grid_origin.1, group_rect.width, group_rect.height);
-            let frag = ctx.fragments.alloc_fragment(FragmentInit::new(id, node.node_id, local).z_index(style.z_index).stacking_context(style.creates_stacking_context(false)).positioned(style.position != PositionKind::Static));
+            let frag = ctx.fragments.alloc_fragment(FragmentInit::new(id, node.node_id, local).z_index(style.z_index()).stacking_context(style.creates_stacking_context(false)).positioned(style.position != PositionKind::Static));
             ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
             ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
-            ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden);
-            ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none);
+            ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
+            ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
             ctx.fragments.append_child(grid_frag, frag);
             Some(frag)
         });
@@ -2363,7 +2372,7 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             let Some(rid) = st.rows[r].0 else { continue };
             let Some(node) = boxes.get(rid) else { continue };
             let row_style = style_of(boxes, rid);
-            let (z, sc, transform, perspective, origin_pct, positioned, vis, pe) = row_style.map_or((None, false, None, None, [0.5, 0.5], false, false, false), |s| (s.z_index, s.creates_stacking_context(false), s.transform(), s.transform_perspective(), s.transform_origin_pct(), s.position != PositionKind::Static, s.visibility_hidden, s.pointer_events_none));
+            let (z, sc, transform, perspective, origin_pct, positioned, vis, pe) = row_style.map_or((None, false, None, None, [0.5, 0.5], false, false, false), |s| (s.z_index(), s.creates_stacking_context(false), s.transform(), s.transform_perspective(), s.transform_origin_pct(), s.position != PositionKind::Static, s.visibility_hidden(), s.pointer_events_none()));
             let (parent, parent_origin) = match group_frag { Some(g) => (g, group_origin), None => (grid_frag, grid_origin) };
             let local = rect(row_rect.x - parent_origin.0, row_rect.y - parent_origin.1, row_rect.width, row_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(rid, node.node_id, local).z_index(z).stacking_context(sc).positioned(positioned));
@@ -2483,7 +2492,7 @@ fn empty_table_size(
     pct_block: Option<f32>,
     imposed: bool,
 ) -> (f32, f32) {
-    let Some(ratio) = style.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0) else {
+    let Some(ratio) = style.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0) else {
         return (width, height);
     };
     let vertical = table_mode.is_vertical();
@@ -2686,7 +2695,7 @@ pub(crate) fn relative_offset_table(
     if style.position != PositionKind::Relative {
         return (0.0, 0.0);
     }
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let (left, right) = (left.resolve(cb_inline), right.resolve(cb_inline));
     let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
     let x = match style.direction {
@@ -2778,7 +2787,7 @@ fn shift_cell_content(
             return false;
         };
         style_of(boxes, id).is_some_and(|style| {
-            let [top, right, bottom, left] = style.inset;
+            let [top, right, bottom, left] = style.inset();
             let (start, end) = if is_vertical {
                 (left, right)
             } else {
@@ -2924,7 +2933,7 @@ fn pe([top, right, bottom, left]: E4) -> PhysicalEdges { PhysicalEdges { top, ri
 #[rustfmt::skip]
 pub(crate) fn edges(values: E4) -> E4 { values.map(|v| v.max(0.0)) }
 #[rustfmt::skip]
-pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding.map(|v| v.resolve(basis).max(0.0)) }
+pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding().map(|v| v.resolve(basis).max(0.0)) }
 #[rustfmt::skip]
 pub(crate) fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
 #[rustfmt::skip]
@@ -3031,7 +3040,12 @@ mod tests {
     #[test]
     fn separate_2x2_border_spacing_positions_cells() {
         let mut tree = BoxTree::new();
-        let style = BoxStyle { width: LengthPctAuto::Px(95.0), border_spacing: (5.0, 7.0), ..BoxStyle::default() };
+        let style = BoxStyle {
+                width: LengthPctAuto::Px(95.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.border_spacing = (5.0, 7.0);
+            });
         let table = add(&mut tree, None, BoxKind::Table, style);
         let (r0, r1) = (row(&mut tree, table, BoxStyle::default()), row(&mut tree, table, BoxStyle::default()));
         let (c00, c01) = (cell(&mut tree, r0, px(40.0, 20.0), 1, 1), cell(&mut tree, r0, px(40.0, 20.0), 1, 1));
@@ -3065,12 +3079,24 @@ mod tests {
     #[test]
     fn fixed_percentage_auto_and_padding_floor() {
         let mut tree = BoxTree::new();
-        let style = BoxStyle { width: LengthPctAuto::Px(300.0), table_layout: TableLayoutMode::Fixed, ..BoxStyle::default() };
+        let style = BoxStyle {
+                width: LengthPctAuto::Px(300.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.table_layout = TableLayoutMode::Fixed;
+            });
         let table = add(&mut tree, None, BoxKind::Table, style);
         let r = row(&mut tree, table, BoxStyle::default());
         let pct = BoxStyle { width: LengthPctAuto::Percent(0.5), height: LengthPctAuto::Px(10.0), ..BoxStyle::default() };
         let pad = [LengthPct::Px(0.0), LengthPct::Px(20.0), LengthPct::Px(0.0), LengthPct::Px(20.0)];
-        let floor = BoxStyle { width: LengthPctAuto::Px(10.0), height: LengthPctAuto::Px(10.0), box_sizing: BoxSizing::BorderBox, padding: pad, ..BoxStyle::default() };
+        let floor = BoxStyle {
+                width: LengthPctAuto::Px(10.0),
+                height: LengthPctAuto::Px(10.0),
+                box_sizing: BoxSizing::BorderBox,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = pad;
+            });
         let c0 = cell(&mut tree, r, pct, 1, 1);
         let c1 = cell(&mut tree, r, floor, 1, 1);
         let c2 = cell(&mut tree, r, BoxStyle { height: LengthPctAuto::Px(10.0), ..BoxStyle::default() }, 1, 1);
@@ -3099,7 +3125,14 @@ mod tests {
     fn collapsed_drops_padding_and_resolves_widest_borders() {
         let mut tree = BoxTree::new();
         let pad = [LengthPct::Px(12.0); 4];
-        let style = BoxStyle { width: LengthPctAuto::Px(100.0), border_collapse: BorderCollapse::Collapse, padding: pad, border: [2.0, 4.0, 2.0, 5.0], ..BoxStyle::default() };
+        let style = BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                border: [2.0, 4.0, 2.0, 5.0],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.border_collapse = BorderCollapse::Collapse;
+                rare.padding = pad;
+            });
         let table = add(&mut tree, None, BoxKind::Table, style);
         let row_style = BoxStyle { border: [6.0, 0.0, 7.0, 0.0], ..BoxStyle::default() };
         let r = row(&mut tree, table, row_style);
@@ -3160,7 +3193,12 @@ mod tests {
         close(find(&frags, root, c1).border_rect.width, 50.0);
 
         let mut tree = BoxTree::new();
-        let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(300.0), table_layout: TableLayoutMode::Fixed, ..BoxStyle::default() });
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+                width: LengthPctAuto::Px(300.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.table_layout = TableLayoutMode::Fixed;
+            }));
         add(&mut tree, Some(table), BoxKind::TableColumn, BoxStyle { width: LengthPctAuto::Px(120.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
         let c0 = cell(&mut tree, r, BoxStyle::default(), 1, 1);
@@ -3189,7 +3227,12 @@ mod tests {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(200.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
-        let c = cell(&mut tree, r, BoxStyle { position: PositionKind::Relative, inset: [LengthPctAuto::Px(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Px(7.0)], ..BoxStyle::default() }, 1, 1);
+        let c = cell(&mut tree, r, BoxStyle {
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [LengthPctAuto::Px(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Px(7.0)];
+            }), 1, 1);
         let (frags, root) = layout(&tree, table);
         close(abs_rect(&frags, root, c).x, 7.0);
         close(abs_rect(&frags, root, c).y, 5.0);
@@ -3226,8 +3269,11 @@ mod tests {
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, px(200.0, 20.0), 1, 1);
         let bottom = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle {
-            caption_side: CaptionSide::Bottom, height: LengthPctAuto::Px(25.0), ..BoxStyle::default()
-        });
+                height: LengthPctAuto::Px(25.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.caption_side = CaptionSide::Bottom;
+            }));
         let (frags, root) = layout(&tree, table);
         close(abs_rect(&frags, root, table).height, 240.0);
         rect_is(abs_rect(&frags, root, top), (0.0, 0.0, 200.0, 15.0));
@@ -3239,11 +3285,12 @@ mod tests {
     fn captions_use_table_border_box_width_and_left() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(200.0),
-            padding: [LengthPct::Px(10.0); 4],
-            border: [5.0; 4],
-            ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(200.0),
+                border: [5.0; 4],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [LengthPct::Px(10.0); 4];
+            }));
         let top = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle { height: LengthPctAuto::Px(15.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, px(50.0, 20.0), 1, 1);
@@ -3273,8 +3320,11 @@ mod tests {
     fn fixed_layout_colspan_distributes_width() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(300.0), table_layout: TableLayoutMode::Fixed, ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(300.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.table_layout = TableLayoutMode::Fixed;
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         let a = cell(&mut tree, r, BoxStyle { width: LengthPctAuto::Px(200.0), height: LengthPctAuto::Px(10.0), ..BoxStyle::default() }, 2, 1);
         let b = cell(&mut tree, r, BoxStyle { height: LengthPctAuto::Px(10.0), ..BoxStyle::default() }, 1, 1);
@@ -3287,8 +3337,11 @@ mod tests {
     fn min_max_width_and_height_clamp_table() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(200.0), max_width: LengthPctAuto::Px(100.0), ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(200.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.max_width = LengthPctAuto::Px(100.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(50.0, 10.0), 1, 1);
         let (frags, root) = layout(&tree, table);
@@ -3296,8 +3349,11 @@ mod tests {
 
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(50.0), min_width: LengthPctAuto::Px(150.0), ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(50.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_width = LengthPctAuto::Px(150.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(50.0, 10.0), 1, 1);
         let (frags, root) = layout(&tree, table);
@@ -3305,8 +3361,11 @@ mod tests {
 
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(100.0), min_height: LengthPctAuto::Px(100.0), ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_height = LengthPctAuto::Px(100.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, px(100.0, 20.0), 1, 1);
         let (frags, root) = layout(&tree, table);
@@ -3315,8 +3374,11 @@ mod tests {
 
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(100.0), max_height: LengthPctAuto::Px(50.0), ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.max_height = LengthPctAuto::Px(50.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(100.0, 80.0), 1, 1);
         let (frags, root) = layout(&tree, table);
@@ -3326,7 +3388,11 @@ mod tests {
     #[test]
     fn measure_table_clamps_min_max_width() {
         let mut tree = BoxTree::new();
-        let table = add(&mut tree, None, BoxKind::Table, BoxStyle { max_width: LengthPctAuto::Px(30.0), ..BoxStyle::default() });
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.max_width = LengthPctAuto::Px(30.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(50.0, 10.0), 1, 1);
         let mut text = TextContext::new();
@@ -3339,7 +3405,11 @@ mod tests {
         close(sizes.max_content, 30.0);
 
         let mut tree = BoxTree::new();
-        let table = add(&mut tree, None, BoxKind::Table, BoxStyle { min_width: LengthPctAuto::Px(80.0), ..BoxStyle::default() });
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.min_width = LengthPctAuto::Px(80.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(50.0, 10.0), 1, 1);
         let mut text = TextContext::new();
@@ -3446,8 +3516,11 @@ mod tests {
     fn table_row_span_is_clamped_to_table_end() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(100.0), border_spacing: (0.0, 5.0), ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.border_spacing = (0.0, 5.0);
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, px(100.0, 10.0), 1, 5);
         let (frags, root) = layout(&tree, table);
@@ -3488,8 +3561,17 @@ mod tests {
             hides_baselines: false,
             anchor: None,
         });
-        let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle { opacity: 0.5, ..BoxStyle::default() });
-        let row_style = BoxStyle { opacity: 0.5, rare: Some(rare), ..BoxStyle::default() };
+        let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.opacity = 0.5;
+            }));
+        let row_style = BoxStyle {
+                rare: Some(rare),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.opacity = 0.5;
+            });
         let r = row(&mut tree, group, row_style);
         cell(&mut tree, r, px(100.0, 10.0), 1, 1);
         let (frags, root) = layout(&tree, table);
@@ -3521,14 +3603,21 @@ mod tests {
     fn caption_border_box_starts_below_top_caption() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(100.0), border: [5.0; 4], padding: [LengthPct::Px(10.0); 4], ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(100.0),
+                border: [5.0; 4],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [LengthPct::Px(10.0); 4];
+            }));
         let top = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle { height: LengthPctAuto::Px(15.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(50.0, 20.0), 1, 1);
         let bottom = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle {
-            caption_side: CaptionSide::Bottom, height: LengthPctAuto::Px(25.0), ..BoxStyle::default()
-        });
+                height: LengthPctAuto::Px(25.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.caption_side = CaptionSide::Bottom;
+            }));
         let (frags, root) = layout(&tree, table);
         let border = frags.children(root).next().expect("border fragment");
         let border_rect = frags.get(border).expect("border fragment").border_rect;
@@ -3545,7 +3634,11 @@ mod tests {
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(200.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
         let pad = [LengthPct::Px(30.0), LengthPct::Px(0.0), LengthPct::Px(0.0), LengthPct::Px(0.0)];
-        let a = cell(&mut tree, r, BoxStyle { padding: pad, ..BoxStyle::default() }, 1, 1);
+        let a = cell(&mut tree, r, BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = pad;
+            }), 1, 1);
         let b = cell(&mut tree, r, BoxStyle::default(), 1, 1);
         let c = cell(&mut tree, r, BoxStyle { vertical_align: VerticalAlign::Length(10.0), ..BoxStyle::default() }, 1, 1);
         let d = cell(&mut tree, r, BoxStyle { vertical_align: VerticalAlign::Percent(0.5), ..BoxStyle::default() }, 1, 1);
@@ -3574,10 +3667,20 @@ mod tests {
         let footer = add(&mut tree, Some(table), BoxKind::TableFooterGroup, BoxStyle::default());
         let fr = row(&mut tree, footer, BoxStyle::default());
         let fc = cell(&mut tree, fr, px(0.0, 10.0), 1, 1);
-        let bottom_style = BoxStyle { caption_side: CaptionSide::Bottom, height: LengthPctAuto::Px(25.0), ..BoxStyle::default() };
+        let bottom_style = BoxStyle {
+                height: LengthPctAuto::Px(25.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.caption_side = CaptionSide::Bottom;
+            });
         let bottom = add(&mut tree, Some(table), BoxKind::TableCaption, bottom_style);
         let body = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
-        let row_style = BoxStyle { position: PositionKind::Relative, inset: [LengthPctAuto::Px(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Px(7.0)], ..BoxStyle::default() };
+        let row_style = BoxStyle {
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [LengthPctAuto::Px(5.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Px(7.0)];
+            });
         let br = row(&mut tree, body, row_style);
         let bc = cell(&mut tree, br, px(0.0, 30.0), 1, 1);
         let header = add(&mut tree, Some(table), BoxKind::TableHeaderGroup, BoxStyle::default());
@@ -3642,9 +3745,14 @@ mod tests {
     fn table_without_captions_is_the_grid_box_directly() {
         let mut tree = BoxTree::new();
         let style = BoxStyle {
-            width: LengthPctAuto::Px(100.0), overflow_x: OverflowMode::Hidden, overflow_y: OverflowMode::Hidden,
-            border: [5.0; 4], padding: [LengthPct::Px(10.0); 4], ..BoxStyle::default()
-        };
+                width: LengthPctAuto::Px(100.0),
+                overflow_x: OverflowMode::Hidden,
+                overflow_y: OverflowMode::Hidden,
+                border: [5.0; 4],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [LengthPct::Px(10.0); 4];
+            });
         let table = add_node(&mut tree, None, BoxKind::Table, style, Some(node(10)));
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, px(40.0, 20.0), 1, 1);
@@ -3664,14 +3772,24 @@ mod tests {
     fn captioned_table_splits_grid_child_and_keeps_captions_unclipped() {
         let mut tree = BoxTree::new();
         let style = BoxStyle {
-            width: LengthPctAuto::Px(100.0), overflow_x: OverflowMode::Hidden, overflow_y: OverflowMode::Hidden,
-            border: [5.0; 4], padding: [LengthPct::Px(10.0); 4], ..BoxStyle::default()
-        };
+                width: LengthPctAuto::Px(100.0),
+                overflow_x: OverflowMode::Hidden,
+                overflow_y: OverflowMode::Hidden,
+                border: [5.0; 4],
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.padding = [LengthPct::Px(10.0); 4];
+            });
         let table = add_node(&mut tree, None, BoxKind::Table, style, Some(node(11)));
         let top = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle { height: LengthPctAuto::Px(15.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, px(40.0, 20.0), 1, 1);
-        let bottom = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle { caption_side: CaptionSide::Bottom, height: LengthPctAuto::Px(25.0), ..BoxStyle::default() });
+        let bottom = add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle {
+                height: LengthPctAuto::Px(25.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.caption_side = CaptionSide::Bottom;
+            }));
         let (frags, root) = layout(&tree, table);
         let table_frag = frags.get(root).expect("table");
         assert_eq!(table_frag.node_id, Some(node(11)));
@@ -3695,7 +3813,8 @@ mod tests {
     #[test]
     fn table_paint_contain_sets_clips_overflow() {
         let mut tree = BoxTree::new();
-        let style = BoxStyle { width: LengthPctAuto::Px(100.0), flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN, ..BoxStyle::default() };
+        let style = BoxStyle { width: LengthPctAuto::Px(100.0), ..BoxStyle::default() }
+            .with_rare_field(|rare| rare.clips_paint_contain = true);
         let table = add(&mut tree, None, BoxKind::Table, style);
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, px(40.0, 10.0), 1, 1);
@@ -3703,7 +3822,8 @@ mod tests {
         assert!(frags.get(root).expect("table").clips_overflow());
 
         let mut tree = BoxTree::new();
-        let style = BoxStyle { width: LengthPctAuto::Px(100.0), flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN, ..BoxStyle::default() };
+        let style = BoxStyle { width: LengthPctAuto::Px(100.0), ..BoxStyle::default() }
+            .with_rare_field(|rare| rare.clips_paint_contain = true);
         let table = add(&mut tree, None, BoxKind::Table, style);
         add(&mut tree, Some(table), BoxKind::TableCaption, BoxStyle { height: LengthPctAuto::Px(10.0), ..BoxStyle::default() });
         let r = row(&mut tree, table, BoxStyle::default());
@@ -3718,11 +3838,23 @@ mod tests {
     fn row_and_group_fragments_carry_positioned_and_visibility_flags() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(100.0), ..BoxStyle::default() });
-        let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle {
-            position: PositionKind::Relative, visibility_hidden: true, pointer_events_none: true, ..BoxStyle::default()
+        let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, {
+            let mut __style = BoxStyle {
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            };
+            __style.set_visibility_hidden(true);
+            __style.set_pointer_events_none(true);
+            __style
         });
-        let r = row(&mut tree, group, BoxStyle {
-            position: PositionKind::Relative, visibility_hidden: true, pointer_events_none: true, ..BoxStyle::default()
+        let r = row(&mut tree, group, {
+            let mut __style = BoxStyle {
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            };
+            __style.set_visibility_hidden(true);
+            __style.set_pointer_events_none(true);
+            __style
         });
         cell(&mut tree, r, px(40.0, 10.0), 1, 1);
         let (frags, root) = layout(&tree, table);
@@ -3765,8 +3897,11 @@ mod tests {
     fn empty_sibling_cell_does_not_shift_baseline_text_cell() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle {
-            width: LengthPctAuto::Px(300.0), table_layout: TableLayoutMode::Fixed, ..BoxStyle::default()
-        });
+                width: LengthPctAuto::Px(300.0),
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.table_layout = TableLayoutMode::Fixed;
+            }));
         let r = row(&mut tree, table, BoxStyle::default());
         cell(&mut tree, r, BoxStyle::default(), 1, 1);
         let mid = cell(&mut tree, r, BoxStyle { width: LengthPctAuto::Px(80.0), ..BoxStyle::default() }, 1, 1);
@@ -3831,10 +3966,11 @@ mod tests {
     #[test]
     fn table_parts_resolve_percent_insets_against_their_parent() {
         let pct_style = |pct: f32| BoxStyle {
-            position: PositionKind::Relative,
-            inset: [LengthPctAuto::Percent(pct), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto],
-            ..BoxStyle::default()
-        };
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [LengthPctAuto::Percent(pct), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto];
+            });
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle::default());
         let r = row(&mut tree, table, BoxStyle::default());
@@ -3883,11 +4019,13 @@ mod tests {
         });
         let r = row(&mut tree, table, BoxStyle::default());
         let c = cell(&mut tree, r, BoxStyle {
-            width: LengthPctAuto::Px(100.0), height: LengthPctAuto::Px(100.0),
-            position: PositionKind::Relative,
-            inset: [LengthPctAuto::Px(50.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto],
-            ..BoxStyle::default()
-        }, 1, 1);
+                width: LengthPctAuto::Px(100.0),
+                height: LengthPctAuto::Px(100.0),
+                position: PositionKind::Relative,
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.inset = [LengthPctAuto::Px(50.0), LengthPctAuto::Auto, LengthPctAuto::Auto, LengthPctAuto::Auto];
+            }), 1, 1);
         let (frags, root) = layout(&tree, table);
         close(abs_rect(&frags, root, c).y, 50.0);
     }
@@ -3922,7 +4060,11 @@ mod tests {
     #[test]
     fn empty_row_group_sits_at_grid_origin() {
         let mut tree = BoxTree::new();
-        let style = BoxStyle { border_spacing: (10.0, 10.0), ..BoxStyle::default() };
+        let style = BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.border_spacing = (10.0, 10.0);
+            });
         let table = add(&mut tree, None, BoxKind::Table, style);
         let empty = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
         let body = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
@@ -3933,7 +4075,11 @@ mod tests {
         rect_is(abs_rect(&frags, root, body), (10.0, 10.0, 100.0, 100.0));
 
         let mut tree = BoxTree::new();
-        let style = BoxStyle { border_spacing: (10.0, 10.0), ..BoxStyle::default() };
+        let style = BoxStyle {
+                ..BoxStyle::default()
+            }.with_rare_field(|rare| {
+                rare.border_spacing = (10.0, 10.0);
+            });
         let table = add(&mut tree, None, BoxKind::Table, style);
         let g1 = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle::default());
         let r1 = row(&mut tree, g1, BoxStyle::default());

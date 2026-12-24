@@ -177,7 +177,7 @@ fn fits_in_place(
 /// a height has not read the content.
 pub(crate) fn has_given_height(node: &BoxNode, style: &BoxStyle, space: &ConstraintSpace) -> bool {
     let is_fixed = |height: LengthPctAuto| matches!(height, LengthPctAuto::Px(_));
-    let limits = [style.min_height, style.max_height];
+    let limits = [style.min_height(), style.max_height()];
     let has_own_height = is_fixed(style.height)
         && limits
             .into_iter()

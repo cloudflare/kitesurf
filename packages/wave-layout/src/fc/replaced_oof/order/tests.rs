@@ -92,7 +92,7 @@ fn random_tree(random: &mut Random) -> (BoxTree, Vec<BoxId>) {
             0 => style.position = PositionKind::Relative,
             1..=3 => style.position = PositionKind::Absolute,
             4 => style.position = PositionKind::Fixed,
-            5 => style.opacity = 0.5,
+            5 => style.rare_mut().opacity = 0.5,
             _ => {}
         }
         let id = tree.alloc_box_with_style(BoxKind::Block, None, style);

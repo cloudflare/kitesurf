@@ -116,8 +116,8 @@ pub(crate) fn asks(style: &BoxStyle, space: &ConstraintSpace) -> (bool, bool) {
         return (false, false);
     }
     (
-        style.text_box.trim_start() || space.trim_start,
-        style.text_box.trim_end() || space.trim_end,
+        style.text_box().trim_start() || space.trim_start,
+        style.text_box().trim_end() || space.trim_end,
     )
 }
 
@@ -183,9 +183,9 @@ pub(crate) fn line_trim(
         !style.writing_mode.block_start_is_over()
     };
     if over_side {
-        b - over_metric(&metrics, style.text_box.over())
+        b - over_metric(&metrics, style.text_box().over())
     } else {
-        d - under_metric(&metrics, style.text_box.under())
+        d - under_metric(&metrics, style.text_box().under())
     }
 }
 
@@ -217,7 +217,7 @@ pub(crate) fn start_trim_of(ctx: &LayoutCtx<'_>, id: FragmentId, mode: WritingMo
 
 /// The content-box ascent and descent of an inline box that trims its own edges.
 pub(crate) fn inline_box_metrics(fonts: &FontRegistry, style: &BoxStyle) -> Option<(f32, f32)> {
-    let text_box = style.text_box;
+    let text_box = style.text_box();
     if !text_box.trim_start() && !text_box.trim_end() {
         return None;
     }
@@ -271,9 +271,9 @@ pub(crate) fn marker_line_trims(
             !style.writing_mode.block_start_is_over()
         };
         if over_side {
-            b - over_metric(&metrics, style.text_box.over())
+            b - over_metric(&metrics, style.text_box().over())
         } else {
-            d - under_metric(&metrics, style.text_box.under())
+            d - under_metric(&metrics, style.text_box().under())
         }
     };
     (

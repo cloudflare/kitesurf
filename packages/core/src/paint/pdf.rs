@@ -373,7 +373,7 @@ fn collect_orphan_guards(doc: &WaveDoc) -> Vec<(f32, f32)> {
     walk_fragments(view, &mut |piece| {
         let Some(orphans) = view
             .box_style(piece)
-            .map(|style| usize::from(style.orphans.max(1)))
+            .map(|style| usize::from(style.orphans().max(1)))
         else {
             return;
         };

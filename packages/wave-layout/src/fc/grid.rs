@@ -321,7 +321,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     let mode = style.writing_mode;
     let dir = style.direction;
     let p = style
-        .padding
+        .padding()
         .map(|v| v.resolve_or_zero(space.pct_block).max(0.0));
     let b = style.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
@@ -410,33 +410,33 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     } else {
         None
     };
-    let inherited = subgrid(&style.grid_template_columns, space.subgrid_cols.as_ref())
+    let inherited = subgrid(style.grid_template_columns(), space.subgrid_cols.as_ref())
         .map(|t| subgrid_content_tracks(t, style, mode, dir, Axis::Columns, None));
     let gap = inherited.as_ref().map_or_else(
-        || style.column_gap.resolve(basis.unwrap_or(0.0)).max(0.0),
+        || style.column_gap().resolve(basis.unwrap_or(0.0)).max(0.0),
         |g| g.gutter,
     );
-    let inherited_r = subgrid(&style.grid_template_rows, space.subgrid_rows.as_ref())
+    let inherited_r = subgrid(style.grid_template_rows(), space.subgrid_rows.as_ref())
         .map(|t| subgrid_content_tracks(t, style, mode, dir, Axis::Rows, space.pct_block));
     let row_gap = inherited_r
         .as_ref()
-        .map_or_else(|| style.row_gap.resolve(0.0).max(0.0), |g| g.gutter);
+        .map_or_else(|| style.row_gap().resolve(0.0).max(0.0), |g| g.gutter);
     let col_defs = expanded_tracks(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         space.pct_inline,
         col_max_basis,
         col_min_basis,
         gap,
     );
     let row_defs = expanded_tracks(
-        &style.grid_template_rows,
+        style.grid_template_rows(),
         block_basis,
         row_max_basis,
         row_min_basis,
         row_gap,
     );
     let nc = track_count(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         space.subgrid_cols.as_ref(),
         space.pct_inline,
         col_max_basis,
@@ -445,7 +445,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     )
     .max(area_extent(style, Axis::Columns));
     let nr = track_count(
-        &style.grid_template_rows,
+        style.grid_template_rows(),
         space.subgrid_rows.as_ref(),
         block_basis,
         row_max_basis,
@@ -455,12 +455,12 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
     .max(area_extent(style, Axis::Rows));
     let col_auto = auto_repeat_iterations(style, Axis::Columns, col_defs.len());
     let row_auto = auto_repeat_iterations(style, Axis::Rows, row_defs.len());
-    let mut col_names = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
+    let mut col_names = if matches!(style.grid_template_columns(), GridTrackList::Subgrid) {
         subgrid_line_names(style, Axis::Columns, nc)
     } else {
         axis_line_names(style, Axis::Columns, col_defs.len(), col_auto)
     };
-    let mut row_names = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+    let mut row_names = if matches!(style.grid_template_rows(), GridTrackList::Subgrid) {
         subgrid_line_names(style, Axis::Rows, nr)
     } else {
         axis_line_names(style, Axis::Rows, row_defs.len(), row_auto)
@@ -513,7 +513,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         grow_columns_for_baselines(ctx, &mut items, &mut extra, style, space);
     }
     let min_tracks = tracks(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         col_auto_tracks,
         size.cols,
         co,
@@ -525,7 +525,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         gap,
     );
     let max_tracks = tracks(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         col_auto_tracks,
         size.cols,
         co,
@@ -546,7 +546,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         gap,
         None,
         false,
-        style.justify_content,
+        style.justify_content(),
     );
     let max = size_tracks(
         max_tracks,
@@ -558,7 +558,7 @@ pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace)
         gap,
         None,
         true,
-        style.justify_content,
+        style.justify_content(),
     );
     let min_content = min.iter().sum::<f32>() + gap * min.len().saturating_sub(1) as f32;
     let max_content = max.iter().sum::<f32>() + gap * max.len().saturating_sub(1) as f32;
@@ -625,10 +625,10 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .unwrap_or(space.available.inline)
             .max(0.0)
     });
-    let subgridded_cols = matches!(style.grid_template_columns, GridTrackList::Subgrid)
+    let subgridded_cols = matches!(style.grid_template_columns(), GridTrackList::Subgrid)
         && space.subgrid_cols.is_some();
-    let subgridded_rows =
-        matches!(style.grid_template_rows, GridTrackList::Subgrid) && space.subgrid_rows.is_some();
+    let subgridded_rows = matches!(style.grid_template_rows(), GridTrackList::Subgrid)
+        && space.subgrid_rows.is_some();
     let width_value = axis_value(style, mode, Axis::Columns);
     let orthogonal_auto_inline = width_value.is_auto_sizing()
         && (space.orthogonal || crate::fc::block::fits_content(ctx, id, space));
@@ -748,7 +748,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         None
     } else {
         style
-            .aspect_ratio
+            .aspect_ratio()
             .filter(|r| r.is_finite() && *r > 0.0)
             .and_then(|ratio| {
                 if explicit_b.is_some() || !axis_value(style, mode, Axis::Rows).is_auto_sizing() {
@@ -766,16 +766,16 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             })
     };
     let definite_b = explicit_b.or(derived_b);
-    let inherited_c = subgrid(&style.grid_template_columns, space.subgrid_cols.as_ref())
+    let inherited_c = subgrid(style.grid_template_columns(), space.subgrid_cols.as_ref())
         .map(|t| subgrid_content_tracks(t, style, mode, dir, Axis::Columns, Some(content_i)));
-    let inherited_r = subgrid(&style.grid_template_rows, space.subgrid_rows.as_ref())
+    let inherited_r = subgrid(style.grid_template_rows(), space.subgrid_rows.as_ref())
         .map(|t| subgrid_content_tracks(t, style, mode, dir, Axis::Rows, definite_b));
     let gap_c = inherited_c.as_ref().map_or_else(
-        || style.column_gap.resolve(content_i).max(0.0),
+        || style.column_gap().resolve(content_i).max(0.0),
         |g| g.gutter,
     );
     let gap_r = inherited_r.as_ref().map_or_else(
-        || style.row_gap.resolve(definite_b.unwrap_or(0.0)).max(0.0),
+        || style.row_gap().resolve(definite_b.unwrap_or(0.0)).max(0.0),
         |g| g.gutter,
     );
     let row_max_basis = explicit_b
@@ -787,7 +787,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         None
     };
     let nc = track_count(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         space.subgrid_cols.as_ref(),
         Some(content_i),
         Some(content_i),
@@ -800,7 +800,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         nc.max(area_extent(style, Axis::Columns))
     };
     let nr = track_count(
-        &style.grid_template_rows,
+        style.grid_template_rows(),
         space.subgrid_rows.as_ref(),
         definite_b,
         row_max_basis,
@@ -813,14 +813,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         nr.max(area_extent(style, Axis::Rows))
     };
     let mut col_defs = expanded_tracks(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         Some(content_i),
         Some(content_i),
         None,
         gap_c,
     );
     let mut row_defs = expanded_tracks(
-        &style.grid_template_rows,
+        style.grid_template_rows(),
         definite_b,
         row_max_basis,
         row_min_basis,
@@ -828,7 +828,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     );
     let col_auto = auto_repeat_iterations(style, Axis::Columns, col_defs.len());
     let row_auto = auto_repeat_iterations(style, Axis::Rows, row_defs.len());
-    let mut col_names = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
+    let mut col_names = if matches!(style.grid_template_columns(), GridTrackList::Subgrid) {
         if inherited_c.is_some() {
             subgrid_line_names(style, Axis::Columns, nc)
         } else {
@@ -837,7 +837,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     } else {
         axis_line_names(style, Axis::Columns, col_defs.len(), col_auto)
     };
-    let mut row_names = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+    let mut row_names = if matches!(style.grid_template_rows(), GridTrackList::Subgrid) {
         if inherited_r.is_some() {
             subgrid_line_names(style, Axis::Rows, nr)
         } else {
@@ -893,7 +893,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let mut col_keep: Option<Vec<bool>> = None;
     let mut row_keep: Option<Vec<bool>> = None;
     if let Some(keep) = collapsed_auto_fit(
-        &style.grid_template_columns,
+        style.grid_template_columns(),
         co,
         &items,
         Axis::Columns,
@@ -910,7 +910,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         col_keep = Some(keep);
     }
     if let Some(keep) = collapsed_auto_fit(
-        &style.grid_template_rows,
+        style.grid_template_rows(),
         ro,
         &items,
         Axis::Rows,
@@ -946,9 +946,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     );
     let col_auto_tracks = auto_tracks(style, Axis::Columns);
     let row_auto_tracks = auto_tracks(style, Axis::Rows);
-    let ctracks = if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
+    let ctracks = if matches!(style.grid_template_columns(), GridTrackList::Subgrid) {
         tracks(
-            &style.grid_template_columns,
+            style.grid_template_columns(),
             col_auto_tracks,
             size.cols,
             co,
@@ -962,9 +962,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     } else {
         tracks_from_defs(&col_defs, col_auto_tracks, size.cols, co, Some(content_i))
     };
-    let rtracks = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+    let rtracks = if matches!(style.grid_template_rows(), GridTrackList::Subgrid) {
         tracks(
-            &style.grid_template_rows,
+            style.grid_template_rows(),
             row_auto_tracks,
             size.rows,
             ro,
@@ -992,7 +992,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         gap_c,
         Some(content_i),
         false,
-        style.justify_content,
+        style.justify_content(),
     );
     let subgrid_intrinsic_cols = matches!(
         width_value,
@@ -1012,7 +1012,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .padding(pe(padding))
             .border(pe(border))
             .margin(pe(margin))
-            .z_index(style.z_index)
+            .z_index(style.z_index())
             .stacking_context(ctx.creates_stacking_context(id))
             .positioned(style.position != PositionKind::Static)
             .float(style.float != crate::style_extract::FloatSide::None && !is_placed)
@@ -1074,11 +1074,11 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         gap_r,
         row_avail,
         definite_b.is_none(),
-        style.align_content,
+        style.align_content(),
     );
     let rows_have_flex = rtracks.iter().any(is_flexible);
     let rows_stretch = matches!(
-        style.align_content,
+        style.align_content(),
         AlignValue::Normal | AlignValue::Stretch
     );
     let rows_used = rows.iter().sum::<f32>() + gap_r * rows.len().saturating_sub(1) as f32;
@@ -1100,7 +1100,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             gap_r,
             Some(available),
             definite_b.is_none(),
-            style.align_content,
+            style.align_content(),
         ),
         _ => rows,
     };
@@ -1134,7 +1134,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     };
     let content_b = content_b.max(min_b).min(max_b.max(min_b));
     let final_gap_r = if definite_b.is_none() && inherited_r.is_none() {
-        style.row_gap.resolve(content_b).max(0.0)
+        style.row_gap().resolve(content_b).max(0.0)
     } else {
         gap_r
     };
@@ -1146,7 +1146,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             let own = if style.column_gap_normal() {
                 parent_gutter
             } else {
-                style.column_gap.resolve(content_i).max(0.0)
+                style.column_gap().resolve(content_i).max(0.0)
             };
             push_gap_entry(&mut gaps.cols, 0, nc, (own - parent_gutter) * 0.5);
         }
@@ -1159,7 +1159,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             let own = if style.row_gap_normal() {
                 parent_gutter
             } else {
-                style.row_gap.resolve(content_b).max(0.0)
+                style.row_gap().resolve(content_b).max(0.0)
             };
             push_gap_entry(&mut gaps.rows, 0, nr, (own - parent_gutter) * 0.5);
         }
@@ -1170,14 +1170,14 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let own_gap_c = if style.column_gap_normal() {
         gap_c
     } else {
-        style.column_gap.resolve(content_i).max(0.0)
+        style.column_gap().resolve(content_i).max(0.0)
     };
     let own_gap_r = if style.row_gap_normal() {
         final_gap_r
     } else {
-        style.row_gap.resolve(content_b).max(0.0)
+        style.row_gap().resolve(content_b).max(0.0)
     };
-    let rows_have_pct = match &style.grid_template_rows {
+    let rows_have_pct = match style.grid_template_rows() {
         GridTrackList::Tracks(v) => v.iter().any(track_pct),
         GridTrackList::AutoRepeat {
             before,
@@ -1189,9 +1189,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     };
     let rows = if definite_b.is_none() && rows_have_pct {
         let basis = Some(content_b);
-        let pct_tracks = if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+        let pct_tracks = if matches!(style.grid_template_rows(), GridTrackList::Subgrid) {
             tracks(
-                &style.grid_template_rows,
+                style.grid_template_rows(),
                 row_auto_tracks,
                 size.rows,
                 ro,
@@ -1215,7 +1215,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             final_gap_r,
             basis,
             false,
-            style.align_content,
+            style.align_content(),
         )
     } else {
         rows
@@ -1244,7 +1244,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             continue;
         }
         let row_dep = child_style.writing_mode.is_vertical() != mode.is_vertical()
-            || child_style.aspect_ratio.is_some()
+            || child_style.aspect_ratio().is_some()
             || matches!(node.kind, BoxKind::Replaced);
         let basis = row_span_size(&rows, item.y, item.row.span, final_gap_r);
         // An indefinite row resolves percentage heights below the item only now.
@@ -1273,7 +1273,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             &measure_space,
             mode,
             dir,
-            style.align_items,
+            style.align_items(),
             basis,
             false,
         );
@@ -1299,7 +1299,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             continue;
         }
         let row_dep = child_style.writing_mode.is_vertical() != mode.is_vertical()
-            || child_style.aspect_ratio.is_some()
+            || child_style.aspect_ratio().is_some()
             || matches!(node.kind, BoxKind::Replaced);
         if !row_dep {
             continue;
@@ -1325,7 +1325,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             measure_space.as_ref().unwrap_or(&item_space),
             mode,
             dir,
-            style.align_items,
+            style.align_items(),
             basis,
             false,
         );
@@ -1349,7 +1349,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             gap_c,
             Some(content_i),
             false,
-            style.justify_content,
+            style.justify_content(),
         );
     }
     if needs_col_reresolve
@@ -1380,7 +1380,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         gap_c,
         ox,
         content_i,
-        style.justify_content,
+        style.justify_content(),
         style.justify_content_safe(),
         true,
         mode,
@@ -1391,7 +1391,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         final_gap_r,
         oy,
         content_b,
-        style.align_content,
+        style.align_content(),
         style.align_content_safe(),
         false,
         mode,
@@ -1429,8 +1429,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             inline: pad_log.inline_start,
             block: pad_log.block_start,
         },
-        justify_items: style.justify_items,
-        align_items: style.align_items,
+        justify_items: style.justify_items(),
+        align_items: style.align_items(),
         justify_items_safe: style.justify_items_safe(),
         align_items_safe: style.align_items_safe(),
         mode,
@@ -1540,7 +1540,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 let child_gap = if child_style.column_gap_normal() {
                     own_gap_c
                 } else {
-                    child_style.column_gap.resolve(child_content_i).max(0.0)
+                    child_style.column_gap().resolve(child_content_i).max(0.0)
                 };
                 push_gap_entry(
                     &mut cols,
@@ -1556,7 +1556,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 let child_gap = if child_style.row_gap_normal() {
                     own_gap_r
                 } else {
-                    child_style.row_gap.resolve(child_content_b).max(0.0)
+                    child_style.row_gap().resolve(child_content_b).max(0.0)
                 };
                 push_gap_entry(
                     &mut rows,
@@ -1592,8 +1592,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 subgrid_cols: sub_c,
                 subgrid_rows: sub_r,
                 subgrid_gaps: child_gaps,
-                justify_items: style.justify_items,
-                align_items: style.align_items,
+                justify_items: style.justify_items(),
+                align_items: style.align_items(),
                 justify_items_safe: style.justify_items_safe(),
                 align_items_safe: style.align_items_safe(),
                 central_baseline: style.uses_central_baseline(),
@@ -1902,14 +1902,14 @@ fn collect(
         let child_style = boxes.style_by_id(child.style_id);
         let oof = is_oof(child_style);
         let col = resolve_axis(
-            child_style.grid_column,
+            child_style.grid_column(),
             child_style.grid_rare(),
             Axis::Columns,
             col_names,
             nc,
         );
         let row = resolve_axis(
-            child_style.grid_row,
+            child_style.grid_row(),
             child_style.grid_rare(),
             Axis::Rows,
             row_names,
@@ -1919,11 +1919,11 @@ fn collect(
             !oof && matches!(list, GridTrackList::Subgrid) && inherited.is_some()
         };
         let sub_cols = subgridded(
-            &parent_style.grid_template_columns,
+            parent_style.grid_template_columns(),
             space.subgrid_cols.as_ref(),
         );
         let sub_rows = subgridded(
-            &parent_style.grid_template_rows,
+            parent_style.grid_template_rows(),
             space.subgrid_rows.as_ref(),
         );
         let col_unclamped = col.start;
@@ -1938,7 +1938,7 @@ fn collect(
         } else {
             row
         };
-        let flow_line = if parent_style.grid_auto_flow_column {
+        let flow_line = if parent_style.grid_auto_flow_column() {
             if sub_cols {
                 col_unclamped
             } else {
@@ -2011,7 +2011,7 @@ fn collect(
                 measure_space,
                 mode,
                 dir,
-                parent_style.align_items,
+                parent_style.align_items(),
                 block_basis,
                 false,
             )
@@ -2034,7 +2034,7 @@ fn collect(
             own_col: None,
             tried: None,
         };
-        all.push((child_style.order, order, oof, item));
+        all.push((child_style.order(), order, oof, item));
     }
     all.sort_by_key(|entry| (entry.0, entry.1));
     let (mut flow, mut oof) = (Vec::new(), Vec::new());
@@ -2135,12 +2135,12 @@ fn merge_inherited_names(
     row_names: &mut Vec<Vec<String>>,
 ) {
     let inherited = |rows: bool| SUBGRID_NAMES.with(|map| map.borrow().get(&(id, rows)).cloned());
-    if matches!(style.grid_template_columns, GridTrackList::Subgrid) {
+    if matches!(style.grid_template_columns(), GridTrackList::Subgrid) {
         if let Some(names) = inherited(false) {
             *col_names = merge_subgrid_names(names, col_names);
         }
     }
-    if matches!(style.grid_template_rows, GridTrackList::Subgrid) {
+    if matches!(style.grid_template_rows(), GridTrackList::Subgrid) {
         if let Some(names) = inherited(true) {
             *row_names = merge_subgrid_names(names, row_names);
         }
@@ -2242,7 +2242,7 @@ fn contribution(
     block_basis: Option<f32>,
     measure_block: bool,
 ) -> Contribution {
-    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(None).max(0.0));
     let replaced = ctx
         .boxes
         .get(id)
@@ -2282,7 +2282,7 @@ fn contribution(
         let mut inline_size = logical_size.inline;
         let ratio = crate::fc::replaced_oof::effective_ratio(s, ctx.boxes.meta(id))
             .filter(|v| v.is_finite() && *v > 0.0);
-        if width_auto && height_auto && s.align_self == AlignValue::Stretch {
+        if width_auto && height_auto && s.align_self() == AlignValue::Stretch {
             if let (Some(r), Some(basis)) = (ratio, block_basis) {
                 let b = s.border.map(|v| v.max(0.0));
                 let pb = logical(add(p, b), mode, dir);
@@ -2377,7 +2377,7 @@ fn contribution(
     let stretched = block_basis.filter(|_| {
         s.writing_mode.is_vertical() == mode.is_vertical()
             && auto_or_stretch(axis_value(s, mode, Axis::Rows))
-            && effective(s.align_self, align_items, false) == AlignValue::Stretch
+            && effective(s.align_self(), align_items, false) == AlignValue::Stretch
             && auto_count(m.block_start, m.block_end) == 0
     });
     let stretched_b = stretched.map(|area| (area - mb - pb.block_start - pb.block_end).max(0.0));
@@ -2584,14 +2584,14 @@ pub(crate) fn axis_value(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthP
 }
 pub(crate) fn axis_min(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
     match (mode.is_vertical(), axis) {
-        (false, Axis::Columns) | (true, Axis::Rows) => s.min_width,
-        (false, Axis::Rows) | (true, Axis::Columns) => s.min_height,
+        (false, Axis::Columns) | (true, Axis::Rows) => s.min_width(),
+        (false, Axis::Rows) | (true, Axis::Columns) => s.min_height(),
     }
 }
 pub(crate) fn axis_max(s: &BoxStyle, mode: WritingMode, axis: Axis) -> LengthPctAuto {
     match (mode.is_vertical(), axis) {
-        (false, Axis::Columns) | (true, Axis::Rows) => s.max_width,
-        (false, Axis::Rows) | (true, Axis::Columns) => s.max_height,
+        (false, Axis::Columns) | (true, Axis::Rows) => s.max_width(),
+        (false, Axis::Rows) | (true, Axis::Columns) => s.max_height(),
     }
 }
 pub(crate) fn resolve_non_pct(value: LengthPctAuto) -> Option<f32> {
@@ -2603,7 +2603,7 @@ pub(crate) fn resolve_non_pct(value: LengthPctAuto) -> Option<f32> {
 }
 
 fn transferred_inline_min(s: &BoxStyle, space: &ConstraintSpace) -> Option<f32> {
-    let ratio = s.aspect_ratio.filter(|r| r.is_finite() && *r > 0.0)?;
+    let ratio = s.aspect_ratio().filter(|r| r.is_finite() && *r > 0.0)?;
     let mode = s.writing_mode;
     let inline_value = axis_value(s, mode, Axis::Columns);
     if !matches!(
@@ -2619,7 +2619,7 @@ fn transferred_inline_min(s: &BoxStyle, space: &ConstraintSpace) -> Option<f32> 
     let min_block = axis_min(s, mode, Axis::Rows)
         .resolve(space.pct_block)
         .filter(|v| v.is_finite())?;
-    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(None).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, s.direction);
     let inset_b = pb.block_start + pb.block_end;
@@ -2811,8 +2811,8 @@ fn line_index(line: GridLine, count: usize) -> Option<isize> {
 
 pub(crate) fn auto_tracks<'a>(style: &'a BoxStyle, axis: Axis) -> &'a [TrackSize] {
     let single = match axis {
-        Axis::Columns => &style.grid_auto_columns,
-        Axis::Rows => &style.grid_auto_rows,
+        Axis::Columns => style.grid_auto_columns(),
+        Axis::Rows => style.grid_auto_rows(),
     };
     let list = style.grid_rare().map(|grid| match axis {
         Axis::Columns => grid.auto_columns.as_slice(),
@@ -2833,8 +2833,8 @@ pub(crate) fn area_extent(style: &BoxStyle, axis: Axis) -> usize {
 
 pub(crate) fn auto_repeat_iterations(style: &BoxStyle, axis: Axis, expanded_len: usize) -> usize {
     let list = match axis {
-        Axis::Columns => &style.grid_template_columns,
-        Axis::Rows => &style.grid_template_rows,
+        Axis::Columns => style.grid_template_columns(),
+        Axis::Rows => style.grid_template_rows(),
     };
     match list {
         GridTrackList::AutoRepeat {
@@ -3077,8 +3077,8 @@ pub(crate) fn track_pct(t: &TrackSize) -> bool {
 /// Whether an item takes over tracks of its grid. `subgrid` means nothing on other boxes.
 fn is_subgrid_in(style: &BoxStyle, axis: Axis) -> bool {
     let list = match axis {
-        Axis::Columns => &style.grid_template_columns,
-        Axis::Rows => &style.grid_template_rows,
+        Axis::Columns => style.grid_template_columns(),
+        Axis::Rows => style.grid_template_rows(),
     };
     matches!(style.display, DisplayMode::Grid | DisplayMode::InlineGrid)
         && matches!(list, GridTrackList::Subgrid)
@@ -3092,7 +3092,7 @@ pub(crate) fn expanded_tracks(
     gap: f32,
 ) -> Vec<TrackSize> {
     match list {
-        GridTrackList::Tracks(v) => v.clone(),
+        GridTrackList::Tracks(v) => v.to_vec(),
         GridTrackList::AutoRepeat {
             before,
             repeated,
@@ -3102,7 +3102,7 @@ pub(crate) fn expanded_tracks(
             let count = auto_repeat_count(
                 repeated, before, after, pct_basis, max_basis, min_basis, gap,
             );
-            let mut out = before.clone();
+            let mut out = before.to_vec();
             for _ in 0..count {
                 for track in repeated {
                     if out.len() >= MAX_TRACKS {
@@ -3162,7 +3162,7 @@ fn subgrid_content_tracks(
             gutter: parent.gutter,
         };
     }
-    let p = style.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
+    let p = style.padding().map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = style.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(style.margin, basis, mode, dir);
@@ -3230,8 +3230,8 @@ pub(crate) fn place(
             occ.mark(i.y, i.x, i.row.span, i.col.span);
         }
     }
-    let column_flow = style.grid_auto_flow_column;
-    let dense = style.grid_auto_flow_dense;
+    let column_flow = style.grid_auto_flow_column();
+    let dense = style.grid_auto_flow_dense();
     place_line_locked_items(items, &mut occ, column_flow, dense, (ro, co));
     let base_rows = nr.saturating_add(ro);
     let base_cols = nc.saturating_add(co);
@@ -4499,9 +4499,9 @@ fn trial_space(
     sub_c: Option<SubgridTracks>,
 ) -> ConstraintSpace {
     let (mode, dir) = (container.writing_mode, container.direction);
-    let justify_items = container.justify_items;
+    let justify_items = container.justify_items();
     let basis = Some(ai);
-    let p = style.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
+    let p = style.padding().map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = style.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(style.margin, basis, mode, dir);
@@ -4509,7 +4509,7 @@ fn trial_space(
     let im = [m.inline_start.unwrap_or(0.0), m.inline_end.unwrap_or(0.0)];
     let ic = auto_count(m.inline_start, m.inline_end);
     let ja = effective(
-        style.justify_self,
+        style.justify_self(),
         justify_items,
         alignment_replaced(ctx, item.id),
     );
@@ -4528,14 +4528,14 @@ fn trial_space(
             fit_content_inline(item, ii, im, avail)
         }
     });
-    let wi = if style.aspect_ratio.is_some() && !alignment_replaced(ctx, item.id) {
+    let wi = if style.aspect_ratio().is_some() && !alignment_replaced(ctx, item.id) {
         let stretches = ja == AlignValue::Stretch && ic == 0 && auto_i;
         let axis = RowlessInline {
             area: ai,
             available: avail,
             margins: im,
             size: iw,
-            stretch: stretches.then(|| stretches_explicitly(style.justify_self, justify_items)),
+            stretch: stretches.then(|| stretches_explicitly(style.justify_self(), justify_items)),
         };
         rowless_inline_size(item, style, mode, pb, axis)
     } else {
@@ -4590,7 +4590,7 @@ fn leave_height_open(space: &mut ConstraintSpace) {
 
 fn has_percentage_edges(s: &BoxStyle) -> bool {
     s.margin.iter().any(|v| v.has_percentage())
-        || s.padding.iter().any(|v| match v {
+        || s.padding().iter().any(|v| match v {
             LengthPct::Percent(_)
             | LengthPct::Calc { .. }
             | LengthPct::MinConstPct { .. }
@@ -4615,7 +4615,7 @@ fn has_sticky_box(boxes: &crate::box_tree::BoxTree, id: BoxId) -> bool {
 }
 
 fn has_pct_rows(style: &BoxStyle) -> bool {
-    match &style.grid_template_rows {
+    match style.grid_template_rows() {
         GridTrackList::Tracks(v) => v.iter().any(track_pct),
         GridTrackList::AutoRepeat {
             before,
@@ -4726,7 +4726,7 @@ fn measure_auto_row_heights(
             continue;
         };
         let ai = (span_size(cols, item.x, item.col.span, gap_c) - item.inset_i).max(0.0);
-        let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
+        let p = s.padding().map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
         let b = s.border.map(|v| v.max(0.0));
         let pb = logical(add(p, b), mode, dir);
         let inset_b = pb.block_start + pb.block_end;
@@ -4770,7 +4770,7 @@ fn measure_auto_row_heights(
         if s.writing_mode.is_vertical() != mode.is_vertical() {
             continue;
         }
-        let align_b = effective(s.align_self, style.align_items, false);
+        let align_b = effective(s.align_self(), style.align_items(), false);
         // A percentage size in an auto row depends on the row, so it cannot shape its baseline.
         let is_cyclic =
             axis_value(s, mode, Axis::Rows).has_percentage() && !rows_are_fixed(item, rows);
@@ -4796,7 +4796,7 @@ fn measure_auto_row_heights(
         let m = logical_margins(s.margin, Some(ai), mode, dir);
         let auto_inline = axis_value(s, mode, Axis::Columns).is_auto_sizing();
         let stretched_fixed = rows_are_fixed(item, rows)
-            && effective(s.align_self, style.align_items, false) == AlignValue::Stretch
+            && effective(s.align_self(), style.align_items(), false) == AlignValue::Stretch
             && auto_count(m.block_start, m.block_end) == 0
             && auto_inline
             && axis_value(s, mode, Axis::Rows).is_auto_sizing();
@@ -4832,8 +4832,8 @@ fn measure_auto_row_heights(
         let sub_c = sub_col.then(|| subgrid_slice(cols, item.x, item.col.span, gap_c));
         let auto_inline_stretches = auto_inline
             && effective(
-                s.justify_self,
-                style.justify_items,
+                s.justify_self(),
+                style.justify_items(),
                 alignment_replaced(ctx, item.id),
             ) == AlignValue::Stretch;
         let (height, baseline, last_baseline, probed_inline) = if replaced && !auto_inline_stretches
@@ -4888,7 +4888,7 @@ fn measure_auto_row_heights(
                 Some(probed.inline_size(mode)),
             )
         };
-        let p = s.padding.map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
+        let p = s.padding().map(|v| v.resolve_or_zero(Some(ai)).max(0.0));
         let b = s.border.map(|v| v.max(0.0));
         let pb = logical(add(p, b), mode, dir);
         let inset_b = pb.block_start + pb.block_end;
@@ -5046,7 +5046,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let s = limited.as_deref().unwrap_or(s);
     let natural_b = i.contribution.natural_b.unwrap_or(i.contribution.max_b);
     let basis = Some(ai);
-    let p = s.padding.map(|v| v.resolve_or_zero(basis).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(basis).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let orthogonal = s.writing_mode.is_vertical() != mode.is_vertical();
@@ -5089,22 +5089,28 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let ratio =
         crate::fc::replaced_oof::effective_ratio(s, meta).filter(|v| v.is_finite() && *v > 0.0);
     let has_natural = meta.natural_width.is_some() || meta.natural_height.is_some();
-    let (ja, ja_safe) = match s.justify_self {
+    let (ja, ja_safe) = match s.justify_self() {
         AlignValue::Auto | AlignValue::Normal if replaced && ratio.is_some() && !has_natural => {
             let value = match ji {
                 AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch,
                 value => value,
             };
-            let safe = if s.justify_self == AlignValue::Auto {
+            let safe = if s.justify_self() == AlignValue::Auto {
                 ji_safe
             } else {
                 s.justify_self_safe()
             };
             (value, safe)
         }
-        _ => effective_safe(s.justify_self, ji, replaced, s.justify_self_safe(), ji_safe),
+        _ => effective_safe(
+            s.justify_self(),
+            ji,
+            replaced,
+            s.justify_self_safe(),
+            ji_safe,
+        ),
     };
-    let (aa, aa_safe) = effective_safe(s.align_self, al, replaced, s.align_self_safe(), al_safe);
+    let (aa, aa_safe) = effective_safe(s.align_self(), al, replaced, s.align_self_safe(), al_safe);
     let align_i = ja;
     let (ja, ja_safe) = if orthogonal {
         match ja {
@@ -5237,9 +5243,9 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
             area: (ia, ba),
             stretch: (
                 (ja == AlignValue::Stretch && ic == 0 && auto_i)
-                    .then(|| subgridded_cols || stretches_explicitly(s.justify_self, ji)),
+                    .then(|| subgridded_cols || stretches_explicitly(s.justify_self(), ji)),
                 (aa == AlignValue::Stretch && bc == 0 && auto_b)
-                    .then(|| subgridded_rows || stretches_explicitly(s.align_self, al)),
+                    .then(|| subgridded_rows || stretches_explicitly(s.align_self(), al)),
             ),
             content: (
                 if replaced && crate::fc::replaced_oof::fills_available(s, ctx.boxes.meta(i.id)) {
@@ -5723,7 +5729,7 @@ pub(crate) fn relative_offset(
     if style.position != PositionKind::Relative {
         return (0.0, 0.0);
     }
-    let [top, right, bottom, left] = style.inset;
+    let [top, right, bottom, left] = style.inset();
     let (left, right) = (
         left.resolve(Some(cb_inline)),
         right.resolve(Some(cb_inline)),
@@ -6005,8 +6011,8 @@ fn oof_axis_lines(
         _ => (None, None),
     };
     let lines = match axis {
-        Axis::Columns => style.grid_column,
-        Axis::Rows => style.grid_row,
+        Axis::Columns => style.grid_column(),
+        Axis::Rows => style.grid_row(),
     };
     let a = axis_line(lines.0, named_start, names, explicit, true);
     let b = axis_line(lines.1, named_end, names, explicit, false);
@@ -6120,14 +6126,14 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let child_mode = child_style.writing_mode;
         let replaced = alignment_replaced(ctx, i.id);
         let (ja, ja_safe) = effective_safe(
-            child_style.justify_self,
+            child_style.justify_self(),
             grid.justify_items,
             replaced,
             child_style.justify_self_safe(),
             grid.justify_items_safe,
         );
         let (aa, aa_safe) = effective_safe(
-            child_style.align_self,
+            child_style.align_self(),
             grid.align_items,
             replaced,
             child_style.align_self_safe(),
@@ -6447,7 +6453,7 @@ fn oof_child_size(
             cb.width
         };
         let padding = style
-            .padding
+            .padding()
             .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
         let border = style.border.map(|v| v.max(0.0));
         let [pt, pr, pb, pl] = padding;
@@ -6498,7 +6504,7 @@ fn oof_axis_size(
     let value = axis_value(s, mode, axis)
         .resolve(Some(basis))
         .filter(|v| v.is_finite())?;
-    let p = s.padding.map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
+    let p = s.padding().map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
     let b = s.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let inset = if axis == Axis::Columns {
@@ -6970,7 +6976,7 @@ pub(crate) fn border_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
 }
 pub(crate) fn edges(s: &BoxStyle, basis: Option<f32>) -> (E4, E4, E4) {
     (
-        s.padding.map(|v| v.resolve_or_zero(basis).max(0.0)),
+        s.padding().map(|v| v.resolve_or_zero(basis).max(0.0)),
         s.border.map(|v| v.max(0.0)),
         s.margin
             .map(|v| v.resolve(basis).filter(|n| n.is_finite()).unwrap_or(0.0)),
@@ -7128,15 +7134,22 @@ mod tests {
             BoxStyle {
                 display: DisplayMode::Grid,
                 width: LengthPctAuto::Px(400.0),
-                column_gap: LengthPct::Px(10.0),
-                grid_template_columns: GridTrackList::Tracks(vec![
-                    TrackSize::Px(50.0),
-                    TrackSize::Percent(0.25),
-                    TrackSize::Fr(1.0),
-                    TrackSize::Fr(2.0),
-                ]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.column_gap = LengthPct::Px(10.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(
+                    vec![
+                        TrackSize::Px(50.0),
+                        TrackSize::Percent(0.25),
+                        TrackSize::Fr(1.0),
+                        TrackSize::Fr(2.0),
+                    ]
+                    .into(),
+                );
+            }),
         );
         child(&mut t, root, BoxStyle::default());
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
@@ -7159,28 +7172,41 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(120.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(40.0); 3]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(20.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(40.0); 3].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(20.0)].into());
+            }),
         );
         let positive = child(
             &mut t,
             root,
             BoxStyle {
-                grid_column: (GridLine::Line(2), GridLine::Line(3)),
-                grid_row: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         let negative = child(
             &mut t,
             root,
             BoxStyle {
-                grid_column: (GridLine::Line(-1), GridLine::Span(2)),
-                grid_row: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(-1), GridLine::Span(2));
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         assert_eq!(info(&f, r).col_sizes.len(), 5);
@@ -7195,9 +7221,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2].into());
+            }),
         );
         for _ in 0..3 {
             child(
@@ -7212,15 +7242,18 @@ mod tests {
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         assert_eq!(info(&f, r).row_sizes.len(), 2);
         let mut t = BoxTree::new();
-        let root = grid(
-            &mut t,
-            BoxStyle {
+        let root = grid(&mut t, {
+            let mut __style = BoxStyle {
                 height: LengthPctAuto::Px(80.0),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(40.0); 2]),
-                grid_auto_flow_column: true,
                 ..BoxStyle::default()
-            },
-        );
+            };
+            __style = __style.with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(40.0); 2].into());
+            });
+            __style.set_grid_auto_flow_column(true);
+            __style
+        });
         for _ in 0..3 {
             child(&mut t, root, BoxStyle::default());
         }
@@ -7233,34 +7266,45 @@ mod tests {
     }
     fn dense_case(dense: bool) -> (f32, f32) {
         let mut t = BoxTree::new();
-        let root = grid(
-            &mut t,
-            BoxStyle {
+        let root = grid(&mut t, {
+            let mut __style = BoxStyle {
                 width: LengthPctAuto::Px(150.0),
-                row_gap: LengthPct::Px(10.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(50.0); 3]),
-                grid_auto_flow_dense: dense,
                 ..BoxStyle::default()
-            },
+            };
+            __style = __style.with_rare_field(|rare| {
+                rare.row_gap = LengthPct::Px(10.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(50.0); 3].into());
+            });
+            __style.set_grid_auto_flow_dense(dense);
+            __style
+        });
+        child(
+            &mut t,
+            root,
+            BoxStyle {
+                height: LengthPctAuto::Px(10.0),
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         child(
             &mut t,
             root,
             BoxStyle {
-                grid_column: (GridLine::Line(2), GridLine::Line(3)),
-                grid_row: (GridLine::Line(1), GridLine::Line(2)),
                 height: LengthPctAuto::Px(10.0),
                 ..BoxStyle::default()
-            },
-        );
-        child(
-            &mut t,
-            root,
-            BoxStyle {
-                grid_column: (GridLine::Span(2), GridLine::Auto),
-                height: LengthPctAuto::Px(10.0),
-                ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Span(2), GridLine::Auto);
+            }),
         );
         let last = child(
             &mut t,
@@ -7282,13 +7326,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(213.0),
-                column_gap: LengthPct::Px(13.0),
-                grid_template_columns: GridTrackList::Tracks(vec![
-                    TrackSize::Px(80.0),
-                    TrackSize::Px(120.0),
-                ]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.column_gap = LengthPct::Px(13.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns =
+                    GridTrackList::Tracks(vec![TrackSize::Px(80.0), TrackSize::Px(120.0)].into());
+            }),
         );
         let (f, r) = layout(&t, parent, &space(800.0, 600.0));
         let p = info(&f, r).clone();
@@ -7301,9 +7347,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(250.0),
-                grid_template_columns: GridTrackList::Subgrid,
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Subgrid;
+            }),
         );
         let (f, r) = layout(&t, sub, &cs);
         let g = info(&f, r);
@@ -7319,10 +7369,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(400.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(400.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(500.0); 10]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(400.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(500.0); 10].into());
+            }),
         );
         let ids: Vec<BoxId> = (0..10)
             .map(|_| {
@@ -7361,15 +7416,19 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(420.0),
-                column_gap: LengthPct::Px(10.0),
-                grid_template_columns: GridTrackList::AutoRepeat {
-                    auto_fit: false,
-                    before: vec![],
-                    repeated: vec![TrackSize::Px(100.0)],
-                    after: vec![],
-                },
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.column_gap = LengthPct::Px(10.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::AutoRepeat {
+                    auto_fit: false,
+                    before: vec![].into(),
+                    repeated: vec![TrackSize::Px(100.0)].into(),
+                    after: vec![].into(),
+                };
+            }),
         );
         let item = child(&mut t, fill, BoxStyle::default());
         let (f, r) = layout(&t, fill, &space(800.0, 600.0));
@@ -7382,14 +7441,18 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(400.0),
-                grid_template_columns: GridTrackList::AutoRepeat {
-                    auto_fit: true,
-                    before: vec![],
-                    repeated: vec![minmax()],
-                    after: vec![],
-                },
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::AutoRepeat {
+                    auto_fit: true,
+                    before: vec![].into(),
+                    repeated: vec![minmax()].into(),
+                    after: vec![].into(),
+                };
+            }),
         );
         let item = child(&mut t, fit, BoxStyle::default());
         let (f, r) = layout(&t, fit, &space(800.0, 600.0));
@@ -7406,36 +7469,44 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(300.0),
                 height: LengthPctAuto::Px(300.0),
-                justify_content: AlignValue::Center,
-                align_content: AlignValue::SpaceBetween,
-                grid_template_columns: GridTrackList::Tracks(vec![
-                    TrackSize::Px(50.0),
-                    TrackSize::Px(50.0),
-                ]),
-                grid_template_rows: GridTrackList::Tracks(vec![
-                    TrackSize::Px(50.0),
-                    TrackSize::Px(50.0),
-                ]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.justify_content = AlignValue::Center;
+                rare.align_content = AlignValue::SpaceBetween;
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns =
+                    GridTrackList::Tracks(vec![TrackSize::Px(50.0), TrackSize::Px(50.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(50.0), TrackSize::Px(50.0)].into());
+            }),
         );
         let first = child(
             &mut t,
             root,
             BoxStyle {
-                grid_row: (GridLine::Line(1), GridLine::Line(2)),
-                grid_column: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         let second = child(
             &mut t,
             root,
             BoxStyle {
-                grid_row: (GridLine::Line(2), GridLine::Line(3)),
-                grid_column: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         let g = info(&f, r);
@@ -7452,10 +7523,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(200.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(200.0)].into());
+            }),
         );
         let item = child(&mut t, root, BoxStyle::default());
         let inner = child(
@@ -7478,23 +7554,29 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(200.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(
             &mut t,
             root,
             BoxStyle {
                 position: PositionKind::Relative,
-                inset: [
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.inset = [
                     LengthPctAuto::Px(10.0),
                     LengthPctAuto::Auto,
                     LengthPctAuto::Auto,
                     LengthPctAuto::Px(15.0),
-                ],
-                ..BoxStyle::default()
-            },
+                ];
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, item).border_rect.x, 15.0);
@@ -7524,9 +7606,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(&mut t, root, BoxStyle::default());
         child(
@@ -7551,9 +7637,13 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
                 height: LengthPctAuto::Percent(0.5),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(
             &mut t,
@@ -7585,12 +7675,17 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(300.0),
                 height: LengthPctAuto::Px(300.0),
-                justify_content: AlignValue::Center,
-                align_content: AlignValue::Center,
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Auto]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.justify_content = AlignValue::Center;
+                rare.align_content = AlignValue::Center;
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Auto].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Auto].into());
+            }),
         );
         let item = child(
             &mut t,
@@ -7614,10 +7709,15 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(300.0),
                 height: LengthPctAuto::Px(300.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Auto]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Auto].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Auto].into());
+            }),
         );
         child(&mut t, root, BoxStyle::default());
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
@@ -7633,15 +7733,19 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(480.0),
-                column_gap: LengthPct::Px(10.0),
-                grid_template_columns: GridTrackList::AutoRepeat {
-                    auto_fit: false,
-                    before: vec![TrackSize::Px(50.0)],
-                    repeated: vec![TrackSize::Px(100.0)],
-                    after: vec![],
-                },
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.column_gap = LengthPct::Px(10.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::AutoRepeat {
+                    auto_fit: false,
+                    before: vec![TrackSize::Px(50.0)].into(),
+                    repeated: vec![TrackSize::Px(100.0)].into(),
+                    after: vec![].into(),
+                };
+            }),
         );
         let (f, r) = layout(&t, first, &space(800.0, 600.0));
         assert_eq!(info(&f, r).col_sizes.len(), 4);
@@ -7651,15 +7755,19 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(640.0),
-                column_gap: LengthPct::Px(10.0),
-                grid_template_columns: GridTrackList::AutoRepeat {
-                    auto_fit: false,
-                    before: vec![],
-                    repeated: vec![TrackSize::Px(100.0), TrackSize::Px(100.0)],
-                    after: vec![],
-                },
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.column_gap = LengthPct::Px(10.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::AutoRepeat {
+                    auto_fit: false,
+                    before: vec![].into(),
+                    repeated: vec![TrackSize::Px(100.0), TrackSize::Px(100.0)].into(),
+                    after: vec![].into(),
+                };
+            }),
         );
         let (f, r) = layout(&t, second, &space(800.0, 600.0));
         assert_eq!(info(&f, r).col_sizes.len(), 4);
@@ -7672,9 +7780,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(200.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(200.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(200.0)].into());
+            }),
         );
         let item = child(
             &mut t,
@@ -7682,7 +7794,6 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(50.0),
                 height: LengthPctAuto::Px(20.0),
-                justify_self: AlignValue::Center,
                 margin: [
                     LengthPctAuto::Px(0.0),
                     LengthPctAuto::Px(20.0),
@@ -7690,7 +7801,10 @@ mod tests {
                     LengthPctAuto::Px(10.0),
                 ],
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.justify_self = AlignValue::Center;
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, item).border_rect.x, 70.0);
@@ -7703,9 +7817,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(50.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(50.0)].into());
+            }),
         );
         let normal = child(
             &mut t,
@@ -7720,9 +7838,12 @@ mod tests {
             root,
             BoxStyle {
                 position: PositionKind::Absolute,
-                grid_column: (GridLine::Line(-3), GridLine::Span(1)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(-3), GridLine::Span(1));
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         assert_eq!(info(&f, r).col_sizes.len(), 1);
@@ -7737,10 +7858,15 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
                 height: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let img = replaced(&mut t, Some(root), BoxStyle::default(), 40.0, 20.0);
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
@@ -7755,10 +7881,14 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                min_height: LengthPctAuto::Px(200.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.min_height = LengthPctAuto::Px(200.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(&mut t, root, BoxStyle::default());
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
@@ -7771,14 +7901,16 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                max_height: LengthPctAuto::Px(50.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![
-                    TrackSize::Px(40.0),
-                    TrackSize::Px(40.0),
-                ]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.max_height = LengthPctAuto::Px(50.0);
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(40.0), TrackSize::Px(40.0)].into());
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, root).border_rect.height, 50.0);
@@ -7791,12 +7923,19 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(400.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Calc {
-                    px: 20.0,
-                    pct: 0.25,
-                }]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(
+                    vec![TrackSize::Calc {
+                        px: 20.0,
+                        pct: 0.25,
+                    }]
+                    .into(),
+                );
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(info(&f, r).col_sizes[0], 120.0);
@@ -7827,11 +7966,18 @@ mod tests {
     #[test]
     fn nested_auto_row_grids_lay_out_in_linear_time() {
         let mut t = BoxTree::new();
-        let grid_style = || BoxStyle {
-            width: LengthPctAuto::Px(100.0),
-            grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-            grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
-            ..BoxStyle::default()
+        let grid_style = || {
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Auto].into());
+            })
         };
         let root = grid(&mut t, grid_style());
         let mut parent = root;
@@ -7861,11 +8007,18 @@ mod tests {
     #[test]
     fn triple_nested_grid_auto_row_height() {
         let mut t = BoxTree::new();
-        let grid_style = || BoxStyle {
-            width: LengthPctAuto::Px(100.0),
-            grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-            grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
-            ..BoxStyle::default()
+        let grid_style = || {
+            BoxStyle {
+                width: LengthPctAuto::Px(100.0),
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Auto].into());
+            })
         };
         let g1 = grid(&mut t, grid_style());
         let g2 = add_box(&mut t, Some(g1), BoxKind::Grid, grid_style());
@@ -7893,10 +8046,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(
             &mut t,
@@ -7918,11 +8076,16 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                align_items: AlignValue::Start,
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.align_items = AlignValue::Start;
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(&mut t, root, BoxStyle::default());
         child(
@@ -7944,10 +8107,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(
             &mut t,
@@ -7982,9 +8150,9 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
                 height: LengthPctAuto::Px(100.0),
-                flags: crate::style_extract::FLAG_CLIPS_PAINT_CONTAIN,
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| rare.clips_paint_contain = true),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         assert!(f.get(r).expect("fragment").clips_overflow());
@@ -7997,13 +8165,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Calc {
-                    px: 10.0,
-                    pct: 0.5,
-                }]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Calc { px: 10.0, pct: 0.5 }].into());
+            }),
         );
         child(
             &mut t,
@@ -8025,17 +8195,23 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(200.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(200.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(200.0)].into());
+            }),
         );
         let item = child(
             &mut t,
             root,
             BoxStyle {
-                justify_self: AlignValue::Start,
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.justify_self = AlignValue::Start;
+            }),
         );
         child(
             &mut t,
@@ -8145,10 +8321,15 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(200.0),
                 height: LengthPctAuto::Px(50.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0); 2]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(50.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0); 2].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(50.0)].into());
+            }),
         );
         child(
             &mut t,
@@ -8194,9 +8375,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(150.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(50.0); 3]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(50.0); 3].into());
+            }),
         );
         child(
             &mut t,
@@ -8210,10 +8395,13 @@ mod tests {
             &mut t,
             root,
             BoxStyle {
-                grid_row: (GridLine::Line(2), GridLine::Line(3)),
                 height: LengthPctAuto::Px(10.0),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, locked).border_rect.x, 0.0);
@@ -8226,9 +8414,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let item = child(
             &mut t,
@@ -8258,10 +8450,15 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Percent(0.5)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Percent(0.5)].into());
+            }),
         );
         child(
             &mut t,
@@ -8284,24 +8481,31 @@ mod tests {
             BoxStyle {
                 width: LengthPctAuto::Px(200.0),
                 height: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0); 2]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0); 2].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2].into());
+            }),
         );
         let item = child(
             &mut t,
             root,
             BoxStyle {
                 position: PositionKind::Relative,
-                inset: [
-                    LengthPctAuto::Percent(0.1),
-                    LengthPctAuto::Auto,
-                    LengthPctAuto::Auto,
-                    LengthPctAuto::Percent(0.1),
-                ],
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.inset = [
+                    LengthPctAuto::Percent(0.1),
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Auto,
+                    LengthPctAuto::Percent(0.1),
+                ];
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         let rect = find(&f, r, item).border_rect;
@@ -8317,9 +8521,13 @@ mod tests {
             BoxStyle {
                 display: DisplayMode::Grid,
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+            }),
         );
         let with_text = child(
             &mut t,
@@ -8352,9 +8560,13 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(35.0)]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(35.0)].into());
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         assert!(matches!(
@@ -8419,30 +8631,38 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![
-                    TrackSize::Px(40.0),
-                    TrackSize::Px(60.0),
-                ]),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns =
+                    GridTrackList::Tracks(vec![TrackSize::Px(40.0), TrackSize::Px(60.0)].into());
+            }),
         );
         let first = child(
             &mut t,
             root,
             BoxStyle {
                 margin: [LengthPctAuto::Percent(0.1); 4],
-                grid_column: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         let second = child(
             &mut t,
             root,
             BoxStyle {
                 margin: [LengthPctAuto::Percent(0.1); 4],
-                grid_column: (GridLine::Line(2), GridLine::Line(3)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, first).border_rect.x, 4.0);
@@ -8457,10 +8677,14 @@ mod tests {
                 width: LengthPctAuto::Px(width),
                 height: LengthPctAuto::Px(30.0),
                 border: [0.0, 0.0, 0.0, border_left],
-                grid_row: (GridLine::Line(1), GridLine::Line(2)),
-                grid_column: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
             }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            })
         }
         let cases: Vec<(Direction, Vec<BoxStyle>, Vec<f32>)> = vec![
             (
@@ -8525,11 +8749,17 @@ mod tests {
                     direction,
                     width: LengthPctAuto::Px(100.0),
                     height: LengthPctAuto::Px(50.0),
-                    justify_items: AlignValue::Baseline,
-                    grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(100.0)]),
-                    grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Px(50.0)]),
                     ..BoxStyle::default()
-                },
+                }
+                .with_rare_field(|rare| {
+                    rare.justify_items = AlignValue::Baseline;
+                    rare.grid
+                        .get_or_insert_with(Default::default)
+                        .template_columns =
+                        GridTrackList::Tracks(vec![TrackSize::Px(100.0)].into());
+                    rare.grid.get_or_insert_with(Default::default).template_rows =
+                        GridTrackList::Tracks(vec![TrackSize::Px(50.0)].into());
+                }),
             );
             let ids: Vec<BoxId> = styles
                 .into_iter()
@@ -8553,22 +8783,31 @@ mod tests {
             &mut t,
             BoxStyle {
                 width: LengthPctAuto::Px(100.0),
-                grid_template_columns: GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2]),
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto; 2]),
-                align_items: AlignValue::Baseline,
-                justify_items: AlignValue::Start,
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.align_items = AlignValue::Baseline;
+                rare.justify_items = AlignValue::Start;
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(50.0); 2].into());
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Auto; 2].into());
+            }),
         );
         let _first = child(
             &mut t,
             root,
             BoxStyle {
                 height: LengthPctAuto::Px(28.0),
-                grid_row: (GridLine::Line(2), GridLine::Line(3)),
-                grid_column: (GridLine::Line(1), GridLine::Line(2)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(1), GridLine::Line(2));
+            }),
         );
         let subgrid = add_box(
             &mut t,
@@ -8576,20 +8815,27 @@ mod tests {
             BoxKind::Grid,
             BoxStyle {
                 writing_mode: WritingMode::VerticalLr,
-                padding: [
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.padding = [
                     LengthPct::Px(0.0),
                     LengthPct::Px(0.0),
                     LengthPct::Px(20.0),
                     LengthPct::Px(0.0),
-                ],
-                align_items: AlignValue::Start,
-                justify_items: AlignValue::Baseline,
-                grid_template_columns: GridTrackList::Subgrid,
-                grid_template_rows: GridTrackList::Tracks(vec![TrackSize::Auto]),
-                grid_row: (GridLine::Line(1), GridLine::Line(3)),
-                grid_column: (GridLine::Line(2), GridLine::Line(3)),
-                ..BoxStyle::default()
-            },
+                ];
+                rare.align_items = AlignValue::Start;
+                rare.justify_items = AlignValue::Baseline;
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Subgrid;
+                rare.grid.get_or_insert_with(Default::default).template_rows =
+                    GridTrackList::Tracks(vec![TrackSize::Auto].into());
+                rare.grid.get_or_insert_with(Default::default).row_line =
+                    (GridLine::Line(1), GridLine::Line(3));
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+            }),
         );
         let second = child(
             &mut t,
@@ -8597,9 +8843,12 @@ mod tests {
             BoxStyle {
                 writing_mode: WritingMode::HorizontalTb,
                 height: LengthPctAuto::Px(32.0),
-                grid_column: (GridLine::Line(2), GridLine::Line(3)),
                 ..BoxStyle::default()
-            },
+            }
+            .with_rare_field(|rare| {
+                rare.grid.get_or_insert_with(Default::default).column_line =
+                    (GridLine::Line(2), GridLine::Line(3));
+            }),
         );
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, second).border_rect.y, 12.0);

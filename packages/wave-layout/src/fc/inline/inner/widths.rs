@@ -156,7 +156,7 @@ fn quick_widths(
     }
     quick.quick_paragraphs += 1;
     quick.quick_bytes += bytes;
-    let indent = match style.text_indent {
+    let indent = match style.text_indent() {
         LengthPct::Px(px) => px,
         _ => 0.0,
     };
@@ -350,7 +350,7 @@ fn full_widths(
         *scratch = Some(s);
         return None;
     }
-    let indent = style.text_indent.resolve_or_zero(space.pct_inline);
+    let indent = style.text_indent().resolve_or_zero(space.pct_inline);
     let wrap = style.white_space.allows_wrap();
     let (sizes, _) = measure_items(
         &s.items,

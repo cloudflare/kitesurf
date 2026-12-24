@@ -253,21 +253,23 @@ fn first_line_overlay(base: &BoxStyle, line: &BoxStyle) -> BoxStyle {
     style.generic_family = line.generic_family;
     style.font_weight = line.font_weight;
     style.font_style = line.font_style;
-    style.font_stretch = line.font_stretch;
-    style.font_kerning = line.font_kerning;
-    style.font_ligatures = line.font_ligatures;
-    style.letter_spacing = line.letter_spacing;
-    style.word_spacing = line.word_spacing;
-    style.tab_size = line.tab_size;
-    style.tab_size_is_length = line.tab_size_is_length;
     style.line_break = line.line_break;
-    style.visibility_hidden = line.visibility_hidden;
-    style.ruby_under = line.ruby_under;
-    style.ruby_align = line.ruby_align;
-    style.ruby_overhang = line.ruby_overhang;
     style.border = line.border;
-    style.padding = line.padding;
     style.margin = line.margin;
+    style.set_rare(|rare| {
+        rare.font_stretch = line.font_stretch();
+        rare.letter_spacing = line.letter_spacing();
+        rare.word_spacing = line.word_spacing();
+        rare.tab_size = line.tab_size();
+        rare.ruby_align = line.ruby_align();
+        rare.ruby_overhang = line.ruby_overhang();
+        rare.padding = line.padding();
+    });
+    style.set_font_kerning(line.font_kerning());
+    style.set_font_ligatures(line.font_ligatures());
+    style.set_tab_size_is_length(line.tab_size_is_length());
+    style.set_visibility_hidden(line.visibility_hidden());
+    style.set_ruby_under(line.ruby_under());
     let text_flags = crate::style_extract::FLAG_TEXT_TRANSFORM_UPPERCASE
         | crate::style_extract::FLAG_TEXT_TRANSFORM_LOWERCASE
         | crate::style_extract::FLAG_TEXT_TRANSFORM_CAPITALIZE;

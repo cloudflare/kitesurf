@@ -1041,7 +1041,7 @@ impl<'a> LayoutView<'a> {
         let boxes = self.boxes?;
         let fragment = self.fragments.get(piece)?;
         let box_style = boxes.style(fragment.box_id)?;
-        query::sticky_raw_insets(self.fragments, node, box_style.inset, viewport)
+        query::sticky_raw_insets(self.fragments, node, box_style.inset(), viewport)
     }
 
     #[inline]

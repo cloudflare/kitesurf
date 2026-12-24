@@ -45,7 +45,7 @@ pub(crate) fn column_spec(
     let gap = if style.column_gap_normal() {
         style.font_size.max(0.0)
     } else {
-        style.column_gap.resolve_or_zero(Some(available)).max(0.0)
+        style.column_gap().resolve_or_zero(Some(available)).max(0.0)
     };
     let requested = usize::from(style.column_count()).clamp(1, MAX_COLUMNS);
     let auto_count = style.column_count() == 0;
@@ -165,7 +165,10 @@ impl RowSpec {
         let gap = if style.row_gap_normal() {
             style.font_size.max(0.0)
         } else {
-            style.row_gap.resolve_or_zero(Some(content_inline)).max(0.0)
+            style
+                .row_gap()
+                .resolve_or_zero(Some(content_inline))
+                .max(0.0)
         };
         let wraps = match style.column_wrap() {
             ColumnWrap::Wrap => true,
@@ -687,7 +690,7 @@ pub(crate) fn starts_column(boxes: &BoxTree, mut id: BoxId) -> bool {
         let (Some(node), Some(style)) = (boxes.get(id), boxes.style(id)) else {
             return false;
         };
-        if style.break_before.is_forced_in_columns() {
+        if style.break_before().is_forced_in_columns() {
             return true;
         }
         if !matches!(node.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
@@ -822,7 +825,7 @@ pub(crate) fn layout_columns(
     let mut row_start = 0.0f32;
     if let Some((block, offset)) = fragmentainer.filter(|_| !rows.wraps && rows.height.is_none()) {
         rows = RowSpec::of_outer_columns(block);
-        rows.may_restart = style.break_before != BreakValue::Avoid;
+        rows.may_restart = style.break_before() != BreakValue::Avoid;
         row_start = -offset;
     }
     if let Some((block, offset)) = fragmentainer.filter(|_| rows.wraps && !rows.outer) {

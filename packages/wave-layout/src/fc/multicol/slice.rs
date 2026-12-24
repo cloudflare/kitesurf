@@ -670,23 +670,23 @@ fn visit_breaks(
         .flatten();
     let mut is_uncut = false;
     if let Some(style) = style {
-        if style.break_after.is_forced_in_columns() {
+        if style.break_after().is_forced_in_columns() {
             breaks.forced.push(bottom);
         }
-        if style.break_before == BreakValue::Avoid {
+        if style.break_before() == BreakValue::Avoid {
             breaks.avoid_before.push(top);
             if height > EPS {
                 breaks.avoid.push((top, bottom));
             }
         }
-        if style.break_after == BreakValue::Avoid {
+        if style.break_after() == BreakValue::Avoid {
             breaks.avoid_before.push(bottom);
         }
         let monolithic = node.is_some_and(|n| is_monolithic(n.kind, style)) && height > EPS;
-        is_uncut = monolithic || style.break_inside == BreakValue::Avoid;
+        is_uncut = monolithic || style.break_inside() == BreakValue::Avoid;
         if monolithic {
             breaks.monolithic.push((top, bottom));
-        } else if style.break_inside == BreakValue::Avoid && height > EPS {
+        } else if style.break_inside() == BreakValue::Avoid && height > EPS {
             breaks.avoid.push((top, bottom));
         }
     }
@@ -714,8 +714,8 @@ fn visit_breaks(
     let holds_blocks = tops.is_empty()
         && node.is_some_and(|n| matches!(n.kind, BoxKind::Block | BoxKind::AnonymousBlock));
     if let Some(style) = style.filter(|_| tops.len() > 1) {
-        let orphans = usize::from(style.orphans.max(1)).min(tops.len());
-        let widows = usize::from(style.widows.max(1));
+        let orphans = usize::from(style.orphans().max(1)).min(tops.len());
+        let widows = usize::from(style.widows().max(1));
         if orphans > 1 || widows > 1 {
             breaks.paragraphs.push(Paragraph {
                 tops,
@@ -767,9 +767,9 @@ fn visit_breaks(
     }
     let is_auto = style.is_some_and(|style| {
         let (size, min) = if axis.vertical {
-            (style.width, style.min_width)
+            (style.width, style.min_width())
         } else {
-            (style.height, style.min_height)
+            (style.height, style.min_height())
         };
         size.is_auto() && min.is_auto()
     });
@@ -1137,9 +1137,9 @@ pub(super) fn end_with_column(
     };
     let style = boxes.style_by_id(node.style_id);
     let is_auto = if axis.vertical {
-        style.width.is_auto() && style.min_width.is_auto()
+        style.width.is_auto() && style.min_width().is_auto()
     } else {
-        style.height.is_auto() && style.min_height.is_auto()
+        style.height.is_auto() && style.min_height().is_auto()
     };
     let can_end = match node.kind {
         BoxKind::Table => true,
@@ -1460,9 +1460,9 @@ pub(super) fn split_fragment(
         || (cut.forced && cut_local <= old_extent + EPS && !bottom_children.is_empty());
     let own_extent = style.and_then(|s| {
         let (height, min, max) = if axis.vertical {
-            (s.width, s.min_width, s.max_width)
+            (s.width, s.min_width(), s.max_width())
         } else {
-            (s.height, s.min_height, s.max_height)
+            (s.height, s.min_height(), s.max_height())
         };
         if height.is_auto() || height.has_percentage() {
             return None;

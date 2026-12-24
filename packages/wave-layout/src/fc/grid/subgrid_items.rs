@@ -244,7 +244,7 @@ fn push_edge_insets(
 }
 
 fn frame_insets(style: &BoxStyle, mode: WritingMode, dir: Direction) -> ((f32, f32), (f32, f32)) {
-    let p = style.padding.map(|v| v.resolve_or_zero(None).max(0.0));
+    let p = style.padding().map(|v| v.resolve_or_zero(None).max(0.0));
     let b = style.border.map(|v| v.max(0.0));
     let pb = logical(add(p, b), mode, dir);
     let m = logical_margins(style.margin, None, mode, dir);
@@ -420,8 +420,8 @@ fn child_names(
         merge_subgrid_names(inherited, &subgrid_line_names(style, axis, parent_span))
     } else {
         let list = match axis {
-            Axis::Columns => &style.grid_template_columns,
-            Axis::Rows => &style.grid_template_rows,
+            Axis::Columns => style.grid_template_columns(),
+            Axis::Rows => style.grid_template_rows(),
         };
         let len = expanded_tracks(list, None, None, None, gap).len();
         let auto = auto_repeat_iterations(style, axis, len);
@@ -441,8 +441,8 @@ fn build_child_frame(
     }
     let mode = child_style.writing_mode;
     let dir = child_style.direction;
-    let gap_c = child_style.column_gap.resolve(0.0).max(0.0);
-    let gap_r = child_style.row_gap.resolve(0.0).max(0.0);
+    let gap_c = child_style.column_gap().resolve(0.0).max(0.0);
+    let gap_r = child_style.row_gap().resolve(0.0).max(0.0);
     let effective_gap_c = if child_style.column_gap_normal() {
         parent.gap_c
     } else {
@@ -493,7 +493,7 @@ fn build_child_frame(
         axes.pc_span.max(1)
     } else {
         track_count(
-            &child_style.grid_template_columns,
+            child_style.grid_template_columns(),
             None,
             None,
             None,
@@ -507,7 +507,7 @@ fn build_child_frame(
         axes.pr_span.max(1)
     } else {
         track_count(
-            &child_style.grid_template_rows,
+            child_style.grid_template_rows(),
             None,
             None,
             None,
@@ -531,7 +531,7 @@ fn build_child_frame(
     let child_pb = logical(
         add(
             child_style
-                .padding
+                .padding()
                 .map(|v| v.resolve_or_zero(None).max(0.0)),
             child_style.border.map(|v| v.max(0.0)),
         ),
@@ -558,7 +558,7 @@ fn build_child_frame(
             None
         }
     } else {
-        let defs = expanded_tracks(&child_style.grid_template_rows, None, None, None, gap_r);
+        let defs = expanded_tracks(child_style.grid_template_rows(), None, None, None, gap_r);
         definite_row_sizes(&defs, nr, gap_r, explicit_block.or(parent_row_span))
     };
     let (insets_i, insets_b) = frame_insets(child_style, mode, dir);
@@ -605,7 +605,7 @@ fn build_child_frame(
         row_sizes,
         mode,
         dir,
-        align_items: child_style.align_items,
+        align_items: child_style.align_items(),
         gap_c: effective_gap_c,
         gap_r: effective_gap_r,
         subgrid_cols,
@@ -807,7 +807,7 @@ fn build_contribution_item(
         contribution.zero_min_b = contribution.zero_min_b.map(|v| (v + inset_b).max(0.0));
     }
     let of_rows = |value: f32| if has_row { value } else { 0.0 };
-    let list = &parent_style.grid_template_columns;
+    let list = parent_style.grid_template_columns();
     let has_own_columns = !has_col
         && axes.parent_map_c.is_none()
         && !matches!(list, GridTrackList::Subgrid)
@@ -858,14 +858,14 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
             continue;
         }
         let mut col = resolve_axis(
-            child_style.grid_column,
+            child_style.grid_column(),
             child_style.grid_rare(),
             Axis::Columns,
             &frame.col_names,
             frame.nc,
         );
         let mut row = resolve_axis(
-            child_style.grid_row,
+            child_style.grid_row(),
             child_style.grid_rare(),
             Axis::Rows,
             &frame.row_names,
@@ -879,7 +879,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
         if frame.subgrid_rows {
             row = clamp_to_subgrid(row, frame.nr);
         }
-        let flow_line = if frame_style.grid_auto_flow_column {
+        let flow_line = if frame_style.grid_auto_flow_column() {
             if frame.subgrid_cols {
                 col_unclamped
             } else {
@@ -900,7 +900,7 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
             }
         });
         raw.push((
-            child_style.order,
+            child_style.order(),
             index,
             Item {
                 id: child_id,
@@ -1001,11 +1001,11 @@ pub(super) fn collect_subgrid_items(
         row_sizes: None,
         mode: root.style.writing_mode,
         dir: root.style.direction,
-        align_items: root.style.align_items,
+        align_items: root.style.align_items(),
         gap_c: root.tracks.gap_c,
         gap_r: root.tracks.gap_r,
-        subgrid_cols: matches!(root.style.grid_template_columns, GridTrackList::Subgrid),
-        subgrid_rows: matches!(root.style.grid_template_rows, GridTrackList::Subgrid),
+        subgrid_cols: matches!(root.style.grid_template_columns(), GridTrackList::Subgrid),
+        subgrid_rows: matches!(root.style.grid_template_rows(), GridTrackList::Subgrid),
         col_edge: None,
         ancestors: Vec::new(),
         row_edge: None,

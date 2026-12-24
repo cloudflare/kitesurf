@@ -827,7 +827,7 @@ fn style_hash(style: &BoxStyle) -> u64 {
     mix(&mut hash, style.position as u8 as u64);
     mix(&mut hash, style.writing_mode as u8 as u64);
     mix(&mut hash, style.flags as u64);
-    mix(&mut hash, style.letter_spacing.to_bits() as u64);
+    mix(&mut hash, style.letter_spacing().to_bits() as u64);
     hash
 }
 

@@ -22,18 +22,23 @@ pub(crate) fn is_content_size(value: LengthPctAuto) -> bool {
 /// The minimum and maximum on the inline axis of the box, or on its block axis.
 fn limits(style: &BoxStyle, inline: bool) -> [LengthPctAuto; 2] {
     if style.writing_mode.is_vertical() == inline {
-        [style.min_height, style.max_height]
+        [style.min_height(), style.max_height()]
     } else {
-        [style.min_width, style.max_width]
+        [style.min_width(), style.max_width()]
     }
 }
 
 fn set_limits(style: &mut BoxStyle, inline: bool, [min, max]: [LengthPctAuto; 2]) {
-    if style.writing_mode.is_vertical() == inline {
-        (style.min_height, style.max_height) = (min, max);
-    } else {
-        (style.min_width, style.max_width) = (min, max);
-    }
+    let vertical = style.writing_mode.is_vertical() == inline;
+    style.set_rare(|rare| {
+        if vertical {
+            rare.min_height = min;
+            rare.max_height = max;
+        } else {
+            rare.min_width = min;
+            rare.max_width = max;
+        }
+    });
 }
 
 pub(crate) fn has_block_limits(style: &BoxStyle) -> bool {
@@ -64,7 +69,7 @@ fn edges(style: &BoxStyle, inline: bool, basis: Option<f32>) -> f32 {
     } else {
         [1, 3]
     };
-    let side = |i: usize| style.padding[i].resolve_or_zero(basis).max(0.0) + style.border[i].max(0.0);
+    let side = |i: usize| style.padding()[i].resolve_or_zero(basis).max(0.0) + style.border[i].max(0.0);
     side(sides[0]) + side(sides[1])
 }
 
@@ -242,7 +247,7 @@ impl LayoutCtx<'_> {
         {
             return sizes;
         }
-        if style.padding.iter().any(|value| !matches!(value, LengthPct::Px(_))) {
+        if style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_))) {
             self.reads_room = true;
         }
         let content = self.content_sizes(id, space);

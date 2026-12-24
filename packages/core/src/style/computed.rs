@@ -86,9 +86,9 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
     let style = boxes.style(box_id)?;
     let Rounded(border) = view.border_box(piece)?;
     let list = if columns {
-        &style.grid_template_columns
+        style.grid_template_columns()
     } else {
-        &style.grid_template_rows
+        style.grid_template_rows()
     };
     if matches!(list, GridTrackList::Subgrid) {
         return None;
@@ -100,19 +100,19 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
     };
     let content = if columns {
         let width = border.width;
-        let padding = style.padding[1].resolve_or_zero(Some(width))
-            + style.padding[3].resolve_or_zero(Some(width));
+        let padding = style.padding()[1].resolve_or_zero(Some(width))
+            + style.padding()[3].resolve_or_zero(Some(width));
         (width - padding - style.border[1] - style.border[3]).max(0.0)
     } else {
         let height = border.height;
-        let padding = style.padding[0].resolve_or_zero(Some(height))
-            + style.padding[2].resolve_or_zero(Some(height));
+        let padding = style.padding()[0].resolve_or_zero(Some(height))
+            + style.padding()[2].resolve_or_zero(Some(height));
         (height - padding - style.border[0] - style.border[2]).max(0.0)
     };
     let gap = if columns {
-        style.column_gap.resolve(content).max(0.0)
+        style.column_gap().resolve(content).max(0.0)
     } else {
-        style.row_gap.resolve(content).max(0.0)
+        style.row_gap().resolve(content).max(0.0)
     };
     let mut expanded = expand_axis(list, content, gap)?;
     expanded.len = expanded.len.max(area_extent(style, columns));
@@ -140,9 +140,9 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
             continue;
         }
         let (start_line, end_line) = if columns {
-            child_style.grid_column
+            child_style.grid_column()
         } else {
-            child_style.grid_row
+            child_style.grid_row()
         };
         let index = |line: GridLine| match line {
             GridLine::Line(n) if n > 0 => Some(isize::from(n) - 1),
