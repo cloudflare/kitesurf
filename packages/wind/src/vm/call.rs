@@ -139,7 +139,7 @@ pub(crate) use callback::{
 };
 pub(crate) use enter::{push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
-pub(crate) use leave::{FastReturn, IterReturn, fast_return, return_iter_result};
+pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
 pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use start::{
@@ -537,18 +537,48 @@ fn fail_callee_ran(vm: &mut Vm, instr_pc: u32, callee: Value) -> Ran {
     }
 }
 
-/// Calls whatever `callee` is, with the arguments in the caller's window. Built-ins come first,
-/// as the loop has already called every function that only needs a frame.
-#[inline(never)]
+/// Packs call register, argument count, instruction delta and resume PC into one register.
+/// Keeps `call_known_slot` at four Wasm parameters so none spill onto the machine stack.
+#[inline(always)]
+pub(crate) const fn pack_call_site(a: u8, argc: u8, instr_pc: u32, resume_pc: u32) -> u64 {
+    let delta = resume_pc.wrapping_sub(instr_pc) & 0xFF;
+    (a as u64) | ((argc as u64) << 8) | ((delta as u64) << 16) | ((resume_pc as u64) << 32)
+}
+
+/// Packs a one-word `Call` or `CallMethodIc` site without recomputing `instr_pc` in `run_u32`.
+/// Both opcodes are one word long, so `instr_pc` is always `resume_pc.wrapping_sub(1)`.
+#[inline(always)]
+pub(crate) const fn pack_call_one(a: u8, argc: u8, resume_pc: u32) -> u64 {
+    (a as u64) | ((argc as u64) << 8) | (1u64 << 16) | ((resume_pc as u64) << 32)
+}
+
+/// Calls whatever `callee` is, with the arguments in the caller's window. Dispatches the
+/// active static VM slot to a constant-address copy so hot native calls skip VM bounds checks.
+#[inline(always)]
 pub(crate) fn call_known(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     callee: Value,
-    a: u8,
-    argc: u8,
-    instr_pc: u32,
-    resume_pc: u32,
+    site_bits: u64,
 ) -> Ran {
+    if core::ptr::eq(vm, super::slot::addr()) {
+        call_known_slot(vm, host, callee, site_bits)
+    } else {
+        call_known_slow(vm, host, callee, site_bits)
+    }
+}
+
+#[inline(never)]
+fn call_known_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+) -> Ran {
+    let a = site_bits as u8;
+    let argc = (site_bits >> 8) as u8;
+    let resume_pc = (site_bits >> 32) as u32;
+    let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
     let Some(caller) = vm.frames.last() else {
         return Ran::Unhandled;
     };
@@ -558,21 +588,28 @@ pub(crate) fn call_known(
         return fail_callee_ran(vm, instr_pc, callee);
     };
     vm.safe_point(host);
-    if Some(callee_id) == vm.intrinsics.function_call
-        && argc >= 3
-        && enter::push_call_more(vm, MAX_CALL_DEPTH, caller_base, a, argc, resume_pc)
-    {
-        return Ran::Caught;
-    }
     let (native, argc) = match forward::direct_native(vm, callee_id, slot, argc) {
         Some(pair) => pair,
         None => {
+            if argc >= 3
+                && Some(callee_id) == vm.intrinsics.function_call
+                && enter::push_call_more(vm, MAX_CALL_DEPTH, caller_base, a, argc, resume_pc)
+            {
+                return Ran::Caught;
+            }
             if super::iter::try_call_generator(vm, callee_id, slot, argc) {
                 return Ran::Done;
             }
             let a_argc = u32::from(a) | (u32::from(argc) << 8);
-            let (cid, cb) = (callee_id, caller_base);
-            let r = call_other(vm, host, cid, cb, a_argc, instr_pc, resume_pc);
+            let r = call_other(
+                vm,
+                host,
+                callee_id,
+                caller_base,
+                a_argc,
+                instr_pc,
+                resume_pc,
+            );
             if r <= 2 {
                 return match r {
                     0 => Ran::Done,
@@ -592,6 +629,61 @@ pub(crate) fn call_known(
     native::call(vm, host, native, caller_base, a, argc, instr_pc, resume_pc)
 }
 
+/// Cold fallback when a second nested VM runs outside the static slot.
+/// Skips shortcuts so none of the shortcut helpers acquire a second caller.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn call_known_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+) -> Ran {
+    let a = site_bits as u8;
+    let argc = (site_bits >> 8) as u8;
+    let resume_pc = (site_bits >> 32) as u32;
+    let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+    let Some(caller) = vm.frames.last() else {
+        return Ran::Unhandled;
+    };
+    let caller_base = caller.reg_base() as usize;
+    let slot = caller_base + usize::from(a);
+    let Some(callee_id) = callee.as_object() else {
+        return fail_callee_ran(vm, instr_pc, callee);
+    };
+    vm.safe_point(host);
+    if let Some(native) = Native::find(vm, callee_id)
+        && !native.forwards()
+    {
+        return native::call_slow(vm, host, native, a, argc, instr_pc, resume_pc);
+    }
+    let a_argc = u32::from(a) | (u32::from(argc) << 8);
+    let r = call_other(
+        vm,
+        host,
+        callee_id,
+        caller_base,
+        a_argc,
+        instr_pc,
+        resume_pc,
+    );
+    if r <= 2 {
+        return match r {
+            0 => Ran::Done,
+            1 => Ran::Caught,
+            _ => Ran::Unhandled,
+        };
+    }
+    let Some(id) = vm.regs[slot].as_object() else {
+        return Ran::Unhandled;
+    };
+    let Some(native) = Native::find(vm, id) else {
+        return Ran::Unhandled;
+    };
+    native::call_slow(vm, host, native, a, (r >> 8) as u8, instr_pc, resume_pc)
+}
+
 /// Executes `Call` against the caller's overlapping window, for callers that have not read the
 /// callee yet.
 pub(crate) fn call_ic(
@@ -604,7 +696,12 @@ pub(crate) fn call_ic(
 ) -> Ran {
     let slot = vm.top_reg_base() + usize::from(a);
     let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+    call_known(
+        vm,
+        host,
+        callee,
+        pack_call_site(a, argc, instr_pc, resume_pc),
+    )
 }
 /// Executes `Construct` with `[callee, args..]` in the caller's window.
 #[inline(never)]
@@ -751,13 +848,26 @@ pub(crate) fn call_method_ic(
     if let Some(outcome) = host_method_call(vm, host, frame.chunk(), ic_index, site, receiver) {
         return settle(vm, slot, outcome);
     }
-    let callee = match ic::get_prop_ic(vm, host, frame.chunk(), ic_index, receiver, instr_pc) {
+    let callee = match ic::get_prop_ic(
+        vm,
+        host,
+        frame.chunk(),
+        ic_index,
+        receiver,
+        instr_pc,
+        super::frame::METHOD_GET_DST | u16::from(a),
+    ) {
         OpResult::Value(value) => value,
         OpResult::Caught => return Ran::Caught,
         OpResult::Unhandled => return Ran::Unhandled,
     };
     set_reg(vm, slot, callee);
-    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+    call_known(
+        vm,
+        host,
+        callee,
+        pack_call_site(a, argc, instr_pc, resume_pc),
+    )
 }
 /// Pushes a Rust-invoked closure frame with `this` and arguments in registers.
 pub(super) fn push_invoke_frame(

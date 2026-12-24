@@ -60,7 +60,11 @@ pub const FRAME_HAS_PARKED: u16 = 1 << 15;
 
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments
 /// ignore what the setter returns.
-pub const NO_RESULT: u16 = u16::MAX;
+pub const NO_RESULT: u16 = 0x8000;
+
+/// Marks a getter or proxy `get` frame started by `CallMethodIc`, with the destination
+/// register in the low byte so return chains straight into the returned method.
+pub const METHOD_GET_DST: u16 = 0x4000;
 
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]

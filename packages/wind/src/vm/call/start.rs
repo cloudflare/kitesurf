@@ -7,13 +7,16 @@
 
 use core::num::NonZeroU32;
 
-use crate::builtins::function::FLAG_BOUND;
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::compiler::bytecode::{ChunkBody, ChunkStorage, Entry};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::enter::resolve_bound_target;
+use super::leave::PackedResume;
 
 /// Registers added at once when the stack of registers is full. All but one of many calls then
 /// have to compare two numbers and nothing else.
@@ -64,6 +67,7 @@ pub(crate) fn closure_payload(index: u32, chunk: Option<ChunkId>) -> u64 {
 }
 
 /// Returns the index of the data, the code and the header flags of a closure.
+/// Reads the cell pair once and decodes the index, chunk id, and marks.
 #[inline(always)]
 pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
     let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
@@ -80,8 +84,80 @@ pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
 
 /// Built-ins that create a closure themselves do not all name its code.
 #[cold]
-fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
+pub(super) fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
     vm.heap.closures.get_raw(index)?.chunk
+}
+
+/// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
+/// Writes receiver and shifted arguments after `push` so `regs_limit` is respected.
+#[inline(never)]
+pub(super) fn push_bound_args(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+    own: usize,
+) -> PackedResume {
+    if own > 2 {
+        return PackedResume::NONE;
+    }
+    let Some(upvalues) = vm.heap.closures.get_raw(index).map(|data| &data.upvalues) else {
+        return PackedResume::NONE;
+    };
+    let Some(b0) = vm
+        .heap
+        .upvalues
+        .get_raw(upvalues[BOUND_CELLS].raw())
+        .map(|upval| upval.value)
+    else {
+        return PackedResume::NONE;
+    };
+    let b1 = if own == 2 {
+        let Some(b1) = vm
+            .heap
+            .upvalues
+            .get_raw(upvalues[BOUND_CELLS + 1].raw())
+            .map(|upval| upval.value)
+        else {
+            return PackedResume::NONE;
+        };
+        b1
+    } else {
+        Value::UNDEFINED
+    };
+    let Some((target, this)) = resolve_bound_target(vm, index) else {
+        return PackedResume::NONE;
+    };
+    let base = caller_base + usize::from(a) + 1;
+    let argc = usize::from(argc);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(base, own + argc)
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    let given = base + 1;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        2 => {
+            let a0 = vm.regs[given];
+            let a1 = vm.regs[given + 1];
+            vm.regs[given + own] = a0;
+            vm.regs[given + own + 1] = a1;
+        }
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    vm.regs[given] = b0;
+    if own == 2 {
+        vm.regs[given + 1] = b1;
+    }
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
@@ -137,7 +213,7 @@ pub(super) fn target_cached(
     index: u32,
     chunk: ChunkId,
 ) -> Option<Target> {
-    let cached = super::cache::lookup(vm, chunk)?;
+    let cached = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
         let captured = &vm.heap.closures.get_raw(index)?.upvalues;
@@ -148,8 +224,8 @@ pub(super) fn target_cached(
         chunk,
         closure,
         entry: cached.entry,
-        body: cached.body,
-        code: cached.code,
+        body: cached.body(),
+        code: cached.code(),
         upvals,
         upvals_len,
     })

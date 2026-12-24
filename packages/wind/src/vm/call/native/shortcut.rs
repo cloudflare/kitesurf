@@ -8,7 +8,6 @@
 use crate::heap::ObjectKind;
 use crate::value::Value;
 use crate::vm::Vm;
-
 use super::super::rounds::Method;
 
 /// Names a built-in that calls treat in a special way. Its function object holds the number, so
@@ -94,6 +93,7 @@ impl Shortcut {
     pub(super) const OBJECT_ASSIGN: Self = Self(80);
     pub(super) const ARRAY_SLICE: Self = Self(81);
     pub(super) const ARRAY_CONCAT: Self = Self(82);
+    pub(super) const WEAK_SET_HAS: Self = Self(83);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

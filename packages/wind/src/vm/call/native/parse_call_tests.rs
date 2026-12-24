@@ -3,7 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::compare;
-use crate::eval_fresh;
+use crate::counters::{Event, total};
+use crate::{Engine, eval_fresh};
 
 #[test]
 fn parse_int_shortcut_matches_v8_and_builtin() {
@@ -577,5 +578,156 @@ fn multi_arg_function_call_fast_path_and_guards() {
         eval_fresh(&script).expect("multi arg call"),
         "object:7:3:2|object:7:6:3|g:6:3|g:6:3|object:undefined:6:3|S:6:3|\
          null:6:3|undefined:6:3|35|43|B:15:4|TypeError|13|TypeError|RangeError|309,298,299"
+    );
+}
+
+#[test]
+fn push_many_shortcut_and_fallbacks() {
+    let script = r#"(() => {
+      const empty = [];
+      const r1 = empty.push(1, 2);
+      const r2 = empty.push(3, 4, 5);
+      const mixed = [1];
+      const r3 = mixed.push("a", { x: 1 }, true, 2.5);
+      const f64 = [1.5];
+      const r4 = f64.push(2.5, 3.5);
+      const r0 = empty.push();
+      const obj = { length: 1, 0: "z" };
+      const ro = Array.prototype.push.call(obj, "a", "b");
+      class Sub extends Array {}
+      const sub = new Sub();
+      const rs = sub.push(7, 8);
+      let frozenErr = "";
+      try { Object.freeze([1]).push(2, 3); } catch (e) { frozenErr = e.name; }
+      const sparse = [];
+      sparse[2000000] = 1;
+      const rsp = sparse.push(9, 10);
+      const log = [];
+      const pa = [10, 20];
+      Object.defineProperty(Array.prototype, 2, {
+        configurable: true,
+        set(v) { log.push("set:" + v); }
+      });
+      let rproto = -1;
+      try {
+        rproto = pa.push(30, 40);
+      } finally {
+        delete Array.prototype[2];
+      }
+      return [
+        r1, r2, empty.join(","),
+        r3, mixed.length, mixed[1], mixed[2].x, mixed[4],
+        r4, f64.join(","),
+        r0,
+        ro, obj[1], obj[2], obj.length,
+        rs, sub.join(","),
+        frozenErr,
+        rsp, sparse[2000001], sparse[2000002],
+        rproto, log.join(","), (2 in pa), pa[3]
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("push many"),
+        "2|5|1,2,3,4,5|5|5|a|1|2.5|3|1.5,2.5,3.5|5|3|a|b|3|2|7,8|\
+         TypeError|2000003|9|10|4|set:30|false|40"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var a = [], b = [1], c = [1.5];")
+            .expect("setup");
+        engine
+            .eval_script("a.push(0); a.pop();")
+            .expect("warm elements");
+        let before = total(Event::BuiltinCall);
+        let result = engine
+            .eval_script(
+                "b[1] = 0; b.pop(); \
+                 for (var i = 0; i < 6; i++) { \
+                 a.push(i, i + 1); b.push('x', i, true); \
+                 c.push(i + 0.5, i + 1.5); } \
+                 a.length + '|' + b.length + '|' + c.length",
+            )
+            .expect("push many");
+        assert_eq!(result, "12|19|13");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}
+
+#[test]
+fn weak_set_has_shortcut_and_fallbacks() {
+    let script = r#"(() => {
+      const ws = new WeakSet();
+      const k1 = {}, k2 = {}, s1 = Symbol("local"), s2 = Symbol.for("reg");
+      ws.add(k1);
+      ws.add(s1);
+      let badRecv = "";
+      try { WeakSet.prototype.has.call({}, k1); } catch (e) { badRecv = e.name; }
+      return [
+        ws.has(k1), ws.has(k2), ws.has(1), ws.has("a"), ws.has(null),
+        ws.has(undefined), ws.has(s1), ws.has(s2), badRecv
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("weak set has"),
+        "true|false|false|false|false|false|true|false|TypeError"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var ws = new WeakSet(), k1 = {}, k2 = {}; ws.add(k1);")
+            .expect("setup");
+        let before = total(Event::BuiltinCall);
+        let result = engine
+            .eval_script(
+                "var hits = 0; for (var i = 0; i < 8; i++) { \
+                 if (ws.has(k1)) hits++; if (ws.has(k2)) hits += 100; } hits",
+            )
+            .expect("weak set has");
+        assert_eq!(result, "8");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}
+
+#[test]
+fn pop_join_and_call_native_slow_paths() {
+    let script = r#"(() => {
+      const a0 = [];
+      const p0 = a0.pop();
+      const a1 = [10];
+      const p1 = a1.pop();
+      const a2 = [1, 2, 3];
+      const p2 = a2.pop();
+      const a3 = [1.5, 2.5];
+      const p3 = a3.pop();
+      const a4 = [{ v: 9 }];
+      const p4 = a4.pop().v;
+      const a5 = ["x", "y"];
+      const p5 = a5.pop();
+      const hole = [1, ,];
+      Object.prototype[1] = 77;
+      let ph;
+      try { ph = hole.pop(); } finally { delete Object.prototype[1]; }
+      let popErr = "";
+      try { Object.freeze([1]).pop(); } catch (e) { popErr = e.name; }
+      const sep = { toString() { return ":"; } };
+      const j1 = [].join(",");
+      const j2 = [1, "a", 2].join(sep);
+      const j3 = Array.from({ length: 70 }, (_, i) => i).join(",").length;
+      const ao0 = Array.of().length;
+      const ao2 = Array.of(4, 5).join(",");
+      const ao4 = Array.of(1, 2, 3, 4).join(",");
+      const ao6 = Array.of(1, 2, 3, 4, 5, 6).join(",");
+      let slowErr = "";
+      try { Object.getOwnPropertyNames(null); } catch (e) { slowErr = e.name; }
+      return [
+        p0, p1, a1.length, p2, a2.length, p3, p4, a4.length, p5, ph,
+        popErr, j1, j2, j3, ao0, ao2, ao4, ao6, slowErr
+      ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("pop join native slow"),
+        "|10|0|3|2|2.5|9|0|y|77|TypeError||1:a:2|199|0|4,5|1,2,3,4|\
+         1,2,3,4,5,6|TypeError"
     );
 }
