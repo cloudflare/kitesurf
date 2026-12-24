@@ -107,7 +107,7 @@ pub(crate) fn mul_wide(a: u64, b: u64) -> (u64, u64) {
 }
 
 #[inline(always)]
-fn mul_wide_split(b: u64, a_lo: u64, a_hi: u64) -> (u64, u64) {
+pub(super) fn mul_wide_split(b: u64, a_lo: u64, a_hi: u64) -> (u64, u64) {
     let (b_lo, b_hi) = (b & 0xffff_ffff, b >> 32);
     let p00 = a_lo * b_lo;
     let p01 = a_lo * b_hi;

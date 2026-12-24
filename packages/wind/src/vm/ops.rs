@@ -126,22 +126,6 @@ fn to_primitive_object(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) ->
     Err(type_error("Cannot convert object to primitive value"))
 }
 
-/// Two BigInts are already primitive, so this returns them without running user code.
-#[inline]
-fn to_primitives(
-    vm: &mut Vm,
-    host: Host<'_>,
-    left: Value,
-    right: Value,
-    hint: Hint,
-    numeric: bool,
-) -> Res<Pair> {
-    if left.is_bigint() && right.is_bigint() {
-        return Ok((left, right));
-    }
-    convert_operands(vm, host, left, right, hint, numeric)
-}
-
 /// Converts both operands left to right. `right` is rooted first because the left's valueOf
 /// can overwrite the only register that still held it.
 #[cold]
@@ -446,7 +430,10 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 }
 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
-    let (left, right) = to_primitives(vm, host, left, right, PrimitiveHint::Number, false)?;
+    if let Some(order) = super::bigint_fast::cmp_fast(&vm.heap, left, right) {
+        return Ok(Some(order.is_lt() || (inclusive && order.is_eq())));
+    }
+    let (left, right) = convert_operands(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         let order = if a == b {
             Ordering::Equal
@@ -496,9 +483,12 @@ fn primitive_pair(
     hint: Hint,
     pc: u32,
 ) -> OpRes<(Value, Value)> {
+    if Value::both_bigint(left, right) {
+        return Ok((left, right));
+    }
     super::call::store_pc(vm, pc + 1);
     let numeric = hint == PrimitiveHint::Number;
-    to_primitives(vm, host, left, right, hint, numeric)
+    convert_operands(vm, host, left, right, hint, numeric)
         .map_err(|e| exception::raise_error(vm, pc, e))
 }
 
@@ -547,6 +537,9 @@ fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
 
 /// Computes `left + right` for non-fast-path operands.
 pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::add(vm, left, right, pc);
+    }
     if let Some(text) = vm.heap.strings.add_primitives(left, right) {
         return text_result(vm, pc, text);
     }
@@ -567,11 +560,7 @@ pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
         return text_result(vm, pc, text);
     }
     if left.is_bigint() || right.is_bigint() {
-        let Some((a, b)) = bigint_pair(&vm.heap, left, right) else {
-            return bigint_mix_error(vm, pc);
-        };
-        let result = bigint_ops::add(a, b);
-        return bigint_result(vm, pc, result);
+        return super::bigint_fast::add_checked(vm, left, right, pc);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -628,7 +617,11 @@ fn binary_numeric_slow(
     OpResult::Value(Value::from_number(value))
 }
 
+#[inline(never)]
 pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::sub(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Sub)
 }
 
@@ -654,22 +647,15 @@ pub(crate) fn numeric_sub_slow(
     right: Value,
     pc: u32,
 ) -> Op {
+    if left.is_bigint() {
+        return super::bigint_fast::sub_i32(vm, left, right, pc);
+    }
     let left = match primitive_arg(vm, host, left, PrimitiveHint::Number, pc) {
         Ok(value) => value,
         Err(result) => return result,
     };
-    if let Some(id) = left.as_bigint() {
-        let Some(step) = right.as_i32() else {
-            return bigint_mix_error(vm, pc);
-        };
-        if step == 0 {
-            return OpResult::Value(left);
-        }
-        let Some(big) = vm.heap.bigint(id) else {
-            return bigint_mix_error(vm, pc);
-        };
-        let result = bigint_ops::sub(big, &BigInt::from(step));
-        return bigint_result(vm, pc, result);
+    if left.is_bigint() {
+        return super::bigint_fast::sub_i32(vm, left, right, pc);
     }
     let (a, b) = match number_pair(vm, host, left, right, pc) {
         Ok(pair) => pair,
@@ -678,7 +664,11 @@ pub(crate) fn numeric_sub_slow(
     OpResult::Value(Value::from_number(a - b))
 }
 
+#[inline(never)]
 pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    if Value::both_bigint(left, right) {
+        return super::bigint_fast::mul(vm, left, right, pc);
+    }
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mul)
 }
 

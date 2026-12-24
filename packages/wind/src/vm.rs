@@ -60,6 +60,7 @@ pub(crate) use iter::{
 };
 pub(crate) mod lazy;
 mod loop_ops;
+mod bigint_fast;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;
