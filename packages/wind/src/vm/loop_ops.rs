@@ -113,7 +113,7 @@ pub(super) fn run(
         return copy_data_props_in_loop(vm, base, word, payload).then_some(STEP_TWO);
     }
     if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
-        return upvalue::run_in_loop(vm, word, payload).then_some(STEP_TWO);
+        return upvalue::run_in_loop(vm, pin, base, word, payload).then_some(STEP_TWO);
     }
     if op == ExtOp::NewRegExp as u8 {
         return new_regexp_in_loop(vm, base, word, payload).then_some(STEP_TWO);
