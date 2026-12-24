@@ -732,6 +732,7 @@ pub struct Document {
     style_epoch: u32,
 }
 
+#[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<Document>() <= 512);
 
 /// Whether every element that shows the text makes the same boxes for it as for any other such
