@@ -17,8 +17,8 @@ use super::flow::{resolve_in, Used};
 use super::island::{Islands, OldLayout};
 use super::kept::Kept;
 use super::record::{
-    BlockRecord, PositionedRecord, NO_RECORD, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_POSITIONED,
-    RECORD_THROUGH,
+    BlockRecord, PositionedRecord, NO_RECORD, RECORD_ATOMIC, RECORD_DEAD, RECORD_FLOATED,
+    RECORD_FLOATS_IN, RECORD_POSITIONED, RECORD_THROUGH,
 };
 use super::shift;
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_SCROLLS};
@@ -90,9 +90,11 @@ fn float_reaches(records: &Records, root: u32, child_top: f32) -> bool {
     let Some(top) = absolute(root) else {
         return true;
     };
+    let limit = top + child_top;
     records.blocks.live().any(|(id, block)| {
         block.flags & RECORD_FLOATED != 0
-            && absolute(id).is_none_or(|y| y + block.height + block.margin_bottom - top > child_top)
+            && absolute(id)
+                .is_none_or(|y| y <= limit && y + block.height + block.margin_bottom > limit)
     })
 }
 
@@ -454,16 +456,25 @@ fn attempt<'a>(
     if parent.is_none() && island_parent(records, doc, styles, block.parent) {
         return Ok(Attempt::Lift);
     }
-    if parent.is_none() && block.flags & RECORD_FLOATS_IN != 0 {
-        update::check_block(styles, &block, style, &used, true)?;
-        return list_attempt(
-            records, doc, styles, finder, marks, layout, root, &block, style, &used,
-        );
-    }
-    if parent.is_some() {
-        update::check_island(styles, &block, style, &used)?;
+    if parent.is_none() {
+        let floats = block.flags & RECORD_FLOATS_IN != 0;
+        update::check_block(styles, &block, style, &used, floats)?;
+        if marks
+            .bytes
+            .get(root as usize)
+            .is_some_and(|&byte| byte & CHILDREN != 0 && byte & (DIRTY | TEXT) == 0)
+        {
+            if let Ok(attempt) = list_attempt(
+                records, doc, styles, finder, marks, layout, root, &block, style, &used,
+            ) {
+                return Ok(attempt);
+            }
+        }
+        if floats {
+            return Err("floats");
+        }
     } else {
-        update::check_block(styles, &block, style, &used, false)?;
+        update::check_island(styles, &block, style, &used)?;
     }
     let old_end = block.end;
     let runs_unchanged = root_runs_unchanged(doc, styles, root, &block, style, marks);
@@ -702,19 +713,13 @@ fn strip_outside_positioned(local: &mut Records, outside: &[NodeId]) -> Result<(
     Ok(())
 }
 
-/// Append one last block child of a root whose floats stay in its old children.
-fn list_attempt<'a>(
-    records: &mut Records,
-    doc: &'a Document,
-    styles: &mut Styles<'a>,
-    finder: &mut LineFinder<'a>,
+fn list_place(
+    doc: &Document,
+    styles: &mut Styles<'_>,
     marks: &Marks,
-    layout: OldLayout<'a>,
     root: u32,
     block: &BlockRecord,
-    style: u32,
-    used: &Used,
-) -> Result<Attempt, &'static str> {
+) -> Result<ChildPlace, &'static str> {
     let bytes = marks
         .bytes
         .get(root as usize..block.end as usize)
@@ -736,12 +741,48 @@ fn list_attempt<'a>(
         if found.is_some() {
             return Err("children");
         }
-        found = Some(change);
+        found = Some(change.place);
     }
-    let change = found.ok_or("children")?;
-    let ChildPlace::New(node) = change.place else {
-        return Err("children");
-    };
+    found.ok_or("children")
+}
+
+/// Append or remove one last block child of a plain root.
+fn list_attempt<'a>(
+    records: &mut Records,
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'a>,
+    marks: &Marks,
+    layout: OldLayout<'a>,
+    root: u32,
+    block: &BlockRecord,
+    style: u32,
+    used: &Used,
+) -> Result<Attempt, &'static str> {
+    match list_place(doc, styles, marks, root, block)? {
+        ChildPlace::New(node) => append_last(
+            records, doc, styles, finder, layout, root, block, style, used, node,
+        )?,
+        ChildPlace::After(node) => {
+            remove_last(records, doc, styles, root, block, style, used, node)?
+        }
+        ChildPlace::Before(_) => return Err("children"),
+    }
+    Ok(Attempt::Done)
+}
+
+fn append_last<'a>(
+    records: &mut Records,
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'a>,
+    layout: OldLayout<'a>,
+    root: u32,
+    block: &BlockRecord,
+    style: u32,
+    used: &Used,
+    node: NodeId,
+) -> Result<(), &'static str> {
     if flat::after(doc, block.node, node, false).is_some() {
         return Err("children");
     }
@@ -821,5 +862,120 @@ fn list_attempt<'a>(
     let patches = shift::propagate_block(records, doc, styles, root, &new_root)?;
     update::write_patches(records, patches);
     records.splice(root..old_end, local)?;
-    Ok(Attempt::Done)
+    Ok(())
+}
+
+fn removed_safe(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
+    let mut stack = vec![node];
+    let mut steps = 0u32;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return false;
+        }
+        if let Some(el) = doc.element(id) {
+            let Some(style) = styles.of(el) else {
+                return false;
+            };
+            let entry = styles.get(style);
+            if !matches!(
+                entry.role,
+                Role::Block | Role::Island | Role::Inline | Role::None
+            ) || !matches!(
+                entry.style.position,
+                PositionKind::Static | PositionKind::Relative
+            ) {
+                return false;
+            }
+            if [PseudoElement::Before, PseudoElement::After]
+                .into_iter()
+                .any(|pseudo| styles.pseudo_of(style, id, pseudo).is_some())
+            {
+                return false;
+            }
+        } else if doc.text(id).is_none() {
+            return false;
+        }
+        let mut child = doc.links(id).and_then(|links| links.first_child());
+        while let Some(next) = child {
+            stack.push(next);
+            child = doc.links(next).and_then(|links| links.next_sibling);
+        }
+    }
+    true
+}
+
+fn remove_last<'a>(
+    records: &mut Records,
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    root: u32,
+    block: &BlockRecord,
+    style: u32,
+    used: &Used,
+    gap: NodeId,
+) -> Result<(), &'static str> {
+    if content_sibling(doc, gap, true).is_some() {
+        return Err("children");
+    }
+    let old_end = block.end;
+    let mut local = records.extract(root..old_end)?;
+    let mut children = Vec::new();
+    let mut next = 1u32;
+    while next < local.blocks.len() {
+        let child = *local.blocks.get(next).ok_or("records")?;
+        let after = child.end.max(next + 1);
+        if child.parent == 0 && child.flags & (RECORD_DEAD | RECORD_POSITIONED | RECORD_ATOMIC) == 0
+        {
+            children.push((next, child));
+        }
+        next = after;
+    }
+    let Some(&(removed_at, removed)) = children.last() else {
+        return Err("children");
+    };
+    if removed.flags != 0 || flat_parent(doc, removed.node) == Some(block.node) {
+        return Err("child");
+    }
+    let mut expect: Vec<NodeId> = children.iter().map(|(_, child)| child.node).collect();
+    expect.pop();
+    let mut at = 0;
+    let mut child = flat::first_child(doc, block.node, false);
+    while let Some(node) = child {
+        child = flat::after(doc, block.node, node, false);
+        let is_block = doc
+            .element(node)
+            .and_then(|el| styles.of(el))
+            .is_some_and(|style| matches!(styles.get(style).role, Role::Block | Role::Island));
+        if is_block {
+            if expect.get(at).copied() != Some(node) {
+                return Err("order");
+            }
+            at += 1;
+        }
+    }
+    if at != expect.len()
+        || removed.end != removed_at + 1
+        || !removed_safe(doc, styles, removed.node)
+    {
+        return Err("child");
+    }
+    let mut dead = Records::default();
+    let mut record = removed;
+    record.flags = RECORD_DEAD;
+    record.parent = NO_RECORD;
+    record.end = 1;
+    dead.blocks.push(record);
+    dead.first_dead = Some(0);
+    local.splice(removed_at..removed.end, dead)?;
+    let is_body = doc
+        .element(block.node)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "body");
+    let entry = styles.get(style);
+    let bfc = entry.flags & STYLE_BFC != 0 || (entry.flags & STYLE_SCROLLS != 0 && !is_body);
+    let new_root = shift::replay_removed(&mut local, doc, styles, style, *used, bfc, &removed)?;
+    let patches = shift::propagate_block(records, doc, styles, root, &new_root)?;
+    update::write_patches(records, patches);
+    records.splice(root..old_end, local)?;
+    Ok(())
 }

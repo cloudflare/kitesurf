@@ -37,6 +37,8 @@ enum Change<'a> {
     Block(&'a BlockRecord),
     /// A new last child at the block record range start..end.
     List(u32, u32),
+    /// A removed last child, kept for the old flow state.
+    Removed(&'a BlockRecord),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -92,6 +94,47 @@ pub(super) fn replay_children<'d>(
     bfc: bool,
     added: (u32, u32),
 ) -> Result<BlockRecord, &'static str> {
+    replay_root(
+        records,
+        doc,
+        styles,
+        style,
+        used,
+        bfc,
+        Change::List(added.0, added.1),
+    )
+}
+
+/// Replay one block's children in place after removing its last child.
+pub(super) fn replay_removed<'d>(
+    records: &mut Records,
+    doc: &'d Document,
+    styles: &mut Styles<'d>,
+    style: u32,
+    used: Used,
+    bfc: bool,
+    removed: &BlockRecord,
+) -> Result<BlockRecord, &'static str> {
+    replay_root(
+        records,
+        doc,
+        styles,
+        style,
+        used,
+        bfc,
+        Change::Removed(removed),
+    )
+}
+
+fn replay_root<'d>(
+    records: &mut Records,
+    doc: &'d Document,
+    styles: &mut Styles<'d>,
+    style: u32,
+    used: Used,
+    bfc: bool,
+    change: Change<'_>,
+) -> Result<BlockRecord, &'static str> {
     let block = *records.blocks.get(0).ok_or("records")?;
     let entry = styles.get(style);
     let infos = [ChainInfo {
@@ -107,14 +150,14 @@ pub(super) fn replay_children<'d>(
     let paragraphs: Vec<u32> = (0..records.paragraphs.len())
         .filter(|&at| records.paragraphs.get(at).is_some_and(|p| p.block == 0))
         .collect();
-    let (mut patches, list) = (Patches::default(), Change::List(added.0, added.1));
+    let mut patches = Patches::default();
     let result = replay(
         records,
         doc,
         styles,
         &infos,
         0,
-        list,
+        change,
         &paragraphs,
         &mut patches,
     )?;
@@ -321,6 +364,14 @@ struct Replay<'a, 'd> {
 
 impl Replay<'_, '_> {
     fn run(&mut self, blocks: &[u32], paragraphs: &[u32]) -> Result<(), &'static str> {
+        self.run_children(blocks, paragraphs)?;
+        if let Change::Removed(record) = self.change {
+            self.removed_item(record)?;
+        }
+        Ok(())
+    }
+
+    fn run_children(&mut self, blocks: &[u32], paragraphs: &[u32]) -> Result<(), &'static str> {
         let need_dom =
             !self.positioned.origins.is_empty() || (!blocks.is_empty() && !paragraphs.is_empty());
         if !need_dom {
@@ -396,6 +447,28 @@ impl Replay<'_, '_> {
         if ib != blocks.len() || ip != paragraphs.len() || self.origin_seen.iter().any(|&s| !s) {
             return Err("order");
         }
+        Ok(())
+    }
+
+    fn removed_item(&mut self, old_rec: &BlockRecord) -> Result<(), &'static str> {
+        if old_rec.flags & RECORD_THROUGH != 0 {
+            return Err("through");
+        }
+        let old_placed = self.place(self.old, old_rec.margin_top);
+        let edge = self.info.used.edge_top;
+        let shift = self.block_shift(NO_RECORD, old_rec, edge, old_placed)?;
+        let old_y = (edge + old_placed) + shift;
+        if old_y.to_bits() != old_rec.y.to_bits() {
+            return Err("layout");
+        }
+        self.changed_hit = true;
+        self.old.cursor = old_placed + old_rec.height.max(0.0);
+        self.old.pending = Strut::of(old_rec.margin_bottom);
+        self.old.top_open = false;
+        self.old_reach = (
+            self.old_reach.0.min(old_y + old_rec.reach_top),
+            self.old_reach.1.max(old_y + old_rec.reach_bottom),
+        );
         Ok(())
     }
 
