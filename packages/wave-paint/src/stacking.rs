@@ -180,7 +180,7 @@ pub fn build_stacking_plan_with_elliptical_radii(
 
 /// What style facts depend on: the computed style, the fragment flags, and for a pseudo
 /// its box and origin. A reused fragment id with another key recomputes its facts.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct StyleKey {
     style: usize,
     box_id: u32,
@@ -641,6 +641,10 @@ struct FragmentState {
     clip_infos: Vec<ClipInfo>,
     legacy_rects: FxHashMap<Piece, PhysicalRect>,
     frame_nodes: Vec<FrameNode>,
+    /// Style facts shared by fragments with the same computed style within one plan.
+    style_cache: FxHashMap<StyleKey, u16>,
+    last_style: StyleKey,
+    last_style_facts: u16,
 }
 
 /// The innermost frame around a fragment, as an index into `frame_nodes`.
@@ -663,6 +667,9 @@ impl FragmentState {
         self.clip_infos.clear();
         self.legacy_rects.clear();
         self.frame_nodes.clear();
+        self.style_cache.clear();
+        self.last_style = StyleKey::default();
+        self.last_style_facts = 0;
     }
 
     fn trim(&mut self) {
@@ -671,6 +678,30 @@ impl FragmentState {
         trim_vec(&mut self.frame_nodes);
         if self.legacy_rects.capacity() > PLAN_SCRATCH_KEEP {
             self.legacy_rects = FxHashMap::default();
+        }
+        if self.style_cache.capacity() > PLAN_SCRATCH_KEEP {
+            self.style_cache = FxHashMap::default();
+        }
+    }
+
+    fn local_style_facts(&self, key: StyleKey) -> Option<u16> {
+        if key == StyleKey::default() {
+            return None;
+        }
+        if self.last_style == key {
+            return Some(self.last_style_facts);
+        }
+        self.style_cache.get(&key).copied()
+    }
+
+    fn set_local_style_facts(&mut self, key: StyleKey, facts: u16) {
+        if key == StyleKey::default() {
+            return;
+        }
+        self.last_style = key;
+        self.last_style_facts = facts;
+        if self.style_cache.len() < PLAN_SCRATCH_KEEP {
+            self.style_cache.insert(key, facts);
         }
     }
 
@@ -1194,16 +1225,17 @@ impl<'a> PlanBuilder<'a> {
         if let Some(cache) = self.cache.as_deref_mut() {
             let slot = dense_slot(&mut cache.entries, id.index() as usize);
             if slot.key == key && key != StyleKey::default() {
-                state.set_style_facts(id, slot.facts);
                 return slot.facts;
             }
             let facts = compute();
             *slot = StyleCacheEntry { key, facts };
-            state.set_style_facts(id, facts);
+            return facts;
+        }
+        if let Some(facts) = state.local_style_facts(key) {
             return facts;
         }
         let facts = compute();
-        state.set_style_facts(id, facts);
+        state.set_local_style_facts(key, facts);
         facts
     }
 
@@ -1211,6 +1243,20 @@ impl<'a> PlanBuilder<'a> {
         if let Some(facts) = state.style_facts(id) {
             return facts;
         }
+        let facts = self.lookup_style_facts(id, state);
+        state.set_style_facts(id, facts);
+        facts
+    }
+
+    /// Compute style facts without recording a per-fragment slot for a culled fragment.
+    fn peek_style_facts(&mut self, id: Piece, state: &mut FragmentState) -> u16 {
+        if let Some(facts) = state.style_facts(id) {
+            return facts;
+        }
+        self.lookup_style_facts(id, state)
+    }
+
+    fn lookup_style_facts(&mut self, id: Piece, state: &mut FragmentState) -> u16 {
         let positioned = self.view.is_positioned(id);
         let clips_overflow = self.view.clips_overflow(id);
         let facts = match (self.view.node(id), self.styles) {
@@ -1242,9 +1288,7 @@ impl<'a> PlanBuilder<'a> {
             }
             (Some(_), None) => None,
         };
-        let facts = facts.map_or(FACT_FETCHED, |facts| facts | FACT_FETCHED);
-        state.set_style_facts(id, facts);
-        facts
+        facts.map_or(FACT_FETCHED, |facts| facts | FACT_FETCHED)
     }
 
     fn pseudo_origin_for(&mut self, id: Piece, state: &mut FragmentState) -> Option<NodeId> {
@@ -1308,11 +1352,10 @@ impl<'a> PlanBuilder<'a> {
         rect
     }
 
-    fn overflow_clip_axes(&mut self, id: Piece, state: &mut FragmentState) -> (bool, bool) {
+    fn clip_axes_from_facts(&self, id: Piece, facts: u16) -> (bool, bool) {
         if !self.view.clips_overflow(id) {
             return (false, false);
         }
-        let facts = self.style_facts(id, state);
         if facts & FACT_STYLE_PRESENT == 0 {
             return (true, true);
         }
@@ -1325,8 +1368,25 @@ impl<'a> PlanBuilder<'a> {
         }
     }
 
+    fn overflow_clip_axes(&mut self, id: Piece, state: &mut FragmentState) -> (bool, bool) {
+        if !self.view.clips_overflow(id) {
+            return (false, false);
+        }
+        let facts = self.style_facts(id, state);
+        self.clip_axes_from_facts(id, facts)
+    }
+
     fn clips_both_axes(&mut self, id: Piece, state: &mut FragmentState) -> bool {
         let (clip_x, clip_y) = self.overflow_clip_axes(id, state);
+        clip_x && clip_y
+    }
+
+    fn clips_both_axes_peek(&mut self, id: Piece, state: &mut FragmentState) -> bool {
+        if !self.view.clips_overflow(id) {
+            return false;
+        }
+        let facts = self.peek_style_facts(id, state);
+        let (clip_x, clip_y) = self.clip_axes_from_facts(id, facts);
         clip_x && clip_y
     }
 
@@ -1485,7 +1545,7 @@ impl<'a> PlanBuilder<'a> {
                 siblings_pushed: false,
             };
             scratch.pending.clear();
-            self.push_children(&mut scratch.pending, id, origin, template);
+            self.push_children(plan, scratch, id, origin, template);
             self.collect_scope(&mut buckets, plan, scratch);
         }
         self.emit_buckets(buckets, plan, scratch, outline_base);
@@ -1493,8 +1553,9 @@ impl<'a> PlanBuilder<'a> {
     }
 
     fn push_children(
-        &self,
-        pending: &mut Vec<PendingFragment>,
+        &mut self,
+        plan: &mut StackingPlan,
+        scratch: &mut PlanScratch,
         parent_id: Piece,
         parent_origin: PhysicalPoint,
         template: PendingFragment,
@@ -1506,34 +1567,87 @@ impl<'a> PlanBuilder<'a> {
         else {
             return;
         };
-        let index = self
-            .cache
-            .as_ref()
-            .and_then(|cache| cache.index.as_ref())
-            .and_then(|index| index.parents.get(&parent_id));
         // Spans are relative to the parent's layout y; its scroll shifts the painted children.
         let top =
             self.viewport_clip.y - parent_origin.y + template.parent_scroll.y - CHILD_BAND_SLACK;
         let bottom = top + self.viewport_clip.height + CHILD_BAND_SLACK * 2.0;
-        let push = |id: Piece, pending: &mut Vec<PendingFragment>| {
-            let mut item = template;
-            item.id = id;
-            item.siblings_pushed = true;
-            pending.push(item);
-        };
+        let index = self.cache.as_mut().and_then(|cache| cache.index.take());
         if let Some(index) = index {
-            index.visit_rev(top, bottom, |id| push(id, pending));
-            return;
+            let visited = if let Some(parent) = index.parents.get(&parent_id) {
+                parent.visit_rev(top, bottom, |id| {
+                    self.queue_child(template, id, plan, scratch);
+                });
+                true
+            } else {
+                false
+            };
+            if let Some(cache) = self.cache.as_mut() {
+                cache.index = Some(index);
+            }
+            if visited {
+                return;
+            }
         }
         if let Some(index) = self.view.child_spans(parent_id) {
             let view = self.view;
-            index.visit_rev(top, bottom, |id| push(view.piece(id), pending));
+            index.visit_rev(top, bottom, |id| {
+                self.queue_child(template, view.piece(id), plan, scratch);
+            });
             return;
         }
         let mut item = template;
         item.id = first;
         item.siblings_pushed = false;
-        pending.push(item);
+        scratch.pending.push(item);
+    }
+
+    fn queue_child(
+        &mut self,
+        template: PendingFragment,
+        id: Piece,
+        plan: &mut StackingPlan,
+        scratch: &mut PlanScratch,
+    ) {
+        let Some(facts) = self.view.facts(id) else {
+            return;
+        };
+        if self.pre_cull_child(&template, id, facts, scratch) {
+            plan.culled_count += 1;
+            return;
+        }
+        let mut item = template;
+        item.id = id;
+        item.siblings_pushed = true;
+        scratch.pending.push(item);
+    }
+
+    /// The early cull of collect_scope, applied before the fragment enters the pending stack.
+    fn pre_cull_child(
+        &mut self,
+        pending: &PendingFragment,
+        child: Piece,
+        facts: PieceFacts,
+        scratch: &mut PlanScratch,
+    ) -> bool {
+        if facts.is_stacking_context {
+            return false;
+        }
+        let (origin, _, own_transformed) = self.child_state(pending, child, facts);
+        let transformed = pending.ancestor_transformed || own_transformed;
+        let visible = transformed
+            || match self.visible_rect(child, facts, origin) {
+                Some(rect) => {
+                    self.rect_may_paint(child, facts, rect)
+                        || self.peek_style_facts(child, &mut scratch.state) & FACT_REACHES_OUT != 0
+                }
+                None => false,
+            };
+        let has_children = !facts.skips_contents && facts.first_child.is_some();
+        if !visible && (!has_children || self.clips_both_axes_peek(child, &mut scratch.state)) {
+            return true;
+        }
+        let legacy_clip = self.legacy_clip_for(child, origin, scratch);
+        legacy_clip.is_some_and(rect_is_empty)
     }
 
     fn collect_scope(
@@ -1647,6 +1761,7 @@ impl<'a> PlanBuilder<'a> {
                     pending.group,
                     child_clip_ancestor,
                     main,
+                    plan,
                     scratch,
                 );
                 continue;
@@ -1731,7 +1846,7 @@ impl<'a> PlanBuilder<'a> {
                     group: child_group,
                     siblings_pushed: false,
                 };
-                self.push_children(&mut scratch.pending, child, origin, template);
+                self.push_children(plan, scratch, child, origin, template);
             }
         }
     }
@@ -1749,6 +1864,7 @@ impl<'a> PlanBuilder<'a> {
         parent_group: Option<usize>,
         clip_ancestor: Option<Piece>,
         main: &mut ContextBuckets,
+        plan: &mut StackingPlan,
         scratch: &mut PlanScratch,
     ) {
         let skips_contents = self.view.skips_contents(id);
@@ -1821,7 +1937,7 @@ impl<'a> PlanBuilder<'a> {
                 group: Some(group_index),
                 siblings_pushed: false,
             };
-            self.push_children(&mut scratch.pending, id, origin, template);
+            self.push_children(plan, scratch, id, origin, template);
         }
     }
 
@@ -1979,18 +2095,15 @@ impl<'a> PlanBuilder<'a> {
         self.style_facts(id, state) & FACT_FLEX_OR_GRID != 0
     }
 
-    fn is_visible(
-        &mut self,
+    fn visible_rect(
+        &self,
         id: Piece,
         facts: PieceFacts,
         origin: PhysicalPoint,
-        state: &mut FragmentState,
-    ) -> bool {
-        let Some(ink) = self.view.ink_overflow(id) else {
-            return false;
-        };
+    ) -> Option<PhysicalRect> {
+        let ink = self.view.ink_overflow(id)?;
         let border = facts.border;
-        let rect = if ink.width <= 0.0 || ink.height <= 0.0 {
+        Some(if ink.width <= 0.0 || ink.height <= 0.0 {
             PhysicalRect {
                 x: origin.x,
                 y: origin.y,
@@ -2009,9 +2122,31 @@ impl<'a> PlanBuilder<'a> {
                 width: ink.width,
                 height: ink.height,
             }
+        })
+    }
+
+    /// A zero-area box paints nothing unless it reaches out or owns painted content.
+    fn rect_may_paint(&self, id: Piece, facts: PieceFacts, rect: PhysicalRect) -> bool {
+        if !rects_intersect(rect, self.viewport_clip) {
+            return false;
+        }
+        rect.width > 0.0 && rect.height > 0.0
+            || facts.skips_contents
+            || facts.first_child.is_some()
+            || self.has_lines(id)
+    }
+
+    fn is_visible(
+        &mut self,
+        id: Piece,
+        facts: PieceFacts,
+        origin: PhysicalPoint,
+        state: &mut FragmentState,
+    ) -> bool {
+        let Some(rect) = self.visible_rect(id, facts, origin) else {
+            return false;
         };
-        rects_intersect(rect, self.viewport_clip)
-            || self.style_facts(id, state) & FACT_REACHES_OUT != 0
+        self.rect_may_paint(id, facts, rect) || self.style_facts(id, state) & FACT_REACHES_OUT != 0
     }
 
     fn has_outline(&mut self, id: Piece, state: &mut FragmentState) -> bool {
@@ -2527,6 +2662,43 @@ mod tests {
         let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
         assert_eq!(ids(&plan), vec![root, overflowing]);
         assert_eq!(plan.culled_count, 2);
+    }
+
+    #[test]
+    fn indexed_zero_area_children_are_culled() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let clipper = child(&mut tree, root, rect(10.0, 10.0, 100.0, 100.0));
+        edit(&mut tree, clipper).set_clips_overflow(true);
+        for _ in 0..8 {
+            let leaf = child(&mut tree, clipper, rect(0.0, 0.0, 100.0, 0.0));
+            edit(&mut tree, leaf).set_clips_overflow(true);
+        }
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        assert_eq!(ids(&plan), vec![root, clipper]);
+        assert_eq!(plan.culled_count, 8);
+    }
+
+    #[test]
+    fn zero_area_transformed_child_stays_visible() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, rect(0.0, 0.0, 200.0, 200.0));
+        tree.set_root(root);
+        let clipper = child(&mut tree, root, rect(10.0, 10.0, 100.0, 100.0));
+        edit(&mut tree, clipper).set_clips_overflow(true);
+        let transformed = child(&mut tree, clipper, rect(0.0, 0.0, 40.0, 0.0));
+        tree.set_transform(
+            transformed,
+            Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            [0.5, 0.5],
+        );
+        for _ in 0..7 {
+            child(&mut tree, clipper, rect(0.0, 0.0, 40.0, 0.0));
+        }
+        let plan = build_stacking_plan(&tree, &ScrollState::default(), viewport());
+        assert_eq!(ids(&plan), vec![root, clipper, transformed]);
+        assert_eq!(plan.culled_count, 7);
     }
 
     #[test]
