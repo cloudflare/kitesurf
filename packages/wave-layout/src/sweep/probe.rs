@@ -4,9 +4,11 @@
 
 //! Runs the sweep beside the finished layout of a page and compares the two. Read only.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+use smallvec::SmallVec;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::font_choice::fnv1a;
@@ -14,7 +16,7 @@ use wave_text::TextContext;
 
 use super::dirty::Marks;
 use super::flow::Frame;
-use super::island::{node_boxes, Islands, NodeBoxes, OldLayout};
+use super::island::{node_boxes, preorder, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -102,13 +104,35 @@ fn bits(rect: PhysicalRect) -> [u32; 4] {
     [rect.x, rect.y, rect.width, rect.height].map(|value| (value + 0.0).to_bits())
 }
 
-/// Node to record index of the live blocks, for marks and width-store pruning.
-pub(super) fn node_map(records: &Records) -> rustc_hash::FxHashMap<NodeId, u32> {
-    let mut map = rustc_hash::FxHashMap::default();
-    for (index, block) in records.blocks.live() {
-        map.entry(block.node).or_insert(index);
+/// Node to record index for the few nodes an edit names. A lookup scans the live records once
+/// and keeps the answer, so an edit that names one node builds no full map.
+pub(super) struct NodeLookup<'a> {
+    records: &'a Records,
+    found: RefCell<SmallVec<[(NodeId, Option<u32>); 8]>>,
+}
+
+impl<'a> NodeLookup<'a> {
+    pub(super) fn new(records: &'a Records) -> Self {
+        Self {
+            records,
+            found: RefCell::new(SmallVec::new()),
+        }
     }
-    map
+
+    pub(super) fn get(&self, node: NodeId) -> Option<u32> {
+        let found = self.found.borrow();
+        if let Some(&(_, index)) = found.iter().find(|&&(seen, _)| seen == node) {
+            return index;
+        }
+        drop(found);
+        let index = self
+            .records
+            .blocks
+            .live()
+            .find_map(|(index, block)| (block.node == node).then_some(index));
+        self.found.borrow_mut().push((node, index));
+        index
+    }
 }
 
 impl SweepProbe {
@@ -258,8 +282,10 @@ impl SweepProbe {
         if !can_keep && !width_keep {
             width_store.clear();
         } else if let Since::Marked(marks) = since {
-            let node_index = node_map(&last);
-            width_store.retain(|node| !marked_below(doc, node, marks, &node_index));
+            if !(marks.roots.is_empty() && !marks.counters) {
+                let lookup = NodeLookup::new(&last);
+                width_store.retain(|node| !marked_below(doc, node, marks, &lookup));
+            }
         }
         width_store.counted = counted;
         width_store.reset_stats();
@@ -476,8 +502,8 @@ fn close_baseline(own: f32, old: Option<f32>) -> bool {
     old.is_none_or(|old| near(own, old))
 }
 
-struct Raw {
-    block: BlockRecord,
+struct Raw<'a> {
+    block: &'a BlockRecord,
     id: Option<FragmentId>,
     own: bool,
     rect_exact: bool,
@@ -495,7 +521,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
     let count = records.blocks.len() as usize;
     let mut origins: Vec<Origin> = Vec::with_capacity(count);
     let mut hidden = Vec::new();
-    let mut raws: Vec<Raw> = Vec::with_capacity(count);
+    let mut raws: Vec<Raw<'_>> = Vec::with_capacity(count);
     let mut pos = vec![usize::MAX; count];
     for (index, block) in records.blocks.live() {
         origins.resize(index as usize, Origin::default());
@@ -563,7 +589,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
                 && close_baseline(block.last_baseline, last));
         pos[index as usize] = raws.len();
         raws.push(Raw {
-            block: *block,
+            block,
             id,
             own: !island,
             rect_exact,
@@ -577,7 +603,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             exact,
         });
     }
-    let parent_pos = |raw: &Raw| {
+    let parent_pos = |raw: &Raw<'_>| {
         if raw.block.parent == super::record::NO_RECORD {
             return None;
         }
@@ -737,10 +763,9 @@ fn hidden_below(doc: &Document, old: OldPage<'_>, id: FragmentId, node: NodeId) 
     let Some(root) = old.fragments.get(id).map(|fragment| fragment.box_id) else {
         return (0, String::new());
     };
-    let (mut blocks, mut stack) = (0, vec![root]);
-    while let Some(id) = stack.pop() {
+    let mut blocks = 0;
+    for id in preorder(old.boxes, root) {
         blocks += usize::from(old.boxes.get(id).is_some_and(|b| b.kind == BoxKind::Block));
-        stack.extend(old.boxes.children(id));
     }
     let name = doc.element(node).map_or("", |el| &*el.local_name);
     let style = old.boxes.style(root);
@@ -758,11 +783,11 @@ pub(super) fn marked_below(
     doc: &Document,
     node: NodeId,
     marks: &Marks,
-    index_of: &rustc_hash::FxHashMap<NodeId, u32>,
+    lookup: &NodeLookup<'_>,
 ) -> bool {
     let mut current = Some(node);
     while let Some(id) = current {
-        if let Some(&index) = index_of.get(&id) {
+        if let Some(index) = lookup.get(id) {
             return marks.marked(index);
         }
         current = flat_parent(doc, id);

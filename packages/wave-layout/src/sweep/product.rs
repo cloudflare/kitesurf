@@ -11,9 +11,9 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
-use super::island::{node_boxes, Islands, NodeBoxes, OldLayout};
+use super::island::{node_boxes, preorder, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
-use super::probe::marked_below;
+use super::probe::{marked_below, NodeLookup};
 use super::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
     RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND,
@@ -35,6 +35,31 @@ use crate::round_grid::{self, LAYOUT_UNIT};
 use crate::style_extract::{BoxStyle, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
+/// Buffers that `write_fragments` fills on each pass and keeps to avoid reallocating them.
+#[derive(Debug, Default)]
+struct FragScratch {
+    splits: FxHashMap<NodeId, BoxId>,
+    box_of: Vec<Option<BoxId>>,
+    skip_duplicate: Vec<bool>,
+    used: Vec<bool>,
+    para_start: Vec<u32>,
+    para_list: Vec<u32>,
+    cursor: Vec<u32>,
+    atomic_records: Vec<u32>,
+    frag_of: Vec<Option<FragmentId>>,
+    content_widths: Vec<f32>,
+    range_frags: Vec<Option<FragmentId>>,
+    range_origins: Vec<(f32, f32)>,
+    parents: Vec<FragmentId>,
+    rank: Vec<u32>,
+}
+
+/// Clear `slots` and fill it with `len` copies of `value`, keeping its capacity.
+fn reset<T: Clone>(slots: &mut Vec<T>, len: usize, value: T) {
+    slots.clear();
+    slots.resize(len, value);
+}
+
 /// What the sweep keeps of the page it laid out. `None` in the engine means the old layout.
 #[derive(Debug)]
 pub(crate) struct RecordLayout {
@@ -46,6 +71,7 @@ pub(crate) struct RecordLayout {
     pub(super) generation: u32,
     /// The style table of the last layout, kept while the document style epoch stays the same.
     styles: Option<StylesCache>,
+    scratch: FragScratch,
 }
 
 impl LayoutEngine {
@@ -71,6 +97,10 @@ impl LayoutEngine {
             .as_ref()
             .is_some_and(|layout| layout.inputs == inputs && layout.generation == generation);
         let mut marks = Marks::default();
+        let mut scratch = match old.as_mut() {
+            Some(layout) => std::mem::take(&mut layout.scratch),
+            None => FragScratch::default(),
+        };
         let cached = old.as_mut().and_then(|layout| layout.styles.take());
         let mut styles = match cached {
             Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
@@ -86,6 +116,7 @@ impl LayoutEngine {
                 inputs,
                 generation,
                 styles: None,
+                scratch: FragScratch::default(),
             },
         };
         let mut since = since_for(
@@ -152,7 +183,8 @@ impl LayoutEngine {
             layout.widths = WordWidths::default();
         }
         layout.styles = cache;
-        let root = self.write_fragments(doc, text, &records, viewport, &box_ids)?;
+        let root = self.write_fragments(doc, text, &records, viewport, &box_ids, &mut scratch)?;
+        layout.scratch = scratch;
         layout.records = records;
         self.finish_tree(doc, viewport, root);
         self.records = Some(Box::new(layout));
@@ -206,85 +238,101 @@ impl LayoutEngine {
         records: &Records,
         viewport: PhysicalSize,
         box_ids: &NodeBoxes,
+        scratch: &mut FragScratch,
     ) -> Result<FragmentId, String> {
         let boxes = &self.boxes;
-        let mut splits: FxHashMap<NodeId, BoxId> = FxHashMap::default();
+        scratch.splits.clear();
         for id in BoxWalk::new(boxes) {
             if let Some(node) = boxes.split_block_node(id) {
-                splits.entry(node).or_insert(id);
+                scratch.splits.entry(node).or_insert(id);
             }
         }
         let block_count = records.blocks.len() as usize;
-        let mut box_of: Vec<Option<BoxId>> = vec![None; block_count];
-        let mut skip_duplicate = vec![false; block_count];
+        reset(&mut scratch.box_of, block_count, None);
+        reset(&mut scratch.skip_duplicate, block_count, false);
         {
-            let mut used = vec![false; boxes.len()];
+            reset(&mut scratch.used, boxes.len(), false);
             let mut skip_boxes = 0u32;
             for (id, block) in records.blocks.live() {
                 if id < skip_boxes {
                     continue;
                 }
                 if let Some((leaf_box, _)) = leaf_space_at(records, id) {
-                    box_of[id as usize] = Some(leaf_box);
-                    mark_used(&mut used, leaf_box);
+                    scratch.box_of[id as usize] = Some(leaf_box);
+                    mark_used(&mut scratch.used, leaf_box);
                     skip_boxes = block.end.max(id + 1);
                     continue;
                 }
-                let found = match find_box(boxes, box_ids, &box_of, &used, &splits, block) {
+                let found = match find_box(
+                    boxes,
+                    box_ids,
+                    &scratch.box_of,
+                    &scratch.used,
+                    &scratch.splits,
+                    block,
+                ) {
                     Some(found) => found,
                     None => {
                         let taken = box_ids.get(block.node).is_some_and(|id| {
-                            used.get(id.index() as usize).copied().unwrap_or(false)
+                            scratch
+                                .used
+                                .get(id.index() as usize)
+                                .copied()
+                                .unwrap_or(false)
                         });
                         if taken {
-                            skip_duplicate[id as usize] = true;
+                            scratch.skip_duplicate[id as usize] = true;
                             skip_boxes = block.end.max(id + 1);
                             continue;
                         }
                         return Err("box".to_string());
                     }
                 };
-                mark_used(&mut used, found);
-                box_of[id as usize] = Some(found);
+                mark_used(&mut scratch.used, found);
+                scratch.box_of[id as usize] = Some(found);
             }
         }
-        let mut para_start = vec![0u32; block_count + 1];
+        reset(&mut scratch.para_start, block_count + 1, 0);
         for paragraph in records.paragraphs.iter() {
-            if let Some(slot) = para_start.get_mut(paragraph.block as usize + 1) {
+            if let Some(slot) = scratch.para_start.get_mut(paragraph.block as usize + 1) {
                 *slot += 1;
             }
         }
-        for index in 1..para_start.len() {
-            para_start[index] += para_start[index - 1];
+        for index in 1..scratch.para_start.len() {
+            scratch.para_start[index] += scratch.para_start[index - 1];
         }
-        let mut para_list = vec![0u32; para_start[block_count] as usize];
-        {
-            let mut cursor = para_start[..block_count].to_vec();
-            for (index, paragraph) in records.paragraphs.iter().enumerate() {
-                if let Some(slot) = cursor.get_mut(paragraph.block as usize) {
-                    let at = *slot as usize;
-                    *slot += 1;
-                    para_list[at] = index as u32;
-                }
+        let para_count = scratch.para_start[block_count] as usize;
+        reset(&mut scratch.para_list, para_count, 0);
+        scratch.cursor.clear();
+        scratch
+            .cursor
+            .extend_from_slice(&scratch.para_start[..block_count]);
+        for (index, paragraph) in records.paragraphs.iter().enumerate() {
+            if let Some(slot) = scratch.cursor.get_mut(paragraph.block as usize) {
+                let at = *slot as usize;
+                *slot += 1;
+                scratch.para_list[at] = index as u32;
             }
         }
-        let atomic_records: Vec<u32> = records
-            .blocks
-            .live()
-            .filter(|(_, block)| block.flags & RECORD_ATOMIC != 0)
-            .map(|(id, _)| id)
-            .collect();
-        if atomic_records.len() != records.atomics.len() {
+        scratch.atomic_records.clear();
+        scratch.atomic_records.extend(
+            records
+                .blocks
+                .live()
+                .filter(|(_, block)| block.flags & RECORD_ATOMIC != 0)
+                .map(|(id, _)| id),
+        );
+        if scratch.atomic_records.len() != records.atomics.len() {
             return Err("atomic".to_string());
         }
-        let mut frag_of: Vec<Option<FragmentId>> = vec![None; block_count];
-        let mut content_widths = vec![0.0f32; block_count];
+        reset(&mut scratch.frag_of, block_count, None);
+        reset(&mut scratch.content_widths, block_count, 0.0);
         let mut skip_until = 0u32;
         // Only paragraphs with an atomic range need a fragment and origin; key them by range.
         let range_count = records.atomic_ranges.len();
-        let mut range_frags: Vec<Option<FragmentId>> = vec![None; range_count];
-        let mut range_origins: Vec<(f32, f32)> = vec![(0.0, 0.0); range_count];
-        let mut parents: Vec<FragmentId> = Vec::new();
+        reset(&mut scratch.range_frags, range_count, None);
+        reset(&mut scratch.range_origins, range_count, (0.0, 0.0));
+        scratch.parents.clear();
         let mut root = None;
         {
             let mut ctx =
@@ -295,31 +343,38 @@ impl LayoutEngine {
                 if id < skip_until {
                     continue;
                 }
-                if skip_duplicate[id as usize] {
+                if scratch.skip_duplicate[id as usize] {
                     skip_until = block.end.max(id + 1);
                     continue;
                 }
                 let parent = (block.parent != NO_RECORD)
-                    .then(|| frag_of.get(block.parent as usize).copied().flatten())
+                    .then(|| {
+                        scratch
+                            .frag_of
+                            .get(block.parent as usize)
+                            .copied()
+                            .flatten()
+                    })
                     .flatten();
                 let stored = leaf_space_at(records, id).map(|(leaf, space)| (leaf, space.clone()));
                 if stored.is_some() || block.flags & RECORD_ISLAND != 0 {
                     let (leaf_box, space) = match stored {
                         Some(entry) => entry,
                         None => {
-                            let box_id = box_of[id as usize].ok_or_else(|| "box".to_string())?;
+                            let box_id =
+                                scratch.box_of[id as usize].ok_or_else(|| "box".to_string())?;
                             let style = boxes.style_by_id(
                                 boxes.get(box_id).ok_or_else(|| "box".to_string())?.style_id,
                             );
-                            let parent_width =
-                                parent_width(block, &content_widths).unwrap_or(viewport.width);
+                            let parent_width = parent_width(block, &scratch.content_widths)
+                                .unwrap_or(viewport.width);
                             (
                                 box_id,
                                 island_space(doc, style, block, parent_width, viewport),
                             )
                         }
                     };
-                    let leaf_box = split_leaf_box(boxes, &splits, leaf_box);
+                    let leaf_box = split_leaf_box(boxes, &scratch.splits, leaf_box);
                     let frag = ctx.layout(leaf_box, &space);
                     ctx.oof_candidates.clear();
                     if block.parent != NO_RECORD {
@@ -337,25 +392,26 @@ impl LayoutEngine {
                             return Err("parent".to_string());
                         }
                     }
-                    frag_of[id as usize] = Some(frag);
+                    scratch.frag_of[id as usize] = Some(frag);
                     skip_until = block.end.max(id + 1);
                     continue;
                 }
-                let box_id = box_of[id as usize].ok_or_else(|| "box".to_string())?;
+                let box_id = scratch.box_of[id as usize].ok_or_else(|| "box".to_string())?;
                 let node = boxes.get(box_id).ok_or_else(|| "box".to_string())?;
                 let style = boxes.style_by_id(node.style_id);
-                let cb_width = parent_width(block, &content_widths).unwrap_or(viewport.width);
+                let cb_width =
+                    parent_width(block, &scratch.content_widths).unwrap_or(viewport.width);
                 let edges = resolve_edges(style, cb_width, style.writing_mode, style.direction);
-                content_widths[id as usize] = content_width(&edges, block.width);
+                scratch.content_widths[id as usize] = content_width(&edges, block.width);
                 let margin = record_margin(style, block, cb_width);
                 let mut rect = block.rect();
                 if boxes.split_block_node(box_id).is_some() {
-                    if let Some(width) = parent_width(block, &content_widths) {
+                    if let Some(width) = parent_width(block, &scratch.content_widths) {
                         rect.width = width;
                     }
                 }
                 let is_inline = ctx.has_only_inline_children(box_id);
-                let list = paragraph_slice(&para_start, &para_list, id);
+                let list = paragraph_slice(&scratch.para_start, &scratch.para_list, id);
                 let para = list.first().and_then(|&p| records.paragraphs.get(p));
                 let payload = match para {
                     Some(para) if is_inline && para.lines > 0 => FragmentPayload::EvictedInline {
@@ -386,8 +442,8 @@ impl LayoutEngine {
                 if let Some(inline_node) = boxes.split_block_node(box_id) {
                     ctx.fragments.register_split_block(inline_node, frag);
                 }
-                frag_of[id as usize] = Some(frag);
-                parents.push(frag);
+                scratch.frag_of[id as usize] = Some(frag);
+                scratch.parents.push(frag);
                 if style.position == PositionKind::Sticky {
                     let content = PhysicalSize {
                         width: content_width(&edges, block.width),
@@ -415,7 +471,7 @@ impl LayoutEngine {
                                 .shift_lines_and_items(frag, shift, style.writing_mode);
                         }
                         if let Some(slot) = atomic_slot(records, p_index) {
-                            range_frags[slot] = Some(frag);
+                            scratch.range_frags[slot] = Some(frag);
                         }
                         let (ink, scroll) = block_overflow(records, list, block, &edges, style);
                         ctx.fragments.set_ink_overflow(frag, ink);
@@ -426,7 +482,7 @@ impl LayoutEngine {
                 if list.is_empty() {
                     continue;
                 }
-                let anon_boxes: Vec<BoxId> = boxes
+                let anon_boxes: SmallVec<[BoxId; 4]> = boxes
                     .children(box_id)
                     .filter(|&child| {
                         boxes.get(child).is_some_and(|node| {
@@ -434,7 +490,8 @@ impl LayoutEngine {
                         })
                     })
                     .collect();
-                let mut used_anon = vec![false; anon_boxes.len()];
+                let mut used_anon: SmallVec<[bool; 4]> =
+                    SmallVec::from_elem(false, anon_boxes.len());
                 let x = edges.border[3] + edges.padding[3];
                 let width = content_width(&edges, block.width);
                 for &p_index in list {
@@ -510,36 +567,30 @@ impl LayoutEngine {
                     } else {
                         ctx.fragments.register_inline_node_extra(para.first, afrag);
                     }
-                    parents.push(afrag);
+                    scratch.parents.push(afrag);
                     if let Some(slot) = atomic_slot(records, p_index) {
-                        range_frags[slot] = Some(afrag);
-                        range_origins[slot] = (x, para.y);
+                        scratch.range_frags[slot] = Some(afrag);
+                        scratch.range_origins[slot] = (x, para.y);
                     }
                 }
                 let (ink, scroll) = block_overflow(records, list, block, &edges, style);
                 ctx.fragments.set_ink_overflow(frag, ink);
                 ctx.fragments.set_scroll_overflow(frag, scroll);
             }
-            drop(box_of);
-            drop(skip_duplicate);
-            drop(splits);
-            drop(para_start);
-            drop(para_list);
-            drop(content_widths);
             for (slot, range) in records.atomic_ranges.iter().enumerate() {
                 if slot > 0 && records.atomic_ranges[slot - 1].paragraph == range.paragraph {
                     continue;
                 }
-                let Some(paragraph_frag) = range_frags[slot] else {
+                let Some(paragraph_frag) = scratch.range_frags[slot] else {
                     continue;
                 };
-                let (ox, oy) = range_origins[slot];
+                let (ox, oy) = scratch.range_origins[slot];
                 let specs = range.start as usize..range.start as usize + range.len as usize;
                 for spec in specs {
-                    let Some(record) = atomic_records.get(spec).copied() else {
+                    let Some(record) = scratch.atomic_records.get(spec).copied() else {
                         continue;
                     };
-                    let Some(frag) = frag_of.get(record as usize).copied().flatten() else {
+                    let Some(frag) = scratch.frag_of.get(record as usize).copied().flatten() else {
                         continue;
                     };
                     if let Some(fragment) = ctx.fragments.get_mut(frag) {
@@ -549,24 +600,22 @@ impl LayoutEngine {
                     ctx.fragments.append_child(paragraph_frag, frag);
                 }
             }
-            drop(frag_of);
-            drop(atomic_records);
-            drop(range_frags);
-            drop(range_origins);
             let root = root.ok_or_else(|| "root".to_string())?;
-            let mut rank = vec![0u32; boxes.len()];
+            reset(&mut scratch.rank, boxes.len(), 0);
             for (index, id) in BoxWalk::new(boxes).enumerate() {
-                rank[id.index() as usize] = index as u32;
+                scratch.rank[id.index() as usize] = index as u32;
             }
             let mut children: SmallVec<[FragmentId; 8]> = SmallVec::new();
-            for parent in parents {
+            for parent in scratch.parents.iter().copied() {
                 children.clear();
                 children.extend(ctx.fragments.children(parent));
                 children.sort_by_key(|&child| {
                     let fragment = ctx.fragments.get(child);
                     let positioned = fragment.is_some_and(Fragment::is_positioned);
                     let rank = fragment.map_or(u32::MAX, |fragment| {
-                        rank.get(fragment.box_id.index() as usize)
+                        scratch
+                            .rank
+                            .get(fragment.box_id.index() as usize)
                             .copied()
                             .unwrap_or(u32::MAX)
                     });
@@ -593,23 +642,22 @@ fn since_for<'a, 'b>(
     if is_clean(doc) {
         return Since::Unchanged;
     }
-    let mut index = FxHashMap::default();
-    for (id, block) in records.blocks.live() {
-        index.entry(block.node).or_insert(id);
-    }
+    let lookup = NodeLookup::new(records);
     let emptied = doc.emptied_lists();
     dirty::build(
         doc,
         styles,
         records,
-        |node| index.get(&node).copied(),
+        |node| lookup.get(node),
         0,
         emptied.as_deref(),
         doc.raw_damage(),
         &records.counter_pieces,
         marks,
     );
-    width_store.retain(|node| !marked_below(doc, node, marks, &index));
+    if !(marks.roots.is_empty() && !marks.counters) {
+        width_store.retain(|node| !marked_below(doc, node, marks, &lookup));
+    }
     Since::Marked(marks)
 }
 
@@ -681,9 +729,8 @@ fn register_paragraph_nodes(
     fragments: &mut FragmentTree,
     fragment: FragmentId,
 ) {
-    let mut stack = vec![root];
     let mut steps = 0usize;
-    while let Some(id) = stack.pop() {
+    for id in preorder(boxes, root) {
         steps += 1;
         if steps > 4096 {
             return;
@@ -694,7 +741,6 @@ fn register_paragraph_nodes(
         if let Some(node_id) = node.node_id {
             fragments.register_inline_node_extra(node_id, fragment);
         }
-        stack.extend(boxes.children(id));
     }
 }
 
@@ -965,9 +1011,8 @@ impl<'a> BoxWalk<'a> {
 }
 
 fn box_contains_node(boxes: &BoxTree, root: BoxId, node: NodeId) -> bool {
-    let mut stack = vec![root];
     let mut steps = 0usize;
-    while let Some(id) = stack.pop() {
+    for id in preorder(boxes, root) {
         steps += 1;
         if steps > 4096 {
             return false;
@@ -978,7 +1023,6 @@ fn box_contains_node(boxes: &BoxTree, root: BoxId, node: NodeId) -> bool {
         if box_node.node_id == Some(node) {
             return true;
         }
-        stack.extend(boxes.children(id));
     }
     false
 }
