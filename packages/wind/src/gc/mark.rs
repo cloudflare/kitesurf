@@ -14,7 +14,9 @@ use crate::heap::{
     Arena, ClosureData, Edges, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
     FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
 };
-use crate::heap::promise::PROMISE_INLINE_FULFILLED;
+use crate::heap::promise::{
+    PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
+};
 use crate::string::StringArena;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value};
 
@@ -622,6 +624,21 @@ fn scan_overflow_cold(
     }
 }
 
+#[inline(always)]
+fn push_obj_raw(marks: &mut [u64], gray: &mut Vec<u32>, next: &mut u32, raw: u32) {
+    if raw == 0 {
+        return;
+    }
+    if let Some(word) = marks.get_mut((raw >> 6) as usize) {
+        let prev = *word;
+        let bit = 1u64 << (raw & 63);
+        if prev & bit == 0 {
+            *word = prev | bit;
+            push_gray(gray, next, raw);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn scan_promise_fast(
@@ -642,7 +659,13 @@ fn scan_promise_fast(
         &mut work.last[2],
         (word0 >> 32) as u32,
     );
-    if (word3 >> 32) as u32 == PROMISE_INLINE_FULFILLED {
+    let tag = (word3 >> 32) as u32;
+    if tag >= PROMISE_INLINE_THEN_FULFILL {
+        push_obj_raw(marks, &mut work.gray, next, payload as u32);
+        push_obj_raw(marks, &mut work.gray, next, (payload >> 32) as u32);
+    } else if tag >= PROMISE_INLINE_ADOPT {
+        push_obj_raw(marks, &mut work.gray, next, payload as u32);
+    } else if tag == PROMISE_INLINE_FULFILLED {
         push_slot_words(
             marks,
             str_clean,
@@ -651,7 +674,9 @@ fn scan_promise_fast(
             next,
             Value::from_bits(payload),
         );
-    } else if let Some(promise) = promises.settle(payload as u32) {
+    } else if tag == PROMISE_SPILLED
+        && let Some(promise) = promises.settle(payload as u32)
+    {
         promise.trace(work);
     }
 }
