@@ -556,7 +556,7 @@ pub(super) enum Event {
 const MAX_PARA_BYTES: usize = 3 << 20;
 
 /// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
-const PARA_CHUNK: usize = 256;
+const PARA_CHUNK: usize = 1024;
 
 #[derive(Debug)]
 struct ParaChunk {
@@ -945,6 +945,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
 
 /// The style record of `address`, built on first use. `address` is a computed style pointer, or
 /// the block's text style key, which is the same pointer with its aligned low bit set.
+#[inline(never)]
 pub(super) fn ensure_style(
     quick: &mut Quick,
     boxes: &mut BoxTree,
@@ -982,6 +983,7 @@ pub(super) fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
 }
 
 /// Resolve the style of an inline element, once per computed style.
+#[inline(never)]
 fn element_style(
     boxes: &mut BoxTree,
     doc: &Document,
@@ -1107,12 +1109,22 @@ fn simple_non_ascii(ch: char) -> bool {
 /// and whether it holds CJK characters. One class pass over non-ASCII text.
 fn simple_text(
     text: &str,
-    mut prev: Option<Punct>,
+    prev: Option<Punct>,
     rtl: &mut bool,
 ) -> (bool, bool, Option<Punct>, bool) {
     if text.is_ascii() {
         return (true, false, None, false);
     }
+    simple_text_non_ascii(text, prev, rtl)
+}
+
+/// The non-ASCII pass of `simple_text`.
+#[inline(never)]
+fn simple_text_non_ascii(
+    text: &str,
+    mut prev: Option<Punct>,
+    rtl: &mut bool,
+) -> (bool, bool, Option<Punct>, bool) {
     let bytes = text.as_bytes();
     let (mut simple, mut pair, mut cjk, mut index) = (true, false, false, 0usize);
     while index < bytes.len() {
@@ -1419,18 +1431,18 @@ fn measure_segment<const RARE: bool>(
         }
     };
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
-    let known = quick.style_list[qs_index as usize]
-        .metrics
-        .iter()
-        .find(|entry| entry.0 == font_key)
-        .copied();
+    let (known, anywhere, spacing_trim, shape_key) = {
+        let qs = &quick.style_list[qs_index as usize];
+        (
+            qs.metrics.iter().find(|entry| entry.0 == font_key).copied(),
+            qs.anywhere,
+            qs.spacing_trim,
+            qs.shape_key,
+        )
+    };
     let (over, under, line_height) = match known {
         Some((_, over, under, line_height)) => (over, under, line_height),
         None => segment_metrics(quick, text, style, qs_index, font_key),
-    };
-    let (anywhere, spacing_trim, shape_key) = {
-        let qs = &quick.style_list[qs_index as usize];
-        (qs.anywhere, qs.spacing_trim, qs.shape_key)
     };
     let generation = text.fonts.generation();
     let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
@@ -1917,6 +1929,7 @@ impl QItem {
     }
 }
 
+#[inline]
 pub(super) fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
@@ -1976,6 +1989,20 @@ pub(super) struct Walk<'a> {
     pub(super) buffer: &'a str,
     pub(super) atomics: &'a [AtomicSpec],
     pub(super) base_rtl: bool,
+}
+
+/// Whether the language of `node` starts with `ja` or `zh`, without lowercasing.
+fn lang_is_ja_zh_at(doc: &Document, node: NodeId) -> bool {
+    let Some(lang) = node_language(Some(doc), Some(node)) else {
+        return false;
+    };
+    let bytes = lang.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let first = bytes[0].to_ascii_lowercase();
+    let second = bytes[1].to_ascii_lowercase();
+    matches!((first, second), (b'j', b'a') | (b'z', b'h'))
 }
 
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
@@ -2185,7 +2212,7 @@ pub(super) fn collect_events(
                         quick.cjk_para |= cjk;
                         let lang = if cjk {
                             0x80 | quick_cjk::lang_kind(doc, node)
-                        } else if !raw.is_ascii() && lang_is_ja_zh(Some(doc), Some(node)) {
+                        } else if !raw.is_ascii() && lang_is_ja_zh_at(doc, node) {
                             0x40
                         } else {
                             0
@@ -2508,6 +2535,52 @@ pub(super) fn segment_events(
     result
 }
 
+fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> usize {
+    if (keep && !wrap) || break_spaces {
+        segment.len()
+    } else {
+        trim_end_ws_len(segment)
+    }
+}
+
+/// Shape a CJK text event and return the font and weight of its last character.
+#[cold]
+#[inline(never)]
+fn cjk_text_event(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    flow: &str,
+    events: &[Event],
+    index: usize,
+    source: &str,
+    style_id: StyleId,
+    qs: u32,
+    base: BaselineShift,
+    before: Option<&str>,
+    lang: u8,
+    breaks: &mut Vec<BreakOpportunity>,
+) -> Result<(i32, f32), u8> {
+    let (_, font, weight) = quick_cjk::segment_text(
+        quick,
+        text,
+        quick_cjk::Job {
+            boxes,
+            flow,
+            events,
+            index,
+            source,
+            style_id,
+            qs,
+            base,
+            before,
+            lang,
+            breaks,
+        },
+    )?;
+    Ok((font, weight))
+}
+
 fn segment_events_inner<const RARE: bool>(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -2663,22 +2736,9 @@ fn segment_events_inner<const RARE: bool>(
                     if !runs.is_empty() || base_rtl {
                         return Err(R_WORD_NONASCII);
                     }
-                    let (_, font, weight) = quick_cjk::segment_text(
-                        quick,
-                        text,
-                        quick_cjk::Job {
-                            boxes,
-                            flow,
-                            events,
-                            index,
-                            source,
-                            style_id,
-                            qs,
-                            base,
-                            before,
-                            lang,
-                            breaks,
-                        },
+                    let (font, weight) = cjk_text_event(
+                        quick, text, boxes, flow, events, index, source, style_id, qs, base,
+                        before, lang, breaks,
                     )?;
                     prev_text = Some(PrevText {
                         start: start as u32,
@@ -2717,13 +2777,6 @@ fn segment_events_inner<const RARE: bool>(
                 let prewrap = style.white_space == WhiteSpaceMode::PreWrap;
                 // Spaces hang before a break, and stay in the width only when nothing wraps.
                 let break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
-                let trim_of = |segment: &str| {
-                    if (keep && !wrap) || break_spaces {
-                        segment.len()
-                    } else {
-                        trim_end_ws_len(segment)
-                    }
-                };
                 let items_start = quick.items.len();
                 let bytes = source.as_bytes();
                 let mut pos = 0usize;
@@ -2758,13 +2811,17 @@ fn segment_events_inner<const RARE: bool>(
                     while pos < chunk_end {
                         if bytes[pos] == b' ' {
                             let segment = " ";
-                            let shaped = transform_segment(
-                                style,
-                                transform,
-                                segment,
-                                word_start_before(source, pos),
-                                scratch,
-                            )?;
+                            let shaped = if transform {
+                                transform_segment(
+                                    style,
+                                    true,
+                                    segment,
+                                    word_start_before(source, pos),
+                                    scratch,
+                                )?
+                            } else {
+                                segment
+                            };
                             let context = ShapeContext {
                                 before: if first_segment {
                                     before.unwrap_or("")
@@ -2773,6 +2830,7 @@ fn segment_events_inner<const RARE: bool>(
                                 },
                                 after: "",
                             };
+                            let trim = trim_segment(segment, keep, wrap, break_spaces);
                             let measured = if runs.is_empty() {
                                 measure_segment::<RARE>(
                                     quick,
@@ -2780,7 +2838,7 @@ fn segment_events_inner<const RARE: bool>(
                                     boxes,
                                     (style_id, qs),
                                     shaped,
-                                    trim_of(segment),
+                                    trim,
                                     context,
                                 )
                             } else {
@@ -2792,7 +2850,7 @@ fn segment_events_inner<const RARE: bool>(
                                     qs,
                                     &quick_rtl::Bidi {
                                         text: shaped,
-                                        trim: trim_of(segment),
+                                        trim,
                                         context,
                                         base: start as u32 + pos as u32,
                                         runs,
@@ -2828,13 +2886,17 @@ fn segment_events_inner<const RARE: bool>(
                         let has_space = pos < chunk_end;
                         let segment_end = if has_space { pos + 1 } else { pos };
                         let segment = &source[word_start..segment_end];
-                        let shaped = transform_segment(
-                            style,
-                            transform,
-                            segment,
-                            word_start_before(source, word_start),
-                            scratch,
-                        )?;
+                        let shaped = if transform {
+                            transform_segment(
+                                style,
+                                true,
+                                segment,
+                                word_start_before(source, word_start),
+                                scratch,
+                            )?
+                        } else {
+                            segment
+                        };
                         let after = if segment_end == bytes.len()
                             && source.chars().next_back().is_some_and(joins_across)
                         {
@@ -2856,6 +2918,7 @@ fn segment_events_inner<const RARE: bool>(
                             },
                             after: after.unwrap_or(""),
                         };
+                        let trim = trim_segment(segment, keep, wrap, break_spaces);
                         let measured = if runs.is_empty() {
                             measure_segment::<RARE>(
                                 quick,
@@ -2863,7 +2926,7 @@ fn segment_events_inner<const RARE: bool>(
                                 boxes,
                                 (style_id, qs),
                                 shaped,
-                                trim_of(segment),
+                                trim,
                                 context,
                             )
                         } else {
@@ -2875,7 +2938,7 @@ fn segment_events_inner<const RARE: bool>(
                                 qs,
                                 &quick_rtl::Bidi {
                                     text: shaped,
-                                    trim: trim_of(segment),
+                                    trim,
                                     context,
                                     base: start as u32 + word_start as u32,
                                     runs,
@@ -2936,13 +2999,17 @@ fn segment_events_inner<const RARE: bool>(
                         };
                         if visible_end > segment_start {
                             let segment = &source[segment_start..visible_end];
-                            let shaped = transform_segment(
-                                style,
-                                transform,
-                                segment,
-                                word_start_before(source, segment_start),
-                                scratch,
-                            )?;
+                            let shaped = if transform {
+                                transform_segment(
+                                    style,
+                                    true,
+                                    segment,
+                                    word_start_before(source, segment_start),
+                                    scratch,
+                                )?
+                            } else {
+                                segment
+                            };
                             let break_after = if br.mandatory {
                                 false
                             } else if br_index == last_break {
@@ -2971,6 +3038,7 @@ fn segment_events_inner<const RARE: bool>(
                                 },
                                 after: after.unwrap_or(""),
                             };
+                            let trim = trim_segment(segment, keep, wrap, break_spaces);
                             let measured = if runs.is_empty() {
                                 measure_segment::<RARE>(
                                     quick,
@@ -2978,7 +3046,7 @@ fn segment_events_inner<const RARE: bool>(
                                     boxes,
                                     (style_id, qs),
                                     shaped,
-                                    trim_of(segment),
+                                    trim,
                                     context,
                                 )
                             } else {
@@ -2990,7 +3058,7 @@ fn segment_events_inner<const RARE: bool>(
                                     qs,
                                     &quick_rtl::Bidi {
                                         text: shaped,
-                                        trim: trim_of(segment),
+                                        trim,
                                         context,
                                         base: start as u32 + segment_start as u32,
                                         runs,
@@ -3121,6 +3189,104 @@ fn needs_width(items: &[QItem], from: usize) -> bool {
     false
 }
 
+/// The band of the next line beside floats, or the block delta to move past a float.
+#[inline(never)]
+fn float_line_band(
+    floats: &mut Option<FloatBand<'_>>,
+    items: &[QItem],
+    index: usize,
+    block: f32,
+    count: u32,
+    inline: f32,
+    indent: f32,
+    strut_height: f32,
+) -> Result<(f32, f32), f32> {
+    let Some(band) = floats.as_mut() else {
+        return Ok((0.0, inline));
+    };
+    let at = band.block_origin + block;
+    let step = strut_height.max(FIT_SLACK);
+    let free = band.band(at, step, inline);
+    if free.1 - free.0 <= FIT_SLACK && inline > FIT_SLACK && needs_width(items, index) {
+        let next = band.next_band(at, step, inline);
+        if next > at + FIT_SLACK {
+            return Err(next - at);
+        }
+    }
+    if let Some(item) = items.get(index) {
+        let first_indent = if count == 0 { indent } else { 0.0 };
+        if let Some(delta) = band.retry(at, item.width, free.1 - free.0, first_indent, step, inline)
+        {
+            return Err(delta.max(FIT_SLACK));
+        }
+    }
+    Ok((free.0, free.1 - free.0))
+}
+
+/// Record one line of the quick breaker: its overflow and where its atomic boxes sit.
+#[inline(never)]
+fn emit_line(
+    style: &BoxStyle,
+    inline: f32,
+    items: &[QItem],
+    start: usize,
+    index: usize,
+    block: f32,
+    height: f32,
+    ascent: f32,
+    descent: f32,
+    first_indent: f32,
+    used: f32,
+    tail: f32,
+    band_start: f32,
+    atomic_seen: &mut usize,
+    atoms: &mut Option<AtomicOut<'_, '_>>,
+    scroll: &mut Option<PhysicalRect>,
+    ink: &mut Option<PhysicalRect>,
+) {
+    let plan = Plan {
+        start,
+        end: index,
+        block,
+        height,
+        ascent,
+        descent,
+        band: (0.0, inline),
+        indent: first_indent,
+        used,
+        trailing: tail,
+        tail_first_end: 0.0,
+        start_pad: 0.0,
+        visible: true,
+        wrapped: false,
+        truncated: false,
+        hidden: false,
+        tail_split: false,
+        base_rtl: false,
+        bottom_gap: 0.0,
+        own_extents: (ascent, descent),
+    };
+    let one = plan_overflow(style, inline, plan);
+    *scroll = Some(scroll.map_or(one.scroll, |a| union_rect(a, one.scroll)));
+    *ink = Some(ink.map_or(one.ink, |a| union_rect(a, one.ink)));
+    if let Some(out) = atoms.as_mut() {
+        let mut cursor = out.origin.0 + band_start + first_indent;
+        for item in items.get(start..index).unwrap_or(&[]) {
+            if item.kind == Kind::Atomic {
+                if let Some(info) = out.items.get(*atomic_seen) {
+                    out.positions.push(crate::fc::inline::AtomicPos {
+                        node: info.node,
+                        x: cursor + info.margin_left,
+                        y: out.origin.1 + block + ascent - info.baseline,
+                    });
+                }
+                *atomic_seen += 1;
+            }
+            cursor += item.width;
+        }
+    }
+}
+
 /// Break the items into lines with the same additions, comparisons and tolerance as `make_plans`.
 fn break_lines(
     alignment: &mut Alignment,
@@ -3152,35 +3318,27 @@ fn break_lines(
         .iter()
         .rposition(|item| item.kind != Kind::EdgeEnd)
         .map_or(0, |at| at + 1);
+    let len = items.len();
     let mut index = 0usize;
     let mut atomic_seen = 0usize;
-    while index < items.len() {
+    while index < len {
         let start = index;
-        let mut band_width = inline;
-        let mut band_start = 0.0f32;
-        if let Some(band) = floats.as_mut() {
-            let at = band.block_origin + block;
-            let step = strut_height.max(FIT_SLACK);
-            let free = band.band(at, step, inline);
-            if free.1 - free.0 <= FIT_SLACK && inline > FIT_SLACK && needs_width(items, index) {
-                let next = band.next_band(at, step, inline);
-                if next > at + FIT_SLACK {
-                    block += next - at;
-                    continue;
-                }
+        let (band_start, band_width) = match float_line_band(
+            &mut floats,
+            items,
+            index,
+            block,
+            count,
+            inline,
+            indent,
+            strut_height,
+        ) {
+            Ok(band) => band,
+            Err(delta) => {
+                block += delta;
+                continue;
             }
-            if let Some(item) = items.get(index) {
-                let first_indent = if count == 0 { indent } else { 0.0 };
-                if let Some(delta) =
-                    band.retry(at, item.width, free.1 - free.0, first_indent, step, inline)
-                {
-                    block += delta.max(FIT_SLACK);
-                    continue;
-                }
-            }
-            band_start = free.0;
-            band_width = free.1 - free.0;
-        }
+        };
         let (mut used, mut tail) = (0.0f32, 0.0f32);
         let mut shown = false;
         let mut prev_break_after = false;
@@ -3191,7 +3349,7 @@ fn break_lines(
         let mut has_opened = false;
         let mut plan_height = strut_height.max(0.0);
         let first_indent = if count == 0 { indent } else { 0.0 };
-        while index < items.len() {
+        while index < len {
             let item = &items[index];
             let width = item.width;
             let is_break = item.kind == Kind::Break;
@@ -3207,7 +3365,7 @@ fn break_lines(
             };
             let threshold =
                 used + width - trailing_break.max(item.kept_space) + first_indent - FIT_SLACK;
-            let eligible = wrap && !(hangs && gap.0 < items.len());
+            let eligible = wrap && !(hangs && gap.0 < len);
             let over = eligible && threshold > band_width;
             let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
             let breaks_at_prev = prev_break_after && !closes_content;
@@ -3267,7 +3425,7 @@ fn break_lines(
                     has_opened = false;
                 }
                 tail = item.trail_after(width, tail);
-                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
+                let closes = tail > 0.0 && index + 1 < len && index + 1 >= closing_start;
                 prev_break_after = wrap && item.break_after && !closes;
                 if prev_break_after {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
@@ -3276,7 +3434,7 @@ fn break_lines(
                 content_break = last_break;
                 has_opened = false;
                 tail = item.trail_after(width, tail);
-                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
+                let closes = tail > 0.0 && index + 1 < len && index + 1 >= closing_start;
                 prev_break_after = item.break_after && !closes;
                 if prev_break_after {
                     last_break = Some((index + 1, used, tail, plan_height, shown));
@@ -3302,48 +3460,26 @@ fn break_lines(
                 lines.first = (block, ascent);
             }
             lines.last = (block, ascent);
-            let plan = Plan {
+            emit_line(
+                style,
+                inline,
+                items,
                 start,
-                end: index,
+                index,
                 block,
                 height,
                 ascent,
                 descent,
-                band: (0.0, inline),
-                indent: first_indent,
+                first_indent,
                 used,
-                trailing: tail,
-                tail_first_end: 0.0,
-                start_pad: 0.0,
-                visible: true,
-                wrapped: false,
-                truncated: false,
-                hidden: false,
-                tail_split: false,
-                base_rtl: false,
-                bottom_gap: 0.0,
-                own_extents: (ascent, descent),
-            };
-            let one = plan_overflow(style, inline, plan);
-            scroll = Some(scroll.map_or(one.scroll, |a| union_rect(a, one.scroll)));
-            ink = Some(ink.map_or(one.ink, |a| union_rect(a, one.ink)));
+                tail,
+                band_start,
+                &mut atomic_seen,
+                &mut atoms,
+                &mut scroll,
+                &mut ink,
+            );
             count += 1;
-            if let Some(out) = atoms.as_mut() {
-                let mut cursor = out.origin.0 + band_start + first_indent;
-                for item in items.get(start..index).unwrap_or(&[]) {
-                    if item.kind == Kind::Atomic {
-                        if let Some(info) = out.items.get(atomic_seen) {
-                            out.positions.push(crate::fc::inline::AtomicPos {
-                                node: info.node,
-                                x: cursor + info.margin_left,
-                                y: out.origin.1 + block + ascent - info.baseline,
-                            });
-                        }
-                        atomic_seen += 1;
-                    }
-                    cursor += item.width;
-                }
-            }
             block += height.max(FIT_SLACK);
         }
     }
@@ -3355,11 +3491,12 @@ fn break_lines(
         [inline, inline]
     };
     if wrap && break_word && floats.is_none() {
-        let widest = items
-            .iter()
-            .filter(|item| item.kind == Kind::Text)
-            .map(|item| item.width)
-            .fold(0.0f32, f32::max);
+        let mut widest = 0.0f32;
+        for item in items {
+            if item.kind == Kind::Text && item.width > widest {
+                widest = item.width;
+            }
+        }
         lines.widths[0] = lines.widths[0].max(widest);
     }
     lines.scroll = scroll.unwrap_or_default();
