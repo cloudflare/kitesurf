@@ -782,7 +782,7 @@ impl<'a> Compiler<'a> {
             return false;
         }
         let policy = self.lazy_policy;
-        if !policy.force && bits.has(LazyBits::IMMEDIATE) {
+        if !policy.force && bits.has(LazyBits::IMMEDIATE) && !bits.has(LazyBits::PREPARSED) {
             return false;
         }
         let Some((full_start, full_end)) = shifted_bounds(func.span, self.lazy_origin) else {
@@ -863,10 +863,18 @@ impl<'a> Compiler<'a> {
         let span = func.span;
         let name = func.name.unwrap_or(Atom::INVALID);
         let is_arrow = func.is_arrow;
+        let mentions_super = func.mentions_super;
         let strict = func.strict || self.funcs[parent].strict;
         let bits = func.lazy;
         let params = func.params;
-        let refs = self.arena.names(func.free_refs).to_vec();
+        let mut refs = self.arena.names(func.free_refs).to_vec();
+        if is_arrow
+            && bits.has(LazyBits::ALLOW_SUPER_CALL)
+            && mentions_super
+            && !refs.contains(&self.atom_new_target)
+        {
+            refs.push(self.atom_new_target);
+        }
         let func_kind = func.kind;
         let parse_flags = lazy_span_flags(func, strict);
         let (full_start, full_end) = shifted_bounds(span, self.lazy_origin)

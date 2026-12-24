@@ -2,8 +2,12 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::cell::RefCell;
+
 use crate::error::ErrorKind;
 use crate::eval_fresh;
+use crate::host::CodeStore as SwapStore;
+use crate::DefaultHost;
 
 #[test]
 fn global_object_properties_resolve_as_identifiers() {
@@ -241,13 +245,384 @@ fn lazy_new_function_with_many_inner_functions_defers_them_until_the_call() {
 }
 
 #[test]
-fn large_direct_eval_stays_eager() {
-    let pad = "/* pad */ ".repeat(600);
+fn large_direct_eval_defers_functions_and_small_stays_eager() {
+    let small = "var x = 5; eval('function inner() { return x } inner()')";
     let mut engine = lazy_engine();
-    let source = format!("var x = 5; eval('function inner() {{ {pad} return x }} inner()')");
-    assert_eq!(engine.eval_script(&source).expect("direct eval"), "5");
+    assert_eq!(engine.eval_script(small).expect("small direct eval"), "5");
     let (created, _, _) = engine.realm().vm.lazy_run_stats();
     assert_eq!(created, 0);
+
+    let pad = "/* pad */ ".repeat(600);
+    let source = format!(
+        "var x = 5; eval('function used() {{ {pad} return x }} \
+         function unused() {{ {pad} return x + 1 }} used()')"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(engine.eval_script(&source).expect("forced eval"), "5");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(256);
+    let pad = "/* pad */ ".repeat(800);
+    let source = format!(
+        "var x = 5; eval('function used() {{ {pad} return x }} \
+         function unused() {{ {pad} return x + 1 }} used()')"
+    );
+    assert_eq!(engine.eval_script(&source).expect("small eval"), "5");
+    let (created, _, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!(created, 0);
+
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(256);
+    let pad = "/* pad */ ".repeat(7000);
+    let source = format!(
+        "var x = 5; eval('function used() {{ {pad} return x }} \
+         function unused() {{ {pad} return x + 1 }} used()')"
+    );
+    assert_eq!(engine.eval_script(&source).expect("large eval"), "5");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+}
+
+#[test]
+fn lazy_direct_eval_reads_and_writes_caller_closures_tdz_and_later_decls() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "function outer(p) {{\n\
+         let a = 10; const b = 20; var c = 30;\n\
+         let f = eval('function readWrite(d) {{ {pad} a += d; c += d; \
+         return a + b + c + p + laterVar + laterLet; }} \
+         function unused() {{ {pad} return a; }} readWrite');\n\
+         let tdzErr = '';\n\
+         try {{ f(1); }} catch (e) {{ tdzErr = e.name; }}\n\
+         var laterVar = 4; let laterLet = 5;\n\
+         let r1 = f(1); let r2 = f(2);\n\
+         return [tdzErr, r1, r2, a, c].join('|');\n\
+         }}\n\
+         outer(100)"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("caller closures"),
+        "ReferenceError|173|177|14|34"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "let outer = 'outer';\n\
+         function make() {{\n\
+         let outer = 'caller';\n\
+         return eval('function read() {{ {pad} return outer; }} \
+         function unused() {{ {pad} return outer; }} read');\n\
+         }}\n\
+         let fn1 = make();\n\
+         [outer, fn1()].join('|')"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("recorded scope"),
+        "outer|caller"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+}
+
+#[test]
+fn lazy_direct_eval_sloppy_vars_second_eval_and_delete() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "function sloppyCaller() {{\n\
+         eval('var ev = 7; function ef() {{ {pad} return ev + added; }} \
+         function unused() {{ {pad} return ev; }}');\n\
+         eval('var added = 3;');\n\
+         let before = ef();\n\
+         ev = 10;\n\
+         let afterWrite = ef();\n\
+         let delOk = delete ev;\n\
+         let afterDel = '';\n\
+         try {{ ef(); }} catch (e) {{ afterDel = e.name; }}\n\
+         return [before, afterWrite, delOk, afterDel].join('|');\n\
+         }}\n\
+         sloppyCaller()"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("sloppy vars"),
+        "10|13|true|ReferenceError"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+}
+
+#[test]
+fn lazy_direct_eval_strict_scoping_and_const_assignment() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "function strictCaller() {{\n\
+         \"use strict\";\n\
+         const k = 1;\n\
+         let f = eval('var sv = 41; function sf() {{ {pad} return sv + k; }} \
+         function badConst() {{ {pad} k = 2; }} \
+         function unused() {{ {pad} return sv; }} [sf, badConst]');\n\
+         let leaked = typeof sv;\n\
+         let err = '';\n\
+         try {{ f[1](); }} catch (e) {{ err = e.name; }}\n\
+         return [f[0](), leaked, err].join('|');\n\
+         }}\n\
+         strictCaller()"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("strict eval"),
+        "42|undefined|TypeError"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (3, 2));
+}
+
+#[test]
+fn lazy_direct_eval_arrows_capture_this_arguments_new_target_and_super() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "class Base {{\n\
+         constructor(v) {{ this.v = v; }}\n\
+         m() {{ return this.v * 2; }}\n\
+         }}\n\
+         class Sub extends Base {{\n\
+         constructor(x) {{\n\
+         let arr = eval('const init = () => {{ {pad} super(x + 1); \
+         return [new.target.name, arguments[0], this.v, super.m()].join(\",\"); }}; \
+         const unused = () => {{ {pad} return this; }}; init');\n\
+         const r = arr();\n\
+         this.res = r;\n\
+         }}\n\
+         }}\n\
+         new Sub(20).res"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("arrows capture"),
+        "Sub,20,21,42"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert!(created >= 2, "created {created}");
+    assert_eq!(created - compiled, 1);
+}
+
+#[test]
+fn lazy_direct_eval_class_private_names_and_nested_direct_eval() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "class Secret {{\n\
+         #x = 41;\n\
+         #bump() {{ return this.#x + 1; }}\n\
+         run() {{\n\
+         let pair = eval('function readPriv() {{ {pad} return this.#bump(); }} \
+         function plain(n) {{ {pad} return n + 10; }} \
+         function unused() {{ {pad} return 0; }} \
+         [readPriv.call(this), plain(5)]');\n\
+         return pair.join('|');\n\
+         }}\n\
+         }}\n\
+         new Secret().run()"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(engine.eval_script(&script).expect("private names"), "42|15");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert!(created >= 2, "created {created}");
+    assert!(compiled < created, "compiled {compiled} created {created}");
+
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "function nestCaller() {{\n\
+         let secret = 39;\n\
+         let pair = eval('function hasNested(k) {{ {pad} \
+         return eval(\"secret + k\"); }} \
+         function lazySibling(k) {{ {pad} return secret + k; }} \
+         function unused() {{ {pad} return 0; }} \
+         [hasNested(3), lazySibling(1)]');\n\
+         return pair.join('|');\n\
+         }}\n\
+         nestCaller()"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("nested direct eval"),
+        "42|40"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+}
+
+#[test]
+fn lazy_direct_eval_with_around_eval() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "function withCaller() {{\n\
+         let x = 1; let y = 10; let obj = {{ x: 2 }}; let fn1;\n\
+         with (obj) {{\n\
+         fn1 = eval('function read() {{ {pad} return x + y; }} \
+         function unused() {{ {pad} return x; }} read');\n\
+         }}\n\
+         let r1 = fn1();\n\
+         obj.x = 5;\n\
+         let r2 = fn1();\n\
+         delete obj.x;\n\
+         let r3 = fn1();\n\
+         return [r1, r2, r3].join('|');\n\
+         }}\n\
+         withCaller()"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("with around eval"),
+        "12|15|11"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 1));
+}
+
+#[test]
+fn lazy_direct_eval_early_errors_stacks_to_string_and_gc_before_call() {
+    let pad = "/* pad */ ".repeat(600);
+    let script = format!(
+        "let ran = false; let res = ''; \
+         try {{ (function() {{ eval('ran = true; \
+         function bad() {{ {pad} let a; let a; }}'); }})(); }} \
+         catch (e) {{ res = [e.name, ran].join('|'); }} res"
+    );
+    let mut engine = lazy_engine();
+    assert_eq!(
+        engine.eval_script(&script).expect("early error"),
+        "SyntaxError|false"
+    );
+    assert_eq!(engine.realm().vm.lazy_mem_stats().live_entries, 0);
+
+    let pad = "/* pad */ ".repeat(600);
+    let text = format!("function boom() {{\n{pad}\n  throw new Error('kaboom');\n}}\nboom");
+    let run = format!(
+        "var fn1 = (function() {{ return eval({text:?}); }})(); \
+         var before = fn1.toString(); var st = ''; \
+         try {{ fn1(); }} catch (e) {{ st = e.stack; }} \
+         [before, st, fn1.toString()].join('\\n---\\n')"
+    );
+    let mut eager = crate::Engine::new().expect("eager");
+    eager.realm_mut().vm.lazy_enabled = false;
+    let mut lazy = lazy_engine();
+    let eager_out = eager.eval_script(&run).expect("eager stack");
+    let lazy_out = lazy.eval_script(&run).expect("lazy stack");
+    assert_eq!(lazy_out, eager_out);
+    assert!(lazy_out.contains(":3:9"), "{lazy_out}");
+
+    let pad = "/* pad */ ".repeat(600);
+    let text = format!(
+        "function read() {{ {pad} return x + 2; }} \
+         function unused() {{ {pad} return x; }} read"
+    );
+    let setup = format!(
+        "var kept; (function() {{ let x = 40; let src = {text:?}; \
+         kept = eval(src); src = ''; }})(); 0"
+    );
+    let mut engine = lazy_engine();
+    engine.eval_script(&setup).expect("setup");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!((created, compiled), (2, 0));
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("kept.toString().startsWith('function read()')")
+            .expect("toString"),
+        "true"
+    );
+    assert_eq!(engine.eval_script("kept()").expect("call"), "42");
+    let (_, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert_eq!(compiled, 1);
+    engine.eval_script("kept = null; 0").expect("drop");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let stats = engine.realm().vm.lazy_mem_stats();
+    assert_eq!(stats.live_entries, 0);
+    assert_eq!(stats.script_bytes, 0);
+}
+
+#[test]
+fn lazy_direct_eval_survives_chunk_eviction_and_restore() {
+    let pad = "/* pad */ ".repeat(600);
+    let text = format!("function read() {{ {pad} return x + 2; }} read");
+    let setup = format!("function make(x) {{ return eval({text:?}); }} var fn1 = make(40); 0");
+    let mut engine = lazy_engine();
+    engine.eval_script(&setup).expect("setup");
+    let (make_chunk, fn1_chunk) = {
+        let vm = &mut engine.realm_mut().vm;
+        let make_atom = vm.intern("make");
+        let make = vm
+            .global_binding(make_atom)
+            .expect("make")
+            .value
+            .as_object();
+        let fn1_atom = vm.intern("fn1");
+        let fn1 = vm.global_binding(fn1_atom).expect("fn1").value.as_object();
+        let make_chunk = crate::vm::upvalue::closure_chunk(vm.heap.header(make.expect("make")))
+            .expect("make chunk");
+        let fn1_chunk = crate::vm::upvalue::closure_chunk(vm.heap.header(fn1.expect("fn1")))
+            .expect("fn1 chunk");
+        (make_chunk, fn1_chunk)
+    };
+    let store = MemStore::default();
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let evicted = crate::compiler::evict_chunk(&mut vm.chunks, &vm.frames, make_chunk, &store)
+            .expect("evict caller");
+        assert!(evicted);
+        let evicted = crate::compiler::evict_chunk(&mut vm.chunks, &vm.frames, fn1_chunk, &store)
+            .expect("evict stub");
+        assert!(!evicted);
+    }
+    assert_eq!(engine.eval_script("fn1()").expect("call"), "42");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let evicted = crate::compiler::evict_chunk(&mut vm.chunks, &vm.frames, fn1_chunk, &store)
+            .expect("evict compiled");
+        assert!(evicted);
+        crate::compiler::restore_chunk(&mut vm.chunks, fn1_chunk, &store).expect("restore");
+    }
+    assert_eq!(engine.eval_script("fn1()").expect("again"), "42");
+}
+
+#[derive(Default)]
+struct MemStore {
+    entries: RefCell<Vec<Option<Vec<u8>>>>,
+}
+
+impl SwapStore for MemStore {
+    fn min_bytes(&self) -> usize {
+        1
+    }
+
+    fn put(&self, bytes: &[u8]) -> Option<u32> {
+        let mut entries = self.entries.borrow_mut();
+        entries.push(Some(bytes.to_vec()));
+        Some(entries.len() as u32)
+    }
+
+    fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+        let entries = self.entries.borrow();
+        let Some(Some(bytes)) = entries.get((key as usize).saturating_sub(1)) else {
+            return false;
+        };
+        if offset + len > bytes.len() {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(&bytes[offset..offset + len]);
+        true
+    }
+
+    fn release(&self, _key: u32, _len: usize) {}
 }
 
 #[test]

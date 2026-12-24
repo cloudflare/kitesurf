@@ -30,6 +30,9 @@ fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
     vm.chunks.get(chunk).is_some_and(|chunk| vm.atoms.resolve(chunk.name()) == Some(name))
 }
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
+// Small direct-eval bundles run most of their functions immediately, so deferring them
+// double-parses and raises peak memory. Forced mode still uses MIN_LAZY_EVAL_SOURCE.
+const MIN_LAZY_DIRECT_EVAL_SOURCE: usize = 64 * 1024;
 const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
 
 #[optimize(size)]
@@ -540,7 +543,7 @@ fn prepare_direct_eval(
     frame: CallFrame,
     frame_index: usize,
     strict: bool,
-    source: &EvalSource,
+    source: EvalSource,
     decode_surrogates: bool,
     args: ExtArgs,
     source_reg: u8,
@@ -559,6 +562,22 @@ fn prepare_direct_eval(
         .collect();
     let class_init = args.b1() & 1 != 0;
     eval_scope.super_call = args.b1() & 4 != 0;
+    let min_source = if vm.lazy_policy.force {
+        MIN_LAZY_EVAL_SOURCE
+    } else {
+        MIN_LAZY_DIRECT_EVAL_SOURCE
+    };
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && source.as_str().len() >= min_source;
+    let preparse_min_bytes = if !lazy {
+        0
+    } else if vm.lazy_policy.force {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         allow_super: upvalue::closure_home(vm, frame.closure()).is_some(),
         allow_super_call: eval_scope.super_call,
@@ -570,8 +589,8 @@ fn prepare_direct_eval(
         await_reserved: false,
         yield_reserved: false,
         proposals: vm.proposals,
-        skip_lazy_blocks: true,
-        preparse_min_bytes: 0,
+        skip_lazy_blocks: !lazy,
+        preparse_min_bytes,
     };
     let mut program =
         crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;
@@ -579,12 +598,29 @@ fn prepare_direct_eval(
         declare_eval_functions(vm, host, &program)?;
     }
     let first = vm.chunks.mark();
-    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
+    let (script, owned_source, source) = match source {
+        EvalSource::Shared(arc) => {
+            let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(&arc)));
+            (script, false, EvalSource::Shared(arc))
+        }
+        EvalSource::Owned(text) if lazy => {
+            let arc = crate::compiler::bytecode::source_text_from_string(text);
+            let script = vm.lazy_store.add_script(Arc::clone(&arc));
+            (Some(script), true, EvalSource::Shared(arc))
+        }
+        EvalSource::Owned(text) => (None, true, EvalSource::Owned(text)),
+    };
+    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
     drop(program);
     if !decode_surrogates {
-        match source {
-            EvalSource::Shared(arc) => vm.chunks.set_source_text(first, arc),
-            EvalSource::Owned(text) => vm.attach_source(first, text),
+        match (owned_source, source) {
+            (false, EvalSource::Shared(arc)) => vm.chunks.set_source_text(first, &arc),
+            (true, EvalSource::Shared(arc)) => vm.attach_source_shared(first, &arc),
+            (true, EvalSource::Owned(text)) => {
+                let arc = crate::compiler::bytecode::source_text_from_string(text);
+                vm.attach_source_shared(first, &arc);
+            }
+            (false, EvalSource::Owned(_)) => {}
         }
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
@@ -663,12 +699,11 @@ pub(super) fn direct_eval(
         frame,
         frame_index,
         strict,
-        &source,
+        source,
         decode_surrogates,
         args,
         source_reg,
     )?;
-    drop(source);
     let value = vm.call_value(closure, this, &[], host)?;
     set_dest(vm, base + window, value);
     Ok(ExtOutcome::Continue)
