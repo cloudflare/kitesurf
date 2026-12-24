@@ -47,6 +47,9 @@ use crate::{BoxId, FragmentId, LayoutEngine};
 /// Whether the sweep skips writing fragments, for readers that answer from the records.
 const SKIP_FRAGMENT_BRIDGE: bool = false;
 
+/// Largest scratch buffer kept between layouts; larger ones are released after a pass.
+const SCRATCH_KEEP: usize = 4096;
+
 /// Buffers that `write_fragments` fills on each pass and keeps to avoid reallocating them.
 #[derive(Debug, Default)]
 struct FragScratch {
@@ -65,6 +68,36 @@ struct FragScratch {
     range_origins: Vec<(f32, f32)>,
     parents: Vec<FragmentId>,
     has_child: Vec<bool>,
+}
+
+impl FragScratch {
+    /// Release the buffers that a large page grew, keeping small ones for the next pass.
+    fn trim(&mut self) {
+        if self.splits.capacity() > SCRATCH_KEEP {
+            self.splits.clear();
+            self.splits.shrink_to_fit();
+        }
+        trim_vec(&mut self.box_of);
+        trim_vec(&mut self.skip_duplicate);
+        trim_vec(&mut self.used);
+        trim_vec(&mut self.para_start);
+        trim_vec(&mut self.para_list);
+        trim_vec(&mut self.cursor);
+        trim_vec(&mut self.atomic_records);
+        trim_vec(&mut self.frag_of);
+        trim_vec(&mut self.content_widths);
+        trim_vec(&mut self.range_frags);
+        trim_vec(&mut self.range_origins);
+        trim_vec(&mut self.parents);
+        trim_vec(&mut self.has_child);
+    }
+}
+
+fn trim_vec<T>(slots: &mut Vec<T>) {
+    if slots.capacity() > SCRATCH_KEEP {
+        slots.clear();
+        slots.shrink_to_fit();
+    }
 }
 
 /// Clear `slots` and fill it with `len` copies of `value`, keeping its capacity.
@@ -293,10 +326,12 @@ impl LayoutEngine {
             &missing,
         )?;
         drop(missing);
+        scratch.trim();
         layout.scratch = scratch;
         layout.print_media = doc.is_print_media();
         layout.records = records;
         self.finish_tree(doc, viewport, root);
+        self.fragments.shrink_to_fit();
         self.records = Some(layout);
         Ok(())
     }
