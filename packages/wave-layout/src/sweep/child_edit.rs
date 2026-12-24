@@ -8,11 +8,12 @@ use style::selector_parser::PseudoElement;
 use wave_dom::Document;
 
 use super::dirty::{Marks, BELOW, CHILDREN, DIRTY, TEXT};
+use super::flow::resolve_in;
 use super::island::{Islands, OldLayout};
 use super::kept::Kept;
 use super::record::{BlockRecord, NO_RECORD};
 use super::shift;
-use super::styles::Styles;
+use super::styles::{Role, Styles};
 use super::update::{self, Outcome};
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
@@ -128,8 +129,26 @@ fn attempt<'a>(
     ) {
         return Err("positioned");
     }
-    let (_, used, flex) = update::content_width(doc, styles, records, root, &block)?;
-    update::check_block(styles, &block, style, &used)?;
+    let parent = if styles.get(style).role == Role::Island {
+        Some(update::flow_parent(doc, styles, records, block.parent)?)
+    } else {
+        None
+    };
+    let used = match parent {
+        Some(parent) => resolve_in(
+            &styles.get(style).style,
+            parent.width.max(0.0),
+            parent.height,
+            parent.dir,
+            parent.align,
+        ),
+        None => update::content_width(doc, styles, records, root, &block)?.1,
+    };
+    if parent.is_some() {
+        update::check_island(styles, &block, style, &used)?;
+    } else {
+        update::check_block(styles, &block, style, &used)?;
+    }
     update::check_style(doc, styles, block.node, style)?;
     if styles.pseudo(block.node, PseudoElement::Before).is_some()
         || styles.pseudo(block.node, PseudoElement::After).is_some()
@@ -137,7 +156,6 @@ fn attempt<'a>(
         return Err("generated");
     }
     update::check_ancestors(doc, styles, block.node)?;
-    let _ = flex;
     let old_end = block.end;
     let local_old = records.extract(root..old_end)?;
     let local_marks = marks.local(root, old_end);
@@ -158,7 +176,13 @@ fn attempt<'a>(
     );
     sweep.kept = Some(&mut kept);
     sweep.marks = Some(&local_marks);
-    if sweep.subtree(block.node, style, used).is_err() {
+    let failed = match parent {
+        Some(parent) => sweep
+            .island_subtree(block.node, style, used, parent)
+            .is_err(),
+        None => sweep.subtree(block.node, style, used).is_err(),
+    };
+    if failed {
         return Err("subtree");
     }
     let mut new_root = *scratch.blocks.get(0).ok_or("subtree")?;

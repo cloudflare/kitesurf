@@ -11,8 +11,8 @@ use super::flow::{resolve_in, Strut, Used};
 use super::record::{BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD};
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::{
-    chain_ids, check_block, check_positioned, collect_children, ending, positioned_checks,
-    ChangedParagraph, Patches,
+    chain_ids, check_block, check_island, check_positioned, collect_children, ending,
+    positioned_checks, ChangedParagraph, Patches,
 };
 use super::walk::Records;
 use crate::geometry::Direction;
@@ -139,7 +139,7 @@ fn chain_infos<'d>(
     let (mut basis, mut height_basis, mut parent_style) =
         (viewport.width, Some(viewport.height), None);
     let mut infos: Vec<ChainInfo> = Vec::with_capacity(chain.len());
-    for &id in chain {
+    for (position, &id) in chain.iter().enumerate() {
         let block = *records.blocks.get(id).ok_or("records")?;
         let el = doc.element(block.node).ok_or("block")?;
         let style_id = styles.of(el).ok_or("style")?;
@@ -179,7 +179,11 @@ fn chain_infos<'d>(
                 || (entry.flags & STYLE_SCROLLS != 0 && !gives_away);
             (used, bfc, style.hides_baselines(), entry.flags)
         };
-        check_block(styles, &block, style_id, &used)?;
+        if position + 1 == chain.len() && styles.get(style_id).role == Role::Island {
+            check_island(styles, &block, style_id, &used)?;
+        } else {
+            check_block(styles, &block, style_id, &used)?;
+        }
         infos.push(ChainInfo {
             id,
             node: block.node,

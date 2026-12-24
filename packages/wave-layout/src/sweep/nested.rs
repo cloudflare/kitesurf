@@ -28,6 +28,7 @@ pub(in crate::sweep) use self::flex::{config, Answers};
 use self::live::probe;
 pub(in crate::sweep) use self::live::{children, Child};
 pub(in crate::sweep) use self::stats::Stats;
+use crate::sweep::update::FlowParent;
 use super::{PositionedRecord, Records, Sweep, Top, NO_BASELINE, NO_RECORD};
 use crate::sweep::lines::{copy_ranges, AtomicRange, ExclusionRange};
 use crate::fc::inline::AtomicSpec;
@@ -1476,27 +1477,7 @@ impl<'a> Sweep<'a, '_> {
             parent_style.direction,
             align,
         );
-        // Grid builds its own child spaces from the resolved track area.
-        let room = if own.display == DisplayMode::Grid {
-            used.width
-        } else {
-            self.viewport_width()
-        };
-        let mut space = ConstraintSpace::for_viewport(
-            room,
-            self.doc.viewport().height,
-            WritingMode::HorizontalTb,
-            own.direction,
-            self.doc.is_quirks_mode(),
-        );
-        space.pct_inline = Some(parent_width);
-        space.pct_block = parent_height;
-        space.fixed_block = None;
-        if matches!(own.display, DisplayMode::Table | DisplayMode::InlineTable) {
-            space.available.inline = parent_width;
-            space.available.block = parent_height.unwrap_or(0.0);
-            space.fixed_inline = Some(parent_width);
-        }
+        let space = self.container_space(own, parent_width, parent_height, used);
         let blocked = {
             let parent = &self.state.frames[index];
             let mut pending = parent.pending;
@@ -1552,6 +1533,69 @@ impl<'a> Sweep<'a, '_> {
             through: None,
         };
         Some((record, island))
+    }
+
+    fn container_space(
+        &self,
+        own: &BoxStyle,
+        parent_width: f32,
+        parent_height: Option<f32>,
+        used: Used,
+    ) -> ConstraintSpace {
+        // Grid builds its own child spaces from the resolved track area.
+        let room = if own.display == DisplayMode::Grid {
+            used.width
+        } else {
+            self.viewport_width()
+        };
+        let mut space = ConstraintSpace::for_viewport(
+            room,
+            self.doc.viewport().height,
+            WritingMode::HorizontalTb,
+            own.direction,
+            self.doc.is_quirks_mode(),
+        );
+        space.pct_inline = Some(parent_width);
+        space.pct_block = parent_height;
+        space.fixed_block = None;
+        if matches!(own.display, DisplayMode::Table | DisplayMode::InlineTable) {
+            space.available.inline = parent_width;
+            space.available.block = parent_height.unwrap_or(0.0);
+            space.fixed_inline = Some(parent_width);
+        }
+        space
+    }
+
+    /// Lay out an edited island container as the root of a fresh record list.
+    pub(in crate::sweep) fn island_subtree(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        used: Used,
+        parent: FlowParent,
+    ) -> Result<u32, String> {
+        let display = self.styles.get(style).style.display;
+        if !matches!(
+            display,
+            DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
+        ) {
+            return Err("block".to_string());
+        }
+        let id = self.islands.layout.box_id(node).ok_or("noBox")?;
+        let space = self.container_space(
+            &self.styles.get(style).style,
+            parent.width,
+            parent.height,
+            used,
+        );
+        let result = self.flow_layout(id, node, style, NO_RECORD, used, &space);
+        if self.work.depth == 0 {
+            self.records.stats.finish();
+            self.work.memo.clear();
+            self.work.reads.clear();
+            self.work.intrinsic.clear();
+        }
+        result
     }
 
     fn container(

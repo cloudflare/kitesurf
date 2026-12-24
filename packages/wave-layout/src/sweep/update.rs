@@ -138,6 +138,90 @@ pub(super) fn check_block(
     Ok(())
 }
 
+/// Whether an edited island root is a grid, flex or table that the sweep kernel can lay out.
+pub(super) fn check_island(
+    styles: &Styles<'_>,
+    block: &BlockRecord,
+    style_id: u32,
+    used: &Used,
+) -> Result<(), &'static str> {
+    let entry = styles.get(style_id);
+    if block.flags & KNOWN != 0 {
+        return Err("flags");
+    }
+    if block.flags & RECORD_FLOATS_IN != 0 {
+        return Err("floats");
+    }
+    if !matches!(
+        entry.style.display,
+        DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
+    ) {
+        return Err("block");
+    }
+    if !entry.style.height.is_auto() || used.height.is_some() || used.pct_height.is_some() {
+        return Err("height");
+    }
+    Ok(())
+}
+
+/// The containing block basis that the sweep's flow walk would give a child of `parent`.
+#[derive(Clone, Copy)]
+pub(super) struct FlowParent {
+    pub(super) width: f32,
+    pub(super) height: Option<f32>,
+    pub(super) dir: Direction,
+    pub(super) align: Option<AlignValue>,
+}
+
+pub(super) fn flow_parent(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    records: &Records,
+    parent: u32,
+) -> Result<FlowParent, &'static str> {
+    if doc.is_quirks_mode() || doc.is_terminal_mode() {
+        return Err("quirks");
+    }
+    let chain = chain_ids(records, parent)?;
+    let viewport = doc.viewport();
+    let (mut basis, mut height) = (viewport.width, Some(viewport.height));
+    let (mut dir, mut align) = (Direction::Ltr, None);
+    for (position, &id) in chain.iter().enumerate() {
+        let record = records.blocks.get(id).ok_or("records")?;
+        if record.flags & RECORD_FLOATS_IN != 0 {
+            return Err("floats");
+        }
+        if record.flags != 0 {
+            return Err("flags");
+        }
+        let el = doc.element(record.node).ok_or("block")?;
+        let style_id = styles.of(el).ok_or("style")?;
+        if styles.get(style_id).role != Role::Block {
+            return Err("block");
+        }
+        let used = {
+            let entry = styles.get(style_id);
+            let style = &entry.style;
+            if position == 0 {
+                resolve_in(style, basis.max(0.0), height, style.direction, None)
+            } else {
+                resolve_in(style, basis.max(0.0), height, dir, align)
+            }
+        };
+        let entry = styles.get(style_id);
+        basis = used.width;
+        height = used.height;
+        dir = entry.style.direction;
+        align = entry.style.rare.as_ref().and_then(|rare| rare.block_align);
+    }
+    Ok(FlowParent {
+        width: basis,
+        height,
+        dir,
+        align,
+    })
+}
+
 pub(super) fn pct(value: LengthPctAuto) -> bool {
     matches!(
         value,

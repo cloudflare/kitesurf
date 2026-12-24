@@ -412,6 +412,11 @@ impl Records {
                 local.borders.insert(sub(id, s)?, value);
             }
         }
+        for &(id, box_id, ref space) in &self.leaf_spaces {
+            if id >= s && id < e {
+                local.leaf_spaces.push((sub(id, s)?, box_id, space.clone()));
+            }
+        }
         let bases = (
             s,
             p_s,
@@ -599,6 +604,18 @@ impl Records {
         splice_list(&mut self.margins, spans.block, &new.margins)?;
         splice_list(&mut self.captions, spans.block, &new.captions)?;
         splice_list(&mut self.borders, spans.block, &new.borders)?;
+        let mut spaces = Vec::new();
+        for &(id, box_id, ref space) in &self.leaf_spaces {
+            if id < s {
+                spaces.push((id, box_id, space.clone()));
+            } else if id >= e {
+                spaces.push((spans.block.shift(id)?, box_id, space.clone()));
+            }
+        }
+        for &(id, box_id, ref space) in &new.leaf_spaces {
+            spaces.push((spans.block.rebase(id)?, box_id, space.clone()));
+        }
+        self.leaf_spaces = spaces;
 
         let mut saved = Vec::new();
         for (id, entry) in self.reuse.saved.entries() {
