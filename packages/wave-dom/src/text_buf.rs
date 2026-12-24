@@ -103,6 +103,34 @@ impl TextBuffer {
         self.push(new_text)
     }
 
+    /// Overwrite the start of `span` with `text` when it fits and ends on a char boundary.
+    pub fn overwrite_in_place(&mut self, span: TextSpan, text: &str) -> Option<TextSpan> {
+        if text.len() > span.len as usize {
+            return None;
+        }
+        if span.is_empty() {
+            return text.is_empty().then_some(span);
+        }
+        let len = u32::try_from(text.len()).ok()?;
+        let chunk = self.chunks.get_mut(span.chunk as usize)?;
+        let start = span.offset as usize;
+        let end = start.checked_add(span.len as usize)?;
+        let new_end = start.checked_add(text.len())?;
+        if end > chunk.len() || !chunk.is_char_boundary(start) || !chunk.is_char_boundary(new_end) {
+            return None;
+        }
+        let at_tail = end == chunk.len();
+        chunk.replace_range(start..new_end, text);
+        if at_tail {
+            chunk.truncate(new_end);
+        }
+        Some(TextSpan {
+            chunk: span.chunk,
+            offset: span.offset,
+            len,
+        })
+    }
+
     /// Number of allocated chunks.
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -777,6 +805,27 @@ mod tests {
         assert_eq!(buffer.get(new), "new");
         assert_eq!(buffer.chunk_count(), 1);
         assert_eq!(buffer.total_bytes(), 6);
+    }
+
+    #[test]
+    fn overwrite_in_place_reuses_a_fitting_prefix() {
+        let mut buffer = TextBuffer::new();
+        let first = buffer.push("hello world");
+        let second = buffer.push("tail");
+        let replaced = buffer.overwrite_in_place(first, "hi").expect("fits");
+        assert_eq!(replaced.chunk, first.chunk);
+        assert_eq!(replaced.offset, first.offset);
+        assert_eq!(buffer.get(replaced), "hi");
+        assert_eq!(buffer.get(second), "tail");
+        assert!(buffer.overwrite_in_place(replaced, "too long").is_none());
+        let tail = buffer.push("end");
+        let shortened = buffer.overwrite_in_place(tail, "x").expect("fits");
+        assert_eq!(buffer.get(shortened), "x");
+        assert_eq!(buffer.total_bytes(), 16);
+        let extended = buffer.append_in_place(shortened, "yz");
+        assert_eq!(buffer.get(extended), "xyz");
+        assert_eq!(buffer.get(second), "tail");
+        assert_eq!(buffer.total_bytes(), 18);
     }
 
     #[test]

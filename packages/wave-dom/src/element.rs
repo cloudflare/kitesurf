@@ -1027,6 +1027,42 @@ impl ElementData {
             .map(|attr| interner.get(attr.value))
     }
 
+    /// Slot of the attribute matching `local`, `ns` and optional exact custom namespace.
+    pub(crate) fn attr_slot(
+        &self,
+        pool: &AttrPool,
+        local: &LocalName,
+        ns: NamespaceId,
+        custom_ns: Option<&Namespace>,
+        exact_custom: bool,
+    ) -> Option<u32> {
+        let start = self.attr_start as usize;
+        let len = self.attr_len() as usize;
+        for rel in 0..len {
+            let slot = (start + rel) as u32;
+            let attr = &pool.attrs[start + rel];
+            if &attr.local != local || attr.ns != ns {
+                continue;
+            }
+            if exact_custom && ns == NamespaceId::Custom && pool.custom_attr_ns(slot) != custom_ns {
+                continue;
+            }
+            return Some(slot);
+        }
+        None
+    }
+
+    /// Interned value of the attribute matching `local` and `ns`.
+    pub(crate) fn attr_interned(
+        &self,
+        pool: &AttrPool,
+        local: &LocalName,
+        ns: NamespaceId,
+    ) -> Option<InternedStr> {
+        self.attr_slot(pool, local, ns, None, false)
+            .map(|slot| pool.attrs[slot as usize].value)
+    }
+
     /// Whether a no-namespace attribute named `local` exists.
     pub fn has_attr(&self, pool: &AttrPool, local: &LocalName) -> bool {
         pool.attrs(self)

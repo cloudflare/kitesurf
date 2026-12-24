@@ -82,7 +82,7 @@ use style::values::specified::box_::WillChangeBits;
 use style_traits::ParsingMode;
 use stylo_dom::ElementState;
 use rule_change::KnownRules;
-use text_buf::{StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
+use text_buf::{InternedStr, StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
 use url::Url;
 
 /// Selector list parsed with this crate's Stylo selector implementation.
@@ -2817,10 +2817,26 @@ impl Document {
         Some(self.text_buf.get(span))
     }
 
-    fn store_text(&mut self, node: NodeId, text: &str, old_span: Option<TextSpan>) -> bool {
+    fn store_text(
+        &mut self,
+        node: NodeId,
+        text: &str,
+        old_span: Option<TextSpan>,
+        in_place: bool,
+    ) -> bool {
         let new_span = if text.len() > 7 {
             Some(match old_span {
-                Some(span) => self.text_buf.replace(span, text),
+                Some(span) => {
+                    let replaced = if in_place {
+                        self.text_buf.overwrite_in_place(span, text)
+                    } else {
+                        None
+                    };
+                    match replaced {
+                        Some(span) => span,
+                        None => self.text_buf.replace(span, text),
+                    }
+                }
                 None => self.text_buf.push(text),
             })
         } else {
@@ -2849,18 +2865,21 @@ impl Document {
         let parent = links.parent;
         let is_comment = links.kind == NodeKind::Comment;
         let old_span = links.text_span();
-        let (old_is_empty, keeps_boxes) = if let Some(inline) = links.inline_text() {
-            let keeps_boxes = is_comment || (always_makes_box(inline) && always_makes_box(text));
-            (inline.is_empty(), keeps_boxes)
+        let old_text = if let Some(inline) = links.inline_text() {
+            inline
         } else if let Some(span) = old_span {
-            let old_text = self.text_buf.get(span);
-            let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
-            (old_text.is_empty(), keeps_boxes)
+            self.text_buf.get(span)
         } else {
             return false;
         };
+        if old_text == text {
+            return true;
+        }
+        let old_is_empty = old_text.is_empty();
+        let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
         let new_is_empty = text.is_empty();
-        if !self.store_text(node, text, old_span) {
+        let in_place = parent.is_none_or(|parent| !is_style_element(self, parent));
+        if !self.store_text(node, text, old_span, in_place) {
             return false;
         }
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
@@ -3173,40 +3192,51 @@ impl Document {
             return false;
         };
         let fragment_key = self.fragment_key(node, &local, ns);
-        let old_name = fragment_key
-            .and_then(|_| self.attr(node, &local))
-            .map(str::to_owned);
+        let exact_custom = ns == NamespaceId::Custom;
+        let existing_slot = self
+            .element(node)
+            .and_then(|el| el.attr_slot(&self.attr_pool, &local, ns, custom_ns, exact_custom));
+        let (had_attr, same_value, old_name) = match existing_slot {
+            Some(slot) => {
+                let entry = &self.attr_pool.attrs[slot as usize];
+                let same_value = self.strings.get(entry.value) == value;
+                let same_prefix = self.attr_pool.prefix(slot) == prefix.as_ref();
+                if same_value && same_prefix {
+                    if ns == NamespaceId::None && local == local_name!("style") {
+                        if self.is_in_document(node) {
+                            self.mark_node_dirty(node, true, false);
+                            self.damage.insert(Damage::STYLE | Damage::PAINT);
+                        } else {
+                            self.damage.insert(Damage::TEXT);
+                        }
+                    }
+                    return true;
+                }
+                (true, same_value, fragment_key.map(|_| entry.value))
+            }
+            None => (false, false, None),
+        };
         // A link that gets the value it has keeps its sheet: its load handler may set rel again.
         let changes_sheet = ns == NamespaceId::None
             && matches!(&*local, "href" | "rel" | "disabled")
             && self.is_html_tag(node, &local_name!("link"))
-            && self.attr(node, &local) != Some(value);
+            && !same_value;
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
         let is_dir = ns == NamespaceId::None && local == local_name!("dir");
         let is_html = self.is_html_element(node);
-        let was_contenteditable = is_contenteditable
-            && is_html
-            && self
-                .element(node)
-                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
+        let was_contenteditable = is_contenteditable && is_html && had_attr;
         let is_disabled_container = ns == NamespaceId::None
             && local == local_name!("disabled")
             && (self.is_html_tag(node, &local_name!("fieldset"))
                 || self.is_html_tag(node, &local_name!("optgroup")));
-        let was_disabled_container = is_disabled_container
-            && self
-                .element(node)
-                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
+        let was_disabled_container = is_disabled_container && had_attr;
         let is_base_href = ns == NamespaceId::None
             && local == local_name!("href")
             && self.is_html_tag(node, &local_name!("base"));
         let is_option_selected = ns == NamespaceId::None
             && local == local_name!("selected")
             && self.is_html_tag(node, &local_name!("option"));
-        let had_selected = is_option_selected
-            && self
-                .element(node)
-                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
+        let had_selected = is_option_selected && had_attr;
         let affects_slots = is_slot_attr(&local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, &local, ns);
         let updates_style_sheet = ns == NamespaceId::None
@@ -3220,7 +3250,7 @@ impl Document {
                 &local,
                 ns,
                 custom_ns,
-                ns == NamespaceId::Custom,
+                exact_custom,
                 Some(value),
             );
         let is_style = ns == NamespaceId::None && local == local_name!("style");
@@ -3302,8 +3332,8 @@ impl Document {
             self.update_style_element(node);
         }
         if let Some(key) = fragment_key {
-            if let Some(old) = old_name.as_deref() {
-                self.index_remove_name(key, node, old);
+            if let Some(old) = old_name {
+                self.index_remove_interned_name(key, node, old);
             }
             self.index_add_name(key, node, value);
         }
@@ -3334,9 +3364,11 @@ impl Document {
             return false;
         };
         let fragment_key = self.fragment_key(node, local, ns);
-        let old_name = fragment_key
-            .and_then(|_| self.attr(node, local))
-            .map(str::to_owned);
+        let old_name = fragment_key.and_then(|_| {
+            self.element(node)
+                .and_then(|el| el.attr_slot(&self.attr_pool, local, ns, custom_ns, exact_custom))
+                .map(|slot| self.attr_pool.attrs[slot as usize].value)
+        });
         let is_style = ns == NamespaceId::None && local == &markup5ever::local_name!("style");
         let is_dir = ns == NamespaceId::None && local == &local_name!("dir");
         let is_contenteditable =
@@ -3441,7 +3473,7 @@ impl Document {
             self.update_style_element(node);
         }
         if let Some((key, old)) = fragment_key.zip(old_name) {
-            self.index_remove_name(key, node, &old);
+            self.index_remove_interned_name(key, node, old);
         }
         if ns == NamespaceId::None
             && matches!(&**local, "href" | "rel" | "disabled")
@@ -4242,15 +4274,23 @@ impl Document {
         });
     }
 
-    fn index_remove_name(&mut self, key: FragmentKey, node: NodeId, name: &str) {
-        if name.is_empty() {
+    fn index_remove_interned_name(&mut self, key: FragmentKey, node: NodeId, name: InternedStr) {
+        let affects_target = {
+            let text = self.strings.get(name);
+            if text.is_empty() {
+                return;
+            }
+            self.rare_doc
+                .as_deref()
+                .is_some_and(|rare| rare.url_fragment_names.iter().any(|own| own == text))
+        };
+        if let Some(rare) = self.rare_doc.as_mut() {
+            rare.url_target_dirty |= affects_target;
+        } else {
             return;
         }
-        let Some(rare) = self.rare_doc.as_mut() else {
-            return;
-        };
-        rare.note_fragment_name_change(name);
         self.edit_fragment_index(key, |index, doc| {
+            let name = doc.strings.get(name);
             index.remove(name, node, &|entry| doc.fragment_name(key, entry));
         });
     }
@@ -8132,11 +8172,17 @@ impl Document {
                         self.strings.forget_deferred(attr.value);
                     }
                     let html = el.ns.is_html();
-                    let id_value = el.id_str(&self.attr_pool, &self.strings).map(str::to_owned);
+                    let id_value =
+                        el.attr_interned(&self.attr_pool, &local_name!("id"), NamespaceId::None);
                     let anchor_name = (html && &*el.local_name == "a")
-                        .then(|| el.attr(&self.attr_pool, &self.strings, &local_name!("name")))
-                        .flatten()
-                        .map(str::to_owned);
+                        .then(|| {
+                            el.attr_interned(
+                                &self.attr_pool,
+                                &local_name!("name"),
+                                NamespaceId::None,
+                            )
+                        })
+                        .flatten();
                     let had_contenteditable =
                         html && el.has_attr(&self.attr_pool, &local_name!("contenteditable"));
                     let was_base = html && &*el.local_name == "base";
@@ -8191,10 +8237,10 @@ impl Document {
                         }
                     }
                     if let Some(id) = id_value {
-                        self.index_remove_name(FragmentKey::Id, node, &id);
+                        self.index_remove_interned_name(FragmentKey::Id, node, id);
                     }
                     if let Some(name) = anchor_name {
-                        self.index_remove_name(FragmentKey::AnchorName, node, &name);
+                        self.index_remove_interned_name(FragmentKey::AnchorName, node, name);
                     }
                     if was_style {
                         self.bump_style_text_epoch();
@@ -9555,7 +9601,9 @@ mod tests {
                 None,
                 &attr_value,
             );
-            let text_value = format!("text-{i:04}-padding-padding-padding");
+            // Grow and shrink the text so old spans cannot be reused in place.
+            let pad = &"xxxxxxxx"[..i % 8];
+            let text_value = format!("text-{i:04}-padding-padding-padding{pad}");
             doc.set_text(text, &text_value);
         }
         doc.set_attr(

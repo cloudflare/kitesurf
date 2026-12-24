@@ -205,7 +205,38 @@ impl Document {
         {
             return false;
         }
-        self.record_snapshot(node, changed)
+        self.record_snapshot(node, changed, changed.is_some())
+    }
+
+    fn attribute_snapshot_needs_attrs(&self, local: &LocalName, ns: NamespaceId) -> bool {
+        if ns != NamespaceId::None {
+            return true;
+        }
+        if matches!(&**local, "id" | "class" | "style" | "part" | "slot") {
+            return true;
+        }
+        self.has_attribute_selector(local)
+    }
+
+    /// Whether a changed attribute can change an element state bit that selectors read.
+    fn attribute_may_change_state(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        if ns != NamespaceId::None {
+            return false;
+        }
+        let Some(el) = self.element(node) else {
+            return false;
+        };
+        if local == &local_name!("contenteditable") {
+            return true;
+        }
+        if local == &local_name!("href") {
+            let is_link = (el.ns.is_html() && matches!(&*el.local_name, "a" | "area" | "link"))
+                || (el.ns.is_svg() && &*el.local_name == "a");
+            if is_link || el.flags & crate::element::EL_IS_LINK != 0 {
+                return true;
+            }
+        }
+        crate::tag_has_state_work(el)
     }
 
     /// Snapshot `node` before an attribute write. Unchanged writes record nothing.
@@ -232,10 +263,21 @@ impl Document {
         if fallback.is_some() {
             return false;
         }
-        self.record_snapshot(node, Some(local))
+        if self.attribute_snapshot_needs_attrs(local, ns) {
+            return self.record_snapshot(node, Some(local), true);
+        }
+        if self.attribute_may_change_state(node, local, ns) {
+            return self.record_snapshot(node, None, false);
+        }
+        true
     }
 
-    fn record_snapshot(&mut self, node: NodeId, changed: Option<&LocalName>) -> bool {
+    fn record_snapshot(
+        &mut self,
+        node: NodeId,
+        changed: Option<&LocalName>,
+        capture_attrs: bool,
+    ) -> bool {
         let Some(element) = self.element(node) else {
             return false;
         };
@@ -246,7 +288,7 @@ impl Document {
             .as_mut()
             .and_then(|map| map.get_mut(&opaque))
             .map(|snap| snap.attrs.is_some());
-        let needs_attrs = changed.is_some() && existing_attrs != Some(true);
+        let needs_attrs = capture_attrs && changed.is_some() && existing_attrs != Some(true);
         let attrs = needs_attrs.then(|| self.capture_attrs(node));
         let changed_local = changed.map(|local| style::LocalName::cast(local).clone());
 
@@ -338,23 +380,8 @@ impl Document {
         exact_custom: bool,
     ) -> Option<&'a str> {
         let element = self.element(node)?;
-        let start = element.attr_start as usize;
-        let len = element.attr_len() as usize;
-        for index in 0..len {
-            let slot = (start + index) as u32;
-            let attr = &self.attr_pool.attrs[start + index];
-            if &attr.local != local || attr.ns != ns {
-                continue;
-            }
-            if exact_custom
-                && ns == NamespaceId::Custom
-                && self.attr_pool.custom_attr_ns(slot) != custom_ns
-            {
-                continue;
-            }
-            return Some(self.strings.get(attr.value));
-        }
-        None
+        let slot = element.attr_slot(&self.attr_pool, local, ns, custom_ns, exact_custom)?;
+        Some(self.strings.get(self.attr_pool.attrs[slot as usize].value))
     }
 
     pub(crate) fn take_style_snapshots(&mut self) -> Option<Box<SnapshotMap>> {
