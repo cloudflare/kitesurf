@@ -8,7 +8,6 @@ exports_files(
 )
 
 _DEPS = [
-    "@crates//:fontique",
     "@crates//:harfrust",
     "@crates//:icu_locale_core",
     "@crates//:icu_properties",

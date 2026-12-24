@@ -5,7 +5,6 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-fontique = { version = "0.14", default-features = false, features = ["std"] }
 harfrust = "0.16"
 icu_locale_core = "2.4"
 icu_properties = "2.4"

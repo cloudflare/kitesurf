@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 24 Dec 2026 14:30:30 +0000
+Subject: [PATCH] Drop rand from the picker
+
+rand is only used to pick a protocol id. On wasm32-unknown-unknown its getrandom dependency needs wasm-bindgen imports, which keeps wave_wind.wasm from being a zero-import module. The id only has to differ between protocols in one process, so an AtomicU32 counter is enough.
+---
+ Cargo.toml    |  3 ---
+ src/picker.rs | 12 +++++++++---
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 1365b5f..3cb4a16 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -98,9 +98,6 @@ default-features = false
+ version = "0.8"
+ optional = true
+ 
+-[dependencies.rand]
+-version = "^0.8.5"
+-
+ [dependencies.ratatui]
+ version = "^0.29.0"
+ features = []
+diff --git a/src/picker.rs b/src/picker.rs
+index 7692229..4a8a551 100644
+--- a/src/picker.rs
++++ b/src/picker.rs
+@@ -1,6 +1,7 @@
+ //! Helper module to build a protocol, and swap protocols at runtime
+ 
+ use std::env;
++use std::sync::atomic::{AtomicU32, Ordering};
+ #[cfg(feature = "query")]
+ use std::{
+     io::{self, Read, Write},
+@@ -22,13 +23,18 @@ use crate::{
+ #[cfg(feature = "query")]
+ use cap_parser::{Parser, QueryStdioOptions, Response};
+ use image::{DynamicImage, Rgba};
+-use rand::random;
+ use ratatui::layout::Rect;
+ #[cfg(feature = "serde")]
+ use serde::{Deserialize, Serialize};
+ 
+ pub mod cap_parser;
+ 
++/// A process-local counter for picker protocol ids; ids only need to differ.
++fn random_id() -> u32 {
++    static NEXT: AtomicU32 = AtomicU32::new(0);
++    NEXT.fetch_add(1, Ordering::Relaxed)
++}
++
+ #[derive(Debug, PartialEq, Clone)]
+ pub enum Capability {
+     /// Reports supporting kitty graphics protocol.
+@@ -237,7 +243,7 @@ impl Picker {
+             ProtocolType::Kitty => Ok(Protocol::Kitty(Kitty::new(
+                 image,
+                 area,
+-                rand::random(),
++                random_id(),
+                 self.is_tmux,
+             )?)),
+             ProtocolType::Iterm2 => Ok(Protocol::ITerm2(Iterm2::new(image, area, self.is_tmux)?)),
+@@ -254,7 +260,7 @@ impl Picker {
+                 ..Sixel::default()
+             }),
+             ProtocolType::Kitty => {
+-                StatefulProtocolType::Kitty(StatefulKitty::new(random(), self.is_tmux))
++                StatefulProtocolType::Kitty(StatefulKitty::new(random_id(), self.is_tmux))
+             }
+             ProtocolType::Iterm2 => StatefulProtocolType::ITerm2(Iterm2 {
+                 is_tmux: self.is_tmux,
