@@ -216,6 +216,26 @@ pub(crate) struct WordWidths {
     pub(super) evicted: u32,
 }
 
+/// The index of a paragraph variant, adding it when it is new.
+#[cold]
+#[inline(never)]
+fn para_variant_id(
+    variants: &mut Vec<ParaVariant>,
+    map: &mut FxHashMap<ParaVariant, u16>,
+    wanted: ParaVariant,
+) -> Option<u16> {
+    if let Some(&at) = map.get(&wanted) {
+        return Some(at);
+    }
+    let at = variants.len();
+    if at > usize::from(u16::MAX) {
+        return None;
+    }
+    variants.push(wanted);
+    map.insert(wanted, at as u16);
+    Some(at as u16)
+}
+
 impl WordWidths {
     #[inline]
     fn home(key: u64, mask: usize) -> usize {
@@ -389,17 +409,15 @@ impl WordWidths {
                 };
                 let variant = match last {
                     Some((prev, at)) if prev == wanted => at,
-                    _ => match self.para_variant_map.get(&wanted) {
-                        Some(&at) => at,
+                    _ => match para_variant_id(
+                        &mut self.para_variants,
+                        &mut self.para_variant_map,
+                        wanted,
+                    ) {
+                        Some(at) => at,
                         None => {
-                            let at = self.para_variants.len();
-                            if at > usize::from(u16::MAX) {
-                                full = true;
-                                break;
-                            }
-                            self.para_variants.push(wanted);
-                            self.para_variant_map.insert(wanted, at as u16);
-                            at as u16
+                            full = true;
+                            break;
                         }
                     },
                 };
@@ -797,6 +815,11 @@ trait QItemSource {
     fn chunk(&self, at: usize, len: usize) -> (Self::Chunk<'_>, usize);
     /// The item at `at` of a chunk, as a view that loads its fields on use.
     fn item_in<'a>(&'a self, chunk: &Self::Chunk<'a>, at: usize) -> Self::Item<'a>;
+    /// The items of a chunk in order, without indexing it again.
+    type Iter<'a>: Iterator<Item = Self::Item<'a>>
+    where
+        Self: 'a;
+    fn chunk_iter<'a>(&'a self, chunk: &Self::Chunk<'a>) -> Self::Iter<'a>;
 }
 
 /// The fields that the line breaker reads from one item, loaded where they are used.
@@ -811,7 +834,7 @@ trait ItemView {
     fn extents(&self) -> (BaselineShift, f32, f32);
 }
 
-impl ItemView for QItem {
+impl ItemView for &QItem {
     fn kind(&self) -> Kind {
         self.kind
     }
@@ -879,7 +902,7 @@ impl QItemSource for [QItem] {
     where
         Self: 'a;
     type Item<'a>
-        = QItem
+        = &'a QItem
     where
         Self: 'a;
 
@@ -899,9 +922,19 @@ impl QItemSource for [QItem] {
     }
 
     #[inline(always)]
-    fn item_in<'a>(&'a self, chunk: &&'a [QItem], at: usize) -> QItem {
+    fn item_in<'a>(&'a self, chunk: &&'a [QItem], at: usize) -> &'a QItem {
         let items = *chunk;
-        items[at]
+        &items[at]
+    }
+
+    type Iter<'a>
+        = std::slice::Iter<'a, QItem>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    fn chunk_iter<'a>(&'a self, chunk: &&'a [QItem]) -> Self::Iter<'a> {
+        (*chunk).iter()
     }
 }
 
@@ -998,6 +1031,34 @@ impl QItemSource for ParaView<'_> {
         let items = *chunk;
         let item = &items[at];
         (item, &self.variants[item.variant as usize])
+    }
+
+    type Iter<'a>
+        = ParaChunkIter<'a>
+    where
+        Self: 'a;
+
+    #[inline(always)]
+    fn chunk_iter<'a>(&'a self, chunk: &&'a [ParaItem]) -> Self::Iter<'a> {
+        ParaChunkIter {
+            items: (*chunk).iter(),
+            variants: self.variants,
+        }
+    }
+}
+
+/// The items of one `ParaView` chunk, each paired with its shared variant.
+struct ParaChunkIter<'a> {
+    items: std::slice::Iter<'a, ParaItem>,
+    variants: &'a [ParaVariant],
+}
+
+impl<'a> Iterator for ParaChunkIter<'a> {
+    type Item = (&'a ParaItem, &'a ParaVariant);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.items.next()?;
+        Some((item, &self.variants[item.variant as usize]))
     }
 }
 
@@ -2803,6 +2864,128 @@ fn push_atomic_event(
     quick.text_prior_space = false;
 }
 
+/// Push the frames of one inline element and its edges, keeping `collect_events` small.
+#[cold]
+#[inline(never)]
+fn enter_element(
+    quick: &mut Quick,
+    doc: &Document,
+    text: &TextContext,
+    boxes: &mut BoxTree,
+    inline: f32,
+    flow: &mut String,
+    events: &mut Vec<Event>,
+    node: NodeId,
+    base: BaselineShift,
+    parent_qs: u32,
+    pieces: &[Piece],
+    atomics: &[AtomicSpec],
+    has_atomics: bool,
+    next_atomic: &mut usize,
+) -> Result<(), u8> {
+    let Some(el) = doc.element(node) else {
+        return Ok(());
+    };
+    if has_atomics && *next_atomic < atomics.len() && atomics[*next_atomic].node == node {
+        let spec = &atomics[*next_atomic];
+        *next_atomic += 1;
+        push_atomic_event(quick, events, spec, node, base, parent_qs);
+        return Ok(());
+    }
+    if &*el.local_name == "br" {
+        return break_node(quick, boxes, doc, node, flow, events);
+    }
+    if !el.ns.is_html() || el.shadow_root().is_some() {
+        return Err(R_ELEMENT);
+    }
+    let Some((style_id, style_addr, ub)) = element_style(boxes, doc, node) else {
+        return Err(R_ELEMENT);
+    };
+    let display = boxes.style_by_id(style_id).display;
+    if display == DisplayMode::None {
+        return Ok(());
+    }
+    if display != DisplayMode::Inline {
+        return Err(R_ELEMENT);
+    }
+    let qs_index = ensure_style(
+        quick,
+        boxes,
+        style_addr,
+        |_| style_id,
+        &text.fonts,
+        R_INLINE_STYLE,
+    )?;
+    let (extents, valign, ascent, descent) = {
+        let qs = &quick.style_list[qs_index as usize];
+        let style = boxes.style_by_id(style_id);
+        (qs.extents, style.vertical_align, qs.ascent, qs.descent)
+    };
+    let child_base = if matches!(valign, VerticalAlign::Baseline) {
+        base
+    } else {
+        child_shift(quick, base, valign, extents, parent_qs)
+    };
+    let style = boxes.style_by_id(style_id);
+    let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
+    if !skip_edges && !fixed_inline_edges(style) {
+        return Err(R_INLINE_STYLE);
+    }
+    let (open, close) = if skip_edges {
+        ("", "")
+    } else {
+        bidi_wrap(ub, style.direction)
+    };
+    if !skip_edges {
+        let edge = inline_edge(
+            Some(node),
+            style,
+            inline,
+            true,
+            0.0,
+            0.0,
+            ascent,
+            descent,
+            false,
+        );
+        events.push(Event::EdgeStart {
+            width: edge.width,
+            opaque: edge.width != 0.0 || edge.margin != 0.0,
+            base: child_base,
+            over: extents.over,
+            under: extents.under,
+        });
+    }
+    if !open.is_empty() {
+        quick.bidi_open.push(open);
+        flow.push_str(open);
+    }
+    quick.stack.push(Frame::Exit(
+        style_id,
+        qs_index,
+        !skip_edges,
+        close_code(close),
+    ));
+    if !pieces.is_empty() {
+        if let Some(index) = piece_index(pieces, node, true) {
+            quick.stack.push(Frame::Piece(index, child_base, qs_index));
+        }
+    }
+    quick.children.clear();
+    push_flat_children(doc, node, &mut quick.children);
+    for &child in quick.children.iter().rev() {
+        quick
+            .stack
+            .push(Frame::Enter(child, style_id, qs_index, child_base));
+    }
+    if !pieces.is_empty() {
+        if let Some(index) = piece_index(pieces, node, false) {
+            quick.stack.push(Frame::Piece(index, child_base, qs_index));
+        }
+    }
+    Ok(())
+}
+
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
 pub(super) fn collect_events(
     quick: &mut Quick,
@@ -2905,111 +3088,22 @@ pub(super) fn collect_events(
                         )?;
                     }
                     NodeKind::Element => {
-                        let Some(el) = doc.element(node) else {
-                            continue;
-                        };
-                        if has_atomics
-                            && next_atomic < atomics.len()
-                            && atomics[next_atomic].node == node
-                        {
-                            let spec = &atomics[next_atomic];
-                            next_atomic += 1;
-                            push_atomic_event(quick, events, spec, node, base, parent_qs);
-                            continue;
-                        }
-                        if &*el.local_name == "br" {
-                            break_node(quick, boxes, doc, node, flow, events)?;
-                            continue;
-                        }
-                        if !el.ns.is_html() || el.shadow_root().is_some() {
-                            return Err(R_ELEMENT);
-                        }
-                        let Some((style_id, style_addr, ub)) = element_style(boxes, doc, node)
-                        else {
-                            return Err(R_ELEMENT);
-                        };
-                        let display = boxes.style_by_id(style_id).display;
-                        if display == DisplayMode::None {
-                            continue;
-                        }
-                        if display != DisplayMode::Inline {
-                            return Err(R_ELEMENT);
-                        }
-                        let qs_index = ensure_style(
+                        enter_element(
                             quick,
+                            doc,
+                            text,
                             boxes,
-                            style_addr,
-                            |_| style_id,
-                            &text.fonts,
-                            R_INLINE_STYLE,
+                            inline,
+                            flow,
+                            events,
+                            node,
+                            base,
+                            parent_qs,
+                            pieces,
+                            atomics,
+                            has_atomics,
+                            &mut next_atomic,
                         )?;
-                        let (extents, valign, ascent, descent) = {
-                            let qs = &quick.style_list[qs_index as usize];
-                            let style = boxes.style_by_id(style_id);
-                            (qs.extents, style.vertical_align, qs.ascent, qs.descent)
-                        };
-                        let child_base = if matches!(valign, VerticalAlign::Baseline) {
-                            base
-                        } else {
-                            child_shift(quick, base, valign, extents, parent_qs)
-                        };
-                        let style = boxes.style_by_id(style_id);
-                        let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
-                        if !skip_edges && !fixed_inline_edges(style) {
-                            return Err(R_INLINE_STYLE);
-                        }
-                        let (open, close) = if skip_edges {
-                            ("", "")
-                        } else {
-                            bidi_wrap(ub, style.direction)
-                        };
-                        if !skip_edges {
-                            let edge = inline_edge(
-                                Some(node),
-                                style,
-                                inline,
-                                true,
-                                0.0,
-                                0.0,
-                                ascent,
-                                descent,
-                                false,
-                            );
-                            events.push(Event::EdgeStart {
-                                width: edge.width,
-                                opaque: edge.width != 0.0 || edge.margin != 0.0,
-                                base: child_base,
-                                over: extents.over,
-                                under: extents.under,
-                            });
-                        }
-                        if !open.is_empty() {
-                            quick.bidi_open.push(open);
-                            flow.push_str(open);
-                        }
-                        quick.stack.push(Frame::Exit(
-                            style_id,
-                            qs_index,
-                            !skip_edges,
-                            close_code(close),
-                        ));
-                        if !pieces.is_empty() {
-                            if let Some(index) = piece_index(pieces, node, true) {
-                                quick.stack.push(Frame::Piece(index, child_base, qs_index));
-                            }
-                        }
-                        quick.children.clear();
-                        push_flat_children(doc, node, &mut quick.children);
-                        for &child in quick.children.iter().rev() {
-                            quick
-                                .stack
-                                .push(Frame::Enter(child, style_id, qs_index, child_base));
-                        }
-                        if !pieces.is_empty() {
-                            if let Some(index) = piece_index(pieces, node, false) {
-                                quick.stack.push(Frame::Piece(index, child_base, qs_index));
-                            }
-                        }
                     }
                     _ => {}
                 }
@@ -4212,18 +4306,13 @@ fn wrap_here<I: QItemSource + ?Sized>(
     plan_height: f32,
     shown: bool,
     threshold: f32,
+    previous: BreakPos,
+    open_at: usize,
+    open_height: f32,
     state: &mut LineState,
 ) -> bool {
-    let previous = if closes_content {
-        state.content_break
-    } else {
-        state.last_break
-    };
-    let open_at = if state.open_at != 0 {
-        state.open_at - 1
-    } else {
-        index
-    };
+    let opened = open_at != 0;
+    let open_at = if opened { open_at - 1 } else { index };
     let prev_at = if previous.index() > start && previous.index() <= index {
         previous.index()
     } else {
@@ -4240,14 +4329,7 @@ fn wrap_here<I: QItemSource + ?Sized>(
         return false;
     }
     let (plan_height, shown) = if breaks_at_prev {
-        (
-            if state.open_at != 0 {
-                state.open_height
-            } else {
-                plan_height
-            },
-            shown,
-        )
+        (if opened { open_height } else { plan_height }, shown)
     } else {
         (previous.height, previous.at & 1 != 0)
     };
@@ -4273,14 +4355,9 @@ struct LineState {
     atomic_seen: usize,
     lo: f32,
     hi: f32,
-    gap: (usize, usize),
-    open_at: usize,
-    open_height: f32,
     wrap_index: usize,
     wrap_plan: f32,
     wrap_shown: bool,
-    last_break: BreakPos,
-    content_break: BreakPos,
 }
 
 /// Finish one line of the quick breaker: its extents, the first and last line records, and its
@@ -4485,11 +4562,11 @@ fn break_line<I: QItemSource + ?Sized>(
     strut: f32,
     state: &mut LineState,
 ) -> (usize, bool) {
-    state.gap = (0, 0);
-    state.open_at = 0;
-    state.open_height = 0.0;
-    state.last_break = BreakPos::default();
-    state.content_break = BreakPos::default();
+    let mut gap = (0usize, 0usize);
+    let mut open_at = 0usize;
+    let mut open_height = 0.0f32;
+    let mut last_break = BreakPos::default();
+    let mut content_break = BreakPos::default();
     let mut lo = state.lo;
     let mut index = start;
     let mut used = 0.0f32;
@@ -4497,13 +4574,12 @@ fn break_line<I: QItemSource + ?Sized>(
     let mut flags = 0u32;
     let mut plan_height = strut;
     'lines: while index < len {
-        let (chunk, count) = items.chunk(index, len - index);
-        for offset in 0..count {
-            let item = items.item_in(&chunk, offset);
+        let (chunk, _) = items.chunk(index, len - index);
+        for item in items.chunk_iter(&chunk) {
             let kind = item.kind();
             let width = item.width();
             let (hangs, eligible) = if matches!(kind, Kind::EdgeStart | Kind::EdgeEnd) {
-                edge_hangs(items, index, tail, len, wrap, &mut state.gap)
+                edge_hangs(items, index, tail, len, wrap, &mut gap)
             } else {
                 (false, wrap)
             };
@@ -4531,6 +4607,11 @@ fn break_line<I: QItemSource + ?Sized>(
                 & (index > start)
                 & (over | (threshold > lo));
             if matters {
+                let previous = if closes_content {
+                    content_break
+                } else {
+                    last_break
+                };
                 if over {
                     if wrap_here(
                         items,
@@ -4541,6 +4622,9 @@ fn break_line<I: QItemSource + ?Sized>(
                         plan_height,
                         (flags & FLAG_SHOWN) != 0,
                         threshold,
+                        previous,
+                        open_at,
+                        open_height,
                         state,
                     ) {
                         index = state.wrap_index;
@@ -4549,15 +4633,9 @@ fn break_line<I: QItemSource + ?Sized>(
                             (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
                         break 'lines;
                     }
-                } else {
-                    let previous = if closes_content {
-                        state.content_break
-                    } else {
-                        state.last_break
-                    };
-                    if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
-                        lo = threshold;
-                    }
+                } else if breaks_at_prev || (previous.index() > start && previous.index() <= index)
+                {
+                    lo = threshold;
                 }
             }
             if kind == Kind::EdgeStart {
@@ -4566,15 +4644,15 @@ fn break_line<I: QItemSource + ?Sized>(
             match kind {
                 Kind::EdgeStart if flags & FLAG_PREV_BREAK != 0 => {
                     if flags & FLAG_OPEN_EDGE == 0 {
-                        state.open_at = index + 1;
-                        state.open_height = plan_height;
+                        open_at = index + 1;
+                        open_height = plan_height;
                         flags |= FLAG_OPEN_EDGE;
                     }
                 }
                 Kind::EdgeStart | Kind::EdgeEnd => {}
                 _ => {
                     if flags & FLAG_OPEN_EDGE != 0 {
-                        state.open_at = 0;
+                        open_at = 0;
                         flags &= !FLAG_OPEN_EDGE;
                     }
                 }
@@ -4584,7 +4662,7 @@ fn break_line<I: QItemSource + ?Sized>(
             if matches!(kind, Kind::Text | Kind::Atomic) {
                 plan_height = plan_height.max(item.line_height());
                 if !(kind == Kind::Text && item.trailing() > 0.0 && item.trailing() >= width) {
-                    state.content_break = state.last_break;
+                    content_break = last_break;
                     flags &= !FLAG_HAS_OPENED;
                 }
                 tail = trail;
@@ -4593,7 +4671,7 @@ fn break_line<I: QItemSource + ?Sized>(
                     && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
                 flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
                 if break_after {
-                    state.last_break = BreakPos {
+                    last_break = BreakPos {
                         at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
                         height: plan_height,
                     };
@@ -4636,11 +4714,11 @@ fn break_line_plain_para(
     strut: f32,
     state: &mut LineState,
 ) -> (usize, bool) {
-    state.gap = (0, 0);
-    state.open_at = 0;
-    state.open_height = 0.0;
-    state.last_break = BreakPos::default();
-    state.content_break = BreakPos::default();
+    let mut gap = (0usize, 0usize);
+    let mut open_at = 0usize;
+    let mut open_height = 0.0f32;
+    let mut last_break = BreakPos::default();
+    let mut content_break = BreakPos::default();
     let mut lo = state.lo;
     let mut index = start;
     let mut used = 0.0f32;
@@ -4648,18 +4726,18 @@ fn break_line_plain_para(
     let mut flags = 0u32;
     let mut plan_height = strut;
     'lines: while index < len {
-        let (chunk, count) = items.chunk(index, len - index);
-        for offset in 0..count {
-            let item = &chunk[offset];
+        let (chunk, _) = items.chunk(index, len - index);
+        for item in chunk {
             let meta = item.meta;
             let kind = kind_from_code(meta & 7);
             let width = item.width;
             let (hangs, eligible) = if kind == Kind::Text {
                 (false, wrap)
             } else {
-                edge_hangs(items, index, tail, len, wrap, &mut state.gap)
+                edge_hangs(items, index, tail, len, wrap, &mut gap)
             };
-            let item_trail = f32::from_bits(items.variants[item.variant as usize].trail);
+            let variant = &items.variants[item.variant as usize];
+            let item_trail = f32::from_bits(variant.trail);
             let kept = if meta & 64 != 0 { item_trail } else { 0.0 };
             let trail = item_trail
                 + if width > 0.0 && kept >= width {
@@ -4678,6 +4756,11 @@ fn break_line_plain_para(
                 & (index > start)
                 & (over | (threshold > lo));
             if matters {
+                let previous = if closes_content {
+                    content_break
+                } else {
+                    last_break
+                };
                 if over {
                     if wrap_here(
                         items,
@@ -4688,6 +4771,9 @@ fn break_line_plain_para(
                         plan_height,
                         (flags & FLAG_SHOWN) != 0,
                         threshold,
+                        previous,
+                        open_at,
+                        open_height,
                         state,
                     ) {
                         index = state.wrap_index;
@@ -4696,15 +4782,9 @@ fn break_line_plain_para(
                             (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
                         break 'lines;
                     }
-                } else {
-                    let previous = if closes_content {
-                        state.content_break
-                    } else {
-                        state.last_break
-                    };
-                    if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
-                        lo = threshold;
-                    }
+                } else if breaks_at_prev || (previous.index() > start && previous.index() <= index)
+                {
+                    lo = threshold;
                 }
             }
             if kind == Kind::EdgeStart {
@@ -4713,15 +4793,15 @@ fn break_line_plain_para(
             match kind {
                 Kind::EdgeStart if flags & FLAG_PREV_BREAK != 0 => {
                     if flags & FLAG_OPEN_EDGE == 0 {
-                        state.open_at = index + 1;
-                        state.open_height = plan_height;
+                        open_at = index + 1;
+                        open_height = plan_height;
                         flags |= FLAG_OPEN_EDGE;
                     }
                 }
                 Kind::EdgeStart | Kind::EdgeEnd => {}
                 _ => {
                     if flags & FLAG_OPEN_EDGE != 0 {
-                        state.open_at = 0;
+                        open_at = 0;
                         flags &= !FLAG_OPEN_EDGE;
                     }
                 }
@@ -4729,10 +4809,10 @@ fn break_line_plain_para(
             used += width;
             flags |= u32::from(meta & 8 != 0);
             if kind == Kind::Text {
-                let lh = f32::from_bits(items.variants[item.variant as usize].line_height);
+                let lh = f32::from_bits(variant.line_height);
                 plan_height = plan_height.max(lh);
                 if !(item_trail > 0.0 && item_trail >= width) {
-                    state.content_break = state.last_break;
+                    content_break = last_break;
                     flags &= !FLAG_HAS_OPENED;
                 }
                 tail = trail;
@@ -4741,7 +4821,7 @@ fn break_line_plain_para(
                     && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
                 flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
                 if break_after {
-                    state.last_break = BreakPos {
+                    last_break = BreakPos {
                         at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
                         height: plan_height,
                     };
