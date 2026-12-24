@@ -104,11 +104,6 @@ impl Kept {
             self.skip_cursor(total);
             return None;
         }
-        if ask.marks.is_some_and(|marks| !marks.roots.is_empty()) {
-            self.miss[5] += 1;
-            self.skip_cursor(total);
-            return None;
-        }
         let mut failure = 0;
         let mut failed_at = None;
         let mut at = None;

@@ -147,9 +147,9 @@ impl Sweep<'_, '_> {
             || !kept.live(id)
             || !kept.available(inputs.start.paragraph, saved.end.paragraph)
             || block.node != node
-            || self.marks.is_some_and(|m| {
-                m.bytes.get(id as usize) != Some(&0) || m.counters || !m.roots.is_empty()
-            })
+            || self
+                .marks
+                .is_some_and(|m| m.bytes.get(id as usize) != Some(&0) || m.counters)
             || saved
                 .viewport
                 .is_some_and(|width| width != self.viewport_width().to_bits())

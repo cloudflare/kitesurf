@@ -221,10 +221,13 @@ impl LayoutEngine {
                 records = std::mem::take(&mut layout.records);
                 layout.lines = Kept::default();
                 updated = true;
-            } else {
+            } else if marked.counters {
                 layout.records = Records::default();
                 layout.lines = Kept::default();
                 since = Since::Unknown;
+            } else {
+                let last = std::mem::take(&mut layout.records);
+                layout.lines.start(last, generation);
             }
         } else {
             let last = std::mem::take(&mut layout.records);
