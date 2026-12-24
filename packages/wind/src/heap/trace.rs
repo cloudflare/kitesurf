@@ -531,6 +531,7 @@ impl Heap {
             roots: _,
             keep_during_job: _,
             pending_finalizations: _,
+            literal_sites: _,
             live_bytes,
             alloc_count: _,
             freed_count: _,

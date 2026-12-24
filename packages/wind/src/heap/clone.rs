@@ -60,6 +60,7 @@ impl Clone for Heap {
             gc_count: self.gc_count,
             gc_threshold: self.gc_threshold,
             pace: self.pace.clone(),
+            literal_sites: None,
         }
     }
 }
