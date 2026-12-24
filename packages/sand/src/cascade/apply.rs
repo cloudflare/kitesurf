@@ -1,0 +1,1302 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Non-generic cascade declaration application and value resolution.
+
+mod parse;
+
+use std::borrow::Cow;
+
+use crate::cascade::rule_index::CascadeKey;
+use crate::computed::{
+    BorderStyle, ComputedBox, DisplayMode, FloatSide, PaintStyle, PositionKind, RareLayout, Rgba8,
+    StyleId, StylePool,
+};
+use crate::limits::StyleLimits;
+use crate::properties::{
+    parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword, PropertyId,
+};
+use crate::values::{substitute_vars, EvalContext};
+
+/// Concrete media and font metrics extracted once per cascade pass.
+#[derive(Clone, Copy, Debug)]
+pub struct ResolveEnv {
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub dark_mode: bool,
+    pub root_font_size: f32,
+    pub ch_ratio: f32,
+    pub ex_ratio: f32,
+    pub ic_ratio: f32,
+    pub cap_ratio: f32,
+}
+
+/// One candidate declaration with its computed cascade sort key.
+#[derive(Clone, Copy, Debug)]
+pub struct WinnerDecl<'a> {
+    pub key: CascadeKey,
+    pub property: PropertyId,
+    pub custom_name: Option<&'a str>,
+    pub value: &'a str,
+}
+
+struct ApplyState {
+    parent_box: ComputedBox,
+    parent_rare: RareLayout,
+    parent_paint: PaintStyle,
+    box_style: ComputedBox,
+    rare: RareLayout,
+    paint: PaintStyle,
+    rare_dirty: bool,
+    paint_dirty: bool,
+    specified_border_w: [f32; 4],
+    specified_outline_w: f32,
+    bg_is_current: bool,
+}
+
+impl ApplyState {
+    fn new(parent: StyleId, pool: &StylePool) -> Self {
+        let parent_box = *pool.get(parent);
+        let parent_rare = *pool.rare_layout(parent_box.rare_layout);
+        let parent_paint = *pool.paint(parent_box.paint);
+        let box_style = pool.inherit_from(parent);
+        let rare = *pool.rare_layout(box_style.rare_layout);
+        let paint = *pool.paint(box_style.paint);
+        Self {
+            parent_box,
+            parent_rare,
+            parent_paint,
+            box_style,
+            rare,
+            paint,
+            rare_dirty: false,
+            paint_dirty: false,
+            specified_border_w: [3.0; 4],
+            specified_outline_w: 3.0,
+            bg_is_current: false,
+        }
+    }
+
+    fn eval_ctx(&self, font_size: f32, env: ResolveEnv) -> EvalContext {
+        EvalContext {
+            font_size,
+            root_font_size: env.root_font_size,
+            viewport_width: env.viewport_width,
+            viewport_height: env.viewport_height,
+            line_height: self.box_style.line_height.unwrap_or(font_size * 1.2),
+            ch_ratio: env.ch_ratio,
+            ex_ratio: env.ex_ratio,
+            ic_ratio: env.ic_ratio,
+            cap_ratio: env.cap_ratio,
+        }
+    }
+
+    fn finish(mut self, pool: &mut StylePool) -> StyleId {
+        let flex_or_grid_parent = matches!(
+            self.parent_box.display,
+            DisplayMode::Flex
+                | DisplayMode::InlineFlex
+                | DisplayMode::Grid
+                | DisplayMode::InlineGrid
+        );
+        let abs_or_float = matches!(
+            self.box_style.position,
+            PositionKind::Absolute | PositionKind::Fixed
+        ) || self.box_style.float != FloatSide::None;
+        if flex_or_grid_parent || abs_or_float {
+            self.box_style.display = blockify_display(self.box_style.display);
+        }
+        for side in 0..4 {
+            let none = matches!(
+                self.paint.border_style[side],
+                BorderStyle::None | BorderStyle::Hidden
+            );
+            self.box_style.border_width[side] = if none {
+                0.0
+            } else {
+                self.specified_border_w[side]
+            };
+        }
+        let outline_none = matches!(
+            self.paint.outline_style,
+            BorderStyle::None | BorderStyle::Hidden
+        );
+        let new_outline = if outline_none {
+            0.0
+        } else {
+            self.specified_outline_w
+        };
+        if (self.paint.outline_width - new_outline).abs() > f32::EPSILON {
+            self.paint.outline_width = new_outline;
+            self.paint_dirty = true;
+        }
+        if self.bg_is_current {
+            self.paint.background_color = self.paint.color;
+            self.paint_dirty = true;
+        }
+        if self.rare_dirty {
+            self.box_style.rare_layout = pool.intern_rare_layout(self.rare);
+        }
+        if self.paint_dirty {
+            self.box_style.paint = pool.intern_paint(self.paint);
+        }
+        pool.intern_box(self.box_style)
+    }
+}
+
+/// Apply all winning declarations for one element and intern the result.
+pub fn apply_declarations(
+    parent: StyleId,
+    winners: &mut [WinnerDecl<'_>],
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> StyleId {
+    winners.sort_by_key(|w| w.key);
+    let mut state = ApplyState::new(parent, pool);
+    apply_custom_pass(&mut state, winners, limits, pool);
+    apply_early_pass(&mut state, winners, env, limits, pool);
+    let ctx = state.eval_ctx(state.box_style.font_size, env);
+    for decl in winners.iter() {
+        if is_early_prop(decl.property) {
+            continue;
+        }
+        let physical = resolve_logical_property(
+            decl.property,
+            state.box_style.writing_mode,
+            state.box_style.direction,
+        );
+        let Some(resolved) =
+            resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
+        else {
+            apply_wide(&mut state, physical, CssWideKeyword::Unset);
+            continue;
+        };
+        if let Some(wide) = parse_css_wide(&resolved) {
+            apply_wide(&mut state, physical, wide);
+            continue;
+        }
+        apply_one(&mut state, physical, &resolved, &ctx, env, limits, pool);
+    }
+    state.finish(pool)
+}
+
+fn is_early_prop(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        PropertyId::Custom | PropertyId::WritingMode | PropertyId::Direction | PropertyId::FontSize
+    )
+}
+
+fn contains_var(raw: &str) -> bool {
+    raw.as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"var("))
+}
+
+fn resolve_var_or_unset<'a>(
+    raw: &'a str,
+    custom_id: crate::computed::CustomPropsId,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) -> Option<Cow<'a, str>> {
+    if !contains_var(raw) {
+        return Some(Cow::Borrowed(raw));
+    }
+    let lookup = |name: &str| {
+        let atom = pool.lookup_atom(name)?;
+        pool.get_custom_prop(custom_id, atom)
+    };
+    substitute_vars(raw, &lookup, limits).ok().map(Cow::Owned)
+}
+
+fn blockify_display(display: DisplayMode) -> DisplayMode {
+    match display {
+        DisplayMode::Inline
+        | DisplayMode::InlineBlock
+        | DisplayMode::Ruby
+        | DisplayMode::RubyBase
+        | DisplayMode::RubyBaseContainer
+        | DisplayMode::RubyText
+        | DisplayMode::RubyTextContainer
+        | DisplayMode::TableRowGroup
+        | DisplayMode::TableHeaderGroup
+        | DisplayMode::TableFooterGroup
+        | DisplayMode::TableRow
+        | DisplayMode::TableCell
+        | DisplayMode::TableColumn
+        | DisplayMode::TableColumnGroup
+        | DisplayMode::TableCaption => DisplayMode::Block,
+        DisplayMode::InlineFlex => DisplayMode::Flex,
+        DisplayMode::InlineGrid => DisplayMode::Grid,
+        DisplayMode::InlineTable => DisplayMode::Table,
+        other => other,
+    }
+}
+
+fn apply_custom_pass(
+    state: &mut ApplyState,
+    winners: &[WinnerDecl<'_>],
+    _limits: &StyleLimits,
+    pool: &mut StylePool,
+) {
+    for decl in winners {
+        if decl.property != PropertyId::Custom {
+            continue;
+        }
+        let Some(name) = decl.custom_name else {
+            continue;
+        };
+        let atom = pool.intern_atom(name);
+        state.box_style.custom_props =
+            pool.set_custom_prop(state.box_style.custom_props, atom, decl.value.to_owned());
+    }
+}
+
+fn apply_early_pass(
+    state: &mut ApplyState,
+    winners: &[WinnerDecl<'_>],
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) {
+    let parent_ctx = state.eval_ctx(state.parent_box.font_size, env);
+    for decl in winners {
+        if !matches!(
+            decl.property,
+            PropertyId::WritingMode | PropertyId::Direction | PropertyId::FontSize
+        ) {
+            continue;
+        }
+        let Some(val) =
+            resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
+        else {
+            apply_wide(state, decl.property, CssWideKeyword::Unset);
+            continue;
+        };
+        if let Some(wide) = parse_css_wide(&val) {
+            apply_wide(state, decl.property, wide);
+            continue;
+        }
+        match decl.property {
+            PropertyId::WritingMode => {
+                if let Some(wm) = parse::parse_writing_mode(&val) {
+                    state.box_style.writing_mode = wm;
+                }
+            }
+            PropertyId::Direction => {
+                if let Some(dir) = parse::parse_direction(&val) {
+                    state.box_style.direction = dir;
+                }
+            }
+            PropertyId::FontSize => {
+                if let Some(px) =
+                    parse::parse_font_size(&val, state.parent_box.font_size, &parent_ctx, limits)
+                {
+                    state.box_style.font_size = px;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword) {
+    let use_parent = match wide {
+        CssWideKeyword::Initial => false,
+        CssWideKeyword::Inherit => true,
+        CssWideKeyword::Unset | CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+            property_meta(prop).inherited
+        }
+    };
+    let src_box = if use_parent {
+        state.parent_box
+    } else {
+        ComputedBox::default()
+    };
+    let src_rare = if use_parent {
+        state.parent_rare
+    } else {
+        RareLayout::default()
+    };
+    let src_paint = if use_parent {
+        state.parent_paint
+    } else {
+        PaintStyle::default()
+    };
+    copy_property(state, prop, &src_box, &src_rare, &src_paint);
+}
+
+fn copy_property(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    b: &ComputedBox,
+    r: &RareLayout,
+    p: &PaintStyle,
+) {
+    use PropertyId::*;
+    match prop {
+        Display => s.box_style.display = b.display,
+        Position => s.box_style.position = b.position,
+        Float => s.box_style.float = b.float,
+        Clear => s.box_style.clear = b.clear,
+        BoxSizing => s.box_style.box_sizing = b.box_sizing,
+        WritingMode => s.box_style.writing_mode = b.writing_mode,
+        TextOrientation => s.box_style.text_orientation = b.text_orientation,
+        Direction => s.box_style.direction = b.direction,
+        Width => s.box_style.width = b.width,
+        Height => s.box_style.height = b.height,
+        MarginTop => s.box_style.margin[0] = b.margin[0],
+        MarginRight => s.box_style.margin[1] = b.margin[1],
+        MarginBottom => s.box_style.margin[2] = b.margin[2],
+        MarginLeft => s.box_style.margin[3] = b.margin[3],
+        BorderTopWidth => {
+            s.specified_border_w[0] = if b.border_width[0] > 0.0 {
+                b.border_width[0]
+            } else {
+                3.0
+            }
+        }
+        BorderRightWidth => {
+            s.specified_border_w[1] = if b.border_width[1] > 0.0 {
+                b.border_width[1]
+            } else {
+                3.0
+            }
+        }
+        BorderBottomWidth => {
+            s.specified_border_w[2] = if b.border_width[2] > 0.0 {
+                b.border_width[2]
+            } else {
+                3.0
+            }
+        }
+        BorderLeftWidth => {
+            s.specified_border_w[3] = if b.border_width[3] > 0.0 {
+                b.border_width[3]
+            } else {
+                3.0
+            }
+        }
+        OverflowX => s.box_style.overflow_x = b.overflow_x,
+        OverflowY => s.box_style.overflow_y = b.overflow_y,
+        FontSize => s.box_style.font_size = b.font_size,
+        LineHeight => s.box_style.line_height = b.line_height,
+        FontFamily => {
+            s.box_style.font_family = b.font_family;
+            s.box_style.generic_family = b.generic_family;
+        }
+        FontWeight => s.box_style.font_weight = b.font_weight,
+        FontStyle => s.box_style.font_style = b.font_style,
+        TextAlign => s.box_style.text_align = b.text_align,
+        WhiteSpace => s.box_style.white_space = b.white_space,
+        TextWrapStyle => s.box_style.text_wrap = b.text_wrap,
+        WordBreak => s.box_style.word_break = b.word_break,
+        OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
+        LineBreak => s.box_style.line_break = b.line_break,
+        _ => copy_rare_or_paint(s, prop, r, p),
+    }
+}
+
+fn copy_rare_or_paint(s: &mut ApplyState, prop: PropertyId, r: &RareLayout, p: &PaintStyle) {
+    use PropertyId::*;
+    match prop {
+        PaddingTop => {
+            s.rare.padding[0] = r.padding[0];
+            s.rare_dirty = true;
+        }
+        PaddingRight => {
+            s.rare.padding[1] = r.padding[1];
+            s.rare_dirty = true;
+        }
+        PaddingBottom => {
+            s.rare.padding[2] = r.padding[2];
+            s.rare_dirty = true;
+        }
+        PaddingLeft => {
+            s.rare.padding[3] = r.padding[3];
+            s.rare_dirty = true;
+        }
+        Top => {
+            s.rare.inset[0] = r.inset[0];
+            s.rare_dirty = true;
+        }
+        Right => {
+            s.rare.inset[1] = r.inset[1];
+            s.rare_dirty = true;
+        }
+        Bottom => {
+            s.rare.inset[2] = r.inset[2];
+            s.rare_dirty = true;
+        }
+        Left => {
+            s.rare.inset[3] = r.inset[3];
+            s.rare_dirty = true;
+        }
+        MinWidth => {
+            s.rare.min_width = r.min_width;
+            s.rare_dirty = true;
+        }
+        MinHeight => {
+            s.rare.min_height = r.min_height;
+            s.rare_dirty = true;
+        }
+        MaxWidth => {
+            s.rare.max_width = r.max_width;
+            s.rare_dirty = true;
+        }
+        MaxHeight => {
+            s.rare.max_height = r.max_height;
+            s.rare_dirty = true;
+        }
+        AspectRatio => {
+            s.rare.aspect_ratio = r.aspect_ratio;
+            s.rare_dirty = true;
+        }
+        ZIndex => {
+            s.rare.z_index = r.z_index;
+            s.rare_dirty = true;
+        }
+        Order => {
+            s.rare.order = r.order;
+            s.rare_dirty = true;
+        }
+        FlexDirection => {
+            s.rare.flex_direction = r.flex_direction;
+            s.rare_dirty = true;
+        }
+        FlexWrap => {
+            s.rare.flex_wrap = r.flex_wrap;
+            s.rare_dirty = true;
+        }
+        FlexGrow => {
+            s.rare.flex_grow = r.flex_grow;
+            s.rare_dirty = true;
+        }
+        FlexShrink => {
+            s.rare.flex_shrink = r.flex_shrink;
+            s.rare_dirty = true;
+        }
+        FlexBasis => {
+            s.rare.flex_basis = r.flex_basis;
+            s.rare_dirty = true;
+        }
+        AlignItems => {
+            s.rare.align_items = r.align_items;
+            s.rare_dirty = true;
+        }
+        AlignSelf => {
+            s.rare.align_self = r.align_self;
+            s.rare_dirty = true;
+        }
+        AlignContent => {
+            s.rare.align_content = r.align_content;
+            s.rare_dirty = true;
+        }
+        JustifyContent => {
+            s.rare.justify_content = r.justify_content;
+            s.rare_dirty = true;
+        }
+        JustifyItems => {
+            s.rare.justify_items = r.justify_items;
+            s.rare_dirty = true;
+        }
+        JustifySelf => {
+            s.rare.justify_self = r.justify_self;
+            s.rare_dirty = true;
+        }
+        RowGap => {
+            s.rare.row_gap = r.row_gap;
+            s.rare_dirty = true;
+        }
+        ColumnGap => {
+            s.rare.column_gap = r.column_gap;
+            s.rare_dirty = true;
+        }
+        TableLayout => {
+            s.rare.table_layout = r.table_layout;
+            s.rare_dirty = true;
+        }
+        BorderCollapse => {
+            s.rare.border_collapse = r.border_collapse;
+            s.rare_dirty = true;
+        }
+        BorderSpacing => {
+            s.rare.border_spacing = r.border_spacing;
+            s.rare_dirty = true;
+        }
+        CaptionSide => {
+            s.rare.caption_side = r.caption_side;
+            s.rare_dirty = true;
+        }
+        LetterSpacing => {
+            s.rare.letter_spacing = r.letter_spacing;
+            s.rare_dirty = true;
+        }
+        WordSpacing => {
+            s.rare.word_spacing = r.word_spacing;
+            s.rare_dirty = true;
+        }
+        TextIndent => {
+            s.rare.text_indent = r.text_indent;
+            s.rare_dirty = true;
+        }
+        TabSize => {
+            s.rare.tab_size = r.tab_size;
+            s.rare_dirty = true;
+        }
+        ListStyleType => {
+            s.rare.list_style_type = r.list_style_type;
+            s.rare_dirty = true;
+        }
+        ColumnCount => {
+            s.rare.column_count = r.column_count;
+            s.rare_dirty = true;
+        }
+        ColumnWidth => {
+            s.rare.column_width = r.column_width;
+            s.rare_dirty = true;
+        }
+        Orphans => {
+            s.rare.orphans = r.orphans;
+            s.rare_dirty = true;
+        }
+        Widows => {
+            s.rare.widows = r.widows;
+            s.rare_dirty = true;
+        }
+        Color => {
+            s.paint.color = p.color;
+            s.paint_dirty = true;
+        }
+        BackgroundColor => {
+            s.bg_is_current = false;
+            s.paint.background_color = p.background_color;
+            s.paint_dirty = true;
+        }
+        Opacity => {
+            s.paint.opacity = p.opacity;
+            s.paint_dirty = true;
+        }
+        Visibility => {
+            s.paint.visibility = p.visibility;
+            s.paint_dirty = true;
+        }
+        MixBlendMode => {
+            s.paint.mix_blend_mode = p.mix_blend_mode;
+            s.paint_dirty = true;
+        }
+        BorderTopColor => {
+            s.paint.border_color[0] = p.border_color[0];
+            s.paint_dirty = true;
+        }
+        BorderRightColor => {
+            s.paint.border_color[1] = p.border_color[1];
+            s.paint_dirty = true;
+        }
+        BorderBottomColor => {
+            s.paint.border_color[2] = p.border_color[2];
+            s.paint_dirty = true;
+        }
+        BorderLeftColor => {
+            s.paint.border_color[3] = p.border_color[3];
+            s.paint_dirty = true;
+        }
+        BorderTopStyle => {
+            s.paint.border_style[0] = p.border_style[0];
+            s.paint_dirty = true;
+        }
+        BorderRightStyle => {
+            s.paint.border_style[1] = p.border_style[1];
+            s.paint_dirty = true;
+        }
+        BorderBottomStyle => {
+            s.paint.border_style[2] = p.border_style[2];
+            s.paint_dirty = true;
+        }
+        BorderLeftStyle => {
+            s.paint.border_style[3] = p.border_style[3];
+            s.paint_dirty = true;
+        }
+        BorderTopLeftRadius => {
+            s.paint.border_radius[0] = p.border_radius[0];
+            s.paint_dirty = true;
+        }
+        BorderTopRightRadius => {
+            s.paint.border_radius[1] = p.border_radius[1];
+            s.paint_dirty = true;
+        }
+        BorderBottomRightRadius => {
+            s.paint.border_radius[2] = p.border_radius[2];
+            s.paint_dirty = true;
+        }
+        BorderBottomLeftRadius => {
+            s.paint.border_radius[3] = p.border_radius[3];
+            s.paint_dirty = true;
+        }
+        OutlineWidth => {
+            s.specified_outline_w = if p.outline_width > 0.0 {
+                p.outline_width
+            } else {
+                3.0
+            };
+        }
+        OutlineStyle => {
+            s.paint.outline_style = p.outline_style;
+            s.paint_dirty = true;
+        }
+        OutlineColor => {
+            s.paint.outline_color = p.outline_color;
+            s.paint_dirty = true;
+        }
+        OutlineOffset => {
+            s.paint.outline_offset = p.outline_offset;
+            s.paint_dirty = true;
+        }
+        TextDecorationLine => {
+            s.paint.text_decoration_line = p.text_decoration_line;
+            s.paint_dirty = true;
+        }
+        TextDecorationColor => {
+            s.paint.text_decoration_color = p.text_decoration_color;
+            s.paint_dirty = true;
+        }
+        _ => {}
+    }
+}
+
+fn apply_one(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    v: &str,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) {
+    use PropertyId::*;
+    match prop {
+        Display => {
+            if let Some(x) = parse::parse_display(v) {
+                s.box_style.display = x;
+            }
+        }
+        Position => {
+            if let Some(x) = parse::parse_position(v) {
+                s.box_style.position = x;
+            }
+        }
+        Float => {
+            if let Some(x) = parse::parse_float(v) {
+                s.box_style.float = x;
+            }
+        }
+        Clear => {
+            if let Some(x) = parse::parse_clear(v) {
+                s.box_style.clear = x;
+            }
+        }
+        BoxSizing => {
+            if let Some(x) = parse::parse_box_sizing(v) {
+                s.box_style.box_sizing = x;
+            }
+        }
+        TextOrientation => {
+            if let Some(x) = parse::parse_text_orientation(v) {
+                s.box_style.text_orientation = x;
+            }
+        }
+        Width => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.box_style.width = x;
+            }
+        }
+        Height => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.box_style.height = x;
+            }
+        }
+        MarginTop => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.box_style.margin[0] = x;
+            }
+        }
+        MarginRight => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.box_style.margin[1] = x;
+            }
+        }
+        MarginBottom => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.box_style.margin[2] = x;
+            }
+        }
+        MarginLeft => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.box_style.margin[3] = x;
+            }
+        }
+        BorderTopWidth => {
+            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
+                s.specified_border_w[0] = x;
+            }
+        }
+        BorderRightWidth => {
+            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
+                s.specified_border_w[1] = x;
+            }
+        }
+        BorderBottomWidth => {
+            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
+                s.specified_border_w[2] = x;
+            }
+        }
+        BorderLeftWidth => {
+            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
+                s.specified_border_w[3] = x;
+            }
+        }
+        OverflowX => {
+            if let Some(x) = parse::parse_overflow(v) {
+                s.box_style.overflow_x = x;
+            }
+        }
+        OverflowY => {
+            if let Some(x) = parse::parse_overflow(v) {
+                s.box_style.overflow_y = x;
+            }
+        }
+        LineHeight => {
+            if let Some(x) = parse::parse_line_height(v, s.box_style.font_size, ctx, limits) {
+                s.box_style.line_height = x;
+            }
+        }
+        FontFamily => {
+            let (names, generic) = parse::parse_font_family(v);
+            s.box_style.font_family = pool.intern_font_families(names);
+            s.box_style.generic_family = generic;
+        }
+        FontWeight => {
+            if let Some(x) = parse::parse_font_weight(v, s.parent_box.font_weight) {
+                s.box_style.font_weight = x;
+            }
+        }
+        FontStyle => {
+            if let Some(x) = parse::parse_font_style(v) {
+                s.box_style.font_style = x;
+            }
+        }
+        TextAlign => {
+            if let Some(x) = parse::parse_text_align(v) {
+                s.box_style.text_align = x;
+            }
+        }
+        WhiteSpace => {
+            if let Some(x) = parse::parse_white_space(v) {
+                s.box_style.white_space = x;
+            }
+        }
+        TextWrapStyle => {
+            if let Some(x) = parse::parse_text_wrap(v) {
+                s.box_style.text_wrap = x;
+            }
+        }
+        WordBreak => {
+            if let Some(x) = parse::parse_word_break(v) {
+                s.box_style.word_break = x;
+            }
+        }
+        OverflowWrap => {
+            if let Some(x) = parse::parse_overflow_wrap(v) {
+                s.box_style.overflow_wrap = x;
+            }
+        }
+        LineBreak => {
+            if let Some(x) = parse::parse_line_break(v) {
+                s.box_style.line_break = x;
+            }
+        }
+        _ => apply_rare_or_paint(s, prop, v, ctx, env, limits),
+    }
+}
+
+fn apply_rare_or_paint(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    v: &str,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+) {
+    use PropertyId::*;
+    match prop {
+        PaddingTop => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.padding[0] = x;
+                s.rare_dirty = true;
+            }
+        }
+        PaddingRight => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.padding[1] = x;
+                s.rare_dirty = true;
+            }
+        }
+        PaddingBottom => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.padding[2] = x;
+                s.rare_dirty = true;
+            }
+        }
+        PaddingLeft => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.padding[3] = x;
+                s.rare_dirty = true;
+            }
+        }
+        Top => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.inset[0] = x;
+                s.rare_dirty = true;
+            }
+        }
+        Right => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.inset[1] = x;
+                s.rare_dirty = true;
+            }
+        }
+        Bottom => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.inset[2] = x;
+                s.rare_dirty = true;
+            }
+        }
+        Left => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.inset[3] = x;
+                s.rare_dirty = true;
+            }
+        }
+        MinWidth => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.min_width = x;
+                s.rare_dirty = true;
+            }
+        }
+        MinHeight => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.min_height = x;
+                s.rare_dirty = true;
+            }
+        }
+        MaxWidth => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.max_width = x;
+                s.rare_dirty = true;
+            }
+        }
+        MaxHeight => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.max_height = x;
+                s.rare_dirty = true;
+            }
+        }
+        AspectRatio => {
+            if let Some(x) = parse::parse_aspect_ratio(v) {
+                s.rare.aspect_ratio = x;
+                s.rare_dirty = true;
+            }
+        }
+        ZIndex => {
+            if let Some(x) = parse::parse_z_index(v) {
+                s.rare.z_index = x;
+                s.rare_dirty = true;
+            }
+        }
+        Order => {
+            if let Ok(x) = v.trim().parse::<i32>() {
+                s.rare.order = x;
+                s.rare_dirty = true;
+            }
+        }
+        FlexDirection => {
+            if let Some(x) = parse::parse_flex_direction(v) {
+                s.rare.flex_direction = x;
+                s.rare_dirty = true;
+            }
+        }
+        FlexWrap => {
+            if let Some(x) = parse::parse_flex_wrap(v) {
+                s.rare.flex_wrap = x;
+                s.rare_dirty = true;
+            }
+        }
+        FlexGrow => {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                if x >= 0.0 && x.is_finite() {
+                    s.rare.flex_grow = x;
+                    s.rare_dirty = true;
+                }
+            }
+        }
+        FlexShrink => {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                if x >= 0.0 && x.is_finite() {
+                    s.rare.flex_shrink = x;
+                    s.rare_dirty = true;
+                }
+            }
+        }
+        FlexBasis => {
+            if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
+                s.rare.flex_basis = x;
+                s.rare_dirty = true;
+            }
+        }
+        AlignItems => {
+            if let Some(x) = parse::parse_align(v) {
+                s.rare.align_items = x;
+                s.rare_dirty = true;
+            }
+        }
+        AlignSelf => {
+            if let Some(x) = parse::parse_align(v) {
+                s.rare.align_self = x;
+                s.rare_dirty = true;
+            }
+        }
+        AlignContent => {
+            if let Some(x) = parse::parse_align(v) {
+                s.rare.align_content = x;
+                s.rare_dirty = true;
+            }
+        }
+        JustifyContent => {
+            if let Some(x) = parse::parse_align(v) {
+                s.rare.justify_content = x;
+                s.rare_dirty = true;
+            }
+        }
+        JustifyItems => {
+            if let Some(x) = parse::parse_align(v) {
+                s.rare.justify_items = x;
+                s.rare_dirty = true;
+            }
+        }
+        JustifySelf => {
+            if let Some(x) = parse::parse_align(v) {
+                s.rare.justify_self = x;
+                s.rare_dirty = true;
+            }
+        }
+        RowGap => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.row_gap = x;
+                s.rare_dirty = true;
+            }
+        }
+        ColumnGap => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.column_gap = x;
+                s.rare_dirty = true;
+            }
+        }
+        TableLayout => {
+            if let Some(x) = parse::parse_table_layout(v) {
+                s.rare.table_layout = x;
+                s.rare_dirty = true;
+            }
+        }
+        BorderCollapse => {
+            if let Some(x) = parse::parse_border_collapse(v) {
+                s.rare.border_collapse = x;
+                s.rare_dirty = true;
+            }
+        }
+        BorderSpacing => apply_border_spacing(s, v, ctx, limits),
+        CaptionSide => {
+            if let Some(x) = parse::parse_caption_side(v) {
+                s.rare.caption_side = x;
+                s.rare_dirty = true;
+            }
+        }
+        LetterSpacing => {
+            if let Some(x) = parse_spacing(v, ctx, limits) {
+                s.rare.letter_spacing = x;
+                s.rare_dirty = true;
+            }
+        }
+        WordSpacing => {
+            if let Some(x) = parse_spacing(v, ctx, limits) {
+                s.rare.word_spacing = x;
+                s.rare_dirty = true;
+            }
+        }
+        TextIndent => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.rare.text_indent = x;
+                s.rare_dirty = true;
+            }
+        }
+        TabSize => {
+            if let Ok(x) = v.trim().parse::<f32>() {
+                if x >= 0.0 && x.is_finite() {
+                    s.rare.tab_size = x;
+                    s.rare_dirty = true;
+                }
+            }
+        }
+        ListStyleType => {
+            if let Some(x) = parse::parse_list_style_type(v) {
+                s.rare.list_style_type = x;
+                s.rare_dirty = true;
+            }
+        }
+        ColumnCount => apply_column_count(s, v),
+        ColumnWidth => apply_column_width(s, v, ctx, limits),
+        Orphans => {
+            if let Ok(x) = v.trim().parse::<u8>() {
+                if x >= 1 {
+                    s.rare.orphans = x;
+                    s.rare_dirty = true;
+                }
+            }
+        }
+        Widows => {
+            if let Ok(x) = v.trim().parse::<u8>() {
+                if x >= 1 {
+                    s.rare.widows = x;
+                    s.rare_dirty = true;
+                }
+            }
+        }
+        _ => apply_paint(s, prop, v, ctx, env, limits),
+    }
+}
+
+fn apply_paint(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    v: &str,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+) {
+    use PropertyId::*;
+    match prop {
+        Color => {
+            if let Some(opt) = parse::resolve_color_value(v, env.dark_mode, s.parent_paint.color) {
+                s.paint.color = opt.unwrap_or(s.parent_paint.color);
+                s.paint_dirty = true;
+            }
+        }
+        BackgroundColor => {
+            if let Some(opt) = parse::resolve_color_value(v, env.dark_mode, Rgba8::TRANSPARENT) {
+                match opt {
+                    Some(c) => {
+                        s.bg_is_current = false;
+                        s.paint.background_color = c;
+                    }
+                    None => {
+                        s.bg_is_current = true;
+                    }
+                }
+                s.paint_dirty = true;
+            }
+        }
+        Opacity => {
+            if let Some(x) = parse_opacity(v) {
+                s.paint.opacity = x;
+                s.paint_dirty = true;
+            }
+        }
+        Visibility => {
+            if let Some(x) = parse::parse_visibility(v) {
+                s.paint.visibility = x;
+                s.paint_dirty = true;
+            }
+        }
+        MixBlendMode => {
+            if let Some(x) = parse::parse_blend_mode(v) {
+                s.paint.mix_blend_mode = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderTopColor => apply_opt_color(
+            &mut s.paint.border_color[0],
+            &mut s.paint_dirty,
+            v,
+            env.dark_mode,
+        ),
+        BorderRightColor => apply_opt_color(
+            &mut s.paint.border_color[1],
+            &mut s.paint_dirty,
+            v,
+            env.dark_mode,
+        ),
+        BorderBottomColor => apply_opt_color(
+            &mut s.paint.border_color[2],
+            &mut s.paint_dirty,
+            v,
+            env.dark_mode,
+        ),
+        BorderLeftColor => apply_opt_color(
+            &mut s.paint.border_color[3],
+            &mut s.paint_dirty,
+            v,
+            env.dark_mode,
+        ),
+        BorderTopStyle => {
+            if let Some(x) = parse::parse_border_style(v) {
+                s.paint.border_style[0] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderRightStyle => {
+            if let Some(x) = parse::parse_border_style(v) {
+                s.paint.border_style[1] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderBottomStyle => {
+            if let Some(x) = parse::parse_border_style(v) {
+                s.paint.border_style[2] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderLeftStyle => {
+            if let Some(x) = parse::parse_border_style(v) {
+                s.paint.border_style[3] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderTopLeftRadius => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.paint.border_radius[0] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderTopRightRadius => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.paint.border_radius[1] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderBottomRightRadius => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.paint.border_radius[2] = x;
+                s.paint_dirty = true;
+            }
+        }
+        BorderBottomLeftRadius => {
+            if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
+                s.paint.border_radius[3] = x;
+                s.paint_dirty = true;
+            }
+        }
+        OutlineWidth => {
+            if let Some(x) = parse::parse_border_width(v, ctx, limits) {
+                s.specified_outline_w = x;
+            }
+        }
+        OutlineStyle => {
+            if let Some(x) = parse::parse_border_style(v) {
+                s.paint.outline_style = x;
+                s.paint_dirty = true;
+            }
+        }
+        OutlineColor => apply_opt_color(
+            &mut s.paint.outline_color,
+            &mut s.paint_dirty,
+            v,
+            env.dark_mode,
+        ),
+        OutlineOffset => {
+            if let Some(x) = parse::parse_px_non_neg(v, ctx, limits) {
+                s.paint.outline_offset = x;
+                s.paint_dirty = true;
+            }
+        }
+        TextDecorationLine => {
+            if let Some(x) = parse::parse_text_decoration_line(v) {
+                s.paint.text_decoration_line = x;
+                s.paint_dirty = true;
+            }
+        }
+        TextDecorationColor => apply_opt_color(
+            &mut s.paint.text_decoration_color,
+            &mut s.paint_dirty,
+            v,
+            env.dark_mode,
+        ),
+        _ => {}
+    }
+}
+
+fn apply_opt_color(slot: &mut Option<Rgba8>, dirty: &mut bool, v: &str, dark_mode: bool) {
+    if let Some(opt) = parse::resolve_color_value(v, dark_mode, Rgba8::BLACK) {
+        *slot = opt;
+        *dirty = true;
+    }
+}
+
+fn parse_opacity(v: &str) -> Option<f32> {
+    let t = v.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let n = pct.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some((n / 100.0).clamp(0.0, 1.0));
+    }
+    let n = t.parse::<f32>().ok()?;
+    n.is_finite().then_some(n.clamp(0.0, 1.0))
+}
+
+fn parse_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    if v.trim().eq_ignore_ascii_case("normal") {
+        return Some(0.0);
+    }
+    match parse::parse_length_pct(v, ctx, limits)? {
+        crate::computed::LengthPct::Px(px) => Some(px),
+        _ => None,
+    }
+}
+
+fn apply_border_spacing(s: &mut ApplyState, v: &str, ctx: &EvalContext, limits: &StyleLimits) {
+    let mut parts = v.split_ascii_whitespace();
+    let Some(first) = parts
+        .next()
+        .and_then(|t| parse::parse_px_non_neg(t, ctx, limits))
+    else {
+        return;
+    };
+    let second = parts
+        .next()
+        .and_then(|t| parse::parse_px_non_neg(t, ctx, limits))
+        .unwrap_or(first);
+    s.rare.border_spacing = (first, second);
+    s.rare_dirty = true;
+}
+
+fn apply_column_count(s: &mut ApplyState, v: &str) {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        s.rare.column_count = 0;
+        s.rare_dirty = true;
+    } else if let Ok(n) = t.parse::<u16>() {
+        if n >= 1 {
+            s.rare.column_count = n;
+            s.rare_dirty = true;
+        }
+    }
+}
+
+fn apply_column_width(s: &mut ApplyState, v: &str, ctx: &EvalContext, limits: &StyleLimits) {
+    if v.trim().eq_ignore_ascii_case("auto") {
+        s.rare.column_width = None;
+        s.rare_dirty = true;
+    } else if let Some(px) = parse::parse_px_non_neg(v, ctx, limits) {
+        s.rare.column_width = Some(px);
+        s.rare_dirty = true;
+    }
+}

@@ -91,6 +91,22 @@ longhands! {
     Outline => [OutlineWidth, OutlineStyle, OutlineColor];
     TextDecoration => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
     ListStyle => [ListStyleType, ListStylePosition, ListStyleImage];
+    MarginBlock => [MarginBlockStart, MarginBlockEnd];
+    MarginInline => [MarginInlineStart, MarginInlineEnd];
+    PaddingBlock => [PaddingBlockStart, PaddingBlockEnd];
+    PaddingInline => [PaddingInlineStart, PaddingInlineEnd];
+    InsetBlock => [InsetBlockStart, InsetBlockEnd];
+    InsetInline => [InsetInlineStart, InsetInlineEnd];
+    BorderBlock => [BorderBlockStartWidth, BorderBlockEndWidth, BorderBlockStartStyle,
+        BorderBlockEndStyle, BorderBlockStartColor, BorderBlockEndColor];
+    BorderInline => [BorderInlineStartWidth, BorderInlineEndWidth, BorderInlineStartStyle,
+        BorderInlineEndStyle, BorderInlineStartColor, BorderInlineEndColor];
+    BorderBlockWidth => [BorderBlockStartWidth, BorderBlockEndWidth];
+    BorderInlineWidth => [BorderInlineStartWidth, BorderInlineEndWidth];
+    BorderBlockStyle => [BorderBlockStartStyle, BorderBlockEndStyle];
+    BorderInlineStyle => [BorderInlineStartStyle, BorderInlineEndStyle];
+    BorderBlockColor => [BorderBlockStartColor, BorderBlockEndColor];
+    BorderInlineColor => [BorderInlineStartColor, BorderInlineEndColor];
 }
 
 fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
@@ -154,8 +170,40 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
         PlaceSelf => expand_place(tokens, AlignSelf, JustifySelf),
         TextDecoration => expand_text_decoration(tokens),
         ListStyle => expand_list_style(tokens),
+        MarginBlock => expand_place(tokens, MarginBlockStart, MarginBlockEnd),
+        MarginInline => expand_place(tokens, MarginInlineStart, MarginInlineEnd),
+        PaddingBlock => expand_place(tokens, PaddingBlockStart, PaddingBlockEnd),
+        PaddingInline => expand_place(tokens, PaddingInlineStart, PaddingInlineEnd),
+        InsetBlock => expand_place(tokens, InsetBlockStart, InsetBlockEnd),
+        InsetInline => expand_place(tokens, InsetInlineStart, InsetInlineEnd),
+        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES),
+        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES),
+        BorderBlockWidth => expand_place(tokens, BorderBlockStartWidth, BorderBlockEndWidth),
+        BorderInlineWidth => expand_place(tokens, BorderInlineStartWidth, BorderInlineEndWidth),
+        BorderBlockStyle => expand_place(tokens, BorderBlockStartStyle, BorderBlockEndStyle),
+        BorderInlineStyle => expand_place(tokens, BorderInlineStartStyle, BorderInlineEndStyle),
+        BorderBlockColor => expand_place(tokens, BorderBlockStartColor, BorderBlockEndColor),
+        BorderInlineColor => expand_place(tokens, BorderInlineStartColor, BorderInlineEndColor),
     }
 }
+
+const BLOCK_BORDER_SIDES: [PropertyId; 6] = [
+    BorderBlockStartWidth,
+    BorderBlockStartStyle,
+    BorderBlockStartColor,
+    BorderBlockEndWidth,
+    BorderBlockEndStyle,
+    BorderBlockEndColor,
+];
+
+const INLINE_BORDER_SIDES: [PropertyId; 6] = [
+    BorderInlineStartWidth,
+    BorderInlineStartStyle,
+    BorderInlineStartColor,
+    BorderInlineEndWidth,
+    BorderInlineEndStyle,
+    BorderInlineEndColor,
+];
 
 fn split_components<'a>(input: &'a str, limits: &StyleLimits) -> Option<Vec<&'a str>> {
     let bytes = input.as_bytes();
@@ -332,6 +380,22 @@ fn expand_border_all(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         out.push(decl(w, width));
         out.push(decl(s, style));
         out.push(decl(c, color));
+    }
+    Some(out)
+}
+
+fn expand_border_sides(tokens: &[&str], sides: &[PropertyId]) -> Option<Vec<ExpandedDecl>> {
+    let (width, style, color) = classify_border(tokens)?;
+    let values = [
+        width.unwrap_or("initial"),
+        style.unwrap_or("initial"),
+        color.unwrap_or("initial"),
+    ];
+    let mut out = Vec::with_capacity(sides.len());
+    for chunk in sides.chunks_exact(3) {
+        out.push(decl(chunk[0], values[0]));
+        out.push(decl(chunk[1], values[1]));
+        out.push(decl(chunk[2], values[2]));
     }
     Some(out)
 }
@@ -666,5 +730,21 @@ mod tests {
         assert_eq!(values(Margin, "inherit"), ["inherit"; 4]);
         assert_eq!(expanded(Border, "unset").len(), 12);
         assert!(expanded(Margin, "").is_empty());
+    }
+
+    #[test]
+    fn logical_shorthands() {
+        assert_eq!(values(MarginBlock, "1px 2px"), ["1px", "2px"]);
+        assert_eq!(values(PaddingInline, "3px"), ["3px", "3px"]);
+        assert_eq!(
+            props(InsetBlock, "1px 2px"),
+            [InsetBlockStart, InsetBlockEnd]
+        );
+        let width_props = props(BorderBlockWidth, "1px 2px");
+        assert_eq!(width_props, [BorderBlockStartWidth, BorderBlockEndWidth]);
+        assert_eq!(values(BorderInlineColor, "red blue"), ["red", "blue"]);
+        let border = values(BorderBlock, "1px solid red");
+        assert_eq!(border, ["1px", "solid", "red", "1px", "solid", "red"]);
+        assert_eq!(props(BorderInline, "red").len(), 6);
     }
 }

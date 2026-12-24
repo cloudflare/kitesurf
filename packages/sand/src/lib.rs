@@ -9,8 +9,11 @@
 pub mod atom;
 pub mod cascade;
 pub mod computed;
+pub mod conditional;
 pub mod cssom;
 pub mod dom;
+pub mod fuzz;
+pub mod hints;
 pub mod limits;
 pub mod properties;
 pub mod selectors;

@@ -4,8 +4,10 @@
 
 //! Data-driven property table, shorthand expansion, and CSS-wide keywords.
 
+pub mod logical;
 pub mod shorthand;
 
+pub use logical::resolve_logical_property;
 pub use shorthand::expand_shorthand;
 
 /// Static metadata for one longhand property.
@@ -36,18 +38,32 @@ properties! {
     AlignSelf "align-self" false Keyword;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackgroundColor "background-color" false Color;
+    BlockSize "block-size" false LengthPctAuto;
+    BorderBlockEndColor "border-block-end-color" false Color;
+    BorderBlockEndStyle "border-block-end-style" false Keyword;
+    BorderBlockEndWidth "border-block-end-width" false BorderWidth;
+    BorderBlockStartColor "border-block-start-color" false Color;
+    BorderBlockStartStyle "border-block-start-style" false Keyword;
+    BorderBlockStartWidth "border-block-start-width" false BorderWidth;
     BorderBottomColor "border-bottom-color" false Color;
     BorderBottomLeftRadius "border-bottom-left-radius" false LengthPct;
     BorderBottomRightRadius "border-bottom-right-radius" false LengthPct;
     BorderBottomStyle "border-bottom-style" false Keyword;
     BorderBottomWidth "border-bottom-width" false BorderWidth;
     BorderCollapse "border-collapse" true Keyword;
+    BorderInlineEndColor "border-inline-end-color" false Color;
+    BorderInlineEndStyle "border-inline-end-style" false Keyword;
+    BorderInlineEndWidth "border-inline-end-width" false BorderWidth;
+    BorderInlineStartColor "border-inline-start-color" false Color;
+    BorderInlineStartStyle "border-inline-start-style" false Keyword;
+    BorderInlineStartWidth "border-inline-start-width" false BorderWidth;
     BorderLeftColor "border-left-color" false Color;
     BorderLeftStyle "border-left-style" false Keyword;
     BorderLeftWidth "border-left-width" false BorderWidth;
     BorderRightColor "border-right-color" false Color;
     BorderRightStyle "border-right-style" false Keyword;
     BorderRightWidth "border-right-width" false BorderWidth;
+    BorderSpacing "border-spacing" true LengthPct;
     BorderTopColor "border-top-color" false Color;
     BorderTopLeftRadius "border-top-left-radius" false LengthPct;
     BorderTopRightRadius "border-top-right-radius" false LengthPct;
@@ -55,10 +71,13 @@ properties! {
     BorderTopWidth "border-top-width" false BorderWidth;
     Bottom "bottom" false LengthPctAuto;
     BoxSizing "box-sizing" false Keyword;
+    CaptionSide "caption-side" true Keyword;
+    Clear "clear" false Keyword;
     Color "color" true Color;
     ColumnCount "column-count" false Integer;
     ColumnGap "column-gap" false LengthPct;
     ColumnWidth "column-width" false LengthPct;
+    Direction "direction" true Keyword;
     Display "display" false Keyword;
     FlexBasis "flex-basis" false LengthPctAuto;
     FlexDirection "flex-direction" false Keyword;
@@ -75,51 +94,81 @@ properties! {
     GridTemplateColumns "grid-template-columns" false Raw;
     GridTemplateRows "grid-template-rows" false Raw;
     Height "height" false LengthPctAuto;
+    InlineSize "inline-size" false LengthPctAuto;
+    InsetBlockEnd "inset-block-end" false LengthPctAuto;
+    InsetBlockStart "inset-block-start" false LengthPctAuto;
+    InsetInlineEnd "inset-inline-end" false LengthPctAuto;
+    InsetInlineStart "inset-inline-start" false LengthPctAuto;
     JustifyContent "justify-content" false Keyword;
     JustifyItems "justify-items" false Keyword;
     JustifySelf "justify-self" false Keyword;
     Left "left" false LengthPctAuto;
+    LetterSpacing "letter-spacing" true LengthPct;
+    LineBreak "line-break" true Keyword;
     LineHeight "line-height" true LineHeight;
     ListStyleImage "list-style-image" true Raw;
     ListStylePosition "list-style-position" true Keyword;
     ListStyleType "list-style-type" true Keyword;
+    MarginBlockEnd "margin-block-end" false LengthPctAuto;
+    MarginBlockStart "margin-block-start" false LengthPctAuto;
     MarginBottom "margin-bottom" false LengthPctAuto;
+    MarginInlineEnd "margin-inline-end" false LengthPctAuto;
+    MarginInlineStart "margin-inline-start" false LengthPctAuto;
     MarginLeft "margin-left" false LengthPctAuto;
     MarginRight "margin-right" false LengthPctAuto;
     MarginTop "margin-top" false LengthPctAuto;
+    MaxBlockSize "max-block-size" false LengthPctAuto;
     MaxHeight "max-height" false LengthPctAuto;
+    MaxInlineSize "max-inline-size" false LengthPctAuto;
     MaxWidth "max-width" false LengthPctAuto;
+    MinBlockSize "min-block-size" false LengthPctAuto;
     MinHeight "min-height" false LengthPctAuto;
+    MinInlineSize "min-inline-size" false LengthPctAuto;
     MinWidth "min-width" false LengthPctAuto;
+    MixBlendMode "mix-blend-mode" false Keyword;
     Opacity "opacity" false Number;
     Order "order" false Integer;
+    Orphans "orphans" true Integer;
     OutlineColor "outline-color" false Color;
+    OutlineOffset "outline-offset" false LengthPct;
     OutlineStyle "outline-style" false Keyword;
     OutlineWidth "outline-width" false BorderWidth;
+    OverflowWrap "overflow-wrap" true Keyword;
     OverflowX "overflow-x" false Keyword;
     OverflowY "overflow-y" false Keyword;
+    PaddingBlockEnd "padding-block-end" false LengthPct;
+    PaddingBlockStart "padding-block-start" false LengthPct;
     PaddingBottom "padding-bottom" false LengthPct;
+    PaddingInlineEnd "padding-inline-end" false LengthPct;
+    PaddingInlineStart "padding-inline-start" false LengthPct;
     PaddingLeft "padding-left" false LengthPct;
     PaddingRight "padding-right" false LengthPct;
     PaddingTop "padding-top" false LengthPct;
     Position "position" false Keyword;
     Right "right" false LengthPctAuto;
     RowGap "row-gap" false LengthPct;
+    TabSize "tab-size" true Number;
     TableLayout "table-layout" false Keyword;
     TextAlign "text-align" true Keyword;
     TextDecorationColor "text-decoration-color" false Color;
     TextDecorationLine "text-decoration-line" false Keyword;
     TextDecorationStyle "text-decoration-style" false Keyword;
     TextDecorationThickness "text-decoration-thickness" false LengthPctAuto;
+    TextIndent "text-indent" true LengthPct;
+    TextOrientation "text-orientation" true Keyword;
     TextShadow "text-shadow" true Shadow;
     TextTransform "text-transform" true Keyword;
+    TextWrapStyle "text-wrap-style" true Keyword;
     Top "top" false LengthPctAuto;
     Transform "transform" false Raw;
     VerticalAlign "vertical-align" false LengthPctAuto;
     Visibility "visibility" true Keyword;
     WhiteSpace "white-space" true Keyword;
+    Widows "widows" true Integer;
     Width "width" false LengthPctAuto;
     WordBreak "word-break" true Keyword;
+    WordSpacing "word-spacing" true LengthPct;
+    WritingMode "writing-mode" true Keyword;
     ZIndex "z-index" false ZIndex;
 }
 
@@ -168,6 +217,20 @@ pub enum ShorthandId {
     TextDecoration,
     ListStyle,
     GridGap,
+    MarginBlock,
+    MarginInline,
+    PaddingBlock,
+    PaddingInline,
+    InsetBlock,
+    InsetInline,
+    BorderBlock,
+    BorderInline,
+    BorderBlockWidth,
+    BorderInlineWidth,
+    BorderBlockStyle,
+    BorderInlineStyle,
+    BorderBlockColor,
+    BorderInlineColor,
 }
 
 /// CSS-wide keywords accepted by every property.
@@ -233,6 +296,20 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("text-decoration", ShorthandId::TextDecoration),
     ("list-style", ShorthandId::ListStyle),
     ("grid-gap", ShorthandId::GridGap),
+    ("margin-block", ShorthandId::MarginBlock),
+    ("margin-inline", ShorthandId::MarginInline),
+    ("padding-block", ShorthandId::PaddingBlock),
+    ("padding-inline", ShorthandId::PaddingInline),
+    ("inset-block", ShorthandId::InsetBlock),
+    ("inset-inline", ShorthandId::InsetInline),
+    ("border-block", ShorthandId::BorderBlock),
+    ("border-inline", ShorthandId::BorderInline),
+    ("border-block-width", ShorthandId::BorderBlockWidth),
+    ("border-inline-width", ShorthandId::BorderInlineWidth),
+    ("border-block-style", ShorthandId::BorderBlockStyle),
+    ("border-inline-style", ShorthandId::BorderInlineStyle),
+    ("border-block-color", ShorthandId::BorderBlockColor),
+    ("border-inline-color", ShorthandId::BorderInlineColor),
 ];
 
 /// Look up a longhand or custom property name.

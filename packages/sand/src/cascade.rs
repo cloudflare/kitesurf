@@ -4,9 +4,25 @@
 
 //! Cascade resolution, origin/layer/scope ordering, and style sharing.
 
+pub mod apply;
+pub mod rule_index;
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::cascade::apply::{apply_declarations, ResolveEnv, WinnerDecl};
+use crate::cascade::rule_index::{
+    build_rule_index, expand_raw_decl, CascadeKey, IndexedDecl, IndexedRule, Origin, RuleIndex,
+};
 use crate::computed::{StyleId, StylePool};
-use crate::dom::{DomView, FontMetrics, MediaEnv};
-use crate::limits::SandConfig;
+use crate::dom::{DomView, FontMetrics, MediaEnv, NodeId};
+use crate::hints::collect_presentational_hints;
+use crate::limits::{SandConfig, StyleLimits};
+use crate::properties::PropertyId;
+use crate::selectors::{
+    matches_selector, matches_selector_list, AncestorFilter, MatchContext, Specificity,
+};
+use crate::syntax::parse_declaration_list;
 
 /// Resolved per-document styles indexed by flat node index.
 #[derive(Clone, Debug, Default)]
@@ -16,7 +32,6 @@ pub struct DocumentStyles {
 }
 
 impl DocumentStyles {
-    #[inline]
     pub fn style_for(&self, node_idx: usize) -> StyleId {
         self.node_styles
             .get(node_idx)
@@ -25,16 +40,584 @@ impl DocumentStyles {
     }
 }
 
-/// Resolve styles for all elements in a DOM view. Phase 0 baseline stub.
 pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     dom: &D,
-    _media: &M,
-    _fonts: &F,
-    _config: &SandConfig,
-    _author_sheets: &[&str],
+    media: &M,
+    fonts: &F,
+    config: &SandConfig,
+    author_sheets: &[&str],
 ) -> DocumentStyles {
-    let pool = StylePool::new();
-    let initial = pool.initial_id();
-    let node_styles = vec![initial; dom.node_count()];
-    DocumentStyles { pool, node_styles }
+    let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
+    let mut resolver = Resolver::new(dom, &index, &config.limits, resolve_env(media, fonts));
+    let mut styles = DocumentStyles {
+        node_styles: vec![StyleId::INITIAL; dom.node_count()],
+        ..DocumentStyles::default()
+    };
+    let start = Frame::new(StyleId::INITIAL, AncestorFilter::new(), dom.root());
+    resolver.walk_subtree(start, &mut styles);
+    styles
+}
+
+pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
+    dom: &D,
+    root: NodeId,
+    styles: &mut DocumentStyles,
+    media: &M,
+    fonts: &F,
+    config: &SandConfig,
+    author_sheets: &[&str],
+) {
+    let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
+    let mut resolver = Resolver::new(dom, &index, &config.limits, resolve_env(media, fonts));
+    styles
+        .node_styles
+        .resize(dom.node_count(), StyleId::INITIAL);
+    let parent_style = dom
+        .parent(root)
+        .map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
+    let mut filter = AncestorFilter::new();
+    let mut current = dom.parent(root);
+    while let Some(node) = current {
+        if dom.is_element(node) {
+            push_ancestor_keys(dom, node, &mut filter);
+        }
+        current = dom.parent(node);
+    }
+    let start = Frame::new(parent_style, filter, root);
+    resolver.walk_subtree(start, styles);
+}
+
+fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv {
+    ResolveEnv {
+        viewport_width: media.viewport_width(),
+        viewport_height: media.viewport_height(),
+        dark_mode: media.prefers_dark_color_scheme(),
+        root_font_size: fonts.root_font_size(),
+        ch_ratio: fonts.ch_ratio(),
+        ex_ratio: fonts.ex_ratio(),
+        ic_ratio: fonts.ic_ratio(),
+        cap_ratio: fonts.cap_ratio(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrevSibling {
+    node: NodeId,
+    style: StyleId,
+    fingerprint: u64,
+}
+
+struct Frame {
+    parent_style: StyleId,
+    filter: AncestorFilter,
+    next: Option<NodeId>,
+    prev: Option<PrevSibling>,
+}
+
+impl Frame {
+    fn new(parent_style: StyleId, filter: AncestorFilter, node: NodeId) -> Self {
+        Self {
+            parent_style,
+            filter,
+            next: Some(node),
+            prev: None,
+        }
+    }
+}
+
+struct Resolver<'a, D: DomView> {
+    dom: &'a D,
+    index: &'a RuleIndex,
+    limits: &'a StyleLimits,
+    env: ResolveEnv,
+    filters_safe: bool,
+    classes: Vec<String>,
+}
+
+impl<'a, D: DomView> Resolver<'a, D> {
+    fn new(dom: &'a D, index: &'a RuleIndex, limits: &'a StyleLimits, env: ResolveEnv) -> Self {
+        let filters_safe = index.rules.iter().all(|r| {
+            r.selector.features.attrs.is_empty()
+                && r.scope_root.is_none()
+                && r.scope_limit.is_none()
+        });
+        Self {
+            dom,
+            index,
+            limits,
+            env,
+            filters_safe,
+            classes: Vec::new(),
+        }
+    }
+
+    fn walk_subtree(&mut self, start: Frame, styles: &mut DocumentStyles) {
+        let mut stack = vec![start];
+        while let Some(frame) = stack.last_mut() {
+            let Some(node) = frame.next else {
+                stack.pop();
+                continue;
+            };
+            frame.next = self.dom.next_sibling(node);
+            self.visit_node(node, &mut stack, styles);
+        }
+    }
+
+    fn visit_node(&mut self, node: NodeId, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) {
+        let Some(frame) = stack.last() else {
+            return;
+        };
+        let (parent_style, filter, prev) = (frame.parent_style, frame.filter, frame.prev);
+        if !self.dom.is_element(node) {
+            styles.node_styles[node.as_usize()] = StyleId::INITIAL;
+            if let Some(child) = self.dom.first_child(node) {
+                stack.push(Frame::new(parent_style, filter, child));
+            }
+            return;
+        }
+        let hints = collect_presentational_hints(self.dom, node);
+        let fingerprint = self.dom.element_fingerprint(node);
+        let shareable = !self.index.has_structural_rules
+            && !self.index.has_attr_rules
+            && hints.is_empty()
+            && self.dom.id_str(node).is_none()
+            && self.dom.inline_style(node).is_none();
+        let shared = prev.filter(|p| {
+            shareable
+                && p.fingerprint == fingerprint
+                && self.dom.tag_name(p.node) == self.dom.tag_name(node)
+                && same_classes(self.dom, p.node, node, &mut self.classes)
+        });
+        let style = match shared {
+            Some(p) => p.style,
+            None => self.resolve_uncached(node, parent_style, filter, &hints, &mut styles.pool),
+        };
+        styles.node_styles[node.as_usize()] = style;
+        if let Some(frame) = stack.last_mut() {
+            frame.prev = shareable.then_some(PrevSibling {
+                node,
+                style,
+                fingerprint,
+            });
+        }
+        if let Some(child) = self.dom.first_child(node) {
+            let mut child_filter = filter;
+            push_ancestor_keys(self.dom, node, &mut child_filter);
+            stack.push(Frame::new(style, child_filter, child));
+        }
+    }
+
+    fn resolve_uncached(
+        &self,
+        node: NodeId,
+        parent_style: StyleId,
+        filter: AncestorFilter,
+        hints: &[(PropertyId, String)],
+        pool: &mut StylePool,
+    ) -> StyleId {
+        let mut candidates: Candidates = SmallVec::new();
+        self.gather_candidates(node, &mut candidates);
+        let mut expanded: Vec<IndexedDecl> = Vec::new();
+        let mut winners: Winners<'_> = SmallVec::new();
+        for &idx in &candidates {
+            let Some(rule) = self.index.rules.get(idx as usize) else {
+                continue;
+            };
+            let Some(hops) = self.match_rule(node, rule, filter) else {
+                continue;
+            };
+            let start = rule.decl_start as usize;
+            let end = start.saturating_add(rule.decl_len as usize);
+            for decl in self.index.decls.get(start..end).unwrap_or(&[]) {
+                push_winner(&mut winners, rule_key(rule, decl, hops), decl);
+            }
+        }
+        for (order, (property, value)) in hints.iter().enumerate() {
+            let key = simple_key(Origin::PresentationalHint, false, order as u32);
+            let text = value.as_str();
+            let property = *property;
+            winners.push(WinnerDecl {
+                key,
+                property,
+                custom_name: None,
+                value: text,
+            });
+        }
+        if let Some(style_text) = self.dom.inline_style(node) {
+            let raw = parse_declaration_list(style_text, self.limits);
+            for decl in &raw {
+                let name = decl.name_span.slice(style_text);
+                let value = decl.value_span.slice(style_text);
+                expand_raw_decl(name, value, decl.important, self.limits, &mut expanded);
+            }
+            for (order, decl) in expanded.iter().enumerate() {
+                let key = simple_key(Origin::Inline, decl.important, order as u32);
+                push_winner(&mut winners, key, decl);
+            }
+        }
+        apply_declarations(parent_style, &mut winners, self.env, self.limits, pool)
+    }
+
+    fn gather_candidates(&self, node: NodeId, out: &mut Candidates) {
+        if let Some(tag) = self.dom.tag_name(node) {
+            extend_from_map(out, &self.index.by_tag, tag);
+            if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                extend_from_map(out, &self.index.by_tag, &tag.to_ascii_lowercase());
+            }
+        }
+        if let Some(id) = self.dom.id_str(node) {
+            extend_from_map(out, &self.index.by_id, id);
+        }
+        let by_class = &self.index.by_class;
+        self.dom.for_each_class(node, &mut |class| {
+            out.extend_from_slice(by_class.get(class).map_or(&[], Vec::as_slice));
+        });
+        out.extend_from_slice(&self.index.by_attr);
+        out.extend_from_slice(&self.index.universal);
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    fn match_rule(&self, node: NodeId, rule: &IndexedRule, filter: AncestorFilter) -> Option<u16> {
+        if rule.selector.pseudo_element.is_some() {
+            return None;
+        }
+        let mut ctx = MatchContext {
+            ancestor_filter: self.filters_safe.then_some(filter),
+            ..MatchContext::default()
+        };
+        let mut hops = 0u16;
+        if let Some(root_list) = rule.scope_root.as_ref() {
+            let mut current = Some(node);
+            loop {
+                let candidate = current?;
+                let limited = rule.scope_limit.as_ref().is_some_and(|list| {
+                    matches_selector_list(self.dom, candidate, list, &ctx).is_some()
+                });
+                if limited {
+                    return None;
+                }
+                if matches_selector_list(self.dom, candidate, root_list, &ctx).is_some() {
+                    ctx.scope_root = Some(candidate);
+                    break;
+                }
+                hops = hops.saturating_add(1);
+                current = if self.dom.has_shadow_roots() {
+                    self.dom.flat_parent(candidate)
+                } else {
+                    self.dom.parent(candidate)
+                };
+            }
+        }
+        matches_selector(self.dom, node, &rule.selector, &ctx).then_some(hops)
+    }
+}
+
+type Candidates = SmallVec<[u32; 32]>;
+type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
+
+fn rule_key(rule: &IndexedRule, decl: &IndexedDecl, hops: u16) -> CascadeKey {
+    CascadeKey::new(
+        rule.origin,
+        decl.important,
+        rule.layer_rank,
+        hops,
+        rule.selector.specificity,
+        rule.source_order,
+    )
+}
+
+fn simple_key(origin: Origin, important: bool, order: u32) -> CascadeKey {
+    CascadeKey::new(origin, important, 0, 0, Specificity::ZERO, order)
+}
+
+fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl) {
+    let custom = decl.custom_name.as_deref();
+    let value = decl.value.as_str();
+    out.push(WinnerDecl {
+        key,
+        property: decl.property,
+        custom_name: custom,
+        value,
+    });
+}
+
+fn extend_from_map(out: &mut Candidates, map: &FxHashMap<String, Vec<u32>>, key: &str) {
+    if let Some(list) = map.get(key) {
+        out.extend_from_slice(list);
+    }
+}
+
+fn push_ancestor_keys<D: DomView>(dom: &D, node: NodeId, filter: &mut AncestorFilter) {
+    if let Some(tag) = dom.tag_name(node) {
+        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            filter.push_str(&tag.to_ascii_lowercase());
+        } else {
+            filter.push_str(tag);
+        }
+    }
+    if let Some(id) = dom.id_str(node) {
+        filter.push_str(id);
+    }
+    dom.for_each_class(node, &mut |class| filter.push_str(class));
+}
+
+fn same_classes<D: DomView>(dom: &D, a: NodeId, b: NodeId, scratch: &mut Vec<String>) -> bool {
+    scratch.clear();
+    dom.for_each_class(a, &mut |class| scratch.push(class.to_owned()));
+    let mut index = 0usize;
+    let mut same = true;
+    dom.for_each_class(b, &mut |class| {
+        same &= scratch.get(index).map(String::as_str) == Some(class);
+        index += 1;
+    });
+    same && index == scratch.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computed::{ComputedBox, Direction, DisplayMode, LengthPct, LengthPctAuto, Rgba8};
+    use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
+
+    fn element(dom: &mut TestDom, parent: NodeId, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
+        let node = dom.create_element(tag);
+        for (name, value) in attrs {
+            dom.set_attr(node, name, value);
+        }
+        dom.append_child(parent, node);
+        node
+    }
+
+    fn resolve(dom: &TestDom, ua: &str, sheets: &[&str]) -> DocumentStyles {
+        let config = SandConfig {
+            ua_stylesheet: ua.to_owned(),
+            ..SandConfig::default()
+        };
+        let media = DefaultMediaEnv::default();
+        resolve_document(dom, &media, &DefaultFontMetrics, &config, sheets)
+    }
+
+    fn computed(styles: &DocumentStyles, node: NodeId) -> ComputedBox {
+        *styles.pool.get(styles.style_for(node.as_usize()))
+    }
+
+    fn color_of(styles: &DocumentStyles, node: NodeId) -> Rgba8 {
+        let boxed = computed(styles, node);
+        styles.pool.paint(boxed.paint).color
+    }
+
+    #[test]
+    fn origins_layers_scope_and_conditions() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let plain = element(&mut dom, root, "div", &[]);
+        let inline = element(&mut dom, root, "div", &[("style", "display: grid")]);
+        let styles = resolve(&dom, "div { display: block; }", &["div { display: flex; }"]);
+        assert_eq!(computed(&styles, plain).display, DisplayMode::Flex);
+        assert_eq!(computed(&styles, inline).display, DisplayMode::Grid);
+        let styles = resolve(&dom, "", &["div { display: flex !important; }"]);
+        assert_eq!(computed(&styles, inline).display, DisplayMode::Flex);
+        let ua_imp = "div { display: block !important; }";
+        let author_imp = "div { display: flex !important; }";
+        let styles = resolve(&dom, ua_imp, &[author_imp]);
+        assert_eq!(computed(&styles, plain).display, DisplayMode::Block);
+        let id = element(&mut dom, root, "div", &[("id", "x"), ("class", "c")]);
+        let sheets = ["div { display: block } .c { display: flex } #x { display: grid }"];
+        assert_eq!(
+            computed(&resolve(&dom, "", &sheets), id).display,
+            DisplayMode::Grid
+        );
+        let sheets = ["div { display: block !important; display: flex; }"];
+        assert_eq!(
+            computed(&resolve(&dom, "", &sheets), id).display,
+            DisplayMode::Block
+        );
+        let layered = "@layer base, theme; @layer base { div { display: block } } \
+                       @layer theme { div { display: flex } }";
+        assert_eq!(
+            computed(&resolve(&dom, "", &[layered]), plain).display,
+            DisplayMode::Flex
+        );
+        let important = "@layer base, theme; @layer base { div { display: grid !important } } \
+                         @layer theme { div { display: flex !important } }";
+        let styles = resolve(&dom, "", &[important]);
+        assert_eq!(computed(&styles, plain).display, DisplayMode::Grid);
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let span = element(&mut dom, inner, "span", &[]);
+        let scoped = "@scope (.outer) { span { display: block } } \
+                      @scope (.inner) { span { display: flex } }";
+        let styles = resolve(&dom, "", &[scoped]);
+        assert_eq!(computed(&styles, span).display, DisplayMode::Flex);
+        let limited = "@scope (.outer) to (.inner) { span { display: grid } }";
+        assert_eq!(
+            computed(&resolve(&dom, "", &[limited]), span).display,
+            DisplayMode::Inline
+        );
+        let css = "@media (min-width: 1000px) { div { display: flex } } \
+                   @media (prefers-color-scheme: dark) { div { color: rgb(255, 255, 255) } } \
+                   @supports (display: grid) { div { width: 10px } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, plain).display, DisplayMode::Flex);
+        assert_eq!(computed(&styles, plain).width, LengthPctAuto::Px(10.0));
+        assert_eq!(color_of(&styles, plain), Rgba8::BLACK);
+        let media = DefaultMediaEnv {
+            width: 800.0,
+            dark: true,
+            ..Default::default()
+        };
+        let config = SandConfig::default();
+        let styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        assert_eq!(computed(&styles, plain).display, DisplayMode::Inline);
+        assert_eq!(color_of(&styles, plain), Rgba8::WHITE);
+    }
+
+    #[test]
+    fn vars_calc_and_borders() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[]);
+        let css = "div { --accent: rgb(1, 2, 3); color: var(--accent); \
+                   background-color: var(--missing, rgb(0, 0, 255)); }";
+        let styles = resolve(&dom, "", &[css]);
+        let boxed = computed(&styles, node);
+        assert_eq!(color_of(&styles, node), Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(
+            styles.pool.paint(boxed.paint).background_color,
+            Rgba8::rgba(0, 0, 255, 255)
+        );
+        let cycle = "div { color: rgb(0, 0, 255); color: var(--x); \
+                     --x: var(--y); --y: var(--x); }";
+        assert_eq!(color_of(&resolve(&dom, "", &[cycle]), node), Rgba8::BLACK);
+        let units = "div { font-size: 20px; width: calc(10px + 50%); height: 2em; \
+                     margin-top: 2rem; padding-left: 10vw; }";
+        let styles = resolve(&dom, "", &[units]);
+        let boxed = computed(&styles, node);
+        assert_eq!(
+            boxed.width,
+            LengthPctAuto::Calc {
+                px: 10.0,
+                pct: 50.0
+            }
+        );
+        assert_eq!(boxed.height, LengthPctAuto::Px(40.0));
+        assert_eq!(boxed.margin[0], LengthPctAuto::Px(32.0));
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        assert_eq!(rare.padding[3], LengthPct::Px(128.0));
+        let solid = element(&mut dom, root, "div", &[("class", "solid")]);
+        let none = element(&mut dom, root, "div", &[("class", "none")]);
+        let mixed = element(&mut dom, root, "div", &[("class", "mixed")]);
+        let border = ".solid { border-width: 5px; border-style: solid; } \
+                      .none { border-width: 5px; border-style: none; } \
+                      .mixed { border-width: 4px; border-style: solid none solid none; }";
+        let styles = resolve(&dom, "", &[border]);
+        assert_eq!(computed(&styles, solid).border_width, [5.0; 4]);
+        let none_box = computed(&styles, none);
+        assert_eq!(none_box.border_width, [0.0; 4]);
+        assert_eq!(computed(&styles, mixed).border_width, [4.0, 0.0, 4.0, 0.0]);
+    }
+
+    #[test]
+    fn hints_inheritance_and_logical() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let cell = element(&mut dom, root, "td", &[("width", "50%")]);
+        let parent = element(&mut dom, root, "div", &[]);
+        let child = element(&mut dom, parent, "span", &[]);
+        let reset = element(&mut dom, parent, "span", &[("class", "reset")]);
+        let css = "div { color: rgb(10, 20, 30); font-size: 20px; \
+                   background-color: rgb(1, 2, 3); } \
+                   .reset { font-size: initial; color: inherit; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, cell).width, LengthPctAuto::Pct(50.0));
+        let child_box = computed(&styles, child);
+        assert_eq!(color_of(&styles, child), Rgba8::rgba(10, 20, 30, 255));
+        assert_eq!(child_box.font_size, 20.0);
+        assert_eq!(
+            styles.pool.paint(child_box.paint).background_color,
+            Rgba8::TRANSPARENT
+        );
+        assert_eq!(computed(&styles, reset).font_size, 16.0);
+        let styles = resolve(&dom, "", &["td { width: 80px; }"]);
+        assert_eq!(computed(&styles, cell).width, LengthPctAuto::Px(80.0));
+        let ltr = element(&mut dom, root, "div", &[("class", "ltr")]);
+        let rtl = element(&mut dom, root, "div", &[("class", "rtl")]);
+        let logical = ".ltr { margin-inline-start: 10px; padding-inline-end: 4px; } \
+                       .rtl { direction: rtl; margin-inline-start: 10px; \
+                       padding-inline-end: 4px; }";
+        let styles = resolve(&dom, "", &[logical]);
+        let ltr_box = computed(&styles, ltr);
+        assert_eq!(ltr_box.margin[3], LengthPctAuto::Px(10.0));
+        let ltr_pad = styles.pool.rare_layout(ltr_box.rare_layout).padding[1];
+        assert_eq!(ltr_pad, LengthPct::Px(4.0));
+        let rtl_box = computed(&styles, rtl);
+        assert_eq!(rtl_box.direction, Direction::Rtl);
+        assert_eq!(rtl_box.margin[1], LengthPctAuto::Px(10.0));
+        let rtl_pad = styles.pool.rare_layout(rtl_box.rare_layout).padding[3];
+        assert_eq!(rtl_pad, LengthPct::Px(4.0));
+    }
+
+    #[test]
+    fn style_sharing_and_restyle() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let first = element(&mut dom, parent, "span", &[("class", "a")]);
+        let second = element(&mut dom, parent, "span", &[("class", "a")]);
+        let third = element(&mut dom, parent, "span", &[("class", "b")]);
+        let inline = element(
+            &mut dom,
+            parent,
+            "span",
+            &[("class", "a"), ("style", "display: block")],
+        );
+        let css = ".a { display: flex; color: rgb(1, 2, 3); } .b { display: grid; }";
+        let styles = resolve(&dom, "", &[css]);
+        let shared = styles.style_for(second.as_usize());
+        assert_eq!(styles.style_for(first.as_usize()), shared);
+        assert_ne!(styles.style_for(third.as_usize()), shared);
+        assert_eq!(computed(&styles, first).display, DisplayMode::Flex);
+        assert_eq!(computed(&styles, inline).display, DisplayMode::Block);
+        let structural = ".a { display: flex; } span:first-child { color: rgb(9, 9, 9); }";
+        let styles = resolve(&dom, "", &[structural]);
+        assert_eq!(color_of(&styles, first), Rgba8::rgba(9, 9, 9, 255));
+        assert_eq!(color_of(&styles, second), Rgba8::BLACK);
+        let row = element(&mut dom, root, "tr", &[]);
+        let hinted = element(&mut dom, row, "td", &[("width", "50%")]);
+        let plain = element(&mut dom, row, "td", &[]);
+        let styles = resolve(&dom, "", &[]);
+        assert_eq!(computed(&styles, hinted).width, LengthPctAuto::Pct(50.0));
+        assert_eq!(computed(&styles, plain).width, LengthPctAuto::Auto);
+        let container = element(&mut dom, root, "div", &[("class", "box")]);
+        let a = element(&mut dom, container, "span", &[("class", "a")]);
+        let b = element(&mut dom, container, "span", &[("class", "b")]);
+        let sheets = [".box { color: rgb(10, 20, 30); } .a { display: flex; } \
+                       .b { display: grid; } span { width: 10px; }"];
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &sheets);
+        dom.set_attr(a, "class", "b");
+        dom.set_attr(b, "style", "display: block");
+        restyle_subtree(
+            &dom,
+            container,
+            &mut styles,
+            &media,
+            &fonts,
+            &config,
+            &sheets,
+        );
+        let fresh = resolve_document(&dom, &media, &fonts, &config, &sheets);
+        for index in 0..dom.node_count() {
+            let left = computed(&styles, NodeId(index as u32));
+            let right = computed(&fresh, NodeId(index as u32));
+            assert_eq!(left.display, right.display, "node {index} display");
+            assert_eq!(left.width, right.width, "node {index} width");
+            let left_color = styles.pool.paint(left.paint).color;
+            let right_color = fresh.pool.paint(right.paint).color;
+            assert_eq!(left_color, right_color, "node {index} color");
+        }
+    }
 }

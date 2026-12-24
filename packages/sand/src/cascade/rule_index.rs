@@ -1,0 +1,424 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+#![forbid(unsafe_code)]
+
+use rustc_hash::FxHashMap;
+
+use crate::conditional::{eval_media_query_list, eval_supports_condition};
+use crate::dom::MediaEnv;
+use crate::limits::StyleLimits;
+use crate::properties::{expand_shorthand, lookup_property, lookup_shorthand, PropertyId};
+use crate::selectors::{parse_selector_list, CompiledSelector, RightmostKey, SelectorList, Specificity};
+use crate::syntax::{parse_stylesheet, AtRule, RawDecl, Rule, StyleRule};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum Origin {
+    UserAgent = 0,
+    PresentationalHint = 1,
+    Author = 2,
+    Inline = 3,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct CascadeKey {
+    pub origin_band: u8,
+    pub layer_key: u16,
+    pub scope_proximity: u16,
+    pub specificity: u32,
+    pub source_order: u32,
+}
+
+impl CascadeKey {
+    pub const fn new(
+        origin: Origin,
+        important: bool,
+        layer_rank: u16,
+        scope_hops: u16,
+        specificity: Specificity,
+        source_order: u32,
+    ) -> Self {
+        let origin_band = match (important, origin) {
+            (false, Origin::UserAgent) => 0,
+            (false, Origin::PresentationalHint) => 1,
+            (false, Origin::Author) => 2,
+            (false, Origin::Inline) => 3,
+            (true, Origin::Author) => 4,
+            (true, Origin::Inline) => 5,
+            (true, Origin::PresentationalHint) => 6,
+            (true, Origin::UserAgent) => 7,
+        };
+        let layer_key = if important { !layer_rank } else { layer_rank };
+        Self {
+            origin_band,
+            layer_key,
+            scope_proximity: u16::MAX - scope_hops,
+            specificity: specificity.0,
+            source_order,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexedDecl {
+    pub property: PropertyId,
+    pub custom_name: Option<String>,
+    pub value: String,
+    pub important: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexedRule {
+    pub selector: CompiledSelector,
+    pub origin: Origin,
+    pub layer_rank: u16,
+    pub source_order: u32,
+    pub decl_start: u32,
+    pub decl_len: u32,
+    pub scope_root: Option<SelectorList>,
+    pub scope_limit: Option<SelectorList>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RuleIndex {
+    pub rules: Vec<IndexedRule>,
+    pub decls: Vec<IndexedDecl>,
+    pub by_id: FxHashMap<String, Vec<u32>>,
+    pub by_class: FxHashMap<String, Vec<u32>>,
+    pub by_tag: FxHashMap<String, Vec<u32>>,
+    pub by_attr: Vec<u32>,
+    pub universal: Vec<u32>,
+    pub has_structural_rules: bool,
+    pub has_attr_rules: bool,
+}
+
+pub fn build_rule_index<M: MediaEnv>(
+    ua_css: &str,
+    author_sheets: &[&str],
+    media: &M,
+    limits: &StyleLimits,
+) -> RuleIndex {
+    let mut builder = Builder {
+        media,
+        limits,
+        index: RuleIndex::default(),
+        layers: Vec::new(),
+        source_order: 0,
+    };
+    builder.add_sheet(ua_css, Origin::UserAgent);
+    builder.layers.clear();
+    for sheet in author_sheets {
+        builder.add_sheet(sheet, Origin::Author);
+    }
+    builder.index
+}
+
+pub fn expand_raw_decl(
+    name: &str,
+    value: &str,
+    important: bool,
+    limits: &StyleLimits,
+    out: &mut Vec<IndexedDecl>,
+) {
+    let (name, value) = (name.trim(), value.trim());
+    let mut push = |property: PropertyId, custom_name: Option<String>, value: String| {
+        out.push(IndexedDecl {
+            property,
+            custom_name,
+            value,
+            important,
+        });
+    };
+    if name.starts_with("--") {
+        let custom_name = Some(name.to_owned());
+        push(PropertyId::Custom, custom_name, value.to_owned());
+        return;
+    }
+    if name.is_empty() || value.is_empty() {
+        return;
+    }
+    if let Some(shorthand) = lookup_shorthand(name) {
+        if let Some(expanded) = expand_shorthand(shorthand, value, limits) {
+            for decl in expanded {
+                push(decl.property, None, decl.value);
+            }
+        }
+        return;
+    }
+    if let Some(property) = lookup_property(name) {
+        push(property, None, value.to_owned());
+    }
+}
+
+fn layer_rank(layers: &mut Vec<String>, name: &str) -> u16 {
+    if let Some(rank) = layers.iter().position(|existing| existing.as_str() == name) {
+        return rank as u16;
+    }
+    let rank = layers.len() as u16;
+    layers.push(name.to_owned());
+    rank
+}
+
+type Scope = (SelectorList, Option<SelectorList>);
+type ScopeRef<'a> = Option<&'a Scope>;
+
+struct RuleCtx<'a> {
+    origin: Origin,
+    layer_rank: u16,
+    parent: Option<&'a str>,
+    scope: ScopeRef<'a>,
+}
+
+impl<'a> RuleCtx<'a> {
+    fn new(origin: Origin, layer_rank: u16, parent: Option<&'a str>, scope: ScopeRef<'a>) -> Self {
+        Self {
+            origin,
+            layer_rank,
+            parent,
+            scope,
+        }
+    }
+}
+
+struct Builder<'a, M: MediaEnv> {
+    media: &'a M,
+    limits: &'a StyleLimits,
+    index: RuleIndex,
+    layers: Vec<String>,
+    source_order: u32,
+}
+
+impl<M: MediaEnv> Builder<'_, M> {
+    fn add_sheet(&mut self, src: &str, origin: Origin) {
+        let sheet = parse_stylesheet(src, self.limits);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None);
+        self.add_rules(&sheet.rules, src, &sheet.decls, &ctx);
+    }
+
+    fn add_rules(&mut self, rules: &[Rule], src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
+        for rule in rules {
+            match rule {
+                Rule::Style(style) => self.add_style(style, src, decls, ctx),
+                Rule::At(at) => self.add_at(at, src, decls, ctx),
+            }
+        }
+    }
+
+    fn add_style(&mut self, rule: &StyleRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
+        let raw = rule.selector_span.slice(src).trim();
+        let selector_text = ctx.parent.map_or_else(
+            || raw.to_owned(),
+            |parent| flatten_nested_selector(parent, raw),
+        );
+        let Ok(list) = parse_selector_list(&selector_text, self.limits) else {
+            return;
+        };
+        let mut selectors = list.selectors;
+        selectors.retain(|selector| selector.pseudo_element.is_none());
+        if !selectors.is_empty() && rule.decl_len > 0 {
+            let start = self.index.decls.len() as u32;
+            let lo = rule.decl_start as usize;
+            let hi = rule.decl_start.saturating_add(rule.decl_len) as usize;
+            let limits = self.limits;
+            let out = &mut self.index.decls;
+            for raw in decls.get(lo..hi).unwrap_or(&[]) {
+                let name = raw.name_span.slice(src);
+                let value = raw.value_span.slice(src);
+                expand_raw_decl(name, value, raw.important, limits, out);
+            }
+            let len = (self.index.decls.len() as u32).saturating_sub(start);
+            if len > 0 {
+                self.push_rules(ctx, selectors, (start, len));
+            }
+        }
+        let child = RuleCtx::new(ctx.origin, ctx.layer_rank, Some(&selector_text), ctx.scope);
+        self.add_rules(&rule.nested_rules, src, decls, &child);
+    }
+
+    fn add_at(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
+        let name = at
+            .name_span
+            .slice(src)
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        let prelude = at.prelude_span.slice(src).trim();
+        match name.as_str() {
+            "media" if eval_media_query_list(prelude, self.media, self.limits) => {}
+            "supports" if eval_supports_condition(prelude, self.limits) => {}
+            "layer" => return self.add_layer(at, src, decls, ctx),
+            "scope" => {
+                let Some(scope) = self.resolve_scope(prelude, ctx.scope) else {
+                    return;
+                };
+                let child = RuleCtx::new(ctx.origin, ctx.layer_rank, ctx.parent, Some(&scope));
+                self.add_rules(&at.nested_rules, src, decls, &child);
+                return;
+            }
+            _ => return,
+        }
+        self.add_rules(&at.nested_rules, src, decls, ctx);
+    }
+
+    fn add_layer(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
+        let prelude = at.prelude_span.slice(src).trim();
+        if at.block_span.is_none() {
+            for name in prelude.split(',').map(str::trim) {
+                if name.is_empty() {
+                    continue;
+                }
+                let full = qualify_layer(self.layer_prefix(ctx.layer_rank), name);
+                layer_rank(&mut self.layers, &full);
+            }
+            return;
+        }
+        let rank = if prelude.is_empty() {
+            let rank = self.layers.len() as u16;
+            self.layers.push(format!("#{rank}"));
+            rank
+        } else {
+            let full = qualify_layer(self.layer_prefix(ctx.layer_rank), prelude);
+            layer_rank(&mut self.layers, &full)
+        };
+        let child = RuleCtx::new(ctx.origin, rank, ctx.parent, ctx.scope);
+        self.add_rules(&at.nested_rules, src, decls, &child);
+    }
+
+    fn layer_prefix(&self, rank: u16) -> &str {
+        self.layers.get(rank as usize).map_or("", String::as_str)
+    }
+
+    fn resolve_scope(&self, prelude: &str, inherited: Option<&Scope>) -> Option<Scope> {
+        if prelude.is_empty() {
+            let (root, limit) = inherited?;
+            return Some((root.clone(), limit.clone()));
+        }
+        let (root_text, rest) = take_paren_group(prelude)?;
+        let root = parse_selector_list(root_text, self.limits).ok()?;
+        let rest = rest.trim();
+        let mut limit = None;
+        if !rest.is_empty() {
+            let keyword = rest.get(..2)?;
+            if !keyword.eq_ignore_ascii_case("to") {
+                return None;
+            }
+            let (limit_text, trailing) = take_paren_group(rest.get(2..)?.trim_start())?;
+            if !trailing.trim().is_empty() {
+                return None;
+            }
+            limit = Some(parse_selector_list(limit_text, self.limits).ok()?);
+        }
+        Some((root, limit))
+    }
+
+    fn push_rules(&mut self, ctx: &RuleCtx<'_>, list: Vec<CompiledSelector>, range: (u32, u32)) {
+        let source_order = self.source_order;
+        self.source_order = self.source_order.wrapping_add(1);
+        let scope_root = ctx.scope.map(|scope| scope.0.clone());
+        let scope_limit = ctx.scope.and_then(|scope| scope.1.clone());
+        for selector in list {
+            let rule = IndexedRule {
+                selector,
+                origin: ctx.origin,
+                layer_rank: ctx.layer_rank,
+                source_order,
+                decl_start: range.0,
+                decl_len: range.1,
+                scope_root: scope_root.clone(),
+                scope_limit: scope_limit.clone(),
+            };
+            self.bucket(rule);
+        }
+    }
+
+    fn bucket(&mut self, rule: IndexedRule) {
+        let idx = self.index.rules.len() as u32;
+        let features = &rule.selector.features;
+        self.index.has_structural_rules |= features.uses_structural || features.uses_has;
+        match &rule.selector.rightmost {
+            RightmostKey::Id(id) => push_bucket(&mut self.index.by_id, id, idx),
+            RightmostKey::Class(class) => push_bucket(&mut self.index.by_class, class, idx),
+            RightmostKey::Tag(tag) => {
+                push_bucket(&mut self.index.by_tag, &tag.to_ascii_lowercase(), idx)
+            }
+            RightmostKey::Attr(_) => self.index.by_attr.push(idx),
+            RightmostKey::Universal => self.index.universal.push(idx),
+        }
+        self.index.has_attr_rules |= !features.attrs.is_empty() || !self.index.by_attr.is_empty();
+        self.index.rules.push(rule);
+    }
+}
+
+fn push_bucket(map: &mut FxHashMap<String, Vec<u32>>, key: &str, idx: u32) {
+    map.entry(key.to_owned()).or_default().push(idx);
+}
+
+fn qualify_layer(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        return name.to_owned();
+    }
+    format!("{prefix}.{name}")
+}
+
+fn take_paren_group(s: &str) -> Option<(&str, &str)> {
+    s.strip_prefix('(')?;
+    let (mut depth, mut quote) = (1u32, 0u8);
+    for (index, &byte) in s.as_bytes().iter().enumerate().skip(1) {
+        if quote != 0 {
+            quote = if byte == quote { 0 } else { quote };
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = byte,
+            b'(' => depth += 1,
+            b')' if depth == 1 => return Some((s.get(1..index)?, s.get(index + 1..)?)),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+const MAX_FLATTENED_PARTS: usize = 1024;
+
+fn flatten_nested_selector(parent: &str, child: &str) -> String {
+    let (parents, children) = (split_commas(parent), split_commas(child));
+    let mut out = Vec::new();
+    for p in &parents {
+        for c in &children {
+            if out.len() >= MAX_FLATTENED_PARTS {
+                break;
+            }
+            out.push(if c.contains('&') {
+                c.replace('&', p)
+            } else {
+                format!("{p} {c}")
+            });
+        }
+    }
+    out.join(", ")
+}
+
+fn split_commas(s: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut depth, mut quote) = (Vec::new(), 0usize, 0i32, 0u8);
+    for (index, &byte) in s.as_bytes().iter().enumerate() {
+        if quote != 0 {
+            quote = if byte == quote { 0 } else { quote };
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = byte,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(s.get(start..index).unwrap_or("").trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s.get(start..).unwrap_or("").trim());
+    parts
+}

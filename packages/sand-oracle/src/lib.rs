@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod corpus_tests;
 pub mod diff;
 pub mod dom_adapter;
 

@@ -283,8 +283,8 @@ impl Len {
 fn wl(v: WLen) -> Len {
     match v {
         WLen::Px(px) => Len(1, px, 0.0),
-        WLen::Percent(pct) => Len(2, pct, 0.0),
-        WLen::Calc { px, pct } => Len(3, px, pct),
+        WLen::Percent(pct) => Len(2, pct * 100.0, 0.0),
+        WLen::Calc { px, pct } => Len(3, px, pct * 100.0),
         _ => Len::BAD,
     }
 }
@@ -293,8 +293,8 @@ fn wa(v: WAuto) -> Len {
     match v {
         WAuto::Auto => Len::AUTO,
         WAuto::Px(px) => Len(1, px, 0.0),
-        WAuto::Percent(pct) => Len(2, pct, 0.0),
-        WAuto::Calc { px, pct } => Len(3, px, pct),
+        WAuto::Percent(pct) => Len(2, pct * 100.0, 0.0),
+        WAuto::Calc { px, pct } => Len(3, px, pct * 100.0),
         WAuto::MinContent => Len::MIN,
         WAuto::MaxContent => Len::MAX,
         WAuto::FitContent => Len::FIT,

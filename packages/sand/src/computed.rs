@@ -204,6 +204,10 @@ impl StylePool {
     }
 
     /// Intern a custom property name so serialization can resolve it by string.
+    pub fn lookup_atom(&self, name: &str) -> Option<AtomId> {
+        self.atoms.get(name)
+    }
+
     pub fn intern_atom(&mut self, name: &str) -> AtomId {
         self.atoms.intern(name)
     }
