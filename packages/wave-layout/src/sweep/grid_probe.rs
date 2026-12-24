@@ -192,7 +192,17 @@ pub fn grid_report(engine: &LayoutEngine, doc: &Document, text: &mut TextContext
                 ));
             }
             q.children.sort_by_key(|c| c.1.order);
-            grid.run(s, content_w, height, q.children.len(), &mut q)
+            let used =
+                super::flow::resolve_in(s, content_w, Some(content_h.max(0.0)), s.direction, None);
+            grid.run(
+                s,
+                content_w,
+                height,
+                used.min_height,
+                used.max_height,
+                q.children.len(),
+                &mut q,
+            )
         })();
         let name = old
             .boxes

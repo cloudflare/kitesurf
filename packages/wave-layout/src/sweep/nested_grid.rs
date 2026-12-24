@@ -311,7 +311,13 @@ fn reads_block_basis(style: &BoxStyle) -> bool {
         .any(LengthPctAuto::has_percentage)
         || match &style.grid_template_rows {
             GridTrackList::Tracks(rows) => rows.iter().any(track_pct),
-            _ => true,
+            GridTrackList::AutoRepeat {
+                before,
+                repeated,
+                after,
+                ..
+            } => before.iter().chain(repeated).chain(after).any(track_pct),
+            GridTrackList::Subgrid => true,
         }
 }
 
@@ -571,7 +577,15 @@ impl Adapter for Scratch {
             grids,
         };
         let block = kernel
-            .run(style, used.width, used.height, count, &mut q)
+            .run(
+                style,
+                used.width,
+                used.height,
+                used.min_height,
+                used.max_height,
+                count,
+                &mut q,
+            )
             .ok()?;
         for (i, &rect) in self.kernel.rects.iter().enumerate() {
             let (question, _) = q.last[i]?;

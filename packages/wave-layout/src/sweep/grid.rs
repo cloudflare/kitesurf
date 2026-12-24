@@ -162,8 +162,7 @@ fn check(s: &BoxStyle) -> Result<(), Refusal> {
     if s.aspect_ratio.is_some() {
         return Err(Refusal::ContainerRatio);
     }
-    let sized = |v: LengthPctAuto| v.is_auto() || resolve_non_pct(v).is_some();
-    if !sized(s.min_height) || !sized(s.max_height) {
+    if keyword(s.min_height) || keyword(s.max_height) {
         return Err(Refusal::ContainerLimits);
     }
     Ok(())
@@ -556,24 +555,6 @@ struct Bases {
     row_min: Option<f32>,
 }
 
-/// The container's min and max content block size from its own limits.
-fn block_limits(s: &BoxStyle) -> (f32, f32) {
-    let (mode, dir) = (s.writing_mode, s.direction);
-    let p = s.padding.map(|v| v.resolve_or_zero(None).max(0.0));
-    let b = s.border.map(|v| v.max(0.0));
-    let pb = logical(add(p, b), mode, dir);
-    let inset_b = pb.block_start + pb.block_end;
-    let min_b = resolve_non_pct(axis_min(s, mode, Axis::Rows))
-        .map(|v| content_size(s, v.max(0.0), inset_b))
-        .unwrap_or(0.0)
-        .max(0.0);
-    let max_b = resolve_non_pct(axis_max(s, mode, Axis::Rows))
-        .map(|v| content_size(s, v.max(0.0), inset_b))
-        .unwrap_or(f32::INFINITY)
-        .max(min_b);
-    (min_b, max_b)
-}
-
 /// Track bases for intrinsic sizing and the container's own inline limits.
 struct IntrinsicBases {
     bases: Bases,
@@ -811,12 +792,14 @@ impl Grid {
         s: &BoxStyle,
         width: f32,
         height: Option<f32>,
+        min_b: f32,
+        max_b: f32,
         count: usize,
         q: &mut impl ItemSizes,
     ) -> Result<f32, Refusal> {
         let mut st = self.place_items(s, width, height, count, q)?;
         self.size_columns(&mut st, s, q);
-        self.size_rows(&mut st, s, q)?;
+        self.size_rows(&mut st, s, q, min_b, max_b)?;
         self.align_items(&mut st, s, q)?;
         self.apply_baselines(&st);
         self.finish(&st);
@@ -1137,14 +1120,15 @@ impl Grid {
         st: &mut State,
         s: &BoxStyle,
         q: &mut impl ItemSizes,
+        min_b: f32,
+        max_b: f32,
     ) -> Result<(), Refusal> {
         let rtracks = st.tracks(s, Axis::Rows, st.height);
         let row_used = self.try_items(st, s, q, &rtracks)?;
         if row_used {
             self.row_baselines(st, s, q, &rtracks);
         }
-        let mut rows = self.sized_rows(st, s, rtracks);
-        let (min_b, max_b) = block_limits(s);
+        let mut rows = self.sized_rows(st, s, rtracks, min_b, max_b);
         let auto_b = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
         let content_b = st.height.unwrap_or(auto_b).max(min_b).min(max_b.max(min_b));
         let final_gap_r = if st.height.is_none() {
@@ -1185,9 +1169,15 @@ impl Grid {
     }
 
     /// Size the rows, then again against the container's min and max block size if needed.
-    fn sized_rows(&self, st: &State, s: &BoxStyle, rtracks: Vec<Track>) -> Vec<f32> {
+    fn sized_rows(
+        &self,
+        st: &State,
+        s: &BoxStyle,
+        rtracks: Vec<Track>,
+        min_b: f32,
+        max_b: f32,
+    ) -> Vec<f32> {
         let rows_have_flex = rtracks.iter().any(is_flexible);
-        let (min_b, max_b) = block_limits(s);
         let rows = size_tracks(
             rtracks,
             ItemSet {
