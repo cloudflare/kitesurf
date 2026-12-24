@@ -65,9 +65,8 @@ impl DomHandle {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return -2,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return -2;
         };
         let rc = store_canvas_pixels(&mut doc, internal_id, width, height, rgba.to_vec());
         drop(doc);
@@ -102,9 +101,8 @@ impl DomHandle {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return Ok(JsValue::NULL);
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(doc) => doc,
-            Err(_) => return Ok(JsValue::NULL),
+        let Some(doc) = self.borrow_doc() else {
+            return Ok(JsValue::NULL);
         };
         let Some(element) = doc.element(internal_id) else {
             return Ok(JsValue::NULL);
@@ -190,9 +188,8 @@ impl DomHandle {
             }
         };
         drop(reg);
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return -2,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return -2;
         };
         let rgba = std::sync::Arc::try_unwrap(rgba).unwrap_or_else(|arc| (*arc).clone());
         let rc = store_canvas_pixels(&mut doc, internal_id, w, h, rgba);

@@ -951,9 +951,8 @@ impl DomHandle {
             return Vec::new();
         }
         self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return Vec::new();
         };
         // Raster coordinates are u16.
         const MAX_CLIP_DIM: u32 = u16::MAX as u32;
@@ -1031,9 +1030,8 @@ impl DomHandle {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return -2,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return -2;
         };
         let layout_matches = !self.layout_dirty.get()
             && iframe_layout_matches_bitmap(&doc, internal_id, width, height);
@@ -1077,9 +1075,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "takeDamageSummary")]
     pub fn take_damage_summary(&self) -> String {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
         let mut fan = self.damage_fanout.borrow_mut();
         let mut s = wave_damage_summary(&mut doc, &mut fan);
@@ -1118,9 +1115,8 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "paintDamageMark")]
     pub fn paint_damage_mark(&self) {
         self.ensure_layout();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return;
         };
         let mut fan = self.damage_fanout.borrow_mut();
         let s = wave_damage_summary(&mut doc, &mut fan);
@@ -1134,9 +1130,8 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "paintDamageSince")]
     pub fn paint_damage_since(&self, exclude: u32) -> String {
         self.ensure_layout();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
         let mut fan = self.damage_fanout.borrow_mut();
         let s = wave_damage_summary(&mut doc, &mut fan);
@@ -1182,7 +1177,7 @@ impl DomHandle {
         }
         self.ensure_layout_for_read();
         let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = self.borrow_doc()?;
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             ink_rect_for_node(&doc, internal_id)
         }))
@@ -1210,7 +1205,7 @@ impl DomHandle {
             }
             drop(cache);
         }
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = self.borrow_doc()?;
         // Candidates outlive scroll offsets and transform/relayout ticks: only box construction
         // (`position`) or `background-attachment: fixed` changes advance `pinned_candidates_epoch`.
         let candidates_epoch = self.pinned_candidates_epoch.get();
@@ -1267,9 +1262,8 @@ impl DomHandle {
             return String::new();
         }
         self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
         let viewport = doc.dom.viewport();
         let w = viewport.width as u32;
@@ -1391,9 +1385,8 @@ impl DomHandle {
             let _sp = tracing::info_span!("wasm.record_scene.layout").entered();
             self.resolve_until_images_settle();
         }
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return Vec::new();
         };
         let viewport = doc.dom.viewport();
         let w = viewport.width as u32;
@@ -1710,9 +1703,8 @@ impl DomHandle {
             return String::new();
         }
         self.resolve_until_images_settle();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return String::new();
         };
         let viewport = doc.dom.viewport();
         let w = viewport.width as u32;

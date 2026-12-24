@@ -86,7 +86,7 @@ impl DomHandle {
             return false;
         };
         self.ensure_style();
-        let Ok(doc) = self.doc.try_borrow() else {
+        let Some(doc) = self.borrow_doc() else {
             return false;
         };
         is_content_skipped(&doc, internal)

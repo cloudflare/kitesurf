@@ -165,7 +165,7 @@ impl<'a> XmlWriter<'a> {
             self.out.push_str(&prefix);
         }
         self.out.push_str("=\"");
-        escape_attr(ns, &mut self.out);
+        escape(ns, &mut self.out, true);
         self.out.push('"');
         self.bindings.push((prefix, ns));
     }
@@ -236,7 +236,7 @@ impl<'a> XmlWriter<'a> {
                 let Some(text) = doc.text(node) else {
                     return;
                 };
-                return escape_text(text, &mut self.out);
+                return escape(text, &mut self.out, false);
             }
             NodeKind::Element => {}
             _ => return,
@@ -328,7 +328,7 @@ impl<'a> XmlWriter<'a> {
             self.out.push(' ');
             self.name(&written, name.local);
             self.out.push_str("=\"");
-            escape_attr(value, &mut self.out);
+            escape(value, &mut self.out, true);
             self.out.push('"');
         }
 
@@ -360,27 +360,16 @@ impl<'a> XmlWriter<'a> {
     }
 }
 
-fn escape_text(s: &str, out: &mut String) {
+fn escape(s: &str, out: &mut String, attr: bool) {
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-}
-
-fn escape_attr(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' => out.push_str("&#9;"),
-            '\n' => out.push_str("&#10;"),
-            '\r' => out.push_str("&#13;"),
+            '"' if attr => out.push_str("&quot;"),
+            '\t' if attr => out.push_str("&#9;"),
+            '\n' if attr => out.push_str("&#10;"),
+            '\r' if attr => out.push_str("&#13;"),
             _ => out.push(ch),
         }
     }
@@ -392,12 +381,8 @@ impl DomHandle {
     /// setAttributeNS: element id, stored name, prefix, local name and namespace, tab-separated.
     #[wasm_bindgen(js_name = "serializeXml")]
     pub fn serialize_xml(&self, node_id: u32, scripted_names: &str) -> String {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
+        let Some((internal_id, doc)) = self.read_node(node_id) else {
             return String::new();
-        };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return String::new(),
         };
         if doc.links(internal_id).is_none() {
             return String::new();

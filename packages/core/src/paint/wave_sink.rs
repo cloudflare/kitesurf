@@ -1215,6 +1215,23 @@ impl<'a> WaveRecordingSink<'a> {
         );
     }
 
+    /// The stops' window, or `None` after painting a single stop or nothing.
+    fn gradient_window_or_paint(
+        &mut self,
+        rect: PhysicalRect,
+        stops: &[GradientStop],
+        extend: Extend,
+    ) -> Option<(f32, f32)> {
+        match stops.len() {
+            0 => None,
+            1 => {
+                self.fill_rect(rect, stops[0].color);
+                None
+            }
+            _ => Some(gradient_window(stops, extend)),
+        }
+    }
+
     fn paint_linear_gradient(
         &mut self,
         rect: PhysicalRect,
@@ -1223,14 +1240,9 @@ impl<'a> WaveRecordingSink<'a> {
         stops: &[GradientStop],
         extend: Extend,
     ) {
-        if stops.is_empty() {
+        let Some(window) = self.gradient_window_or_paint(rect, stops, extend) else {
             return;
-        }
-        if stops.len() == 1 {
-            self.fill_rect(rect, stops[0].color);
-            return;
-        }
-        let window = gradient_window(stops, extend);
+        };
         let along = |t: f32| {
             (
                 f64::from(start[0] + (end[0] - start[0]) * t),
@@ -1251,13 +1263,14 @@ impl<'a> WaveRecordingSink<'a> {
         stops: &[GradientStop],
         repeating: bool,
     ) {
-        if stops.is_empty() {
+        let extend = if repeating {
+            Extend::Repeat
+        } else {
+            Extend::Pad
+        };
+        let Some(window) = self.gradient_window_or_paint(rect, stops, extend) else {
             return;
-        }
-        if stops.len() == 1 {
-            self.fill_rect(rect, stops[0].color);
-            return;
-        }
+        };
         let rx = radii[0].max(0.0);
         let ry = radii[1].max(0.0);
         let elliptical = rx > 0.0 && ry > 0.0 && (rx - ry).abs() > f32::EPSILON;
@@ -1265,12 +1278,6 @@ impl<'a> WaveRecordingSink<'a> {
         if radius <= 0.0 {
             return;
         }
-        let extend = if repeating {
-            Extend::Repeat
-        } else {
-            Extend::Pad
-        };
-        let window = gradient_window(stops, extend);
         let at = (f64::from(center[0]), f64::from(center[1]));
         let mut gradient =
             Gradient::new_two_point_radial(at, radius * window.0.max(0.0), at, radius * window.1);
@@ -1298,20 +1305,15 @@ impl<'a> WaveRecordingSink<'a> {
         stops: &[GradientStop],
         repeating: bool,
     ) {
-        if stops.is_empty() {
-            return;
-        }
-        if stops.len() == 1 {
-            self.fill_rect(rect, stops[0].color);
-            return;
-        }
         let base = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
         let extend = if repeating {
             Extend::Repeat
         } else {
             Extend::Pad
         };
-        let window = gradient_window(stops, extend);
+        let Some(window) = self.gradient_window_or_paint(rect, stops, extend) else {
+            return;
+        };
         let (start_angle, end_angle) = (
             base + window.0 * core::f32::consts::TAU,
             base + window.1 * core::f32::consts::TAU,
@@ -2210,46 +2212,30 @@ fn blend_mode(blend: BlendModeKind) -> BlendMode {
 }
 
 fn build_filter(filters: &[FilterOp]) -> Option<Arc<anyrender::Filter>> {
-    use anyrender::filters::{EdgeMode, FilterEffect};
-    let mut effects: Vec<FilterEffect> = Vec::with_capacity(filters.len());
-    for filter in filters {
-        match *filter {
-            FilterOp::GaussianBlur(std_dev) => {
-                let mut effect = FilterEffect::blur(std_dev.max(0.0));
-                if let FilterEffect::GaussianBlur(ref mut blur) = effect {
-                    blur.edge_mode = EdgeMode::Duplicate;
-                }
-                effects.push(effect);
-            }
-            FilterOp::ColorMatrix(matrix) => {
-                let mut effect = FilterEffect::opacity(1.0);
-                if let FilterEffect::ColorMatrix(ref mut color) = effect {
-                    color.0 = matrix;
-                }
-                effects.push(effect);
-            }
+    use crate::paint::scene_decode::{build_filter, DecodedFilterEffect};
+    let effects: Vec<DecodedFilterEffect> = filters
+        .iter()
+        .map(|filter| match *filter {
+            FilterOp::GaussianBlur(std_dev) => DecodedFilterEffect::GaussianBlur {
+                std_deviation: std_dev.max(0.0),
+                edge_mode: 0,
+            },
+            FilterOp::ColorMatrix(matrix) => DecodedFilterEffect::ColorMatrix { matrix },
             FilterOp::DropShadow {
                 dx,
                 dy,
                 blur,
                 color,
-            } => {
-                let mut effect =
-                    FilterEffect::drop_shadow(dx, dy, blur.max(0.0), to_peniko_color(color));
-                if let FilterEffect::DropShadow(ref mut shadow) = effect {
-                    shadow.edge_mode = EdgeMode::Duplicate;
-                }
-                effects.push(effect);
-            }
-        }
-    }
-    if effects.is_empty() {
-        return None;
-    }
-    Some(Arc::new(anyrender::Filter::linear_list(
-        effects,
-        Rect::new(0.0, 0.0, 0.0, 0.0),
-    )))
+            } => DecodedFilterEffect::DropShadow {
+                dx,
+                dy,
+                std_deviation: blur.max(0.0),
+                rgba: color.0.map(|channel| f32::from(channel) / 255.0),
+                edge_mode: 0,
+            },
+        })
+        .collect();
+    build_filter(&effects, Rect::new(0.0, 0.0, 0.0, 0.0)).map(Arc::new)
 }
 
 fn scene_part(part: PaintPartKind) -> Option<ScenePart> {

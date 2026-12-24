@@ -557,14 +557,22 @@ fn is_inclusive_ancestor_node(doc: &Document, ancestor: NodeId, mut cur: NodeId)
 }
 
 impl DomHandle {
+    #[inline(never)]
+    fn write_node(&self, node_id: u32) -> Option<(NodeId, std::cell::RefMut<'_, WaveDoc>)> {
+        let id = self.resolve_node_id(node_id)?;
+        let doc = self.doc.try_borrow_mut().ok()?;
+        Some((id, doc))
+    }
+
+    #[inline(never)]
+    pub(crate) fn borrow_doc_mut(&self) -> Option<std::cell::RefMut<'_, WaveDoc>> {
+        self.doc.try_borrow_mut().ok()
+    }
+
     /// Borrow the document, reject a node id whose links are gone, and mark layout dirty.
     fn mutate_node(&self, node_id: u32, f: impl FnOnce(&mut WaveDoc, NodeId)) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some((node_id, mut doc)) = self.write_node(node_id) else {
             return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(doc) => doc,
-            Err(_) => return false,
         };
         if doc.links(node_id).is_none() {
             return false;
@@ -585,9 +593,8 @@ impl DomHandle {
         let mut applied: u32 = 0;
         let mut errors: Vec<String> = Vec::new();
 
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Ok(0),
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return Ok(0);
         };
 
         for op in ops {
@@ -684,9 +691,8 @@ impl DomHandle {
             namespace_atom(namespace_uri),
             LocalName::from(local_name),
         );
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return 0;
         };
         let id = create_element_from_qname(&mut doc, qname);
         self.external_node_id(id)
@@ -694,9 +700,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createElement")]
     pub fn create_element(&self, tag_name: &str) -> u32 {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return 0;
         };
         let id = doc.create_element(
             LocalName::from(tag_name.to_lowercase().as_str()),
@@ -709,9 +714,8 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "createElementNS")]
     pub fn create_element_ns(&self, namespace_uri: &str, qualified_name: &str) -> u32 {
         let qname = qual_name_for(namespace_uri, qualified_name);
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return 0;
         };
         let id = create_element_from_qname(&mut doc, qname);
         self.external_node_id(id)
@@ -719,9 +723,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createTextNode")]
     pub fn create_text_node(&self, text: &str) -> u32 {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return 0;
         };
         let id = doc.create_text(text);
         self.external_node_id(id)
@@ -729,9 +732,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createComment")]
     pub fn create_comment(&self, text: &str) -> u32 {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return 0;
         };
         let id = doc.create_comment(text);
         self.external_node_id(id)
@@ -739,10 +741,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setCommentData")]
     pub fn set_comment_data(&self, node_id: u32, text: &str) -> bool {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+        let Some((internal_id, mut doc)) = self.write_node(node_id) else {
             return false;
         };
         if !doc
@@ -756,10 +755,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "getCommentData")]
     pub fn get_comment_data(&self, node_id: u32) -> String {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return String::new();
-        };
-        let Ok(doc) = self.doc.try_borrow() else {
+        let Some((internal_id, doc)) = self.read_node(node_id) else {
             return String::new();
         };
         if !doc
@@ -832,12 +828,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "deepCloneNode")]
     pub fn deep_clone_node(&self, node_id: u32) -> u32 {
-        let Some(source_id) = self.resolve_node_id(node_id) else {
+        let Some((source_id, mut doc)) = self.write_node(node_id) else {
             return 0;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
         };
         if doc.links(source_id).is_none() {
             return 0;
@@ -849,12 +841,8 @@ impl DomHandle {
     /// Deep-clones `node_id` and packs `(clone_id << 8) | flags` into an exact f64, or 0 on error.
     #[wasm_bindgen(js_name = "cloneSubtree")]
     pub fn clone_subtree(&self, node_id: u32) -> f64 {
-        let Some(source_id) = self.resolve_node_id(node_id) else {
+        let Some((source_id, mut doc)) = self.write_node(node_id) else {
             return 0.0;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0.0,
         };
         if doc
             .links(source_id)
@@ -878,9 +866,8 @@ impl DomHandle {
         ) else {
             return false;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return false;
         };
         if !can_have_children(&doc, parent_id) || doc.links(child_id).is_none() {
             drop(doc);
@@ -902,9 +889,8 @@ impl DomHandle {
         let ref_node_id = (ref_child_id != 0)
             .then(|| self.resolve_node_id(ref_child_id))
             .flatten();
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return false;
         };
         if !can_have_children(&doc, parent_id)
             || doc.links(new_child_id).is_none()
@@ -944,9 +930,8 @@ impl DomHandle {
             };
             Some(self.resolve_node_id(ref_ext))
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return INSERT_FALLBACK,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return INSERT_FALLBACK;
         };
         if !can_have_children(&doc, parent) {
             drop(doc);
@@ -1022,9 +1007,8 @@ impl DomHandle {
         ) else {
             return REMOVE_FALLBACK;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return REMOVE_FALLBACK,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return REMOVE_FALLBACK;
         };
         if doc.links(parent).is_none()
             || doc.links(child).and_then(|links| links.parent) != Some(parent)
@@ -1061,12 +1045,8 @@ impl DomHandle {
         forbid_iframes: bool,
         check_detached: bool,
     ) -> Vec<u32> {
-        let Some(parent) = self.resolve_node_id(parent_id) else {
+        let Some((parent, mut doc)) = self.write_node(parent_id) else {
             return Vec::new();
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
         };
         if !can_have_children(&doc, parent) {
             drop(doc);
@@ -1120,8 +1100,7 @@ impl DomHandle {
     /// template that a script or the XML parser made has its children there from now on.
     #[wasm_bindgen(js_name = "templateContents")]
     pub fn template_contents_id(&self, node_id: u32) -> Option<u32> {
-        let node_id = self.resolve_node_id(node_id)?;
-        let mut doc = self.doc.try_borrow_mut().ok()?;
+        let (node_id, mut doc) = self.write_node(node_id)?;
         let element = doc.element(node_id)?;
         if !element.ns.is_html() || &*element.local_name != "template" {
             return None;
@@ -1140,12 +1119,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "removeNode")]
     pub fn remove_node(&self, node_id: u32) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some((node_id, mut doc)) = self.write_node(node_id) else {
             return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
         };
         if doc.links(node_id).is_none() {
             drop(doc);
@@ -1163,15 +1138,11 @@ impl DomHandle {
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn drop_node_inner(&self, node_id: u32) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some((node_id, mut doc)) = self.write_node(node_id) else {
             return false;
         };
         let Some(root_id) = self.resolve_node_id(0) else {
             return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
         };
         if node_id == root_id || doc.links(node_id).is_none() {
             return false;
@@ -1198,9 +1169,8 @@ impl DomHandle {
         ) else {
             return false;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return false;
         };
         if doc.links(new_child_id).is_none() || doc.links(old_child_id).is_none() {
             return false;
@@ -1220,12 +1190,8 @@ impl DomHandle {
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn set_node_text_inner(&self, node_id: u32, text: &str) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
+        let Some((nid, mut doc)) = self.write_node(node_id) else {
             return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
         };
 
         let Some(kind) = doc.links(nid).map(|links| links.kind) else {
@@ -1253,12 +1219,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "appendNodeText")]
     pub fn append_node_text(&self, node_id: u32, text: &str) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
+        let Some((nid, mut doc)) = self.write_node(node_id) else {
             return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
         };
         // A text node that `set_node_text` dropped keeps its handle, so resolve
         // can still return an id that the tree no longer holds; check before mutate.

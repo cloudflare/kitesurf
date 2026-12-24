@@ -113,6 +113,17 @@ const Q3_MAX_ABS: f32 = 4095.875;
 pub const PATH_END_TAG: u8 = PATH_END;
 
 #[inline]
+/// Returns indices of `0..len` ordered by `compare`, sharing the `usize` sort
+/// instantiation instead of monomorphizing one per element type.
+pub(crate) fn sorted_indices(
+    len: usize,
+    compare: &mut dyn FnMut(&usize, &usize) -> core::cmp::Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(compare);
+    order
+}
+
 fn fits_q3(v: f32) -> bool {
     v.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
 }
@@ -366,16 +377,7 @@ impl RecordingScene {
         };
 
         let header_start = out.len();
-        out.extend_from_slice(&HEADER_MAGIC);
-        out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.viewport_w.to_le_bytes());
-        out.extend_from_slice(&self.viewport_h.to_le_bytes());
-        out.extend_from_slice(&self.scroll_x.to_le_bytes());
-        out.extend_from_slice(&self.scroll_y.to_le_bytes());
-        out.extend_from_slice(&self.op_count.to_le_bytes());
-        out.extend_from_slice(&resource_offset.to_le_bytes());
-        out.extend_from_slice(&self.render_top_y.to_le_bytes());
-        out.extend_from_slice(&self.render_h.to_le_bytes());
+        self.write_header(out, resource_offset);
         debug_assert_eq!(out.len(), header_start + HEADER_SIZE);
 
         if emit_meta {
@@ -415,9 +417,10 @@ impl RecordingScene {
             let total_count = self.images.len() + self.fonts.len();
             out.extend_from_slice(&(total_count as u32).to_le_bytes());
 
-            let mut images: Vec<_> = self.images.iter().collect();
-            images.sort_unstable_by_key(|(hash, _)| **hash);
-            for (hash, info) in images {
+            let images: Vec<_> = self.images.iter().collect();
+            let order = sorted_indices(images.len(), &mut |&a, &b| images[a].0.cmp(images[b].0));
+            for index in order {
+                let (hash, info) = images[index];
                 let mut hint = [0u8; IMAGE_REF_HINT_BYTES];
                 let payload: &[u8] = match info.format {
                     0 => info.wire_bytes.data(),
@@ -589,16 +592,7 @@ impl RecordingScene {
         let gzipped = gz.finish().unwrap_or_default();
 
         let mut framed = Vec::with_capacity(HEADER_SIZE + self.buf.len());
-        framed.extend_from_slice(&HEADER_MAGIC);
-        framed.extend_from_slice(&WIRE_VERSION.to_le_bytes());
-        framed.extend_from_slice(&self.viewport_w.to_le_bytes());
-        framed.extend_from_slice(&self.viewport_h.to_le_bytes());
-        framed.extend_from_slice(&self.scroll_x.to_le_bytes());
-        framed.extend_from_slice(&self.scroll_y.to_le_bytes());
-        framed.extend_from_slice(&self.op_count.to_le_bytes());
-        framed.extend_from_slice(&0u32.to_le_bytes());
-        framed.extend_from_slice(&self.render_top_y.to_le_bytes());
-        framed.extend_from_slice(&self.render_h.to_le_bytes());
+        self.write_header(&mut framed, 0);
         framed.extend_from_slice(&self.buf);
         let mut vis = crate::paint::scene_decode::StatsVisitor::default();
         let _ = crate::paint::scene_decode::decode(&framed, &mut vis);
@@ -693,6 +687,19 @@ impl RecordingScene {
             c_text = c_text,
             b_text = b_text,
         )
+    }
+
+    fn write_header(&self, out: &mut Vec<u8>, resource_offset: u32) {
+        out.extend_from_slice(&HEADER_MAGIC);
+        out.extend_from_slice(&WIRE_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.viewport_w.to_le_bytes());
+        out.extend_from_slice(&self.viewport_h.to_le_bytes());
+        out.extend_from_slice(&self.scroll_x.to_le_bytes());
+        out.extend_from_slice(&self.scroll_y.to_le_bytes());
+        out.extend_from_slice(&self.op_count.to_le_bytes());
+        out.extend_from_slice(&resource_offset.to_le_bytes());
+        out.extend_from_slice(&self.render_top_y.to_le_bytes());
+        out.extend_from_slice(&self.render_h.to_le_bytes());
     }
 
     #[inline]
@@ -1290,53 +1297,36 @@ impl RecordingScene {
 
     fn w_gradient(&mut self, g: &peniko::Gradient) {
         use peniko::GradientKind;
-        let (kind_tag, geom_floats): (u8, [f32; 6]) = match &g.kind {
-            GradientKind::Linear(pos) => (
-                0,
-                [
-                    pos.start.x as f32,
-                    pos.start.y as f32,
-                    pos.end.x as f32,
-                    pos.end.y as f32,
-                    0.0,
-                    0.0,
-                ],
-            ),
-            GradientKind::Radial(pos) => (
-                1,
-                [
-                    pos.start_center.x as f32,
-                    pos.start_center.y as f32,
-                    pos.start_radius,
-                    pos.end_center.x as f32,
-                    pos.end_center.y as f32,
-                    pos.end_radius,
-                ],
-            ),
-            GradientKind::Sweep(pos) => (
-                2,
-                [
-                    pos.center.x as f32,
-                    pos.center.y as f32,
-                    pos.start_angle,
-                    pos.end_angle,
-                    0.0,
-                    0.0,
-                ],
-            ),
-        };
-        let geom_len: usize = match kind_tag {
-            0 => 4,
-            1 => 6,
-            _ => 4,
-        };
-        self.w_u8(kind_tag);
+        self.w_u8(match &g.kind {
+            GradientKind::Linear(_) => 0,
+            GradientKind::Radial(_) => 1,
+            GradientKind::Sweep(_) => 2,
+        });
         self.w_u8(g.extend as u8);
         self.w_u8(g.interpolation_cs as u8);
         self.w_u8(g.hue_direction as u8);
         self.w_u8(g.interpolation_alpha_space as u8);
-        for v in &geom_floats[..geom_len] {
-            self.w_f32(*v);
+        match &g.kind {
+            GradientKind::Linear(pos) => {
+                self.w_f32(pos.start.x as f32);
+                self.w_f32(pos.start.y as f32);
+                self.w_f32(pos.end.x as f32);
+                self.w_f32(pos.end.y as f32);
+            }
+            GradientKind::Radial(pos) => {
+                self.w_f32(pos.start_center.x as f32);
+                self.w_f32(pos.start_center.y as f32);
+                self.w_f32(pos.start_radius);
+                self.w_f32(pos.end_center.x as f32);
+                self.w_f32(pos.end_center.y as f32);
+                self.w_f32(pos.end_radius);
+            }
+            GradientKind::Sweep(pos) => {
+                self.w_f32(pos.center.x as f32);
+                self.w_f32(pos.center.y as f32);
+                self.w_f32(pos.start_angle);
+                self.w_f32(pos.end_angle);
+            }
         }
         let stop_count = u16::try_from(g.stops.0.len()).unwrap_or(u16::MAX);
         self.w_u16(stop_count);
@@ -2399,7 +2389,9 @@ pub fn extract_font_metrics(font_bytes: &[u8], font_index: u32) -> Option<Vec<u8
         }
         cmap_pairs.push((codepoint, gid_u16));
     }
-    cmap_pairs.sort_by_key(|(cp, _)| *cp);
+    let cmap_order = sorted_indices(cmap_pairs.len(), &mut |&a, &b| {
+        cmap_pairs[a].0.cmp(&cmap_pairs[b].0)
+    });
 
     let metrics =
         font_ref.glyph_metrics(skrifa::instance::Size::unscaled(), LocationRef::default());
@@ -2411,7 +2403,8 @@ pub fn extract_font_metrics(font_bytes: &[u8], font_index: u32) -> Option<Vec<u8
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&num_glyphs.to_le_bytes());
     out.extend_from_slice(&cmap_count.to_le_bytes());
-    for (cp, gid) in &cmap_pairs {
+    for index in cmap_order {
+        let (cp, gid) = cmap_pairs[index];
         out.extend_from_slice(&cp.to_le_bytes());
         out.extend_from_slice(&gid.to_le_bytes());
     }

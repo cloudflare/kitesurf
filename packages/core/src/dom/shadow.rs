@@ -77,9 +77,8 @@ impl DomHandle {
         let Some(host_id) = self.resolve_node_id(host_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
         doc.attached_shadow_root_id(host_id)
             .filter(|&id| !is_pending_declarative(id))
@@ -95,9 +94,8 @@ impl DomHandle {
         let Some(start) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(doc) = self.borrow_doc() else {
+            return Vec::new();
         };
         let templates = self.template_contents.borrow();
         let mut roots = Vec::new();
@@ -168,9 +166,8 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
         doc.containing_shadow_root_id(node_id)
             .map(|id| self.external_node_id_i32(id))
@@ -184,9 +181,8 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
         if !doc.has_shadow_roots() {
             return -1;
@@ -205,9 +201,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "detachedRoots")]
     pub fn detached_roots(&self, node_ids: Vec<u32>) -> Vec<i32> {
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return vec![-1; node_ids.len()],
+        let Some(doc) = self.borrow_doc() else {
+            return vec![-1; node_ids.len()];
         };
         let root = doc.root();
         let mut out = Vec::with_capacity(node_ids.len());
@@ -247,9 +242,8 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return -1;
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
         doc.shadow_root_data(node_id)
             .map(|d| self.external_node_id_i32(d.host))

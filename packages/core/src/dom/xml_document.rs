@@ -601,8 +601,15 @@ fn element_attributes(source: &str, node: &roxmltree::Node) -> Vec<Attribute> {
             },
         ));
     }
-    attributes.sort_by_key(|(at, _)| *at);
-    attributes.into_iter().map(|(_, attr)| attr).collect()
+    let order = crate::paint::scene_record::sorted_indices(attributes.len(), &mut |&a, &b| {
+        attributes[a].0.cmp(&attributes[b].0)
+    });
+    let mut slots: Vec<Option<Attribute>> =
+        attributes.into_iter().map(|(_, attr)| Some(attr)).collect();
+    order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect()
 }
 
 /// The namespace declarations in the start tag at `start`, with their offsets: `None` for

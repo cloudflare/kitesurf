@@ -245,14 +245,13 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "pendingImageNodes")]
     pub fn pending_image_nodes(&self, url: &str) -> Vec<u32> {
-        match self.doc.try_borrow() {
-            Ok(d) => d
-                .pending_image_nodes(url)
-                .iter()
-                .map(|&id| self.external_node_id(id))
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        let Some(d) = self.borrow_doc() else {
+            return Vec::new();
+        };
+        d.pending_image_nodes(url)
+            .iter()
+            .map(|&id| self.external_node_id(id))
+            .collect()
     }
 
     #[wasm_bindgen(js_name = "discoverPendingImages")]
@@ -266,10 +265,8 @@ impl DomHandle {
         {
             self.resolve_until_images_settle();
         }
-        match self.doc.try_borrow() {
-            Ok(d) => d.pending_images_count() as u32,
-            Err(_) => 0,
-        }
+        self.borrow_doc()
+            .map_or(0, |d| d.pending_images_count() as u32)
     }
 
     #[wasm_bindgen(js_name = "loadDeferredLazyImages")]
@@ -285,18 +282,13 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "pendingImagesCount")]
     pub fn pending_images_count(&self) -> u32 {
-        match self.doc.try_borrow() {
-            Ok(d) => d.pending_images_count() as u32,
-            Err(_) => 0,
-        }
+        self.borrow_doc()
+            .map_or(0, |d| d.pending_images_count() as u32)
     }
 
     #[wasm_bindgen(js_name = "imageCacheHas")]
     pub fn image_cache_has(&self, url: &str) -> bool {
-        match self.doc.try_borrow() {
-            Ok(d) => d.image_cache_has(url),
-            Err(_) => false,
-        }
+        self.borrow_doc().is_some_and(|d| d.image_cache_has(url))
     }
 
     #[wasm_bindgen(js_name = "imageIsPending")]
@@ -304,10 +296,8 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return false;
         };
-        match self.doc.try_borrow() {
-            Ok(d) => d.node_has_pending_image(node_id),
-            Err(_) => true,
-        }
+        self.borrow_doc()
+            .is_none_or(|d| d.node_has_pending_image(node_id))
     }
 
     #[wasm_bindgen(js_name = "imageNaturalSize")]
@@ -315,9 +305,8 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(doc) = self.borrow_doc() else {
+            return Vec::new();
         };
         doc.image_natural_size(node_id)
             .map_or_else(Vec::new, |(width, height)| vec![width, height])

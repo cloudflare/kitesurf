@@ -229,9 +229,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "getFocusedNodeId")]
     pub fn get_focused_node_id(&self) -> i32 {
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return -1,
+        let Some(doc) = self.borrow_doc() else {
+            return -1;
         };
         match doc.get_focussed_node_id() {
             Some(id) => self.external_node_id_i32(id),

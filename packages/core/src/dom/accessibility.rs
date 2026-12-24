@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hasher;
 
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, Visitor};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeKind};
@@ -375,36 +375,6 @@ enum FormValue {
     Utf16(Vec<u16>),
 }
 
-impl<'de> Deserialize<'de> for FormValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FormValueVisitor;
-        impl<'de> Visitor<'de> for FormValueVisitor {
-            type Value = FormValue;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a string or an array of UTF-16 code units")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<FormValue, E> {
-                Ok(FormValue::String(value.to_owned()))
-            }
-
-            fn visit_string<E: de::Error>(self, value: String) -> Result<FormValue, E> {
-                Ok(FormValue::String(value))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FormValue, A::Error> {
-                let mut units = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(unit) = seq.next_element::<u16>()? {
-                    units.push(unit);
-                }
-                Ok(FormValue::Utf16(units))
-            }
-        }
-        deserializer.deserialize_any(FormValueVisitor)
-    }
-}
-
 impl FormValue {
     fn as_lossy_str(&self) -> Cow<'_, str> {
         match self {
@@ -481,12 +451,125 @@ const REQUEST_FIELDS: [(&str, Field); 17] = [
 ];
 
 #[inline(never)]
-fn take_value<'de, T, A>(map: &mut A) -> Result<T, A::Error>
+fn take_value<'de, A>(map: &mut A) -> Result<serde_json::Value, A::Error>
 where
-    T: Deserialize<'de>,
     A: MapAccess<'de>,
 {
     map.next_value()
+}
+
+fn invalid(key: &'static str) -> String {
+    format!("invalid `{key}`")
+}
+
+fn json_string(value: serde_json::Value, key: &'static str) -> Result<String, String> {
+    match value {
+        serde_json::Value::String(text) => Ok(text),
+        _ => Err(invalid(key)),
+    }
+}
+
+fn json_bool(value: serde_json::Value, key: &'static str) -> Result<bool, String> {
+    match value {
+        serde_json::Value::Bool(flag) => Ok(flag),
+        _ => Err(invalid(key)),
+    }
+}
+
+fn json_unsigned<T: TryFrom<u64>>(
+    value: serde_json::Value,
+    key: &'static str,
+) -> Result<T, String> {
+    value
+        .as_u64()
+        .and_then(|number| T::try_from(number).ok())
+        .ok_or_else(|| invalid(key))
+}
+
+fn json_u32(value: serde_json::Value, key: &'static str) -> Result<u32, String> {
+    json_unsigned(value, key)
+}
+
+fn json_i32(value: serde_json::Value, key: &'static str) -> Result<i32, String> {
+    value
+        .as_i64()
+        .and_then(|number| i32::try_from(number).ok())
+        .ok_or_else(|| invalid(key))
+}
+
+fn json_u32_list(value: serde_json::Value, key: &'static str) -> Result<Vec<u32>, String> {
+    let serde_json::Value::Array(items) = value else {
+        return Err(invalid(key));
+    };
+    items.into_iter().map(|item| json_u32(item, key)).collect()
+}
+
+fn json_pairs<T>(
+    value: serde_json::Value,
+    key: &'static str,
+    convert: fn(serde_json::Value, &'static str) -> Result<T, String>,
+) -> Result<Vec<(u32, T)>, String> {
+    let serde_json::Value::Array(items) = value else {
+        return Err(invalid(key));
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let serde_json::Value::Array(pair) = item else {
+                return Err(invalid(key));
+            };
+            let mut pair = pair.into_iter();
+            let id = json_u32(pair.next().ok_or_else(|| invalid(key))?, key)?;
+            let value = convert(pair.next().ok_or_else(|| invalid(key))?, key)?;
+            if pair.next().is_some() {
+                return Err(invalid(key));
+            }
+            Ok((id, value))
+        })
+        .collect()
+}
+
+fn json_bool_pairs(
+    value: serde_json::Value,
+    key: &'static str,
+) -> Result<Vec<(u32, bool)>, String> {
+    json_pairs(value, key, json_bool)
+}
+
+fn json_form_value(value: serde_json::Value, key: &'static str) -> Result<FormValue, String> {
+    match value {
+        serde_json::Value::String(text) => Ok(FormValue::String(text)),
+        serde_json::Value::Array(units) => {
+            let mut out = Vec::with_capacity(units.len());
+            for unit in units {
+                out.push(json_unsigned::<u16>(unit, key)?);
+            }
+            Ok(FormValue::Utf16(out))
+        }
+        _ => Err(invalid(key)),
+    }
+}
+
+fn json_form_values(
+    value: serde_json::Value,
+    key: &'static str,
+) -> Result<Vec<(u32, FormValue)>, String> {
+    json_pairs(value, key, json_form_value)
+}
+
+fn json_method(value: serde_json::Value) -> Result<Method, String> {
+    let serde_json::Value::String(name) = value else {
+        return Err(invalid("method"));
+    };
+    match name.as_str() {
+        "full" => Ok(Method::Full),
+        "root" => Ok(Method::Root),
+        "children" => Ok(Method::Children),
+        "ancestors" => Ok(Method::Ancestors),
+        "partial" => Ok(Method::Partial),
+        "query" => Ok(Method::Query),
+        other => Err(format!("unknown variant `{other}`")),
+    }
 }
 
 impl<'de> Deserialize<'de> for Request {
@@ -512,7 +595,7 @@ impl<'de> Deserialize<'de> for Request {
                         .copied();
                     drop(key);
                     let Some((name, field)) = found else {
-                        let _: de::IgnoredAny = take_value(&mut map)?;
+                        let _: de::IgnoredAny = map.next_value()?;
                         continue;
                     };
                     let bit = 1u32 << field as u32;
@@ -520,26 +603,56 @@ impl<'de> Deserialize<'de> for Request {
                         return Err(de::Error::duplicate_field(name));
                     }
                     seen |= bit;
+                    let value = take_value(&mut map)?;
+                    let bad = |message: String| -> A::Error { de::Error::custom(message) };
                     match field {
-                        Field::Method => request.method = take_value(&mut map)?,
-                        Field::NodeId => request.node_id = Some(take_value(&mut map)?),
-                        Field::AxId => request.ax_id = Some(take_value(&mut map)?),
-                        Field::FetchRelatives => request.fetch_relatives = take_value(&mut map)?,
-                        Field::Role => request.role = Some(take_value(&mut map)?),
-                        Field::AccessibleName => {
-                            request.accessible_name = Some(take_value(&mut map)?)
+                        Field::Method => request.method = json_method(value).map_err(bad)?,
+                        Field::NodeId => {
+                            request.node_id = Some(json_u32(value, "nodeId").map_err(bad)?)
                         }
-                        Field::FrameId => request.frame_id = take_value(&mut map)?,
-                        Field::Title => request.title = take_value(&mut map)?,
-                        Field::Url => request.url = take_value(&mut map)?,
-                        Field::Depth => request.depth = Some(take_value(&mut map)?),
-                        Field::Buffered => request.buffered = take_value(&mut map)?,
-                        Field::Visibility => request.visibility = take_value(&mut map)?,
-                        Field::Values => request.values = take_value(&mut map)?,
-                        Field::Checked => request.checked = take_value(&mut map)?,
-                        Field::Selected => request.selected = take_value(&mut map)?,
-                        Field::FocusPath => request.focus_path = take_value(&mut map)?,
-                        Field::Clickable => request.clickable = take_value(&mut map)?,
+                        Field::AxId => {
+                            request.ax_id = Some(json_string(value, "axId").map_err(bad)?)
+                        }
+                        Field::FetchRelatives => {
+                            request.fetch_relatives =
+                                json_bool(value, "fetchRelatives").map_err(bad)?
+                        }
+                        Field::Role => {
+                            request.role = Some(json_string(value, "role").map_err(bad)?)
+                        }
+                        Field::AccessibleName => {
+                            request.accessible_name =
+                                Some(json_string(value, "accessibleName").map_err(bad)?)
+                        }
+                        Field::FrameId => {
+                            request.frame_id = json_string(value, "frameId").map_err(bad)?
+                        }
+                        Field::Title => request.title = json_string(value, "title").map_err(bad)?,
+                        Field::Url => request.url = json_string(value, "url").map_err(bad)?,
+                        Field::Depth => {
+                            request.depth = Some(json_i32(value, "depth").map_err(bad)?)
+                        }
+                        Field::Buffered => {
+                            request.buffered = json_bool(value, "buffered").map_err(bad)?
+                        }
+                        Field::Visibility => {
+                            request.visibility = json_bool(value, "visibility").map_err(bad)?
+                        }
+                        Field::Values => {
+                            request.values = json_form_values(value, "values").map_err(bad)?
+                        }
+                        Field::Checked => {
+                            request.checked = json_bool_pairs(value, "checked").map_err(bad)?
+                        }
+                        Field::Selected => {
+                            request.selected = json_bool_pairs(value, "selected").map_err(bad)?
+                        }
+                        Field::FocusPath => {
+                            request.focus_path = json_u32_list(value, "focusPath").map_err(bad)?
+                        }
+                        Field::Clickable => {
+                            request.clickable = json_u32_list(value, "clickable").map_err(bad)?
+                        }
                     }
                 }
                 if seen & (1u32 << Field::Method as u32) == 0 {
@@ -568,8 +681,7 @@ impl Request {
     }
 }
 
-#[derive(Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Default, PartialEq, Eq)]
 enum Method {
     #[default]
     Full,
