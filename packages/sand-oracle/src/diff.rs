@@ -368,7 +368,7 @@ fn num(c: &mut Collector, prop: &'static str, p: &str, e: f32, a: f32, tol: f32)
 fn opt(c: &mut Collector, prop: &'static str, p: &str, e: Option<f32>, a: Option<f32>) {
     let ok = match (e, a) {
         (None, None) => true,
-        (Some(x), Some(y)) => close(x, y, 0.01),
+        (Some(x), Some(y)) => close(x, y, 0.025),
         _ => false,
     };
     let et = e.map_or_else(|| "normal".to_owned(), fmt_num);

@@ -12,8 +12,8 @@ use rustc_hash::FxHashMap;
 
 use crate::cascade::rule_index::CascadeKey;
 use crate::computed::{
-    BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, PaintStyle,
-    PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, OverflowWrap,
+    PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
 };
 use crate::limits::StyleLimits;
 use crate::properties::{
@@ -57,6 +57,7 @@ struct ApplyState {
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
+    word_break_break_word: bool,
 }
 
 impl ApplyState {
@@ -79,6 +80,7 @@ impl ApplyState {
             specified_border_w: [3.0; 4],
             specified_outline_w: 3.0,
             bg_is_current: false,
+            word_break_break_word: false,
         }
     }
 
@@ -98,21 +100,26 @@ impl ApplyState {
 
     fn pair_overflow_axes(&mut self) {
         let (ox, oy) = (self.box_style.overflow_x, self.box_style.overflow_y);
-        let ox_pairs = !matches!(ox, OverflowMode::Visible | OverflowMode::Clip);
-        let oy_pairs = !matches!(oy, OverflowMode::Visible | OverflowMode::Clip);
+        let pairs = |m: OverflowMode| {
+            matches!(
+                m,
+                OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto
+            )
+        };
+        let ox_pairs = pairs(ox);
+        let oy_pairs = pairs(oy);
         if ox == OverflowMode::Visible && oy_pairs {
             self.box_style.overflow_x = OverflowMode::Auto;
-        } else if ox == OverflowMode::Clip && oy_pairs {
-            self.box_style.overflow_x = OverflowMode::Hidden;
         }
         if oy == OverflowMode::Visible && ox_pairs {
             self.box_style.overflow_y = OverflowMode::Auto;
-        } else if oy == OverflowMode::Clip && ox_pairs {
-            self.box_style.overflow_y = OverflowMode::Hidden;
         }
     }
 
     fn finish(mut self, pool: &mut StylePool) -> StyleId {
+        if self.word_break_break_word {
+            self.box_style.overflow_wrap = OverflowWrap::Anywhere;
+        }
         self.pair_overflow_axes();
         let flex_or_grid_parent = matches!(
             self.parent_box.display,
@@ -509,7 +516,10 @@ fn copy_property(
         TextAlign => s.box_style.text_align = b.text_align,
         WhiteSpace => s.box_style.white_space = b.white_space,
         TextWrapStyle => s.box_style.text_wrap = b.text_wrap,
-        WordBreak => s.box_style.word_break = b.word_break,
+        WordBreak => {
+            s.box_style.word_break = b.word_break;
+            s.word_break_break_word = false;
+        }
         OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
         LineBreak => s.box_style.line_break = b.line_break,
         _ => copy_rare_or_paint(s, prop, r, p),
@@ -921,9 +931,10 @@ fn apply_one(
         }
         WordBreak => {
             if v.trim().eq_ignore_ascii_case("break-word") {
+                s.word_break_break_word = true;
                 s.box_style.word_break = crate::computed::WordBreak::Normal;
-                s.box_style.overflow_wrap = crate::computed::OverflowWrap::Anywhere;
             } else if let Some(x) = parse::parse_word_break(v) {
+                s.word_break_break_word = false;
                 s.box_style.word_break = x;
             }
         }
@@ -1030,13 +1041,16 @@ fn apply_rare_or_paint(
             }
         }
         ZIndex => {
-            if let Some(x) = parse::parse_z_index(v) {
-                s.rare.z_index = x;
+            if v.trim().eq_ignore_ascii_case("auto") {
+                s.rare.z_index = None;
+                s.rare_dirty = true;
+            } else if let Some(x) = parse::parse_integer(v, ctx, limits) {
+                s.rare.z_index = Some(x);
                 s.rare_dirty = true;
             }
         }
         Order => {
-            if let Ok(x) = v.trim().parse::<i32>() {
+            if let Some(x) = parse::parse_integer(v, ctx, limits) {
                 s.rare.order = x;
                 s.rare_dirty = true;
             }
@@ -1054,7 +1068,7 @@ fn apply_rare_or_paint(
             }
         }
         FlexGrow => {
-            if let Ok(x) = v.trim().parse::<f32>() {
+            if let Some(x) = parse::parse_number(v, ctx, limits) {
                 if x >= 0.0 && x.is_finite() {
                     s.rare.flex_grow = x;
                     s.rare_dirty = true;
@@ -1062,7 +1076,7 @@ fn apply_rare_or_paint(
             }
         }
         FlexShrink => {
-            if let Ok(x) = v.trim().parse::<f32>() {
+            if let Some(x) = parse::parse_number(v, ctx, limits) {
                 if x >= 0.0 && x.is_finite() {
                     s.rare.flex_shrink = x;
                     s.rare_dirty = true;
@@ -1227,7 +1241,7 @@ fn apply_paint(
             }
         }
         Opacity => {
-            if let Some(x) = parse_opacity(v) {
+            if let Some(x) = parse_opacity(v, ctx, limits) {
                 s.paint.opacity = x;
                 s.paint_dirty = true;
             }
@@ -1362,14 +1376,17 @@ fn apply_opt_color(slot: &mut Option<Rgba8>, dirty: &mut bool, v: &str, dark_mod
     }
 }
 
-fn parse_opacity(v: &str) -> Option<f32> {
+fn parse_opacity(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     let t = v.trim();
-    if let Some(pct) = t.strip_suffix('%') {
-        let n = pct.trim().parse::<f32>().ok()?;
-        return n.is_finite().then_some((n / 100.0).clamp(0.0, 1.0));
+    let (raw, scale) = match t.strip_suffix('%') {
+        Some(pct) => (pct.trim(), 0.01),
+        None => (t, 1.0),
+    };
+    let n = parse::parse_number(raw, ctx, limits)?;
+    if n.is_nan() {
+        return None;
     }
-    let n = t.parse::<f32>().ok()?;
-    n.is_finite().then_some(n.clamp(0.0, 1.0))
+    Some((n * scale).clamp(0.0, 1.0))
 }
 
 fn parse_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {

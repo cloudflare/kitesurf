@@ -135,6 +135,7 @@ svg:not(:root) { overflow: hidden; }
 rp { display: none; }
 ruby { display: ruby; }
 ruby > rt { display: ruby-text; font-size: 50%; }
+math { display: math; }
 "#;
 
 #[cfg(test)]

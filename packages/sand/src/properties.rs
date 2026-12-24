@@ -231,6 +231,10 @@ pub enum ShorthandId {
     BorderInlineStyle,
     BorderBlockColor,
     BorderInlineColor,
+    BorderBlockStart,
+    BorderBlockEnd,
+    BorderInlineStart,
+    BorderInlineEnd,
 }
 
 /// CSS-wide keywords accepted by every property.
@@ -310,6 +314,10 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("border-inline-style", ShorthandId::BorderInlineStyle),
     ("border-block-color", ShorthandId::BorderBlockColor),
     ("border-inline-color", ShorthandId::BorderInlineColor),
+    ("border-block-start", ShorthandId::BorderBlockStart),
+    ("border-block-end", ShorthandId::BorderBlockEnd),
+    ("border-inline-start", ShorthandId::BorderInlineStart),
+    ("border-inline-end", ShorthandId::BorderInlineEnd),
 ];
 
 /// Look up a longhand or custom property name.
@@ -319,6 +327,12 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
         return Some(Custom);
     }
     let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "word-wrap" => return Some(OverflowWrap),
+        "grid-column-gap" => return Some(ColumnGap),
+        "grid-row-gap" => return Some(RowGap),
+        _ => {}
+    }
     let idx = PROPERTY_TABLE
         .binary_search_by(|m| m.name.cmp(&lower))
         .ok()?;
@@ -385,5 +399,23 @@ mod tests {
         assert_eq!(parse_css_wide("10px"), None);
         assert_eq!(lookup_shorthand("GRID-GAP"), Some(ShorthandId::GridGap));
         assert_eq!(lookup_shorthand("margin-top"), None);
+    }
+
+    #[test]
+    fn legacy_aliases_and_logical_edge_shorthands() {
+        assert_eq!(lookup_property("word-wrap"), Some(OverflowWrap));
+        assert_eq!(lookup_property("WORD-WRAP"), Some(OverflowWrap));
+        assert_eq!(lookup_property("grid-column-gap"), Some(ColumnGap));
+        assert_eq!(lookup_property("grid-row-gap"), Some(RowGap));
+        assert_eq!(lookup_shorthand("grid-gap"), Some(ShorthandId::GridGap));
+        let edges = [
+            ("border-block-start", ShorthandId::BorderBlockStart),
+            ("border-block-end", ShorthandId::BorderBlockEnd),
+            ("border-inline-start", ShorthandId::BorderInlineStart),
+            ("border-inline-end", ShorthandId::BorderInlineEnd),
+        ];
+        for (name, id) in edges {
+            assert_eq!(lookup_shorthand(name), Some(id));
+        }
     }
 }

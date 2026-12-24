@@ -98,6 +98,24 @@ pub fn eval_calc(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<ResolvedLengthPct> {
+    into_resolved(eval_quantity(input, ctx, limits)?)
+}
+
+/// Evaluate a math expression to a finite number, accepting plain numeric input.
+pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f64> {
+    let trimmed = input.trim();
+    if let Ok(num) = trimmed.parse::<f64>() {
+        if num.is_finite() {
+            return Some(num);
+        }
+    }
+    match eval_quantity(trimmed, ctx, limits)? {
+        Quantity::Num(n) if n.is_finite() => Some(n),
+        _ => None,
+    }
+}
+
+fn eval_quantity(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
     let toks = lex(input.trim(), limits)?;
     let max_depth = (limits.max_nesting_depth as usize)
         .min(limits.max_calc_nodes)
@@ -113,7 +131,7 @@ pub fn eval_calc(
     };
     let value = parser.parse_bp(0, 0)?;
     (parser.pos == toks.len()).then_some(())?;
-    into_resolved(value)
+    Some(value)
 }
 
 fn parse_unit(unit: &str) -> Option<LengthUnit> {
@@ -739,5 +757,12 @@ mod tests {
         assert_eq!(eval_calc("calc-size(10px, size * 2)", &c, &l), px(20.0));
         assert_eq!(eval_calc("calc-size(fit-content, size)", &c, &l), px(0.0));
         assert_eq!(eval_calc("round(10px, 0px)", &c, &l), None);
+    }
+
+    #[test]
+    fn eval_number_calc_and_units() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert_eq!(eval_number("calc(2 + 23)", &c, &l), Some(25.0));
+        assert_eq!(eval_number("calc(10px + 2)", &c, &l), None);
     }
 }

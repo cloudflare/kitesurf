@@ -14,6 +14,7 @@ use crate::computed::{
     Visibility, WhiteSpaceMode, WordBreak, WritingMode,
 };
 use crate::limits::StyleLimits;
+use crate::values::calc::eval_number;
 use crate::values::{parse_color, parse_length_or_pct, ColorValue, EvalContext, ResolvedLengthPct};
 
 macro_rules! enum_parser {
@@ -27,7 +28,7 @@ macro_rules! enum_parser {
 }
 
 enum_parser!(
-    parse_display,
+    parse_display_keyword,
     DisplayMode,
     [
         None,
@@ -59,6 +60,30 @@ enum_parser!(
         RubyTextContainer,
     ]
 );
+pub(super) fn parse_display(v: &str) -> Option<DisplayMode> {
+    let lower = v.trim().to_ascii_lowercase();
+    let normalized = lower.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    let multi = match normalized.as_str() {
+        "math" | "inline math" | "inline flow-root" => Some(DisplayMode::InlineBlock),
+        "block math" | "block flow" => Some(DisplayMode::Block),
+        "inline flow" => Some(DisplayMode::Inline),
+        "block flow-root" => Some(DisplayMode::FlowRoot),
+        "block flex" | "-webkit-box" | "-webkit-flex" => Some(DisplayMode::Flex),
+        "inline flex" | "-webkit-inline-box" | "-webkit-inline-flex" => {
+            Some(DisplayMode::InlineFlex)
+        }
+        "block grid" => Some(DisplayMode::Grid),
+        "inline grid" => Some(DisplayMode::InlineGrid),
+        "block table" => Some(DisplayMode::Table),
+        "inline table" => Some(DisplayMode::InlineTable),
+        "list-item block" | "block list-item" => Some(DisplayMode::ListItem),
+        _ => None,
+    };
+    if multi.is_some() {
+        return multi;
+    }
+    parse_display_keyword(&normalized)
+}
 enum_parser!(
     parse_position,
     PositionKind,
@@ -356,6 +381,25 @@ pub(super) fn parse_px_non_neg(v: &str, ctx: &EvalContext, limits: &StyleLimits)
     }
 }
 
+pub(super) fn parse_number(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    let num = eval_number(v, ctx, limits)?;
+    let narrowed = num as f32;
+    narrowed.is_finite().then_some(narrowed)
+}
+
+pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<i32> {
+    let trimmed = v.trim();
+    if let Ok(value) = trimmed.parse::<i32>() {
+        return Some(value);
+    }
+    if !trimmed.contains('(') {
+        return None;
+    }
+    let num = eval_number(trimmed, ctx, limits)?;
+    let clamped = num.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+    Some(clamped as i32)
+}
+
 pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     let lower = v.trim().to_ascii_lowercase();
     let keyword = match lower.as_str() {
@@ -393,14 +437,6 @@ pub(super) fn parse_aspect_ratio(v: &str) -> Option<Option<f32>> {
         return None;
     }
     Some(Some(left / right))
-}
-
-pub(super) fn parse_z_index(v: &str) -> Option<Option<i32>> {
-    let lower = v.trim().to_ascii_lowercase();
-    if lower == "auto" {
-        return Some(None);
-    }
-    lower.parse::<i32>().ok().map(Some)
 }
 
 pub(super) fn parse_text_decoration_line(v: &str) -> Option<u8> {

@@ -113,6 +113,10 @@ longhands! {
     BorderInlineStyle "border-inline-style" => [BorderInlineStartStyle, BorderInlineEndStyle];
     BorderBlockColor "border-block-color" => [BorderBlockStartColor, BorderBlockEndColor];
     BorderInlineColor "border-inline-color" => [BorderInlineStartColor, BorderInlineEndColor];
+    BorderBlockStart "border-block-start" => [BorderBlockStartWidth, BorderBlockStartStyle, BorderBlockStartColor];
+    BorderBlockEnd "border-block-end" => [BorderBlockEndWidth, BorderBlockEndStyle, BorderBlockEndColor];
+    BorderInlineStart "border-inline-start" => [BorderInlineStartWidth, BorderInlineStartStyle, BorderInlineStartColor];
+    BorderInlineEnd "border-inline-end" => [BorderInlineEndWidth, BorderInlineEndStyle, BorderInlineEndColor];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -199,6 +203,38 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
         BorderInlineStyle => expand_place(tokens, BorderInlineStartStyle, BorderInlineEndStyle),
         BorderBlockColor => expand_place(tokens, BorderBlockStartColor, BorderBlockEndColor),
         BorderInlineColor => expand_place(tokens, BorderInlineStartColor, BorderInlineEndColor),
+        BorderBlockStart => expand_border_side(
+            tokens,
+            [
+                BorderBlockStartWidth,
+                BorderBlockStartStyle,
+                BorderBlockStartColor,
+            ],
+        ),
+        BorderBlockEnd => expand_border_side(
+            tokens,
+            [
+                BorderBlockEndWidth,
+                BorderBlockEndStyle,
+                BorderBlockEndColor,
+            ],
+        ),
+        BorderInlineStart => expand_border_side(
+            tokens,
+            [
+                BorderInlineStartWidth,
+                BorderInlineStartStyle,
+                BorderInlineStartColor,
+            ],
+        ),
+        BorderInlineEnd => expand_border_side(
+            tokens,
+            [
+                BorderInlineEndWidth,
+                BorderInlineEndStyle,
+                BorderInlineEndColor,
+            ],
+        ),
     }
 }
 
@@ -782,5 +818,31 @@ mod tests {
         );
         assert!(shorthand_longhands("margin-top").is_none());
         assert!(shorthand_longhands("bogus").is_none());
+        let grid_gap = shorthand_longhands("grid-gap");
+        assert_eq!(grid_gap, Some(("grid-gap", &[RowGap, ColumnGap][..])));
+    }
+
+    #[test]
+    fn logical_edge_shorthands() {
+        assert_eq!(
+            values(BorderInlineStart, "1px solid red"),
+            ["1px", "solid", "red"]
+        );
+        assert_eq!(
+            values(BorderInlineEnd, "2px dashed blue"),
+            ["2px", "dashed", "blue"]
+        );
+        let block_start = [
+            BorderBlockStartWidth,
+            BorderBlockStartStyle,
+            BorderBlockStartColor,
+        ];
+        assert_eq!(props(BorderBlockStart, "1px solid red"), block_start);
+        let block_end = [
+            BorderBlockEndWidth,
+            BorderBlockEndStyle,
+            BorderBlockEndColor,
+        ];
+        assert_eq!(props(BorderBlockEnd, "1px solid red"), block_end);
     }
 }
