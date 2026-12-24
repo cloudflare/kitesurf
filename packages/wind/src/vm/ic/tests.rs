@@ -252,16 +252,56 @@ fn ic_fast_writes_refresh_cells_pointer_when_record_write_moves_table() {
         ("setPic(picTrans, 88)", "String(picTrans.a)", "88"),
         ("setTrans(transObj, 99)", "String(transObj.b)", "99"),
     ] {
-        {
-            let heap = &mut engine.realm_mut().vm.heap;
-            heap.written = vec![crate::value::ObjectId::from_raw(1024).expect("id"); 32_768];
-            heap.reset_room_request();
-        }
-        let before_ptr = engine.realm().vm.heap.cells.as_ptr();
-        let misses_before = total(Event::WriteMiss);
-        run(&mut engine, call);
-        assert_eq!(total(Event::WriteMiss), misses_before, "{call}");
-        assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before_ptr, "{call}");
-        assert_eq!(run(&mut engine, read), expected, "{call}");
+        assert_stores_while_table_moves(&mut engine, call, read, expected);
+    }
+}
+
+/// Fills the list of written objects, so that the first write to an old one moves the table.
+/// The caller has turned forced moves on, and `call` has to stay on the fast path.
+#[cfg(not(feature = "gc_zeal"))]
+fn assert_stores_while_table_moves(engine: &mut Engine, call: &str, read: &str, expected: &str) {
+    let heap = &mut engine.realm_mut().vm.heap;
+    heap.written = vec![crate::value::ObjectId::from_raw(1024).expect("id"); 32_768];
+    heap.reset_room_request();
+    let before_ptr = heap.cells.as_ptr();
+    let misses_before = total(Event::WriteMiss);
+    run(engine, call);
+    assert_eq!(total(Event::WriteMiss), misses_before, "{call}");
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before_ptr, "{call}");
+    assert_eq!(run(engine, read), expected, "{call}");
+}
+
+/// The receivers are young, so storing in them is no news to the collector. Only the mark that
+/// the first addition below an old prototype leaves on it grows the list and moves the table.
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn ic_additions_refresh_cells_pointer_when_marking_a_prototype_moves_table() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        "function setMono(o, v) { o.b = v; } \
+         function setPic(o, v) { o.b = v; } \
+         var warm = { z: 1 }, first = { z: 2 }, second = { z: 3 }; \
+         for (let i = 0; i < 3; i++) { \
+             setMono(Object.create(warm), i); \
+             setPic(Object.create(warm), i); \
+             setPic({ c: 1 }, i); \
+         }",
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    run(
+        &mut engine,
+        "var mono = Object.create(first), pic = Object.create(second);",
+    );
+    crate::heap::room::set_force_move_cells(true);
+    let _guard = ForceMoveGuard;
+    for (call, read, expected) in [
+        ("setMono(mono, 42)", "String(mono.b)", "42"),
+        ("setPic(pic, 77)", "String(pic.b)", "77"),
+    ] {
+        assert_stores_while_table_moves(&mut engine, call, read, expected);
     }
 }
