@@ -567,11 +567,29 @@ fn prepare_direct_eval(
         declare_eval_functions(vm, host, &program)?;
     }
     let first = vm.chunks.mark();
-    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, None)?;
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
+    let (script, source) = if lazy {
+        let text: std::sync::Arc<str> = match source {
+            EvalSource::Shared(arc) => arc,
+            EvalSource::Owned(text) => std::sync::Arc::from(text),
+        };
+        let script = vm.lazy_store.add_script(std::sync::Arc::clone(&text));
+        (Some(script), EvalSource::Shared(text))
+    } else {
+        (None, source)
+    };
+    let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
     drop(program);
     if !decode_surrogates {
         match source {
-            EvalSource::Shared(arc) => vm.chunks.set_source_text(first, arc),
+            EvalSource::Shared(arc) => {
+                vm.chunks.set_source_text(first, arc);
+                let bytes = vm.chunks.page_bytes();
+                vm.heap.external.set_code_bytes(bytes);
+            }
             EvalSource::Owned(text) => vm.attach_source(first, text),
         }
     }
@@ -904,12 +922,38 @@ mod tests {
     }
 
     #[test]
-    fn large_direct_eval_stays_eager() {
+    fn large_direct_eval_defers_inner_functions_and_preserves_caller_bindings() {
         let pad = "/* pad */ ".repeat(600);
         let mut engine = lazy_engine();
-        let source = format!("var x = 5; eval('function inner() {{ {pad} return x }} inner()')");
-        assert_eq!(engine.eval_script(&source).expect("direct eval"), "5");
+        let source = format!(
+            "(() => {{                 let x = 5;                 const make = () => {{ let y = 7; return eval('function unused() {{ {pad} return x + y; }} function used() {{ {pad} return x + y; }} used'); }};                 return make()();             }})()"
+        );
+        assert_eq!(engine.eval_script(&source).expect("direct eval"), "12");
+        let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+        assert!(
+            created >= 2,
+            "expected deferred functions, created={created}"
+        );
+        assert!(
+            compiled < created,
+            "unused should stay deferred: compiled={compiled}, created={created}"
+        );
+    }
+
+    #[test]
+    fn small_direct_eval_stays_eager() {
+        let mut engine = lazy_engine();
+        assert_eq!(
+            engine
+                .eval_script("(() => { let x = 5; return eval('function inner() { return x; } inner()'); })()")
+                .expect("small direct eval"),
+            "5"
+        );
         let (created, _, _) = engine.realm().vm.lazy_run_stats();
-        assert_eq!(created, 0);
+        // Outer arrow + inner direct eval: only outer arrow is from script, direct eval source < MIN_LAZY_EVAL_SOURCE.
+        assert!(
+            created <= 1,
+            "small direct eval should stay eager, created={created}"
+        );
     }
 }

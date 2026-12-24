@@ -106,6 +106,8 @@ impl Session {
             let function = vm.register_native(atom, function);
             vm.declare_global(atom, function, true);
         }
+        // Match packages/core's lazy compilation threshold so loading benchmarks reflect production.
+        vm.enable_lazy_compilation(256);
         // Pages run with a finite budget, which adds work to every loop back edge. Without
         // one the benchmark would report a speed that no page gets.
         vm.reset_fuel(1 << 60);
