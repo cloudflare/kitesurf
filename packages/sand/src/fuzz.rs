@@ -4,6 +4,8 @@
 
 //! Cargo-fuzz entrypoints over the Sand CSS engine and their deterministic tests.
 
+use crate::cascade::apply::ResolveEnv;
+use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::{resolve_document, restyle_subtree, DocumentStyles};
 use crate::computed::{
     ComputedBox, CssomExtraId, CustomPropsId, FontFamilyId, PaintStyleId, RareLayoutId,
@@ -418,6 +420,97 @@ fn assert_styles_equal(dom: &TestDom, styles: &DocumentStyles, fresh: &DocumentS
     }
 }
 
+const STRUCTURED_RULES: [&str; 9] = [
+    ".card { --gap: 4px; --pad: var(--gap) var(--gap); --tog: ; --a: var(--b); --b: var(--a); padding: var(--pad); width: var(--a, 10px); }",
+    ".card { width: calc(50% - min(10px, max(2px, 1em)) + clamp(1px, 2vw, 3rem)); height: round(nearest, 10px, 4px); }",
+    ".card { transform: translateX(sin(45deg) * 10px) rotate(calc(1turn / 8)); color: color(display-p3 0.2 0.4 0.6 / 0.8); background: color-mix(in oklch, oklch(60% 0.2 40), white 30%); }",
+    ".card { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 0 3px red; text-shadow: 1px 1px 2px blue; }",
+    ".card { filter: blur(2px) brightness(1.1) drop-shadow(1px 1px 1px #000); clip-path: polygon(0 0, 100% 0, 50% 100%); }",
+    ".card { display: grid; grid-template-columns: repeat(auto-fill, minmax(10px, 1fr)) 20%; grid-template-areas: \"a b\" \"a b\"; grid-area: a; gap: 2px 4px; }",
+    ".card { display: flex; flex-flow: row wrap; place-items: center start; }",
+    ".card { & > .title { color: oklch(70% 0.1 200); } &:hover { opacity: 0.5; } }",
+    ".card::before { content: \"x\"; color: rgb(1 2 3 / 50%); } .card::after { content: \"y\"; inset: 0; } .btn:hover { background: hsl(120deg 50% 50%); }",
+];
+
+const STRUCTURED_WRAPPERS: [(&str, &str); 5] = [
+    ("@layer base {", "}"),
+    ("@scope (.card) to (.btn) {", "}"),
+    ("@media (min-width: 10px) {", "}"),
+    ("@supports (display: grid) {", "}"),
+    ("@container (min-width: 10px) {", "}"),
+];
+
+fn structured_dom() -> (TestDom, Vec<NodeId>) {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let card = dom.create_element("div");
+    dom.set_attr(card, "class", "card");
+    dom.append_child(root, card);
+    let mut elements = vec![card];
+    for (tag, class) in [("h1", "title"), ("button", "btn"), ("p", "item")] {
+        let node = dom.create_element(tag);
+        dom.set_attr(node, "class", class);
+        dom.append_child(card, node);
+        elements.push(node);
+    }
+    (dom, elements)
+}
+
+/// Runs one grammar-guided structured CSS scenario for a deterministic seed.
+pub fn structured_css_fuzz(seed: u64) {
+    let mut rng = Rng::new(seed);
+    let mut css = String::from(
+        "@property --accent { syntax: \"<color>\"; inherits: false; initial-value: red; }\n",
+    );
+    for _ in 0..2 + rng.below(4) {
+        let rule = STRUCTURED_RULES[rng.below(STRUCTURED_RULES.len())];
+        let mut open = String::new();
+        let mut close = String::new();
+        for _ in 0..rng.below(3) {
+            let (prefix, suffix) = STRUCTURED_WRAPPERS[rng.below(STRUCTURED_WRAPPERS.len())];
+            open.push_str(prefix);
+            open.push(' ');
+            close.insert_str(0, suffix);
+            close.push(' ');
+        }
+        css.push_str(&format!("{open}{rule} {close}\n"));
+    }
+    let sheet = parse_stylesheet(&css, &FUZZ_LIMITS);
+    assert!(
+        sheet.rules.len() <= FUZZ_LIMITS.max_tokens + 1,
+        "too many rules"
+    );
+    assert!(
+        sheet.decls.len() <= FUZZ_LIMITS.max_tokens + 1,
+        "too many decls"
+    );
+    let (mut dom, elements) = structured_dom();
+    let media = DefaultMediaEnv::default();
+    let fonts = DefaultFontMetrics;
+    let config = SandConfig {
+        limits: FUZZ_LIMITS,
+        ..SandConfig::default()
+    };
+    let index = build_rule_index(&config.ua_stylesheet, &[css.as_str()], &media, &FUZZ_LIMITS);
+    let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css.as_str()]);
+    let changed = elements[rng.below(elements.len())];
+    dom.set_attr(changed, "class", "card open");
+    let env = ResolveEnv {
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        dark_mode: false,
+        root_font_size: 16.0,
+        ch_ratio: 0.5,
+        ex_ratio: 0.5,
+        ic_ratio: 1.0,
+        cap_ratio: 0.7,
+    };
+    let count = styles.restyle_for_class_change(&dom, &index, changed, "open", env, &FUZZ_LIMITS);
+    assert!(count <= dom.node_count(), "restyle count out of bounds");
+    assert_eq!(styles.node_styles.len(), dom.node_count(), "style count");
+    assert!(styles.pseudo_styles.len() <= dom.node_count() * 8, "pseudo");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +570,13 @@ mod tests {
         }
         for data in &cases {
             run_all(data);
+        }
+    }
+
+    #[test]
+    fn structured_css_fuzz_covers_thousand_seeds() {
+        for seed in 1..=1000u64 {
+            structured_css_fuzz(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         }
     }
 

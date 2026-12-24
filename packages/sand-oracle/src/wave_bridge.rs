@@ -1,0 +1,327 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use sand::cascade::DocumentStyles;
+use sand::computed as sc;
+use sand::computed::{
+    BlendMode as SBlend, LengthPct as SLen, LengthPctAuto as SAuto, Visibility as SVis,
+};
+use wave_dom::Document;
+use wave_layout::geometry::{Direction, WritingMode};
+use wave_layout::style_extract as ws;
+use wave_layout::style_extract::{
+    BoxStyle, FontFamilyEntry, LengthPct as WLen, LengthPctAuto as WAuto, RareBoxStyle,
+    FLAG_COLUMN_GAP_NORMAL, FLAG_FONT_KERNING, FLAG_FONT_LIGATURES, FLAG_HAS_INLINE_EDGES,
+    FLAG_HAS_MIX_BLEND_MODE, FLAG_ROW_GAP_NORMAL, FLAG_VISIBILITY_HIDDEN,
+};
+
+macro_rules! map_enum {
+    ($fn_name:ident, $from:ty => $to:ty { $($variant:ident),* $(,)? }) => {
+        fn $fn_name(value: $from) -> $to {
+            match value {
+                $(<$from>::$variant => <$to>::$variant,)*
+            }
+        }
+    };
+}
+
+map_enum!(map_display, sc::DisplayMode => ws::DisplayMode { None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer });
+map_enum!(map_position, sc::PositionKind => ws::PositionKind { Static, Relative, Absolute, Fixed, Sticky });
+map_enum!(map_float, sc::FloatSide => ws::FloatSide { None, Left, Right });
+map_enum!(map_clear, sc::ClearSide => ws::ClearSide { None, Left, Right, Both });
+map_enum!(map_box_sizing, sc::BoxSizing => ws::BoxSizing { ContentBox, BorderBox });
+map_enum!(map_writing_mode, sc::WritingMode => WritingMode { HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr });
+map_enum!(map_text_orientation, sc::TextOrientation => ws::TextOrientation { Mixed, Upright, Sideways });
+map_enum!(map_direction, sc::Direction => Direction { Ltr, Rtl });
+map_enum!(map_overflow, sc::OverflowMode => ws::OverflowMode { Visible, Hidden, Clip, Scroll, Auto });
+map_enum!(map_text_align, sc::TextAlign => ws::TextAlign { Start, End, Left, Right, Center, Justify });
+map_enum!(map_text_wrap, sc::TextWrapStyle => ws::TextWrapStyle { Auto, Balance, Pretty });
+map_enum!(map_flex_direction, sc::FlexDirection => ws::FlexDirection { Row, RowReverse, Column, ColumnReverse });
+map_enum!(map_flex_wrap, sc::FlexWrap => ws::FlexWrap { NoWrap, Wrap, WrapReverse });
+map_enum!(map_align, sc::AlignValue => ws::AlignValue { Auto, Normal, Stretch, Start, End, FlexStart, FlexEnd, SelfStart, SelfEnd, Left, Right, Center, Baseline, LastBaseline, SpaceBetween, SpaceAround, SpaceEvenly });
+map_enum!(map_table_layout, sc::TableLayoutMode => ws::TableLayoutMode { Auto, Fixed });
+map_enum!(map_border_collapse, sc::BorderCollapse => ws::BorderCollapse { Separate, Collapse });
+map_enum!(map_caption_side, sc::CaptionSide => ws::CaptionSide { Top, Bottom });
+map_enum!(map_list_style_type, sc::ListStyleType => ws::ListStyleType { None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek, Armenian, Georgian, DisclosureOpen, DisclosureClosed, Other });
+map_enum!(map_line_break, sc::LineBreakMode => ws::LineBreakStrictnessMode { Auto, Loose, Normal, Strict, Anywhere });
+map_enum!(map_overflow_wrap, sc::OverflowWrap => ws::OverflowWrap { Normal, BreakWord, Anywhere });
+
+fn map_word_break_wrap(b: &sc::ComputedBox) -> (ws::WordBreak, ws::OverflowWrap) {
+    let word_break = match b.word_break {
+        sc::WordBreak::BreakAll => ws::WordBreak::BreakAll,
+        sc::WordBreak::KeepAll => ws::WordBreak::KeepAll,
+        _ => ws::WordBreak::Normal,
+    };
+    if b.word_break == sc::WordBreak::BreakWord {
+        return (ws::WordBreak::Normal, ws::OverflowWrap::Anywhere);
+    }
+    (word_break, map_overflow_wrap(b.overflow_wrap))
+}
+
+fn map_lp(value: SLen) -> WLen {
+    match value {
+        SLen::Px(px) => WLen::Px(px),
+        SLen::Pct(pct) => WLen::Percent(pct / 100.0),
+        SLen::Calc { px, pct } => WLen::Calc {
+            px,
+            pct: pct / 100.0,
+        },
+    }
+}
+
+fn map_lpa(value: SAuto) -> WAuto {
+    match value {
+        SAuto::Auto => WAuto::Auto,
+        SAuto::Px(px) => WAuto::Px(px),
+        SAuto::Pct(pct) => WAuto::Percent(pct / 100.0),
+        SAuto::Calc { px, pct } => WAuto::Calc {
+            px,
+            pct: pct / 100.0,
+        },
+        SAuto::MinContent => WAuto::MinContent,
+        SAuto::MaxContent => WAuto::MaxContent,
+        SAuto::FitContent => WAuto::FitContent,
+    }
+}
+
+// wave-layout keeps these three enums private, so read each variant from a cached
+// Stylo extraction instead of naming the types here.
+const VARIANT_HTML: &str = r#"<!doctype html><html><head><style>div:nth-child(1){white-space:normal;font-style:normal;font-family:serif}div:nth-child(2){white-space:nowrap;font-style:italic;font-family:sans-serif}div:nth-child(3){white-space:pre;font-style:oblique;font-family:monospace}div:nth-child(4){white-space:pre-wrap;font-style:normal;font-family:cursive}div:nth-child(5){white-space:pre-line;font-style:italic;font-family:fantasy}div:nth-child(6){white-space:break-spaces;font-style:oblique;font-family:system-ui}</style></head><body><div></div><div></div><div></div><div></div><div></div><div></div></body></html>"#;
+
+thread_local! {
+    static VARIANTS: RefCell<Option<[BoxStyle; 6]>> = const { RefCell::new(None) };
+}
+
+fn build_variants() -> [BoxStyle; 6] {
+    let mut doc = Document::from_html(VARIANT_HTML);
+    doc.resolve_styles();
+    let styles: Vec<BoxStyle> = doc
+        .iter_nodes()
+        .filter_map(|(node, _)| {
+            let el = doc.element(node)?;
+            let name: &str = &el.local_name;
+            if !el.ns.is_html() || name != "div" {
+                return None;
+            }
+            doc.primary_styles(node)
+                .map(|cv| ws::extract_box_style(&cv))
+        })
+        .collect();
+    std::array::from_fn(|i| styles.get(i).map_or_else(BoxStyle::default, Clone::clone))
+}
+
+fn with_variants<R>(fill: impl FnOnce(&[BoxStyle; 6]) -> R) -> R {
+    VARIANTS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        fill(slot.get_or_insert_with(build_variants))
+    })
+}
+
+fn map_flags(b: &sc::ComputedBox, rare: &sc::RareLayout, paint: &sc::PaintStyle) -> u32 {
+    let mut flags = b.flags & (FLAG_FONT_KERNING | FLAG_FONT_LIGATURES);
+    let has_edges = b.border_width.iter().any(|w| *w != 0.0)
+        || paint.opacity < 1.0
+        || b.margin
+            .iter()
+            .any(|v| map_lpa(*v).resolve(Some(1.0)).is_some_and(|x| x != 0.0))
+        || rare.padding.iter().any(|v| map_lp(*v).resolve(1.0) != 0.0);
+    let hidden = paint.visibility != SVis::Visible;
+    let blend = paint.mix_blend_mode != SBlend::Normal;
+    let row_normal = rare.row_gap == SLen::Px(0.0);
+    let col_normal = rare.column_gap == SLen::Px(0.0);
+    flags |= if has_edges { FLAG_HAS_INLINE_EDGES } else { 0 };
+    flags |= if hidden { FLAG_VISIBILITY_HIDDEN } else { 0 };
+    flags |= if blend { FLAG_HAS_MIX_BLEND_MODE } else { 0 };
+    flags |= if row_normal { FLAG_ROW_GAP_NORMAL } else { 0 };
+    flags |= if col_normal {
+        FLAG_COLUMN_GAP_NORMAL
+    } else {
+        0
+    };
+    flags
+}
+
+fn map_rare(rare: &sc::RareLayout) -> RareBoxStyle {
+    let mut out = RareBoxStyle::default();
+    out.padding = rare.padding.map(map_lp);
+    out.inset = rare.inset.map(map_lpa);
+    out.min_width = map_lpa(rare.min_width);
+    out.min_height = map_lpa(rare.min_height);
+    out.max_width = map_lpa(rare.max_width);
+    out.max_height = map_lpa(rare.max_height);
+    out.aspect_ratio = rare.aspect_ratio;
+    out.z_index = rare.z_index;
+    out.order = rare.order;
+    out.flex_direction = map_flex_direction(rare.flex_direction);
+    out.flex_wrap = map_flex_wrap(rare.flex_wrap);
+    out.flex_grow = rare.flex_grow;
+    out.flex_shrink = rare.flex_shrink;
+    out.flex_basis = map_lpa(rare.flex_basis);
+    out.align_items = map_align(rare.align_items);
+    out.align_self = map_align(rare.align_self);
+    out.align_content = map_align(rare.align_content);
+    out.justify_content = map_align(rare.justify_content);
+    out.justify_items = map_align(rare.justify_items);
+    out.justify_self = map_align(rare.justify_self);
+    out.row_gap = map_lp(rare.row_gap);
+    out.column_gap = map_lp(rare.column_gap);
+    out.table_layout = map_table_layout(rare.table_layout);
+    out.border_collapse = map_border_collapse(rare.border_collapse);
+    out.border_spacing = rare.border_spacing;
+    out.caption_side = map_caption_side(rare.caption_side);
+    out.letter_spacing = rare.letter_spacing;
+    out.word_spacing = rare.word_spacing;
+    out.text_indent = map_lp(rare.text_indent);
+    out.tab_size = rare.tab_size;
+    out.list_style_type = map_list_style_type(rare.list_style_type);
+    out.column_count = rare.column_count;
+    out.column_width = rare.column_width;
+    out.orphans = rare.orphans;
+    out.widows = rare.widows;
+    out
+}
+
+pub fn to_wave_box_style(styles: &DocumentStyles, node_idx: usize) -> ws::BoxStyle {
+    let b = styles.pool.get(styles.style_for(node_idx));
+    let rare_layout = styles.pool.rare_layout(b.rare_layout);
+    let paint = styles.pool.paint(b.paint);
+    let margin = b.margin.map(map_lpa);
+    let flags = map_flags(b, rare_layout, paint);
+    let rare = if b.rare_layout == sc::RareLayoutId(0) {
+        None
+    } else {
+        Some(Arc::new(map_rare(rare_layout)))
+    };
+    let (word_break, overflow_wrap) = map_word_break_wrap(b);
+    with_variants(|variants| {
+        let generic_family = variants[b.generic_family as usize].generic_family;
+        let mut families: Vec<FontFamilyEntry> = styles
+            .pool
+            .font_families(b.font_family)
+            .iter()
+            .map(|name| FontFamilyEntry::Named(name.as_str().into()))
+            .collect();
+        if b.generic_family != sc::GenericFamily::Serif {
+            families.push(FontFamilyEntry::Generic(generic_family));
+        }
+        ws::BoxStyle {
+            display: map_display(b.display),
+            position: map_position(b.position),
+            float: map_float(b.float),
+            clear: map_clear(b.clear),
+            box_sizing: map_box_sizing(b.box_sizing),
+            writing_mode: map_writing_mode(b.writing_mode),
+            text_orientation: map_text_orientation(b.text_orientation),
+            direction: map_direction(b.direction),
+            width: map_lpa(b.width),
+            height: map_lpa(b.height),
+            margin,
+            border: b.border_width,
+            overflow_x: map_overflow(b.overflow_x),
+            overflow_y: map_overflow(b.overflow_y),
+            flags,
+            font_size: b.font_size,
+            line_height: b.line_height_px(),
+            font_families: families.into(),
+            generic_family,
+            font_weight: b.font_weight,
+            font_style: variants[b.font_style as usize].font_style,
+            text_align: map_text_align(b.text_align),
+            white_space: variants[b.white_space as usize].white_space,
+            text_wrap: map_text_wrap(b.text_wrap),
+            word_break,
+            overflow_wrap,
+            line_break: map_line_break(b.line_break),
+            rare,
+            ..ws::BoxStyle::default()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom_adapter::{WaveDomAdapter, WaveMediaEnv};
+    use crate::OracleFontMetrics;
+    use sand::cascade::resolve_document;
+    use sand::limits::SandConfig;
+    use wave_dom::ua_css::HTML_UA_CSS;
+    use wave_layout::style_extract::extract_box_style;
+
+    macro_rules! assert_fields {
+        ($a:expr; $b:expr; $($field:ident);* $(;)?) => {
+            $( assert_eq!($a.$field, $b.$field, stringify!($field)); )*
+        };
+    }
+
+    const HTML: &str = r#"<!doctype html><html><head><style>
+.probe { width: 120px; height: 50%; margin: 4px 6px; border: 2px solid; font-size: 20px; line-height: 1.5; font-weight: 700; font-style: italic; font-family: monospace; text-align: center; white-space: pre-wrap; text-wrap: balance; word-break: break-all; overflow-wrap: anywhere; line-break: strict; }
+.rare { display: flex; padding: 4px 8px; top: 5px; min-width: 10px; max-height: 50%; aspect-ratio: 2; z-index: 3; order: 2; flex-direction: column; flex-wrap: wrap; flex-grow: 2; flex-shrink: 0.5; flex-basis: 25%; align-items: center; align-self: flex-end; align-content: space-between; justify-content: space-around; justify-items: center; justify-self: stretch; row-gap: 6px; column-gap: 12px; table-layout: fixed; border-collapse: collapse; border-spacing: 2px 4px; caption-side: bottom; letter-spacing: 1px; word-spacing: 2px; text-indent: 10px; tab-size: 4; list-style-type: square; column-count: 2; column-width: 100px; orphans: 3; widows: 4; }
+</style></head><body><div class="probe"></div><div class="probe rare"></div></body></html>"#;
+
+    fn is_probe(doc: &Document, node: wave_dom::NodeId) -> bool {
+        let Some(el) = doc.element(node) else {
+            return false;
+        };
+        let name: &str = &el.local_name;
+        name == "div" && el.classes(doc.attr_pool()).iter().any(|c| &*c.0 == "probe")
+    }
+
+    #[test]
+    fn sand_box_style_matches_stylo() {
+        let mut doc = Document::from_html(HTML);
+        doc.resolve_styles();
+        let adapter = WaveDomAdapter::new(&doc);
+        let media = WaveMediaEnv::from_viewport(doc.viewport());
+        let config = SandConfig {
+            ua_stylesheet: HTML_UA_CSS.to_owned(),
+            quirks_mode: doc.is_quirks_mode(),
+            ..SandConfig::default()
+        };
+        let sheets = adapter.author_stylesheets();
+        let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
+        let styles = resolve_document(&adapter, &media, &OracleFontMetrics, &config, &author_refs);
+        let mut compared = 0usize;
+        for &node in adapter.nodes() {
+            if !is_probe(&doc, node) {
+                continue;
+            }
+            let Some(cv) = doc.primary_styles(node) else {
+                continue;
+            };
+            let Some(id) = adapter.sand_id(node) else {
+                continue;
+            };
+            let wave = extract_box_style(&cv);
+            let sand = to_wave_box_style(&styles, id.as_usize());
+            compared += 1;
+            assert_fields! { sand; wave;
+                display; position; float; clear; box_sizing; writing_mode; text_orientation;
+                direction; width; height; margin; border; overflow_x; overflow_y; flags;
+                font_size; line_height; font_families; generic_family; font_weight; font_style;
+                text_align; white_space; text_wrap; word_break; overflow_wrap; line_break;
+                vertical_align;
+            }
+            match (&sand.rare, &wave.rare) {
+                (None, None) => {}
+                (Some(sr), Some(wr)) => {
+                    assert_fields! { sr; wr;
+                        padding; inset; min_width; min_height; max_width; max_height;
+                        aspect_ratio; z_index; order; flex_direction; flex_wrap; flex_grow;
+                        flex_shrink; flex_basis; align_items; align_self; align_content;
+                        justify_content; justify_items; justify_self; row_gap; column_gap;
+                        table_layout; border_collapse; border_spacing; caption_side;
+                        letter_spacing; word_spacing; text_indent; tab_size; list_style_type;
+                        column_count; column_width; orphans; widows;
+                    }
+                }
+                (s, w) => panic!("rare presence mismatch: {s:?} vs {w:?}"),
+            }
+        }
+        assert_eq!(compared, 2);
+    }
+}

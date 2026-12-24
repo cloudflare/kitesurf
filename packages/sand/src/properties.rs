@@ -348,6 +348,7 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "word-wrap" => return Some(OverflowWrap),
+        "text-wrap" => return Some(TextWrapStyle),
         "grid-column-gap" => return Some(ColumnGap),
         "grid-row-gap" => return Some(RowGap),
         _ => {}

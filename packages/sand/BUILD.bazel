@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
 load("//bazel:executors.bzl", "RUST")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
@@ -44,4 +44,26 @@ rust_comments_test(
 
 rust_lint_tests(
     targets = ["sand", "sand_test"],
+)
+
+rust_shared_library(
+    name = "sand_wasm",
+    srcs = ["examples/sand_wasm.rs"],
+    crate_name = "sand_wasm",
+    edition = "2021",
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = ["-Copt-level=2"],
+    tags = ["manual"],
+    deps = [":sand"],
+)
+
+rust_shared_library(
+    name = "sand_wasm_oz",
+    srcs = ["examples/sand_wasm.rs"],
+    crate_name = "sand_wasm_oz",
+    edition = "2021",
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = ["-Copt-level=z"],
+    tags = ["manual"],
+    deps = [":sand"],
 )

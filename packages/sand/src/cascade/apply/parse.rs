@@ -108,11 +108,31 @@ enum_parser!(
     OverflowMode,
     [Visible, Hidden, Clip, Scroll, Auto]
 );
-enum_parser!(
-    parse_text_align,
-    TextAlign,
-    [Start, End, Left, Right, Center, Justify]
-);
+pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
+    let lower = v.trim().to_ascii_lowercase();
+    let alias = match lower.as_str() {
+        "-webkit-center" | "-moz-center" => Some(TextAlign::Center),
+        "-webkit-left" | "-moz-left" => Some(TextAlign::Left),
+        "-webkit-right" | "-moz-right" => Some(TextAlign::Right),
+        "-webkit-auto" | "-webkit-match-parent" | "match-parent" => Some(TextAlign::Start),
+        _ => None,
+    };
+    if alias.is_some() {
+        return alias;
+    }
+    let table: &[TextAlign] = &[
+        TextAlign::Start,
+        TextAlign::End,
+        TextAlign::Left,
+        TextAlign::Right,
+        TextAlign::Center,
+        TextAlign::Justify,
+    ];
+    table
+        .iter()
+        .copied()
+        .find(|value| value.as_str() == lower.as_str())
+}
 enum_parser!(
     parse_white_space,
     WhiteSpaceMode,

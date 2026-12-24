@@ -10,6 +10,7 @@ mod corpus_tests;
 mod style_regression_tests;
 pub mod diff;
 pub mod dom_adapter;
+pub mod wave_bridge;
 
 use std::io::Read;
 use std::path::Path;
