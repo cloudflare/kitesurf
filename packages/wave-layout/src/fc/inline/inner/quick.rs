@@ -774,10 +774,16 @@ fn count_bytes(doc: &Document, nodes: &[NodeId]) -> u64 {
         if let Some(text) = doc.text(node) {
             total += text.len() as u64;
         } else if doc.element(node).is_some() {
-            for_each_flat_child(doc, node, |child| stack.push(child));
+            push_flat_children(doc, node, &mut stack);
         }
     }
     total
+}
+
+/// Push the flat-tree children of `node` into `out`, keeping the shadow walk out of callers.
+#[inline(never)]
+fn push_flat_children(doc: &Document, node: NodeId, out: &mut Vec<NodeId>) {
+    for_each_flat_child(doc, node, |child| out.push(child));
 }
 
 /// Whether the inline edges of a style resolve to the same width at every paragraph width.
@@ -2372,7 +2378,7 @@ pub(super) fn collect_events(
                             stack.push(Frame::Piece(index, child_base, qs_index));
                         }
                         quick.children.clear();
-                        for_each_flat_child(doc, node, |child| quick.children.push(child));
+                        push_flat_children(doc, node, &mut quick.children);
                         for &child in quick.children.iter().rev() {
                             stack.push(Frame::Enter(child, style_id, qs_index, child_base));
                         }
@@ -2528,11 +2534,18 @@ pub(super) fn segment_events(
     quick.scratch = scratch;
     quick.bidi = bidi;
     if result.is_ok() {
-        quick
-            .table
-            .para_put(key, &quick.items, &quick.rare, &quick.atomics);
+        store_para_items(quick, key);
     }
     result
+}
+
+/// Keep the segmented items of a paragraph in the table, out of the lookup path.
+#[cold]
+#[inline(never)]
+fn store_para_items(quick: &mut Quick, key: u64) {
+    quick
+        .table
+        .para_put(key, &quick.items, &quick.rare, &quick.atomics);
 }
 
 fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> usize {
@@ -2581,6 +2594,161 @@ fn cjk_text_event(
     Ok((font, weight))
 }
 
+/// One text event, shared by the breaker fallback.
+#[derive(Clone, Copy)]
+struct TextEvent<'a, 'b> {
+    flow: &'a str,
+    events: &'a [Event],
+    index: usize,
+    source: &'a str,
+    style: &'b BoxStyle,
+    style_id: StyleId,
+    qs: u32,
+    base: BaselineShift,
+    before: Option<&'a str>,
+    start: usize,
+    cfg: LineBreakConfig,
+    boundary: bool,
+}
+
+/// Segment a text event by the breaker's break opportunities.
+#[inline(never)]
+fn segment_text_breaker<const RARE: bool>(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    event: &TextEvent<'_, '_>,
+    breaks: &mut Vec<BreakOpportunity>,
+    scratch: &mut String,
+    runs: &[BidiRun],
+) -> Result<char, u8> {
+    let TextEvent {
+        flow,
+        events,
+        index,
+        source,
+        style,
+        style_id,
+        qs,
+        base,
+        before,
+        start,
+        cfg,
+        boundary,
+    } = *event;
+    let transform = quick.style_list[qs as usize].transform;
+    let keep = !style.white_space.collapses_spaces();
+    let wrap = style.white_space.allows_wrap();
+    let prewrap = style.white_space == WhiteSpaceMode::PreWrap;
+    let break_spaces = style.white_space == WhiteSpaceMode::BreakSpaces;
+    breaks.clear();
+    line_break_opportunities_configured(source, source.is_ascii(), cfg, breaks);
+    breaks.push(BreakOpportunity::new(
+        u32::try_from(source.len()).unwrap_or(u32::MAX),
+        keep && source.ends_with('\n'),
+    ));
+    let last_break = breaks.len() - 1;
+    let mut segment_start = 0usize;
+    let mut last_char = source.chars().next().unwrap_or(' ');
+    let mut first_segment = true;
+    for (br_index, br) in breaks.iter().copied().enumerate() {
+        let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
+        if end < segment_start || end > source.len() {
+            continue;
+        }
+        let visible_end = if br.mandatory {
+            source[..end]
+                .char_indices()
+                .next_back()
+                .map_or(end, |(offset, _)| offset)
+        } else {
+            end
+        };
+        if visible_end > segment_start {
+            let segment = &source[segment_start..visible_end];
+            let shaped = if transform {
+                transform_segment(
+                    style,
+                    true,
+                    segment,
+                    word_start_before(source, segment_start),
+                    scratch,
+                )?
+            } else {
+                segment
+            };
+            let break_after = if br.mandatory {
+                false
+            } else if br_index == last_break {
+                boundary
+            } else {
+                wrap && !br.soft_hyphen
+            };
+            let after = if visible_end == source.len()
+                && source.chars().next_back().is_some_and(joins_across)
+            {
+                let first = segment.chars().next().unwrap_or(' ');
+                let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, first);
+                join_after(quick, text, boxes, flow, events, index, (font, weight))
+            } else {
+                None
+            };
+            if !runs.is_empty() && after.is_some() {
+                return Err(R_WORD_NONASCII);
+            }
+            let context = ShapeContext {
+                before: if first_segment {
+                    before.unwrap_or("")
+                } else {
+                    ""
+                },
+                after: after.unwrap_or(""),
+            };
+            let trim = trim_segment(segment, keep, wrap, break_spaces);
+            let measured = if runs.is_empty() {
+                measure_segment::<RARE>(quick, text, boxes, (style_id, qs), shaped, trim, context)
+            } else {
+                quick_rtl::measure(
+                    quick,
+                    text,
+                    boxes,
+                    style_id,
+                    qs,
+                    &quick_rtl::Bidi {
+                        text: shaped,
+                        trim,
+                        context,
+                        base: start as u32 + segment_start as u32,
+                        runs,
+                    },
+                )
+            }
+            .ok_or(R_WORD_NONASCII)?;
+            let trailing = measured.1;
+            push_text_item::<RARE>(
+                quick,
+                measured,
+                TextItem {
+                    trailing: if br.mandatory { 0.0 } else { trailing },
+                    kept_space: if prewrap { trailing } else { 0.0 },
+                    visible: content(segment, style.white_space),
+                    break_after,
+                    base,
+                },
+            );
+            last_char = segment.chars().next().unwrap_or(' ');
+            first_segment = false;
+        }
+        if br.mandatory {
+            quick.items.push(newline_item());
+            first_segment = false;
+        }
+        segment_start = end;
+    }
+    Ok(last_char)
+}
+
+#[inline(never)]
 fn segment_events_inner<const RARE: bool>(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -2974,119 +3142,23 @@ fn segment_events_inner<const RARE: bool>(
                     }
                 } else {
                     quick.items.truncate(items_start);
-                    breaks.clear();
-                    line_break_opportunities_configured(source, source.is_ascii(), cfg, breaks);
-                    breaks.push(BreakOpportunity::new(
-                        u32::try_from(source.len()).unwrap_or(u32::MAX),
-                        keep && source.ends_with('\n'),
-                    ));
-                    let last_break = breaks.len() - 1;
-                    let mut segment_start = 0usize;
-                    last_char = source.chars().next().unwrap_or(' ');
-                    first_segment = true;
-                    for (br_index, br) in breaks.iter().copied().enumerate() {
-                        let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
-                        if end < segment_start || end > source.len() {
-                            continue;
-                        }
-                        let visible_end = if br.mandatory {
-                            source[..end]
-                                .char_indices()
-                                .next_back()
-                                .map_or(end, |(offset, _)| offset)
-                        } else {
-                            end
-                        };
-                        if visible_end > segment_start {
-                            let segment = &source[segment_start..visible_end];
-                            let shaped = if transform {
-                                transform_segment(
-                                    style,
-                                    true,
-                                    segment,
-                                    word_start_before(source, segment_start),
-                                    scratch,
-                                )?
-                            } else {
-                                segment
-                            };
-                            let break_after = if br.mandatory {
-                                false
-                            } else if br_index == last_break {
-                                boundary
-                            } else {
-                                wrap && !br.soft_hyphen
-                            };
-                            let after = if visible_end == source.len()
-                                && source.chars().next_back().is_some_and(joins_across)
-                            {
-                                let first = segment.chars().next().unwrap_or(' ');
-                                let (font, weight) =
-                                    resolve_pick(quick, text, boxes, style_id, qs, first);
-                                join_after(quick, text, boxes, flow, events, index, (font, weight))
-                            } else {
-                                None
-                            };
-                            if !runs.is_empty() && after.is_some() {
-                                return Err(R_WORD_NONASCII);
-                            }
-                            let context = ShapeContext {
-                                before: if first_segment {
-                                    before.unwrap_or("")
-                                } else {
-                                    ""
-                                },
-                                after: after.unwrap_or(""),
-                            };
-                            let trim = trim_segment(segment, keep, wrap, break_spaces);
-                            let measured = if runs.is_empty() {
-                                measure_segment::<RARE>(
-                                    quick,
-                                    text,
-                                    boxes,
-                                    (style_id, qs),
-                                    shaped,
-                                    trim,
-                                    context,
-                                )
-                            } else {
-                                quick_rtl::measure(
-                                    quick,
-                                    text,
-                                    boxes,
-                                    style_id,
-                                    qs,
-                                    &quick_rtl::Bidi {
-                                        text: shaped,
-                                        trim,
-                                        context,
-                                        base: start as u32 + segment_start as u32,
-                                        runs,
-                                    },
-                                )
-                            }
-                            .ok_or(R_WORD_NONASCII)?;
-                            let trailing = measured.1;
-                            push_text_item::<RARE>(
-                                quick,
-                                measured,
-                                TextItem {
-                                    trailing: if br.mandatory { 0.0 } else { trailing },
-                                    kept_space: if prewrap { trailing } else { 0.0 },
-                                    visible: content(segment, style.white_space),
-                                    break_after,
-                                    base,
-                                },
-                            );
-                            last_char = segment.chars().next().unwrap_or(' ');
-                            first_segment = false;
-                        }
-                        if br.mandatory {
-                            quick.items.push(newline_item());
-                            first_segment = false;
-                        }
-                        segment_start = end;
-                    }
+                    let event = TextEvent {
+                        flow,
+                        events,
+                        index,
+                        source,
+                        style,
+                        style_id,
+                        qs,
+                        base,
+                        before,
+                        start,
+                        cfg,
+                        boundary,
+                    };
+                    last_char = segment_text_breaker::<RARE>(
+                        quick, text, boxes, &event, breaks, scratch, runs,
+                    )?;
                 }
                 let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, last_char);
                 prev_text = Some(PrevText {
@@ -3107,32 +3179,48 @@ fn segment_events_inner<const RARE: bool>(
     Ok(())
 }
 
-/// The item behind the last end edge, the width of the edges before it, and where the gap ends.
-fn edge_gap(items: &[QItem], from: usize) -> (usize, f32, usize) {
-    let (mut last, mut width, mut opened, mut has_opened) = (from, 0.0f32, 0.0f32, false);
+/// The item behind the last end edge and where the edge gap ends.
+fn edge_gap(items: &[QItem], from: usize) -> (usize, usize) {
+    let mut last = from;
     for (at, item) in items.iter().enumerate().skip(from) {
         match item.kind {
-            Kind::EdgeStart => {
-                opened += item.width;
-                has_opened = true;
-            }
-            Kind::EdgeEnd => {
-                width += opened + item.width;
-                (last, opened, has_opened) = (at + 1, 0.0, false);
-            }
-            _ => return (last, width, at),
+            Kind::EdgeStart => {}
+            Kind::EdgeEnd => last = at + 1,
+            _ => return (last, at),
         }
     }
-    (last, width, items.len())
+    (last, items.len())
 }
 
 fn wrap_at_previous_break(
-    last_break: Option<(usize, f32, f32, f32, bool)>,
+    last_break: Option<(usize, f32, bool)>,
     start: usize,
     index: usize,
-) -> Option<(usize, f32, f32, f32, bool)> {
-    let (brk_index, used, tail, height, shown) = last_break?;
-    (brk_index > start && brk_index <= index).then_some((brk_index, used, tail, height, shown))
+) -> Option<(usize, f32, bool)> {
+    let (brk_index, height, shown) = last_break?;
+    (brk_index > start && brk_index <= index).then_some((brk_index, height, shown))
+}
+
+/// Where the next line starts when an item overflows the band, and its height and shown state.
+#[cold]
+#[inline(never)]
+fn wrap_at_overflow(
+    items: &[QItem],
+    breaks_at_prev: bool,
+    prev_at: usize,
+    prev_height: f32,
+    prev_shown: bool,
+    open_at: usize,
+    open_height: f32,
+    shown: bool,
+) -> Option<(usize, f32, bool)> {
+    if breaks_at_prev {
+        return Some((edge_gap(items, open_at).0, open_height, shown));
+    }
+    if prev_at == 0 {
+        return None;
+    }
+    Some((edge_gap(items, prev_at).0, prev_height, prev_shown))
 }
 
 #[inline(never)]
@@ -3342,10 +3430,10 @@ fn break_lines(
         let (mut used, mut tail) = (0.0f32, 0.0f32);
         let mut shown = false;
         let mut prev_break_after = false;
-        let mut last_break: Option<(usize, f32, f32, f32, bool)> = None;
-        let mut open_edge: Option<(usize, f32, f32)> = None;
-        let mut gap = (0usize, 0.0f32, 0usize);
-        let mut content_break: Option<(usize, f32, f32, f32, bool)> = None;
+        let mut last_break: Option<(usize, f32, bool)> = None;
+        let mut open_edge: Option<(usize, f32)> = None;
+        let mut gap = (0usize, 0usize);
+        let mut content_break: Option<(usize, f32, bool)> = None;
         let mut has_opened = false;
         let mut plan_height = strut_height.max(0.0);
         let first_indent = if count == 0 { indent } else { 0.0 };
@@ -3353,7 +3441,7 @@ fn break_lines(
             let item = &items[index];
             let width = item.width;
             let is_break = item.kind == Kind::Break;
-            if matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index >= gap.2 {
+            if matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index >= gap.1 {
                 gap = edge_gap(items, index);
             }
             let hangs =
@@ -3369,34 +3457,40 @@ fn break_lines(
             let over = eligible && threshold > band_width;
             let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
             let breaks_at_prev = prev_break_after && !closes_content;
-            let previous = if closes_content {
-                content_break
-            } else {
-                last_break
-            };
             // An item below the known lower end that fits changes nothing here.
             let matters = eligible && shown && index > start && (over || threshold > lo);
             let prev_break = if matters {
+                let previous = if closes_content {
+                    content_break
+                } else {
+                    last_break
+                };
                 wrap_at_previous_break(previous, start, index)
             } else {
                 None
             };
             if over && matters {
-                if breaks_at_prev {
-                    let (at, open_height) =
-                        open_edge.map_or((index, plan_height), |(i, _, h)| (i, h));
-                    index = edge_gap(items, at).0;
-                    plan_height = open_height;
-                    if threshold < hi {
-                        hi = threshold;
-                    }
-                    break;
-                }
-                if let Some((brk_index, _, _, brk_height, brk_shown)) = prev_break {
-                    let (next_index, _, _) = edge_gap(items, brk_index);
+                let (open_at, open_height) = match open_edge {
+                    Some((at, height)) => (at, height),
+                    None => (index, plan_height),
+                };
+                let (prev_at, prev_height, prev_shown) = match prev_break {
+                    Some((at, height, brk_shown)) => (at, height, brk_shown),
+                    None => (0, 0.0, false),
+                };
+                if let Some((next_index, next_height, next_shown)) = wrap_at_overflow(
+                    items,
+                    breaks_at_prev,
+                    prev_at,
+                    prev_height,
+                    prev_shown,
+                    open_at,
+                    open_height,
+                    shown,
+                ) {
                     index = next_index;
-                    plan_height = brk_height;
-                    shown = brk_shown;
+                    plan_height = next_height;
+                    shown = next_shown;
                     if threshold < hi {
                         hi = threshold;
                     }
@@ -3409,7 +3503,7 @@ fn break_lines(
             has_opened |= item.kind == Kind::EdgeStart;
             match item.kind {
                 Kind::EdgeStart if prev_break_after => {
-                    open_edge.get_or_insert((index, used, plan_height));
+                    open_edge.get_or_insert((index, plan_height));
                 }
                 Kind::EdgeStart | Kind::EdgeEnd => {}
                 _ => open_edge = None,
@@ -3428,7 +3522,7 @@ fn break_lines(
                 let closes = tail > 0.0 && index + 1 < len && index + 1 >= closing_start;
                 prev_break_after = wrap && item.break_after && !closes;
                 if prev_break_after {
-                    last_break = Some((index + 1, used, tail, plan_height, shown));
+                    last_break = Some((index + 1, plan_height, shown));
                 }
             } else if item.kind == Kind::Atomic {
                 content_break = last_break;
@@ -3437,7 +3531,7 @@ fn break_lines(
                 let closes = tail > 0.0 && index + 1 < len && index + 1 >= closing_start;
                 prev_break_after = item.break_after && !closes;
                 if prev_break_after {
-                    last_break = Some((index + 1, used, tail, plan_height, shown));
+                    last_break = Some((index + 1, plan_height, shown));
                 }
             }
             index += 1;
