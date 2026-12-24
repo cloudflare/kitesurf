@@ -69,6 +69,38 @@ impl StringArena {
         self.intern_short_cached(&buf, bytes.len())
     }
 
+    /// Probes the 2-way short ASCII cache by pre-packed key without a stack buffer.
+    /// Keeps hot match-slice lookups free of `memory.copy` and shadow-stack spills.
+    #[inline(always)]
+    pub(crate) fn probe_short_key(&self, key: u64) -> Option<StringId> {
+        let idx = slot_index(key);
+        let cache = self.short_cache.0.as_deref()?;
+        let slot = if cache.keys[idx] == key {
+            idx
+        } else {
+            let alt = idx ^ 1;
+            if cache.keys[alt] == key {
+                alt
+            } else {
+                return None;
+            }
+        };
+        Some(cache.ids[slot])
+    }
+
+    /// Interns a `2..=7`-byte ASCII string from its packed cache key on a probe miss.
+    /// Decodes bytes straight from `key` so callers avoid stack buffers on cache hits.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn intern_short_key_miss(&mut self, key: u64) -> StringId {
+        let raw = key.to_le_bytes();
+        let len = usize::from(raw[0]);
+        debug_assert!((2..=MAX_LEN).contains(&len));
+        let mut buf = [0u8; SHORT_JOIN_MAX];
+        buf[..len].copy_from_slice(&raw[1..1 + len]);
+        self.intern_short_miss(&buf, len, key, slot_index(key))
+    }
+
     /// Returns a cached live string for `buf[..len]` (`2..=7` zero-padded ASCII bytes),
     /// keeping the cache-hit probe inline while leaving allocation on the cold miss path.
     #[inline(always)]
@@ -325,6 +357,27 @@ mod tests {
         let c = join(&mut fresh_arena, fresh_k, Value::from_i32(3));
         assert_ne!(c, b);
         assert_eq!(fresh_arena.to_rust_string_lossy(c), "k3");
+    }
+
+    #[test]
+    fn probe_short_key_and_intern_short_key_miss_reuse_live_atoms() {
+        let mut arena = StringArena::new();
+        let key = 2u64 | (u64::from(b'a') << 8) | (u64::from(b'b') << 16);
+        assert_eq!(arena.probe_short_key(key), None);
+        let id = arena.intern_short_key_miss(key);
+        assert_eq!(arena.to_rust_string_lossy(id), "ab");
+        arena.remember_key(id, Atom(712));
+        assert_eq!(arena.probe_short_key(key), Some(id));
+        assert_eq!(arena.key_atom(id), Some(Atom(712)));
+
+        arena.dynamic.begin_collection(false, |_, _| {});
+        assert_eq!(arena.sweep(false, drop), 1);
+        let reused = arena.intern_str("other");
+        assert_eq!(reused, id);
+        assert_eq!(arena.probe_short_key(key), None);
+        let fresh = arena.intern_short_key_miss(key);
+        assert_ne!(fresh, reused);
+        assert_eq!(arena.to_rust_string_lossy(fresh), "ab");
     }
 
     #[test]

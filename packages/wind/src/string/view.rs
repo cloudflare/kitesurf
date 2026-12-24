@@ -370,6 +370,24 @@ impl StringArena {
         None
     }
 
+    /// Returns flat ASCII bytes for static and `StringKind::Ascii` strings without sret.
+    /// Slices, Latin-1, UTF-16, wide blocks, and ropes return `None` for the caller's fallback.
+    #[inline(always)]
+    pub(crate) fn ascii_bytes(&self, id: StringId) -> Option<&[u8]> {
+        if !id.is_gc_managed() {
+            let raw = id.0 as usize;
+            return Some(if raw == 0 {
+                &[]
+            } else {
+                &STATIC_LATIN1[raw - 1..raw]
+            });
+        }
+        if let StringKind::Ascii(text) = &self.get(id)?.kind {
+            return Some(text.as_bytes());
+        }
+        None
+    }
+
     /// Slices `start..end` of `input`, reusing static ASCII ids and `short_cache` entries.
     /// Keeps short match tokens allocated once so repeated property lookups hit `key_atom`.
     #[inline(always)]
