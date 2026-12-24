@@ -145,7 +145,6 @@ pub(crate) fn own_keys_into<S: OwnKeyTarget>(
     own_keys_into_sink(vm, id, enumerable, charge, &mut sink)
 }
 
-#[optimize(size)]
 fn own_keys_into_sink(
     vm: &mut Vm,
     id: ObjectId,
