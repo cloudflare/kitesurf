@@ -67,7 +67,7 @@ pub(crate) fn enter_prop_get_fast(
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let base = caller.reg_end as usize;
+    let base = caller.reg_end() as usize;
     let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, false) else {
         note_getter_miss(vm);
         return None;
@@ -119,7 +119,7 @@ pub(crate) fn enter_prop_set_fast(
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let base = caller.reg_end as usize;
+    let base = caller.reg_end() as usize;
     let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, true) else {
         note_getter_miss(vm);
         return None;
@@ -183,7 +183,7 @@ fn enter_multi_accessor(
     let kind = cache.aux() & 0xFF;
     let is_setter = argument.is_some();
     if kind == IcKind::Polymorphic as u32 {
-        let chunk = vm.frames.last()?.chunk;
+        let chunk = vm.frames.last()?.chunk();
         let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic(), header.shape)?;
         let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
             if slot < GETTER_SLOTS {
@@ -231,7 +231,7 @@ fn push_accessor_known(
     resume_pc: u32,
 ) -> Resume {
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }
     let place = Place {
         ret_dst: dest,
@@ -263,7 +263,7 @@ fn enter_proxy_get(
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let below = caller.reg_end as usize;
+    let below = caller.reg_end() as usize;
     let data = *vm.heap.proxies.get_raw(payload)?;
     if data.revoked || !answers_itself(vm, data.target) {
         return None;
@@ -273,8 +273,8 @@ fn enter_proxy_get(
     let key_value = atom_key_value(vm, atom);
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.reg_end = base as u32;
-        caller.pc = resume_pc;
+        caller.set_reg_end(base as u32);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }
     let place = Place {
         ret_dst: u16::from(dest),

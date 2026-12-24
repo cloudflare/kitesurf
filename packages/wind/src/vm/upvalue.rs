@@ -203,7 +203,7 @@ fn write_closed(vm: &mut Vm, raw: u32, value: Value) -> bool {
 
 fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId> {
     let frame = vm.frames.get(frame_index)?;
-    let header = vm.heap.header(frame.closure);
+    let header = vm.heap.header(frame.closure());
     let closure = vm.heap.closures.get_raw(header.payload as u32)?;
     closure.upvalues.get(index).copied()
 }
@@ -231,7 +231,7 @@ pub(crate) fn set_closure_home(vm: &mut Vm, closure: Value, home: Value) {
 /// `GetSuperBase` of the running function: undefined without a `[[HomeObject]]`, otherwise
 /// the home object's prototype, which may be null.
 pub(crate) fn super_base(vm: &Vm) -> Value {
-    let home = vm.frames.last().and_then(|f| closure_home(vm, f.closure));
+    let home = vm.frames.last().and_then(|f| closure_home(vm, f.closure()));
     let Some(home) = home else {
         return Value::UNDEFINED;
     };
@@ -370,7 +370,7 @@ pub(crate) fn create_closure(
         .get(frame_index)
         .copied()
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "no active frame for closure"))?;
-    let chunk = resident_body(vm, frame.chunk)?
+    let chunk = resident_body(vm, frame.chunk())?
         .child_chunks
         .get(child_index)
         .copied()
@@ -385,7 +385,7 @@ pub(crate) fn create_closure(
     {
         vm.ensure_resident(chunk)?;
     }
-    let parent_payload = vm.heap.header(frame.closure).payload as u32;
+    let parent_payload = vm.heap.header(frame.closure()).payload as u32;
     let flags;
     let upvalues = {
         let body = vm
@@ -404,7 +404,7 @@ pub(crate) fn create_closure(
                 .map(|data| data.upvalues.as_slice());
             for &descriptor in descriptors {
                 if descriptor.is_local {
-                    let slot = frame.reg_base.saturating_add(u32::from(descriptor.index));
+                    let slot = frame.reg_base().saturating_add(u32::from(descriptor.index));
                     upvalues.push(capture_upvalue_in(
                         &mut vm.heap.upvalues,
                         &mut vm.open_upvals,
@@ -425,7 +425,7 @@ pub(crate) fn create_closure(
     header.proto = special_proto(vm, flags).or(vm.intrinsics.function_proto);
     header.flags |= crate::heap::FLAG_CALLABLE;
     let home = if flags.has(ChunkFlags::ARROW) {
-        closure_home(vm, frame.closure)
+        closure_home(vm, frame.closure())
     } else {
         None
     };

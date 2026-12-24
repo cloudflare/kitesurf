@@ -114,7 +114,7 @@ fn put_bool(vm: &mut Vm, base: usize, reg: u8, value: bool) -> ExtOutcome {
     put(vm, base, reg, bool_value(value))
 }
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
-    vm.frames.last().map(|frame| frame.chunk)
+    vm.frames.last().map(|frame| frame.chunk())
 }
 fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     let body = vm.chunk_body(chunk)?;
@@ -657,7 +657,7 @@ fn run_class(
             let Some(frame) = vm.frames.last().copied() else {
                 return unhandled();
             };
-            upvalue::close_scope_upvalues(vm, frame.reg_base, reg, args.payload);
+            upvalue::close_scope_upvalues(vm, frame.reg_base(), reg, args.payload);
             Ok(ExtOutcome::Continue)
         }
         ExtOp::CreateClass => {
@@ -692,7 +692,7 @@ fn run_class(
             let value = super::super_construct::super_construct(
                 vm,
                 host,
-                frame.closure,
+                frame.closure(),
                 &values,
                 captured,
             )?;
@@ -704,7 +704,7 @@ fn run_class(
                 .frames
                 .last()
                 .copied()
-                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));
+                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(&frame));
             Ok(put(vm, base, reg, value))
         }
         _ => unhandled(),
@@ -829,7 +829,7 @@ fn run_args(
             let Some(frame) = vm.frames.last().copied() else {
                 return unhandled();
             };
-            let argc = usize::from(frame.argc);
+            let argc = usize::from(frame.argc());
             let value = if args.payload & (1 << 31) != 0 {
                 let leading = (args.payload & 0xFF) as usize;
                 let arguments = read_reg(vm, base, (args.payload >> 8) as u8);

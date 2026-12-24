@@ -21,12 +21,13 @@ const _: () = assert!(core::mem::size_of::<Option<Vm>>() == core::mem::size_of::
 thread_local! {
     static SLOT: RefCell<Option<Vm>> = const { RefCell::new(None) };
     static ACTIVE_BODY: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE_CODE: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_UPVALS: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_UPVALS_LEN: Cell<u32> = const { Cell::new(0) };
 }
 
 struct ActiveFrameGuard {
-    saved: (usize, usize, u32),
+    saved: (usize, usize, usize, u32),
 }
 
 impl ActiveFrameGuard {
@@ -35,6 +36,7 @@ impl ActiveFrameGuard {
         Self {
             saved: (
                 ACTIVE_BODY.with(Cell::get),
+                ACTIVE_CODE.with(Cell::get),
                 ACTIVE_UPVALS.with(Cell::get),
                 ACTIVE_UPVALS_LEN.with(Cell::get),
             ),
@@ -45,17 +47,39 @@ impl ActiveFrameGuard {
 impl Drop for ActiveFrameGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        set_active_frame(self.saved.0, self.saved.1, self.saved.2);
+        set_active_frame(self.saved.0, self.saved.1, self.saved.2, self.saved.3);
     }
 }
 
-/// Records the running frame's chunk and upvalue slice in constant-address cells.
-/// Keeping them out of `Pin` removes three loop phis so TurboFan keeps `pc` in a register.
+/// Records the running frame's chunk, code start, and upvalue slice in static cells.
+/// Keeping them out of `Pin` removes loop phis so TurboFan keeps `pc` in a register.
 #[inline(always)]
-pub(super) fn set_active_frame(body: usize, upvals: usize, upvals_len: u32) {
+pub(super) fn set_active_frame(body: usize, code: usize, upvals: usize, upvals_len: u32) {
     ACTIVE_BODY.with(|cell| cell.set(body));
+    ACTIVE_CODE.with(|cell| cell.set(code));
     ACTIVE_UPVALS.with(|cell| cell.set(upvals));
     ACTIVE_UPVALS_LEN.with(|cell| cell.set(upvals_len));
+}
+
+/// Updates `ACTIVE_BODY` ahead of reading `code.as_ptr()` in `Resume::at_regs`.
+/// Paired with `set_active_rest` so each static cell is written once per return.
+#[inline(always)]
+pub(super) fn set_active_body(body: usize) {
+    ACTIVE_BODY.with(|cell| cell.set(body));
+}
+
+/// Finishes updating the active frame cells after `set_active_body` exposes `code`.
+/// Avoids writing `ACTIVE_CODE` twice during `Resume::at_regs`.
+#[inline(always)]
+pub(super) fn set_active_rest(code: usize, upvals: usize, upvals_len: u32) {
+    ACTIVE_CODE.with(|cell| cell.set(code));
+    ACTIVE_UPVALS.with(|cell| cell.set(upvals));
+    ACTIVE_UPVALS_LEN.with(|cell| cell.set(upvals_len));
+}
+
+#[inline(always)]
+pub(super) fn active_code() -> usize {
+    ACTIVE_CODE.with(Cell::get)
 }
 
 #[inline(always)]
@@ -268,7 +292,7 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use super::{SLOT, Vm, active_body, empty_placeholder};
+    use super::{SLOT, Vm, active_body, active_code, empty_placeholder};
     use crate::host::HostHooks;
     use crate::{DefaultHost, Engine, Realm};
 
@@ -348,6 +372,7 @@ mod tests {
         fn random_f64(&mut self) -> f64 {
             self.slot_was_busy = SLOT.with(|cell| cell.try_borrow_mut().is_err());
             let saved_body = active_body();
+            let saved_code = active_code();
             let value = self
                 .other
                 .eval_value(
@@ -356,7 +381,7 @@ mod tests {
                 )
                 .expect("inner");
             self.inner_sum = value.as_i32();
-            self.body_preserved = active_body() == saved_body;
+            self.body_preserved = active_body() == saved_body && active_code() == saved_code;
             0.5
         }
     }

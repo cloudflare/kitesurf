@@ -41,7 +41,7 @@ impl Answer {
     /// Reads that from the instruction, so no caller can get it wrong. An instruction that is not
     /// listed or has more to do with the answer gets `None`, and then Rust calls the trap.
     fn of(vm: &mut Vm, instr_pc: u32) -> Option<Self> {
-        let chunk = vm.frames.last()?.chunk;
+        let chunk = vm.frames.last()?.chunk();
         let code = &body_of(vm, chunk).ok()?.code;
         let at = instr_pc as usize;
         let word = *code.get(at)?;
@@ -147,8 +147,8 @@ fn push<const N: usize>(
     let below = vm.register_top();
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.reg_end = base as u32;
-        caller.pc = answer.resume_pc;
+        caller.set_reg_end(base as u32);
+        caller.set_pc(answer.resume_pc);
     }
     let place = Place {
         ret_dst: answer.dest,
@@ -465,7 +465,7 @@ fn finish_trap_fast_inner(
         }
     };
     if let [.., caller, _] = vm.frames.as_mut_slice() {
-        caller.reg_end -= NOTE as u32;
+        caller.set_reg_end(caller.reg_end() - NOTE as u32);
     }
     Some(answer)
 }
@@ -475,7 +475,7 @@ fn finish_trap_fast_inner(
 #[inline(never)]
 pub(crate) fn drop_note(vm: &mut Vm) {
     if let [.., caller, _] = vm.frames.as_mut_slice() {
-        caller.reg_end -= NOTE as u32;
+        caller.set_reg_end(caller.reg_end() - NOTE as u32);
     }
 }
 
@@ -483,12 +483,12 @@ pub(crate) fn drop_note(vm: &mut Vm) {
 /// when the target or the assignment rules that out.
 #[inline(never)]
 pub(crate) fn finish_trap(vm: &mut Vm, frame: CallFrame, value: Value) -> Result<Value, JsError> {
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let [target, name, assigned] = [3, 2, 1].map(|below| vm.regs[base - below]);
     drop_note(vm);
     let atom = Atom(name.as_i32().unwrap_or_default() as u32);
     let host = &mut crate::DefaultHost;
-    match frame.argc {
+    match frame.argc() {
         HAS_ARGS => {
             let present = ops::to_boolean(vm, value);
             checks::has(vm, host, target, atom, present)?;

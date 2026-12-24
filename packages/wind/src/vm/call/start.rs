@@ -197,20 +197,20 @@ fn prepare<const STARTS: bool>(vm: &mut Vm, target: &Target, place: Place) -> Ca
     } else {
         0
     };
-    CallFrame {
-        chunk: target.chunk,
-        closure: target.closure,
-        pc: place.pc,
-        reg_base: place.base as u32,
-        ret_dst: place.ret_dst,
-        argc: place.argc.min(usize::from(u16::MAX)) as u16,
-        flags: place.flags | strict,
-        cold_idx: place.cold_idx,
-        reg_end: end as u32,
-        upvals_len: target.upvals_len,
-        upvals: target.upvals,
-        body: target.body,
-    }
+    CallFrame::new(
+        target.chunk,
+        target.closure,
+        place.pc,
+        place.base as u32,
+        place.ret_dst,
+        place.argc.min(usize::from(u16::MAX)) as u16,
+        place.flags | strict,
+        place.cold_idx,
+        end as u32,
+        target.upvals_len,
+        target.upvals,
+        target.body,
+    )
 }
 
 #[inline(always)]
@@ -259,10 +259,10 @@ pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
     let Some(frame) = vm.frames.last_mut() else {
         return;
     };
-    frame.pc = 0;
-    let base = frame.reg_base as usize;
+    frame.set_pc(0);
+    let base = frame.reg_base() as usize;
     #[cfg(test)]
-    let end = frame.reg_end as usize;
+    let end = frame.reg_end() as usize;
     if argc < params {
         clear(vm, base + 1 + argc, base + 1 + params);
     }
@@ -296,12 +296,12 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
     let Some(stub) = vm.frames.last().copied() else {
         return;
     };
-    let target = find_any(vm, stub.chunk, stub.closure);
+    let target = find_any(vm, stub.chunk(), stub.closure());
     let place = Place {
-        ret_dst: stub.ret_dst,
-        flags: stub.flags,
-        cold_idx: stub.cold_idx,
-        ..Place::new(stub.reg_base as usize, usize::from(stub.argc))
+        ret_dst: stub.ret_dst(),
+        flags: stub.flags(),
+        cold_idx: stub.cold_idx(),
+        ..Place::new(stub.reg_base() as usize, usize::from(stub.argc()))
     };
     let frame = prepare::<true>(vm, &target, place);
     if let Some(running) = vm.frames.last_mut() {
@@ -345,13 +345,15 @@ impl Vm {
     /// call that cannot use the call window of its caller starts there.
     #[inline]
     pub(crate) fn register_top(&self) -> usize {
-        self.frames.last().map_or(0, |frame| frame.reg_end as usize)
+        self.frames
+            .last()
+            .map_or(0, |frame| frame.reg_end() as usize)
     }
 
     /// The registers of all running functions. Functions that have returned leave their values
     /// above them, and those need not be alive any more.
     pub(crate) fn live_registers(&self) -> &[Value] {
-        let ends = self.frames.iter().map(|frame| frame.reg_end as usize);
+        let ends = self.frames.iter().map(|frame| frame.reg_end() as usize);
         let end = ends.max().unwrap_or(0);
         self.regs.get(..end).unwrap_or(&self.regs)
     }
@@ -378,21 +380,21 @@ impl Vm {
     pub(crate) fn claim_registers(&mut self, end: usize) {
         make_room(self, end);
         if let Some(frame) = self.frames.last_mut() {
-            frame.reg_end = frame.reg_end.max(end as u32);
+            frame.set_reg_end(frame.reg_end().max(end as u32));
         }
     }
 
     /// `new.target` in `frame`. It is the function itself unless `super()` or a built-in called
     /// the constructor, and only then is there a record of it.
-    pub(crate) fn new_target_of(&self, frame: CallFrame) -> Value {
+    pub(crate) fn new_target_of(&self, frame: &CallFrame) -> Value {
         if !frame.has_flag(FRAME_IS_CONSTRUCT) {
             return Value::UNDEFINED;
         }
         let recorded = self
             .cold_frames
-            .get(frame.cold_idx as usize)
+            .get(frame.cold_idx() as usize)
             .filter(|cold| frame.has_cold() && !cold.new_target.is_undefined());
-        recorded.map_or(Value::from_object(frame.closure), |cold| cold.new_target)
+        recorded.map_or(Value::from_object(frame.closure()), |cold| cold.new_target)
     }
 }
 

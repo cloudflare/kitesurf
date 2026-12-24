@@ -80,7 +80,7 @@ pub(super) fn get_hidden_private(
     };
     let owner = by_recv.or_else(|| {
         let frame = vm.frames.last().copied()?;
-        let proto = super::call::fast_prototype(vm, frame.closure, vm.atom_prototype)??;
+        let proto = super::call::fast_prototype(vm, frame.closure(), vm.atom_prototype)??;
         own_private(vm, proto, atom).map(|_| proto)
     });
     let Some(owner) = owner else {

@@ -75,30 +75,31 @@ impl SavedPin {
 
     #[inline(always)]
     fn from_frame(regs_base: *mut Value, frame: &CallFrame) -> Self {
+        let ptrs = frame.ptrs();
         let regs = regs_base
-            .wrapping_add(frame.reg_base as usize)
+            .wrapping_add(frame.reg_base() as usize)
             .expose_provenance();
         #[cfg(target_pointer_width = "32")]
         {
             Self {
-                body_regs: u64::from(frame.body as u32) | (u64::from(regs as u32) << 32),
-                upvals_and_len: u64::from(frame.upvals as u32)
-                    | (u64::from(frame.upvals_len) << 32),
+                body_regs: u64::from(ptrs.body() as u32) | (u64::from(regs as u32) << 32),
+                upvals_and_len: u64::from(ptrs.upvals() as u32)
+                    | (u64::from(frame.upvals_len()) << 32),
             }
         }
         #[cfg(not(target_pointer_width = "32"))]
         {
             Self {
-                body: frame.body,
+                body: ptrs.body(),
                 regs,
-                upvals: frame.upvals,
-                upvals_len: frame.upvals_len,
+                upvals: ptrs.upvals(),
+                upvals_len: frame.upvals_len(),
             }
         }
     }
 
     #[inline(always)]
-    fn to_pin(self) -> Pin {
+    fn to_pin(self, code: usize) -> Pin {
         #[cfg(target_pointer_width = "32")]
         let (body, regs, upvals, upvals_len) = (
             self.body_regs as u32 as usize,
@@ -108,7 +109,7 @@ impl SavedPin {
         );
         #[cfg(not(target_pointer_width = "32"))]
         let (body, regs, upvals, upvals_len) = (self.body, self.regs, self.upvals, self.upvals_len);
-        crate::vm::slot::set_active_frame(body, upvals, upvals_len);
+        crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
         Pin {
             regs: core::ptr::with_exposed_provenance_mut(regs),
         }
@@ -127,6 +128,7 @@ pub(crate) struct ParkedSlot {
     expected_next: u64,
     caller_iter_ipc: usize,
     caller_pc: usize,
+    caller_code_start: usize,
     gen_pc: usize,
     gen_code_start: usize,
     caller_pin: SavedPin,
@@ -146,25 +148,26 @@ impl ParkedSlot {
             expected_next: 0,
             caller_iter_ipc: 0,
             caller_pc: 0,
+            caller_code_start: 0,
             gen_pc: 0,
             gen_code_start: 0,
             caller_pin: SavedPin::ZERO,
             gen_pin: SavedPin::ZERO,
             generator: None,
-            frame: CallFrame {
-                chunk: ChunkId::new(NonZeroU32::MIN),
-                closure: ObjectId::new(NonZeroU32::MIN),
-                pc: 0,
-                reg_base: 0,
-                ret_dst: 0,
-                argc: 0,
-                flags: 0,
-                cold_idx: 0,
-                reg_end: 0,
-                upvals_len: 0,
-                upvals: 0,
-                body: 0,
-            },
+            frame: CallFrame::new(
+                ChunkId::new(NonZeroU32::MIN),
+                ObjectId::new(NonZeroU32::MIN),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ),
         }
     }
 
@@ -191,12 +194,12 @@ impl ParkedSlot {
 
     #[inline(always)]
     pub(crate) fn caller_pin(&self) -> Pin {
-        self.caller_pin.to_pin()
+        self.caller_pin.to_pin(self.caller_code_start)
     }
 
     #[inline(always)]
     pub(crate) fn gen_pin(&self) -> Pin {
-        self.gen_pin.to_pin()
+        self.gen_pin.to_pin(self.gen_code_start)
     }
 
     #[inline(always)]
@@ -234,15 +237,15 @@ pub(super) fn resume_parked(
     }
     let reg = (vm.parked_gen.state_and_reg >> 16) as u8;
     let mut frame = vm.parked_gen.frame;
-    frame.pc = vm.parked_gen.gen_u32_pc();
-    frame.ret_dst = loop_consumer(val_reg, payload).dest;
+    frame.set_pc(vm.parked_gen.gen_u32_pc());
+    frame.set_ret_dst(loop_consumer(val_reg, payload).dest);
     vm.parked_gen.state_and_reg = u32::from(PARKED_EMPTY);
     vm.regs_limit = vm.regs.len();
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = instr_pc + 2;
-        caller.flags &= !FRAME_HAS_PARKED;
+        caller.set_pc(instr_pc + 2);
+        caller.clear_flags(FRAME_HAS_PARKED);
     }
-    let dest = frame.reg_base as usize + usize::from(reg);
+    let dest = frame.reg_base() as usize + usize::from(reg);
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = Value::UNDEFINED;
     }
@@ -261,7 +264,7 @@ pub(super) fn park_on_stack(
     instr_pc: u32,
     value: Value,
 ) -> Option<ExtOutcome> {
-    let count = vm.frames.last().map_or(u16::MAX, |frame| frame.cold_idx);
+    let count = vm.frames.last().map_or(u16::MAX, |frame| frame.cold_idx());
     if count == u16::MAX {
         return None;
     }
@@ -281,30 +284,31 @@ pub(super) fn park_on_stack(
     let mut frame = *vm.frames.last()?;
     let gen_code_start = vm
         .chunks
-        .get(frame.chunk)?
+        .get(frame.chunk())?
         .as_resident()?
         .code
         .as_ptr()
         .expose_provenance();
     vm.frames.pop()?;
-    let dest = frame.ret_dst;
-    frame.pc = instr_pc + 2;
+    let dest = frame.ret_dst();
+    frame.set_pc(instr_pc + 2);
     let owner_depth = vm.frames.len() as u32;
     let eviction_epoch = vm.chunks.evictions();
     if let Some(caller) = vm.frames.last_mut() {
-        caller.flags |= FRAME_HAS_PARKED;
+        caller.add_flags(FRAME_HAS_PARKED);
     }
     feed_value(vm, dest, value);
-    vm.regs_limit = (frame.reg_base as usize).saturating_sub(1);
+    vm.regs_limit = (frame.reg_base() as usize).saturating_sub(1);
     vm.parked_gen = ParkedSlot {
         state_and_reg: u32::from(PARKED_READY) | (u32::from(reg) << 16),
         depth_and_epoch: u64::from(owner_depth) | (u64::from(eviction_epoch) << 32),
-        gen_base_and_dest: u64::from(frame.reg_base),
+        gen_base_and_dest: u64::from(frame.reg_base()),
         iter_and_next_pc: 0,
         expected_gen: 0,
         expected_next: 0,
         caller_iter_ipc: 0,
         caller_pc: 0,
+        caller_code_start: 0,
         gen_pc: gen_code_start.wrapping_add((instr_pc as usize + 2) * size_of::<u32>()),
         gen_code_start,
         caller_pin: SavedPin::ZERO,
@@ -348,7 +352,7 @@ pub(crate) fn resume_parked_fast(vm: &mut Vm, ipc: *const u32) -> Option<NonNull
         return None;
     }
     vm.regs[yield_dest] = Value::UNDEFINED;
-    vm.frames[depth - 1].pc = (iter_and_next >> 32) as u32;
+    vm.frames[depth - 1].set_pc((iter_and_next >> 32) as u32);
     vm.regs_limit = vm.regs.len();
     vm.parked_gen.state_and_reg = u32::from(PARKED_RUNNING);
     let frame = vm.parked_gen.frame;
@@ -372,7 +376,7 @@ pub(crate) fn yield_parked_fast(
     if vm.frames.len() != owner_depth + 1 {
         return park_first(vm, word, value, ipc);
     }
-    let flags = vm.frames[owner_depth].flags;
+    let flags = vm.frames[owner_depth].flags();
     let base_and_dest = vm.parked_gen.gen_base_and_dest;
     let gen_reg_base = base_and_dest as u32;
     if flags & FRAME_HAS_COLD != 0 || vm.open_upvals_top > gen_reg_base {
@@ -403,24 +407,24 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
     let [.., caller, frame] = vm.frames.as_mut_slice() else {
         return None;
     };
-    let dest = frame.ret_dst;
+    let dest = frame.ret_dst();
     let skip = dest >> 8;
-    if frame.flags & PARK_YIELD_MASK != PARK_YIELD_WANT
-        || frame.cold_idx == u16::MAX
+    if frame.flags() & PARK_YIELD_MASK != PARK_YIELD_WANT
+        || frame.cold_idx() == u16::MAX
         || skip == 0
-        || vm.open_upvals_top > frame.reg_base
-        || caller.body == 0
-        || frame.body == 0
+        || vm.open_upvals_top > frame.reg_base()
+        || caller.body() == 0
+        || frame.body() == 0
     {
         return None;
     }
-    let gen_slot = (frame.reg_base as usize).checked_sub(1)?;
+    let gen_slot = (frame.reg_base() as usize).checked_sub(1)?;
     let generator = vm.regs.get(gen_slot)?.as_object()?;
-    let caller_after = caller.pc as usize;
+    let caller_after = caller.pc() as usize;
     if caller_after < 2 {
         return None;
     }
-    let caller_body = vm.chunks.get(caller.chunk)?.as_resident()?;
+    let caller_body = vm.chunks.get(caller.chunk())?.as_resident()?;
     let iter_word = *caller_body.code.get(caller_after - 2)?;
     if decode_op(iter_word) != Opcode::Ext
         || decode_a(iter_word) != ExtOp::IterStep as u8
@@ -437,13 +441,13 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
         .expose_provenance();
     let gen_code_start = vm
         .chunks
-        .get(frame.chunk)?
+        .get(frame.chunk())?
         .as_resident()?
         .code
         .as_ptr()
         .expose_provenance();
-    let caller_iter_slot = caller.reg_base + u32::from(decode_bx(iter_word) >> 8);
-    let caller_dest_slot = caller.reg_base + u32::from(dest as u8);
+    let caller_iter_slot = caller.reg_base() + u32::from(decode_bx(iter_word) >> 8);
+    let caller_dest_slot = caller.reg_base() + u32::from(dest as u8);
     if caller_dest_slot as usize >= vm.regs.len() {
         return None;
     }
@@ -455,10 +459,10 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
     };
     let gen_pc = ipc.wrapping_add(2).expose_provenance();
     let gen_u32_pc = (gen_pc.wrapping_sub(gen_code_start) / size_of::<u32>()) as u32;
-    let caller_next_u32_pc = caller.pc;
-    frame.pc = gen_u32_pc;
-    caller.pc = caller_next_u32_pc.wrapping_add(u32::from(skip));
-    caller.flags |= FRAME_HAS_PARKED;
+    let caller_next_u32_pc = caller.pc();
+    frame.set_pc(gen_u32_pc);
+    caller.set_pc(caller_next_u32_pc.wrapping_add(u32::from(skip)));
+    caller.add_flags(FRAME_HAS_PARKED);
     let regs_ptr = vm.regs.as_mut_ptr();
     let parked_frame = *frame;
     let caller_pin = SavedPin::from_frame(regs_ptr, caller);
@@ -470,12 +474,13 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
     vm.parked_gen = ParkedSlot {
         state_and_reg: u32::from(PARKED_READY) | (u32::from(decode_bx(word)) << 16),
         depth_and_epoch: u64::from(owner_depth) | (u64::from(vm.chunks.evictions()) << 32),
-        gen_base_and_dest: u64::from(parked_frame.reg_base) | (u64::from(caller_dest_slot) << 32),
+        gen_base_and_dest: u64::from(parked_frame.reg_base()) | (u64::from(caller_dest_slot) << 32),
         iter_and_next_pc: u64::from(caller_iter_slot) | (u64::from(caller_next_u32_pc) << 32),
         expected_gen: Value::from_object(generator).to_bits(),
         expected_next: Value::from_object(gen_next).to_bits(),
         caller_iter_ipc,
         caller_pc,
+        caller_code_start: caller_code.expose_provenance(),
         gen_pc,
         gen_code_start,
         caller_pin,
@@ -498,8 +503,8 @@ pub(crate) fn spill_parked(vm: &mut Vm) {
     }
     vm.parked_gen.state_and_reg = u32::from(PARKED_EMPTY);
     for frame in vm.frames.iter_mut().rev() {
-        if frame.flags & FRAME_HAS_PARKED != 0 {
-            frame.flags &= !FRAME_HAS_PARKED;
+        if frame.flags() & FRAME_HAS_PARKED != 0 {
+            frame.clear_flags(FRAME_HAS_PARKED);
             break;
         }
     }
@@ -513,8 +518,8 @@ pub(crate) fn spill_parked(vm: &mut Vm) {
         return;
     };
     let payload = vm.heap.kind_payload_of(generator).1;
-    let base = vm.parked_gen.frame.reg_base as usize;
-    let count = usize::from(vm.parked_gen.frame.cold_idx);
+    let base = vm.parked_gen.frame.reg_base() as usize;
+    let count = usize::from(vm.parked_gen.frame.cold_idx());
     let Some(regs) = vm.regs.get(base..base + count) else {
         return;
     };

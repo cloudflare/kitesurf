@@ -54,13 +54,13 @@ fn stack_limit(vm: &Vm) -> Option<usize> {
 
 fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
     let innermost = vm.frames.iter().rev();
-    innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk))
+    innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk()))
 }
 
 fn kept_frames<'a>(frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
     let kept = frames.take(limit).map(|frame| StackFrame {
-        chunk: frame.chunk,
-        offset: frame.pc,
+        chunk: frame.chunk(),
+        offset: frame.pc(),
         construct: frame.has_flag(FRAME_IS_CONSTRUCT),
         resolved: false,
     });
@@ -82,7 +82,7 @@ fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     let Some(chunk) = chunk else {
         return SmallVec::new();
     };
-    let outside = page_frames(vm).skip_while(|frame| frame.chunk != chunk);
+    let outside = page_frames(vm).skip_while(|frame| frame.chunk() != chunk);
     kept_frames(outside.skip(1), limit)
 }
 

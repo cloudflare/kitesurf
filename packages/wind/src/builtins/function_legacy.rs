@@ -66,21 +66,21 @@ fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
 
 fn is_bound_frame(vm: &Vm, frame: CallFrame) -> bool {
     vm.chunks
-        .get(frame.chunk)
+        .get(frame.chunk())
         .and_then(|entry| entry.flags())
         .is_some_and(|flags| flags.0 & BOUND_CHUNK_FLAG != 0)
 }
 
 fn is_eval_frame(vm: &Vm, frame: CallFrame) -> bool {
-    if chunk_named(vm, frame.chunk, "eval") {
+    if chunk_named(vm, frame.chunk(), "eval") {
         return true;
     }
-    if !frame.has_flag(FRAME_IS_INVOKE) || !chunk_named(vm, frame.chunk, "script") {
+    if !frame.has_flag(FRAME_IS_INVOKE) || !chunk_named(vm, frame.chunk(), "script") {
         return false;
     }
     vm.global_object.is_none_or(|global| {
         vm.regs
-            .get(frame.reg_base as usize)
+            .get(frame.reg_base() as usize)
             .copied()
             .and_then(Value::as_object)
             == Some(global)
@@ -92,13 +92,13 @@ fn is_strict_frame(vm: &Vm, frame: CallFrame) -> bool {
         return true;
     }
     vm.chunks
-        .get(frame.chunk)
+        .get(frame.chunk())
         .and_then(|entry| entry.flags())
         .is_some_and(|flags| flags.has(ChunkFlags::STRICT))
 }
 
 fn activation_of(vm: &Vm, id: ObjectId) -> Option<usize> {
-    vm.frames.iter().rposition(|frame| frame.closure == id)
+    vm.frames.iter().rposition(|frame| frame.closure() == id)
 }
 
 fn caller_of(vm: &Vm, activation: usize) -> Value {
@@ -113,7 +113,7 @@ fn caller_of(vm: &Vm, activation: usize) -> Value {
         if frame.is_entry() || strict {
             return Value::NULL;
         }
-        return Value::from_object(frame.closure);
+        return Value::from_object(frame.closure());
     }
     Value::NULL
 }

@@ -72,7 +72,7 @@ pub(crate) fn push_construct_fast(
         return None;
     }
     let site = CallSite {
-        caller_base: caller.reg_base as usize,
+        caller_base: caller.reg_base() as usize,
         a,
         argc,
         instr_pc: 0,
@@ -127,7 +127,7 @@ fn push_construct_checked(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Opti
         *register = this;
     }
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = site.resume_pc;
+        caller.set_pc(site.resume_pc);
     }
     let place = Place {
         ret_dst: u16::from(site.a),
@@ -176,11 +176,11 @@ fn push_super_inner(
             return PushOutcome::Fallback;
         };
         (
-            frame.reg_base as usize,
-            frame.flags,
-            frame.closure,
-            frame.argc,
-            frame.cold_idx,
+            frame.reg_base() as usize,
+            frame.flags(),
+            frame.closure(),
+            frame.argc(),
+            frame.cold_idx(),
         )
     };
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
@@ -247,9 +247,9 @@ fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
     let (closure, reg_base, base) = {
         let frame = vm.frames.last()?;
         (
-            frame.closure,
-            frame.reg_base as usize,
-            frame.reg_end as usize,
+            frame.closure(),
+            frame.reg_base() as usize,
+            frame.reg_end() as usize,
         )
     };
     let target = match cached_field_init_target(vm, closure) {
@@ -258,7 +258,7 @@ fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
     };
     let object = *vm.regs.get(reg_base)?;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = instr_pc + 2;
+        caller.set_pc_with_upvals_len(instr_pc + 2, super::super::slot::active_upvals_len());
     }
     let place = Place {
         ret_dst: NO_RESULT,
@@ -382,7 +382,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
         instance::create_inline(vm, Some(proto))
     };
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = start.resume_pc;
+        caller.set_pc(start.resume_pc);
     }
     let (cold_flag, cold_idx) = if target.entry.has(Entry::NEEDS_NEW_TARGET)
         && start.new_target.as_object() != Some(callee)

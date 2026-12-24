@@ -32,7 +32,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let caller_base = caller.reg_base as usize;
+    let caller_base = caller.reg_base() as usize;
     let window = caller_base + usize::from(a);
     let is_call = METHOD && Some(callee) == vm.intrinsics.function_call && argc <= 2;
     let (callee, new_argc) = if is_call {
@@ -78,7 +78,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
         instr_pc: 0,
         resume_pc,
     };
-    let frame = push_target(vm, &target, site)?;
+    let frame = push_target::<true>(vm, &target, site)?;
     Some(Resume::at_code(vm, &frame, target.code))
 }
 
@@ -126,7 +126,7 @@ fn push_bound_fast(
     let (target, this) = resolve_bound_target(vm, index)?;
     let base = caller_base + usize::from(a) + 1;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc(resume_pc);
     }
     let place = Place {
         ret_dst: u16::from(a),
@@ -169,7 +169,7 @@ fn push_bound_args(
     let base = caller_base + usize::from(a) + 1;
     let argc = usize::from(argc);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc(resume_pc);
     }
     let place = Place {
         ret_dst: u16::from(a),
@@ -283,7 +283,7 @@ pub(super) fn push_call_more(
     }
     vm.regs[window + 1] = this;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc(resume_pc);
     }
     let place = Place {
         ret_dst: u16::from(a),
@@ -332,7 +332,7 @@ fn push_apply_fast(
     let count = args.len();
     let base = window + 1;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc(resume_pc);
     }
     let place = Place {
         ret_dst: u16::from(a),
@@ -467,11 +467,15 @@ pub(crate) fn push_call(
     }
     let target = target_cached(vm, callee, index, chunk)
         .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
-    push_target(vm, &target, site)
+    push_target::<false>(vm, &target, site)
 }
 
 #[inline(always)]
-fn push_target(vm: &mut Vm, target: &Target, site: CallSite) -> Option<CallFrame> {
+fn push_target<const ACTIVE: bool>(
+    vm: &mut Vm,
+    target: &Target,
+    site: CallSite,
+) -> Option<CallFrame> {
     let base = site.caller_base + usize::from(site.a) + 1;
     if target.entry.has(Entry::CONVERTS_THIS) {
         let this = vm.regs.get_mut(base)?;
@@ -482,7 +486,12 @@ fn push_target(vm: &mut Vm, target: &Target, site: CallSite) -> Option<CallFrame
         }
     }
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = site.resume_pc;
+        if ACTIVE {
+            let len = super::super::slot::active_upvals_len();
+            caller.set_pc_with_upvals_len(site.resume_pc, len);
+        } else {
+            caller.set_pc(site.resume_pc);
+        }
     }
     const ASYNC_SHIFT: u32 = Entry::ASYNC_SYNC.trailing_zeros() - FRAME_IS_ASYNC.trailing_zeros();
     let flags = ((target.entry.raw() >> ASYNC_SHIFT) as u16) & FRAME_IS_ASYNC;
@@ -508,7 +517,7 @@ pub(super) fn push_known(
     }
     let target = target_cached(vm, callee, index, chunk)
         .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
-    push_target(vm, &target, site)
+    push_target::<false>(vm, &target, site)
 }
 
 #[cfg(test)]

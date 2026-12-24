@@ -809,7 +809,7 @@ pub(crate) fn store_accessor_slot(
 /// Whether a polymorphic site holds an accessor entry for `shape`.
 #[inline(never)]
 fn pic_promises_accessor(vm: &Vm, cache: InlineCache, shape: ShapeId) -> bool {
-    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
         return false;
     };
     let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {

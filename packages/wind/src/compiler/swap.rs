@@ -381,7 +381,7 @@ pub fn evict_chunk(
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for eviction"));
     };
-    if frames.iter().any(|frame| frame.chunk == id) {
+    if frames.iter().any(|frame| frame.chunk() == id) {
         return Ok(false);
     }
     let ChunkStorage::Resident(body) = &mut chunk.storage else {

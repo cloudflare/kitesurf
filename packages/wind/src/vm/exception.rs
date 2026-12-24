@@ -117,13 +117,13 @@ fn pending_completion(vm: &mut Vm) -> PendingCompletion {
 pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
     let frame = vm.frames[frame_index];
     if frame.has_cold() {
-        return frame.cold_idx;
+        return frame.cold_idx();
     }
     let index = vm.cold_frames.len() as u16;
     vm.cold_frames.push(CallFrameCold::new());
     let frame = &mut vm.frames[frame_index];
-    frame.flags |= FRAME_HAS_COLD;
-    frame.cold_idx = index;
+    frame.add_flags(FRAME_HAS_COLD);
+    frame.set_cold_idx(index);
     index
 }
 
@@ -146,7 +146,7 @@ pub(crate) fn take_pending_completion(
     if !frame.has_cold() {
         return None;
     }
-    let cold_idx = frame.cold_idx as usize;
+    let cold_idx = frame.cold_idx() as usize;
     vm.cold_frames
         .get_mut(cold_idx)
         .and_then(|cold| cold.pending_completion.take())
@@ -161,7 +161,7 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         return propagate(vm, instruction_pc);
     }
     if error.span.is_none() {
-        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        let chunk = vm.frames.last().map(|frame| frame.chunk());
         error.span = chunk.and_then(|chunk| {
             vm.chunk_body(chunk)
                 .ok()
@@ -218,7 +218,7 @@ pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value)
     let Some(index) = vm.frames.len().checked_sub(1) else {
         return false;
     };
-    let chunk = vm.chunks.get(vm.frames[index].chunk);
+    let chunk = vm.chunks.get(vm.frames[index].chunk());
     let handler = chunk
         .and_then(|chunk| chunk.as_resident())
         .and_then(|body| find_handler(body, instruction_pc))
@@ -228,7 +228,7 @@ pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value)
     };
     vm.clear_pending();
     bind_catch(vm, index, handler.catch_reg, value);
-    vm.frames[index].pc = handler.handler_pc;
+    vm.frames[index].set_pc(handler.handler_pc);
     true
 }
 
@@ -242,7 +242,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
         let frame = vm.frames[frame_index];
         let handler = vm
             .chunks
-            .get(frame.chunk)
+            .get(frame.chunk())
             .and_then(|chunk| chunk.as_resident())
             .and_then(|body| find_handler(body, current_pc));
         if let Some(handler) = handler {
@@ -261,11 +261,11 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
                 bind_catch(vm, frame_index, handler.catch_reg, value);
                 vm.clear_pending();
             }
-            vm.frames[frame_index].pc = handler.handler_pc;
+            vm.frames[frame_index].set_pc(handler.handler_pc);
             return OpResult::Caught;
         }
-        if frame.flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
-            return reject_inline_async(vm, frame.ret_dst);
+        if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
+            return reject_inline_async(vm, frame.ret_dst());
         }
         if frame.is_invoke() {
             super::call::pop_frame_for_unwind(vm);
@@ -277,7 +277,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
             return OpResult::Unhandled;
         }
         let caller = vm.frames[vm.frames.len() - 1];
-        current_pc = caller.pc.saturating_sub(1);
+        current_pc = caller.pc().saturating_sub(1);
     }
 }
 
@@ -291,7 +291,7 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
     if let Some(caller) = vm.frames.last()
         && ret_dst != NO_RESULT
     {
-        let dst = caller.reg_base as usize + usize::from(ret_dst);
+        let dst = caller.reg_base() as usize + usize::from(ret_dst);
         if dst < vm.regs.len() {
             vm.regs[dst] = Value::from_object(promise);
         }
@@ -302,7 +302,7 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
 
 fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     let frame = vm.frames[frame_index];
-    let index = frame.reg_base as usize + catch_reg as usize;
+    let index = frame.reg_base() as usize + catch_reg as usize;
     if index < vm.regs.len() {
         vm.regs[index] = value;
     }

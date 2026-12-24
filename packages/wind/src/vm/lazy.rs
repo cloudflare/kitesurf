@@ -110,7 +110,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
 #[cold]
 #[inline(never)]
 pub(super) fn lazy_op(vm: &mut Vm, lazy_id: u32, instr_pc: u32) -> bool {
-    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk) else {
+    let Some(chunk) = vm.top_frame().map(|frame| frame.chunk()) else {
         return false;
     };
     match compile_lazy_at(vm, lazy_id, chunk) {

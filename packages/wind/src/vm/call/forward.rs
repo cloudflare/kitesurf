@@ -427,7 +427,7 @@ fn forwarded_registers(
         return None;
     }
     let target = target_of(vm, vm.regs[window + 1])?;
-    let argc = usize::from(frame.argc);
+    let argc = usize::from(frame.argc());
     if argc > usize::from(site.argc) {
         make_room(vm, site, argc)?;
     }

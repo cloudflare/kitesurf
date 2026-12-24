@@ -113,7 +113,7 @@ pub(super) fn with_site<T>(
 }
 
 fn site_source(vm: &mut Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
-    let chunk_id = vm.frames.last()?.chunk;
+    let chunk_id = vm.frames.last()?.chunk();
     let span = vm.chunk_body(chunk_id).ok()?.spans.get(instr_pc as usize)?;
     let chunk = vm.chunks.get(chunk_id)?;
     let (source, _) = chunk.text.clone()?;
