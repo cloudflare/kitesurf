@@ -1032,7 +1032,7 @@ impl Vm {
                         pc = ipc.wrapping_add(2 + (payload >> 24) as usize);
                         continue;
                     } else if super::loop_ops::runs_in_loop(op_byte)
-                        && let Some(step) = super::loop_ops::run(self, word, payload)
+                        && let Some(step) = super::loop_ops::run(self, pin, word, payload, ipc)
                     {
                         pc = ipc.wrapping_offset(step.get() as isize);
                         continue;

@@ -157,25 +157,27 @@ const GET_OWN_INLINE: u8 = 1;
 #[inline(always)]
 pub(crate) fn read_get_trap(vm: &mut Vm, payload: u32, data: ProxyData) -> Option<Option<Value>> {
     let handler_id = data.handler.as_object()?;
-    let hh = vm.heap.header(handler_id);
+    let g = handler_id.raw() as usize;
     if data.get_kind == GET_OWN_INLINE
-        && hh.shape == data.handler_shape
-        && hh.kind == ObjectKind::Ordinary
+        && let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
+        && hg0[0] as u32 == data.handler_shape.0
+        && ((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
     {
-        let trap = vm.heap.inline_value(handler_id, data.get_slot as u8);
+        let slot = usize::from(data.get_slot);
+        let trap = vm
+            .heap
+            .cells
+            .get(g + 2 + (slot >> 1))
+            .map(|cell| Value::from_bits(cell[slot & 1]))?;
         return Some((!trap.is_nullish()).then_some(trap));
     }
-    read_get_trap_slow(vm, payload, handler_id, hh)
+    read_get_trap_slow(vm, payload, handler_id)
 }
 
 #[cold]
 #[inline(never)]
-fn read_get_trap_slow(
-    vm: &mut Vm,
-    payload: u32,
-    handler_id: ObjectId,
-    hh: ObjHeader,
-) -> Option<Option<Value>> {
+fn read_get_trap_slow(vm: &mut Vm, payload: u32, handler_id: ObjectId) -> Option<Option<Value>> {
+    let hh = vm.heap.header(handler_id);
     if hh.kind == ObjectKind::Ordinary
         && hh.shape.is_dynamic()
         && hh.elements.is_none()
@@ -395,6 +397,15 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
             return Some(false);
         }
         if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
+            if from_source
+                && header.shape.is_dynamic()
+                && !slot.flags.invalidates_prototype_ic()
+                && let Some(shape_data) = vm.heap.shapes.shape(header.shape)
+            {
+                let last = shape_data.last_slot().offset;
+                vm.name_lists
+                    .insert_delete(header.shape, atom, next, slot.offset, last);
+            }
             close_gap(vm, id, slot.offset, next).ok()?;
             if slot.flags.is_accessor() {
                 vm.heap.shapes.bump_own_accessor_epoch();

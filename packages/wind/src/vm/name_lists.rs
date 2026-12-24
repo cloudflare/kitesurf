@@ -138,6 +138,27 @@ impl ForInHint {
     };
 }
 
+/// Cached plain-object shape transition for a named `delete o.prop`.
+/// Both shapes and the deleted atom stay pinned in `ShapeTable`, so entries never dangle.
+#[derive(Clone, Copy)]
+pub(crate) struct DeleteEntry {
+    pub(crate) shape: ShapeId,
+    pub(crate) atom: Atom,
+    pub(crate) next: ShapeId,
+    pub(crate) offset: u16,
+    pub(crate) last: u16,
+}
+
+impl DeleteEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::EMPTY,
+        atom: Atom::INVALID,
+        next: ShapeId::EMPTY,
+        offset: 0,
+        last: 0,
+    };
+}
+
 #[derive(Clone)]
 struct Tables {
     for_in: [Entry; FOR_IN_LISTS],
@@ -145,6 +166,7 @@ struct Tables {
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
     split_cache: [SplitEntry; LISTS],
+    deletes: [DeleteEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
     empty_enum_proto: Option<(ObjectId, u32)>,
     clean_to_string_protos: Option<u32>,
@@ -159,6 +181,7 @@ impl Tables {
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
             split_cache: [SplitEntry::EMPTY; LISTS],
+            deletes: [DeleteEntry::EMPTY; LISTS],
             plain_desc_proto: None,
             empty_enum_proto: None,
             clean_to_string_protos: None,
@@ -212,6 +235,34 @@ impl NameLists {
     fn split_slot(input: StringId, sep: StringId, lim: u32) -> usize {
         let mixed = (input.0 ^ sep.0.rotate_left(11) ^ lim).wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    fn delete_slot(shape: ShapeId, atom: Atom) -> usize {
+        let mixed = (shape.0 ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_delete(&self, shape: ShapeId, atom: Atom) -> Option<DeleteEntry> {
+        let entry = self.tables()?.deletes[Self::delete_slot(shape, atom)];
+        (entry.shape == shape && entry.atom == atom).then_some(entry)
+    }
+
+    pub(crate) fn insert_delete(
+        &mut self,
+        shape: ShapeId,
+        atom: Atom,
+        next: ShapeId,
+        offset: u16,
+        last: u16,
+    ) {
+        self.tables_mut().deletes[Self::delete_slot(shape, atom)] = DeleteEntry {
+            shape,
+            atom,
+            next,
+            offset,
+            last,
+        };
     }
 
     pub(crate) fn find(

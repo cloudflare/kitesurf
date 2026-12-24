@@ -36,6 +36,10 @@ pub(crate) fn enter_prop_get_fast(
     let slot_aux = cache.slot_aux;
     let slot = (slot_aux >> 32) as u32;
     if slot_aux as u32 != IcKind::Accessor as u32 || slot >= GETTER_SLOTS {
+        let &[_, g1] = vm.heap.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
+        if ((g1[1] >> 16) & 0xFF) == ObjectKind::Proxy as u64 {
+            return enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc);
+        }
         return enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc);
     }
     let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
@@ -45,13 +49,17 @@ pub(crate) fn enter_prop_get_fast(
     let kind = (g1[1] >> 16) & 0xFF;
     if word0 as u32 != cache.shape.0 {
         return if kind == ObjectKind::Proxy as u64 {
-            enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc)
+            enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc)
         } else {
             None
         };
     }
     if kind != ObjectKind::Ordinary as u64 {
-        return enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc);
+        return if kind == ObjectKind::Proxy as u64 {
+            enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc)
+        } else {
+            enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc)
+        };
     }
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
@@ -158,16 +166,6 @@ fn enter_prop_other(
         };
         return Some(push_accessor(vm, &target, obj, argument, dest, resume_pc));
     }
-    if argument.is_none() && header.kind == ObjectKind::Proxy {
-        return enter_proxy_get(
-            vm,
-            obj,
-            header.payload as u32,
-            cache.atom,
-            dest as u8,
-            resume_pc,
-        );
-    }
     enter_multi_accessor(vm, cache, header, id, obj, argument, dest, resume_pc)
 }
 
@@ -247,6 +245,7 @@ fn push_accessor_known(
     Resume::at_code(vm, &frame, target.code)
 }
 
+#[inline(never)]
 fn enter_proxy_get(
     vm: &mut Vm,
     proxy: Value,
@@ -258,6 +257,13 @@ fn enter_proxy_get(
     if is_private_atom(atom) {
         return None;
     }
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let caller = vm.frames.last()?;
+    if depth >= caller.call_depth(limit) {
+        return None;
+    }
+    let below = caller.reg_end as usize;
     let data = *vm.heap.proxies.get_raw(payload)?;
     if data.revoked || !answers_itself(vm, data.target) {
         return None;
@@ -265,7 +271,6 @@ fn enter_proxy_get(
     let trap = plain_object::read_get_trap(vm, payload, data)??;
     let target = find_plain(vm, trap.as_object()?)?;
     let key_value = atom_key_value(vm, atom);
-    let below = vm.register_top();
     let base = below + NOTE;
     if let Some(caller) = vm.frames.last_mut() {
         caller.reg_end = base as u32;
@@ -277,10 +282,17 @@ fn enter_proxy_get(
         ..Place::new(base, 3)
     };
     let frame = start::push(vm, &target, place);
-    if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
-        *saved = [data.target, atom_note(atom), Value::UNDEFINED];
+    if let Some(slots) = vm.regs[below..].first_chunk_mut::<7>() {
+        *slots = [
+            data.target,
+            atom_note(atom),
+            Value::UNDEFINED,
+            data.handler,
+            data.target,
+            key_value,
+            proxy,
+        ];
     }
-    start::pass(vm, base, data.handler, [data.target, key_value, proxy]);
     Some(Resume::at_code(vm, &frame, target.code))
 }
 

@@ -314,3 +314,47 @@ fn poly_and_mega_accessors_stay_in_loop() {
         assert_eq!(total(Event::NestedRun) - nested, 1);
     }
 }
+
+#[test]
+fn proxy_get_direct_entry_and_polymorphic_accessor_site() {
+    let source = r#"(() => {
+        const t = { a: 1, b: 2 };
+        const h = { get(target, key) { return target[key] + 10; } };
+        const p = new Proxy(t, h);
+        const readA = (x) => x.a;
+        let sum = 0;
+        for (let i = 0; i < 6; i++) sum += readA(p);
+        h.get = (target, key) => target[key] + 100;
+        const afterSwap = readA(p);
+        delete h.get;
+        const afterDel = readA(p);
+        const proto = { get k() { return 50; } };
+        const plain = Object.create(proto);
+        const np = new Proxy({ k: 7 }, { get(target, key) { return target[key] * 3; } });
+        np.other = 1;
+        const readK = (x) => x.k;
+        const poly = [readK(plain), readK(plain), readK(np), readK(plain), readK(np)].join(",");
+        const ft = { x: 1 };
+        const fp = new Proxy(ft, { get(target, key) { Object.freeze(target); return 999; } });
+        let freezeErr = "";
+        try { void fp.x; } catch (e) { freezeErr = e.name; }
+        const nct = {};
+        Object.defineProperty(nct, "x", { value: 4, writable: false, configurable: false });
+        const ncp = new Proxy(nct, { get(target, key) { return key === "x" ? 4 : 0; } });
+        const ncOk = ncp.x;
+        const rev = Proxy.revocable({ a: 1 }, { get(target, key) { return target[key]; } });
+        const beforeRev = readA(rev.proxy);
+        rev.revoke();
+        let revErr = "";
+        try { readA(rev.proxy); } catch (e) { revErr = e.name; }
+        const bigT = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9 };
+        const bigP = new Proxy(bigT, { get(target, key) { return target[key]; } });
+        const bigOut = bigP.p0 + ":" + bigP.p9;
+        return [sum, afterSwap, afterDel, poly, freezeErr, ncOk, beforeRev, revErr, bigOut]
+            .join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("proxy_get"),
+        "66|101|1|50,50,21,50,21|TypeError|4|1|TypeError|0:9"
+    );
+}
