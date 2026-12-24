@@ -249,16 +249,18 @@ impl WordWidths {
         let mut bucket = Self::home(key, mask);
         loop {
             let [low, high] = *pairs.get(bucket)?;
-            if low.key == key {
-                return Some((low.width, low.trailing));
+            let low_diff = low.key ^ key;
+            let high_diff = high.key ^ key;
+            // The minimum diff is zero when either slot matches, so one branch checks both.
+            if low_diff.min(high_diff) == 0 {
+                let (width, trailing) = if low_diff == 0 {
+                    (low.width, low.trailing)
+                } else {
+                    (high.width, high.trailing)
+                };
+                return Some((width, trailing));
             }
-            if low.key == 0 {
-                return None;
-            }
-            if high.key == key {
-                return Some((high.width, high.trailing));
-            }
-            if high.key == 0 {
+            if low.key == 0 || high.key == 0 {
                 return None;
             }
             bucket = (bucket + 1) & mask;
@@ -1453,11 +1455,22 @@ pub(super) fn resolve_pick(
     qs_index: u32,
     ch: char,
 ) -> (i32, f32) {
-    let code = ch as u32;
-    let index = code as usize;
     let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
         return (-1, 0.0);
     };
+    resolve_pick_qs(qs, text, boxes, style_id, ch)
+}
+
+/// The font and weight of a segment whose first character is `ch`, cached in `qs`.
+fn resolve_pick_qs(
+    qs: &mut QuickStyle,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    ch: char,
+) -> (i32, f32) {
+    let code = ch as u32;
+    let index = code as usize;
     let pick = if code < 128 {
         qs.picks[index]
     } else {
@@ -1894,27 +1907,26 @@ fn measure_segment<const RARE: bool>(
     if RARE {
         quick.rare_facts.clear();
     }
+    let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
+        return None;
+    };
     let (font, weight) = match face {
         Some(face) => face,
         None => {
             let first_char = segment.chars().next().unwrap_or(' ');
             let code = first_char as usize;
             let picked = if code < 128 {
-                quick
-                    .style_list
-                    .get(qs_index as usize)
-                    .map(|qs| qs.picks[code])
+                Some(qs.picks[code])
             } else {
                 None
             };
             let (font, weight) = match picked {
                 Some(pick) if pick.font != -2 => (pick.font, pick.weight),
-                _ => resolve_pick(quick, text, boxes, style_id, qs_index, first_char),
+                _ => resolve_pick_qs(qs, text, boxes, style_id, first_char),
             };
             if !segment.is_ascii() {
                 for ch in segment.chars().skip(1) {
-                    let (other, other_weight) =
-                        resolve_pick(quick, text, boxes, style_id, qs_index, ch);
+                    let (other, other_weight) = resolve_pick_qs(qs, text, boxes, style_id, ch);
                     if other != font || other_weight.to_bits() != weight.to_bits() {
                         return None;
                     }
@@ -1924,24 +1936,14 @@ fn measure_segment<const RARE: bool>(
         }
     };
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
-    let Some(qs) = quick.style_list.get(qs_index as usize) else {
-        return None;
-    };
     let (known, anywhere, spacing_trim, shape_key) = (
         qs.metrics.iter().find(|entry| entry.0 == font_key).copied(),
         qs.anywhere,
         qs.spacing_trim,
         qs.shape_key,
     );
-    let (over, under, line_height) = match known {
-        Some((_, over, under, line_height)) => (over, under, line_height),
-        None => segment_metrics(quick, text, boxes.style_by_id(style_id), qs_index, font_key),
-    };
     let generation = text.fonts.generation();
     let weight_bits = weight.to_bits();
-    let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
-        return None;
-    };
     let mut key = if qs.key_cached
         && qs.key_gen == generation
         && qs.key_font == font as u32
@@ -1959,6 +1961,10 @@ fn measure_segment<const RARE: bool>(
         qs.key_weight = weight_bits;
         qs.key_prefix = prefix;
         prefix
+    };
+    let (over, under, line_height) = match known {
+        Some((_, over, under, line_height)) => (over, under, line_height),
+        None => segment_metrics(quick, text, boxes.style_by_id(style_id), qs_index, font_key),
     };
     key = fnv_segment(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
