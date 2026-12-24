@@ -735,13 +735,16 @@ const PARA_RTL: u8 = 8;
 const PARA_PLAIN: u8 = 16;
 
 /// Where a paragraph's cached items sit, with the quick flags of its events.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct ParaEntry {
     range: ParaRange,
     flags: u8,
     /// The lines of the last width they were broken at, with that width's bits.
-    lines: Option<(u32, Lines)>,
+    lines: Option<Box<(u32, Lines)>>,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<(u64, ParaEntry)>() == 48);
 
 fn kind_code(kind: Kind) -> u8 {
     match kind {
@@ -3127,19 +3130,19 @@ fn set_para_flags(quick: &mut Quick, flags: u8) {
 }
 
 /// Load a cached paragraph by identity: its items, alignment groups and event flags.
-fn load_para_entry(quick: &mut Quick, entry: ParaEntry) -> bool {
-    let (start, len) = (entry.range.align.start(), entry.range.align.len());
+fn load_para_entry(quick: &mut Quick, range: ParaRange, flags: u8) -> bool {
+    let (start, len) = (range.align.start(), range.align.len());
     let end = match start.checked_add(len) {
         Some(end) if end <= quick.table.para_align.len() => end,
         _ => return false,
     };
-    if !load_para_items(quick, entry.range) {
+    if !load_para_items(quick, range) {
         return false;
     }
     let groups = &quick.table.para_align[start..end];
     quick.alignment.clear();
     quick.alignment.restore(groups);
-    set_para_flags(quick, entry.flags);
+    set_para_flags(quick, flags);
     true
 }
 
@@ -3147,18 +3150,19 @@ fn load_para_entry(quick: &mut Quick, entry: ParaEntry) -> bool {
 fn cached_lines(
     quick: &mut Quick,
     ident: u64,
-    entry: ParaEntry,
+    range: ParaRange,
+    flags: u8,
+    cached: Option<(u32, Lines)>,
     style: &BoxStyle,
     block_qs: u32,
     inline: f32,
     floats: &mut Option<FloatBand<'_>>,
 ) -> Option<Lines> {
-    let range = entry.range;
     let (start, len) = (range.align.start(), range.align.len());
     let end = start.checked_add(len)?;
     let no_floats = floats.is_none();
     let bits = inline.to_bits();
-    let reused = no_floats && entry.lines.is_some_and(|(at, _)| at == bits);
+    let reused = no_floats && cached.is_some_and(|(at, _)| at == bits);
     let lines = {
         let Quick {
             table,
@@ -3171,7 +3175,7 @@ fn cached_lines(
         alignment.clear();
         alignment.restore(groups);
         if reused {
-            entry.lines?.1
+            cached?.1
         } else {
             let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
             let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
@@ -3180,7 +3184,7 @@ fn cached_lines(
                 && groups.is_empty()
                 && cfg.wrap
                 && !cfg.break_word
-                && entry.flags & PARA_PLAIN != 0;
+                && flags & PARA_PLAIN != 0;
             if plain {
                 break_lines_para_plain(&view, &cfg, line_state)
             } else {
@@ -3190,7 +3194,7 @@ fn cached_lines(
     };
     if no_floats {
         if let Some(entry) = quick.table.para_id.get_mut(&ident) {
-            entry.lines = Some((bits, lines));
+            entry.lines = Some(Box::new((bits, lines)));
         }
     }
     Some(lines)
@@ -5058,17 +5062,27 @@ pub(super) fn find(
     );
     if !cacheable || dirty {
         quick.table.para_id.remove(&ident);
-    } else if let Some(entry) = quick.table.para_id.get(&ident).copied() {
+    } else if let Some(entry) = quick.table.para_id.get(&ident) {
+        let (range, flags) = (entry.range, entry.flags);
+        let cached = entry.lines.as_deref().copied();
         if matches!(style.overflow_wrap, OverflowWrap::Normal) {
-            if let Some(lines) =
-                cached_lines(quick, ident, entry, style, block_qs, inline, &mut floats)
-            {
-                set_para_flags(quick, entry.flags);
+            if let Some(lines) = cached_lines(
+                quick,
+                ident,
+                range,
+                flags,
+                cached,
+                style,
+                block_qs,
+                inline,
+                &mut floats,
+            ) {
+                set_para_flags(quick, flags);
                 quick.quick_paragraphs += 1;
                 return Some(lines);
             }
             quick.table.para_id.remove(&ident);
-        } else if load_para_entry(quick, entry) {
+        } else if load_para_entry(quick, range, flags) {
             if overflow_refused(quick, style, inline) {
                 quick.fail(doc, nodes, R_OVERFLOW);
                 return None;
