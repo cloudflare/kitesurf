@@ -81,7 +81,15 @@ pub fn parse_length_or_pct(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<ResolvedLengthPct> {
-    eval_calc(input, ctx, limits)
+    let trimmed = input.trim();
+    if let Some(raw) = trimmed.strip_suffix('%') {
+        if let Ok(pct) = raw.parse::<f32>() {
+            if pct.is_finite() {
+                return Some(ResolvedLengthPct::Pct(pct));
+            }
+        }
+    }
+    eval_calc(trimmed, ctx, limits)
 }
 
 /// Evaluate calc(), min(), max(), or clamp() with a px/percentage basis.

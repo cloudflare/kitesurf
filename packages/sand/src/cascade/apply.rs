@@ -8,14 +8,17 @@ mod parse;
 
 use std::borrow::Cow;
 
+use rustc_hash::FxHashMap;
+
 use crate::cascade::rule_index::CascadeKey;
 use crate::computed::{
-    BorderStyle, ComputedBox, DisplayMode, FloatSide, PaintStyle, PositionKind, RareLayout, Rgba8,
-    StyleId, StylePool,
+    BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, PaintStyle,
+    PositionKind, RareLayout, Rgba8, StyleId, StylePool,
 };
 use crate::limits::StyleLimits;
 use crate::properties::{
-    parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword, PropertyId,
+    expand_shorthand, lookup_shorthand, parse_css_wide, property_meta, resolve_logical_property,
+    CssWideKeyword, ExpandedDecl, PropertyId,
 };
 use crate::values::{substitute_vars, EvalContext};
 
@@ -39,6 +42,7 @@ pub struct WinnerDecl<'a> {
     pub property: PropertyId,
     pub custom_name: Option<&'a str>,
     pub value: &'a str,
+    pub pending_shorthand: Option<&'static str>,
 }
 
 struct ApplyState {
@@ -84,7 +88,7 @@ impl ApplyState {
             root_font_size: env.root_font_size,
             viewport_width: env.viewport_width,
             viewport_height: env.viewport_height,
-            line_height: self.box_style.line_height.unwrap_or(font_size * 1.2),
+            line_height: self.box_style.line_height_px().unwrap_or(font_size * 1.2),
             ch_ratio: env.ch_ratio,
             ex_ratio: env.ex_ratio,
             ic_ratio: env.ic_ratio,
@@ -92,7 +96,24 @@ impl ApplyState {
         }
     }
 
+    fn pair_overflow_axes(&mut self) {
+        let (ox, oy) = (self.box_style.overflow_x, self.box_style.overflow_y);
+        let ox_pairs = !matches!(ox, OverflowMode::Visible | OverflowMode::Clip);
+        let oy_pairs = !matches!(oy, OverflowMode::Visible | OverflowMode::Clip);
+        if ox == OverflowMode::Visible && oy_pairs {
+            self.box_style.overflow_x = OverflowMode::Auto;
+        } else if ox == OverflowMode::Clip && oy_pairs {
+            self.box_style.overflow_x = OverflowMode::Hidden;
+        }
+        if oy == OverflowMode::Visible && ox_pairs {
+            self.box_style.overflow_y = OverflowMode::Auto;
+        } else if oy == OverflowMode::Clip && ox_pairs {
+            self.box_style.overflow_y = OverflowMode::Hidden;
+        }
+    }
+
     fn finish(mut self, pool: &mut StylePool) -> StyleId {
+        self.pair_overflow_axes();
         let flex_or_grid_parent = matches!(
             self.parent_box.display,
             DisplayMode::Flex
@@ -145,10 +166,12 @@ impl ApplyState {
     }
 }
 
+type ShorthandCache<'a> = FxHashMap<(&'static str, &'a str), Option<Vec<ExpandedDecl>>>;
+
 /// Apply all winning declarations for one element and intern the result.
-pub fn apply_declarations(
+pub fn apply_declarations<'a>(
     parent: StyleId,
-    winners: &mut [WinnerDecl<'_>],
+    winners: &mut [WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
@@ -156,10 +179,15 @@ pub fn apply_declarations(
     winners.sort_by_key(|w| w.key);
     let mut state = ApplyState::new(parent, pool);
     apply_custom_pass(&mut state, winners, limits, pool);
-    apply_early_pass(&mut state, winners, env, limits, pool);
+    let mut cache: ShorthandCache<'a> = FxHashMap::default();
+    apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
     let ctx = state.eval_ctx(state.box_style.font_size, env);
     for decl in winners.iter() {
         if is_early_prop(decl.property) {
+            continue;
+        }
+        if decl.pending_shorthand.is_some() {
+            apply_pending(&mut state, decl, &ctx, env, limits, pool, &mut cache);
             continue;
         }
         let physical = resolve_logical_property(
@@ -173,13 +201,82 @@ pub fn apply_declarations(
             apply_wide(&mut state, physical, CssWideKeyword::Unset);
             continue;
         };
-        if let Some(wide) = parse_css_wide(&resolved) {
-            apply_wide(&mut state, physical, wide);
-            continue;
-        }
-        apply_one(&mut state, physical, &resolved, &ctx, env, limits, pool);
+        apply_resolved(&mut state, physical, &resolved, &ctx, env, limits, pool);
     }
     state.finish(pool)
+}
+
+fn apply_resolved(
+    state: &mut ApplyState,
+    physical: PropertyId,
+    resolved: &str,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) {
+    if let Some(wide) = parse_css_wide(resolved) {
+        apply_wide(state, physical, wide);
+        return;
+    }
+    apply_one(state, physical, resolved, ctx, env, limits, pool);
+}
+
+fn expand_pending(
+    raw: &str,
+    sh_name: &'static str,
+    custom_id: CustomPropsId,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) -> Option<Vec<ExpandedDecl>> {
+    let substituted = resolve_var_or_unset(raw, custom_id, limits, pool)?;
+    let shorthand = lookup_shorthand(sh_name)?;
+    expand_shorthand(shorthand, &substituted, limits)
+}
+
+fn pending_expansion<'a, 'c>(
+    decl: &WinnerDecl<'a>,
+    custom_id: CustomPropsId,
+    limits: &StyleLimits,
+    pool: &StylePool,
+    cache: &'c mut ShorthandCache<'a>,
+) -> Option<&'c ExpandedDecl> {
+    let sh_name = decl.pending_shorthand?;
+    let value = decl.value;
+    let expanded: &'c Option<Vec<ExpandedDecl>> = cache
+        .entry((sh_name, value))
+        .or_insert_with(|| expand_pending(value, sh_name, custom_id, limits, pool));
+    let list = expanded.as_ref()?;
+    list.iter()
+        .rev()
+        .find(|entry| entry.property == decl.property)
+}
+
+fn apply_pending<'a>(
+    state: &mut ApplyState,
+    decl: &WinnerDecl<'a>,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    cache: &mut ShorthandCache<'a>,
+) {
+    let physical = resolve_logical_property(
+        decl.property,
+        state.box_style.writing_mode,
+        state.box_style.direction,
+    );
+    let custom_id = state.box_style.custom_props;
+    let Some(entry) = pending_expansion(decl, custom_id, limits, pool, cache) else {
+        apply_wide(state, physical, CssWideKeyword::Unset);
+        return;
+    };
+    let target = resolve_logical_property(
+        entry.property,
+        state.box_style.writing_mode,
+        state.box_style.direction,
+    );
+    apply_resolved(state, target, &entry.value, ctx, env, limits, pool);
 }
 
 fn is_early_prop(prop: PropertyId) -> bool {
@@ -189,19 +286,19 @@ fn is_early_prop(prop: PropertyId) -> bool {
     )
 }
 
-fn contains_var(raw: &str) -> bool {
-    raw.as_bytes()
-        .windows(4)
-        .any(|w| w.eq_ignore_ascii_case(b"var("))
+fn contains_substitution(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let has = |needle: &[u8; 4]| bytes.windows(4).any(|w| w.eq_ignore_ascii_case(needle));
+    has(b"var(") || has(b"env(")
 }
 
 fn resolve_var_or_unset<'a>(
     raw: &'a str,
-    custom_id: crate::computed::CustomPropsId,
+    custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &StylePool,
 ) -> Option<Cow<'a, str>> {
-    if !contains_var(raw) {
+    if !contains_substitution(raw) {
         return Some(Cow::Borrowed(raw));
     }
     let lookup = |name: &str| {
@@ -254,12 +351,13 @@ fn apply_custom_pass(
     }
 }
 
-fn apply_early_pass(
+fn apply_early_pass<'a>(
     state: &mut ApplyState,
-    winners: &[WinnerDecl<'_>],
+    winners: &[WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &StylePool,
+    cache: &mut ShorthandCache<'a>,
 ) {
     let parent_ctx = state.eval_ctx(state.parent_box.font_size, env);
     for decl in winners {
@@ -269,36 +367,55 @@ fn apply_early_pass(
         ) {
             continue;
         }
+        if decl.pending_shorthand.is_some() {
+            let custom_id = state.box_style.custom_props;
+            let Some(entry) = pending_expansion(decl, custom_id, limits, pool, cache) else {
+                apply_wide(state, decl.property, CssWideKeyword::Unset);
+                continue;
+            };
+            apply_early_resolved(state, decl.property, &entry.value, &parent_ctx, limits);
+            continue;
+        }
         let Some(val) =
             resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
         else {
             apply_wide(state, decl.property, CssWideKeyword::Unset);
             continue;
         };
-        if let Some(wide) = parse_css_wide(&val) {
-            apply_wide(state, decl.property, wide);
-            continue;
+        apply_early_resolved(state, decl.property, &val, &parent_ctx, limits);
+    }
+}
+
+fn apply_early_resolved(
+    state: &mut ApplyState,
+    prop: PropertyId,
+    resolved: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) {
+    if let Some(wide) = parse_css_wide(resolved) {
+        apply_wide(state, prop, wide);
+        return;
+    }
+    match prop {
+        PropertyId::WritingMode => {
+            if let Some(wm) = parse::parse_writing_mode(resolved) {
+                state.box_style.writing_mode = wm;
+            }
         }
-        match decl.property {
-            PropertyId::WritingMode => {
-                if let Some(wm) = parse::parse_writing_mode(&val) {
-                    state.box_style.writing_mode = wm;
-                }
+        PropertyId::Direction => {
+            if let Some(dir) = parse::parse_direction(resolved) {
+                state.box_style.direction = dir;
             }
-            PropertyId::Direction => {
-                if let Some(dir) = parse::parse_direction(&val) {
-                    state.box_style.direction = dir;
-                }
-            }
-            PropertyId::FontSize => {
-                if let Some(px) =
-                    parse::parse_font_size(&val, state.parent_box.font_size, &parent_ctx, limits)
-                {
-                    state.box_style.font_size = px;
-                }
-            }
-            _ => {}
         }
+        PropertyId::FontSize => {
+            if let Some(px) =
+                parse::parse_font_size(resolved, state.parent_box.font_size, ctx, limits)
+            {
+                state.box_style.font_size = px;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -803,7 +920,10 @@ fn apply_one(
             }
         }
         WordBreak => {
-            if let Some(x) = parse::parse_word_break(v) {
+            if v.trim().eq_ignore_ascii_case("break-word") {
+                s.box_style.word_break = crate::computed::WordBreak::Normal;
+                s.box_style.overflow_wrap = crate::computed::OverflowWrap::Anywhere;
+            } else if let Some(x) = parse::parse_word_break(v) {
                 s.box_style.word_break = x;
             }
         }

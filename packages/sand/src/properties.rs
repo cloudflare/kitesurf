@@ -8,7 +8,7 @@ pub mod logical;
 pub mod shorthand;
 
 pub use logical::resolve_logical_property;
-pub use shorthand::expand_shorthand;
+pub use shorthand::{expand_shorthand, shorthand_longhands};
 
 /// Static metadata for one longhand property.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

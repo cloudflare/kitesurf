@@ -66,7 +66,7 @@ impl StylePool {
             "font-size" => fmt_px(style.font_size),
             "font-weight" => fmt_num(style.font_weight),
             "font-style" => style.font_style.as_str().to_owned(),
-            "line-height" => fmt_line_height(style.line_height),
+            "line-height" => fmt_line_height(style.line_height_px()),
             "text-align" => style.text_align.as_str().to_owned(),
             "white-space" => style.white_space.as_str().to_owned(),
             "z-index" => fmt_z_index(rare.z_index),

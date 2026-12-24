@@ -67,6 +67,17 @@ pub enum PseudoElement {
     Backdrop,
     Slotted,
     Part,
+    FileSelectorButton,
+    Cue,
+    DetailsContent,
+    TargetText,
+    SearchText,
+    GrammarError,
+    SpellingError,
+    ViewTransition,
+    Highlight,
+    Checkmark,
+    PickerIcon,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

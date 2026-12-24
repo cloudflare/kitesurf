@@ -252,6 +252,103 @@ fn features_and_limits() {
 }
 
 #[test]
+fn standard_pseudo_elements() {
+    let list = parse("*, ::after, ::before, ::backdrop, ::file-selector-button");
+    assert_eq!(list.selectors.len(), 5);
+    assert_eq!(list.selectors[0].pseudo_element, None);
+    assert_eq!(list.selectors[1].pseudo_element, Some(PseudoElement::After));
+    assert_eq!(
+        list.selectors[2].pseudo_element,
+        Some(PseudoElement::Before)
+    );
+    assert_eq!(
+        list.selectors[3].pseudo_element,
+        Some(PseudoElement::Backdrop)
+    );
+    assert_eq!(
+        list.selectors[4].pseudo_element,
+        Some(PseudoElement::FileSelectorButton)
+    );
+    let cases = [
+        ("::details-content", PseudoElement::DetailsContent),
+        ("::grammar-error", PseudoElement::GrammarError),
+        ("::view-transition", PseudoElement::ViewTransition),
+        (
+            "::view-transition-group(root)",
+            PseudoElement::ViewTransition,
+        ),
+        ("::checkmark", PseudoElement::Checkmark),
+        ("::slotted(span)", PseudoElement::Slotted),
+        ("::highlight(match)", PseudoElement::Highlight),
+        ("::PART(foo)", PseudoElement::Part),
+    ];
+    for (source, element) in cases {
+        assert_eq!(compile(source).pseudo_element, Some(element), "{source}");
+    }
+    for bogus in ["::bogus", "::bogus(x)"] {
+        assert_eq!(
+            parse_selector_list(bogus, &StyleLimits::default()).unwrap_err(),
+            SelectorParseError::UnknownPseudoElement
+        );
+    }
+}
+
+struct ScopedDom<'a> {
+    dom: &'a TestDom,
+    root_calls: std::cell::Cell<usize>,
+}
+
+#[rustfmt::skip]
+impl DomView for ScopedDom<'_> {
+    fn node_count(&self) -> usize { self.dom.node_count() }
+    fn root(&self) -> NodeId { self.root_calls.set(self.root_calls.get() + 1); self.dom.root() }
+    fn parent(&self, node: NodeId) -> Option<NodeId> { self.dom.parent(node) }
+    fn first_child(&self, node: NodeId) -> Option<NodeId> { self.dom.first_child(node) }
+    fn last_child(&self, node: NodeId) -> Option<NodeId> { self.dom.last_child(node) }
+    fn prev_sibling(&self, node: NodeId) -> Option<NodeId> { self.dom.prev_sibling(node) }
+    fn next_sibling(&self, node: NodeId) -> Option<NodeId> { self.dom.next_sibling(node) }
+    fn is_element(&self, node: NodeId) -> bool { self.dom.is_element(node) }
+    fn is_text(&self, node: NodeId) -> bool { self.dom.is_text(node) }
+    fn is_empty_for_pseudo(&self, node: NodeId) -> bool { self.dom.is_empty_for_pseudo(node) }
+    fn tag_name(&self, node: NodeId) -> Option<&str> { self.dom.tag_name(node) }
+    fn tag_atom(&self, node: NodeId) -> Option<crate::AtomId> { self.dom.tag_atom(node) }
+    fn namespace(&self, node: NodeId) -> NamespaceId { self.dom.namespace(node) }
+    fn id_str(&self, node: NodeId) -> Option<&str> { self.dom.id_str(node) }
+    fn id_atom(&self, node: NodeId) -> Option<crate::AtomId> { self.dom.id_atom(node) }
+    fn has_class(&self, node: NodeId, class: &str, ci: bool) -> bool { self.dom.has_class(node, class, ci) }
+    fn for_each_class(&self, node: NodeId, f: &mut dyn FnMut(&str)) { self.dom.for_each_class(node, f) }
+    fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> { self.dom.attr_value(node, name) }
+    fn element_state(&self, node: NodeId) -> ElementState { self.dom.element_state(node) }
+    fn inline_style(&self, node: NodeId) -> Option<&str> { self.dom.inline_style(node) }
+}
+
+#[test]
+fn scoped_has_does_not_walk_unrelated_subtrees() {
+    let mut f = fixture();
+    f.dom.set_attr(f.span, "class", "y");
+    let unrelated = f.dom.create_element("section");
+    let deep = f.dom.create_element("em");
+    f.dom.set_attr(deep, "class", "deep");
+    f.dom.append_child(unrelated, deep);
+    f.dom.append_child(f.html, unrelated);
+    let scoped = ScopedDom {
+        dom: &f.dom,
+        root_calls: std::cell::Cell::new(0),
+    };
+    let has = |node: NodeId, source: &str| {
+        let selector = compile(source);
+        matches_selector(&scoped, node, &selector, &MatchContext::default())
+    };
+    assert!(has(f.div, ":has(> .first)"));
+    assert!(!has(unrelated, ":has(> .first)"));
+    assert!(has(f.p2, ":has(+ .y)"));
+    assert!(!has(f.p1, ":has(+ .y)"));
+    assert!(!has(f.div, ":has(.deep)"));
+    assert!(has(unrelated, ":has(.deep)"));
+    assert_eq!(scoped.root_calls.get(), 0);
+}
+
+#[test]
 fn hex_escapes_in_identifiers() {
     assert_eq!(
         compile(".\\31 a").rightmost,

@@ -6,7 +6,7 @@
 
 use super::PropertyId::*;
 use super::ShorthandId::*;
-use super::{parse_css_wide, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId};
+use super::{lookup_shorthand, parse_css_wide, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId};
 use crate::limits::StyleLimits;
 use crate::values::parse_color;
 
@@ -23,7 +23,7 @@ pub fn expand_shorthand(
     if let Some(keyword) = parse_css_wide(raw) {
         let text = css_wide_text(keyword);
         return Some(
-            shorthand_longhands(shorthand)
+            longhands_for(shorthand)
                 .iter()
                 .map(|&id| decl(id, text))
                 .collect(),
@@ -54,59 +54,74 @@ fn decl(property: PropertyId, value: &str) -> ExpandedDecl {
 }
 
 macro_rules! longhands {
-    ($($shorthand:ident => [$($longhand:ident),*];)*) => {
-        fn shorthand_longhands(shorthand: ShorthandId) -> &'static [PropertyId] {
+    ($($shorthand:ident $name:literal => [$($longhand:ident),*];)*) => {
+        fn longhands_for(shorthand: ShorthandId) -> &'static [PropertyId] {
             match shorthand {
                 $(ShorthandId::$shorthand => &[$(PropertyId::$longhand),*],)*
+            }
+        }
+
+        fn shorthand_name(shorthand: ShorthandId) -> &'static str {
+            match shorthand {
+                $(ShorthandId::$shorthand => $name,)*
             }
         }
     };
 }
 
 longhands! {
-    Margin => [MarginTop, MarginRight, MarginBottom, MarginLeft];
-    Padding => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
-    Inset => [Top, Right, Bottom, Left];
-    Border => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth,
+    Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
+    Padding "padding" => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
+    Inset "inset" => [Top, Right, Bottom, Left];
+    Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth,
         BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle,
         BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
-    BorderWidth => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
-    BorderStyle => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
-    BorderColor => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
-    BorderTop => [BorderTopWidth, BorderTopStyle, BorderTopColor];
-    BorderRight => [BorderRightWidth, BorderRightStyle, BorderRightColor];
-    BorderBottom => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
-    BorderLeft => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
-    BorderRadius => [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius];
-    Background => [BackgroundColor];
-    Font => [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
-    Flex => [FlexGrow, FlexShrink, FlexBasis];
-    FlexFlow => [FlexDirection, FlexWrap];
-    Gap => [RowGap, ColumnGap];
-    GridGap => [RowGap, ColumnGap];
-    Overflow => [OverflowX, OverflowY];
-    PlaceContent => [AlignContent, JustifyContent];
-    PlaceItems => [AlignItems, JustifyItems];
-    PlaceSelf => [AlignSelf, JustifySelf];
-    Outline => [OutlineWidth, OutlineStyle, OutlineColor];
-    TextDecoration => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
-    ListStyle => [ListStyleType, ListStylePosition, ListStyleImage];
-    MarginBlock => [MarginBlockStart, MarginBlockEnd];
-    MarginInline => [MarginInlineStart, MarginInlineEnd];
-    PaddingBlock => [PaddingBlockStart, PaddingBlockEnd];
-    PaddingInline => [PaddingInlineStart, PaddingInlineEnd];
-    InsetBlock => [InsetBlockStart, InsetBlockEnd];
-    InsetInline => [InsetInlineStart, InsetInlineEnd];
-    BorderBlock => [BorderBlockStartWidth, BorderBlockEndWidth, BorderBlockStartStyle,
+    BorderWidth "border-width" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
+    BorderStyle "border-style" => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
+    BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderTop "border-top" => [BorderTopWidth, BorderTopStyle, BorderTopColor];
+    BorderRight "border-right" => [BorderRightWidth, BorderRightStyle, BorderRightColor];
+    BorderBottom "border-bottom" => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
+    BorderLeft "border-left" => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
+    BorderRadius "border-radius" => [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius];
+    Background "background" => [BackgroundColor];
+    Font "font" => [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
+    Flex "flex" => [FlexGrow, FlexShrink, FlexBasis];
+    FlexFlow "flex-flow" => [FlexDirection, FlexWrap];
+    Gap "gap" => [RowGap, ColumnGap];
+    GridGap "grid-gap" => [RowGap, ColumnGap];
+    Overflow "overflow" => [OverflowX, OverflowY];
+    PlaceContent "place-content" => [AlignContent, JustifyContent];
+    PlaceItems "place-items" => [AlignItems, JustifyItems];
+    PlaceSelf "place-self" => [AlignSelf, JustifySelf];
+    Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
+    TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
+    ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
+    MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
+    MarginInline "margin-inline" => [MarginInlineStart, MarginInlineEnd];
+    PaddingBlock "padding-block" => [PaddingBlockStart, PaddingBlockEnd];
+    PaddingInline "padding-inline" => [PaddingInlineStart, PaddingInlineEnd];
+    InsetBlock "inset-block" => [InsetBlockStart, InsetBlockEnd];
+    InsetInline "inset-inline" => [InsetInlineStart, InsetInlineEnd];
+    BorderBlock "border-block" => [BorderBlockStartWidth, BorderBlockEndWidth, BorderBlockStartStyle,
         BorderBlockEndStyle, BorderBlockStartColor, BorderBlockEndColor];
-    BorderInline => [BorderInlineStartWidth, BorderInlineEndWidth, BorderInlineStartStyle,
+    BorderInline "border-inline" => [BorderInlineStartWidth, BorderInlineEndWidth, BorderInlineStartStyle,
         BorderInlineEndStyle, BorderInlineStartColor, BorderInlineEndColor];
-    BorderBlockWidth => [BorderBlockStartWidth, BorderBlockEndWidth];
-    BorderInlineWidth => [BorderInlineStartWidth, BorderInlineEndWidth];
-    BorderBlockStyle => [BorderBlockStartStyle, BorderBlockEndStyle];
-    BorderInlineStyle => [BorderInlineStartStyle, BorderInlineEndStyle];
-    BorderBlockColor => [BorderBlockStartColor, BorderBlockEndColor];
-    BorderInlineColor => [BorderInlineStartColor, BorderInlineEndColor];
+    BorderBlockWidth "border-block-width" => [BorderBlockStartWidth, BorderBlockEndWidth];
+    BorderInlineWidth "border-inline-width" => [BorderInlineStartWidth, BorderInlineEndWidth];
+    BorderBlockStyle "border-block-style" => [BorderBlockStartStyle, BorderBlockEndStyle];
+    BorderInlineStyle "border-inline-style" => [BorderInlineStartStyle, BorderInlineEndStyle];
+    BorderBlockColor "border-block-color" => [BorderBlockStartColor, BorderBlockEndColor];
+    BorderInlineColor "border-inline-color" => [BorderInlineStartColor, BorderInlineEndColor];
+}
+
+/// Canonical lowercase name and longhands for a shorthand property name.
+pub fn shorthand_longhands(name: &str) -> Option<(&'static str, &'static [PropertyId])> {
+    if name.trim().eq_ignore_ascii_case("grid-template") {
+        return Some(("grid-template", &[GridTemplateColumns, GridTemplateRows]));
+    }
+    let shorthand = lookup_shorthand(name)?;
+    Some((shorthand_name(shorthand), longhands_for(shorthand)))
 }
 
 fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
@@ -746,5 +761,26 @@ mod tests {
         let border = values(BorderBlock, "1px solid red");
         assert_eq!(border, ["1px", "solid", "red", "1px", "solid", "red"]);
         assert_eq!(props(BorderInline, "red").len(), 6);
+    }
+
+    #[test]
+    fn shorthand_longhand_table() {
+        let flex = shorthand_longhands("FLEX");
+        assert_eq!(flex, Some(("flex", &[FlexGrow, FlexShrink, FlexBasis][..])));
+        let border = shorthand_longhands(" border ");
+        assert_eq!(
+            border.map(|(name, ids)| (name, ids.len())),
+            Some(("border", 12))
+        );
+        let template = shorthand_longhands("grid-template");
+        assert_eq!(
+            template,
+            Some((
+                "grid-template",
+                &[GridTemplateColumns, GridTemplateRows][..]
+            ))
+        );
+        assert!(shorthand_longhands("margin-top").is_none());
+        assert!(shorthand_longhands("bogus").is_none());
     }
 }

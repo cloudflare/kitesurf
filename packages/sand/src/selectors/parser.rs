@@ -394,11 +394,28 @@ impl<'a> Parser<'a> {
             out.pseudo_element = Some(PseudoElement::Part);
             return Ok(());
         }
-        let element = PSEUDO_ELEMENTS
+        let functional = FUNCTIONAL_PSEUDO_ELEMENTS
             .iter()
             .find(|(entry, _)| *entry == name)
-            .map(|(_, element)| *element)
-            .ok_or(UnknownPseudoElement)?;
+            .map(|(_, element)| *element);
+        let element = match functional {
+            Some(element) => {
+                if self.take_paren()?.trim().is_empty() {
+                    return Err(UnexpectedToken);
+                }
+                element
+            }
+            None => {
+                if self.peek() == Some(b'(') {
+                    return Err(UnknownPseudoElement);
+                }
+                PSEUDO_ELEMENTS
+                    .iter()
+                    .find(|(entry, _)| *entry == name)
+                    .map(|(_, element)| *element)
+                    .ok_or(UnknownPseudoElement)?
+            }
+        };
         out.pseudo_element = Some(element);
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         Ok(())
@@ -599,6 +616,15 @@ const PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
     ("before", PseudoElement::Before), ("after", PseudoElement::After), ("marker", PseudoElement::Marker),
     ("first-line", PseudoElement::FirstLine), ("first-letter", PseudoElement::FirstLetter),
     ("placeholder", PseudoElement::Placeholder), ("selection", PseudoElement::Selection), ("backdrop", PseudoElement::Backdrop),
+    ("file-selector-button", PseudoElement::FileSelectorButton), ("cue", PseudoElement::Cue), ("details-content", PseudoElement::DetailsContent),
+    ("target-text", PseudoElement::TargetText), ("search-text", PseudoElement::SearchText), ("grammar-error", PseudoElement::GrammarError),
+    ("spelling-error", PseudoElement::SpellingError), ("view-transition", PseudoElement::ViewTransition), ("checkmark", PseudoElement::Checkmark), ("picker-icon", PseudoElement::PickerIcon),
+];
+
+#[rustfmt::skip]
+const FUNCTIONAL_PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
+    ("slotted", PseudoElement::Slotted), ("highlight", PseudoElement::Highlight), ("view-transition-group", PseudoElement::ViewTransition),
+    ("view-transition-image-pair", PseudoElement::ViewTransition), ("view-transition-old", PseudoElement::ViewTransition), ("view-transition-new", PseudoElement::ViewTransition),
 ];
 
 #[rustfmt::skip]

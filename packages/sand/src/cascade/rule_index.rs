@@ -6,10 +6,13 @@
 
 use rustc_hash::FxHashMap;
 
+use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
 use crate::dom::MediaEnv;
 use crate::limits::StyleLimits;
-use crate::properties::{expand_shorthand, lookup_property, lookup_shorthand, PropertyId};
+use crate::properties::{
+    expand_shorthand, lookup_property, lookup_shorthand, shorthand_longhands, PropertyId,
+};
 use crate::selectors::{parse_selector_list, CompiledSelector, RightmostKey, SelectorList, Specificity};
 use crate::syntax::{parse_stylesheet, AtRule, RawDecl, Rule, StyleRule};
 
@@ -67,6 +70,7 @@ pub struct IndexedDecl {
     pub custom_name: Option<String>,
     pub value: String,
     pub important: bool,
+    pub pending_shorthand: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,19 +83,52 @@ pub struct IndexedRule {
     pub decl_len: u32,
     pub scope_root: Option<SelectorList>,
     pub scope_limit: Option<SelectorList>,
+    pub bloom_safe: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct RuleIndex {
     pub rules: Vec<IndexedRule>,
     pub decls: Vec<IndexedDecl>,
-    pub by_id: FxHashMap<String, Vec<u32>>,
-    pub by_class: FxHashMap<String, Vec<u32>>,
-    pub by_tag: FxHashMap<String, Vec<u32>>,
+    pub atoms: AtomTable,
+    pub bucket_rules: Vec<u32>,
+    pub id_ranges: FxHashMap<AtomId, (u32, u32)>,
+    pub class_ranges: FxHashMap<AtomId, (u32, u32)>,
+    pub tag_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub by_attr: Vec<u32>,
     pub universal: Vec<u32>,
     pub has_structural_rules: bool,
     pub has_attr_rules: bool,
+}
+
+impl RuleIndex {
+    pub fn rules_for_id(&self, id: &str) -> &[u32] {
+        self.rules_for(&self.id_ranges, id)
+    }
+
+    pub fn rules_for_class(&self, class: &str) -> &[u32] {
+        self.rules_for(&self.class_ranges, class)
+    }
+
+    pub fn rules_for_tag(&self, tag_lower: &str) -> &[u32] {
+        self.rules_for(&self.tag_ranges, tag_lower)
+    }
+
+    pub fn universal_rules(&self) -> &[u32] {
+        &self.universal
+    }
+
+    fn rules_for(&self, ranges: &FxHashMap<AtomId, (u32, u32)>, key: &str) -> &[u32] {
+        let Some(atom) = self.atoms.get(key) else {
+            return &[];
+        };
+        let Some(&(start, len)) = ranges.get(&atom) else {
+            return &[];
+        };
+        let start = start as usize;
+        let end = start.saturating_add(len as usize);
+        self.bucket_rules.get(start..end).unwrap_or(&[])
+    }
 }
 
 pub fn build_rule_index<M: MediaEnv>(
@@ -104,6 +141,7 @@ pub fn build_rule_index<M: MediaEnv>(
         media,
         limits,
         index: RuleIndex::default(),
+        buckets: BucketBuilder::default(),
         layers: Vec::new(),
         source_order: 0,
     };
@@ -112,7 +150,7 @@ pub fn build_rule_index<M: MediaEnv>(
     for sheet in author_sheets {
         builder.add_sheet(sheet, Origin::Author);
     }
-    builder.index
+    builder.finish()
 }
 
 pub fn expand_raw_decl(
@@ -123,33 +161,53 @@ pub fn expand_raw_decl(
     out: &mut Vec<IndexedDecl>,
 ) {
     let (name, value) = (name.trim(), value.trim());
-    let mut push = |property: PropertyId, custom_name: Option<String>, value: String| {
+    let mut push = |property: PropertyId,
+                    custom_name: Option<String>,
+                    value: String,
+                    pending_shorthand: Option<&'static str>| {
         out.push(IndexedDecl {
             property,
             custom_name,
             value,
             important,
+            pending_shorthand,
         });
     };
     if name.starts_with("--") {
         let custom_name = Some(name.to_owned());
-        push(PropertyId::Custom, custom_name, value.to_owned());
+        push(PropertyId::Custom, custom_name, value.to_owned(), None);
         return;
     }
     if name.is_empty() || value.is_empty() {
         return;
     }
+    if let Some((canonical, longhands)) = shorthand_longhands(name) {
+        if contains_substitution(value) {
+            for &property in longhands {
+                push(property, None, value.to_owned(), Some(canonical));
+            }
+            return;
+        }
+    }
     if let Some(shorthand) = lookup_shorthand(name) {
         if let Some(expanded) = expand_shorthand(shorthand, value, limits) {
             for decl in expanded {
-                push(decl.property, None, decl.value);
+                push(decl.property, None, decl.value, None);
             }
         }
         return;
     }
     if let Some(property) = lookup_property(name) {
-        push(property, None, value.to_owned());
+        push(property, None, value.to_owned(), None);
     }
+}
+
+fn contains_substitution(value: &str) -> bool {
+    value.as_bytes().windows(4).any(|window| {
+        window[3] == b'('
+            && (window[..3].eq_ignore_ascii_case(b"var")
+                || window[..3].eq_ignore_ascii_case(b"env"))
+    })
 }
 
 fn layer_rank(layers: &mut Vec<String>, name: &str) -> u16 {
@@ -186,8 +244,29 @@ struct Builder<'a, M: MediaEnv> {
     media: &'a M,
     limits: &'a StyleLimits,
     index: RuleIndex,
+    buckets: BucketBuilder,
     layers: Vec<String>,
     source_order: u32,
+}
+
+#[derive(Default)]
+struct BucketBuilder {
+    atoms: AtomTable,
+    ids: FxHashMap<AtomId, Vec<u32>>,
+    classes: FxHashMap<AtomId, Vec<u32>>,
+    tags: FxHashMap<AtomId, Vec<u32>>,
+}
+
+impl BucketBuilder {
+    fn push(&mut self, key: &RightmostKey, idx: u32) {
+        let (atom, map) = match key {
+            RightmostKey::Id(id) => (self.atoms.intern(id), &mut self.ids),
+            RightmostKey::Class(class) => (self.atoms.intern(class), &mut self.classes),
+            RightmostKey::Tag(tag) => (self.atoms.intern_ascii_lowercase(tag), &mut self.tags),
+            RightmostKey::Attr(_) | RightmostKey::Universal => return,
+        };
+        map.entry(atom).or_default().push(idx);
+    }
 }
 
 impl<M: MediaEnv> Builder<'_, M> {
@@ -319,6 +398,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         let scope_root = ctx.scope.map(|scope| scope.0.clone());
         let scope_limit = ctx.scope.and_then(|scope| scope.1.clone());
         for selector in list {
+            let bloom_safe = selector.features.attrs.is_empty() && ctx.scope.is_none();
             let rule = IndexedRule {
                 selector,
                 origin: ctx.origin,
@@ -328,6 +408,7 @@ impl<M: MediaEnv> Builder<'_, M> {
                 decl_len: range.1,
                 scope_root: scope_root.clone(),
                 scope_limit: scope_limit.clone(),
+                bloom_safe,
             };
             self.bucket(rule);
         }
@@ -338,21 +419,42 @@ impl<M: MediaEnv> Builder<'_, M> {
         let features = &rule.selector.features;
         self.index.has_structural_rules |= features.uses_structural || features.uses_has;
         match &rule.selector.rightmost {
-            RightmostKey::Id(id) => push_bucket(&mut self.index.by_id, id, idx),
-            RightmostKey::Class(class) => push_bucket(&mut self.index.by_class, class, idx),
-            RightmostKey::Tag(tag) => {
-                push_bucket(&mut self.index.by_tag, &tag.to_ascii_lowercase(), idx)
-            }
             RightmostKey::Attr(_) => self.index.by_attr.push(idx),
             RightmostKey::Universal => self.index.universal.push(idx),
+            key => self.buckets.push(key, idx),
         }
         self.index.has_attr_rules |= !features.attrs.is_empty() || !self.index.by_attr.is_empty();
         self.index.rules.push(rule);
     }
+
+    fn finish(self) -> RuleIndex {
+        let mut index = self.index;
+        let buckets = self.buckets;
+        index.atoms = buckets.atoms;
+        let mut bucket_rules = Vec::new();
+        index.id_ranges = pack_buckets(buckets.ids, &mut bucket_rules);
+        index.class_ranges = pack_buckets(buckets.classes, &mut bucket_rules);
+        index.tag_ranges = pack_buckets(buckets.tags, &mut bucket_rules);
+        index.bucket_rules = bucket_rules;
+        index
+    }
 }
 
-fn push_bucket(map: &mut FxHashMap<String, Vec<u32>>, key: &str, idx: u32) {
-    map.entry(key.to_owned()).or_default().push(idx);
+fn pack_buckets(
+    pending: FxHashMap<AtomId, Vec<u32>>,
+    bucket_rules: &mut Vec<u32>,
+) -> FxHashMap<AtomId, (u32, u32)> {
+    let total: usize = pending.values().map(Vec::len).sum();
+    bucket_rules.reserve(total);
+    let mut ranges = FxHashMap::default();
+    ranges.reserve(pending.len());
+    for (atom, list) in pending {
+        let start = bucket_rules.len() as u32;
+        let len = list.len() as u32;
+        bucket_rules.extend(list);
+        ranges.insert(atom, (start, len));
+    }
+    ranges
 }
 
 fn qualify_layer(prefix: &str, name: &str) -> String {
@@ -421,4 +523,65 @@ fn split_commas(s: &str) -> Vec<&str> {
     }
     parts.push(s.get(start..).unwrap_or("").trim());
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::DefaultMediaEnv;
+
+    fn pending(name: &str, value: &str) -> Vec<IndexedDecl> {
+        let mut out = Vec::new();
+        expand_raw_decl(name, value, false, &StyleLimits::default(), &mut out);
+        out
+    }
+
+    #[test]
+    fn pending_substitution_shorthand_expands_to_longhands() {
+        let decls = pending("border", "var(--w) solid var(--c)");
+        assert_eq!(decls.len(), 12);
+        for decl in &decls {
+            assert_eq!(decl.value, "var(--w) solid var(--c)");
+            assert_eq!(decl.pending_shorthand, Some("border"));
+            assert!(decl.custom_name.is_none());
+        }
+        assert_eq!(decls[0].property, PropertyId::BorderTopWidth);
+        let env = pending("margin", "ENV(safe-area-inset-top)");
+        assert_eq!(env.len(), 4);
+        assert_eq!(env[0].pending_shorthand, Some("margin"));
+        let normal = pending("margin", "1px");
+        assert_eq!(normal.len(), 4);
+        assert_eq!(normal[0].pending_shorthand, None);
+        let custom = pending("--x", "var(--y)");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].property, PropertyId::Custom);
+        assert_eq!(custom[0].pending_shorthand, None);
+    }
+
+    #[test]
+    fn csr_buckets_answer_element_lookups() {
+        let css = "#main { color: red } .box { color: blue } .box { color: green } DIV { width: 1px } * { opacity: 1 } [data-x] { height: 2px }";
+        let index = build_rule_index(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+        );
+        assert_eq!(index.rules_for_id("main").len(), 1);
+        assert_eq!(index.rules_for_class("box").len(), 2);
+        assert_eq!(index.rules_for_tag("div").len(), 1);
+        assert!(index.rules_for_tag("DIV").is_empty());
+        assert!(index.rules_for_id("missing").is_empty());
+        assert!(index.rules_for_class("missing").is_empty());
+        assert!(index.rules_for_tag("missing").is_empty());
+        assert_eq!(index.universal_rules().len(), 1);
+        assert_eq!(index.by_attr.len(), 1);
+        let first = index.rules_for_class("box")[0] as usize;
+        let second = index.rules_for_class("box")[1] as usize;
+        assert!(first < second);
+        assert_eq!(
+            index.rules[first].selector.rightmost,
+            RightmostKey::Class("box".to_owned())
+        );
+    }
 }

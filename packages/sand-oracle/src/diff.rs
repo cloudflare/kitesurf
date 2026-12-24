@@ -144,7 +144,7 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     let wave_fs = wave_font_style(&w);
     let sand_fs = format!("{:?}", b.font_style);
     txt(c, "font-style", p, &wave_fs, &sand_fs);
-    opt(c, "line-height", p, w.line_height, b.line_height);
+    opt(c, "line-height", p, w.line_height, b.line_height_px());
     dbg(c, "text-align", p, &w.text_align, &b.text_align);
     dbg(c, "white-space", p, &w.white_space, &b.white_space);
 

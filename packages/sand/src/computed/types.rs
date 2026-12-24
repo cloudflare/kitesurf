@@ -202,6 +202,63 @@ impl FieldOps for LengthPctAuto {
     }
 }
 
+/// Line height: the normal keyword, a unitless multiplier, or a pixel length.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LineHeightValue {
+    #[default]
+    Normal,
+    Number(f32),
+    Px(f32),
+}
+
+impl LineHeightValue {
+    fn hash_key(self) -> (u8, f32) {
+        match self {
+            Self::Normal => (0, 0.0),
+            Self::Number(n) => (1, canon_f32(n)),
+            Self::Px(px) => (2, canon_f32(px)),
+        }
+    }
+
+    /// Resolve to pixels against the element font size, or None for normal.
+    pub fn resolve_px(self, font_size: f32) -> Option<f32> {
+        match self {
+            Self::Normal => None,
+            Self::Number(n) => Some(font_size * n),
+            Self::Px(px) => Some(px),
+        }
+    }
+}
+
+impl PartialEq for LineHeightValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash_key() == other.hash_key()
+    }
+}
+
+impl Eq for LineHeightValue {}
+
+impl Hash for LineHeightValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (tag, value) = self.hash_key();
+        state.write_u8(tag);
+        state.write_u32(value.to_bits());
+    }
+}
+
+impl FieldOps for LineHeightValue {
+    fn canon_field(self) -> Self {
+        match self {
+            Self::Normal => Self::Normal,
+            Self::Number(n) => Self::Number(canon_f32(n)),
+            Self::Px(px) => Self::Px(canon_f32(px)),
+        }
+    }
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        self.hash(state);
+    }
+}
+
 macro_rules! css_enums {
     (
         $(
@@ -390,7 +447,8 @@ style_struct! {
         border_width: [f32; 4] = [0.0; 4],
         overflow_x: OverflowMode = OverflowMode::Visible, overflow_y: OverflowMode = OverflowMode::Visible,
         flags: u32 = INITIAL_FLAGS, font_size: f32 = 16.0,
-        line_height: Option<f32> = None, font_family: FontFamilyId = FontFamilyId(0),
+        line_height: LineHeightValue = LineHeightValue::Normal,
+        font_family: FontFamilyId = FontFamilyId(0),
         generic_family: GenericFamily = GenericFamily::Serif, font_weight: f32 = 400.0,
         font_style: FontStyle = FontStyle::Normal, text_align: TextAlign = TextAlign::Start,
         white_space: WhiteSpaceMode = WhiteSpaceMode::Normal,
@@ -400,6 +458,13 @@ style_struct! {
         rare_layout: RareLayoutId = RareLayoutId(0), paint: PaintStyleId = PaintStyleId(0),
         custom_props: CustomPropsId = CustomPropsId(0),
         cssom_extra: CssomExtraId = CssomExtraId(0),
+    }
+}
+
+impl ComputedBox {
+    /// Resolved line height in pixels, or None for the normal keyword.
+    pub fn line_height_px(&self) -> Option<f32> {
+        self.line_height.resolve_px(self.font_size)
     }
 }
 

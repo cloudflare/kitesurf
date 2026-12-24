@@ -380,6 +380,8 @@ mod tests {
         assert_eq!(initial.margin, [LengthPctAuto::Px(0.0); 4]);
         assert_eq!(initial.font_size, 16.0);
         assert_eq!(initial.font_weight, 400.0);
+        assert_eq!(initial.line_height, LineHeightValue::Normal);
+        assert_eq!(initial.line_height_px(), None);
         assert_eq!(initial.flags, INITIAL_FLAGS);
         let rare = pool.rare_layout(RareLayoutId(0));
         assert_eq!(rare.tab_size, 8.0);
@@ -393,6 +395,14 @@ mod tests {
         assert_eq!(paint.visibility, Visibility::Visible);
         assert_eq!(pool.cssom_extra(CssomExtraId(0)), &CssomExtra::default());
         assert!(pool.font_families(FontFamilyId(0)).is_empty());
+    }
+
+    #[test]
+    fn line_height_value_resolves_against_font_size() {
+        assert_eq!(LineHeightValue::Number(1.5).resolve_px(20.0), Some(30.0));
+        assert_eq!(LineHeightValue::Px(24.0).resolve_px(20.0), Some(24.0));
+        assert_eq!(LineHeightValue::Normal.resolve_px(20.0), None);
+        assert_eq!(LineHeightValue::Px(-0.0), LineHeightValue::Px(0.0));
     }
 
     #[test]

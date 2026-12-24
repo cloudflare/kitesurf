@@ -7,7 +7,6 @@
 pub mod apply;
 pub mod rule_index;
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::cascade::apply::{apply_declarations, ResolveEnv, WinnerDecl};
@@ -136,7 +135,6 @@ struct Resolver<'a, D: DomView> {
     index: &'a RuleIndex,
     limits: &'a StyleLimits,
     env: ResolveEnv,
-    filters_safe: bool,
     classes: Vec<String>,
     candidates: Candidates,
     expanded: Vec<IndexedDecl>,
@@ -145,17 +143,11 @@ struct Resolver<'a, D: DomView> {
 
 impl<'a, D: DomView> Resolver<'a, D> {
     fn new(dom: &'a D, index: &'a RuleIndex, limits: &'a StyleLimits, env: ResolveEnv) -> Self {
-        let filters_safe = index.rules.iter().all(|r| {
-            r.selector.features.attrs.is_empty()
-                && r.scope_root.is_none()
-                && r.scope_limit.is_none()
-        });
         Self {
             dom,
             index,
             limits,
             env,
-            filters_safe,
             classes: Vec::new(),
             candidates: Candidates::new(),
             expanded: Vec::new(),
@@ -259,6 +251,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 property,
                 custom_name: None,
                 value: text,
+                pending_shorthand: None,
             });
         }
         if let Some(style_text) = dom.inline_style(node) {
@@ -286,23 +279,21 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if rule.selector.pseudo_element.is_some() {
             return None;
         }
-        let mut ctx = MatchContext {
-            ancestor_filter: self.filters_safe.then_some(filter),
-            ..MatchContext::default()
-        };
+        let scope_ctx = MatchContext::default();
+        let mut scope_root = None;
         let mut hops = 0u16;
         if let Some(root_list) = rule.scope_root.as_ref() {
             let mut current = Some(node);
             loop {
                 let candidate = current?;
                 let limited = rule.scope_limit.as_ref().is_some_and(|list| {
-                    matches_selector_list(self.dom, candidate, list, &ctx).is_some()
+                    matches_selector_list(self.dom, candidate, list, &scope_ctx).is_some()
                 });
                 if limited {
                     return None;
                 }
-                if matches_selector_list(self.dom, candidate, root_list, &ctx).is_some() {
-                    ctx.scope_root = Some(candidate);
+                if matches_selector_list(self.dom, candidate, root_list, &scope_ctx).is_some() {
+                    scope_root = Some(candidate);
                     break;
                 }
                 hops = hops.saturating_add(1);
@@ -313,6 +304,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 };
             }
         }
+        let ctx = MatchContext {
+            scope_root,
+            ancestor_filter: rule.selector.features.attrs.is_empty().then_some(filter),
+            ..MatchContext::default()
+        };
         matches_selector(self.dom, node, &rule.selector, &ctx).then_some(hops)
     }
 }
@@ -343,13 +339,8 @@ fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl
         property: decl.property,
         custom_name: custom,
         value,
+        pending_shorthand: decl.pending_shorthand,
     });
-}
-
-fn extend_from_map(out: &mut Candidates, map: &FxHashMap<String, Vec<u32>>, key: &str) {
-    if let Some(list) = map.get(key) {
-        out.extend_from_slice(list);
-    }
 }
 
 fn gather_candidates<D: DomView>(
@@ -360,23 +351,24 @@ fn gather_candidates<D: DomView>(
     tag_buf: &mut String,
 ) {
     if let Some(tag) = dom.tag_name(node) {
-        extend_from_map(out, &index.by_tag, tag);
-        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
             tag_buf.clear();
             tag_buf.push_str(tag);
             tag_buf.make_ascii_lowercase();
-            extend_from_map(out, &index.by_tag, tag_buf);
-        }
+            tag_buf.as_str()
+        } else {
+            tag
+        };
+        out.extend_from_slice(index.rules_for_tag(lower));
     }
     if let Some(id) = dom.id_str(node) {
-        extend_from_map(out, &index.by_id, id);
+        out.extend_from_slice(index.rules_for_id(id));
     }
-    let by_class = &index.by_class;
     dom.for_each_class(node, &mut |class| {
-        out.extend_from_slice(by_class.get(class).map_or(&[], Vec::as_slice));
+        out.extend_from_slice(index.rules_for_class(class));
     });
     out.extend_from_slice(&index.by_attr);
-    out.extend_from_slice(&index.universal);
+    out.extend_from_slice(index.universal_rules());
     out.sort_unstable();
     out.dedup();
 }

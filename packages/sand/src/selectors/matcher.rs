@@ -138,19 +138,62 @@ fn matches_any<D: DomView>(dom: &D, node: NodeId, list: &[Sel], ctx: &Ctx) -> bo
     list.iter().any(|sel| matches_selector(dom, node, sel, ctx))
 }
 
+fn relative_combinator(rel: &Sel) -> Combinator {
+    let anchor = rel
+        .ops
+        .iter()
+        .rposition(|op| matches!(op, SelectorOp::Anchor));
+    match anchor
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| rel.ops.get(i))
+    {
+        Some(SelectorOp::Combinator(comb)) => *comb,
+        _ => Combinator::Descendant,
+    }
+}
+
+fn push_element_children<D: DomView>(dom: &D, parent: NodeId, stack: &mut Vec<NodeId>) {
+    let mut child = dom.first_child(parent);
+    while let Some(current) = child {
+        if dom.is_element(current) {
+            stack.push(current);
+        }
+        child = dom.next_sibling(current);
+    }
+}
+
 fn match_relative<D: DomView>(dom: &D, anchor: NodeId, rel: &Sel, ctx: &Ctx) -> bool {
     let mut sub = ctx.clone();
     sub.scope_root = Some(anchor);
     sub.ancestor_filter = None;
-    let mut stack = vec![dom.root()];
+    let comb = relative_combinator(rel);
+    let mut stack = Vec::new();
+    match comb {
+        Combinator::Child | Combinator::Descendant => {
+            push_element_children(dom, anchor, &mut stack);
+        }
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
+            let mut sibling = element_sibling(dom, anchor, true);
+            while let Some(current) = sibling {
+                stack.push(current);
+                if comb == Combinator::NextSibling {
+                    break;
+                }
+                sibling = element_sibling(dom, current, true);
+            }
+        }
+    }
+    let inner_end = rel.ops.len().saturating_sub(2);
+    let inner = rel.ops[..inner_end]
+        .iter()
+        .any(|op| matches!(op, SelectorOp::Combinator(_)));
+    let descend = !matches!(comb, Combinator::Child) || inner;
     while let Some(node) = stack.pop() {
-        if dom.is_element(node) && matches_selector(dom, node, rel, &sub) {
+        if matches_selector(dom, node, rel, &sub) {
             return true;
         }
-        let mut child = dom.first_child(node);
-        while let Some(current) = child {
-            stack.push(current);
-            child = dom.next_sibling(current);
+        if descend {
+            push_element_children(dom, node, &mut stack);
         }
     }
     false

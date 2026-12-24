@@ -9,9 +9,9 @@
 use crate::computed::{
     AlignValue, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ClearSide,
     Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, GenericFamily,
-    LengthPct, LengthPctAuto, LineBreakMode, ListStyleType, OverflowMode, OverflowWrap,
-    PositionKind, Rgba8, TableLayoutMode, TextAlign, TextOrientation, TextWrapStyle, Visibility,
-    WhiteSpaceMode, WordBreak, WritingMode,
+    LengthPct, LengthPctAuto, LineBreakMode, LineHeightValue, ListStyleType, OverflowMode,
+    OverflowWrap, PositionKind, Rgba8, TableLayoutMode, TextAlign, TextOrientation, TextWrapStyle,
+    Visibility, WhiteSpaceMode, WordBreak, WritingMode,
 };
 use crate::limits::StyleLimits;
 use crate::values::{parse_color, parse_length_or_pct, ColorValue, EvalContext, ResolvedLengthPct};
@@ -255,7 +255,7 @@ fn lighter_weight(parent: f32) -> f32 {
 
 pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
     let mut families = Vec::new();
-    let mut generic = GenericFamily::Serif;
+    let mut generic: Option<GenericFamily> = None;
     let generics = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
@@ -275,12 +275,14 @@ pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
             .copied()
             .find(|g| g.as_str() == lower.as_str());
         if let Some(family) = found {
-            generic = family;
+            if generic.is_none() {
+                generic = Some(family);
+            }
         } else {
             families.push(name.to_owned());
         }
     }
-    (families, generic)
+    (families, generic.unwrap_or(GenericFamily::Serif))
 }
 
 pub(super) fn parse_line_height(
@@ -288,14 +290,14 @@ pub(super) fn parse_line_height(
     font_size: f32,
     ctx: &EvalContext,
     limits: &StyleLimits,
-) -> Option<Option<f32>> {
+) -> Option<LineHeightValue> {
     let lower = v.trim().to_ascii_lowercase();
     if lower == "normal" {
-        return Some(None);
+        return Some(LineHeightValue::Normal);
     }
     if let Ok(num) = lower.parse::<f32>() {
         if num.is_finite() && num >= 0.0 {
-            return Some(Some(num * font_size));
+            return Some(LineHeightValue::Number(num));
         }
     }
     let resolved = parse_length_or_pct(&lower, ctx, limits)?;
@@ -304,7 +306,10 @@ pub(super) fn parse_line_height(
         ResolvedLengthPct::Pct(pct) => font_size * pct / 100.0,
         ResolvedLengthPct::Calc { px, pct } => px + font_size * pct / 100.0,
     };
-    Some(Some(px.max(0.0)))
+    if px < 0.0 {
+        return None;
+    }
+    Some(LineHeightValue::Px(px))
 }
 
 pub(super) fn parse_length_pct(
@@ -436,7 +441,7 @@ const SYSTEM_COLORS: &[(&str, [u8; 4], [u8; 4])] = &[
     ("linktext", [0, 0, 238, 255], [0, 0, 238, 255]),
     ("visitedtext", [85, 26, 139, 255], [85, 26, 139, 255]),
     ("activetext", [255, 0, 0, 255], [255, 0, 0, 255]),
-    ("buttonface", [239, 239, 239, 255], [59, 59, 59, 255]),
+    ("buttonface", [220, 220, 220, 255], [59, 59, 59, 255]),
     ("buttontext", [0, 0, 0, 255], [255, 255, 255, 255]),
     ("field", [255, 255, 255, 255], [59, 59, 59, 255]),
     ("fieldtext", [0, 0, 0, 255], [255, 255, 255, 255]),
