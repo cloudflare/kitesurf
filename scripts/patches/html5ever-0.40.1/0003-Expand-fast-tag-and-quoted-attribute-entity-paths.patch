@@ -49,7 +49,7 @@ index 7d6bf64..8c329c6 100644
 +        }
 +        return true;
 +    }
- 
+
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
@@ -105,7 +105,7 @@ index 236569e..54ae8da 100644
 +                return ProcessResult::Suspend;
 +            };
 +            let mut cursor: usize = 0;
- 
+
 -                    let fallback = 'chunk: loop {
 -                        if cursor >= front_buffer.len() {
 -                            break 'chunk None;
@@ -218,7 +218,7 @@ index 236569e..54ae8da 100644
 +                    self.state.set(states::TagOpen);
 +                    return ProcessResult::Continue;
 +                }
- 
+
 -                        if matches!(first_byte, b'\r' | b'\0') {
 -                            if cursor > 0 {
 -                                front_buffer.pop_front(cursor as u32);
@@ -234,7 +234,7 @@ index 236569e..54ae8da 100644
 +                    input.push_front(front_buffer);
 +                    return self.step_data_slow(input, set);
 +                }
- 
+
 -                        // SAFETY:
 -                        // This CPU is guaranteed to support SIMD due to the
 -                        // is_supported_simd_feature_detected check above.
@@ -352,7 +352,7 @@ index 236569e..54ae8da 100644
 +            }
 +        }
 +    }
- 
+
 -                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 -                        {
 -                            if cursor > 0 {
@@ -415,7 +415,7 @@ index 236569e..54ae8da 100644
 +            },
 +        }
 +    }
- 
+
 -                    match fallback {
 -                        Some(res) => Some(res),
 -                        None => continue,
@@ -444,7 +444,7 @@ index 236569e..54ae8da 100644
 +            .process_text_slice(&out, self.current_line.get(), all_ascii);
 +        true
 +    }
- 
+
 -                #[cfg(not(any(
 -                    target_arch = "x86",
 -                    target_arch = "x86_64",
@@ -477,7 +477,7 @@ index 236569e..54ae8da 100644
 +        );
 +        true
 +    }
- 
+
 -                let Some(set_result) = set_result else {
 -                    return ProcessResult::Suspend;
 -                };
@@ -527,11 +527,11 @@ index 236569e..54ae8da 100644
 +        }
 +        Some(res)
      }
- 
+
      #[inline(never)]
 @@ -1838,73 +1871,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(double-quoted)-state
 -            states::AttributeValue(DoubleQuoted) => loop {
 -                // Consume the next input character:
@@ -568,7 +568,7 @@ index 236569e..54ae8da 100644
 +            states::AttributeValue(DoubleQuoted) => {
 +                return self.step_quoted_attr(input, b'"', small_char_set!('\r' '"' '&' '\0' '\n'));
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(single-quoted)-state
 -            states::AttributeValue(SingleQuoted) => loop {
 -                // Consume the next input character:
@@ -609,10 +609,10 @@ index 236569e..54ae8da 100644
 +                    small_char_set!('\r' '\'' '&' '\0' '\n'),
 +                );
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(unquoted)-state
 @@ -2760,23 +2737,72 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
- 
+
              // https://html.spec.whatwg.org/#cdata-section-state
              states::CdataSection => loop {
 -                // Consume the next input character:
@@ -700,7 +700,7 @@ index 236569e..54ae8da 100644
 +                    self.current_char.set('\n');
                  }
              },
- 
+
 @@ -3126,25 +3152,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      continue;
                  }
@@ -745,7 +745,7 @@ index 236569e..54ae8da 100644
 @@ -3264,7 +3287,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          (i, n_newlines, simd_ascii && tail_or < 0x80, stop_byte)
      }
- 
+
 -    /// Scans a quoted attribute value for the first `quote`, `&`, or byte in `0x00..=0x0D`,
 +    /// Scans a quoted attribute value for the first `quote`, `&`, `\r`, or `\0`,
      /// returning `(len, n_newlines, all_ascii)`. `all_ascii` is only tracked when `TRACK_ASCII`.
@@ -824,7 +824,7 @@ index 236569e..54ae8da 100644
 @@ -3392,18 +3423,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all_ascii
      }
- 
+
 -    #[cfg(any(
 -        target_arch = "x86",
 -        target_arch = "x86_64",
@@ -861,7 +861,7 @@ index 236569e..54ae8da 100644
 @@ -3696,6 +3722,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
- 
+
 +    /// Returns the number of ASCII bytes starting at `bytes[0] == b'&'` that are guaranteed to be
 +    /// literal attribute characters with zero parse errors under HTML5 §13.2.5.72-73:
 +    /// - `&` followed by any non-alphanumeric, non-`#` byte (e.g. `& `, `&&`, `&"`), or
@@ -1109,7 +1109,7 @@ index 236569e..54ae8da 100644
 -        };
 +        }
 +        const TAG_CHAR: [u8; 256] = name_char_table(b"\0\t\n\x0C\r />");
- 
+
          let bytes = front_buffer.as_bytes();
          if bytes.len() - start < 3 {
 @@ -3780,17 +3984,19 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
@@ -1165,7 +1165,7 @@ index 236569e..54ae8da 100644
 @@ -3890,14 +4098,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              return None;
          }
- 
+
 -        const MAX_FAST_ATTRS: usize = 16;
 -        // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
 -        const ATTR_CHAR: [u8; 256] = {
@@ -1176,11 +1176,11 @@ index 236569e..54ae8da 100644
 -        };
 +        const MAX_FAST_ATTRS: usize = 96;
 +        const ATTR_CHAR: [u8; 256] = name_char_table(b"\0\t\n\x0C\r />=\"'<");
- 
+
          // Pre-scan attributes into a reusable scratch Vec so any bailout leaves `front_buffer`
          // untouched and avoids allocating `Vec<Attribute>`.
 @@ -3949,16 +4151,19 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
- 
+
              let attr_start = i;
              let mut attr_has_upper = false;
 -            while i < bytes.len() {
@@ -1231,7 +1231,7 @@ index 46fd3c7..3145407 100644
 @@ -196,9 +196,12 @@ pub struct TreeBuilder<Handle, Sink> {
      /// Track current line
      current_line: Cell<u64>,
- 
+
 -    /// Set whenever a `FormatEntry::DeferredElement` is pushed so `materialize_active_formatting`
 -    /// returns in O(1) when no deferred entries exist.
 +    /// Set whenever a deferred or lazy formatting entry is pushed so
@@ -1250,17 +1250,17 @@ index 46fd3c7..3145407 100644
 +            fmt_attr_arena: RefCell::new(FormatAttrArena::new()),
          }
      }
- 
+
 @@ -281,6 +285,7 @@ where
              context_elem: RefCell::new(Some(context_elem)),
              current_line: Cell::new(1),
              deferred_fmt: Cell::new(false),
 +            fmt_attr_arena: RefCell::new(FormatAttrArena::new()),
          };
- 
+
          // https://html.spec.whatwg.org/multipage/#parsing-html-fragments
 @@ -346,7 +351,9 @@ where
- 
+
          for e in &*self.active_formatting.borrow() {
              match e {
 -                FormatEntry::Element(handle, _) | FormatEntry::DeferredElement(handle, _) => {
@@ -1298,7 +1298,7 @@ index 46fd3c7..3145407 100644
 @@ -768,7 +780,7 @@ where
          }
      }
- 
+
 -    #[inline]
 +    #[inline(never)]
      fn try_process_fast_start_tag(
@@ -1328,7 +1328,7 @@ index 46fd3c7..3145407 100644
 @@ -1045,7 +1060,7 @@ where
          Some(())
      }
- 
+
 -    #[inline]
 +    #[inline(never)]
      fn create_formatting_element_slices(
@@ -1477,7 +1477,7 @@ index 46fd3c7..3145407 100644
              if fast_ok {
 @@ -1433,6 +1449,7 @@ where
      }
- 
+
      #[cold]
 +    #[inline(never)]
      fn adoption_agency_slow(&self, subject: LocalName) {
@@ -1507,7 +1507,7 @@ index 46fd3c7..3145407 100644
                  .iter()
 @@ -1754,6 +1773,7 @@ where
      }
- 
+
      #[cold]
 +    #[inline(never)]
      fn reconstruct_active_formatting_elements_slow(&self) {
@@ -1525,7 +1525,7 @@ index 46fd3c7..3145407 100644
 @@ -2030,6 +2050,7 @@ where
          res
      }
- 
+
 +    #[inline(never)]
      fn process_chars_in_table(&self, token: Token) -> ProcessResult<Handle> {
          declare_tag_set!(table_outer = "table" "tbody" "tfoot" "thead" "tr");
@@ -1565,7 +1565,7 @@ index 46fd3c7..3145407 100644
 +            }
          }
      }
- 
+
 +    /// Noah's Ark clause for a lazy slice-path formatting element whose attributes are in the arena.
      #[inline]
 +    fn noahs_ark_remove_lazy(&self, name: &LocalName, start: u32, end: u32) {
@@ -1632,7 +1632,7 @@ index 6e0c02f..f423075 100644
 +++ b/src/tree_builder/rules.rs
 @@ -96,82 +96,6 @@ where
          self.debug_step(mode, &token);
- 
+
          match mode {
 -            // § The "initial" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
@@ -1716,7 +1716,7 @@ index 6e0c02f..f423075 100644
 @@ -313,102 +237,6 @@ where
                  }
              },
- 
+
 -            // § The "in head noscript" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript
 -            InsertionMode::InHeadNoscript => {
@@ -1819,7 +1819,7 @@ index 6e0c02f..f423075 100644
 @@ -1044,6 +872,91 @@ where
                  _ => unreachable!("impossible case in Text mode"),
              },
- 
+
 +            mode => self.step_cold(mode, token),
 +        }
 +    }
@@ -1911,7 +1911,7 @@ index 6e0c02f..f423075 100644
 @@ -1216,50 +1129,6 @@ where
                  token => self.step(InsertionMode::InBody, token),
              },
- 
+
 -            // § The "in column group" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incolgroup
 -            InsertionMode::InColumnGroup => match token {
@@ -1962,7 +1962,7 @@ index 6e0c02f..f423075 100644
 @@ -1503,6 +1372,167 @@ where
                  },
              },
- 
+
 +            // § The "after after body" insertion mode
 +            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 +            InsertionMode::AfterAfterBody => match token {
@@ -2130,7 +2130,7 @@ index 6e0c02f..f423075 100644
 @@ -1572,27 +1602,6 @@ where
                  token => self.unexpected(&token),
              },
- 
+
 -            // § The "after after body" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 -            InsertionMode::AfterAfterBody => match token {
@@ -2156,14 +2156,14 @@ index 6e0c02f..f423075 100644
              // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
              InsertionMode::AfterAfterFrameset => match token {
 @@ -1612,11 +1621,15 @@ where
- 
+
                  token => self.unexpected(&token),
              },
 +
 +            _ => unreachable!("step_cold called for non-cold mode"),
          }
      }
- 
+
      /// § The rules for parsing tokens in foreign content
      /// https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 +    #[cold]
@@ -2176,15 +2176,15 @@ index 0bd2bee..3d53670 100644
 --- a/src/tree_builder/types.rs
 +++ b/src/tree_builder/types.rs
 @@ -11,9 +11,10 @@
- 
+
  use crate::tokenizer::states::RawKind;
  use crate::tokenizer::Tag;
 -use crate::LocalName;
 +use crate::{Attribute, LocalName, QualName};
- 
+
  use crate::tendril::StrTendril;
 +use markup5ever::ns;
- 
+
  #[derive(PartialEq, Eq, Copy, Clone, Debug)]
  pub(crate) enum InsertionMode {
 @@ -99,9 +100,69 @@ pub(crate) enum FormatEntry<Handle> {
@@ -2196,7 +2196,7 @@ index 0bd2bee..3d53670 100644
 +    LazyElement(Handle, LocalName, u32, u32),
      Marker,
  }
- 
+
 +/// One attribute of a lazy formatting element; `start..end` indexes the arena text.
 +struct FormatAttr {
 +    name: LocalName,
