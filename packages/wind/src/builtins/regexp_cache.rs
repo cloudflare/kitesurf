@@ -199,7 +199,7 @@ impl Drop for ScratchGuard {
 /// A validated, compiled pattern with metadata for JS match results.
 #[derive(Debug)]
 pub struct CompiledRegExp {
-    pub(super) regex: regress::Regex,
+    pub(crate) regex: regress::Regex,
     flags: RegExpFlags,
     named_groups: Rc<[(Box<str>, u32)]>,
 }
@@ -292,7 +292,11 @@ impl CompiledRegExp {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
 
-    fn build_from_scratch(&self, range: Range<usize>, raw: &[Option<Range<usize>>]) -> RegExpMatch {
+    pub(crate) fn build_from_scratch(
+        &self,
+        range: Range<usize>,
+        raw: &[Option<Range<usize>>],
+    ) -> RegExpMatch {
         let index = |range: &Range<usize>| range.start as u32..range.end as u32;
         let captures = raw.iter().map(|c| c.as_ref().map(index)).collect();
         self.build_match(index(&range), captures)

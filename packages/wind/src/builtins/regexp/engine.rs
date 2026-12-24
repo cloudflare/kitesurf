@@ -35,6 +35,15 @@ const PATTERN_CACHE_MAX_UNITS: usize = 1 << 20;
 /// memory of their own.
 pub(super) type Matches = SmallVec<[RegExpMatch; 8]>;
 
+/// Result of collecting all global matches: empty, capture-free ranges, or full matches.
+/// Capture-free ranges avoid allocating `RegExpMatch` values for simple patterns.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum GlobalMatches {
+    Empty,
+    Ranges(Vec<Range<u32>>),
+    Full(Matches),
+}
+
 static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
 
 thread_local! {
@@ -188,6 +197,95 @@ impl CompiledPattern {
         });
         steps.charge(vm)?;
         Ok(found)
+    }
+
+    /// Collects every global match from index zero, sharing one view and fuel budget.
+    /// Simple capture-free patterns use a tight ASCII loop that returns only ranges.
+    pub(super) fn exec_all_global_fuel(&self, vm: &mut Vm, input: StringId) -> R<GlobalMatches> {
+        if !self.simple {
+            let found = self.exec_all_fuel(vm, input)?;
+            return Ok(if found.is_empty() {
+                GlobalMatches::Empty
+            } else {
+                GlobalMatches::Full(found)
+            });
+        }
+        const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
+        let unicode = self.regress.flags().0 & UNICODE != 0;
+        let mut steps = Steps::of(vm);
+        let mut guard = ScratchGuard::take();
+        let scratch = guard.get_mut();
+        let result = vm.heap.strings.with_view(input, false, |text| {
+            let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
+                return GlobalMatches::Empty;
+            };
+            let mut from = first.end as u32;
+            if first.is_empty() {
+                from = text.after_empty(from, unicode);
+            }
+            if scratch.captures().is_empty() {
+                let mut ranges = Vec::new();
+                ranges.push(first.start as u32..first.end as u32);
+                collect_ranges(
+                    &self.regress,
+                    text,
+                    from,
+                    unicode,
+                    &mut steps,
+                    scratch,
+                    &mut ranges,
+                );
+                return GlobalMatches::Ranges(ranges);
+            }
+            let first_match = self.regress.build_from_scratch(first, scratch.captures());
+            let mut found = Matches::new();
+            found.push(first_match);
+            while let Some(matched) = self.exec_view_with_scratch(text, from, &mut steps, scratch) {
+                from = matched.range.end;
+                if matched.range.is_empty() {
+                    from = text.after_empty(from, unicode);
+                }
+                found.push(matched);
+            }
+            GlobalMatches::Full(found)
+        });
+        steps.charge(vm)?;
+        Ok(result)
+    }
+}
+
+fn collect_ranges(
+    regress: &CompiledRegExp,
+    text: TextView<'_>,
+    mut from: u32,
+    unicode: bool,
+    steps: &mut Steps,
+    scratch: &mut regress::MatchScratch,
+    ranges: &mut Vec<Range<u32>>,
+) {
+    if let TextView::Ascii(ascii_text) = text {
+        let re = &regress.regex;
+        let len = ascii_text.len();
+        while (from as usize) <= len {
+            let Some(r) = steps.run(|budget| {
+                re.find_from_ascii_with_scratch(ascii_text, from as usize, budget, scratch)
+            }) else {
+                break;
+            };
+            from = r.end as u32;
+            if r.is_empty() {
+                from += 1;
+            }
+            ranges.push(r.start as u32..r.end as u32);
+        }
+        return;
+    }
+    while let Some(r) = regress.exec_view_into(text, from, steps, scratch) {
+        from = r.end as u32;
+        if r.is_empty() {
+            from = text.after_empty(from, unicode);
+        }
+        ranges.push(r.start as u32..r.end as u32);
     }
 }
 

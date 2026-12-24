@@ -246,6 +246,49 @@ mod tests {
     }
 
     #[test]
+    fn slice_match_cached_reuses_atoms_and_respects_ascii_and_gc() {
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("ab cd ef");
+        let latin = arena.intern_str("\u{00e9}\u{00ff}ab");
+        let single = arena.slice_match_cached(ascii, 0, 1);
+        assert_eq!(single, StringId(1 + u32::from(b'a')));
+        assert!(!single.is_gc_managed());
+        let latin_single = arena.slice_match_cached(latin, 0, 1);
+        assert!(latin_single.is_gc_managed());
+        assert_eq!(arena.to_rust_string_lossy(latin_single), "\u{00e9}");
+        let first_ab = arena.slice_match_cached(latin, 2, 4);
+        let second_ab = arena.slice_match_cached(latin, 2, 4);
+        assert_eq!(arena.to_rust_string_lossy(first_ab), "ab");
+        assert_ne!(second_ab, first_ab);
+
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("ab cd ef");
+        let s1 = arena.slice_match_cached(ascii, 0, 2);
+        arena.remember_key(s1, Atom(701));
+        let s2 = arena.slice_match_cached(ascii, 0, 2);
+        assert_eq!(s2, s1);
+        assert_eq!(arena.key_atom(s2), Some(Atom(701)));
+        arena.dynamic.begin_collection(false, |_, _| {});
+        arena.settle(ascii);
+        assert_eq!(arena.sweep(false, drop), 1);
+        let reused = arena.intern_str("other");
+        assert_eq!(reused, s1);
+        let s3 = arena.slice_match_cached(ascii, 0, 2);
+        assert_ne!(s3, reused);
+        assert_eq!(arena.to_rust_string_lossy(s3), "ab");
+
+        let mut arena = StringArena::new();
+        let ascii = arena.intern_str("xy zz");
+        let dead = arena.slice_match_cached(ascii, 0, 2);
+        arena.dynamic.begin_collection(true, |_, _| {});
+        arena.settle(ascii);
+        arena.prune_dead_short_cache();
+        let fresh = arena.slice_match_cached(ascii, 0, 2);
+        assert_ne!(fresh, dead);
+        assert_eq!(arena.to_rust_string_lossy(fresh), "xy");
+    }
+
+    #[test]
     fn short_cache_prunes_swept_strings_and_resets_on_clone() {
         let mut arena = StringArena::new();
         let k = Value::from_string(arena.intern_str("k"));

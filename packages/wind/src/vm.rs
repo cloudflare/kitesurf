@@ -11,8 +11,8 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, closure_payload, fast_prototype,
-    is_bound_value, mark_shortcuts, sort_in_loop, unwind_bound_chain, with_callback,
-    with_microtask_drain,
+    is_bound_value, mark_shortcuts, replace_in_loop, sort_in_loop, unwind_bound_chain,
+    with_callback, with_microtask_drain,
 };
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
@@ -295,6 +295,7 @@ pub struct Vm {
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
+    pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -388,6 +389,7 @@ impl Vm {
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             active_sort: None,
+            active_replace: None,
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,

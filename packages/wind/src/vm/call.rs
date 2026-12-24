@@ -132,8 +132,8 @@ pub(crate) use accessor::{
     enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
-    Callback, InvokeReturn, call_reaction_handler, finish_invoked, sort_in_loop, with_callback,
-    with_microtask_drain,
+    ActiveReplace, Callback, InvokeReturn, call_reaction_handler, finish_invoked, replace_in_loop,
+    sort_in_loop, with_callback, with_microtask_drain,
 };
 pub(crate) use enter::{push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};

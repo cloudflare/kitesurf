@@ -281,6 +281,36 @@ impl StringArena {
         None
     }
 
+    /// Slices `start..end` of `input`, reusing static ASCII ids and `short_cache` entries.
+    /// Keeps short match tokens allocated once so repeated property lookups hit `key_atom`.
+    #[inline(always)]
+    pub(crate) fn slice_match_cached(&mut self, input: StringId, start: u32, end: u32) -> StringId {
+        let len = end.saturating_sub(start) as usize;
+        if len == 0 {
+            return StringId::EMPTY;
+        }
+        let mut buf = [0u8; super::build::SHORT_JOIN_MAX];
+        let hit = if let Some(super::Text::Latin1(bytes)) = self.text(input)
+            && let Some(slice) = bytes.get(start as usize..start as usize + len)
+        {
+            if len == 1 && slice[0] < 128 {
+                return StringId(u32::from(slice[0]) + 1);
+            }
+            if len <= super::short_cache::MAX_LEN && self.is_ascii(input) {
+                buf[..len].copy_from_slice(slice);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if hit {
+            return self.intern_short_cached(&buf, len);
+        }
+        self.slice(input, start, len as u32)
+    }
+
     /// Returns the ASCII `&str` directly for static and flat ASCII strings without flattening.
     /// Slices of ASCII, shared text and ASCII buffers run out-of-line; others return `None`.
     #[inline(always)]
