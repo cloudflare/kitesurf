@@ -22,15 +22,14 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, Heap, ObjectKind, SlabClass};
 use crate::shape::PropertyFlags;
 use crate::string::Text;
-use crate::value::{ShapeId, StringId, SymbolId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
 use crate::vm::Vm;
 
 use super::replace::{Replacement, replace, replace_first};
 use super::string_ops;
 use super::{SYMBOL_ITERATOR, require_coercible};
 use crate::builtins::{
-    Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_bool, to_num,
-    to_str, with_roots,
+    Host, R, arg, err, fresh_object, global_fn, method, sval, to_bool, to_num, to_str, with_roots,
 };
 
 const METHOD_FLAGS: PropertyFlags =
@@ -325,7 +324,7 @@ fn single_byte_sep(
 
 /// Builds a dense string array directly, skipping `elements_from_owned`'s numeric scan.
 /// Caller must allocate before creating unrooted strings so `gc_zeal` sees only live roots.
-fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>) -> Value {
+fn make_string_array(vm: &mut Vm, id: ObjectId, parts: Vec<Value>) -> Value {
     let kind = if parts.is_empty() {
         ElementsKind::Empty
     } else {
@@ -338,28 +337,33 @@ fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>)
     Value::from_object(id)
 }
 
-fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> R<Option<Value>> {
-    if lim == 0 {
-        let id = fresh_object(
-            vm,
-            ObjectKind::Array,
-            SlabClass::Class0,
-            ShapeId::DENSE_ARRAY,
-            vm.intrinsics.array_proto,
-        );
-        return Ok(Some(make_string_array(vm, id, Vec::new())));
-    }
-    let Some((needle, input_len)) = single_byte_sep(&vm.heap.strings, input, sep) else {
-        return Ok(None);
-    };
-    vm.charge_work(u64::from(input_len) + 1)?;
-    let id = fresh_object(
+fn fresh_split_array(vm: &mut Vm) -> ObjectId {
+    fresh_object(
         vm,
         ObjectKind::Array,
         SlabClass::Class0,
         ShapeId::DENSE_ARRAY,
         vm.intrinsics.array_proto,
-    );
+    )
+}
+
+fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> R<Option<Value>> {
+    if lim == 0 {
+        let id = fresh_split_array(vm);
+        return Ok(Some(make_string_array(vm, id, Vec::new())));
+    }
+    if vm.heap.strings.is_empty(sep) {
+        vm.charge_work(u64::from(vm.heap.strings.len(input)) + 1)?;
+        let id = fresh_split_array(vm);
+        let parts = string_ops::split_str(&mut vm.heap, input, Some(sep), lim as usize);
+        vm.charge_work(parts.len() as u64)?;
+        return Ok(Some(make_string_array(vm, id, parts)));
+    }
+    let Some((needle, input_len)) = single_byte_sep(&vm.heap.strings, input, sep) else {
+        return Ok(None);
+    };
+    vm.charge_work(u64::from(input_len) + 1)?;
+    let id = fresh_split_array(vm);
     let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
     Ok(Some(make_string_array(vm, id, parts)))
 }
@@ -401,15 +405,18 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         };
         let separator_id = to_str(vm, host, separator)?;
         if lim == 0 {
-            return make_array_owned(vm, Vec::new());
+            let id = fresh_split_array(vm);
+            return Ok(make_string_array(vm, id, Vec::new()));
         }
         if separator.is_undefined() {
-            return make_array_owned(vm, vec![input_value]);
+            let id = fresh_split_array(vm);
+            return Ok(make_string_array(vm, id, vec![input_value]));
         }
         vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
+        let id = fresh_split_array(vm);
         let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
         vm.charge_work(parts.len() as u64)?;
-        make_array_owned(vm, parts)
+        Ok(make_string_array(vm, id, parts))
     })
 }
 

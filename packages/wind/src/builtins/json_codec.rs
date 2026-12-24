@@ -396,20 +396,21 @@ impl<'a> Parser<'a> {
         while let Some(&byte) = bytes.get(pos) {
             let digit = byte.wrapping_sub(b'0');
             if digit > 9 { break; }
-            if digits < 10 { acc = acc * 10 + u64::from(digit); }
+            if digits < 15 { acc = acc * 10 + u64::from(digit); }
             digits = digits.saturating_add(1);
             pos += 1;
         }
-        if matches!(bytes.get(pos), Some(b'.' | b'e' | b'E')) || digits > 10 {
+        if matches!(bytes.get(pos), Some(b'.' | b'e' | b'E')) || digits > 15 {
             return self.parse_float(start, pos);
         }
+        self.pos = pos;
         let limit = i32::MAX as u64 + u64::from(negative);
         if acc <= limit {
-            self.pos = pos;
             let value = if negative { 0u32.wrapping_sub(acc as u32) as i32 } else { acc as i32 };
             return Ok(Value::from_i32(value));
         }
-        self.parse_float(start, pos)
+        let magnitude = acc as f64;
+        Ok(Value::from_number(if negative { -magnitude } else { magnitude }))
     }
 
     #[inline(never)]
@@ -433,11 +434,9 @@ impl<'a> Parser<'a> {
             while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
         }
         self.pos = pos;
-        let text = &self.input[start..pos];
-        fast_float2::parse::<f64, _>(text)
-            .or_else(|_| text.parse::<f64>())
+        parse_float_text(&self.input[start..pos])
             .map(Value::from_number)
-            .map_err(|_| fault(self.input, "No number after minus sign", start))
+            .ok_or_else(|| fault(self.input, "No number after minus sign", start))
     }
     fn alloc_object(&mut self, class: SlabClass, compound: bool) -> ObjectId {
         let (kind, shape, proto) = if compound {
@@ -773,6 +772,16 @@ impl<'a> Parser<'a> {
         self.heap.set_header(id, &header);
         Ok(Value::from_object(id))
     }
+}
+/// Outlines the float parser: its `Decimal` scratch buffer and tables would otherwise inline
+/// a ~1.6 KB stack frame into `parse_float`, charged on every integer fast-path call.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn parse_float_text(text: &str) -> Option<f64> {
+    fast_float2::parse::<f64, _>(text)
+        .or_else(|_| text.parse::<f64>())
+        .ok()
 }
 #[rustfmt::skip]
 fn pack_array(values: &[Value], all_i32: bool, all_number: bool) -> ElementsKind {

@@ -576,18 +576,22 @@ pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }
-    if values.iter().all(|value| value.is_i32()) {
+    let mut all_i32 = true;
+    for value in values {
+        if !value.is_number() {
+            return ElementsKind::PackedValues(copy_values(values));
+        }
+        all_i32 &= value.is_i32();
+    }
+    if all_i32 {
         let data = values
             .iter()
             .map(|value| value.as_i32_unchecked())
             .collect();
         return ElementsKind::PackedI32(data);
     }
-    if values.iter().all(|value| value.is_number()) {
-        let data = values.iter().map(|value| number_to_f64(*value)).collect();
-        return ElementsKind::PackedF64(data);
-    }
-    ElementsKind::PackedValues(copy_values(values))
+    let data = values.iter().map(|value| number_to_f64(*value)).collect();
+    ElementsKind::PackedF64(data)
 }
 
 /// Most literals are short, and a bulk copy in Wasm leaves the compiled code even for a single

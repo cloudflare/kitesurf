@@ -126,12 +126,15 @@ pub(crate) struct Swept {
 }
 
 impl Heap {
-    #[inline]
+    #[inline(always)]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
         let index = class.index();
-        let head = self.free_heads[index];
+        let head_slot = &mut self.free_heads[index];
+        let head = *head_slot;
         if head != 0 {
-            self.free_heads[index] = self.cells[head as usize][0] as u32;
+            // SAFETY: a freelist head is a granule of a live page. `cells` only shrinks in
+            // `trim_pages`, which keeps only heads at or below the last page.
+            *head_slot = unsafe { self.cells.get_unchecked(head as usize)[0] } as u32;
             return head;
         }
         let granule = self.bump_next[index];
@@ -145,13 +148,15 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
         self.ask_for_look();
         self.ensure_arena_room();
         let index = class.index();
         if let Some(head) = self.pages.free[index].pop() {
             self.pages.used.push(head >> PAGE_SHIFT);
-            self.free_heads[index] = self.cells[head as usize][0] as u32;
+            // SAFETY: every freelist head is a granule in an allocated page of `cells`.
+            self.free_heads[index] = unsafe { self.cells.get_unchecked(head as usize)[0] } as u32;
             return head;
         }
         let start = self.cells.len() as u32;
