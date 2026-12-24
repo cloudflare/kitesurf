@@ -66,6 +66,10 @@ pub const NO_RESULT: u16 = 0x8000;
 /// register in the low byte so return chains straight into the returned method.
 pub const METHOD_GET_DST: u16 = 0x4000;
 
+/// Marks a non-generator frame that survived a GC so returning drops its stale registers.
+/// Lives in `ret_dst` so `fast_return` detects it inside the existing `SPECIAL_RET_FLAGS` check.
+pub const CLEAR_ON_RETURN: u16 = 0x2000;
+
 /// Saved completion that a `finally` handler must resume after it finishes.
 #[derive(Clone, Debug)]
 pub enum PendingCompletion {
@@ -378,6 +382,13 @@ impl CallFrame {
         self.has_flag(FRAME_IS_INVOKE)
     }
 
+    /// Returns `true` when popping this frame should drop and clear its register range.
+    /// Excludes generator frames because `FRAME_FEEDS_LOOP` stores a jump delta in high bits.
+    #[inline(always)]
+    pub(crate) const fn clears_on_return(&self) -> bool {
+        self.flags() & FRAME_IS_GENERATOR == 0 && self.ret_dst() & CLEAR_ON_RETURN != 0
+    }
+
     /// Whether there are locals above the call window. A callee must not overwrite those, so
     /// it cannot start in that window.
     #[inline(always)]
@@ -509,5 +520,31 @@ mod tests {
         )
         .expect("second");
         assert_eq!(second, "31225");
+    }
+
+    #[test]
+    fn clear_on_return_ignores_generator_frames() {
+        let make = |ret_dst, flags| {
+            CallFrame::new(
+                ChunkId::new(NonZeroU32::new(1).unwrap()),
+                ObjectId::new(NonZeroU32::new(1).unwrap()),
+                0,
+                0,
+                ret_dst,
+                0,
+                flags,
+                u16::MAX,
+                8,
+                0,
+                0,
+                0,
+            )
+        };
+        assert!(!make(3, 0).clears_on_return());
+        assert!(make(CLEAR_ON_RETURN | 3, 0).clears_on_return());
+        assert!(make(NO_RESULT | CLEAR_ON_RETURN, 0).clears_on_return());
+        assert!(make(METHOD_GET_DST | CLEAR_ON_RETURN | 2, 0).clears_on_return());
+        let generator = make(CLEAR_ON_RETURN | 3, FRAME_IS_GENERATOR | FRAME_FEEDS_LOOP);
+        assert!(!generator.clears_on_return());
     }
 }

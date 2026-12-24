@@ -732,7 +732,8 @@ fn handle_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, dest:
     vm.root_temp(gen_value);
     crate::vm::call::pop_frame_cleanup(vm, frame);
     if let Some(caller) = vm.frames.last().copied() {
-        let dest = caller.reg_base() as usize + usize::from(frame.ret_dst());
+        let dest = caller.reg_base() as usize
+            + usize::from(frame.ret_dst() & !super::super::frame::CLEAR_ON_RETURN);
         if let Some(slot) = vm.regs.get_mut(dest) { *slot = gen_value; }
     }
     vm.exit_roots(base); ExtOutcome::Caught

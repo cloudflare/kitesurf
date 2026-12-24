@@ -15,9 +15,9 @@ use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
-    FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
-    FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_STRICT,
-    FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
+    CLEAR_ON_RETURN, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT,
+    FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED,
+    FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
 };
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
@@ -31,7 +31,8 @@ const LEAVES_LOOP: u16 =
 const SPECIAL_FLAGS: u32 =
     ((LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) as u32)
         << 16;
-const SPECIAL_RET_FLAGS: u32 = SPECIAL_FLAGS | METHOD_GET_DST as u32;
+const SPECIAL_RET_FLAGS: u32 = SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN) as u32;
+const SLOW_RETURN_MASK: u32 = ((LEAVES_LOOP as u32) << 16) | CLEAR_ON_RETURN as u32;
 
 /// Outcome of an in-loop return attempt. `Rewound` keeps the current `Pin` and jumps
 /// straight to PC 0 without reading `vm.frames` again.
@@ -107,7 +108,7 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
     let ret_dst = ret_flags as u16;
     let flags = (ret_flags >> 16) as u16;
     let value = if ret_flags & SPECIAL_RET_FLAGS != 0 {
-        if flags & LEAVES_LOOP != 0 {
+        if ret_flags & SLOW_RETURN_MASK != 0 {
             return FastReturn::Slow;
         }
         if flags & FRAME_IS_ROUND != 0 {

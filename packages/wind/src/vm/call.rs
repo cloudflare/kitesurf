@@ -168,6 +168,14 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         super::iter::spill_parked(vm);
     }
     vm.frames.pop();
+    if frame.clears_on_return() {
+        vm.drop_unused_registers();
+        let start = frame.reg_base() as usize;
+        let end = (frame.reg_end() as usize).min(vm.regs.len());
+        if start < end {
+            vm.regs[start..end].fill(Value::UNDEFINED);
+        }
+    }
 }
 /// Pushes a frame for a call from Rust, above all registers that are in use.
 pub(super) fn push_from_rust(
