@@ -220,6 +220,8 @@ fn background_image_entry(doc: &WaveDoc, url: &str) -> Option<(u64, f32, f32)> {
 
 /// The face's own glyph box at `font_size_px` and one em around it, relative to a glyph origin
 /// with y up. Bold and variable outlines pass the box, and a bitmap font can leave it empty.
+#[cold]
+#[inline(never)]
 fn face_ink_bounds(doc: &WaveDoc, font_id: FontId, font_size_px: f32) -> Option<[f32; 4]> {
     use skrifa::raw::{FontRef, TableProvider};
     let (blob, face_index) = doc.text.fonts.font_blob(font_id)?;
@@ -373,6 +375,12 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// the frame.
     filter_depths: Vec<u32>,
     font_bounds: FxHashMap<(u32, u32), Option<[f32; 4]>>,
+    /// Last glyph run's font and weight bits, and its normalized coordinates. The font registry
+    /// is fixed while a sink records, so the same pair always yields the same coordinates.
+    /// `coords_weight` starts at `u32::MAX`, which no finite positive weight has.
+    coords_font: u32,
+    coords_weight: u32,
+    coords: Vec<i16>,
 }
 
 impl<'a> WaveRecordingSink<'a> {
@@ -399,6 +407,9 @@ impl<'a> WaveRecordingSink<'a> {
             is_page_part: false,
             filter_depths: Vec::new(),
             font_bounds: FxHashMap::default(),
+            coords_font: 0,
+            coords_weight: u32::MAX,
+            coords: Vec::new(),
         }
     }
 
@@ -1273,19 +1284,23 @@ impl<'a> WaveRecordingSink<'a> {
             .entry(key)
             .or_insert_with(|| face_ink_bounds(self.doc, font_id, run.font_size_px));
         let [fx0, fy0, fx1, fy1] = bounds?;
-        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
         for g in run.glyphs {
-            let x = f64::from(g.x);
-            let y = f64::from(g.y);
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+            min_x = min_x.min(g.x);
+            max_x = max_x.max(g.x);
+            min_y = min_y.min(g.y);
+            max_y = max_y.max(g.y);
         }
         if !min_x.is_finite() {
             return None;
         }
+        let (min_x, max_x, min_y, max_y) = (
+            f64::from(min_x),
+            f64::from(max_x),
+            f64::from(min_y),
+            f64::from(max_y),
+        );
         let lean = if style.synthetic_oblique {
             SYNTHETIC_OBLIQUE_SKEW * f64::from(fy1.max(-fy0).max(0.0))
         } else {
@@ -1299,26 +1314,43 @@ impl<'a> WaveRecordingSink<'a> {
         ))
     }
 
+    /// Record a run's source text for the PDF text layer. Only PDF scenes ask for it.
+    #[cold]
+    #[inline(never)]
+    fn record_glyph_text(&mut self, text: &str, run: &PaintGlyphRun<'_>) {
+        let ranges: Vec<std::ops::Range<usize>> = run
+            .glyphs
+            .iter()
+            .map(|g| (g.source_start as usize)..(g.source_end as usize))
+            .collect();
+        self.scene.glyph_text(text, &ranges);
+    }
+
     fn draw_glyph_run_inner(&mut self, run: PaintGlyphRun<'_>) {
         if run.glyphs.is_empty() {
             return;
         }
-        let color = self.glyph_fill_color(run.color);
         let doc = self.doc;
         let Some(font_id) = FontId::from_index(run.font_id) else {
             return;
         };
-        let Some((blob, face_index)) = doc.text.fonts.font_blob(font_id) else {
-            return;
-        };
-        let transform = self.current_transform();
         let style = self.glyph_run_style.unwrap_or_default();
         let weight = if style.weight.is_finite() && style.weight > 0.0 {
             style.weight
         } else {
             400.0
         };
-        let normalized = doc.text.fonts.normalized_coords(font_id, weight, None);
+        let weight_bits = weight.to_bits();
+        if self.coords_font != run.font_id || self.coords_weight != weight_bits {
+            self.coords = doc.text.fonts.normalized_coords(font_id, weight, None);
+            self.coords_font = run.font_id;
+            self.coords_weight = weight_bits;
+        }
+        let color = self.glyph_fill_color(run.color);
+        let Some((blob, face_index)) = doc.text.fonts.font_blob(font_id) else {
+            return;
+        };
+        let transform = self.current_transform();
         if let Some(bounds) = self.glyph_run_ink_bounds(&run, font_id, style) {
             if self.is_outside(bounds, transform) {
                 return;
@@ -1330,12 +1362,7 @@ impl<'a> WaveRecordingSink<'a> {
             .then(|| Affine::skew(SYNTHETIC_OBLIQUE_SKEW, 0.0));
         if let Some(text) = self.text_hint.take() {
             if self.scene.wants_glyph_text() {
-                let ranges: Vec<std::ops::Range<usize>> = run
-                    .glyphs
-                    .iter()
-                    .map(|g| (g.source_start as usize)..(g.source_end as usize))
-                    .collect();
-                self.scene.glyph_text(&text, &ranges);
+                self.record_glyph_text(&text, &run);
             }
         }
         let glyphs = run.glyphs.iter().map(|g| AnyGlyph {
@@ -1347,7 +1374,7 @@ impl<'a> WaveRecordingSink<'a> {
             &font,
             run.font_size_px,
             GlyphPixelSnap::Hinted,
-            &normalized,
+            &self.coords,
             Vec2::ZERO,
             Fill::NonZero,
             to_peniko_color(color),
