@@ -39,7 +39,10 @@ impl SimpleQuery {
         let selector =
             selector.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
         let Some((tag, class)) = selector.split_once('.') else {
-            return is_plain_ident(selector).then(|| Self::for_tag(doc, selector));
+            return is_plain_ident(selector).then(|| {
+                let (html, foreign) = tag_names(doc, selector);
+                Self::Tag { html, foreign }
+            });
         };
         if !is_plain_ident(class) || !(tag.is_empty() || is_plain_ident(tag)) {
             return None;
@@ -49,11 +52,6 @@ impl SimpleQuery {
             fold_case: doc.is_quirks_mode(),
             tag: (!tag.is_empty()).then(|| tag_names(doc, tag)),
         })
-    }
-
-    fn for_tag(doc: &Document, tag: &str) -> Self {
-        let (html, foreign) = tag_names(doc, tag);
-        Self::Tag { html, foreign }
     }
 
     /// Calls `found` with each match in order until it returns true. The query's shape is settled
@@ -66,13 +64,7 @@ impl SimpleQuery {
     ) -> Option<NodeId> {
         match self {
             Self::Tag { html, foreign } => find_element(doc, scope, |id, el| {
-                let is_match = if el.ns.is_html() {
-                    el.local_name == *html
-                } else {
-                    // This also folds the case of SVG and MathML names.
-                    local_name_matches(doc, el, foreign)
-                };
-                is_match && found(id)
+                tag_matches(doc, el, html, foreign) && found(id)
             }),
             Self::Class {
                 class,
@@ -83,11 +75,9 @@ impl SimpleQuery {
                     own == class || (*fold_case && own.0.eq_ignore_ascii_case(&class.0))
                 };
                 find_element(doc, scope, |id, el| {
-                    el.classes(doc.attr_pool()).iter().any(is_class)
-                        && tag.as_ref().is_none_or(|(html, foreign)| {
-                            let name = if el.ns.is_html() { html } else { foreign };
-                            local_name_matches(doc, el, name)
-                        })
+                    tag.as_ref()
+                        .is_none_or(|(html, foreign)| tag_matches(doc, el, html, foreign))
+                        && el.classes(doc.attr_pool()).iter().any(is_class)
                         && found(id)
                 })
             }
@@ -105,6 +95,16 @@ impl SimpleQuery {
             false
         });
         found
+    }
+}
+
+/// An HTML element matches `html`; every other element matches `foreign`, which also folds the
+/// case of SVG and MathML names.
+fn tag_matches(doc: &Document, el: &ElementData, html: &LocalName, foreign: &LocalName) -> bool {
+    if el.ns.is_html() {
+        el.local_name == *html
+    } else {
+        local_name_matches(doc, el, foreign)
     }
 }
 

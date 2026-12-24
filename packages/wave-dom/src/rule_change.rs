@@ -116,19 +116,20 @@ fn split_rules(css: &str) -> Vec<RuleText<'_>> {
     }
 }
 
-/// The rule that Stylo made of each text, `None` for a text it rejected. The result is `None` if
-/// a rule is left over, because then nothing says which text any rule came from.
+/// The index in `rules` of the rule that Stylo made of each text, `None` for a text it rejected.
+/// The result is `None` if a rule is left over, because then nothing says which text any rule
+/// came from.
 fn rules_by_text(
     texts: &[RuleText<'_>],
     rules: &[CssRule],
     guard: &SharedRwLockReadGuard,
-) -> Option<Vec<Option<CssRule>>> {
-    let mut rest = rules.iter().peekable();
+) -> Option<Vec<Option<usize>>> {
+    let mut rest = rules.iter().enumerate().peekable();
     let made = texts
         .iter()
         .map(|text| {
-            let own = rest.next_if(|rule| location(rule, guard) == Some(text.location));
-            own.cloned()
+            let own = rest.next_if(|(_, rule)| location(rule, guard) == Some(text.location));
+            own.map(|(at, _)| at)
         })
         .collect();
     rest.peek().is_none().then_some(made)
@@ -304,7 +305,15 @@ impl Document {
         let contents = sheet.contents.read_with(guard);
         let made = rules_by_text(&split_rules(css), contents.rules(guard), guard)?;
         let is_usable = made.len() == count && self.parses_like(contents, base);
-        is_usable.then(|| (made, self.selector_features(&sheet), attr_references))
+        let rules = contents.rules(guard);
+        let made = made.iter().map(|at| at.map(|at| rules[at].clone()));
+        is_usable.then(|| {
+            (
+                made.collect(),
+                self.selector_features(&sheet),
+                attr_references,
+            )
+        })
     }
 
     fn parses_like(&self, contents: &StylesheetContents, base: Option<&Url>) -> bool {
@@ -443,8 +452,12 @@ impl Document {
     }
 }
 
+/// `kept` is strictly increasing, so one pass over `old` finds the rules that no text kept.
 fn removed_rules(old: &[CssRule], kept: &[Option<usize>]) -> Vec<CssRule> {
-    let kept: FxHashSet<usize> = kept.iter().flatten().copied().collect();
-    let removed = old.iter().enumerate().filter(|(at, _)| !kept.contains(at));
+    let mut kept = kept.iter().flatten().copied().peekable();
+    let removed = old
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| kept.next_if_eq(at).is_none());
     removed.map(|(_, rule)| rule.clone()).collect()
 }

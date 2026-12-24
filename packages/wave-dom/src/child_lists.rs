@@ -13,6 +13,7 @@ use selectors::{Element as _, NthIndexCache};
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::restyle_hints::RestyleHint;
 
+use crate::element::ElementData;
 use crate::selector_features::{EndReach, SelectorFeatures};
 use crate::stylo_bridge::WaveNode;
 use crate::{Document, NodeId, SelectorImpl};
@@ -404,15 +405,19 @@ impl Document {
     /// Count `node` among those of its type and return how many there are now. Two names that only
     /// differ in case count apart, which can only put more elements close to the end.
     fn count_type(&self, types: &mut Vec<(NodeId, u32)>, node: NodeId) -> u32 {
-        let is_same = |other: NodeId| {
-            let (Some(a), Some(b)) = (self.element(node), self.element(other)) else {
-                return false;
-            };
+        let Some(a) = self.element(node) else {
+            types.push((node, 1));
+            return 1;
+        };
+        let same = |b: &ElementData| {
             a.ns == b.ns
                 && a.local_name == b.local_name
                 && a.custom_namespace() == b.custom_namespace()
         };
-        if let Some((_, count)) = types.iter_mut().find(|(other, _)| is_same(*other)) {
+        let found = types
+            .iter_mut()
+            .find(|(other, _)| self.element(*other).is_some_and(same));
+        if let Some((_, count)) = found {
             *count += 1;
             return *count;
         }
