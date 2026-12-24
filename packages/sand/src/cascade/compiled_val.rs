@@ -1,0 +1,335 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Pre-parsed declaration values compiled once at stylesheet index time.
+
+#![forbid(unsafe_code)]
+
+use crate::computed::grid::{self, GridAutoFlow};
+use crate::computed::{
+    AlignValue, BlendMode, BorderCollapse, BorderStyle, BoxSizing, CaptionSide, ClearSide,
+    Direction, DisplayMode, FlexDirection, FlexWrap, FloatSide, FontStyle, ListStyleType,
+    LineBreakMode, OverflowMode, OverflowWrap, PositionKind, Rgba8, TableLayoutMode, TextAlign,
+    TextOrientation, TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
+};
+use crate::properties::{parse_css_wide, property_meta, CssWideKeyword, PropertyId, ValueGrammar};
+use crate::values::{parse_color, ColorValue};
+
+/// Compact pre-parsed declaration value. Anything complex stays [`CompiledValue::Raw`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CompiledValue {
+    Raw,
+    Wide(CssWideKeyword),
+    Px(f32),
+    Pct(f32),
+    Em(f32),
+    Rem(f32),
+    Vw(f32),
+    Vh(f32),
+    Num(f32),
+    Int(i32),
+    Auto,
+    None,
+    Normal,
+    MinContent,
+    MaxContent,
+    FitContent,
+    Color(Rgba8),
+    CurrentColor,
+    Display(DisplayMode),
+    Position(PositionKind),
+    Float(FloatSide),
+    Clear(ClearSide),
+    BoxSizing(BoxSizing),
+    WritingMode(WritingMode),
+    TextOrientation(TextOrientation),
+    Direction(Direction),
+    Overflow(OverflowMode),
+    TextAlign(TextAlign),
+    WhiteSpace(WhiteSpaceMode),
+    TextWrap(TextWrapStyle),
+    WordBreak(WordBreak),
+    OverflowWrap(OverflowWrap),
+    LineBreak(LineBreakMode),
+    BorderStyle(BorderStyle),
+    Visibility(Visibility),
+    BlendMode(BlendMode),
+    FlexDirection(FlexDirection),
+    FlexWrap(FlexWrap),
+    Align(AlignValue),
+    TableLayout(TableLayoutMode),
+    BorderCollapse(BorderCollapse),
+    CaptionSide(CaptionSide),
+    ListStyle(ListStyleType),
+    FontStyle(FontStyle),
+    GridAutoFlow(GridAutoFlow),
+}
+
+// Keyword tables drive both lookup and the property mapping; custom syntax
+// keeps rustfmt from exploding each table into one line per variant.
+macro_rules! keyword_props {
+    ($(($($prop:pat_param)|+) $ty:ident, $variant:ident, $table:ident : $($kw:ident)* ;)*) => {
+        $(
+            const $table: &[$ty] = &[$(crate::computed::$ty::$kw),*];
+        )*
+        fn compile_keyword_table(prop: PropertyId, lower: &str) -> CompiledValue {
+            use PropertyId::*;
+            let found = match prop {
+                $($($prop)|+ => lookup_keyword(lower, $table, crate::computed::$ty::as_str)
+                    .map(CompiledValue::$variant),)*
+                _ => None,
+            };
+            found.unwrap_or(CompiledValue::Raw)
+        }
+    };
+}
+
+keyword_props! {
+    (Display) DisplayMode, Display, DISPLAY_KEYWORDS: None Contents Block Inline InlineBlock Flex
+        InlineFlex Grid InlineGrid Table InlineTable TableRowGroup TableHeaderGroup
+        TableFooterGroup TableRow TableCell TableColumn TableColumnGroup TableCaption ListItem
+        FlowRoot Ruby BlockRuby RubyBase RubyBaseContainer RubyText RubyTextContainer;
+    (Position) PositionKind, Position, POSITION_KEYWORDS: Static Relative Absolute Fixed Sticky;
+    (Float) FloatSide, Float, FLOAT_KEYWORDS: None Left Right;
+    (Clear) ClearSide, Clear, CLEAR_KEYWORDS: None Left Right Both;
+    (BoxSizing) BoxSizing, BoxSizing, BOX_SIZING_KEYWORDS: ContentBox BorderBox;
+    (WritingMode) WritingMode, WritingMode, WRITING_MODE_KEYWORDS: HorizontalTb VerticalRl
+        VerticalLr SidewaysRl SidewaysLr;
+    (TextOrientation) TextOrientation, TextOrientation, TEXT_ORIENTATION_KEYWORDS: Mixed Upright
+        Sideways;
+    (Direction) Direction, Direction, DIRECTION_KEYWORDS: Ltr Rtl;
+    (OverflowX | OverflowY) OverflowMode, Overflow, OVERFLOW_KEYWORDS: Visible Hidden Clip Scroll
+        Auto;
+    (TextAlign) TextAlign, TextAlign, TEXT_ALIGN_KEYWORDS: Start End Left Right Center Justify;
+    (WhiteSpace) WhiteSpaceMode, WhiteSpace, WHITE_SPACE_KEYWORDS: Normal Nowrap Pre PreWrap
+        PreLine BreakSpaces;
+    (TextWrapStyle) TextWrapStyle, TextWrap, TEXT_WRAP_KEYWORDS: Auto Balance Pretty;
+    (WordBreak) WordBreak, WordBreak, WORD_BREAK_KEYWORDS: Normal BreakAll KeepAll BreakWord;
+    (OverflowWrap) OverflowWrap, OverflowWrap, OVERFLOW_WRAP_KEYWORDS: Normal BreakWord Anywhere;
+    (LineBreak) LineBreakMode, LineBreak, LINE_BREAK_KEYWORDS: Auto Loose Normal Strict Anywhere;
+    (FontStyle) FontStyle, FontStyle, FONT_STYLE_KEYWORDS: Normal Italic Oblique;
+    (BorderBlockEndStyle | BorderBlockStartStyle | BorderBottomStyle | BorderInlineEndStyle
+        | BorderInlineStartStyle | BorderLeftStyle | BorderRightStyle | BorderTopStyle
+        | OutlineStyle) BorderStyle, BorderStyle, BORDER_STYLE_KEYWORDS: None Hidden Dotted Dashed
+        Solid Double Groove Ridge Inset Outset;
+    (Visibility) Visibility, Visibility, VISIBILITY_KEYWORDS: Visible Hidden Collapse;
+    (MixBlendMode) BlendMode, BlendMode, BLEND_MODE_KEYWORDS: Normal Multiply Screen Overlay
+        Darken Lighten ColorDodge ColorBurn HardLight SoftLight Difference Exclusion Hue
+        Saturation Color Luminosity;
+    (FlexDirection) FlexDirection, FlexDirection, FLEX_DIRECTION_KEYWORDS: Row RowReverse Column
+        ColumnReverse;
+    (FlexWrap) FlexWrap, FlexWrap, FLEX_WRAP_KEYWORDS: NoWrap Wrap WrapReverse;
+    (AlignContent | AlignItems | AlignSelf | JustifyContent | JustifyItems | JustifySelf)
+        AlignValue, Align, ALIGN_KEYWORDS: Auto Normal Stretch Start End FlexStart FlexEnd
+        SelfStart SelfEnd Left Right Center Baseline LastBaseline SpaceBetween SpaceAround
+        SpaceEvenly;
+    (TableLayout) TableLayoutMode, TableLayout, TABLE_LAYOUT_KEYWORDS: Auto Fixed;
+    (BorderCollapse) BorderCollapse, BorderCollapse, BORDER_COLLAPSE_KEYWORDS: Separate Collapse;
+    (CaptionSide) CaptionSide, CaptionSide, CAPTION_SIDE_KEYWORDS: Top Bottom;
+    (ListStyleType) ListStyleType, ListStyle, LIST_STYLE_KEYWORDS: None Disc Circle Square Decimal
+        DecimalLeadingZero LowerRoman UpperRoman LowerAlpha UpperAlpha LowerGreek Armenian
+        Georgian DisclosureOpen DisclosureClosed Other;
+}
+
+type LengthCtor = fn(f32) -> CompiledValue;
+const LENGTH_UNITS: [(&str, LengthCtor); 6] = [
+    ("px", CompiledValue::Px),
+    ("%", CompiledValue::Pct),
+    ("rem", CompiledValue::Rem),
+    ("em", CompiledValue::Em),
+    ("vw", CompiledValue::Vw),
+    ("vh", CompiledValue::Vh),
+];
+
+/// Compile one longhand declaration value into a compact pre-parsed form.
+pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() || crate::cascade::rule_index::contains_substitution(trimmed) {
+        return CompiledValue::Raw;
+    }
+    if let Some(wide) = parse_css_wide(trimmed) {
+        return CompiledValue::Wide(wide);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match property_meta(prop).grammar {
+        ValueGrammar::Color => compile_color(&lower),
+        ValueGrammar::LengthPct
+        | ValueGrammar::LengthPctAuto
+        | ValueGrammar::BorderWidth
+        | ValueGrammar::FontSize
+        | ValueGrammar::LineHeight => compile_length(prop, &lower),
+        ValueGrammar::Number
+        | ValueGrammar::Integer
+        | ValueGrammar::FontWeight
+        | ValueGrammar::ZIndex => compile_number(prop, &lower),
+        ValueGrammar::Keyword => compile_keyword(prop, &lower),
+        _ => CompiledValue::Raw,
+    }
+}
+
+fn compile_color(lower: &str) -> CompiledValue {
+    if lower.contains("light-dark(") {
+        return CompiledValue::Raw;
+    }
+    match parse_color(lower, false) {
+        Some(ColorValue::Rgba(rgba)) => CompiledValue::Color(Rgba8(rgba)),
+        Some(ColorValue::CurrentColor) => CompiledValue::CurrentColor,
+        _ => CompiledValue::Raw,
+    }
+}
+
+fn compile_number(prop: PropertyId, lower: &str) -> CompiledValue {
+    use PropertyId::*;
+    match prop {
+        FontWeight => compile_font_weight(lower),
+        Opacity => parse_finite_f32(lower)
+            .filter(|value| (0.0..=1.0).contains(value))
+            .map_or(CompiledValue::Raw, CompiledValue::Num),
+        FlexGrow | FlexShrink | TabSize => parse_finite_f32(lower)
+            .filter(|value| *value >= 0.0)
+            .map_or(CompiledValue::Raw, CompiledValue::Num),
+        ZIndex if lower == "auto" => CompiledValue::Auto,
+        ZIndex | Order => lower
+            .parse::<i32>()
+            .map_or(CompiledValue::Raw, CompiledValue::Int),
+        ColumnCount if lower == "auto" => CompiledValue::Auto,
+        ColumnCount => compile_positive_int(lower, u32::from(u16::MAX)),
+        Orphans | Widows => compile_positive_int(lower, u32::from(u8::MAX)),
+        _ => CompiledValue::Raw,
+    }
+}
+
+fn compile_font_weight(lower: &str) -> CompiledValue {
+    match lower {
+        "normal" => CompiledValue::Num(400.0),
+        "bold" => CompiledValue::Num(700.0),
+        _ => parse_finite_f32(lower)
+            .map(|value| CompiledValue::Num(value.clamp(1.0, 1000.0)))
+            .unwrap_or(CompiledValue::Raw),
+    }
+}
+
+fn compile_positive_int(text: &str, max: u32) -> CompiledValue {
+    let Ok(value) = text.parse::<u32>() else {
+        return CompiledValue::Raw;
+    };
+    if !(1..=max).contains(&value) {
+        return CompiledValue::Raw;
+    }
+    i32::try_from(value).map_or(CompiledValue::Raw, CompiledValue::Int)
+}
+
+fn parse_finite_f32(text: &str) -> Option<f32> {
+    let value = text.parse::<f32>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn compile_length(prop: PropertyId, lower: &str) -> CompiledValue {
+    let grammar = property_meta(prop).grammar;
+    let auto_keyword = grammar == ValueGrammar::LengthPctAuto || prop == PropertyId::ColumnWidth;
+    if auto_keyword {
+        match lower {
+            "auto" | "none" => return CompiledValue::Auto,
+            "min-content" => return CompiledValue::MinContent,
+            "max-content" => return CompiledValue::MaxContent,
+            "fit-content" => return CompiledValue::FitContent,
+            _ => {}
+        }
+    }
+    if grammar == ValueGrammar::BorderWidth {
+        match lower {
+            "thin" => return CompiledValue::Px(1.0),
+            "medium" => return CompiledValue::Px(3.0),
+            "thick" => return CompiledValue::Px(5.0),
+            _ => {}
+        }
+    }
+    if prop == PropertyId::LineHeight {
+        if lower == "normal" {
+            return CompiledValue::Normal;
+        }
+        if let Some(num) = parse_finite_f32(lower).filter(|value| *value >= 0.0) {
+            return CompiledValue::Num(num);
+        }
+        return parse_simple_length(lower).unwrap_or(CompiledValue::Raw);
+    }
+    let spacing = matches!(prop, PropertyId::LetterSpacing | PropertyId::WordSpacing);
+    if spacing && lower == "normal" {
+        return CompiledValue::Normal;
+    }
+    parse_simple_length(lower).unwrap_or(CompiledValue::Raw)
+}
+
+fn parse_simple_length(text: &str) -> Option<CompiledValue> {
+    if text == "0" {
+        return Some(CompiledValue::Px(0.0));
+    }
+    let (suffix, make) = LENGTH_UNITS
+        .iter()
+        .find(|(suffix, _)| text.len() > suffix.len() && text.ends_with(suffix))?;
+    let number = text.get(..text.len() - suffix.len())?.parse::<f32>().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    Some(make(number))
+}
+
+fn lookup_keyword<T: Copy>(text: &str, table: &[T], as_str: fn(T) -> &'static str) -> Option<T> {
+    table.iter().copied().find(|value| as_str(*value) == text)
+}
+
+fn compile_keyword(prop: PropertyId, lower: &str) -> CompiledValue {
+    if prop == PropertyId::GridAutoFlow {
+        return grid::parse_grid_auto_flow(lower)
+            .map_or(CompiledValue::Raw, CompiledValue::GridAutoFlow);
+    }
+    compile_keyword_table(prop, lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_value_stays_compact() {
+        assert!(std::mem::size_of::<CompiledValue>() <= 16);
+    }
+
+    #[test]
+    fn compiles_static_values_and_falls_back_to_raw() {
+        use PropertyId as P;
+        let red = CompiledValue::Color(Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(compile_value(P::Color, " #ff0000 "), red);
+        assert_eq!(
+            compile_value(P::Color, "currentColor"),
+            CompiledValue::CurrentColor
+        );
+        assert_eq!(compile_value(P::Color, "var(--c)"), CompiledValue::Raw);
+        assert_eq!(compile_value(P::Width, "10px"), CompiledValue::Px(10.0));
+        assert_eq!(compile_value(P::Width, "50%"), CompiledValue::Pct(50.0));
+        assert_eq!(
+            compile_value(P::Width, "calc(100% - 1px)"),
+            CompiledValue::Raw
+        );
+        assert_eq!(
+            compile_value(P::BorderTopWidth, "thick"),
+            CompiledValue::Px(5.0)
+        );
+        assert_eq!(
+            compile_value(P::Display, "flex"),
+            CompiledValue::Display(DisplayMode::Flex)
+        );
+        let inherit = CompiledValue::Wide(CssWideKeyword::Inherit);
+        assert_eq!(compile_value(P::Display, "inherit"), inherit);
+        assert_eq!(
+            compile_value(P::FontWeight, "bold"),
+            CompiledValue::Num(700.0)
+        );
+        assert_eq!(compile_value(P::ZIndex, "-3"), CompiledValue::Int(-3));
+        assert_eq!(
+            compile_value(P::Transform, "rotate(1deg)"),
+            CompiledValue::Raw
+        );
+    }
+}

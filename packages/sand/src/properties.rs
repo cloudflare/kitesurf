@@ -366,14 +366,22 @@ pub(crate) fn all_reset_props() -> &'static [PropertyId] {
     })
 }
 
-/// Look up a longhand or custom property name.
-pub fn lookup_property(name: &str) -> Option<PropertyId> {
-    let trimmed = name.trim();
-    if trimmed.starts_with("--") {
-        return Some(Custom);
+const MAX_STACK_PROPERTY_LEN: usize = 64;
+
+/// Lowercase ASCII into `buf`, returning `None` when `input` exceeds its capacity.
+fn lower_ascii<'a>(input: &str, buf: &'a mut [u8; MAX_STACK_PROPERTY_LEN]) -> Option<&'a str> {
+    let bytes = input.as_bytes();
+    if bytes.len() > buf.len() {
+        return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
+    for (slot, byte) in buf.iter_mut().zip(bytes) {
+        *slot = byte.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
+    match lower {
         "word-wrap" => return Some(OverflowWrap),
         "text-wrap" => return Some(TextWrapStyle),
         "grid-column-gap" => return Some(ColumnGap),
@@ -381,18 +389,35 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
         _ => {}
     }
     let idx = PROPERTY_TABLE
-        .binary_search_by(|m| m.name.cmp(&lower))
+        .binary_search_by(|m| m.name.cmp(lower))
         .ok()?;
     PROPERTY_TABLE.get(idx).map(|m| m.id)
+}
+
+/// Look up a longhand or custom property name.
+pub fn lookup_property(name: &str) -> Option<PropertyId> {
+    let trimmed = name.trim();
+    if trimmed.starts_with("--") {
+        return Some(Custom);
+    }
+    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+    match lower_ascii(trimmed, &mut buf) {
+        Some(lower) => property_id_for_lower(lower),
+        None => property_id_for_lower(&trimmed.to_ascii_lowercase()),
+    }
 }
 
 /// Look up a shorthand property name.
 pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
     let trimmed = name.trim();
-    let (_, id) = SHORTHANDS
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(trimmed))?;
-    Some(*id)
+    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+    let found = match lower_ascii(trimmed, &mut buf) {
+        Some(lower) => SHORTHANDS.iter().find(|(key, _)| *key == lower),
+        None => SHORTHANDS
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(trimmed)),
+    };
+    found.map(|(_, id)| *id)
 }
 
 /// Metadata for a longhand property id.
@@ -405,15 +430,18 @@ pub fn property_meta(id: PropertyId) -> &'static PropertyMeta {
 
 /// Parse a CSS-wide keyword such as initial, inherit, unset, revert, or revert-layer.
 pub fn parse_css_wide(value: &str) -> Option<CssWideKeyword> {
-    let lower = value.trim().to_ascii_lowercase();
-    Some(match lower.as_str() {
-        "initial" => CssWideKeyword::Initial,
-        "inherit" => CssWideKeyword::Inherit,
-        "unset" => CssWideKeyword::Unset,
-        "revert" => CssWideKeyword::Revert,
-        "revert-layer" => CssWideKeyword::RevertLayer,
-        _ => return None,
-    })
+    const KEYWORDS: [(&str, CssWideKeyword); 5] = [
+        ("initial", CssWideKeyword::Initial),
+        ("inherit", CssWideKeyword::Inherit),
+        ("unset", CssWideKeyword::Unset),
+        ("revert", CssWideKeyword::Revert),
+        ("revert-layer", CssWideKeyword::RevertLayer),
+    ];
+    let trimmed = value.trim_ascii();
+    KEYWORDS
+        .iter()
+        .find(|(keyword, _)| trimmed.eq_ignore_ascii_case(keyword))
+        .map(|(_, keyword)| *keyword)
 }
 
 /// One longhand declaration produced by expanding a shorthand.

@@ -4,23 +4,23 @@
 
 //! Cascade resolution, origin/layer/scope ordering, and style sharing.
 
+#![forbid(unsafe_code)]
+
 pub mod apply;
 pub mod rule_index;
-
-use std::borrow::Cow;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::cascade::apply::{apply_declarations_with_registry, ResolveEnv, WinnerDecl};
 use crate::cascade::rule_index::{
-    build_rule_index, expand_raw_decl, take_paren_group, CascadeKey, IndexedDecl, IndexedRule,
-    Origin, RuleIndex,
+    build_rule_index, expand_raw_decl, with_ascii_lower, CascadeKey, CompiledValue, IndexedDecl,
+    IndexedRule, Origin, RuleIndex,
 };
-use crate::computed::{CustomPropsId, DisplayMode, StyleId, StylePool};
-use crate::cssom::{eval_container_query, ContainerMetrics};
-use crate::dom::{DomView, FontMetrics, MediaEnv, NodeId};
-use crate::hints::collect_presentational_hints;
+use crate::computed::{DisplayMode, StyleId, StylePool};
+use crate::cssom::container::{eval_compiled_container_query, ContainerMetrics};
+use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
+use crate::hints::collect_presentational_hints_into;
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::PropertyId;
 use crate::selectors::{
@@ -106,7 +106,7 @@ impl DocumentStyles {
         if no_match && !index.feature_set.has_has {
             return 0;
         }
-        let mut resolver = Resolver::new(dom, index, limits, env);
+        let mut resolver = Resolver::new(dom, index, limits, env, dom.is_quirks_mode());
         if index.feature_set.has_has {
             let root = dom.parent(changed).unwrap_or_else(|| dom.root());
             return resolver.restyle_from(root, self);
@@ -133,12 +133,18 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     author_sheets: &[&str],
 ) -> DocumentStyles {
     let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
-    let mut resolver = Resolver::new(dom, &index, &config.limits, resolve_env(media, fonts));
+    let mut resolver = Resolver::new(
+        dom,
+        &index,
+        &config.limits,
+        resolve_env(media, fonts),
+        config.quirks_mode,
+    );
     let mut styles = DocumentStyles {
         node_styles: vec![StyleId::INITIAL; dom.node_count()],
         ..DocumentStyles::default()
     };
-    let start = Frame::new(StyleId::INITIAL, AncestorFilter::new(), dom.root());
+    let start = Frame::new(StyleId::INITIAL, 1, AncestorFilter::new(), dom.root());
     resolver.walk_subtree(start, &mut styles);
     styles
 }
@@ -153,7 +159,13 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
     author_sheets: &[&str],
 ) {
     let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
-    let mut resolver = Resolver::new(dom, &index, &config.limits, resolve_env(media, fonts));
+    let mut resolver = Resolver::new(
+        dom,
+        &index,
+        &config.limits,
+        resolve_env(media, fonts),
+        config.quirks_mode,
+    );
     resolver.restyle_from(root, styles);
 }
 
@@ -171,26 +183,41 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
 }
 
 #[derive(Clone, Copy)]
-struct PrevSibling {
+struct ShareKey {
+    parent_equiv: u32,
+    parent_style: StyleId,
+    state: ElementState,
+    fingerprint: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ShareEntry {
+    parent_equiv: u32,
+    parent_style: StyleId,
+    state: ElementState,
+    fingerprint: u64,
     node: NodeId,
     style: StyleId,
-    fingerprint: u64,
+    equiv_id: u32,
+    before: Option<StyleId>,
+    after: Option<StyleId>,
+    marker: Option<StyleId>,
 }
 
 struct Frame {
     parent_style: StyleId,
+    parent_equiv: u32,
     filter: AncestorFilter,
     next: Option<NodeId>,
-    prev: Option<PrevSibling>,
 }
 
 impl Frame {
-    fn new(parent_style: StyleId, filter: AncestorFilter, node: NodeId) -> Self {
+    fn new(parent_style: StyleId, parent_equiv: u32, filter: AncestorFilter, node: NodeId) -> Self {
         Self {
             parent_style,
+            parent_equiv,
             filter,
             next: Some(node),
-            prev: None,
         }
     }
 }
@@ -200,23 +227,37 @@ struct Resolver<'a, D: DomView> {
     index: &'a RuleIndex,
     limits: &'a StyleLimits,
     env: ResolveEnv,
+    quirks: bool,
     classes: Vec<String>,
     candidates: Candidates,
     expanded: Vec<IndexedDecl>,
     tag_buf: String,
+    hints: Vec<(PropertyId, String)>,
+    share_cache: [Option<ShareEntry>; 64],
+    next_equiv: u32,
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
-    fn new(dom: &'a D, index: &'a RuleIndex, limits: &'a StyleLimits, env: ResolveEnv) -> Self {
+    fn new(
+        dom: &'a D,
+        index: &'a RuleIndex,
+        limits: &'a StyleLimits,
+        env: ResolveEnv,
+        quirks: bool,
+    ) -> Self {
         Self {
             dom,
             index,
             limits,
             env,
+            quirks,
             classes: Vec::new(),
             candidates: Candidates::new(),
             expanded: Vec::new(),
             tag_buf: String::new(),
+            hints: Vec::new(),
+            share_cache: std::array::from_fn(|_| None),
+            next_equiv: 2,
         }
     }
 
@@ -258,9 +299,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let mut stack = vec![Frame {
             parent_style,
+            parent_equiv: 1,
             filter,
             next: None,
-            prev: None,
         }];
         self.visit_node(root, &mut stack, styles);
         1 + self.walk_stack(&mut stack, styles)
@@ -270,65 +311,140 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(frame) = stack.last() else {
             return;
         };
-        let (parent_style, filter, prev) = (frame.parent_style, frame.filter, frame.prev);
+        let (parent_style, parent_equiv, filter) =
+            (frame.parent_style, frame.parent_equiv, frame.filter);
         if !self.dom.is_element(node) {
             styles.node_styles[node.as_usize()] = StyleId::INITIAL;
             if let Some(child) = self.dom.first_child(node) {
-                stack.push(Frame::new(parent_style, filter, child));
+                stack.push(Frame::new(parent_style, parent_equiv, filter, child));
             }
             return;
         }
-        let hints = collect_presentational_hints(self.dom, node);
+        let node_state = self.dom.element_state(node);
         let fingerprint = self.dom.element_fingerprint(node);
-        let shareable = !self.index.has_structural_rules
-            && !self.index.has_attr_rules
-            && hints.is_empty()
-            && self.dom.id_str(node).is_none()
-            && self.dom.inline_style(node).is_none();
-        let shared = if shareable {
-            prev.filter(|p| {
-                p.fingerprint == fingerprint
-                    && self.dom.tag_name(p.node) == self.dom.tag_name(node)
-                    && same_classes(self.dom, p.node, node, &mut self.classes)
-            })
-        } else {
-            None
-        };
-        let style = match shared {
-            Some(p) => p.style,
-            None => self.resolve_uncached(node, parent_style, filter, &hints, &mut styles.pool),
-        };
-        styles.node_styles[node.as_usize()] = style;
-        let is_root = parent_style == StyleId::INITIAL
+        self.hints.clear();
+        collect_presentational_hints_into(self.dom, node, &mut self.hints);
+        let is_document_root = parent_style == StyleId::INITIAL
             && !self
                 .dom
                 .parent(node)
                 .is_some_and(|p| self.dom.is_element(p));
-        if is_root {
-            self.env.root_font_size = styles.pool.get(style).font_size;
-        }
-        self.resolve_pseudo_styles(node, filter, style, styles);
-        if let Some(frame) = stack.last_mut() {
-            frame.prev = shareable.then_some(PrevSibling {
-                node,
-                style,
-                fingerprint,
-            });
-        }
+        let shareable = self.is_shareable(node, is_document_root);
+        let key = ShareKey {
+            parent_equiv,
+            parent_style,
+            state: node_state,
+            fingerprint,
+        };
+        let slot = share_slot(key);
+        let hit = if shareable {
+            self.lookup_share(slot, key, node)
+        } else {
+            None
+        };
+        let (style, child_equiv) = match hit {
+            Some(entry) => {
+                apply_shared_pseudos(styles, node, &entry);
+                (entry.style, entry.equiv_id)
+            }
+            None => {
+                let style =
+                    self.resolve_uncached(node, parent_style, node_state, filter, &mut styles.pool);
+                if is_document_root {
+                    self.env.root_font_size = styles.pool.get(style).font_size;
+                }
+                self.resolve_pseudo_styles(node, filter, style, styles);
+                let my_equiv = self.alloc_equiv();
+                if shareable {
+                    let entry = ShareEntry {
+                        parent_equiv,
+                        parent_style,
+                        state: node_state,
+                        fingerprint,
+                        node,
+                        style,
+                        equiv_id: my_equiv,
+                        before: styles.pseudo_style_for(node.as_usize(), PseudoElement::Before),
+                        after: styles.pseudo_style_for(node.as_usize(), PseudoElement::After),
+                        marker: styles.pseudo_style_for(node.as_usize(), PseudoElement::Marker),
+                    };
+                    self.store_share(slot, entry);
+                }
+                (style, my_equiv)
+            }
+        };
+        styles.node_styles[node.as_usize()] = style;
         if let Some(child) = self.dom.first_child(node) {
             let mut child_filter = filter;
             let dom = self.dom;
             push_ancestor_keys(dom, node, &mut child_filter, &mut self.tag_buf);
-            stack.push(Frame::new(style, child_filter, child));
+            stack.push(Frame::new(style, child_equiv, child_filter, child));
         }
+    }
+
+    fn is_shareable(&self, node: NodeId, is_document_root: bool) -> bool {
+        if is_document_root
+            || !self.hints.is_empty()
+            || self.index.has_scope_rules
+            || self.index.has_unscoped_structural
+            || self.dom.inline_style(node).is_some()
+            || self.dom.id_str(node).is_some()
+        {
+            return false;
+        }
+        if self
+            .dom
+            .has_any_attr_matching(node, |a| self.index.is_referenced_attr(a))
+        {
+            return false;
+        }
+        !self.tag_is_structural(node)
+    }
+
+    fn tag_is_structural(&self, node: NodeId) -> bool {
+        if self.index.structural_tags.is_empty() {
+            return false;
+        }
+        let Some(tag) = self.dom.tag_name(node) else {
+            return false;
+        };
+        with_ascii_lower(tag, |lower| {
+            self.index
+                .atoms
+                .get(lower)
+                .is_some_and(|atom| self.index.structural_tags.contains(&atom))
+        })
+    }
+
+    fn lookup_share(&mut self, slot: usize, key: ShareKey, node: NodeId) -> Option<ShareEntry> {
+        let entry = self.share_cache.get(slot).copied().flatten()?;
+        let same = entry.parent_equiv == key.parent_equiv
+            && entry.parent_style == key.parent_style
+            && entry.state == key.state
+            && entry.fingerprint == key.fingerprint
+            && self.dom.tag_name(entry.node) == self.dom.tag_name(node)
+            && same_classes(self.dom, entry.node, node, &mut self.classes);
+        same.then_some(entry)
+    }
+
+    fn store_share(&mut self, slot: usize, entry: ShareEntry) {
+        if let Some(slot_ref) = self.share_cache.get_mut(slot) {
+            *slot_ref = Some(entry);
+        }
+    }
+
+    fn alloc_equiv(&mut self) -> u32 {
+        let id = self.next_equiv;
+        self.next_equiv = self.next_equiv.wrapping_add(1).max(2);
+        id
     }
 
     fn resolve_uncached(
         &mut self,
         node: NodeId,
         parent_style: StyleId,
+        node_state: ElementState,
         filter: AncestorFilter,
-        hints: &[(PropertyId, String)],
         pool: &mut StylePool,
     ) -> StyleId {
         let dom = self.dom;
@@ -341,11 +457,21 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
+            if rule.requires_state.0 != 0
+                && (node_state.0 & rule.requires_state.0) != rule.requires_state.0
+            {
+                continue;
+            }
             if !self.container_matches(rule, parent_style, pool) {
                 continue;
             }
-            let Some(hops) = self.match_rule(node, rule, filter) else {
-                continue;
+            let hops = if rule.is_trivial_single && !self.quirks {
+                0
+            } else {
+                match self.match_rule(node, rule, filter) {
+                    Some(hops) => hops,
+                    None => continue,
+                }
             };
             let start = rule.decl_start as usize;
             let end = start.saturating_add(rule.decl_len as usize);
@@ -353,16 +479,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 push_winner(&mut winners, rule_key(rule, decl, hops), decl);
             }
         }
-        for (order, (property, value)) in hints.iter().enumerate() {
+        for (order, (property, value)) in self.hints.iter().enumerate() {
             let key = simple_key(Origin::PresentationalHint, false, order as u32);
-            let text = value.as_str();
-            let property = *property;
             winners.push(WinnerDecl {
                 key,
-                property,
+                property: *property,
                 custom_name: None,
-                value: text,
+                value: value.as_str(),
                 pending_shorthand: None,
+                compiled: CompiledValue::Raw,
             });
         }
         if let Some(style_text) = dom.inline_style(node) {
@@ -458,7 +583,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         pool: &StylePool,
     ) -> bool {
-        let Some(prelude) = rule.container_query.as_deref() else {
+        let Some(query) = rule.container_query.as_ref() else {
             return true;
         };
         let (width, height) = (self.env.viewport_width, self.env.viewport_height);
@@ -469,12 +594,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
             inline_size: Some(width),
             block_size: Some(height),
         };
-        let custom = pool.get(parent_style).custom_props;
-        let resolved = resolve_style_queries(prelude, custom, pool);
-        fn no_lookup(_: &str) -> Option<&str> {
+        fn no_lookup(_: &str) -> Option<&'static str> {
             None
         }
-        eval_container_query(&resolved, &[metrics], &no_lookup, self.limits)
+        if !query.has_style_queries() {
+            return eval_compiled_container_query(query, &[metrics], &no_lookup, self.limits);
+        }
+        let custom = pool.get(parent_style).custom_props;
+        let lookup = |name: &str| {
+            pool.lookup_atom(name.trim())
+                .and_then(|atom| pool.get_custom_prop(custom, atom))
+        };
+        eval_compiled_container_query(query, &[metrics], &lookup, self.limits)
     }
 
     fn pseudo_of(&self, idx: u32) -> Option<PseudoElement> {
@@ -498,6 +629,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         styles: &mut DocumentStyles,
     ) {
+        if !self.index.has_pseudo_rules {
+            return;
+        }
         let list_item = styles.pool.get(parent_style).display == DisplayMode::ListItem;
         let mut present = [false; 3];
         for &idx in &self.candidates {
@@ -584,57 +718,31 @@ impl<'a, D: DomView> Resolver<'a, D> {
 type Candidates = SmallVec<[u32; 32]>;
 type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
 
-fn resolve_style_queries<'a>(
-    prelude: &'a str,
-    custom: CustomPropsId,
-    pool: &StylePool,
-) -> Cow<'a, str> {
-    let has_style = prelude
-        .as_bytes()
-        .windows(6)
-        .any(|w| w.eq_ignore_ascii_case(b"style("));
-    if !has_style {
-        return Cow::Borrowed(prelude);
-    }
-    let lower = prelude.to_ascii_lowercase();
-    let mut out = String::with_capacity(prelude.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower.get(cursor..).and_then(|s| s.find("style(")) {
-        let start = cursor + rel;
-        let prev = start.checked_sub(1).and_then(|i| prelude.as_bytes().get(i));
-        if prev.is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            out.push_str(prelude.get(cursor..start + 1).unwrap_or(""));
-            cursor = start + 1;
-            continue;
-        }
-        let Some((inner, after)) = prelude.get(start + 5..).and_then(take_paren_group) else {
-            break;
-        };
-        out.push_str(prelude.get(cursor..start).unwrap_or(""));
-        let hit = style_query_matches(inner, custom, pool);
-        out.push_str(if hit {
-            "(min-width: 0px)"
-        } else {
-            "(max-width: -1px)"
-        });
-        cursor = prelude.len() - after.len();
-    }
-    if out.is_empty() && cursor == 0 {
-        return Cow::Borrowed(prelude);
-    }
-    out.push_str(prelude.get(cursor..).unwrap_or(""));
-    Cow::Owned(out)
+fn share_slot(key: ShareKey) -> usize {
+    let mut hash = u64::from(key.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^= u64::from(key.parent_style.0).rotate_left(32);
+    hash = hash.rotate_left(27) ^ u64::from(key.state.0);
+    hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ key.fingerprint;
+    ((hash ^ (hash >> 32)) as usize) & 63
 }
 
-fn style_query_matches(inner: &str, custom: CustomPropsId, pool: &StylePool) -> bool {
-    let Some((name, expected)) = inner.split_once(':') else {
-        return pool
-            .lookup_atom(inner.trim())
-            .is_some_and(|atom| pool.get_custom_prop(custom, atom).is_some());
-    };
-    pool.lookup_atom(name.trim())
-        .and_then(|atom| pool.get_custom_prop(custom, atom))
-        .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected.trim()))
+fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &ShareEntry) {
+    let pseudos = [
+        (PseudoElement::Before, entry.before),
+        (PseudoElement::After, entry.after),
+        (PseudoElement::Marker, entry.marker),
+    ];
+    for (pseudo, style) in pseudos {
+        let key = (node.as_usize() as u32, pseudo);
+        match style {
+            Some(id) => {
+                styles.pseudo_styles.insert(key, id);
+            }
+            None => {
+                styles.pseudo_styles.remove(&key);
+            }
+        }
+    }
 }
 
 fn rule_key(rule: &IndexedRule, decl: &IndexedDecl, hops: u16) -> CascadeKey {
@@ -661,6 +769,7 @@ fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl
         custom_name: custom,
         value,
         pending_shorthand: decl.pending_shorthand,
+        compiled: decl.compiled,
     });
 }
 

@@ -4,20 +4,27 @@
 
 #![forbid(unsafe_code)]
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
+use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
-use crate::dom::MediaEnv;
+use crate::dom::{ElementState, MediaEnv};
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand, lookup_property, lookup_shorthand, shorthand_longhands, PropertyId,
 };
 use crate::selectors::{
-    parse_selector_list, CompiledSelector, RightmostKey, RuleFeatureSet, SelectorList, Specificity,
+    parse_selector_list, CompiledSelector, NamespaceMatch, PseudoClass, RightmostKey,
+    RuleFeatureSet, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{parse_stylesheet, AtRule, RawDecl, Rule, StyleRule};
+
+#[path = "compiled_val.rs"]
+pub mod compiled_val;
+
+pub use compiled_val::{compile_value, CompiledValue};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -74,6 +81,7 @@ pub struct IndexedDecl {
     pub value: String,
     pub important: bool,
     pub pending_shorthand: Option<&'static str>,
+    pub compiled: CompiledValue,
 }
 
 #[derive(Clone, Debug)]
@@ -88,7 +96,9 @@ pub struct IndexedRule {
     pub scope_limit: Option<SelectorList>,
     pub bloom_safe: bool,
     pub has_content_decl: bool,
-    pub container_query: Option<String>,
+    pub container_query: Option<CompiledContainerQuery>,
+    pub is_trivial_single: bool,
+    pub requires_state: ElementState,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,6 +116,12 @@ pub struct RuleIndex {
     pub has_attr_rules: bool,
     pub feature_set: RuleFeatureSet,
     pub properties: PropertyRegistry,
+    pub referenced_attrs: FxHashSet<String>,
+    pub structural_tags: FxHashSet<AtomId>,
+    pub has_unscoped_structural: bool,
+    pub has_scope_rules: bool,
+    pub has_container_rules: bool,
+    pub has_pseudo_rules: bool,
 }
 
 impl RuleIndex {
@@ -123,6 +139,11 @@ impl RuleIndex {
 
     pub fn universal_rules(&self) -> &[u32] {
         &self.universal
+    }
+
+    /// Whether any indexed selector references the attribute `name`.
+    pub fn is_referenced_attr(&self, name: &str) -> bool {
+        with_ascii_lower(name, |lower| self.referenced_attrs.contains(lower))
     }
 
     pub fn release_invalidation(&mut self) {
@@ -176,12 +197,18 @@ pub fn expand_raw_decl(
                     custom_name: Option<String>,
                     value: String,
                     pending_shorthand: Option<&'static str>| {
+        let compiled = if pending_shorthand.is_none() {
+            compile_value(property, &value)
+        } else {
+            CompiledValue::Raw
+        };
         out.push(IndexedDecl {
             property,
             custom_name,
             value,
             important,
             pending_shorthand,
+            compiled,
         });
     };
     if name.starts_with("--") {
@@ -213,7 +240,7 @@ pub fn expand_raw_decl(
     }
 }
 
-fn contains_substitution(value: &str) -> bool {
+pub(crate) fn contains_substitution(value: &str) -> bool {
     value.as_bytes().windows(4).any(|window| {
         window[3] == b'('
             && (window[..3].eq_ignore_ascii_case(b"var")
@@ -233,12 +260,18 @@ fn layer_rank(layers: &mut Vec<String>, name: &str) -> u16 {
 type Scope = (SelectorList, Option<SelectorList>);
 type ScopeRef<'a> = Option<&'a Scope>;
 
+#[derive(Clone)]
+struct ContainerQuery {
+    prelude: String,
+    compiled: CompiledContainerQuery,
+}
+
 struct RuleCtx<'a> {
     origin: Origin,
     layer_rank: u16,
     parent: Option<&'a str>,
     scope: ScopeRef<'a>,
-    container_query: Option<String>,
+    container_query: Option<ContainerQuery>,
 }
 
 impl<'a> RuleCtx<'a> {
@@ -247,7 +280,7 @@ impl<'a> RuleCtx<'a> {
         layer_rank: u16,
         parent: Option<&'a str>,
         scope: ScopeRef<'a>,
-        container_query: Option<String>,
+        container_query: Option<ContainerQuery>,
     ) -> Self {
         Self {
             origin,
@@ -387,19 +420,23 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn add_container(&mut self, at: &AtRule, src: &str, decls: &[RawDecl], ctx: &RuleCtx<'_>) {
         let prelude = at.prelude_span.slice(src).trim();
-        let query = match ctx.container_query.as_deref() {
+        let text = match ctx.container_query.as_ref().map(|q| q.prelude.as_str()) {
             Some(parent) if !parent.is_empty() && !prelude.is_empty() => {
                 format!("{parent} and {prelude}")
             }
             Some(parent) if !parent.is_empty() => parent.to_owned(),
             _ => prelude.to_owned(),
         };
+        let compiled = compile_container_query(&text, self.limits);
         let child = RuleCtx::new(
             ctx.origin,
             ctx.layer_rank,
             ctx.parent,
             ctx.scope,
-            Some(query),
+            Some(ContainerQuery {
+                prelude: text,
+                compiled,
+            }),
         );
         self.add_rules(&at.nested_rules, src, decls, &child);
     }
@@ -474,6 +511,8 @@ impl<M: MediaEnv> Builder<'_, M> {
         let scope_limit = ctx.scope.and_then(|scope| scope.1.clone());
         for selector in list {
             let bloom_safe = selector.features.attrs.is_empty() && ctx.scope.is_none();
+            let is_trivial_single = selector_is_trivial_single(&selector, ctx);
+            let requires_state = rightmost_compound_state(&selector.ops);
             let rule = IndexedRule {
                 selector,
                 origin: ctx.origin,
@@ -485,7 +524,12 @@ impl<M: MediaEnv> Builder<'_, M> {
                 scope_limit: scope_limit.clone(),
                 bloom_safe,
                 has_content_decl,
-                container_query: ctx.container_query.clone(),
+                container_query: ctx
+                    .container_query
+                    .as_ref()
+                    .map(|query| query.compiled.clone()),
+                is_trivial_single,
+                requires_state,
             };
             self.bucket(rule);
         }
@@ -495,7 +539,30 @@ impl<M: MediaEnv> Builder<'_, M> {
         let idx = self.index.rules.len() as u32;
         self.index.feature_set.collect_selector(&rule.selector);
         let features = &rule.selector.features;
-        self.index.has_structural_rules |= features.uses_structural || features.uses_has;
+        let structural = features.uses_structural || features.uses_has;
+        self.index.has_structural_rules |= structural;
+        self.index.has_scope_rules |= rule.scope_root.is_some();
+        self.index.has_container_rules |= rule.container_query.is_some();
+        self.index.has_pseudo_rules |= rule.selector.pseudo_element.is_some()
+            || rule
+                .selector
+                .ops
+                .iter()
+                .any(|op| matches!(op, SelectorOp::Pseudo(_)));
+        for attr in &features.attrs {
+            self.index
+                .referenced_attrs
+                .insert(attr.to_ascii_lowercase());
+        }
+        if structural {
+            match &rule.selector.rightmost {
+                RightmostKey::Tag(tag) => {
+                    let atom = self.buckets.atoms.intern_ascii_lowercase(tag);
+                    self.index.structural_tags.insert(atom);
+                }
+                _ => self.index.has_unscoped_structural = true,
+            }
+        }
         match &rule.selector.rightmost {
             RightmostKey::Attr(_) => self.index.by_attr.push(idx),
             RightmostKey::Universal => self.index.universal.push(idx),
@@ -533,6 +600,48 @@ fn pack_buckets(
         ranges.insert(atom, (start, len));
     }
     ranges
+}
+
+pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(text);
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (slot, &byte) in buf.iter_mut().zip(bytes) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
+    }
+    f(&text.to_ascii_lowercase())
+}
+
+fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) -> bool {
+    let plain =
+        selector.pseudo_element.is_none() && ctx.scope.is_none() && ctx.container_query.is_none();
+    plain
+        && matches!(
+            selector.ops.as_slice(),
+            [SelectorOp::Class(_)]
+                | [SelectorOp::Id(_)]
+                | [SelectorOp::Tag {
+                    ns: NamespaceMatch::Any,
+                    ..
+                }]
+        )
+}
+
+fn rightmost_compound_state(ops: &[SelectorOp]) -> ElementState {
+    ops.iter()
+        .take_while(|op| !matches!(op, SelectorOp::Combinator(_)))
+        .filter_map(|op| match op {
+            SelectorOp::Pseudo(PseudoClass::State(bits)) => Some(*bits),
+            _ => None,
+        })
+        .fold(ElementState::EMPTY, ElementState::union)
 }
 
 fn qualify_layer(prefix: &str, name: &str) -> String {

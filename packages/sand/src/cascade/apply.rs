@@ -11,16 +11,16 @@ use std::borrow::Cow;
 use rustc_hash::FxHashMap;
 
 use crate::atom::AtomId;
-use crate::cascade::rule_index::CascadeKey;
+use crate::cascade::rule_index::{CascadeKey, CompiledValue};
 use crate::computed::bg_filters::{
     parse_background_images, parse_clip_path, parse_filter_list, ClipPathSpec,
 };
 use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListItem, TrackSize};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
-    BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle, FloatSide,
-    GenericFamily, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
-    FLAG_FONT_SIZE_DEFAULT,
+    AlignValue, BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle,
+    FloatSide, GenericFamily, LengthPct, LengthPctAuto, LineHeightValue, OverflowMode, PaintStyle,
+    PositionKind, RareLayout, Rgba8, StyleId, StylePool, FLAG_FONT_SIZE_DEFAULT,
 };
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
@@ -51,17 +51,14 @@ pub struct WinnerDecl<'a> {
     pub custom_name: Option<&'a str>,
     pub value: &'a str,
     pub pending_shorthand: Option<&'static str>,
+    pub compiled: CompiledValue,
 }
 
 struct ApplyState {
-    parent_box: ComputedBox,
-    parent_rare: RareLayout,
-    parent_paint: PaintStyle,
+    parent: StyleId,
     box_style: ComputedBox,
-    rare: RareLayout,
-    paint: PaintStyle,
-    rare_dirty: bool,
-    paint_dirty: bool,
+    rare: Option<RareLayout>,
+    paint: Option<PaintStyle>,
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
@@ -72,26 +69,18 @@ struct ApplyState {
 
 impl ApplyState {
     fn new(parent: StyleId, pool: &StylePool) -> Self {
-        let parent_box = *pool.get(parent);
-        let parent_rare = *pool.rare_layout(parent_box.rare_layout);
-        let parent_paint = *pool.paint(parent_box.paint);
         let box_style = pool.inherit_from(parent);
-        let rare = *pool.rare_layout(box_style.rare_layout);
-        let paint = *pool.paint(box_style.paint);
+        let parent_paint = pool.paint(pool.get(parent).paint);
         let parent_shadows = &pool.effects(parent_paint.effects).text_shadows;
         let effects = (!parent_shadows.is_empty()).then(|| EffectsStyle {
             text_shadows: parent_shadows.clone(),
             ..EffectsStyle::default()
         });
         Self {
-            parent_box,
-            parent_rare,
-            parent_paint,
+            parent,
             box_style,
-            rare,
-            paint,
-            rare_dirty: false,
-            paint_dirty: false,
+            rare: None,
+            paint: None,
             grid: None,
             effects,
             cssom_extra: None,
@@ -101,15 +90,51 @@ impl ApplyState {
         }
     }
 
+    fn parent_box<'a>(&self, pool: &'a StylePool) -> &'a ComputedBox {
+        pool.get(self.parent)
+    }
+
+    fn parent_font_size(&self, pool: &StylePool) -> f32 {
+        self.parent_box(pool).font_size
+    }
+
+    fn parent_paint<'a>(&self, pool: &'a StylePool) -> &'a PaintStyle {
+        pool.paint(self.parent_box(pool).paint)
+    }
+
+    fn rare_ref<'a>(&'a self, pool: &'a StylePool) -> &'a RareLayout {
+        match &self.rare {
+            Some(rare) => rare,
+            None => pool.rare_layout(self.box_style.rare_layout),
+        }
+    }
+
+    fn rare_mut(&mut self, pool: &StylePool) -> &mut RareLayout {
+        let id = self.box_style.rare_layout;
+        self.rare.get_or_insert_with(|| *pool.rare_layout(id))
+    }
+
+    fn paint_ref<'a>(&'a self, pool: &'a StylePool) -> &'a PaintStyle {
+        match &self.paint {
+            Some(paint) => paint,
+            None => pool.paint(self.box_style.paint),
+        }
+    }
+
+    fn paint_mut(&mut self, pool: &StylePool) -> &mut PaintStyle {
+        let id = self.box_style.paint;
+        self.paint.get_or_insert_with(|| *pool.paint(id))
+    }
+
     fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
-        let id = self.rare.grid;
-        self.rare_dirty = true;
+        let id = self.rare_ref(pool).grid;
+        self.rare_mut(pool);
         self.grid.get_or_insert_with(|| pool.grid(id).clone())
     }
 
     fn effects_mut(&mut self, pool: &StylePool) -> &mut EffectsStyle {
-        let id = self.paint.effects;
-        self.paint_dirty = true;
+        let id = self.paint_ref(pool).effects;
+        self.paint_mut(pool);
         self.effects.get_or_insert_with(|| pool.effects(id).clone())
     }
 
@@ -192,18 +217,18 @@ impl ApplyState {
     fn finish(mut self, pool: &mut StylePool) -> StyleId {
         self.pair_overflow_axes();
         if let Some(grid) = self.grid.take() {
-            self.rare.grid = pool.intern_grid(grid);
-            self.rare_dirty = true;
+            let id = pool.intern_grid(grid);
+            self.rare_mut(pool).grid = id;
         }
         if let Some(effects) = self.effects.take() {
-            self.paint.effects = pool.intern_effects(effects);
-            self.paint_dirty = true;
+            let id = pool.intern_effects(effects);
+            self.paint_mut(pool).effects = id;
         }
         if let Some(extra) = self.cssom_extra.take() {
             self.box_style.cssom_extra = pool.intern_cssom_extra(extra);
         }
         let flex_or_grid_parent = matches!(
-            self.parent_box.display,
+            self.parent_box(pool).display,
             DisplayMode::Flex
                 | DisplayMode::InlineFlex
                 | DisplayMode::Grid
@@ -216,39 +241,54 @@ impl ApplyState {
         if flex_or_grid_parent || abs_or_float {
             self.box_style.display = blockify_display(self.box_style.display);
         }
-        for side in 0..4 {
-            let none = matches!(
-                self.paint.border_style[side],
-                BorderStyle::None | BorderStyle::Hidden
-            );
-            self.box_style.border_width[side] = if none {
+        let (border_none, outline_none, outline_width) = {
+            let paint = self.paint_ref(pool);
+            let border_none = [
+                matches!(
+                    paint.border_style[0],
+                    BorderStyle::None | BorderStyle::Hidden
+                ),
+                matches!(
+                    paint.border_style[1],
+                    BorderStyle::None | BorderStyle::Hidden
+                ),
+                matches!(
+                    paint.border_style[2],
+                    BorderStyle::None | BorderStyle::Hidden
+                ),
+                matches!(
+                    paint.border_style[3],
+                    BorderStyle::None | BorderStyle::Hidden
+                ),
+            ];
+            let outline_none =
+                matches!(paint.outline_style, BorderStyle::None | BorderStyle::Hidden);
+            (border_none, outline_none, paint.outline_width)
+        };
+        for (side, &is_none) in border_none.iter().enumerate() {
+            self.box_style.border_width[side] = if is_none {
                 0.0
             } else {
                 self.specified_border_w[side]
             };
         }
-        let outline_none = matches!(
-            self.paint.outline_style,
-            BorderStyle::None | BorderStyle::Hidden
-        );
         let new_outline = if outline_none {
             0.0
         } else {
             self.specified_outline_w
         };
-        if (self.paint.outline_width - new_outline).abs() > f32::EPSILON {
-            self.paint.outline_width = new_outline;
-            self.paint_dirty = true;
+        if (outline_width - new_outline).abs() > f32::EPSILON {
+            self.paint_mut(pool).outline_width = new_outline;
         }
         if self.bg_is_current {
-            self.paint.background_color = self.paint.color;
-            self.paint_dirty = true;
+            let color = self.paint_ref(pool).color;
+            self.paint_mut(pool).background_color = color;
         }
-        if self.rare_dirty {
-            self.box_style.rare_layout = pool.intern_rare_layout(self.rare);
+        if let Some(rare) = self.rare.take() {
+            self.box_style.rare_layout = pool.intern_rare_layout(rare);
         }
-        if self.paint_dirty {
-            self.box_style.paint = pool.intern_paint(self.paint);
+        if let Some(paint) = self.paint.take() {
+            self.box_style.paint = pool.intern_paint(paint);
         }
         pool.intern_box(self.box_style)
     }
@@ -277,12 +317,22 @@ pub fn apply_declarations_with_registry<'a>(
     registry: &PropertyRegistry,
     pool: &mut StylePool,
 ) -> StyleId {
-    winners.sort_by_key(|w| w.key);
+    let sorted = winners.len() <= 1 || winners.windows(2).all(|w| w[0].key <= w[1].key);
+    if !sorted {
+        winners.sort_by_key(|w| w.key);
+    }
     let winners: &[WinnerDecl<'a>] = winners;
     let mut state = ApplyState::new(parent, pool);
-    apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
+    let has_custom =
+        !registry.is_empty() || winners.iter().any(|w| w.property == PropertyId::Custom);
+    if has_custom {
+        apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
+    }
     let mut cache: ShorthandCache<'a> = FxHashMap::default();
-    apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
+    let has_early = winners.iter().any(|w| is_early_prop(w.property));
+    if has_early || (state.box_style.flags & FLAG_FONT_SIZE_DEFAULT) != 0 {
+        apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
+    }
     for idx in 0..winners.len() {
         let prop = winners[idx].property;
         if prop == PropertyId::Custom || is_early_prop(prop) {
@@ -383,31 +433,76 @@ fn apply_winner<'a>(
         state.box_style.writing_mode,
         state.box_style.direction,
     );
+    let compiled = decl.compiled;
+    if decl.pending_shorthand.is_none() && compiled != CompiledValue::Raw {
+        if let CompiledValue::Wide(wide) = compiled {
+            if let Some(target) =
+                apply_wide_or_rollback(state, winners, idx, wide, limits, pool, cache)
+            {
+                apply_winner(state, winners, target, env, limits, pool, cache);
+            }
+            return;
+        }
+        let font_size = if is_early_prop(decl.property) {
+            state.parent_font_size(pool)
+        } else {
+            state.box_style.font_size
+        };
+        let ctx = state.eval_ctx(font_size, env);
+        if apply_compiled(state, physical, compiled, &ctx, env, pool) {
+            return;
+        }
+    }
     let Some(resolved) = resolve_winner_value(decl, state, limits, pool, cache) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
     };
     if let Some(wide) = parse_css_wide(&resolved) {
-        match wide {
-            CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
-                if let Some(target) = state.rollback_target(winners, idx, wide, limits, pool, cache)
-                {
-                    apply_winner(state, winners, target, env, limits, pool, cache);
-                } else {
-                    apply_wide(state, physical, CssWideKeyword::Unset, pool);
-                }
-            }
-            other => apply_wide(state, physical, other, pool),
+        if let Some(target) = apply_wide_or_rollback(state, winners, idx, wide, limits, pool, cache)
+        {
+            apply_winner(state, winners, target, env, limits, pool, cache);
         }
         return;
     }
     if is_early_prop(decl.property) {
-        let ctx = state.eval_ctx(state.parent_box.font_size, env);
+        let ctx = state.eval_ctx(state.parent_font_size(pool), env);
         apply_early_resolved(state, decl.property, &resolved, &ctx, limits, pool);
         return;
     }
     let ctx = state.eval_ctx(state.box_style.font_size, env);
     apply_resolved(state, physical, &resolved, &ctx, env, limits, pool);
+}
+
+fn apply_wide_or_rollback<'a>(
+    state: &mut ApplyState,
+    winners: &[WinnerDecl<'a>],
+    idx: usize,
+    wide: CssWideKeyword,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    cache: &mut ShorthandCache<'a>,
+) -> Option<usize> {
+    let decl = &winners[idx];
+    let physical = resolve_logical_property(
+        decl.property,
+        state.box_style.writing_mode,
+        state.box_style.direction,
+    );
+    match wide {
+        CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+            match state.rollback_target(winners, idx, wide, limits, pool, cache) {
+                Some(target) => Some(target),
+                None => {
+                    apply_wide(state, physical, CssWideKeyword::Unset, pool);
+                    None
+                }
+            }
+        }
+        other => {
+            apply_wide(state, physical, other, pool);
+            None
+        }
+    }
 }
 
 fn is_early_prop(prop: PropertyId) -> bool {
@@ -506,10 +601,13 @@ fn apply_custom_pass(
         let current = state.box_style.custom_props;
         let next = match parse_css_wide(decl.value) {
             Some(CssWideKeyword::Initial) => pool.unset_custom_prop(current, atom),
-            Some(_) => match pool.get_custom_prop(state.parent_box.custom_props, atom) {
-                Some(value) => pool.set_custom_prop(current, atom, value.to_owned()),
-                None => pool.unset_custom_prop(current, atom),
-            },
+            Some(_) => {
+                let parent_custom = state.parent_box(pool).custom_props;
+                match pool.get_custom_prop(parent_custom, atom) {
+                    Some(value) => pool.set_custom_prop(current, atom, value.to_owned()),
+                    None => pool.unset_custom_prop(current, atom),
+                }
+            }
             None => apply_typed_custom(decl.value, name, current, atom, limits, registry, pool),
         };
         state.box_style.custom_props = next;
@@ -586,7 +684,7 @@ fn apply_early_resolved(
         }
         PropertyId::FontSize => {
             if let Some(px) =
-                parse::parse_font_size(resolved, state.parent_box.font_size, ctx, limits)
+                parse::parse_font_size(resolved, state.parent_font_size(pool), ctx, limits)
             {
                 state.box_style.font_size = px;
                 let default = resolved.trim().eq_ignore_ascii_case("medium");
@@ -606,6 +704,352 @@ fn apply_early_resolved(
     }
 }
 
+fn set<T>(slot: &mut T, value: T) -> bool {
+    *slot = value;
+    true
+}
+
+fn scaled(value: f32, factor: f64) -> LengthPct {
+    LengthPct::Px((f64::from(value) * factor) as f32)
+}
+
+fn apply_compiled(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    value: CompiledValue,
+    ctx: &EvalContext,
+    _env: ResolveEnv,
+    pool: &StylePool,
+) -> bool {
+    use CompiledValue::*;
+    match value {
+        Raw | Wide(_) | None => false,
+        Color(rgba) => apply_compiled_color(s, prop, Some(rgba), pool),
+        CurrentColor => apply_compiled_color(s, prop, Option::None, pool),
+        Px(v) => apply_compiled_length(s, prop, LengthPct::Px(v), ctx, pool),
+        Pct(v) => apply_compiled_length(s, prop, LengthPct::Pct(v), ctx, pool),
+        Em(v) => apply_compiled_length(s, prop, scaled(v, f64::from(ctx.font_size)), ctx, pool),
+        Rem(v) => {
+            apply_compiled_length(s, prop, scaled(v, f64::from(ctx.root_font_size)), ctx, pool)
+        }
+        Vw(v) => apply_compiled_length(
+            s,
+            prop,
+            scaled(v, f64::from(ctx.viewport_width) / 100.0),
+            ctx,
+            pool,
+        ),
+        Vh(v) => apply_compiled_length(
+            s,
+            prop,
+            scaled(v, f64::from(ctx.viewport_height) / 100.0),
+            ctx,
+            pool,
+        ),
+        Num(v) => apply_compiled_num(s, prop, v, pool),
+        Int(v) => apply_compiled_int(s, prop, v, pool),
+        Auto | Normal | MinContent | MaxContent | FitContent => {
+            apply_compiled_keyword(s, prop, value, pool)
+        }
+        Display(x) => set(&mut s.box_style.display, x),
+        Position(x) => set(&mut s.box_style.position, x),
+        Float(x) => set(&mut s.box_style.float, x),
+        Clear(x) => set(&mut s.box_style.clear, x),
+        BoxSizing(x) => set(&mut s.box_style.box_sizing, x),
+        WritingMode(x) => set(&mut s.box_style.writing_mode, x),
+        TextOrientation(x) => set(&mut s.box_style.text_orientation, x),
+        Direction(x) => set(&mut s.box_style.direction, x),
+        Overflow(x) => match prop {
+            PropertyId::OverflowX => set(&mut s.box_style.overflow_x, x),
+            PropertyId::OverflowY => set(&mut s.box_style.overflow_y, x),
+            _ => false,
+        },
+        TextAlign(x) => set(&mut s.box_style.text_align, x),
+        WhiteSpace(x) => set(&mut s.box_style.white_space, x),
+        TextWrap(x) => set(&mut s.box_style.text_wrap, x),
+        WordBreak(x) => set(&mut s.box_style.word_break, x),
+        OverflowWrap(x) => set(&mut s.box_style.overflow_wrap, x),
+        LineBreak(x) => set(&mut s.box_style.line_break, x),
+        BorderStyle(x) => apply_compiled_border_style(s, prop, x, pool),
+        Visibility(x) => set(&mut s.paint_mut(pool).visibility, x),
+        BlendMode(x) => set(&mut s.paint_mut(pool).mix_blend_mode, x),
+        FlexDirection(x) => set(&mut s.rare_mut(pool).flex_direction, x),
+        FlexWrap(x) => set(&mut s.rare_mut(pool).flex_wrap, x),
+        Align(x) => apply_compiled_align(s, prop, x, pool),
+        TableLayout(x) => set(&mut s.rare_mut(pool).table_layout, x),
+        BorderCollapse(x) => set(&mut s.rare_mut(pool).border_collapse, x),
+        CaptionSide(x) => set(&mut s.rare_mut(pool).caption_side, x),
+        ListStyle(x) => set(&mut s.rare_mut(pool).list_style_type, x),
+        FontStyle(x) => set(&mut s.box_style.font_style, x),
+        GridAutoFlow(x) => set(&mut s.grid_mut(pool).auto_flow, x),
+    }
+}
+
+fn apply_compiled_color(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    rgba: Option<Rgba8>,
+    pool: &StylePool,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        Color => {
+            let fallback = s.parent_paint(pool).color;
+            set(&mut s.paint_mut(pool).color, rgba.unwrap_or(fallback))
+        }
+        BackgroundColor => match rgba {
+            Some(c) => {
+                s.bg_is_current = false;
+                set(&mut s.paint_mut(pool).background_color, c)
+            }
+            None => {
+                s.bg_is_current = true;
+                true
+            }
+        },
+        BorderTopColor => set(&mut s.paint_mut(pool).border_color[0], rgba),
+        BorderRightColor => set(&mut s.paint_mut(pool).border_color[1], rgba),
+        BorderBottomColor => set(&mut s.paint_mut(pool).border_color[2], rgba),
+        BorderLeftColor => set(&mut s.paint_mut(pool).border_color[3], rgba),
+        OutlineColor => set(&mut s.paint_mut(pool).outline_color, rgba),
+        TextDecorationColor => set(&mut s.paint_mut(pool).text_decoration_color, rgba),
+        _ => false,
+    }
+}
+
+fn apply_compiled_border_style(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    style: BorderStyle,
+    pool: &StylePool,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        BorderTopStyle => set(&mut s.paint_mut(pool).border_style[0], style),
+        BorderRightStyle => set(&mut s.paint_mut(pool).border_style[1], style),
+        BorderBottomStyle => set(&mut s.paint_mut(pool).border_style[2], style),
+        BorderLeftStyle => set(&mut s.paint_mut(pool).border_style[3], style),
+        OutlineStyle => {
+            style == BorderStyle::Hidden || set(&mut s.paint_mut(pool).outline_style, style)
+        }
+        _ => false,
+    }
+}
+
+fn apply_compiled_align(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    align: AlignValue,
+    pool: &StylePool,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        AlignContent => set(&mut s.rare_mut(pool).align_content, align),
+        AlignItems => set(&mut s.rare_mut(pool).align_items, align),
+        AlignSelf => set(&mut s.rare_mut(pool).align_self, align),
+        JustifyContent => set(&mut s.rare_mut(pool).justify_content, align),
+        JustifyItems => set(&mut s.rare_mut(pool).justify_items, align),
+        JustifySelf => set(&mut s.rare_mut(pool).justify_self, align),
+        _ => false,
+    }
+}
+
+fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &StylePool) -> bool {
+    use PropertyId::*;
+    match prop {
+        Opacity => set(&mut s.paint_mut(pool).opacity, value.clamp(0.0, 1.0)),
+        FlexGrow => set(&mut s.rare_mut(pool).flex_grow, value),
+        FlexShrink => set(&mut s.rare_mut(pool).flex_shrink, value),
+        TabSize => set(&mut s.rare_mut(pool).tab_size, value),
+        FontWeight => set(&mut s.box_style.font_weight, value),
+        LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Number(value)),
+        _ => false,
+    }
+}
+
+fn apply_compiled_int(s: &mut ApplyState, prop: PropertyId, value: i32, pool: &StylePool) -> bool {
+    use PropertyId::*;
+    match prop {
+        ZIndex => set(&mut s.rare_mut(pool).z_index, Some(value)),
+        Order => set(&mut s.rare_mut(pool).order, value),
+        ColumnCount => {
+            let Ok(count) = u16::try_from(value) else {
+                return false;
+            };
+            set(&mut s.rare_mut(pool).column_count, count)
+        }
+        Orphans | Widows => {
+            let Ok(count) = u8::try_from(value) else {
+                return false;
+            };
+            if prop == Orphans {
+                set(&mut s.rare_mut(pool).orphans, count)
+            } else {
+                set(&mut s.rare_mut(pool).widows, count)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn apply_compiled_keyword(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    value: CompiledValue,
+    pool: &StylePool,
+) -> bool {
+    use CompiledValue::*;
+    use PropertyId::*;
+    match value {
+        Normal => match prop {
+            LineHeight => set(&mut s.box_style.line_height, LineHeightValue::Normal),
+            LetterSpacing => set(&mut s.rare_mut(pool).letter_spacing, 0.0),
+            WordSpacing => set(&mut s.rare_mut(pool).word_spacing, 0.0),
+            _ => false,
+        },
+        Auto => match prop {
+            ZIndex => set(&mut s.rare_mut(pool).z_index, Option::None),
+            ColumnCount => set(&mut s.rare_mut(pool).column_count, 0),
+            _ => set_length_auto(s, prop, LengthPctAuto::Auto, pool),
+        },
+        MinContent => set_length_auto(s, prop, LengthPctAuto::MinContent, pool),
+        MaxContent => set_length_auto(s, prop, LengthPctAuto::MaxContent, pool),
+        FitContent => set_length_auto(s, prop, LengthPctAuto::FitContent, pool),
+        _ => false,
+    }
+}
+
+fn apply_compiled_length(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    length: LengthPct,
+    ctx: &EvalContext,
+    pool: &StylePool,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        FontSize => {
+            let size = match length {
+                LengthPct::Px(px) => px.max(0.0),
+                LengthPct::Pct(pct) => ctx.font_size * (pct / 100.0),
+                LengthPct::Calc { px, pct } => (px + ctx.font_size * pct / 100.0).max(0.0),
+            };
+            s.box_style.font_size = size;
+            s.box_style.flags &= !FLAG_FONT_SIZE_DEFAULT;
+            return true;
+        }
+        LineHeight => {
+            let px = match length {
+                LengthPct::Px(px) => px,
+                LengthPct::Pct(pct) => ctx.font_size * pct / 100.0,
+                LengthPct::Calc { px, pct } => px + ctx.font_size * pct / 100.0,
+            };
+            if px < 0.0 {
+                return false;
+            }
+            return set(&mut s.box_style.line_height, LineHeightValue::Px(px));
+        }
+        _ => {}
+    }
+    if set_length_auto(s, prop, length_auto(length), pool) {
+        return true;
+    }
+    set_length_pct(s, prop, length, pool)
+}
+
+fn length_auto(length: LengthPct) -> LengthPctAuto {
+    match length {
+        LengthPct::Px(px) => LengthPctAuto::Px(px),
+        LengthPct::Pct(pct) => LengthPctAuto::Pct(pct),
+        LengthPct::Calc { px, pct } => LengthPctAuto::Calc { px, pct },
+    }
+}
+
+fn set_length_auto(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    value: LengthPctAuto,
+    pool: &StylePool,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        Width => set(&mut s.box_style.width, value),
+        Height => set(&mut s.box_style.height, value),
+        MarginTop => set(&mut s.box_style.margin[0], value),
+        MarginRight => set(&mut s.box_style.margin[1], value),
+        MarginBottom => set(&mut s.box_style.margin[2], value),
+        MarginLeft => set(&mut s.box_style.margin[3], value),
+        Top => set(&mut s.rare_mut(pool).inset[0], value),
+        Right => set(&mut s.rare_mut(pool).inset[1], value),
+        Bottom => set(&mut s.rare_mut(pool).inset[2], value),
+        Left => set(&mut s.rare_mut(pool).inset[3], value),
+        MinWidth => set(&mut s.rare_mut(pool).min_width, value),
+        MinHeight => set(&mut s.rare_mut(pool).min_height, value),
+        MaxWidth => set(&mut s.rare_mut(pool).max_width, value),
+        MaxHeight => set(&mut s.rare_mut(pool).max_height, value),
+        FlexBasis => set(&mut s.rare_mut(pool).flex_basis, value),
+        _ => false,
+    }
+}
+
+fn set_length_pct(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    length: LengthPct,
+    pool: &StylePool,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        PaddingTop => set(&mut s.rare_mut(pool).padding[0], length),
+        PaddingRight => set(&mut s.rare_mut(pool).padding[1], length),
+        PaddingBottom => set(&mut s.rare_mut(pool).padding[2], length),
+        PaddingLeft => set(&mut s.rare_mut(pool).padding[3], length),
+        RowGap => set(&mut s.rare_mut(pool).row_gap, length),
+        ColumnGap => set(&mut s.rare_mut(pool).column_gap, length),
+        TextIndent => set(&mut s.rare_mut(pool).text_indent, length),
+        BorderTopLeftRadius => set(&mut s.paint_mut(pool).border_radius[0], length),
+        BorderTopRightRadius => set(&mut s.paint_mut(pool).border_radius[1], length),
+        BorderBottomRightRadius => set(&mut s.paint_mut(pool).border_radius[2], length),
+        BorderBottomLeftRadius => set(&mut s.paint_mut(pool).border_radius[3], length),
+        BorderTopWidth => set_border_width(&mut s.specified_border_w[0], length),
+        BorderRightWidth => set_border_width(&mut s.specified_border_w[1], length),
+        BorderBottomWidth => set_border_width(&mut s.specified_border_w[2], length),
+        BorderLeftWidth => set_border_width(&mut s.specified_border_w[3], length),
+        OutlineWidth => set_border_width(&mut s.specified_outline_w, length),
+        BorderSpacing => match length {
+            LengthPct::Px(px) if px >= 0.0 => set(&mut s.rare_mut(pool).border_spacing, (px, px)),
+            _ => false,
+        },
+        ColumnWidth => match length {
+            LengthPct::Px(px) if px >= 0.0 => set(&mut s.rare_mut(pool).column_width, Some(px)),
+            _ => false,
+        },
+        OutlineOffset => match length {
+            LengthPct::Px(px) if px >= 0.0 => set(&mut s.paint_mut(pool).outline_offset, px),
+            _ => false,
+        },
+        LetterSpacing => match length {
+            LengthPct::Px(px) => set(&mut s.rare_mut(pool).letter_spacing, px),
+            _ => false,
+        },
+        WordSpacing => match length {
+            LengthPct::Px(px) => set(&mut s.rare_mut(pool).word_spacing, px),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn set_border_width(slot: &mut f32, length: LengthPct) -> bool {
+    let LengthPct::Px(px) = length else {
+        return false;
+    };
+    if px < 0.0 {
+        return false;
+    }
+    set(slot, px)
+}
+
 fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, pool: &StylePool) {
     let use_parent = match wide {
         CssWideKeyword::Initial => false,
@@ -614,22 +1058,22 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, po
             property_meta(prop).inherited
         }
     };
-    let src_box = if use_parent {
-        state.parent_box
+    if use_parent {
+        let parent = state.parent;
+        let b = pool.get(parent);
+        let r = pool.rare_layout(b.rare_layout);
+        let p = pool.paint(b.paint);
+        copy_property(state, prop, b, r, p, pool);
     } else {
-        ComputedBox::default()
-    };
-    let src_rare = if use_parent {
-        state.parent_rare
-    } else {
-        RareLayout::default()
-    };
-    let src_paint = if use_parent {
-        state.parent_paint
-    } else {
-        PaintStyle::default()
-    };
-    copy_property(state, prop, &src_box, &src_rare, &src_paint, pool);
+        copy_property(
+            state,
+            prop,
+            &ComputedBox::default(),
+            &RareLayout::default(),
+            &PaintStyle::default(),
+            pool,
+        );
+    }
 }
 
 fn copy_property(
@@ -719,237 +1163,179 @@ fn copy_rare_or_paint(
     use PropertyId::*;
     match prop {
         PaddingTop => {
-            s.rare.padding[0] = r.padding[0];
-            s.rare_dirty = true;
+            s.rare_mut(pool).padding[0] = r.padding[0];
         }
         PaddingRight => {
-            s.rare.padding[1] = r.padding[1];
-            s.rare_dirty = true;
+            s.rare_mut(pool).padding[1] = r.padding[1];
         }
         PaddingBottom => {
-            s.rare.padding[2] = r.padding[2];
-            s.rare_dirty = true;
+            s.rare_mut(pool).padding[2] = r.padding[2];
         }
         PaddingLeft => {
-            s.rare.padding[3] = r.padding[3];
-            s.rare_dirty = true;
+            s.rare_mut(pool).padding[3] = r.padding[3];
         }
         Top => {
-            s.rare.inset[0] = r.inset[0];
-            s.rare_dirty = true;
+            s.rare_mut(pool).inset[0] = r.inset[0];
         }
         Right => {
-            s.rare.inset[1] = r.inset[1];
-            s.rare_dirty = true;
+            s.rare_mut(pool).inset[1] = r.inset[1];
         }
         Bottom => {
-            s.rare.inset[2] = r.inset[2];
-            s.rare_dirty = true;
+            s.rare_mut(pool).inset[2] = r.inset[2];
         }
         Left => {
-            s.rare.inset[3] = r.inset[3];
-            s.rare_dirty = true;
+            s.rare_mut(pool).inset[3] = r.inset[3];
         }
         MinWidth => {
-            s.rare.min_width = r.min_width;
-            s.rare_dirty = true;
+            s.rare_mut(pool).min_width = r.min_width;
         }
         MinHeight => {
-            s.rare.min_height = r.min_height;
-            s.rare_dirty = true;
+            s.rare_mut(pool).min_height = r.min_height;
         }
         MaxWidth => {
-            s.rare.max_width = r.max_width;
-            s.rare_dirty = true;
+            s.rare_mut(pool).max_width = r.max_width;
         }
         MaxHeight => {
-            s.rare.max_height = r.max_height;
-            s.rare_dirty = true;
+            s.rare_mut(pool).max_height = r.max_height;
         }
         AspectRatio => {
-            s.rare.aspect_ratio = r.aspect_ratio;
-            s.rare_dirty = true;
+            s.rare_mut(pool).aspect_ratio = r.aspect_ratio;
         }
         ZIndex => {
-            s.rare.z_index = r.z_index;
-            s.rare_dirty = true;
+            s.rare_mut(pool).z_index = r.z_index;
         }
         Order => {
-            s.rare.order = r.order;
-            s.rare_dirty = true;
+            s.rare_mut(pool).order = r.order;
         }
         FlexDirection => {
-            s.rare.flex_direction = r.flex_direction;
-            s.rare_dirty = true;
+            s.rare_mut(pool).flex_direction = r.flex_direction;
         }
         FlexWrap => {
-            s.rare.flex_wrap = r.flex_wrap;
-            s.rare_dirty = true;
+            s.rare_mut(pool).flex_wrap = r.flex_wrap;
         }
         FlexGrow => {
-            s.rare.flex_grow = r.flex_grow;
-            s.rare_dirty = true;
+            s.rare_mut(pool).flex_grow = r.flex_grow;
         }
         FlexShrink => {
-            s.rare.flex_shrink = r.flex_shrink;
-            s.rare_dirty = true;
+            s.rare_mut(pool).flex_shrink = r.flex_shrink;
         }
         FlexBasis => {
-            s.rare.flex_basis = r.flex_basis;
-            s.rare_dirty = true;
+            s.rare_mut(pool).flex_basis = r.flex_basis;
         }
         AlignItems => {
-            s.rare.align_items = r.align_items;
-            s.rare_dirty = true;
+            s.rare_mut(pool).align_items = r.align_items;
         }
         AlignSelf => {
-            s.rare.align_self = r.align_self;
-            s.rare_dirty = true;
+            s.rare_mut(pool).align_self = r.align_self;
         }
         AlignContent => {
-            s.rare.align_content = r.align_content;
-            s.rare_dirty = true;
+            s.rare_mut(pool).align_content = r.align_content;
         }
         JustifyContent => {
-            s.rare.justify_content = r.justify_content;
-            s.rare_dirty = true;
+            s.rare_mut(pool).justify_content = r.justify_content;
         }
         JustifyItems => {
-            s.rare.justify_items = r.justify_items;
-            s.rare_dirty = true;
+            s.rare_mut(pool).justify_items = r.justify_items;
         }
         JustifySelf => {
-            s.rare.justify_self = r.justify_self;
-            s.rare_dirty = true;
+            s.rare_mut(pool).justify_self = r.justify_self;
         }
         RowGap => {
-            s.rare.row_gap = r.row_gap;
-            s.rare_dirty = true;
+            s.rare_mut(pool).row_gap = r.row_gap;
         }
         ColumnGap => {
-            s.rare.column_gap = r.column_gap;
-            s.rare_dirty = true;
+            s.rare_mut(pool).column_gap = r.column_gap;
         }
         TableLayout => {
-            s.rare.table_layout = r.table_layout;
-            s.rare_dirty = true;
+            s.rare_mut(pool).table_layout = r.table_layout;
         }
         BorderCollapse => {
-            s.rare.border_collapse = r.border_collapse;
-            s.rare_dirty = true;
+            s.rare_mut(pool).border_collapse = r.border_collapse;
         }
         BorderSpacing => {
-            s.rare.border_spacing = r.border_spacing;
-            s.rare_dirty = true;
+            s.rare_mut(pool).border_spacing = r.border_spacing;
         }
         CaptionSide => {
-            s.rare.caption_side = r.caption_side;
-            s.rare_dirty = true;
+            s.rare_mut(pool).caption_side = r.caption_side;
         }
         LetterSpacing => {
-            s.rare.letter_spacing = r.letter_spacing;
-            s.rare_dirty = true;
+            s.rare_mut(pool).letter_spacing = r.letter_spacing;
         }
         WordSpacing => {
-            s.rare.word_spacing = r.word_spacing;
-            s.rare_dirty = true;
+            s.rare_mut(pool).word_spacing = r.word_spacing;
         }
         TextIndent => {
-            s.rare.text_indent = r.text_indent;
-            s.rare_dirty = true;
+            s.rare_mut(pool).text_indent = r.text_indent;
         }
         TabSize => {
-            s.rare.tab_size = r.tab_size;
-            s.rare_dirty = true;
+            s.rare_mut(pool).tab_size = r.tab_size;
         }
         ListStyleType => {
-            s.rare.list_style_type = r.list_style_type;
-            s.rare_dirty = true;
+            s.rare_mut(pool).list_style_type = r.list_style_type;
         }
         ColumnCount => {
-            s.rare.column_count = r.column_count;
-            s.rare_dirty = true;
+            s.rare_mut(pool).column_count = r.column_count;
         }
         ColumnWidth => {
-            s.rare.column_width = r.column_width;
-            s.rare_dirty = true;
+            s.rare_mut(pool).column_width = r.column_width;
         }
         Orphans => {
-            s.rare.orphans = r.orphans;
-            s.rare_dirty = true;
+            s.rare_mut(pool).orphans = r.orphans;
         }
         Widows => {
-            s.rare.widows = r.widows;
-            s.rare_dirty = true;
+            s.rare_mut(pool).widows = r.widows;
         }
         Color => {
-            s.paint.color = p.color;
-            s.paint_dirty = true;
+            s.paint_mut(pool).color = p.color;
         }
         BackgroundColor => {
             s.bg_is_current = false;
-            s.paint.background_color = p.background_color;
-            s.paint_dirty = true;
+            s.paint_mut(pool).background_color = p.background_color;
         }
         Opacity => {
-            s.paint.opacity = p.opacity;
-            s.paint_dirty = true;
+            s.paint_mut(pool).opacity = p.opacity;
         }
         Visibility => {
-            s.paint.visibility = p.visibility;
-            s.paint_dirty = true;
+            s.paint_mut(pool).visibility = p.visibility;
         }
         MixBlendMode => {
-            s.paint.mix_blend_mode = p.mix_blend_mode;
-            s.paint_dirty = true;
+            s.paint_mut(pool).mix_blend_mode = p.mix_blend_mode;
         }
         BorderTopColor => {
-            s.paint.border_color[0] = p.border_color[0];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_color[0] = p.border_color[0];
         }
         BorderRightColor => {
-            s.paint.border_color[1] = p.border_color[1];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_color[1] = p.border_color[1];
         }
         BorderBottomColor => {
-            s.paint.border_color[2] = p.border_color[2];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_color[2] = p.border_color[2];
         }
         BorderLeftColor => {
-            s.paint.border_color[3] = p.border_color[3];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_color[3] = p.border_color[3];
         }
         BorderTopStyle => {
-            s.paint.border_style[0] = p.border_style[0];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_style[0] = p.border_style[0];
         }
         BorderRightStyle => {
-            s.paint.border_style[1] = p.border_style[1];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_style[1] = p.border_style[1];
         }
         BorderBottomStyle => {
-            s.paint.border_style[2] = p.border_style[2];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_style[2] = p.border_style[2];
         }
         BorderLeftStyle => {
-            s.paint.border_style[3] = p.border_style[3];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_style[3] = p.border_style[3];
         }
         BorderTopLeftRadius => {
-            s.paint.border_radius[0] = p.border_radius[0];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_radius[0] = p.border_radius[0];
         }
         BorderTopRightRadius => {
-            s.paint.border_radius[1] = p.border_radius[1];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_radius[1] = p.border_radius[1];
         }
         BorderBottomRightRadius => {
-            s.paint.border_radius[2] = p.border_radius[2];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_radius[2] = p.border_radius[2];
         }
         BorderBottomLeftRadius => {
-            s.paint.border_radius[3] = p.border_radius[3];
-            s.paint_dirty = true;
+            s.paint_mut(pool).border_radius[3] = p.border_radius[3];
         }
         OutlineWidth => {
             s.specified_outline_w = if p.outline_width > 0.0 {
@@ -959,24 +1345,19 @@ fn copy_rare_or_paint(
             };
         }
         OutlineStyle => {
-            s.paint.outline_style = p.outline_style;
-            s.paint_dirty = true;
+            s.paint_mut(pool).outline_style = p.outline_style;
         }
         OutlineColor => {
-            s.paint.outline_color = p.outline_color;
-            s.paint_dirty = true;
+            s.paint_mut(pool).outline_color = p.outline_color;
         }
         OutlineOffset => {
-            s.paint.outline_offset = p.outline_offset;
-            s.paint_dirty = true;
+            s.paint_mut(pool).outline_offset = p.outline_offset;
         }
         TextDecorationLine => {
-            s.paint.text_decoration_line = p.text_decoration_line;
-            s.paint_dirty = true;
+            s.paint_mut(pool).text_decoration_line = p.text_decoration_line;
         }
         TextDecorationColor => {
-            s.paint.text_decoration_color = p.text_decoration_color;
-            s.paint_dirty = true;
+            s.paint_mut(pool).text_decoration_color = p.text_decoration_color;
         }
         _ => copy_extras(s, prop, b, r, p, pool),
     }
@@ -1128,7 +1509,7 @@ fn apply_one(
             s.box_style.generic_family = generic;
         }
         FontWeight => {
-            if let Some(x) = parse::parse_font_weight(v, s.parent_box.font_weight) {
+            if let Some(x) = parse::parse_font_weight(v, s.parent_box(pool).font_weight) {
                 s.box_style.font_weight = x;
             }
         }
@@ -1184,245 +1565,206 @@ fn apply_rare_or_paint(
     match prop {
         PaddingTop => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.padding[0] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).padding[0] = x;
             }
         }
         PaddingRight => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.padding[1] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).padding[1] = x;
             }
         }
         PaddingBottom => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.padding[2] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).padding[2] = x;
             }
         }
         PaddingLeft => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.padding[3] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).padding[3] = x;
             }
         }
         Top => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.inset[0] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).inset[0] = x;
             }
         }
         Right => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.inset[1] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).inset[1] = x;
             }
         }
         Bottom => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.inset[2] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).inset[2] = x;
             }
         }
         Left => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.inset[3] = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).inset[3] = x;
             }
         }
         MinWidth => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.min_width = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).min_width = x;
             }
         }
         MinHeight => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.min_height = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).min_height = x;
             }
         }
         MaxWidth => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.max_width = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).max_width = x;
             }
         }
         MaxHeight => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.max_height = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).max_height = x;
             }
         }
         AspectRatio => {
             if let Some(x) = parse::parse_aspect_ratio(v) {
-                s.rare.aspect_ratio = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).aspect_ratio = x;
             }
         }
         ZIndex => {
             if v.trim().eq_ignore_ascii_case("auto") {
-                s.rare.z_index = None;
-                s.rare_dirty = true;
+                s.rare_mut(pool).z_index = None;
             } else if let Some(x) = parse::parse_integer(v, ctx, limits) {
-                s.rare.z_index = Some(x);
-                s.rare_dirty = true;
+                s.rare_mut(pool).z_index = Some(x);
             }
         }
         Order => {
             if let Some(x) = parse::parse_integer(v, ctx, limits) {
-                s.rare.order = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).order = x;
             }
         }
         FlexDirection => {
             if let Some(x) = parse::parse_flex_direction(v) {
-                s.rare.flex_direction = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).flex_direction = x;
             }
         }
         FlexWrap => {
             if let Some(x) = parse::parse_flex_wrap(v) {
-                s.rare.flex_wrap = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).flex_wrap = x;
             }
         }
         FlexGrow => {
             if let Some(x) = parse::parse_number(v, ctx, limits) {
                 if x >= 0.0 && x.is_finite() {
-                    s.rare.flex_grow = x;
-                    s.rare_dirty = true;
+                    s.rare_mut(pool).flex_grow = x;
                 }
             }
         }
         FlexShrink => {
             if let Some(x) = parse::parse_number(v, ctx, limits) {
                 if x >= 0.0 && x.is_finite() {
-                    s.rare.flex_shrink = x;
-                    s.rare_dirty = true;
+                    s.rare_mut(pool).flex_shrink = x;
                 }
             }
         }
         FlexBasis => {
             if let Some(x) = parse::parse_length_pct_auto(v, ctx, limits) {
-                s.rare.flex_basis = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).flex_basis = x;
             }
         }
         AlignItems => {
             if let Some(x) = parse::parse_align(v) {
-                s.rare.align_items = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).align_items = x;
             }
         }
         AlignSelf => {
             if let Some(x) = parse::parse_align(v) {
-                s.rare.align_self = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).align_self = x;
             }
         }
         AlignContent => {
             if let Some(x) = parse::parse_align(v) {
-                s.rare.align_content = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).align_content = x;
             }
         }
         JustifyContent => {
             if let Some(x) = parse::parse_align(v) {
-                s.rare.justify_content = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).justify_content = x;
             }
         }
         JustifyItems => {
             if let Some(x) = parse::parse_align(v) {
-                s.rare.justify_items = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).justify_items = x;
             }
         }
         JustifySelf => {
             if let Some(x) = parse::parse_align(v) {
-                s.rare.justify_self = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).justify_self = x;
             }
         }
         RowGap => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.row_gap = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).row_gap = x;
             }
         }
         ColumnGap => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.column_gap = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).column_gap = x;
             }
         }
         TableLayout => {
             if let Some(x) = parse::parse_table_layout(v) {
-                s.rare.table_layout = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).table_layout = x;
             }
         }
         BorderCollapse => {
             if let Some(x) = parse::parse_border_collapse(v) {
-                s.rare.border_collapse = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).border_collapse = x;
             }
         }
-        BorderSpacing => apply_border_spacing(s, v, ctx, limits),
+        BorderSpacing => apply_border_spacing(s, v, ctx, limits, pool),
         CaptionSide => {
             if let Some(x) = parse::parse_caption_side(v) {
-                s.rare.caption_side = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).caption_side = x;
             }
         }
         LetterSpacing => {
             if let Some(x) = parse_spacing(v, ctx, limits) {
-                s.rare.letter_spacing = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).letter_spacing = x;
             }
         }
         WordSpacing => {
             if let Some(x) = parse_spacing(v, ctx, limits) {
-                s.rare.word_spacing = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).word_spacing = x;
             }
         }
         TextIndent => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.rare.text_indent = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).text_indent = x;
             }
         }
         TabSize => {
             if let Ok(x) = v.trim().parse::<f32>() {
                 if x >= 0.0 && x.is_finite() {
-                    s.rare.tab_size = x;
-                    s.rare_dirty = true;
+                    s.rare_mut(pool).tab_size = x;
                 }
             }
         }
         ListStyleType => {
             if let Some(x) = parse::parse_list_style_type(v) {
-                s.rare.list_style_type = x;
-                s.rare_dirty = true;
+                s.rare_mut(pool).list_style_type = x;
             }
         }
-        ColumnCount => apply_column_count(s, v),
-        ColumnWidth => apply_column_width(s, v, ctx, limits),
+        ColumnCount => apply_column_count(s, v, pool),
+        ColumnWidth => apply_column_width(s, v, ctx, limits, pool),
         Orphans => {
             if let Ok(x) = v.trim().parse::<u8>() {
                 if x >= 1 {
-                    s.rare.orphans = x;
-                    s.rare_dirty = true;
+                    s.rare_mut(pool).orphans = x;
                 }
             }
         }
         Widows => {
             if let Ok(x) = v.trim().parse::<u8>() {
                 if x >= 1 {
-                    s.rare.widows = x;
-                    s.rare_dirty = true;
+                    s.rare_mut(pool).widows = x;
                 }
             }
         }
@@ -1442,9 +1784,9 @@ fn apply_paint(
     use PropertyId::*;
     match prop {
         Color => {
-            if let Some(opt) = parse::resolve_color_value(v, env.dark_mode, s.parent_paint.color) {
-                s.paint.color = opt.unwrap_or(s.parent_paint.color);
-                s.paint_dirty = true;
+            let parent_color = s.parent_paint(pool).color;
+            if let Some(opt) = parse::resolve_color_value(v, env.dark_mode, parent_color) {
+                s.paint_mut(pool).color = opt.unwrap_or(parent_color);
             }
         }
         BackgroundColor => {
@@ -1452,103 +1794,77 @@ fn apply_paint(
                 match opt {
                     Some(c) => {
                         s.bg_is_current = false;
-                        s.paint.background_color = c;
+                        s.paint_mut(pool).background_color = c;
                     }
                     None => {
                         s.bg_is_current = true;
                     }
                 }
-                s.paint_dirty = true;
             }
         }
         Opacity => {
             if let Some(x) = parse_opacity(v, ctx, limits) {
-                s.paint.opacity = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).opacity = x;
             }
         }
         Visibility => {
             if let Some(x) = parse::parse_visibility(v) {
-                s.paint.visibility = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).visibility = x;
             }
         }
         MixBlendMode => {
             if let Some(x) = parse::parse_blend_mode(v) {
-                s.paint.mix_blend_mode = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).mix_blend_mode = x;
             }
         }
-        BorderTopColor => apply_opt_color(
-            &mut s.paint.border_color[0],
-            &mut s.paint_dirty,
-            v,
-            env.dark_mode,
-        ),
-        BorderRightColor => apply_opt_color(
-            &mut s.paint.border_color[1],
-            &mut s.paint_dirty,
-            v,
-            env.dark_mode,
-        ),
-        BorderBottomColor => apply_opt_color(
-            &mut s.paint.border_color[2],
-            &mut s.paint_dirty,
-            v,
-            env.dark_mode,
-        ),
-        BorderLeftColor => apply_opt_color(
-            &mut s.paint.border_color[3],
-            &mut s.paint_dirty,
-            v,
-            env.dark_mode,
-        ),
+        BorderTopColor => apply_opt_color(&mut s.paint_mut(pool).border_color[0], v, env.dark_mode),
+        BorderRightColor => {
+            apply_opt_color(&mut s.paint_mut(pool).border_color[1], v, env.dark_mode)
+        }
+        BorderBottomColor => {
+            apply_opt_color(&mut s.paint_mut(pool).border_color[2], v, env.dark_mode)
+        }
+        BorderLeftColor => {
+            apply_opt_color(&mut s.paint_mut(pool).border_color[3], v, env.dark_mode)
+        }
         BorderTopStyle => {
             if let Some(x) = parse::parse_border_style(v) {
-                s.paint.border_style[0] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_style[0] = x;
             }
         }
         BorderRightStyle => {
             if let Some(x) = parse::parse_border_style(v) {
-                s.paint.border_style[1] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_style[1] = x;
             }
         }
         BorderBottomStyle => {
             if let Some(x) = parse::parse_border_style(v) {
-                s.paint.border_style[2] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_style[2] = x;
             }
         }
         BorderLeftStyle => {
             if let Some(x) = parse::parse_border_style(v) {
-                s.paint.border_style[3] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_style[3] = x;
             }
         }
         BorderTopLeftRadius => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.paint.border_radius[0] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_radius[0] = x;
             }
         }
         BorderTopRightRadius => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.paint.border_radius[1] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_radius[1] = x;
             }
         }
         BorderBottomRightRadius => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.paint.border_radius[2] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_radius[2] = x;
             }
         }
         BorderBottomLeftRadius => {
             if let Some(x) = parse::parse_length_pct(v, ctx, limits) {
-                s.paint.border_radius[3] = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).border_radius[3] = x;
             }
         }
         OutlineWidth => {
@@ -1558,31 +1874,22 @@ fn apply_paint(
         }
         OutlineStyle => {
             if let Some(x) = parse::parse_border_style(v).filter(|s| *s != BorderStyle::Hidden) {
-                s.paint.outline_style = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).outline_style = x;
             }
         }
-        OutlineColor => apply_opt_color(
-            &mut s.paint.outline_color,
-            &mut s.paint_dirty,
-            v,
-            env.dark_mode,
-        ),
+        OutlineColor => apply_opt_color(&mut s.paint_mut(pool).outline_color, v, env.dark_mode),
         OutlineOffset => {
             if let Some(x) = parse::parse_px_non_neg(v, ctx, limits) {
-                s.paint.outline_offset = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).outline_offset = x;
             }
         }
         TextDecorationLine => {
             if let Some(x) = parse::parse_text_decoration_line(v) {
-                s.paint.text_decoration_line = x;
-                s.paint_dirty = true;
+                s.paint_mut(pool).text_decoration_line = x;
             }
         }
         TextDecorationColor => apply_opt_color(
-            &mut s.paint.text_decoration_color,
-            &mut s.paint_dirty,
+            &mut s.paint_mut(pool).text_decoration_color,
             v,
             env.dark_mode,
         ),
@@ -1694,10 +2001,9 @@ fn set_grid_line(
     }
 }
 
-fn apply_opt_color(slot: &mut Option<Rgba8>, dirty: &mut bool, v: &str, dark_mode: bool) {
+fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) {
     if let Some(opt) = parse::resolve_color_value(v, dark_mode, Rgba8::BLACK) {
         *slot = opt;
-        *dirty = true;
     }
 }
 
@@ -1724,7 +2030,13 @@ fn parse_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32
     }
 }
 
-fn apply_border_spacing(s: &mut ApplyState, v: &str, ctx: &EvalContext, limits: &StyleLimits) {
+fn apply_border_spacing(
+    s: &mut ApplyState,
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) {
     let mut parts = v.split_ascii_whitespace();
     let Some(first) = parts
         .next()
@@ -1736,29 +2048,30 @@ fn apply_border_spacing(s: &mut ApplyState, v: &str, ctx: &EvalContext, limits: 
         .next()
         .and_then(|t| parse::parse_px_non_neg(t, ctx, limits))
         .unwrap_or(first);
-    s.rare.border_spacing = (first, second);
-    s.rare_dirty = true;
+    s.rare_mut(pool).border_spacing = (first, second);
 }
 
-fn apply_column_count(s: &mut ApplyState, v: &str) {
+fn apply_column_count(s: &mut ApplyState, v: &str, pool: &StylePool) {
     let t = v.trim();
     if t.eq_ignore_ascii_case("auto") {
-        s.rare.column_count = 0;
-        s.rare_dirty = true;
+        s.rare_mut(pool).column_count = 0;
     } else if let Ok(n) = t.parse::<u16>() {
         if n >= 1 {
-            s.rare.column_count = n;
-            s.rare_dirty = true;
+            s.rare_mut(pool).column_count = n;
         }
     }
 }
 
-fn apply_column_width(s: &mut ApplyState, v: &str, ctx: &EvalContext, limits: &StyleLimits) {
+fn apply_column_width(
+    s: &mut ApplyState,
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) {
     if v.trim().eq_ignore_ascii_case("auto") {
-        s.rare.column_width = None;
-        s.rare_dirty = true;
+        s.rare_mut(pool).column_width = None;
     } else if let Some(px) = parse::parse_px_non_neg(v, ctx, limits) {
-        s.rare.column_width = Some(px);
-        s.rare_dirty = true;
+        s.rare_mut(pool).column_width = Some(px);
     }
 }

@@ -17,25 +17,190 @@ pub struct ContainerMetrics {
     pub block_size: Option<f32>,
 }
 
-/// Evaluate a container query prelude against the nearest matching container.
-pub fn eval_container_query(
-    prelude: &str,
-    containers: &[ContainerMetrics],
-    style_lookup: &dyn Fn(&str) -> Option<&str>,
-    limits: &StyleLimits,
-) -> bool {
+/// Pre-parsed condition tree for a container query prelude.
+#[derive(Clone, Debug)]
+pub enum ContainerCondition {
+    And(Vec<ContainerCondition>),
+    Or(Vec<ContainerCondition>),
+    Not(Box<ContainerCondition>),
+    SizeFeature {
+        axis: &'static str,
+        op: &'static str,
+        target: f32,
+    },
+    StyleQuery {
+        name: String,
+        value: Option<String>,
+    },
+}
+
+/// A pre-parsed container query prelude.
+#[derive(Clone, Debug)]
+pub struct CompiledContainerQuery {
+    pub name: Option<String>,
+    pub condition: ContainerCondition,
+}
+
+impl CompiledContainerQuery {
+    pub fn has_style_queries(&self) -> bool {
+        condition_has_style(&self.condition)
+    }
+}
+
+fn condition_has_style(condition: &ContainerCondition) -> bool {
+    match condition {
+        ContainerCondition::And(items) | ContainerCondition::Or(items) => {
+            items.iter().any(condition_has_style)
+        }
+        ContainerCondition::Not(inner) => condition_has_style(inner),
+        ContainerCondition::StyleQuery { .. } => true,
+        ContainerCondition::SizeFeature { .. } => false,
+    }
+}
+
+fn true_condition() -> ContainerCondition {
+    ContainerCondition::And(Vec::new())
+}
+
+fn false_condition() -> ContainerCondition {
+    ContainerCondition::Or(Vec::new())
+}
+
+/// Parse a container query prelude once for repeated evaluation.
+pub fn compile_container_query(prelude: &str, limits: &StyleLimits) -> CompiledContainerQuery {
     let trimmed = prelude.trim();
     if trimmed.is_empty() {
-        return false;
+        return CompiledContainerQuery {
+            name: None,
+            condition: false_condition(),
+        };
     }
     let (name, condition) = split_name(trimmed);
-    let mut iter = containers.iter();
-    let matched = iter.find(|c| name.is_none_or(|n| c.name.as_deref() == Some(n)));
+    let condition = condition.trim();
+    let compiled = if condition.is_empty() {
+        true_condition()
+    } else {
+        compile_condition(condition, limits, 0)
+    };
+    CompiledContainerQuery {
+        name: name.map(str::to_string),
+        condition: compiled,
+    }
+}
+
+/// Evaluate a pre-parsed container query against the nearest matching container.
+pub fn eval_compiled_container_query<'a>(
+    query: &CompiledContainerQuery,
+    containers: &[ContainerMetrics],
+    lookup: &dyn Fn(&str) -> Option<&'a str>,
+    _limits: &StyleLimits,
+) -> bool {
+    let name = query.name.as_deref();
+    let matched = containers
+        .iter()
+        .find(|c| name.is_none_or(|n| c.name.as_deref() == Some(n)));
     let Some(container) = matched else {
         return false;
     };
-    let condition = condition.trim();
-    condition.is_empty() || eval_condition(condition, container, style_lookup, limits, 0)
+    eval_compiled_condition(&query.condition, container, lookup)
+}
+
+/// Evaluate a container query prelude against the nearest matching container.
+pub fn eval_container_query<'a>(
+    prelude: &str,
+    containers: &[ContainerMetrics],
+    style_lookup: &dyn Fn(&str) -> Option<&'a str>,
+    limits: &StyleLimits,
+) -> bool {
+    let query = compile_container_query(prelude, limits);
+    eval_compiled_container_query(&query, containers, style_lookup, limits)
+}
+
+fn compile_condition(s: &str, limits: &StyleLimits, depth: u16) -> ContainerCondition {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || depth >= limits.max_nesting_depth {
+        return false_condition();
+    }
+    let ors = split_keyword(trimmed, "or");
+    if ors.len() > 1 {
+        let items = ors
+            .iter()
+            .map(|part| compile_condition(part, limits, depth + 1))
+            .collect();
+        return ContainerCondition::Or(items);
+    }
+    let ands = split_keyword(trimmed, "and");
+    if ands.len() > 1 {
+        let items = ands
+            .iter()
+            .map(|part| compile_condition(part, limits, depth + 1))
+            .collect();
+        return ContainerCondition::And(items);
+    }
+    if let Some(rest) = strip_not(trimmed) {
+        let inner = compile_condition(rest, limits, depth + 1);
+        return ContainerCondition::Not(Box::new(inner));
+    }
+    let inner = strip_outer_parens(trimmed);
+    let style = style_args(trimmed).or_else(|| inner.and_then(|text| style_args(text.trim())));
+    if let Some(args) = style {
+        let (name, value) = match args.split_once(':') {
+            Some((name, expected)) => (name.trim().to_string(), Some(expected.trim().to_string())),
+            None => (args.trim().to_string(), None),
+        };
+        return ContainerCondition::StyleQuery { name, value };
+    }
+    let Some(inner) = inner else {
+        return false_condition();
+    };
+    let inner = inner.trim();
+    let grouped = inner.starts_with('(')
+        || strip_not(inner).is_some()
+        || split_keyword(inner, "and").len() > 1
+        || split_keyword(inner, "or").len() > 1;
+    if grouped {
+        return compile_condition(inner, limits, depth + 1);
+    }
+    compile_size_feature(inner, limits)
+}
+
+fn eval_compiled_condition<'a>(
+    condition: &ContainerCondition,
+    container: &ContainerMetrics,
+    lookup: &dyn Fn(&str) -> Option<&'a str>,
+) -> bool {
+    match condition {
+        ContainerCondition::And(items) => items
+            .iter()
+            .all(|item| eval_compiled_condition(item, container, lookup)),
+        ContainerCondition::Or(items) => items
+            .iter()
+            .any(|item| eval_compiled_condition(item, container, lookup)),
+        ContainerCondition::Not(inner) => !eval_compiled_condition(inner, container, lookup),
+        ContainerCondition::SizeFeature { axis, op, target } => {
+            let actual = match *axis {
+                "width" => container.width,
+                "height" => container.height,
+                "inline-size" => container.inline_size.or(container.width),
+                "block-size" => container.block_size.or(container.height),
+                _ => None,
+            };
+            match (actual, *op) {
+                (Some(a), "=") => (a - *target).abs() < 0.001,
+                (Some(a), ">=") => a >= *target,
+                (Some(a), "<=") => a <= *target,
+                (Some(a), ">") => a > *target,
+                (Some(a), "<") => a < *target,
+                _ => false,
+            }
+        }
+        ContainerCondition::StyleQuery { name, value } => match value {
+            Some(expected) => {
+                lookup(name).is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected))
+            }
+            None => lookup(name).is_some(),
+        },
+    }
 }
 
 fn split_name(s: &str) -> (Option<&str>, &str) {
@@ -48,59 +213,6 @@ fn split_name(s: &str) -> (Option<&str>, &str) {
         return (None, s);
     }
     (Some(head), &s[end..])
-}
-
-fn eval_condition(
-    s: &str,
-    container: &ContainerMetrics,
-    lookup: &dyn Fn(&str) -> Option<&str>,
-    limits: &StyleLimits,
-    depth: u16,
-) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || depth >= limits.max_nesting_depth {
-        return false;
-    }
-    let mut check = |p: &&str| eval_condition(p, container, lookup, limits, depth + 1);
-    let ors = split_keyword(trimmed, "or");
-    if ors.len() > 1 {
-        return ors.iter().any(&mut check);
-    }
-    let ands = split_keyword(trimmed, "and");
-    if ands.len() > 1 {
-        return ands.iter().all(&mut check);
-    }
-    if let Some(rest) = strip_not(trimmed) {
-        return !eval_condition(rest, container, lookup, limits, depth + 1);
-    }
-    eval_leaf(trimmed, container, lookup, limits, depth).unwrap_or(false)
-}
-
-fn eval_leaf(
-    s: &str,
-    container: &ContainerMetrics,
-    lookup: &dyn Fn(&str) -> Option<&str>,
-    limits: &StyleLimits,
-    depth: u16,
-) -> Option<bool> {
-    let inner = strip_outer_parens(s);
-    let style = style_args(s).or_else(|| inner.and_then(|text| style_args(text.trim())));
-    if let Some(args) = style {
-        return Some(match args.split_once(':') {
-            Some((name, expected)) => lookup(name.trim())
-                .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected.trim())),
-            None => lookup(args.trim()).is_some(),
-        });
-    }
-    let inner = inner?.trim();
-    let grouped = inner.starts_with('(')
-        || strip_not(inner).is_some()
-        || split_keyword(inner, "and").len() > 1
-        || split_keyword(inner, "or").len() > 1;
-    if grouped {
-        return Some(eval_condition(inner, container, lookup, limits, depth + 1));
-    }
-    Some(eval_size_feature(inner, container, limits))
 }
 
 fn strip_outer_parens(s: &str) -> Option<&str> {
@@ -161,7 +273,7 @@ fn style_args(s: &str) -> Option<&str> {
     head.eq_ignore_ascii_case("style").then_some(inner)
 }
 
-fn eval_size_feature(inner: &str, container: &ContainerMetrics, limits: &StyleLimits) -> bool {
+fn compile_size_feature(inner: &str, limits: &StyleLimits) -> ContainerCondition {
     if let Some((name, value)) = inner.split_once(':') {
         let lower = name.trim().to_ascii_lowercase();
         let value = value.trim();
@@ -172,57 +284,60 @@ fn eval_size_feature(inner: &str, container: &ContainerMetrics, limits: &StyleLi
         } else {
             (lower.as_str(), "=")
         };
-        return eval_compare(base, op, value, container, limits);
+        return compile_compare(base, op, value, limits);
     }
-    match range_tokens(inner).as_slice() {
-        [a, op, b] => {
-            if eval_compare(a, op, b, container, limits) {
-                true
-            } else {
-                eval_compare(b, flip_op(op), a, container, limits)
-            }
-        }
-        _ => false,
-    }
+    let tokens = range_tokens(inner);
+    let [a, op, b] = tokens.as_slice() else {
+        return false_condition();
+    };
+    let Some(op) = static_op(op) else {
+        return false_condition();
+    };
+    ContainerCondition::Or(vec![
+        compile_compare(a, op, b, limits),
+        compile_compare(b, flip_op(op), a, limits),
+    ])
 }
 
-fn eval_compare(
+fn compile_compare(
     name: &str,
-    op: &str,
+    op: &'static str,
     value: &str,
-    container: &ContainerMetrics,
     limits: &StyleLimits,
-) -> bool {
-    let actual = match name.to_ascii_lowercase().as_str() {
-        "width" => container.width,
-        "height" => container.height,
-        "inline-size" => container.inline_size.or(container.width),
-        "block-size" => container.block_size.or(container.height),
-        _ => None,
+) -> ContainerCondition {
+    let axis = match name.to_ascii_lowercase().as_str() {
+        "width" => "width",
+        "height" => "height",
+        "inline-size" => "inline-size",
+        "block-size" => "block-size",
+        _ => return false_condition(),
     };
     let ctx = EvalContext::default();
-    let parsed = parse_length_or_pct(value.trim(), &ctx, limits);
-    let target = match parsed {
+    let target = match parse_length_or_pct(value.trim(), &ctx, limits) {
         Some(ResolvedLengthPct::Px(px)) => Some(px),
         Some(ResolvedLengthPct::Calc { px, pct: 0.0 }) => Some(px),
         _ => None,
     };
-    match (actual, target, op) {
-        (Some(a), Some(t), "=") => (a - t).abs() < 0.001,
-        (Some(a), Some(t), ">=") => a >= t,
-        (Some(a), Some(t), "<=") => a <= t,
-        (Some(a), Some(t), ">") => a > t,
-        (Some(a), Some(t), "<") => a < t,
-        _ => false,
-    }
+    let Some(target) = target else {
+        return false_condition();
+    };
+    ContainerCondition::SizeFeature { axis, op, target }
 }
 
-fn flip_op(op: &str) -> &str {
-    let flipped = [("<", ">"), (">", "<"), ("<=", ">="), (">=", "<=")];
-    flipped
-        .iter()
-        .find(|(key, _)| *key == op)
-        .map_or(op, |(_, value)| *value)
+fn static_op(op: &str) -> Option<&'static str> {
+    ["=", ">=", "<=", ">", "<"]
+        .into_iter()
+        .find(|known| *known == op)
+}
+
+fn flip_op(op: &'static str) -> &'static str {
+    match op {
+        "<" => ">",
+        ">" => "<",
+        "<=" => ">=",
+        ">=" => "<=",
+        _ => op,
+    }
 }
 
 fn range_tokens(s: &str) -> Vec<&str> {
@@ -247,7 +362,7 @@ fn range_tokens(s: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    fn theme_lookup(name: &str) -> Option<&str> {
+    fn theme_lookup(name: &str) -> Option<&'static str> {
         if name == "--theme" {
             Some("dark")
         } else {
@@ -265,12 +380,13 @@ mod tests {
             inline_size: None,
             block_size: None,
         }];
-        fn none(_: &str) -> Option<&str> {
+        fn none(_: &str) -> Option<&'static str> {
             None
         }
-        let eval = |prelude, list: &[ContainerMetrics], lookup: &dyn Fn(&str) -> Option<&str>| {
-            eval_container_query(prelude, list, lookup, &limits)
-        };
+        let eval =
+            |prelude, list: &[ContainerMetrics], lookup: &dyn Fn(&str) -> Option<&'static str>| {
+                eval_container_query(prelude, list, lookup, &limits)
+            };
         assert!(eval("(min-width: 400px)", &containers, &none));
         assert!(!eval("(max-width: 300px)", &containers, &none));
         assert!(eval("main (width >= 400px)", &containers, &none));
@@ -288,5 +404,38 @@ mod tests {
         assert!(eval("style(--theme: dark)", &containers, &theme_lookup));
         assert!(!eval("style(--theme: light)", &containers, &theme_lookup));
         assert!(!eval("(min-width: 1px)", &[], &theme_lookup));
+    }
+
+    #[test]
+    fn compiled_query_matches_string_eval() {
+        let limits = StyleLimits::default();
+        let containers = [ContainerMetrics {
+            name: Some("main".into()),
+            width: Some(800.0),
+            height: Some(600.0),
+            ..Default::default()
+        }];
+        fn lookup(name: &str) -> Option<&'static str> {
+            (name == "--x").then_some("1")
+        }
+        for prelude in [
+            "(min-width: 600px)",
+            "(400px < width < 900px)",
+            "main (min-width: 400px)",
+            "side (min-width: 1px)",
+            "(height > 500px) and (width < 1000px)",
+            "(width < 100px) or (height < 100px)",
+            "not (width < 100px)",
+            "style(--x: 1)",
+            "style(--x: 2)",
+            "",
+        ] {
+            let direct = eval_container_query(prelude, &containers, &lookup, &limits);
+            let compiled = compile_container_query(prelude, &limits);
+            let via_ast = eval_compiled_container_query(&compiled, &containers, &lookup, &limits);
+            assert_eq!(direct, via_ast, "prelude: {prelude}");
+        }
+        assert!(!compile_container_query("(min-width: 1px)", &limits).has_style_queries());
+        assert!(compile_container_query("style(--x: 1)", &limits).has_style_queries());
     }
 }

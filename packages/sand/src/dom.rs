@@ -216,6 +216,9 @@ pub trait DomView {
     fn has_attr(&self, node: NodeId, name: &str) -> bool {
         self.attr_value(node, name).is_some()
     }
+    fn has_any_attr_matching(&self, _node: NodeId, _pred: impl FnMut(&str) -> bool) -> bool {
+        true
+    }
     fn element_state(&self, node: NodeId) -> ElementState;
     fn inline_style(&self, node: NodeId) -> Option<&str>;
     fn is_html_document(&self) -> bool {
@@ -501,6 +504,14 @@ impl DomView for TestDom {
                 f(c.as_str());
             }
         }
+    }
+    fn has_any_attr_matching(&self, node: NodeId, mut pred: impl FnMut(&str) -> bool) -> bool {
+        let Some(TestNodeKind::Element { attrs, .. }) =
+            self.nodes.get(node.as_usize()).map(|n| &n.kind)
+        else {
+            return false;
+        };
+        attrs.iter().any(|(name, _)| pred(name))
     }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
         let Some(TestNodeKind::Element { attrs, .. }) =

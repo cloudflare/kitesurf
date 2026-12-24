@@ -6,11 +6,9 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
 use sand::cascade::{apply::ResolveEnv, resolve_document, rule_index::build_rule_index, DocumentStyles};
 use sand::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, NodeId, TestDom};
+use sand::ua_defaults::DEFAULT_HTML_UA_CSS;
 use sand::SandConfig;
 
 const BENCH_CSS: &str = r#"
@@ -57,16 +55,22 @@ fn build_dom(elem_count: u32) -> TestDom {
 }
 
 fn checksum_styles(styles: &DocumentStyles, dom: &TestDom) -> u32 {
-    let mut hasher = DefaultHasher::new();
+    let mut hash = 0x811c_9dc5u32;
     for index in 0..dom.node_count() {
         let id = styles.style_for(index);
         let boxed = styles.pool.get(id);
-        id.hash(&mut hasher);
-        boxed.hash(&mut hasher);
-        styles.pool.rare_layout(boxed.rare_layout).hash(&mut hasher);
-        styles.pool.paint(boxed.paint).hash(&mut hasher);
+        let words = [
+            id.0,
+            boxed.font_size.to_bits(),
+            boxed.display as u32,
+            boxed.rare_layout.0,
+            boxed.paint.0,
+        ];
+        for word in words {
+            hash = (hash ^ word).wrapping_mul(0x0100_0193);
+        }
     }
-    hasher.finish() as u32
+    hash
 }
 
 #[allow(unsafe_code)]
@@ -74,7 +78,10 @@ fn checksum_styles(styles: &DocumentStyles, dom: &TestDom) -> u32 {
 pub extern "C" fn sand_wasm_bench(elem_count: u32, iters: u32) -> u32 {
     let mut dom = build_dom(elem_count);
     let media = DefaultMediaEnv::default();
-    let config = SandConfig::default();
+    let config = SandConfig {
+        ua_stylesheet: DEFAULT_HTML_UA_CSS.to_owned(),
+        ..SandConfig::default()
+    };
     let index = build_rule_index(&config.ua_stylesheet, &[BENCH_CSS], &media, &config.limits);
     let env = ResolveEnv {
         viewport_width: media.width,

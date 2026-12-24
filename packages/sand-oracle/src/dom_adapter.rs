@@ -280,6 +280,15 @@ impl<'a> DomView for WaveDomAdapter<'a> {
             f(name);
         }
     }
+    fn has_any_attr_matching(&self, node: NodeId, mut pred: impl FnMut(&str) -> bool) -> bool {
+        let Some(el) = self.element(node) else {
+            return false;
+        };
+        el.attrs(self.doc.attr_pool()).iter().any(|attr| {
+            let local: &str = &attr.local;
+            pred(local)
+        })
+    }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
         element_attr(self.doc, self.element(node)?, name)
     }

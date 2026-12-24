@@ -52,20 +52,102 @@ const ALIGN_TAGS: &[&str] = &[
     "tfoot", "col", "colgroup", "caption", "hr", "img", "center",
 ];
 
+/// Whether `name_lower` is an HTML or SVG presentational hint attribute.
+pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
+    let bytes = name_lower.as_bytes();
+    if bytes.len() > 32 {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let Ok(name) = core::str::from_utf8(&buf[..bytes.len()]) else {
+        return false;
+    };
+    matches!(
+        name,
+        "width"
+            | "height"
+            | "hspace"
+            | "vspace"
+            | "marginwidth"
+            | "marginheight"
+            | "leftmargin"
+            | "rightmargin"
+            | "topmargin"
+            | "bottommargin"
+            | "cellpadding"
+            | "cellspacing"
+            | "bgcolor"
+            | "text"
+            | "link"
+            | "vlink"
+            | "alink"
+            | "border"
+            | "bordercolor"
+            | "valign"
+            | "align"
+            | "dir"
+            | "nowrap"
+            | "size"
+            | "color"
+            | "face"
+            | "noshade"
+            | "type"
+            | "start"
+            | "clear"
+            | "frameborder"
+            | "frame"
+            | "rules"
+            | "wrap"
+            | "cols"
+            | "rows"
+            | "fill"
+            | "stroke"
+            | "stroke-width"
+            | "opacity"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "display"
+            | "visibility"
+            | "font-size"
+            | "font-family"
+            | "font-weight"
+            | "font-style"
+            | "text-anchor"
+            | "overflow"
+    )
+}
+
+/// Append the presentational hints declared by `node`'s attributes to `out`.
+pub fn collect_presentational_hints_into<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    out: &mut Vec<(PropertyId, String)>,
+) {
+    if !dom.is_element(node) {
+        return;
+    }
+    let tag = dom.tag_name(node).unwrap_or("");
+    let cell = tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th");
+    if !cell && !dom.has_any_attr_matching(node, is_presentational_hint_attr) {
+        return;
+    }
+    match dom.namespace(node) {
+        NamespaceId::Html => collect_html_hints(dom, node, out),
+        NamespaceId::Svg => collect_svg_hints(dom, node, out),
+        _ => {}
+    }
+}
+
 /// Collect the presentational hints declared by `node`'s attributes.
 pub fn collect_presentational_hints<D: DomView>(
     dom: &D,
     node: NodeId,
 ) -> Vec<(PropertyId, String)> {
     let mut out = Vec::new();
-    if !dom.is_element(node) {
-        return out;
-    }
-    match dom.namespace(node) {
-        NamespaceId::Html => collect_html_hints(dom, node, &mut out),
-        NamespaceId::Svg => collect_svg_hints(dom, node, &mut out),
-        _ => {}
-    }
+    collect_presentational_hints_into(dom, node, &mut out);
     out
 }
 
@@ -244,15 +326,17 @@ fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
             out.push((VerticalAlign, value));
         }
     }
+    let replaced =
+        is_image_input(dom, node, tag) || matches!(tag, "img" | "iframe" | "embed" | "object");
+    if !replaced && !ALIGN_TAGS.contains(&tag) {
+        return;
+    }
     let Some(raw) = dom.attr_value(node, "align") else {
         return;
     };
     let align = raw.trim().to_ascii_lowercase();
-    if is_image_input(dom, node, tag) || matches!(tag, "img" | "iframe" | "embed" | "object") {
+    if replaced {
         push_replaced_align(&align, out);
-        return;
-    }
-    if !ALIGN_TAGS.contains(&tag) {
         return;
     }
     match (tag, align.as_str()) {
