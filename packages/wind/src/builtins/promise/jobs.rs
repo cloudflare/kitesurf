@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use crate::builtins::object::is_callable;
 use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{Reaction, ReactionTarget};
+use crate::heap::Reaction;
 use crate::host::RejectionOp;
 use crate::value::{ObjectId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
@@ -103,6 +103,8 @@ fn next_job(queue: &mut VecDeque<Job>) -> Option<Job> {
     job
 }
 
+#[cold]
+#[inline(never)]
 fn run_callback(vm: &mut Vm, host: Host<'_>, callback: Value) -> R<()> {
     if !is_callable(vm, callback) {
         return Err(err(ErrorKind::TypeError, "microtask is not callable"));
@@ -111,81 +113,27 @@ fn run_callback(vm: &mut Vm, host: Host<'_>, callback: Value) -> R<()> {
     Ok(())
 }
 
-#[inline(always)]
-fn root_job(vm: &mut Vm, job: Job) {
-    match job.0 {
-        Kind::Callback(callback) => {
-            if callback.is_gc_managed() {
-                vm.root_temp(callback);
-            }
-        }
-        Kind::React {
-            reaction,
-            rejected,
-            result,
-        } => {
-            if result.is_gc_managed() {
-                vm.root_temp(result);
-            }
-            root_reaction(vm, reaction, rejected);
-        }
-        Kind::CallThen {
-            promise,
-            thenable,
-            then,
-        } => {
-            for id in [promise, thenable, then] {
-                vm.root_temp(Value::from_object(id));
-            }
-        }
-        Kind::ReportRejection(promise) => {
-            vm.root_temp(Value::from_object(promise));
-        }
+#[cold]
+#[inline(never)]
+fn report_rejection_job(vm: &mut Vm, host: Host<'_>, promise: ObjectId) -> R<()> {
+    if state::note_unhandled(vm, promise) {
+        host.on_promise_rejection(vm, promise, RejectionOp::Reject);
     }
+    Ok(())
 }
 
-#[inline(always)]
-fn root_reaction(vm: &mut Vm, reaction: Reaction, rejected: bool) {
-    match reaction {
-        Reaction::Handlers {
-            on_fulfilled,
-            on_rejected,
-            target,
-        } => {
-            let handler = if rejected { on_rejected } else { on_fulfilled };
-            if let Some(handler) = handler {
-                vm.root_temp(Value::from_object(handler));
-            }
-            root_target(vm, target);
-        }
-        Reaction::Adopt(promise) => vm.root_temp(Value::from_object(promise)),
-        Reaction::Await { frame, promise } => {
-            vm.root_temp(Value::from_object(frame));
-            vm.root_temp(Value::from_object(promise));
-        }
-        Reaction::AsyncGenerator { generator, .. } => {
-            vm.root_temp(Value::from_object(generator));
-        }
-        Reaction::Element { combinator, .. } => {
-            vm.root_temp(Value::from_object(combinator));
-        }
-    }
+struct ActiveJobGuard<'a> {
+    vm: &'a mut Vm,
+    prev: Option<Job>,
 }
 
-#[inline(always)]
-fn root_target(vm: &mut Vm, target: ReactionTarget) {
-    match target {
-        ReactionTarget::Nothing => {}
-        ReactionTarget::Promise(promise) => vm.root_temp(Value::from_object(promise)),
-        ReactionTarget::Functions { resolve, reject } => {
-            vm.root_temp(Value::from_object(resolve));
-            vm.root_temp(Value::from_object(reject));
-        }
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.active_job = self.prev;
     }
 }
 
 fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> {
-    root_job(vm, job);
     vm.safe_point(host);
     match job.0 {
         Kind::Callback(callback) => run_callback(vm, host, callback),
@@ -207,19 +155,17 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
             reactions::call_then(vm, host, promise, thenable, then);
             Ok(())
         }
-        Kind::ReportRejection(promise) => {
-            if state::note_unhandled(vm, promise) {
-                host.on_promise_rejection(vm, promise, RejectionOp::Reject);
-            }
-            Ok(())
-        }
+        Kind::ReportRejection(promise) => report_rejection_job(vm, host, promise),
     }
 }
 
 /// Runs one job to its end. Promise jobs pay one step of fuel each, or a chain that keeps
 /// extending itself would outlive the budget of the script that started it.
 pub fn run_job(vm: &mut Vm, host: Host<'_>, job: Job) -> R<()> {
-    with_roots(vm, |vm| run_job_inner(vm, host, job, false))
+    let prev = vm.active_job;
+    let guard = ActiveJobGuard { vm, prev };
+    guard.vm.active_job = Some(job);
+    with_roots(guard.vm, |vm| run_job_inner(vm, host, job, false))
 }
 
 /// Drains queued promise and `queueMicrotask` jobs in FIFO order. An error ends the drain
@@ -231,17 +177,22 @@ pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usiz
     crate::vm::with_microtask_drain(vm, host, |vm, host, guarded| {
         let root_base = vm.heap.roots.len();
         let mut count = 0usize;
+        let prev = vm.active_job;
+        let guard = ActiveJobGuard { vm, prev };
         while count < max_steps {
-            let Some(job) = vm.microtasks.pop_front() else {
+            let Some(job) = guard.vm.microtasks.pop_front() else {
                 break;
             };
-            let outcome = run_job_inner(vm, host, job, guarded);
-            vm.heap.roots.truncate(root_base);
+            guard.vm.active_job = Some(job);
+            let outcome = run_job_inner(guard.vm, host, job, guarded);
+            if guard.vm.heap.roots.len() != root_base {
+                guard.vm.heap.roots.truncate(root_base);
+            }
             outcome?;
             count += 1;
         }
-        if vm.microtasks.is_empty() && vm.microtasks.capacity() > 1024 {
-            vm.microtasks.shrink_to_fit();
+        if guard.vm.microtasks.is_empty() && guard.vm.microtasks.capacity() > 1024 {
+            guard.vm.microtasks.shrink_to_fit();
         }
         Ok(count)
     })

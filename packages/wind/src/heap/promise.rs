@@ -11,6 +11,8 @@ use super::Edges;
 use super::arena::BufferBytes;
 use crate::value::{ObjectId, Value};
 
+pub(crate) const PROMISE_INLINE_FULFILLED: u32 = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PromiseState {
     #[default]
