@@ -416,14 +416,16 @@ impl WordWidths {
                         &mut self.para_variant_map,
                         wanted,
                     ) {
-                        Some(at) => at,
+                        Some(at) => {
+                            last = Some((wanted, at));
+                            at
+                        }
                         None => {
                             full = true;
                             break;
                         }
                     },
                 };
-                last = Some((wanted, variant));
                 let meta = kind_code(item.kind)
                     | (u8::from(item.visible) << 3)
                     | (u8::from(item.break_after) << 4)
@@ -2379,26 +2381,107 @@ const WORD_CLASS: [u8; 256] = {
     table
 };
 
+/// A 16-byte unaligned load; LLVM lowers `u64x2` of two little-endian words to `v128.load`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn load_v128(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
+    let lo = u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+    ]);
+    core::arch::wasm32::u64x2(lo, hi)
+}
+
+/// The length of the leading run of word bytes of `bytes`.
+#[inline]
+fn word_run(bytes: &[u8]) -> usize {
+    let mut at = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            u8x16_bitmask, u8x16_eq, u8x16_ge, u8x16_le, u8x16_splat, v128_and, v128_or,
+        };
+        let case = u8x16_splat(0x20);
+        let (alpha_lo, alpha_hi) = (u8x16_splat(b'a'), u8x16_splat(b'z'));
+        let (digit_lo, digit_hi) = (u8x16_splat(b'0'), u8x16_splat(b'9'));
+        let under = u8x16_splat(b'_');
+        let quote = u8x16_splat(b'\'');
+        let dquote = u8x16_splat(b'"');
+        while at + 16 <= bytes.len() {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                break;
+            };
+            let value = load_v128(chunk);
+            // Folding the case bit keeps bytes above 0x7f out of the alpha range.
+            let lower = v128_or(value, case);
+            let alpha = v128_and(u8x16_ge(lower, alpha_lo), u8x16_le(lower, alpha_hi));
+            let digit = v128_and(u8x16_ge(value, digit_lo), u8x16_le(value, digit_hi));
+            let marks = v128_or(
+                v128_or(u8x16_eq(value, under), u8x16_eq(value, quote)),
+                u8x16_eq(value, dquote),
+            );
+            let run = (!u8x16_bitmask(v128_or(v128_or(alpha, digit), marks))).trailing_zeros();
+            at += run as usize;
+            if run < 16 {
+                return at;
+            }
+        }
+    }
+    while at < bytes.len() && WORD_CLASS[bytes[at] as usize] == 1 {
+        at += 1;
+    }
+    at
+}
+
+/// The offset of the first `needle` in `bytes`, or `bytes.len()`.
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> usize {
+    let mut at = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat};
+        let target = u8x16_splat(needle);
+        while at + 16 <= bytes.len() {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                break;
+            };
+            let bits = u8x16_bitmask(u8x16_eq(load_v128(chunk), target));
+            if bits != 0 {
+                return at + bits.trailing_zeros() as usize;
+            }
+            at += 16;
+        }
+    }
+    while at < bytes.len() && bytes[at] != needle {
+        at += 1;
+    }
+    at
+}
+
 /// Where the word at the front of `bytes` ends, or `None` when a byte before the space is not a
 /// word byte or safe trailing punctuation.
 #[inline]
 fn word_scan(bytes: &[u8]) -> Option<usize> {
-    let mut alnum_before = false;
-    let mut trailing = false;
-    for (offset, &byte) in bytes.iter().enumerate() {
-        match WORD_CLASS[byte as usize] {
-            3 => return Some(offset),
-            1 => {
-                if trailing {
-                    return None;
-                }
-                alnum_before = byte.is_ascii_alphanumeric();
-            }
-            2 if trailing || alnum_before => trailing = true,
-            _ => return None,
-        }
+    let at = word_run(bytes);
+    let Some(&byte) = bytes.get(at) else {
+        return Some(at);
+    };
+    match WORD_CLASS[byte as usize] {
+        3 => return Some(at),
+        2 if at > 0 && bytes[at - 1].is_ascii_alphanumeric() => {}
+        _ => return None,
     }
-    Some(bytes.len())
+    let mut end = at + 1;
+    while end < bytes.len() && WORD_CLASS[bytes[end] as usize] == 2 {
+        end += 1;
+    }
+    match bytes.get(end) {
+        None => Some(end),
+        Some(&b' ') => Some(end),
+        Some(_) => None,
+    }
 }
 
 fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a str> {
@@ -3478,7 +3561,8 @@ fn segment_text_breaker(
     let wrap = event.wrap;
     let rare = event.rare;
     breaks.clear();
-    line_break_opportunities_configured(source, source.is_ascii(), event.cfg, breaks);
+    let ascii = source.is_ascii();
+    line_break_opportunities_configured(source, ascii, event.cfg, breaks);
     breaks.push(BreakOpportunity::new(
         u32::try_from(source_len).unwrap_or(u32::MAX),
         event.keep && source.ends_with('\n'),
@@ -3495,10 +3579,14 @@ fn segment_text_breaker(
             continue;
         }
         let visible_end = if br.mandatory {
-            source
-                .get(..end)
-                .and_then(|head| head.char_indices().next_back())
-                .map_or(end, |(offset, _)| offset)
+            if ascii {
+                end.saturating_sub(1)
+            } else {
+                source
+                    .get(..end)
+                    .and_then(|head| head.char_indices().next_back())
+                    .map_or(end, |(offset, _)| offset)
+            }
         } else {
             end
         };
@@ -3810,10 +3898,7 @@ fn fast_ascii_words(
             continue;
         }
         let chunk = if keep {
-            match rest.iter().position(|&b| b == b'\n') {
-                Some(at) => &rest[..at],
-                None => rest,
-            }
+            &rest[..find_byte(rest, b'\n')]
         } else {
             rest
         };
@@ -4650,14 +4735,14 @@ fn break_line<I: QItemSource + ?Sized>(
                 + first_indent
                 - FIT_SLACK;
             let over = eligible & (threshold > band_width);
-            let closes_content = (kind == Kind::EdgeEnd) & ((flags & FLAG_HAS_OPENED) == 0);
-            let breaks_at_prev = ((flags & FLAG_PREV_BREAK) != 0) & !closes_content;
             // An item below the known lower end that fits changes nothing here.
             let matters = eligible
                 & ((flags & FLAG_SHOWN) != 0)
                 & (index > start)
                 & (over | (threshold > lo));
             if matters {
+                let closes_content = (kind == Kind::EdgeEnd) & ((flags & FLAG_HAS_OPENED) == 0);
+                let breaks_at_prev = ((flags & FLAG_PREV_BREAK) != 0) & !closes_content;
                 let previous = if closes_content {
                     content_break
                 } else {
