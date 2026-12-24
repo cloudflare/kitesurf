@@ -328,12 +328,6 @@ impl ForeignScope {
         )
     }
 
-    /// Whether a start tag with this scope needs an SVG (rather than MathML) parent.
-    #[inline]
-    fn svg_parent(self) -> bool {
-        self.is_svg_content()
-    }
-
     #[inline]
     fn tag_name(self) -> &'static [u8] {
         match self {
@@ -389,6 +383,38 @@ impl ForeignTagName {
             Self::Inline { bytes, len } => &bytes[..*len as usize],
             Self::Heap(bytes) => bytes,
         }
+    }
+}
+
+/// Per-name counts of anonymous foreign elements in the current integration segment. There are
+/// normally few distinct names, so a flat list beats a map.
+#[derive(Default)]
+struct OtherCounts(Vec<(ForeignTagName, u32)>);
+
+impl OtherCounts {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn increment(&mut self, name: &ForeignTagName) {
+        if let Some((_, count)) = self.0.iter_mut().find(|(key, _)| key == name) {
+            *count += 1;
+        } else {
+            self.0.push((name.clone(), 1));
+        }
+    }
+
+    fn decrement(&mut self, name: &ForeignTagName) {
+        if let Some(index) = self.0.iter().position(|(key, _)| key == name) {
+            self.0[index].1 -= 1;
+            if self.0[index].1 == 0 {
+                self.0.remove(index);
+            }
+        }
+    }
+
+    fn contains(&self, name: &ForeignTagName) -> bool {
+        self.0.iter().any(|(key, count)| key == name && *count > 0)
     }
 }
 
@@ -453,8 +479,8 @@ struct ScanState {
     segment_counts: [u32; FOREIGN_SCOPE_COUNT],
     saved_segment_counts: Vec<[u32; FOREIGN_SCOPE_COUNT]>,
     /// Per-name counts for anonymous foreign elements in the same trailing segment.
-    other_counts: std::collections::HashMap<ForeignTagName, u32>,
-    saved_other_counts: Vec<std::collections::HashMap<ForeignTagName, u32>>,
+    other_counts: OtherCounts,
+    saved_other_counts: Vec<OtherCounts>,
     in_html_title: bool,
     script_counter: usize,
     is_xhtml: bool,
@@ -609,7 +635,7 @@ impl ScanState {
                 .push(std::mem::take(&mut self.other_counts));
         }
         if let Some(name) = &other_name {
-            *self.other_counts.entry(name.clone()).or_insert(0) += 1;
+            self.other_counts.increment(name);
         } else {
             self.segment_counts[scope as usize] += 1;
         }
@@ -634,16 +660,7 @@ impl ScanState {
             .as_ref()
             .is_none_or(|html_open| html_open.is_empty()));
         if let Some(name) = &frame.other_name {
-            let remove = match self.other_counts.get_mut(name) {
-                Some(count) => {
-                    *count -= 1;
-                    *count == 0
-                }
-                None => false,
-            };
-            if remove {
-                self.other_counts.remove(name);
-            }
+            self.other_counts.decrement(name);
         } else {
             self.segment_counts[frame.scope as usize] -= 1;
         }
@@ -701,7 +718,7 @@ impl ScanState {
             return false;
         }
         let key = ForeignTagName::new(name);
-        self.other_counts.get(&key).is_some_and(|&count| count > 0)
+        self.other_counts.contains(&key)
     }
 
     fn close_foreign_tag(&mut self, name: &[u8]) {
@@ -765,7 +782,11 @@ impl ScanState {
                 scope,
                 ForeignScope::MathMglyph | ForeignScope::MathMalignmark
             );
-            let parent_ok = if scope.svg_parent() { in_svg } else { in_math };
+            let parent_ok = if scope.is_svg_content() {
+                in_svg
+            } else {
+                in_math
+            };
             if nests && parent_ok && !tag.self_closing {
                 self.push_foreign_scope(scope);
             }

@@ -108,6 +108,15 @@ pub(crate) struct ResourceStore {
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 
+fn mark_broken(keys: &mut std::collections::HashSet<u64>, key: u64) -> (bool, bool) {
+    let mut changed = keys.len() >= MAX_BROKEN_RESOURCE_KEYS;
+    if changed {
+        keys.clear();
+    }
+    let newly = keys.insert(key);
+    (newly, changed || newly)
+}
+
 impl ResourceStore {
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     fn insert_asset_font(&mut self, path: &str, blob: Blob<u8>) {
@@ -197,15 +206,7 @@ impl ResourceStore {
     }
 
     fn mark_broken_image(&mut self, key: u64) -> bool {
-        let mut changed = false;
-        if self.broken_images.len() >= MAX_BROKEN_RESOURCE_KEYS {
-            self.broken_images.clear();
-            changed = true;
-        }
-        let newly = self.broken_images.insert(key);
-        if newly {
-            changed = true;
-        }
+        let (newly, changed) = mark_broken(&mut self.broken_images, key);
         if changed {
             self.bump_generation();
         }
@@ -213,15 +214,7 @@ impl ResourceStore {
     }
 
     fn mark_broken_font(&mut self, key: u64) -> bool {
-        let mut changed = false;
-        if self.broken_fonts.len() >= MAX_BROKEN_RESOURCE_KEYS {
-            self.broken_fonts.clear();
-            changed = true;
-        }
-        let newly = self.broken_fonts.insert(key);
-        if newly {
-            changed = true;
-        }
+        let (newly, changed) = mark_broken(&mut self.broken_fonts, key);
         if changed {
             self.bump_generation();
         }
@@ -1222,7 +1215,6 @@ fn scan_layer_composition(
     scan
 }
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn bez_path(els: &[DecodedPathEl]) -> BezPath {
     let mut p = BezPath::with_capacity(els.len());
@@ -2853,21 +2845,13 @@ impl RetainedFrame {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-#[inline]
-fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
-    same_bytes(left, right)
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn changed_rows(old: &[u8], new: &[u8], w: u32) -> (u32, u32) {
     let stride = w as usize * 4;
     let rows = || old.chunks_exact(stride).zip(new.chunks_exact(stride));
-    let Some(top) = rows().position(|(a, b)| !same_rgba_row(a, b)) else {
+    let Some(top) = rows().position(|(a, b)| !same_bytes(a, b)) else {
         return (0, 0);
     };
-    let bottom = rows()
-        .rposition(|(a, b)| !same_rgba_row(a, b))
-        .unwrap_or(top);
+    let bottom = rows().rposition(|(a, b)| !same_bytes(a, b)).unwrap_or(top);
     (top as u32, bottom as u32 + 1)
 }
 
@@ -3368,6 +3352,28 @@ impl SceneRasterizer {
         )
     }
 
+    fn record_result<T>(
+        &self,
+        result: Result<Result<T, String>, Box<dyn std::any::Any + Send>>,
+        panic_label: &str,
+    ) -> Option<T> {
+        match result {
+            Ok(Ok(value)) => {
+                self.last_error.borrow_mut().clear();
+                Some(value)
+            }
+            Ok(Err(e)) => {
+                *self.last_error.borrow_mut() = e;
+                None
+            }
+            Err(_) => {
+                *self.last_error.borrow_mut() = format!("{panic_label} panicked");
+                *self.renderer.borrow_mut() = None;
+                None
+            }
+        }
+    }
+
     fn rasterize_inner(
         &self,
         scene: &[u8],
@@ -3475,21 +3481,7 @@ impl SceneRasterizer {
                 }
             }
         }));
-        match result {
-            Ok(Ok(bytes)) => {
-                self.last_error.borrow_mut().clear();
-                bytes
-            }
-            Ok(Err(e)) => {
-                *self.last_error.borrow_mut() = e;
-                Vec::new()
-            }
-            Err(_) => {
-                *self.last_error.borrow_mut() = "rasterize panicked".to_string();
-                *self.renderer.borrow_mut() = None;
-                Vec::new()
-            }
-        }
+        self.record_result(result, "rasterize").unwrap_or_default()
     }
 
     /// Composite a damage-rect scene at viewport-space `(dst_x, dst_y)` and encode the full frame.
@@ -3582,21 +3574,7 @@ impl SceneRasterizer {
                 frame.key.clear();
             }
         }
-        match result {
-            Ok(Ok(value)) => {
-                self.last_error.borrow_mut().clear();
-                Some(value)
-            }
-            Ok(Err(e)) => {
-                *self.last_error.borrow_mut() = e;
-                None
-            }
-            Err(_) => {
-                *self.last_error.borrow_mut() = format!("{what} panicked");
-                *self.renderer.borrow_mut() = None;
-                None
-            }
-        }
+        self.record_result(result, what)
     }
 
     fn blit_patch(
@@ -3751,20 +3729,14 @@ impl SceneRasterizer {
             replay_pdf_page(&mut document, &store, scene, options)
         }));
         drop(store);
-        match result {
-            Ok(Ok(())) => {
+        let result = result.map(|inner| inner.map(|()| document));
+        match self.record_result(result, "appendPdfPage") {
+            Some(document) => {
                 pdf.document = Some(document);
                 pdf.pages += 1;
-                self.last_error.borrow_mut().clear();
                 true
             }
-            failure => {
-                *self.last_error.borrow_mut() = match failure {
-                    Ok(Err(error)) => error,
-                    _ => "appendPdfPage panicked".to_string(),
-                };
-                false
-            }
+            None => false,
         }
     }
 
@@ -3775,20 +3747,12 @@ impl SceneRasterizer {
             *self.last_error.borrow_mut() = "empty or closed PDF session".to_string();
             return Vec::new();
         };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| document.finish())) {
-            Ok(Ok(bytes)) => {
-                self.last_error.borrow_mut().clear();
-                bytes
-            }
-            Ok(Err(error)) => {
-                *self.last_error.borrow_mut() = format!("krilla finish: {:?}", error);
-                Vec::new()
-            }
-            Err(_) => {
-                *self.last_error.borrow_mut() = "finishPdf panicked".to_string();
-                Vec::new()
-            }
-        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            document
+                .finish()
+                .map_err(|error| format!("krilla finish: {:?}", error))
+        }));
+        self.record_result(result, "finishPdf").unwrap_or_default()
     }
 
     /// Replay a `recordPdfScenes` envelope into a Krilla document, one scene per page.
@@ -3828,20 +3792,7 @@ impl SceneRasterizer {
                 },
             )
         }));
-        match result {
-            Ok(Ok(bytes)) => {
-                self.last_error.borrow_mut().clear();
-                bytes
-            }
-            Ok(Err(e)) => {
-                *self.last_error.borrow_mut() = e;
-                Vec::new()
-            }
-            Err(_) => {
-                *self.last_error.borrow_mut() = "renderPdf panicked".to_string();
-                Vec::new()
-            }
-        }
+        self.record_result(result, "renderPdf").unwrap_or_default()
     }
 
     /// Diagnostics for the last rasterize call: JSON with the

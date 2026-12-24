@@ -617,6 +617,11 @@ impl AxNode {
             Self::InputLabel(_) => format!("input-label-{external}"),
         }
     }
+
+    fn key(self) -> u64 {
+        let tag = u64::from(matches!(self, Self::InputLabel(_)));
+        (u64::from(self.owner().raw()) << 1) | tag
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -675,6 +680,16 @@ fn tag(doc: &Document, id: NodeId) -> String {
         Some(NodeKind::ProcessingInstruction) => "#processing-instruction".into(),
         None => String::new(),
     }
+}
+
+/// Whether id is an element whose lowercase tag name is wanted.
+fn tag_is(doc: &Document, id: NodeId, wanted: &str) -> bool {
+    let Some(element) = doc.element(id) else {
+        return false;
+    };
+    let name = &*element.local_name;
+    name.is_ascii() && name.eq_ignore_ascii_case(wanted)
+        || !name.is_ascii() && name.to_lowercase() == wanted
 }
 
 fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
@@ -775,16 +790,15 @@ impl AxIndex {
 
     /// Collects the ids, label targets and document base URL the name computation needs.
     fn record(&mut self, doc: &Document, id: NodeId, saw_base: &mut bool) {
-        let name = tag(doc, id);
         if let Some(id_attr) = attr(doc, id, "id").filter(|value| !value.is_empty()) {
             self.id_to_node.insert(id_attr.into(), id);
         }
-        if name == "label" {
+        if tag_is(doc, id, "label") {
             if let Some(for_id) = attr(doc, id, "for").filter(|value| !value.is_empty()) {
                 self.label_for.entry(for_id.into()).or_insert(id);
             }
         }
-        if name == "base" && !*saw_base {
+        if tag_is(doc, id, "base") && !*saw_base {
             let Some(href) = attr(doc, id, "href").filter(|value| !value.is_empty()) else {
                 return;
             };
@@ -949,10 +963,10 @@ impl<'a> Context<'a> {
 
     fn in_select(&self, id: NodeId) -> bool {
         let mut parent = self.parent(id);
-        if parent.is_some_and(|id| tag(self.doc, id) == "optgroup") {
+        if parent.is_some_and(|id| tag_is(self.doc, id, "optgroup")) {
             parent = parent.and_then(|id| self.parent(id));
         }
-        parent.is_some_and(|id| tag(self.doc, id) == "select")
+        parent.is_some_and(|id| tag_is(self.doc, id, "select"))
     }
 }
 
@@ -1891,7 +1905,7 @@ impl Context<'_> {
             if links.kind == NodeKind::ShadowRoot {
                 break;
             }
-            if tag(self.doc, id) == "label" {
+            if tag_is(self.doc, id, "label") {
                 return self.text_from_subtree(id, Some(node_id));
             }
             parent = self.parent(id);
@@ -2003,7 +2017,7 @@ impl Context<'_> {
             .doc
             .children(node)
             .into_iter()
-            .find(|&child| tag(self.doc, child) == child_name)?;
+            .find(|&child| tag_is(self.doc, child, child_name))?;
         Some(self.text_from_subtree(child, None))
     }
 
@@ -2082,15 +2096,15 @@ impl Context<'_> {
     fn select_options(&self, select: NodeId) -> Vec<NodeId> {
         let mut options = Vec::new();
         for child in self.doc.children(select) {
-            match tag(self.doc, child).as_str() {
-                "option" => options.push(child),
-                "optgroup" => options.extend(
+            if tag_is(self.doc, child, "option") {
+                options.push(child);
+            } else if tag_is(self.doc, child, "optgroup") {
+                options.extend(
                     self.doc
                         .children(child)
                         .into_iter()
-                        .filter(|&node| tag(self.doc, node) == "option"),
-                ),
-                _ => {}
+                        .filter(|&node| tag_is(self.doc, node, "option")),
+                );
             }
         }
         options
@@ -2130,18 +2144,16 @@ impl Context<'_> {
             if attr(self.doc, child, "disabled").is_some() {
                 continue;
             }
-            match tag(self.doc, child).as_str() {
-                "option" => return Some(child),
-                "optgroup" => {
-                    let option = self.doc.children(child).into_iter().find(|&node| {
-                        tag(self.doc, node) == "option"
-                            && attr(self.doc, node, "disabled").is_none()
-                    });
-                    if option.is_some() {
-                        return option;
-                    }
+            if tag_is(self.doc, child, "option") {
+                return Some(child);
+            }
+            if tag_is(self.doc, child, "optgroup") {
+                let option = self.doc.children(child).into_iter().find(|&node| {
+                    tag_is(self.doc, node, "option") && attr(self.doc, node, "disabled").is_none()
+                });
+                if option.is_some() {
+                    return option;
                 }
-                _ => {}
             }
         }
         None
@@ -2435,7 +2447,7 @@ impl Context<'_> {
     fn option_focusable(&self, node: NodeId) -> bool {
         let parent = self.parent(node);
         let group_disabled = parent.is_some_and(|group| {
-            tag(self.doc, group) == "optgroup" && attr(self.doc, group, "disabled").is_some()
+            tag_is(self.doc, group, "optgroup") && attr(self.doc, group, "disabled").is_some()
         });
         if group_disabled || attr(self.doc, node, "disabled").is_some() {
             return false;
@@ -2574,13 +2586,13 @@ impl<'a> Context<'a> {
         let Some(parent) = self.parent(node) else {
             return false;
         };
-        if tag(self.doc, parent) != "fieldset" || attr(self.doc, parent, "disabled").is_none() {
+        if !tag_is(self.doc, parent, "fieldset") || attr(self.doc, parent, "disabled").is_none() {
             return false;
         }
         self.doc
             .children(parent)
             .into_iter()
-            .find(|&child| tag(self.doc, child) == "legend")
+            .find(|&child| tag_is(self.doc, child, "legend"))
             .is_some_and(|first| first == node)
     }
 
@@ -2639,13 +2651,13 @@ impl<'a> Context<'a> {
         out.push_str("{\"nodeId\":");
         write_string(out, &self.root_ax_id());
         out.push_str(",\"ignored\":false,\"role\":{\"type\":\"internalRole\",\"value\":\"RootWebArea\"},\"chromeRole\":{\"type\":\"internalRole\",\"value\":");
-        out.push_str(&ROOT_WEB_AREA_ROLE_ID.to_string());
+        write_number(out, f64::from(ROOT_WEB_AREA_ROLE_ID));
         out.push_str("},\"name\":");
         write_value(out, &string_value("computedString", &self.req.title));
         out.push_str(",\"value\":");
         write_value(out, &string_value("string", &self.req.url));
         out.push_str(",\"backendDOMNodeId\":");
-        out.push_str(&self.id(self.doc.root()).to_string());
+        write_number(out, f64::from(self.id(self.doc.root())));
         out.push_str(",\"frameId\":");
         write_string(out, &self.req.frame_id);
         out.push_str(",\"childIds\":[");
@@ -2938,11 +2950,11 @@ impl<'a> Context<'a> {
         let Some(path) = frames else {
             return;
         };
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<u64> = HashSet::new();
         if let Some(frame) = path.last().copied() {
             let mut stack = vec![frame];
             while let Some(frame) = stack.pop() {
-                if !seen.insert(frame.node) {
+                if !seen.insert(frame.node.key()) {
                     continue;
                 }
                 self.emit_frame(out, first, frame);
@@ -2951,7 +2963,7 @@ impl<'a> Context<'a> {
         }
         if self.req.fetch_relatives {
             for frame in path.iter().rev().skip(1) {
-                if seen.insert(frame.node) {
+                if seen.insert(frame.node.key()) {
                     self.emit_frame(out, first, *frame);
                 }
             }
@@ -3017,7 +3029,7 @@ impl<'a> Context<'a> {
         });
         if let Some(id) = backend_id {
             out.push_str(",\"backendDOMNodeId\":");
-            out.push_str(&id.to_string());
+            write_number(out, f64::from(id));
         }
         out.push_str(",\"frameId\":");
         write_string(out, &self.req.frame_id);

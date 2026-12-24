@@ -246,7 +246,7 @@ pub(crate) fn node_y_ranges(doc: &WaveDoc) -> Vec<(NodeId, f32, f32)> {
     doc.layout.view().node_y_ranges()
 }
 
-fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+pub(crate) fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
     PhysicalRect {
         x,
         y,

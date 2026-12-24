@@ -18,6 +18,7 @@ use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::view::{Hit, Piece, Rounded};
 
+use crate::layout::geometry::physical_rect;
 use crate::layout::scroll::{flat_tree_parent, is_display_contents, page_scroll, root_element};
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, LayoutMode};
@@ -317,15 +318,6 @@ fn node_border_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
         return (0.0, 0.0);
     };
     (rect.width, rect.height)
-}
-
-fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
-    PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    }
 }
 
 fn point_in_physical_rect(point: Point, rect: PhysicalRect) -> bool {

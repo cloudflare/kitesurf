@@ -407,8 +407,11 @@ pub(crate) fn collect_animation_events(
     }
 
     *prev = next;
-    stable_by(&mut ordered, &mut |a: &(EventOrder, AnimationEvent), b: &(EventOrder, AnimationEvent)| a.0.cmp(&b.0));
-    out.extend(ordered.into_iter().map(|(_, event)| event));
+    let mut order: Vec<usize> = (0..ordered.len()).collect();
+    stable_by(&mut order, &mut |&a, &b| ordered[a].0.cmp(&ordered[b].0));
+    let mut events: Vec<Option<AnimationEvent>> =
+        ordered.into_iter().map(|(_, event)| Some(event)).collect();
+    out.extend(order.into_iter().filter_map(|index| events[index].take()));
 }
 
 fn emit_span(

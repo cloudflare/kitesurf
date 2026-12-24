@@ -666,7 +666,7 @@ impl BoxTree {
         self.content_images.insert(id, url);
     }
 
-    /// The image URL of the generated replaced box `id`, for paint.
+    /// The image URL of the generated replaced box id, for paint.
     pub fn content_image_url(&self, id: BoxId) -> Option<&str> {
         self.content_images.get(&id).map(String::as_str)
     }

@@ -1878,7 +1878,11 @@ impl CanvasRegistry {
                         })
                     })
                     .collect();
-                sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+                let mut order: Vec<usize> = (0..sorted.len()).collect();
+                stable_by(&mut order, &mut |&a, &b| {
+                    sorted[a].offset.total_cmp(&sorted[b].offset)
+                });
+                let sorted: Vec<ColorStop> = order.into_iter().map(|i| sorted[i]).collect();
                 let stops = ColorStops(sorted.into());
                 if stops.is_empty() {
                     return Some(StyleData::Solid(AlphaColor::new([0.0, 0.0, 0.0, 0.0])));
@@ -2598,8 +2602,11 @@ fn normalize_css_color_input(css: &str) -> Option<String> {
     if let Some(value) = system_color(&lower) {
         return Some(value.to_string());
     }
-    if lower.chars().all(|c| c.is_ascii_alphabetic()) && lower.ends_with("grey") {
-        return Some(format!("{}gray", &lower[..lower.len() - 4]));
+    if lower.ends_with("grey") && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let mut gray = lower;
+        gray.truncate(gray.len() - 4);
+        gray.push_str("gray");
+        return Some(gray);
     }
     let is_function = [
         "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(", "color(",
@@ -3339,45 +3346,49 @@ fn text_clusters(
         }
     }
     // Visual order makes the advance of one cluster the distance to the next
-    // pen position, which is where kerning shows up.
-    stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| {
-        a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal)
+    // pen position, which is where kerning shows up. Sort indices through the
+    // shared usize comparator so clusters stay in logical order.
+    let mut order: Vec<usize> = (0..clusters.len()).collect();
+    stable_by(&mut order, &mut |&a, &b| {
+        clusters[a]
+            .x
+            .partial_cmp(&clusters[b].x)
+            .unwrap_or(core::cmp::Ordering::Equal)
     });
-    for i in 0..clusters.len() {
-        let base_width = match clusters.get(i + 1) {
-            Some(next) => next.x - clusters[i].x,
+    for (position, &at) in order.iter().enumerate() {
+        let x = clusters[at].x;
+        let base_width = match order.get(position + 1) {
+            Some(&next) => clusters[next].x - x,
             // The last cluster reaches the layout's advance, which is the same
             // value `width` reports.
-            None => shaped.width - clusters[i].x,
+            None => shaped.width - x,
         };
         let chars = text
-            .get(clusters[i].start..clusters[i].end)
+            .get(clusters[at].start..clusters[at].end)
             .map_or(0, |s| s.chars().count());
         let separators = text
-            .get(clusters[i].start..clusters[i].end)
+            .get(clusters[at].start..clusters[at].end)
             .map_or(0, word_separator_count);
         let spacing = letter_spacing_px * chars as f32 + word_spacing_px * separators as f32;
-        clusters[i].width = base_width.max(0.0) + spacing;
-        clusters[i].spacing = spacing;
+        clusters[at].width = base_width.max(0.0) + spacing;
+        clusters[at].spacing = spacing;
     }
     // Letter spacing widens the run from its anchor: after every character in
     // LTR, and before every character in RTL, so accumulate in that direction.
-    let rtl = clusters.first().is_some_and(|cluster| cluster.rtl);
-    let step = if rtl { -1.0 } else { 1.0 };
+    let rtl = order.first().is_some_and(|&at| clusters[at].rtl);
     let mut spacing = 0.0;
-    for index in 0..clusters.len() {
-        let at = if rtl {
-            clusters.len() - 1 - index
-        } else {
-            index
-        };
-        clusters[at].x += step * spacing;
-        spacing += clusters[at].spacing;
+    if rtl {
+        for &at in order.iter().rev() {
+            clusters[at].x -= spacing;
+            spacing += clusters[at].spacing;
+        }
+    } else {
+        for &at in order.iter() {
+            clusters[at].x += spacing;
+            spacing += clusters[at].spacing;
+        }
     }
     // Callers and the JavaScript side index the text in logical order.
-    stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| {
-        a.start.cmp(&b.start)
-    });
     clusters
 }
 

@@ -4,8 +4,6 @@
 
 //! Web Animations timing and Stylo keyframe integration.
 
-use std::collections::BTreeMap;
-
 use cssparser::{Parser, SourceLocation};
 use servo_arc::Arc;
 use style::animation::{AnimationSetKey, ScriptAnimation};
@@ -303,10 +301,10 @@ struct Effect {
 }
 
 /// Every live `Animation` with a keyframe effect, by id. Ids are creation order, which is
-/// also script-animation composite order, so a BTreeMap keeps stylo's sets sorted.
+/// also script-animation composite order, so the list stays sorted by id.
 #[derive(Default)]
 pub(crate) struct Waapi {
-    effects: BTreeMap<u32, Effect>,
+    effects: Vec<(u32, Effect)>,
     detached: Vec<(u32, NodeId)>,
 }
 
@@ -315,6 +313,17 @@ fn set_key(node: NodeId) -> AnimationSetKey {
 }
 
 impl Waapi {
+    fn position(&self, id: u32) -> Result<usize, usize> {
+        self.effects
+            .binary_search_by_key(&id, |&(effect_id, _)| effect_id)
+    }
+
+    fn detach(&mut self, id: u32, effect: Effect) {
+        if let Some((node, _)) = effect.attached {
+            self.detached.push((id, node));
+        }
+    }
+
     pub(crate) fn set_effect(
         &mut self,
         doc: &Document,
@@ -327,42 +336,42 @@ impl Waapi {
             Some(_) => Some(parse_keyframes(doc, keyframes_json)?),
             None => None,
         };
-        let playback = self
-            .effects
-            .get(&id)
-            .map(|e| e.playback)
-            .unwrap_or_default();
-        if let Some(old) = self.effects.remove(&id) {
-            if let Some((node, _)) = old.attached {
-                self.detached.push((id, node));
-            }
+        let position = self.position(id);
+        let playback = match position {
+            Ok(index) => self.effects[index].1.playback,
+            Err(_) => Playback::default(),
+        };
+        if let Ok(index) = position {
+            let (_, old) = self.effects.remove(index);
+            self.detach(id, old);
         }
+        let at = position.unwrap_or_else(|index| index);
         self.effects.insert(
-            id,
-            Effect {
-                target,
-                keyframes,
-                timing,
-                playback,
-                attached: None,
-            },
+            at,
+            (
+                id,
+                Effect {
+                    target,
+                    keyframes,
+                    timing,
+                    playback,
+                    attached: None,
+                },
+            ),
         );
         Ok(())
     }
 
     pub(crate) fn set_playback(&mut self, id: u32, playback: Playback) {
-        if let Some(effect) = self.effects.get_mut(&id) {
-            effect.playback = playback;
+        if let Ok(index) = self.position(id) {
+            self.effects[index].1.playback = playback;
         }
     }
 
     pub(crate) fn remove(&mut self, id: u32) {
-        if let Some(Effect {
-            attached: Some((node, _)),
-            ..
-        }) = self.effects.remove(&id)
-        {
-            self.detached.push((id, node));
+        if let Ok(index) = self.position(id) {
+            let (_, old) = self.effects.remove(index);
+            self.detach(id, old);
         }
     }
 
@@ -384,7 +393,8 @@ impl Waapi {
                     restyle.push(node);
                 }
             }
-            for (&id, effect) in self.effects.iter_mut() {
+            for (id, effect) in self.effects.iter_mut() {
+                let id = *id;
                 let (Some(target), Some(keyframes)) = (effect.target, effect.keyframes.clone())
                 else {
                     continue;

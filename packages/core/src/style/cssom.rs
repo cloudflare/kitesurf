@@ -338,9 +338,7 @@ fn parse_typed_style_value(
     let property = PropertyId::parse_enabled_for_all_content(property)
         .map_err(|_| "unknown CSS property".to_string())?;
     let property_name = property.to_css_string();
-    let url_data = url::Url::parse("about:kitesurf-inline-style")
-        .map(UrlExtraData::from)
-        .map_err(|_| "could not create CSS parser URL".to_string())?;
+    let url_data = about_url_data("about:kitesurf-inline-style")?;
     let block = parse_style_attribute(
         &format!("{}: {}", property_name, css_text),
         &url_data,
@@ -371,9 +369,7 @@ fn parse_typed_style_value(
 }
 
 fn parse_typed_numeric_value(css_text: &str) -> Result<TypedStyleValueDto, String> {
-    let url_data = url::Url::parse("about:kitesurf-typed-numeric")
-        .map(UrlExtraData::from)
-        .map_err(|_| "could not create CSS parser URL".to_string())?;
+    let url_data = about_url_data("about:kitesurf-typed-numeric")?;
     let context = ParserContext::new(
         Origin::Author,
         &url_data,
@@ -436,8 +432,8 @@ struct CounterStyleRuleDto {
     descriptors: Vec<CounterStyleDescriptorDto>,
 }
 
-fn counter_style_url_data() -> Result<UrlExtraData, String> {
-    url::Url::parse("about:kitesurf-counter-style")
+fn about_url_data(name: &str) -> Result<UrlExtraData, String> {
+    url::Url::parse(name)
         .map(UrlExtraData::from)
         .map_err(|_| "could not create CSS parser URL".to_string())
 }
@@ -478,7 +474,7 @@ fn parse_counter_style<T>(
 }
 
 /// The rule, if it defines a counter style. One without symbols, for example, does not, and then
-/// only `parse_counter_style_parts` can read it.
+/// only parse_counter_style_parts can read it.
 fn parse_counter_style_rule(
     css: &str,
     context: &ParserContext,
@@ -502,7 +498,7 @@ fn parse_counter_style_parts(
             descriptors: &mut descriptors,
         };
         // As in every declaration block, a descriptor that does not parse only drops itself. The
-        // others are what `cssText` shows.
+        // others are what cssText shows.
         RuleBodyParser::new(input, &mut parser).for_each(drop);
         Ok((name, descriptors))
     })
@@ -605,7 +601,7 @@ impl CounterStyleRuleDto {
 }
 
 fn counter_style_rule(css: &str, field: &str, value: &str) -> Result<CounterStyleRuleDto, String> {
-    let url_data = counter_style_url_data()?;
+    let url_data = about_url_data("about:kitesurf-counter-style")?;
     let context = counter_style_context(&url_data);
     if field.is_empty() {
         let (name, descriptors) = parse_counter_style_parts(css, &context)?;
@@ -622,19 +618,40 @@ pub fn ks_counter_style_rule(css: &str, field: &str, value: &str) -> Result<JsVa
     serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
 }
 
+const MAX_STYLESHEET_SAMPLES: usize = 4;
+
+fn url_parse_error(error: url::ParseError) -> String {
+    format!(
+        "{{\"ok\":false,\"error\":\"url parse: {}\"}}",
+        error.to_string().replace('"', "'")
+    )
+}
+
+fn json_string_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn collect_samples(block: &PropertyDeclarationBlock, out: &mut Vec<String>) {
+    for decl in block.declarations().iter() {
+        if out.len() >= MAX_STYLESHEET_SAMPLES {
+            break;
+        }
+        let mut value = String::new();
+        let _ = decl.to_css(&mut value);
+        out.push(format!("{}:{}", decl.id().name(), value));
+    }
+}
+
 #[wasm_bindgen]
 pub fn ks_parse_stylesheet(css: &str) -> String {
-    const MAX_STYLESHEET_SAMPLES: usize = 4;
-
     let _ks_span = tracing::info_span!("wasm.parse_stylesheet", css_bytes = css.len()).entered();
     let url_data = match url::Url::parse("about:kitesurf-stylesheet") {
         Ok(u) => UrlExtraData::from(u),
-        Err(e) => {
-            return format!(
-                "{{\"ok\":false,\"error\":\"url parse: {}\"}}",
-                e.to_string().replace('"', "'")
-            );
-        }
+        Err(e) => return url_parse_error(e),
     };
 
     let lock = SharedRwLock::new();
@@ -670,43 +687,21 @@ pub fn ks_parse_stylesheet(css: &str) -> String {
                 let style_rule = style_rule.read_with(&guard);
                 let block = style_rule.block.read_with(&guard);
                 declaration_count += block.declarations().len();
-                for decl in block.declarations().iter() {
-                    if samples.len() >= MAX_STYLESHEET_SAMPLES {
-                        break;
-                    }
-                    let mut value = String::new();
-                    let _ = decl.to_css(&mut value);
-                    samples.push(format!("{}:{}", decl.id().name(), value));
-                }
+                collect_samples(&block, &mut samples);
             }
-            // Report parsed `@page` declarations to verify the Stylo 0.22 parser patch.
+            // Report parsed @page declarations to verify the Stylo 0.22 parser patch.
             CssRule::Page(page_rule) => {
                 page_rule_count += 1;
                 let page_rule = page_rule.read_with(&guard);
                 let block = page_rule.block.read_with(&guard);
-                for decl in block.declarations().iter() {
-                    if page_samples.len() >= MAX_STYLESHEET_SAMPLES {
-                        break;
-                    }
-                    let mut value = String::new();
-                    let _ = decl.to_css(&mut value);
-                    page_samples.push(format!("{}:{}", decl.id().name(), value));
-                }
+                collect_samples(&block, &mut page_samples);
             }
             _ => {}
         }
     }
 
-    let samples_json = samples
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let page_samples_json = page_samples
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect::<Vec<_>>()
-        .join(",");
+    let samples_json = json_string_list(&samples);
+    let page_samples_json = json_string_list(&page_samples);
 
     format!(
         "{{\"ok\":true,\"rules\":{},\"style_rules\":{},\"page_rules\":{},\"declarations\":{},\"samples\":[{}],\"page_samples\":[{}]}}",
@@ -729,12 +724,7 @@ pub fn ks_ua_stylesheet() -> String {
 pub fn ks_validate_selector(selector: &str) -> String {
     let url_data = match url::Url::parse("about:kitesurf-selector") {
         Ok(u) => UrlExtraData::from(u),
-        Err(e) => {
-            return format!(
-                "{{\"ok\":false,\"error\":\"url parse: {}\"}}",
-                e.to_string().replace('"', "'")
-            );
-        }
+        Err(e) => return url_parse_error(e),
     };
 
     match style::selector_parser::SelectorParser::parse_author_origin_no_namespace(

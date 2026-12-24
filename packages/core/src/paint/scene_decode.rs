@@ -1035,23 +1035,14 @@ fn read_layer_filter(
                 std_deviation: cur.read_f32()?,
                 edge_mode: cur.read_u8()?,
             },
-            FILTER_COLOR_MATRIX => {
-                let mut matrix = [0.0f32; 20];
-                for v in &mut matrix {
-                    *v = cur.read_f32()?;
-                }
-                DecodedFilterEffect::ColorMatrix { matrix }
-            }
+            FILTER_COLOR_MATRIX => DecodedFilterEffect::ColorMatrix {
+                matrix: cur.read_f32s::<20>()?,
+            },
             FILTER_DROP_SHADOW => DecodedFilterEffect::DropShadow {
                 dx: cur.read_f32()?,
                 dy: cur.read_f32()?,
                 std_deviation: cur.read_f32()?,
-                rgba: [
-                    cur.read_f32()?,
-                    cur.read_f32()?,
-                    cur.read_f32()?,
-                    cur.read_f32()?,
-                ],
+                rgba: cur.read_f32s::<4>()?,
                 edge_mode: cur.read_u8()?,
             },
             _ => {
@@ -1203,10 +1194,8 @@ fn decode_op_stream(
                 let dash_offset = cur.read_f32()?;
                 let dash_len = cur.read_u8()? as usize;
                 dash_scratch.clear();
-                dash_scratch.reserve(dash_len);
-                for _ in 0..dash_len {
-                    dash_scratch.push(cur.read_f32()?);
-                }
+                let raw = cur.take(dash_len.saturating_mul(4))?;
+                dash_scratch.extend(raw.chunks_exact(4).map(f32_le));
                 let t = cur.read_transform()?;
                 let bt = cur.read_brush_transform()?;
                 let paint = cur.read_paint()?;
@@ -1235,14 +1224,8 @@ fn decode_op_stream(
             }
             TAG_BOX_SHADOW => {
                 let t = cur.read_transform()?;
-                let mut rect = [0.0; 4];
-                for v in &mut rect {
-                    *v = cur.read_f32()?;
-                }
-                let mut radii = [0.0; 8];
-                for v in &mut radii {
-                    *v = cur.read_f32()?;
-                }
+                let rect = cur.read_f32s::<4>()?;
+                let radii = cur.read_f32s::<8>()?;
                 let offset = (cur.read_f32()?, cur.read_f32()?);
                 let spread = cur.read_f32()?;
                 let std_dev = cur.read_f32()?;
@@ -1331,14 +1314,12 @@ fn decode_op_stream(
                 let text_start = cur.pos;
                 cur.pos += text_len;
                 let kern_count = cur.read_u16()? as usize;
-                cur.need(kern_count.saturating_mul(3))?;
+                let raw = cur.take(kern_count.saturating_mul(3))?;
                 kern_scratch.clear();
-                kern_scratch.reserve(kern_count);
-                for _ in 0..kern_count {
-                    let idx = cur.read_u16()?;
-                    let dx = cur.read_u8()? as i8;
-                    kern_scratch.push((idx, dx));
-                }
+                kern_scratch.extend(
+                    raw.chunks_exact(3)
+                        .map(|s| (u16::from_le_bytes([s[0], s[1]]), s[2] as i8)),
+                );
                 let flags = cur.read_u8()?;
                 visitor.on_text_run(
                     font_id,
@@ -1378,16 +1359,22 @@ fn read_glyphs(
     glyphs: &mut Vec<(u32, f32, f32)>,
 ) -> Result<(), DecodeError> {
     let n = cur.read_u32()? as usize;
-    cur.need(n.saturating_mul(if compact { 6 } else { 12 }))?;
+    let elem_bytes = if compact { 6 } else { 12 };
+    let raw = cur.take(n.saturating_mul(elem_bytes))?;
     glyphs.clear();
     glyphs.reserve(n);
-    for _ in 0..n {
-        let (id, x, y) = if compact {
-            (cur.read_u16()? as u32, cur.read_f32()?, shared_y)
-        } else {
-            (cur.read_u32()?, cur.read_f32()?, cur.read_f32()?)
-        };
-        glyphs.push((id, x, y));
+    if compact {
+        for s in raw.chunks_exact(6) {
+            glyphs.push((
+                u16::from_le_bytes([s[0], s[1]]) as u32,
+                f32_le(&s[2..6]),
+                shared_y,
+            ));
+        }
+    } else {
+        for s in raw.chunks_exact(12) {
+            glyphs.push((u32_le(&s[0..4]), f32_le(&s[4..8]), f32_le(&s[8..12])));
+        }
     }
     Ok(())
 }
@@ -1406,11 +1393,10 @@ fn read_glyph_run_header(
 
 fn read_coords(cur: &mut Cursor<'_>, coords: &mut Vec<i16>) -> Result<(), DecodeError> {
     let coord_len = cur.read_u16()? as usize;
+    let raw = cur.take(coord_len.saturating_mul(2))?;
     coords.clear();
     coords.reserve(coord_len);
-    for _ in 0..coord_len {
-        coords.push(cur.read_i16()?);
-    }
+    coords.extend(raw.chunks_exact(2).map(i16_le));
     Ok(())
 }
 
@@ -2088,9 +2074,12 @@ fn f32_le(bytes: &[u8]) -> f32 {
     f32::from_le_bytes(bytes.first_chunk::<4>().copied().unwrap_or_default())
 }
 #[inline(always)]
+fn i16_le(bytes: &[u8]) -> i16 {
+    i16::from_le_bytes(bytes.first_chunk::<2>().copied().unwrap_or_default())
+}
+#[inline(always)]
 fn q3_le(bytes: &[u8]) -> f32 {
-    i16::from_le_bytes(bytes.first_chunk::<2>().copied().unwrap_or_default()) as f32
-        * Q3_PIXELS_PER_UNIT
+    i16_le(bytes) as f32 * Q3_PIXELS_PER_UNIT
 }
 #[inline(always)]
 pub(crate) fn u32_le(bytes: &[u8]) -> u32 {
