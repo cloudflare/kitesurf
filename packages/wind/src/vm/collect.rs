@@ -40,7 +40,7 @@ impl Vm {
     fn look_at_heap(&mut self, host: &mut dyn HostHooks<Vm>) {
         self.heap.strings.call_limit = MAX_CALL_DEPTH;
         self.heap.ensure_arena_room();
-        if self.heap.live_bytes() >= self.heap.gc_threshold() {
+        if self.heap.gc_due() {
             self.collect_due(host);
         }
     }

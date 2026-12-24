@@ -75,7 +75,7 @@ impl Vm {
             return;
         }
         let live = self.heap.live_bytes();
-        let owned = live.saturating_sub(self.heap.external.bytes());
+        let owned = live.saturating_sub(self.heap.unmarked_bytes());
         let compile = source_bytes.saturating_mul(COMPILE_PRESSURE_FACTOR);
         if source_bytes >= MIN_PRE_COMPILE_FULL_BYTES
             && self.chunks.page_bytes() >= MIN_PRE_COMPILE_FULL_BYTES
@@ -86,7 +86,7 @@ impl Vm {
             self.heap.note_pre_compile_collection(live);
             return;
         }
-        if live >= self.heap.gc_threshold() {
+        if live >= self.heap.effective_gc_threshold(live) {
             self.collect_due(host);
         }
     }

@@ -453,7 +453,10 @@ impl Heap {
     /// Falls back to `gc_threshold` before the first full collection sets `pace.full_at`.
     #[inline(always)]
     pub(crate) fn full_gc_threshold(&self) -> usize {
-        self.pace.full_at().max(self.gc_threshold)
+        self.pace
+            .full_at()
+            .saturating_add(self.buffer_bytes())
+            .max(self.gc_threshold)
     }
 
     /// Returns whether pre-compile full collections are not backed off at `owned` bytes.
@@ -468,10 +471,29 @@ impl Heap {
     pub(crate) fn note_pre_compile_collection(&mut self, before: usize) {
         let after = self.live_bytes();
         if before.saturating_sub(after).saturating_mul(8) < before {
-            self.pace.back_off_compile(self.external.bytes());
+            self.pace
+                .back_off_compile(self.unmarked_bytes().saturating_sub(self.buffer_bytes()));
         } else {
             self.pace.clear_compile_backoff();
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn effective_gc_threshold(&self, live: usize) -> usize {
+        let buffers = self.buffer_bytes();
+        let buf_room = self.pace.buffer_at().saturating_sub(buffers);
+        if self.pace.full_at() == 0 {
+            return self.gc_threshold.min(live.saturating_add(buf_room));
+        }
+        let non_buffer = live.saturating_sub(buffers);
+        let obj_room = self.pace.non_buffer_next_at().saturating_sub(non_buffer);
+        live.saturating_add(obj_room.min(buf_room))
+    }
+
+    #[inline(always)]
+    pub(crate) fn gc_due(&self) -> bool {
+        let live = self.live_bytes();
+        live >= self.effective_gc_threshold(live)
     }
 
     /// Returns the number of objects that no collection has freed yet.
@@ -496,18 +518,30 @@ impl Heap {
         made > 0 && pace::is_worth_it(made.saturating_sub(kept), made)
     }
 
-    pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
+    pub(crate) fn finish_collection(
+        &mut self,
+        full: bool,
+        bytes_before: usize,
+        buffers_before: usize,
+        young_died: bool,
+    ) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
         let live = self.live_bytes();
         if full {
-            self.pace
-                .after_full(live, self.external.bytes(), young_died);
+            self.pace.after_full(
+                live,
+                self.unmarked_bytes(),
+                buffers_before,
+                self.buffer_bytes(),
+                young_died,
+            );
             if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
                 self.pace.clear_compile_backoff();
             }
         } else {
-            self.pace.after_young(bytes_before, live);
+            self.pace
+                .after_young(bytes_before, live, self.buffer_bytes());
         }
         self.gc_threshold = self.pace.next_at();
         self.expect_growth();

@@ -315,6 +315,7 @@ fn run<V>(
         check::every_write_was_noted(heap);
     }
     let bytes_before = heap.live_bytes();
+    let buffers_before = heap.buffer_bytes();
     let mut work = core::mem::take(&mut heap.roots.mark_work);
     work.clear();
     work.full = full;
@@ -337,7 +338,7 @@ fn run<V>(
     if full {
         heap.trim(kind == Kind::FullAndTrim);
     }
-    heap.finish_collection(full, bytes_before, young_died);
+    heap.finish_collection(full, bytes_before, buffers_before, young_died);
     stats
 }
 
