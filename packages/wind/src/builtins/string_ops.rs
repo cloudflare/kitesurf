@@ -50,22 +50,27 @@ pub(crate) const fn is_lead(unit: u16) -> bool {
 pub(crate) const fn is_trail(unit: u16) -> bool {
     unit & 0xFC00 == 0xDC00
 }
+#[inline]
 fn load_u64(chunk: &[u8]) -> u64 {
     let mut buf = [0u8; WORD_BYTES];
     buf.copy_from_slice(chunk);
     u64::from_le_bytes(buf)
 }
+#[inline]
 fn eq_mask(word: u64, byte: u8) -> u64 {
     let x = word ^ (u64::from(byte) * ONES);
     !((x & LOW_SEVEN).wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | x) & HIGH_BITS
 }
+#[inline]
 fn ge_mask(word: u64, byte: u8) -> u64 {
     (word | HIGH_BITS).wrapping_sub(u64::from(byte) * ONES) & HIGH_BITS
 }
+#[inline]
 fn case_mask(word: u64, to_upper: bool) -> u64 {
     let (low, high) = if to_upper { (b'a', b'z') } else { (b'A', b'Z') };
     ge_mask(word, low) & HIGH_BITS & !ge_mask(word, high.saturating_add(1))
 }
+#[inline]
 fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let mut offset = 0usize;
     for chunk in haystack.chunks_exact(WORD_BYTES) {
@@ -80,6 +85,7 @@ fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
         .position(|&b| b == needle)
         .map(|rel| offset + rel)
 }
+#[inline]
 fn rfind_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let mut end = haystack.len();
     while end >= WORD_BYTES {
@@ -92,18 +98,21 @@ fn rfind_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     }
     haystack[..end].iter().rposition(|&b| b == needle)
 }
+#[inline]
 pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     if haystack.len() < SIMD_THRESHOLD {
         return find_byte_swar(haystack, needle);
     }
     memchr::memchr(needle, haystack)
 }
+#[inline]
 pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     if haystack.len() < SIMD_THRESHOLD {
         return rfind_byte_swar(haystack, needle);
     }
     memchr::memrchr(needle, haystack)
 }
+#[inline]
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(0),
@@ -111,6 +120,7 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         _ => memmem::find(haystack, needle),
     }
 }
+#[inline]
 pub fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(haystack.len()),
@@ -159,6 +169,9 @@ fn find_units_with_limit(hay: &[u16], needle: &[u16], limit: usize) -> Option<us
     }
     None
 }
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn naive_from(hay: &[u16], needle: &[u16], start: usize, reversed: bool) -> Option<usize> {
     let last = hay.len().checked_sub(needle.len())?;
     if reversed {
@@ -176,6 +189,8 @@ fn unit_at(needle: &[u16], k: usize, reversed: bool) -> u16 {
         needle[k]
     }
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn kmp_lps(needle: &[u16], reversed: bool) -> Option<Vec<u32>> {
     let m = needle.len();
@@ -195,6 +210,8 @@ fn kmp_lps(needle: &[u16], reversed: bool) -> Option<Vec<u32>> {
     }
     Some(lps)
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn kmp_find(hay: &[u16], needle: &[u16], start: usize, reversed: bool) -> Option<usize> {
     let m = needle.len();
@@ -276,6 +293,7 @@ fn rfind_units_with_limit(hay: &[u16], needle: &[u16], limit: usize) -> Option<u
     }
 }
 
+#[inline]
 fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
@@ -285,6 +303,7 @@ fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> 
         }
     }
 }
+#[inline]
 fn search_pair(
     heap: &mut Heap,
     hay: StringId,
@@ -312,6 +331,8 @@ fn prev(units: &[u16], end: usize) -> (Option<char>, usize) {
     let start = if paired { end - 2 } else { end - 1 };
     (dec(units, start).0, start)
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn is_cased_context(units: &[u16], index: usize, forward: bool) -> bool {
     let cased = CodePointSetData::new::<Cased>();
@@ -331,6 +352,8 @@ fn is_cased_context(units: &[u16], index: usize, forward: bool) -> bool {
     }
     false
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn is_final_sigma(units: &[u16], index: usize) -> bool {
     is_cased_context(units, index, false) && !is_cased_context(units, index + 1, true)
@@ -376,6 +399,7 @@ fn ascii_case_map(bytes: &[u8], to_upper: bool, limit: usize) -> JsResult<Vec<u8
     }
     Ok(out)
 }
+#[inline]
 fn push_chars(out: &mut Vec<u16>, chars: impl Iterator<Item = char>, limit: usize) -> JsResult<()> {
     for ch in chars {
         let mut buf = [0u16; 2];
@@ -385,6 +409,8 @@ fn push_chars(out: &mut Vec<u16>, chars: impl Iterator<Item = char>, limit: usiz
     }
     Ok(())
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn unicode_case(units: &[u16], to_upper: bool, limit: usize) -> JsResult<Vec<u16>> {
     let mut out = Vec::new();
@@ -410,9 +436,11 @@ fn unicode_case(units: &[u16], to_upper: bool, limit: usize) -> JsResult<Vec<u16
     }
     Ok(out)
 }
+#[inline]
 fn clamp_position(position: i64, len: usize) -> usize {
     (position.max(0) as u64).min(len as u64) as usize
 }
+#[inline]
 fn clamped(heap: &Heap, hay: StringId, needle: StringId, pos: i64) -> (usize, usize, usize) {
     let len = heap.strings.len(hay) as usize;
     (
@@ -421,6 +449,7 @@ fn clamped(heap: &Heap, hay: StringId, needle: StringId, pos: i64) -> (usize, us
         heap.strings.len(needle) as usize,
     )
 }
+#[inline]
 fn relative_index(index: i64, len: usize) -> usize {
     if index >= 0 {
         return (index as u64).min(len as u64) as usize;
@@ -428,6 +457,7 @@ fn relative_index(index: i64, len: usize) -> usize {
     let shifted = (len as i64).saturating_add(index);
     if shifted <= 0 { 0 } else { shifted as usize }
 }
+#[inline]
 pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> Option<usize> {
     let (len, start, needle_len) = clamped(heap, hay, needle, pos);
     if needle_len == 0 {
@@ -444,6 +474,7 @@ pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> O
         |hay, pat| find_units(&hay[start..], pat).map(|rel| start + rel),
     )
 }
+#[inline]
 pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> Option<usize> {
     let (len, limit, needle_len) = clamped(heap, hay, needle, pos);
     if needle_len == 0 {
@@ -539,14 +570,43 @@ pub(crate) fn case_ascii_short(
     Some(changed.then_some((out, bytes.len() as u8)))
 }
 
+/// Maps one Latin-1 unit with simple case folding. Returns `None` when the mapped
+/// unit leaves Latin-1 (µ, ß, ÿ), so the Unicode path handles those few cases.
+fn latin1_case_byte(byte: u8, to_upper: bool) -> Option<u8> {
+    if to_upper {
+        if matches!(byte, 0xB5 | 0xDF | 0xFF) {
+            return None;
+        }
+        let upper = byte.is_ascii_lowercase() || (matches!(byte, 0xE0..=0xFE) && byte != 0xF7);
+        return Some(if upper { byte - 0x20 } else { byte });
+    }
+    let lower = byte.is_ascii_uppercase() || (matches!(byte, 0xC0..=0xDE) && byte != 0xD7);
+    Some(if lower { byte + 0x20 } else { byte })
+}
+fn latin1_case_scan(bytes: &[u8], to_upper: bool) -> Option<bool> {
+    let mut changed = false;
+    for &byte in bytes {
+        let mapped = latin1_case_byte(byte, to_upper)?;
+        changed |= mapped != byte;
+    }
+    Some(changed)
+}
+fn latin1_case_map(bytes: &[u8], to_upper: bool, limit: usize) -> JsResult<Vec<u8>> {
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, bytes.len(), limit)?;
+    for &byte in bytes {
+        out.push(latin1_case_byte(byte, to_upper).unwrap_or(byte));
+    }
+    Ok(out)
+}
+#[inline]
 fn case_with_limit(
     heap: &mut Heap,
     id: StringId,
     to_upper: bool,
     limit: usize,
 ) -> JsResult<StringId> {
-    let text = heap.strings.read(id);
-    if let Text::Latin1(bytes) = text {
+    if let Text::Latin1(bytes) = heap.strings.read(id) {
         if let Some(mapped) = case_ascii_short(bytes, to_upper) {
             return Ok(match mapped {
                 None => id,
@@ -561,13 +621,30 @@ fn case_with_limit(
             let mapped = ascii_case_map(bytes, to_upper, limit)?;
             return Ok(heap.strings.adopt_ascii(mapped));
         }
+        if let Some(changed) = latin1_case_scan(bytes, to_upper) {
+            if !changed {
+                check_string_limit(bytes.len(), limit)?;
+                return Ok(id);
+            }
+            let mapped = latin1_case_map(bytes, to_upper, limit)?;
+            return Ok(heap.strings.adopt_latin1(mapped));
+        }
     }
+    case_wide(heap, id, to_upper, limit)
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn case_wide(heap: &mut Heap, id: StringId, to_upper: bool, limit: usize) -> JsResult<StringId> {
+    let text = heap.strings.read(id);
     let mapped = unicode_case(&text.units(), to_upper, limit)?;
     Ok(heap.strings.intern_utf16(&mapped))
 }
+#[inline]
 pub fn to_lower_case(heap: &mut Heap, id: StringId) -> JsResult<StringId> {
     case_with_limit(heap, id, false, MAX_STRING_UNITS as usize)
 }
+#[inline]
 pub fn to_upper_case(heap: &mut Heap, id: StringId) -> JsResult<StringId> {
     case_with_limit(heap, id, true, MAX_STRING_UNITS as usize)
 }
@@ -597,6 +674,8 @@ fn scalar_span(units: &[u16], index: usize) -> (usize, bool) {
     (index + 1, is_lead(unit) || is_trail(unit))
 }
 #[cfg(feature = "local-unicode-normalize")]
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn normalize_units(units: &[u16], form: NormalizationForm, limit: usize) -> JsResult<Vec<u16>> {
     let mut out = Vec::new();
@@ -625,6 +704,8 @@ fn normalize_units(units: &[u16], form: NormalizationForm, limit: usize) -> JsRe
     Ok(out)
 }
 #[cfg(feature = "local-unicode-normalize")]
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn normalize_with_limit(
     heap: &mut Heap,
@@ -768,6 +849,7 @@ pub fn repeat(heap: &mut Heap, id: StringId, count: i64) -> JsResult<StringId> {
     };
     pad_impl(heap, id, total as i64, id, false)
 }
+#[inline]
 fn slice_units(heap: &mut Heap, id: StringId, start: usize, end: usize) -> StringId {
     if end <= start {
         return StringId::EMPTY;
@@ -822,6 +904,10 @@ pub(crate) fn match_starts(
         (Text::Latin1(hay), Text::Latin1(pat)) => match pat.len() {
             // Preparing a search pays off over a long text, and only when it is done once for
             // all matches.
+            1 if hay_len >= PREPARED_SEARCH => {
+                let found = memchr::memchr_iter(pat[0], hay).take(limit);
+                MatchStarts::from_starts(found.map(|at| at as u32).collect())
+            }
             2.. if hay_len >= PREPARED_SEARCH => {
                 let found = memmem::find_iter(hay, pat).take(limit);
                 MatchStarts::from_starts(found.map(|at| at as u32).collect())
@@ -834,6 +920,7 @@ pub(crate) fn match_starts(
         (hay, pat) => MatchStarts::from_starts(scan(&hay.units(), &pat.units(), limit, find_units)),
     }
 }
+#[inline]
 fn piece(heap: &mut Heap, id: StringId, start: u32, len: u32) -> Value {
     Value::from_string(heap.strings.slice(id, start, len))
 }
@@ -870,16 +957,7 @@ fn count_byte(hay: &[u8], needle: u8, max: usize) -> usize {
         }
         return count.min(max);
     }
-    let mut count = 0;
-    let mut from = 0;
-    while count < max {
-        let Some(at) = find_byte(&hay[from..], needle) else {
-            break;
-        };
-        count += 1;
-        from += at + 1;
-    }
-    count
+    memchr::memchr_iter(needle, hay).take(max).count()
 }
 
 #[inline]
@@ -895,21 +973,32 @@ fn find_byte_fast(hay: &[u8], needle: u8) -> usize {
     find_byte(hay, needle).unwrap_or(hay.len())
 }
 
+#[derive(Clone, Copy)]
+enum PendingPiece {
+    Short([u8; SHORT_ASCII], u8),
+    Slice(u32, u32),
+}
 #[inline]
 fn push_flat_piece(
     parts: &mut Vec<Value>,
-    pending: &mut SmallVec<[(usize, u32, u32); 16]>,
+    pending: &mut SmallVec<[(usize, PendingPiece); 16]>,
     hay: &[u8],
     start: usize,
     end: usize,
+    ascii: bool,
 ) {
     let len = end - start;
     if len == 0 {
         parts.push(Value::from_string(StringId::EMPTY));
     } else if len == 1 && hay[start] < 128 {
         parts.push(Value::from_string(StringId(u32::from(hay[start]) + 1)));
+    } else if ascii && len <= SHORT_ASCII {
+        let mut buf = [0u8; SHORT_ASCII];
+        buf[..len].copy_from_slice(&hay[start..end]);
+        pending.push((parts.len(), PendingPiece::Short(buf, len as u8)));
+        parts.push(Value::UNDEFINED);
     } else {
-        pending.push((parts.len(), start as u32, len as u32));
+        pending.push((parts.len(), PendingPiece::Slice(start as u32, len as u32)));
         parts.push(Value::UNDEFINED);
     }
 }
@@ -917,23 +1006,13 @@ fn push_flat_piece(
 fn fill_split_pieces(
     heap: &mut Heap,
     id: StringId,
-    ascii: bool,
     mut parts: Vec<Value>,
-    pending: &[(usize, u32, u32)],
+    pending: &[(usize, PendingPiece)],
 ) -> Vec<Value> {
-    if pending.is_empty() {
-        return parts;
-    }
-    for &(slot, start, len) in pending {
-        let piece = if ascii && (len as usize) <= SHORT_ASCII {
-            let mut buf = [0u8; SHORT_ASCII];
-            if let Some(Text::Latin1(hay)) = heap.strings.text(id) {
-                let range = start as usize..(start + len) as usize;
-                buf[..len as usize].copy_from_slice(&hay[range]);
-            }
-            heap.strings.alloc_short_ascii(buf, len as u8)
-        } else {
-            heap.strings.slice(id, start, len)
+    for &(slot, piece) in pending {
+        let piece = match piece {
+            PendingPiece::Short(buf, len) => heap.strings.alloc_short_ascii(buf, len),
+            PendingPiece::Slice(start, len) => heap.strings.slice(id, start, len),
         };
         parts[slot] = Value::from_string(piece);
     }
@@ -946,8 +1025,8 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
     if limit == 0 {
         return Vec::new();
     }
-    let mut pending: SmallVec<[(usize, u32, u32); 16]> = SmallVec::new();
-    let (parts, ascii) = {
+    let mut pending: SmallVec<[(usize, PendingPiece); 16]> = SmallVec::new();
+    let parts = {
         let Some(Text::Latin1(hay)) = heap.strings.text(id) else {
             return Vec::new();
         };
@@ -957,7 +1036,7 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
         let mut start = 0usize;
         while parts.len() + 1 < total {
             let end = start + find_byte_fast(&hay[start..], needle);
-            push_flat_piece(&mut parts, &mut pending, hay, start, end);
+            push_flat_piece(&mut parts, &mut pending, hay, start, end, ascii);
             start = end + 1;
         }
         let tail_end = if total == limit {
@@ -965,10 +1044,10 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
         } else {
             hay.len()
         };
-        push_flat_piece(&mut parts, &mut pending, hay, start, tail_end);
-        (parts, ascii)
+        push_flat_piece(&mut parts, &mut pending, hay, start, tail_end, ascii);
+        parts
     };
-    fill_split_pieces(heap, id, ascii, parts, &pending)
+    fill_split_pieces(heap, id, parts, &pending)
 }
 
 #[cfg(test)]

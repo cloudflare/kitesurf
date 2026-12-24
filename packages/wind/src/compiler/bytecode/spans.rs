@@ -270,7 +270,7 @@ impl SpanReader<'_> {
     }
 }
 
-/// A run's head, count and length are varints. Nearly all are one byte.
+/// A run's head, count and length are varints. Nearly all are one to three bytes.
 #[inline(always)]
 fn read_varint(runs: &[u8], pos: &mut usize) -> Option<u64> {
     let byte = *runs.get(*pos)?;
@@ -278,13 +278,25 @@ fn read_varint(runs: &[u8], pos: &mut usize) -> Option<u64> {
     if byte < 0x80 {
         return Some(u64::from(byte));
     }
-    read_varint_slow(runs, pos, byte)
+    let mut value = u64::from(byte & 0x7F);
+    let mut next = *runs.get(*pos)?;
+    *pos += 1;
+    value |= u64::from(next & 0x7F) << 7;
+    if next < 0x80 {
+        return Some(value);
+    }
+    next = *runs.get(*pos)?;
+    *pos += 1;
+    value |= u64::from(next & 0x7F) << 14;
+    if next < 0x80 {
+        return Some(value);
+    }
+    read_varint_slow(runs, pos, value, 21)
 }
 
 #[cold]
 #[inline(never)]
-fn read_varint_slow(runs: &[u8], pos: &mut usize, first: u8) -> Option<u64> {
-    let (mut value, mut shift) = (u64::from(first & 0x7F), 7u32);
+fn read_varint_slow(runs: &[u8], pos: &mut usize, mut value: u64, mut shift: u32) -> Option<u64> {
     while shift < 64 {
         let byte = *runs.get(*pos)?;
         *pos += 1;
@@ -328,6 +340,10 @@ fn write_number(out: &mut RunBytes, value: u64) {
     } else if value < 0x4000 {
         out.push(value as u8 | 0x80);
         out.push((value >> 7) as u8);
+    } else if value < 0x20_0000 {
+        out.push(value as u8 | 0x80);
+        out.push((value >> 7) as u8 | 0x80);
+        out.push((value >> 14) as u8);
     } else {
         write_number_slow(out, value);
     }

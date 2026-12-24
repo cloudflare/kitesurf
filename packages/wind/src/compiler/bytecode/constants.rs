@@ -24,7 +24,7 @@ impl ChunkArena {
     pub(crate) fn visit_marked_constants(&self, visit: &mut impl FnMut(Value)) {
         let new = self.recent.iter().chain(&self.renewed).copied();
         let mut new: Vec<u32> = new.map(|id| id.0.get()).collect();
-        cold_sort_u32(&mut new, &mut |left, right| left.cmp(&right));
+        crate::cold_sort::cold_sort_u32(&mut new, &mut |left, right| left.cmp(&right));
         new.dedup();
         for id in (0..self.len()).map(ChunkId::from_index) {
             let chunk = self

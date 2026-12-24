@@ -40,16 +40,24 @@ pub(super) fn require_coercible(this: Value) -> R<Value> {
     Ok(this)
 }
 
+#[inline]
 pub(crate) fn this_string_id(vm: &mut Vm, host: Host<'_>, this: Value) -> R<StringId> {
-    let this = require_coercible(this)?;
     if let Some(id) = this.as_string() {
         return Ok(id);
     }
+    this_string_slow(vm, host, this)
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn this_string_slow(vm: &mut Vm, host: Host<'_>, this: Value) -> R<StringId> {
+    let this = require_coercible(this)?;
     to_str(vm, host, this)
 }
 
 /// Runs `f` with `value` as a string. A string value is held by the caller's register or root
 /// frame, and a static string needs no root, so only a dynamic string made here is rooted.
+#[inline]
 fn with_string<T>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -60,6 +68,18 @@ fn with_string<T>(
     if let Some(id) = value.as_string() {
         return f(vm, host, id);
     }
+    with_string_slow(vm, host, value, receiver, f)
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn with_string_slow<T>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    receiver: bool,
+    f: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, StringId) -> R<T>,
+) -> R<T> {
     if receiver {
         require_coercible(value)?;
     }
@@ -73,6 +93,7 @@ fn with_string<T>(
     })
 }
 
+#[inline]
 pub(crate) fn to_integer_or_infinity(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     if let Some(int) = value.as_i32() {
         return Ok(f64::from(int));
@@ -90,6 +111,7 @@ pub(crate) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     }
     Ok(number.min(MAX_SAFE))
 }
+#[inline]
 pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
     if index <= 0.0 {
         0
@@ -99,6 +121,7 @@ pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
         index as usize
     }
 }
+#[inline]
 fn relative_index(index: f64, len: usize) -> f64 {
     if index < 0.0 {
         len as f64 + index
@@ -107,20 +130,35 @@ fn relative_index(index: f64, len: usize) -> f64 {
     }
 }
 
+#[inline]
 fn clamp_relative(index: f64, len: usize) -> usize {
     clamp_len(relative_index(index, len), len)
 }
+#[inline]
 fn resolve_index(index: f64, len: usize) -> Option<usize> {
     let shifted = relative_index(index, len);
     resolve_unit_index(shifted, len)
 }
+#[inline]
 fn resolve_unit_index(index: f64, len: usize) -> Option<usize> {
     (0.0..len as f64).contains(&index).then_some(index as usize)
 }
 /// Strings are far shorter than 2^31, so a negative index becomes one past the end.
 /// Loops over text pass a string and an integer nearly every time.
+#[inline]
 fn unit_index(this: Value, args: &[Value]) -> Option<(StringId, u32)> {
     Some((this.as_string()?, arg(args, 0).as_i32()? as u32))
+}
+#[inline]
+fn slice_span(vm: &mut Vm, id: StringId, start: usize, end: usize) -> Value {
+    if end <= start {
+        return Value::from_string(StringId::EMPTY);
+    }
+    Value::from_string(
+        vm.heap
+            .strings
+            .slice(id, start as u32, (end - start) as u32),
+    )
 }
 fn reject_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<()> {
     if extra::is_regexp(vm, host, value)? {
@@ -133,11 +171,25 @@ fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
         let unit = to_i32(vm, host, value)? as u16;
         return Ok(Value::from_string(vm.heap.strings.unit_text(unit)));
     }
-    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
+    let mut bytes: SmallVec<[u8; 16]> = SmallVec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 16]> = SmallVec::new();
     for &value in args {
-        units.push(to_i32(vm, host, value)? as u16);
+        let unit = to_i32(vm, host, value)? as u16;
+        if units.is_empty() && unit <= 0xFF {
+            bytes.push(unit as u8);
+        } else {
+            if units.is_empty() {
+                units.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            }
+            units.push(unit);
+        }
     }
-    Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
+    let id = if units.is_empty() {
+        vm.heap.strings.intern_latin1(&bytes)
+    } else {
+        vm.heap.strings.intern_utf16(&units)
+    };
+    Ok(Value::from_string(id))
 }
 #[optimize(size)]
 fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
@@ -215,20 +267,35 @@ fn s_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     })
 }
 
+#[inline]
+fn char_at_unit(vm: &mut Vm, id: StringId, index: u32) -> Value {
+    let unit = vm.heap.strings.unit_at(id, index);
+    let piece = match unit {
+        Some(unit) => vm.heap.strings.unit_text(unit),
+        None => StringId::EMPTY,
+    };
+    Value::from_string(piece)
+}
 fn s_char_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if let Some((id, index)) = unit_index(this, args) {
-        return Ok(Value::from_string(vm.heap.strings.slice(id, index, 1)));
+        return Ok(char_at_unit(vm, id, index));
     }
+    char_at_slow(vm, host, this, args)
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn char_at_slow(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let index = to_integer_or_infinity(vm, host, arg(args, 0))?;
         let Some(at) = resolve_unit_index(index, len) else {
             return Ok(Value::from_string(StringId::EMPTY));
         };
-        let piece = vm.heap.strings.slice(id, at as u32, 1);
-        Ok(Value::from_string(piece))
+        Ok(char_at_unit(vm, id, at as u32))
     })
 }
+#[inline]
 fn char_code(vm: &mut Vm, id: StringId, index: u32) -> Value {
     match vm.heap.strings.unit_at(id, index) {
         Some(unit) => Value::from_i32(i32::from(unit)),
@@ -239,6 +306,12 @@ fn s_char_code(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
     if let Some((id, index)) = unit_index(this, args) {
         return Ok(char_code(vm, id, index));
     }
+    char_code_slow(vm, host, this, args)
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn char_code_slow(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let index = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -328,19 +401,23 @@ fn s_last_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
         with_string(vm, host, arg(args, 0), false, |vm, host, search| {
             let len = vm.heap.strings.len(id) as usize;
             let position = if args.len() > 1 && !arg(args, 1).is_undefined() {
-                let number = to_num(vm, host, args[1])?;
-                if number.is_nan() {
-                    len as f64
-                } else if number.is_infinite() {
-                    if number > 0.0 { len as f64 } else { 0.0 }
+                if let Some(int) = args[1].as_i32() {
+                    clamp_len(f64::from(int), len)
                 } else {
-                    clamp_len(number.trunc(), len) as f64
+                    let number = to_num(vm, host, args[1])?;
+                    if number.is_nan() {
+                        len
+                    } else if number.is_infinite() {
+                        if number > 0.0 { len } else { 0 }
+                    } else {
+                        clamp_len(number.trunc(), len)
+                    }
                 }
             } else {
-                len as f64
+                len
             };
             let found = string_ops::last_index_of(&mut vm.heap, id, search, position as i64);
-            let end = (position as usize).saturating_add(vm.heap.strings.len(search) as usize);
+            let end = position.saturating_add(vm.heap.strings.len(search) as usize);
             vm.charge_work(len.min(end).saturating_sub(found.unwrap_or(0)) as u64)?;
             Ok(Value::from_i32(found.map_or(-1, |index| index as i32)))
         })
@@ -358,8 +435,7 @@ fn s_slice(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         };
         let start = clamp_relative(start, len);
         let end = clamp_relative(end, len);
-        let piece = string_ops::slice(&mut vm.heap, id, start as i64, Some(end as i64));
-        Ok(Value::from_string(piece))
+        Ok(slice_span(vm, id, start, end))
     })
 }
 
@@ -374,8 +450,7 @@ fn s_substring(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
         };
         let start = clamp_len(start, len);
         let end = clamp_len(end, len);
-        let piece = string_ops::substring(&mut vm.heap, id, start as i64, Some(end as i64));
-        Ok(Value::from_string(piece))
+        Ok(slice_span(vm, id, start.min(end), start.max(end)))
     })
 }
 #[cfg(feature = "annex-b")]
@@ -539,7 +614,6 @@ fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     })
 }
 
-#[optimize(size)]
 fn s_case(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value], magic: u16) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     vm.charge_work(u64::from(vm.heap.strings.len(id)))?;

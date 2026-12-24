@@ -37,17 +37,17 @@ impl DateParts {
 
     fn from_local_ms(local_ms: i64) -> Self {
         let days = local_ms.div_euclid(86_400_000);
-        let rem = local_ms.rem_euclid(86_400_000) as u32;
+        let rem = (local_ms - days * 86_400_000) as u32;
         let week_day = (days + 4).rem_euclid(7) as u8;
         let sec_total = rem / 1_000;
-        let millis = (rem % 1_000) as u16;
-        let seconds = (sec_total % 60) as u8;
+        let millis = (rem - sec_total * 1_000) as u16;
         let min_total = sec_total / 60;
+        let seconds = (sec_total - min_total * 60) as u8;
         let minutes = (min_total % 60) as u8;
         let hours = (min_total / 60) as u8;
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
-        let doe = z.rem_euclid(146_097) as u32;
+        let doe = (z - era * 146_097) as u32;
         let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
         let y = i64::from(yoe) + era * 400;
         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);

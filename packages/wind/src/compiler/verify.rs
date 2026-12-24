@@ -185,7 +185,6 @@ struct VerifyLimits<'a> {
 }
 
 #[inline]
-#[optimize(size)]
 fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(reg) < max_regs {
         return Ok(());
@@ -194,7 +193,6 @@ fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
 }
 
 #[inline]
-#[optimize(size)]
 fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a) < max_regs && u16::from(b) < max_regs {
         return Ok(());
@@ -203,7 +201,6 @@ fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
 }
 
 #[inline]
-#[optimize(size)]
 fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a) < max_regs && u16::from(b) < max_regs && u16::from(c) < max_regs {
         return Ok(());
@@ -230,7 +227,6 @@ fn reg_oob_error(regs: &[u8], max_regs: u16) -> JsError {
 }
 
 #[inline]
-#[optimize(size)]
 fn check_window(base: u8, count: u16, max_regs: u16) -> Result<(), JsError> {
     let end = usize::from(base) + usize::from(count);
     if end <= usize::from(max_regs) && end <= 256 {
@@ -253,7 +249,6 @@ fn window_oob_error(base: u8, count: u16) -> JsError {
 }
 
 #[inline]
-#[optimize(size)]
 fn check_index(idx: u32, len: usize, what: &str) -> Result<(), JsError> {
     if (idx as usize) < len {
         return Ok(());
@@ -274,7 +269,6 @@ fn index_oob_error(idx: u32, what: &str) -> JsError {
 }
 
 #[inline]
-#[optimize(size)]
 fn second_word(code: &[u32], pc: usize, missing: &str) -> Result<u32, JsError> {
     code.get(pc + 1).copied().ok_or_else(|| invalid(missing))
 }
@@ -590,7 +584,6 @@ pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
 }
 
 #[inline]
-#[optimize(size)]
 fn verify_instruction(
     code: &[u32],
     pc: usize,
@@ -734,11 +727,13 @@ fn verify_instruction(
             let payload = second_word(code, pc, "truncated compare-and-jump instruction")?;
             check_reg(a, max)?;
             let valid = if op == Opcode::CmpConstJmp {
-                let index = usize::from(decode_bx(word));
-                check_index(u32::from(decode_bx(word)), limits.consts.len(), "const")?;
+                let bx = decode_bx(word);
+                let Some(&constant) = limits.consts.get(usize::from(bx)) else {
+                    return Err(index_oob_error(u32::from(bx), "const"));
+                };
                 // The interpreter adds the distance as it is, so it cannot be negative.
                 // Nothing else fits into the word besides the wanted result.
-                payload & !JUMP_WHEN_TRUE < 1 << 23 && is_strict_key(limits.consts[index])
+                payload & !JUMP_WHEN_TRUE < 1 << 23 && is_strict_key(constant)
             } else {
                 if op == Opcode::CmpJmp {
                     check_reg(b, max)?;
@@ -861,7 +856,6 @@ fn verify_switch(
 
 /// The interpreter takes equal bits for equal values, which is wrong for NaN. It also does not
 /// compare the integer 0 with a constant that has other bits, although -0 would be equal to it.
-#[optimize(size)]
 fn is_strict_key(constant: Value) -> bool {
     strict_key(constant) == Some(constant)
 }
@@ -1002,7 +996,6 @@ fn verify_ic_tables(body: &ChunkBody) -> Result<(), JsError> {
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     verify_header(body)?;
     let code = body.code.as_slice();
@@ -1022,11 +1015,21 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     let mut pc = 0usize;
     {
         let boundary_slice: &mut [u64] = &mut boundaries;
+        // Hold the word that pc falls in and write it out only when pc leaves it.
+        let mut boundary_index = 0usize;
+        let mut boundary_word = 0u64;
         while pc < len {
             let word = code[pc];
-            boundary_slice[pc >> 6] |= 1u64 << (pc & 63);
+            let index = pc >> 6;
+            if index != boundary_index {
+                boundary_slice[boundary_index] = boundary_word;
+                boundary_index = index;
+                boundary_word = 0;
+            }
+            boundary_word |= 1u64 << (pc & 63);
             pc = verify_instruction(code, pc, word, limits, &mut jumps)?;
         }
+        boundary_slice[boundary_index] = boundary_word;
         if pc != len {
             return Err(invalid("instruction extends past end of code"));
         }

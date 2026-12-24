@@ -11,7 +11,7 @@ use super::{
     with_roots,
 };
 use crate::atom::Atom;
-use crate::builtins::number::is_construct_call;
+use crate::builtins::number::{is_construct_call, to_number_arg};
 use crate::builtins::object::{define_data, is_callable, set_function_meta};
 use crate::builtins::symbol::SYMBOL_TO_PRIMITIVE;
 #[cfg(feature = "temporal")]
@@ -37,6 +37,7 @@ fn require_date(vm: &Vm, this: Value) -> R<ObjectId> {
         .ok_or_else(|| err(ErrorKind::TypeError, NOT_DATE))
 }
 
+#[inline]
 fn get_time_value(vm: &Vm, this: Value) -> R<f64> {
     let id = require_date(vm, this)?;
     Ok(f64::from_bits(vm.heap.header(id).payload))
@@ -134,7 +135,11 @@ fn unbase_time(host: &dyn HostHooks<Vm>, base: f64, local: bool) -> f64 {
     if !local || !base.is_finite() {
         return if local { f64::NAN } else { base };
     }
-    let guess = base - f64::from(host.local_tz_offset_ms(base));
+    let offset = host.local_tz_offset_ms(base);
+    if offset == 0 {
+        return base;
+    }
+    let guess = base - f64::from(offset);
     base - f64::from(host.local_tz_offset_ms(guess))
 }
 
@@ -196,7 +201,6 @@ fn format_local(host: &dyn HostHooks<Vm>, t: f64, shown: Shown) -> String {
     }
 }
 
-#[optimize(size)]
 fn adjust_year(year: f64) -> f64 {
     let int = year.trunc();
     if (0.0..=99.0).contains(&int) {
@@ -207,7 +211,7 @@ fn adjust_year(year: f64) -> f64 {
 }
 
 fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc: bool) -> R<f64> {
-    let year = adjust_year(to_num(vm, host, arg(args, 0))?);
+    let year = adjust_year(to_number_arg(vm, host, arg(args, 0))?);
     let month = optional_num(vm, host, args, 1)?.unwrap_or(0.0);
     let date = optional_num(vm, host, args, 2)?.unwrap_or(1.0);
     let hours = optional_num(vm, host, args, 3)?.unwrap_or(0.0);
@@ -225,6 +229,9 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     {
         return Ok(f64::from_bits(vm.heap.header(id).payload));
     }
+    if let Some(time) = value.as_f64() {
+        return Ok(time);
+    }
     if let Some(time) = crate::vm::host_date_time(vm, host, value) {
         return Ok(time);
     }
@@ -233,7 +240,7 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
         let text = to_text(vm, host, primitive)?;
         return parse_text(vm, host, text);
     }
-    to_num(vm, host, primitive)
+    to_number_arg(vm, host, primitive)
 }
 
 fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -272,7 +279,6 @@ fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     Ok(Value::from_number(parse_text(vm, host, text)?))
 }
 
-#[optimize(size)]
 fn date_utc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let time = component_time(vm, host, args, true)?;
     Ok(Value::from_number(dm::time_clip(time)))
@@ -299,17 +305,6 @@ const FIELD_MASK: u16 = 0b111;
 const UTC_BIT: u16 = 1 << 3;
 const YEAR_1900_BIT: u16 = 1 << 4;
 
-const GETTER_FIELDS: [fn(f64) -> f64; 8] = [
-    dm::year_from_time,
-    dm::month_from_time,
-    dm::date_from_time,
-    dm::week_day,
-    dm::hour_from_time,
-    dm::min_from_time,
-    dm::sec_from_time,
-    dm::ms_from_time,
-];
-
 fn date_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -317,16 +312,30 @@ fn date_getter(
     _args: &[Value],
     magic: u16,
 ) -> R<Value> {
-    let extract = GETTER_FIELDS[(magic & FIELD_MASK) as usize];
-    let utc = (magic & UTC_BIT) != 0;
     let t = get_time_value(vm, this)?;
-    let value = extract(base_time(host, t, !utc));
-    let value = if (magic & YEAR_1900_BIT) != 0 {
-        value - 1900.0
+    if !t.is_finite() {
+        return Ok(Value::from_number(f64::NAN));
+    }
+    let local = if (magic & UTC_BIT) != 0 {
+        t
     } else {
-        value
+        t + f64::from(host.local_tz_offset_ms(t))
     };
-    Ok(Value::from_number(value))
+    let parts = cache::parts(local as i64);
+    let value = match magic & FIELD_MASK {
+        0 => parts.year,
+        1 => i32::from(parts.month),
+        2 => i32::from(parts.date),
+        3 => i32::from(parts.week_day),
+        4 => i32::from(parts.hours),
+        5 => i32::from(parts.minutes),
+        6 => i32::from(parts.seconds),
+        _ => i32::from(parts.millis),
+    };
+    if (magic & YEAR_1900_BIT) != 0 {
+        return Ok(Value::from_i32(value - 1900));
+    }
+    Ok(Value::from_i32(value))
 }
 
 fn get_timezone_offset(
@@ -360,7 +369,6 @@ fn set_time_native(
     Ok(store_time(vm, id, time))
 }
 
-#[optimize(size)]
 fn optional_num(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -368,7 +376,9 @@ fn optional_num(
     index: usize,
 ) -> R<Option<f64>> {
     let value = args.get(index).copied();
-    value.map(|value| to_num(vm, host, value)).transpose()
+    value
+        .map(|value| to_number_arg(vm, host, value))
+        .transpose()
 }
 
 #[derive(Clone, Copy)]

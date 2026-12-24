@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet;
 use crate::atom::Atom;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, JsError, error_parts};
-use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, ProxyData, SlabClass};
+use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, FLAG_FROZEN, ObjectKind, ObjHeader, ProxyData, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -520,6 +520,45 @@ pub fn proxy_construct(
         Ok(result)
     })
 }
+/// Whether a `get` or `set` trap answer for `atom` cannot contradict `target`. A property that
+/// is missing or configurable allows any answer, and a writable data property is never compared.
+/// Reads the shape slot or dictionary entry directly, so no descriptor is built.
+#[inline]
+fn answer_is_free(vm: &Vm, target: Value, atom: Atom) -> bool {
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        return header.flags & FLAG_FROZEN == 0;
+    }
+    if header.kind != ObjectKind::Ordinary
+        || header.shape == ShapeId::PROXY
+        || (header.elements.is_some() && crate::vm::property_cold::atom_index(vm, atom).is_some())
+    {
+        return false;
+    }
+    if header.shape == ShapeId::EMPTY {
+        return true;
+    }
+    let flags = if header.shape == ShapeId::DICT {
+        let Some(entry) = vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.get(atom))
+        else {
+            return true;
+        };
+        entry.flags
+    } else {
+        let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
+            return true;
+        };
+        slot.flags
+    };
+    flags.contains(PropertyFlags::CONFIGURABLE) || (flags.is_writable() && !flags.is_accessor())
+}
 /// Implements the `Proxy` `[[Get]]` internal method and its trap.
 pub fn proxy_get(
     vm: &mut Vm,
@@ -540,7 +579,9 @@ pub fn proxy_get(
         vm.root_temp(key);
         let trap_args = [data.target, key, receiver];
         let result = call_trap(vm, host, trap, data.handler, &trap_args)?;
-        checks::get(vm, host, data.target, atom, result)?;
+        if !answer_is_free(vm, data.target, atom) {
+            checks::get(vm, host, data.target, atom, result)?;
+        }
         Ok(result)
     })
 }
@@ -570,7 +611,9 @@ pub fn proxy_set(
         if !to_bool(vm, result) {
             return Ok(false);
         }
-        checks::set(vm, host, data.target, atom, value)?;
+        if !answer_is_free(vm, data.target, atom) {
+            checks::set(vm, host, data.target, atom, value)?;
+        }
         Ok(true)
     })
 }

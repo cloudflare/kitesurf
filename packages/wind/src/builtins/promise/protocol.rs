@@ -11,7 +11,7 @@ use crate::builtins::reflect::object_get;
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::{Host, R, err, sval};
 use crate::error::ErrorKind;
-use crate::heap::{NativeSlots, ObjectKind, ReactionTarget};
+use crate::heap::{NativeSlots, ObjectKind, Phase, ReactionTarget};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property, is_callable, lookup_data, value_is_constructor};
 
@@ -22,6 +22,7 @@ pub(super) struct Capability {
     pub(super) target: ReactionTarget,
 }
 
+#[inline]
 pub(super) fn object_value(id: Option<ObjectId>) -> Value {
     id.map_or(Value::UNDEFINED, Value::from_object)
 }
@@ -34,19 +35,31 @@ fn holds(vm: &Vm, owner: ObjectId, atom: Atom, expected: Option<ObjectId>) -> bo
 
 /// Whether `then`, `constructor` and the species getter are the ones the realm installed.
 /// Writes to both owners bump the prototype epoch, so one answer lasts until it changes.
+#[inline]
 fn protocol_is_intact(vm: &mut Vm) -> bool {
-    let promise = vm.intrinsics.promise;
-    let (Some(ctor), Some(proto)) = (promise.ctor, promise.proto) else {
+    let (Some(ctor), Some(proto)) = (vm.intrinsics.promise.ctor, vm.intrinsics.promise.proto)
+    else {
         return false;
     };
     let checked = (vm.heap.shapes.global_proto_epoch(), proto);
     if vm.intact_promise_protocol == Some(checked) {
         return true;
     }
+    protocol_is_intact_slow(vm, ctor, proto, checked)
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn protocol_is_intact_slow(
+    vm: &mut Vm,
+    ctor: ObjectId,
+    proto: ObjectId,
+    checked: (u64, ObjectId),
+) -> bool {
     let species = Atom::from_symbol(SYMBOL_SPECIES);
     let intact = holds(vm, proto, vm.atom_constructor, Some(ctor))
-        && holds(vm, proto, vm.atom_then, promise.then)
-        && holds(vm, ctor, species, promise.species);
+        && holds(vm, proto, vm.atom_then, vm.intrinsics.promise.then)
+        && holds(vm, ctor, species, vm.intrinsics.promise.species);
     if intact {
         vm.intact_promise_protocol = Some(checked);
     }
@@ -64,12 +77,20 @@ pub(super) fn is_plain(vm: &mut Vm, id: ObjectId) -> bool {
         && protocol_is_intact(vm)
 }
 
+#[inline]
 pub(super) fn plain_then(vm: &mut Vm, id: ObjectId) -> Option<Value> {
-    is_plain(vm, id).then(|| object_value(vm.intrinsics.promise.then))
+    if !is_plain(vm, id) {
+        return None;
+    }
+    Some(object_value(vm.intrinsics.promise.then))
 }
 
+#[inline]
 pub(super) fn is_intrinsic_ctor(vm: &Vm, ctor: Value) -> bool {
-    ctor.is_object() && ctor.as_object() == vm.intrinsics.promise.ctor
+    let Some(id) = ctor.as_object() else {
+        return false;
+    };
+    vm.intrinsics.promise.ctor == Some(id)
 }
 
 #[optimize(size)]
@@ -219,6 +240,13 @@ pub(super) fn get_then(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
 /// `PromiseResolve`. The caller has opened a root frame that holds both values.
 /// The result stays rooted in it.
 pub(super) fn promise_resolve(vm: &mut Vm, host: Host<'_>, ctor: Value, value: Value) -> R<Value> {
+    if !value.is_object() && is_intrinsic_ctor(vm, ctor) {
+        let id =
+            state::alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Fulfilled(value));
+        let promise = Value::from_object(id);
+        vm.root_temp(promise);
+        return Ok(promise);
+    }
     if let Some(id) = state::promise_id(vm, value) {
         let same = if is_plain(vm, id) {
             is_intrinsic_ctor(vm, ctor)
@@ -240,7 +268,7 @@ pub(super) fn invoke_then(vm: &mut Vm, host: Host<'_>, target: Value, args: &[Va
     if let Some(id) = target.as_object()
         && is_plain(vm, id)
     {
-        return reactions::promise_then(vm, host, target, args);
+        return reactions::then_plain(vm, host, id, args);
     }
     let then = get_then(vm, host, target)?;
     if !is_callable(vm, then) {

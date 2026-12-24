@@ -124,7 +124,14 @@ impl Parser<'_> {
             return Ok(left);
         };
         if op == AssignOp::Assign {
-            self.check_assign_target(left, true, true)?;
+            if matches!(
+                self.arena.expr(left).kind,
+                ExprKind::Array { .. } | ExprKind::Object { .. }
+            ) {
+                self.check_destructuring_target(left)?;
+            } else {
+                self.check_simple_assign_target(left, true)?;
+            }
         } else {
             let allow_call = !matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish);
             self.check_simple_assign_target(left, allow_call)?;
@@ -141,6 +148,14 @@ impl Parser<'_> {
             },
             Span::new(start, end),
         ))
+    }
+
+    /// Checks a destructuring target, rare next to a plain `a = b`.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn check_destructuring_target(&mut self, expr: ExprId) -> Result<(), JsError> {
+        self.check_assign_target(expr, true, true)
     }
 
     fn parse_conditional_chain(&mut self, first_test: ExprId) -> Result<ExprId, JsError> {
@@ -182,6 +197,8 @@ impl Parser<'_> {
         acc
     }
 
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn parse_yield_expression(&mut self) -> Result<ExprId, JsError> {
         let start_tok = self.bump()?;
@@ -213,60 +230,73 @@ impl Parser<'_> {
         allow_in: bool,
     ) -> Result<ExprId, JsError> {
         let mut left = self.parse_unary_expression()?;
+        let mut private_left = self.is_private_name(left);
         while let Some(info) = self.binary_op(allow_in) {
             if info.prec < min_prec {
                 break;
             }
-            if self.is_private_name(left) && info.kind != BinKind::RelationalIn {
-                return Err(JsError::syntax(
-                    "Unexpected private identifier",
-                    self.cur.span,
-                ));
+            if private_left && info.kind != BinKind::RelationalIn {
+                return Err(self.private_name_error(self.cur.span));
             }
+            private_left = false;
             if info.right_assoc {
-                let mut operands: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
-                operands.push(left);
-                let mut links = 0u32;
-                loop {
-                    let op_span = self.cur.span;
-                    self.bump()?;
-                    let right = self.parse_unary_expression()?;
-                    if self.is_private_name(right) {
-                        return Err(JsError::syntax(
-                            "Unexpected private identifier",
-                            self.arena.expr(right).span,
-                        ));
-                    }
-                    operands.push(right);
-                    links += 1;
-                    if links > MAX_CHAIN_LENGTH {
-                        return Err(self.depth_limit_error(op_span));
-                    }
-                    let Some(next) = self.binary_op(allow_in) else {
-                        break;
-                    };
-                    if !next.right_assoc || next.prec != info.prec {
-                        break;
-                    }
-                }
-                let mut acc = operands.pop().unwrap_or(left);
-                while let Some(left_operand) = operands.pop() {
-                    acc = self.combine_binary(left_operand, info, acc)?;
-                }
-                left = acc;
+                left = self.parse_right_assoc_chain(left, info, allow_in)?;
                 continue;
             }
             self.bump()?;
             let right = self.parse_binary_expression(info.prec + 1, allow_in)?;
             left = self.combine_binary(left, info, right)?;
         }
-        if self.is_private_name(left) {
-            return Err(JsError::syntax(
-                "Unexpected private identifier",
-                self.arena.expr(left).span,
-            ));
+        if private_left {
+            return Err(self.private_name_error(self.arena.expr(left).span));
         }
         Ok(left)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn private_name_error(&self, span: Span) -> JsError {
+        JsError::syntax("Unexpected private identifier", span)
+    }
+
+    /// Collects and folds a chain of right-associative `**` operators.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn parse_right_assoc_chain(
+        &mut self,
+        first: ExprId,
+        info: BinInfo,
+        allow_in: bool,
+    ) -> Result<ExprId, JsError> {
+        let mut operands: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
+        operands.push(first);
+        let mut links = 0u32;
+        loop {
+            let op_span = self.cur.span;
+            self.bump()?;
+            let right = self.parse_unary_expression()?;
+            if self.is_private_name(right) {
+                return Err(self.private_name_error(self.arena.expr(right).span));
+            }
+            operands.push(right);
+            links += 1;
+            if links > MAX_CHAIN_LENGTH {
+                return Err(self.depth_limit_error(op_span));
+            }
+            let Some(next) = self.binary_op(allow_in) else {
+                break;
+            };
+            if next.prec != info.prec {
+                break;
+            }
+        }
+        let mut acc = operands.pop().unwrap_or(first);
+        while let Some(left_operand) = operands.pop() {
+            acc = self.combine_binary(left_operand, info, acc)?;
+        }
+        Ok(acc)
     }
 
     fn is_private_name(&self, id: ExprId) -> bool {
@@ -285,10 +315,7 @@ impl Parser<'_> {
                 ExprKind::Unary { .. } | ExprKind::Await { .. }
             )
         {
-            return Err(JsError::syntax(
-                "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence",
-                self.arena.expr(left).span,
-            ));
+            return Err(self.unary_exponent_error(left));
         }
         let start = self.arena.expr(left).span.start;
         let end = self.arena.expr(right).span.end;
@@ -319,13 +346,30 @@ impl Parser<'_> {
             if let ExprKind::Logical { op: inner, .. } = &self.arena.expr(id).kind
                 && (*inner == LogicalOp::Nullish) != nullish
             {
-                return Err(JsError::syntax(
-                    "Cannot mix '??' with '&&' or '||' without parentheses",
-                    self.arena.expr(id).span,
-                ));
+                return Err(self.nullish_mix_error(id));
             }
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn unary_exponent_error(&self, left: ExprId) -> JsError {
+        JsError::syntax(
+            "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence",
+            self.arena.expr(left).span,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn nullish_mix_error(&self, id: ExprId) -> JsError {
+        JsError::syntax(
+            "Cannot mix '??' with '&&' or '||' without parentheses",
+            self.arena.expr(id).span,
+        )
     }
 
     pub(crate) fn parse_unary_expression(&mut self) -> Result<ExprId, JsError> {

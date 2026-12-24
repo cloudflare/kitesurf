@@ -19,12 +19,14 @@ use crate::vm::{Vm, caught_value, is_callable};
 use super::jobs::{Job, enqueue};
 use super::{functions, protocol};
 
+#[inline]
 pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
     value
         .as_object()
         .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Promise)
 }
 
+#[inline]
 fn data(vm: &Vm, promise: ObjectId) -> Option<&PromiseData> {
     let (kind, index) = vm.heap.kind_payload_of(promise);
     if kind != ObjectKind::Promise {
@@ -35,12 +37,13 @@ fn data(vm: &Vm, promise: ObjectId) -> Option<&PromiseData> {
 
 /// Reactions are the only buffer of a promise. Their size is counted when the guard that
 /// this returns is dropped, so no caller may keep it while it queues a job.
+/// The callers only change flags, so no write is recorded and no reference is added.
 fn data_mut(vm: &mut Vm, promise: ObjectId) -> Option<ArenaMut<'_, PromiseData>> {
     let (kind, index) = vm.heap.kind_payload_of(promise);
     if kind != ObjectKind::Promise {
         return None;
     }
-    vm.heap.promises.get_raw_mut(index)
+    vm.heap.promises.get_raw_mut_removing(index)
 }
 
 impl Vm {
@@ -51,7 +54,8 @@ impl Vm {
     }
 }
 
-fn alloc_promise_with(vm: &mut Vm, proto: Option<ObjectId>, phase: Phase) -> ObjectId {
+/// The caller keeps anything that `phase` refers to alive.
+pub(super) fn alloc_promise_with(vm: &mut Vm, proto: Option<ObjectId>, phase: Phase) -> ObjectId {
     let data = PromiseData {
         phase,
         handled: false,
@@ -84,7 +88,6 @@ pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
     alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Fulfilled(value))
 }
 
-#[optimize(size)]
 pub(crate) fn new_resolved_promise(vm: &mut Vm, host: Host<'_>, value: Value) -> ObjectId {
     if !value.is_object() {
         return new_fulfilled_promise(vm, value);
@@ -164,18 +167,18 @@ pub(crate) fn resolve_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, re
     let Some(target) = resolution.as_object() else {
         return settle(vm, host, promise, Ok(resolution));
     };
-    let then = if target == promise {
-        Err(err(
-            ErrorKind::TypeError,
-            "Chaining cycle detected for promise",
-        ))
-    } else {
-        match protocol::plain_then(vm, target) {
-            Some(then) => Ok(then),
-            None => protocol::get_then(vm, host, resolution),
-        }
-    };
-    let then = match then {
+    if target == promise {
+        let error = err(ErrorKind::TypeError, "Chaining cycle detected for promise");
+        let reason = caught_value(vm, &error);
+        return reject_promise(vm, host, promise, reason);
+    }
+    if protocol::is_plain(vm, target)
+        && let Some(then) = vm.intrinsics.promise.then
+    {
+        enqueue(vm, host, Job::call_then(promise, target, then));
+        return;
+    }
+    let then = match protocol::get_then(vm, host, resolution) {
         Ok(then) => then,
         Err(error) => {
             let reason = caught_value(vm, &error);
@@ -229,10 +232,7 @@ pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
     })
 }
 
-/// Creates the pair that an executor or a thenable gets, and leaves both rooted.
-/// The caller has opened a root frame that holds `promise`.
-pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Value) {
-    let uses = data(vm, promise).map_or(0, |data| data.uses);
+fn resolving_functions_at(vm: &mut Vm, promise: ObjectId, uses: u32) -> (Value, Value) {
     let [resolve, reject] = [false, true].map(|rejects| {
         let slots = NativeSlots::Resolving {
             promise,
@@ -244,6 +244,13 @@ pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Val
         function
     });
     (resolve, reject)
+}
+
+/// Creates the pair that an executor or a thenable gets, and leaves both rooted.
+/// The caller has opened a root frame that holds `promise`.
+pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Value) {
+    let uses = data(vm, promise).map_or(0, |data| data.uses);
+    resolving_functions_at(vm, promise, uses)
 }
 
 /// Uses up the pair that was created at `uses`. False means that one of the two already
@@ -268,7 +275,7 @@ pub(super) fn call_with_resolving_functions(
     this: Value,
 ) {
     let uses = data(vm, promise).map_or(0, |data| data.uses);
-    let (resolve, reject) = resolving_functions(vm, promise);
+    let (resolve, reject) = resolving_functions_at(vm, promise, uses);
     let Err(error) = vm.call_value(callee, this, &[resolve, reject], host) else {
         return;
     };

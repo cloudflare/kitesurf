@@ -132,31 +132,46 @@ pub fn json_stringify_value(
 }
 
 impl Serializer<'_> {
-    #[optimize(size)]
+    #[inline]
     pub(super) fn newline_indent(&mut self, depth: usize) {
-        if self.gap.is_empty() {
-            return;
+        if !self.gap.is_empty() {
+            self.push_newline_indent(depth);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn push_newline_indent(&mut self, depth: usize) {
         self.out.push_byte(b'\n');
         for _ in 0..depth {
             push_utf8(&mut self.out, self.gap);
         }
     }
 
-    #[optimize(size)]
+    #[inline]
     pub(super) fn write_member_separator(&mut self, first: bool, depth: usize) {
         if !first {
             self.out.push_byte(b',');
         }
-        self.newline_indent(depth + 1);
+        if !self.gap.is_empty() {
+            self.push_newline_indent(depth + 1);
+        }
     }
 
-    #[optimize(size)]
+    #[inline]
     pub(super) fn write_colon(&mut self) {
         self.out.push_byte(b':');
         if !self.gap.is_empty() {
-            self.out.push_byte(b' ');
+            self.push_gap_space();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn push_gap_space(&mut self) {
+        self.out.push_byte(b' ');
     }
 
     pub(super) fn write_value(
@@ -239,13 +254,7 @@ impl Serializer<'_> {
         depth: usize,
     ) -> Result<bool, FastError> {
         let header = ctx.heap.header(id);
-        if self.mode.is_direct()
-            && (is_exotic(&header)
-                || is_raw_json_header(&header)
-                || is_boxed_wrapper_header(&header)
-                || needs_lookup(&header)
-                || !self.is_plain_proto(ctx.heap, header.proto))
-        {
+        if self.mode.is_direct() && self.direct_rejects(&header, ctx.heap) {
             return Err(FastError::Fallback);
         }
         if is_callable(&header) {
@@ -255,7 +264,7 @@ impl Serializer<'_> {
         if is_array
             && self.mode.is_direct()
             && header.shape != ShapeId::DENSE_ARRAY
-            && has_own(ctx.heap, &header, Atom::TO_JSON)
+            && self.array_has_own_to_json(&header, ctx.heap)
         {
             return Err(FastError::Fallback);
         }
@@ -272,6 +281,24 @@ impl Serializer<'_> {
     #[cold]
     #[inline(never)]
     #[optimize(size)]
+    fn direct_rejects(&mut self, header: &ObjHeader, heap: &Heap) -> bool {
+        is_exotic(header)
+            || is_raw_json_header(header)
+            || is_boxed_wrapper_header(header)
+            || needs_lookup(header)
+            || !self.is_plain_proto(heap, header.proto)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn array_has_own_to_json(&self, header: &ObjHeader, heap: &Heap) -> bool {
+        has_own(heap, header, Atom::TO_JSON)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn callable_value(&self, heap: &Heap, header: &ObjHeader) -> Result<bool, FastError> {
         if self.mode.is_direct() && has_own(heap, header, Atom::TO_JSON) {
             return Err(FastError::Fallback);
@@ -281,9 +308,7 @@ impl Serializer<'_> {
 
     fn push_stack(&mut self, id: ObjectId) -> Result<(), FastError> {
         if self.stack.contains(&id) {
-            return Err(FastError::Error(super::type_error(
-                "Converting circular structure to JSON",
-            )));
+            return Err(circular_error());
         }
         self.stack.push(id);
         Ok(())
@@ -305,6 +330,13 @@ impl Serializer<'_> {
         if direct.other_plain_protos.contains(&id) {
             return true;
         }
+        self.walk_plain_proto(heap, id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn walk_plain_proto(&mut self, heap: &Heap, id: ObjectId) -> bool {
         let mut current = Some(id);
         while let Some(current_id) = current {
             let header = heap.header(current_id);
@@ -313,7 +345,9 @@ impl Serializer<'_> {
             }
             current = header.proto;
         }
-        if direct.other_plain_protos.len() < 8 {
+        if let Mode::Direct(direct) = &mut self.mode
+            && direct.other_plain_protos.len() < 8
+        {
             direct.other_plain_protos.push(id);
         }
         true
@@ -345,22 +379,54 @@ impl Serializer<'_> {
 
     fn write_i32_array(&mut self, items: &[i32], depth: usize) {
         self.out.push_byte(b'[');
+        if self.gap.is_empty() {
+            for (index, &item) in items.iter().enumerate() {
+                if index != 0 {
+                    self.out.push_byte(b',');
+                }
+                self.push_i32(item);
+            }
+        } else {
+            self.write_i32_array_indented(items, depth);
+        }
+        self.out.push_byte(b']');
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn write_i32_array_indented(&mut self, items: &[i32], depth: usize) {
         for (index, &item) in items.iter().enumerate() {
             self.write_member_separator(index == 0, depth);
             self.push_i32(item);
         }
-        self.newline_indent(depth);
-        self.out.push_byte(b']');
+        self.push_newline_indent(depth);
     }
 
     fn write_f64_array(&mut self, items: &[f64], depth: usize) {
         self.out.push_byte(b'[');
+        if self.gap.is_empty() {
+            for (index, &item) in items.iter().enumerate() {
+                if index != 0 {
+                    self.out.push_byte(b',');
+                }
+                self.push_f64(item);
+            }
+        } else {
+            self.write_f64_array_indented(items, depth);
+        }
+        self.out.push_byte(b']');
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn write_f64_array_indented(&mut self, items: &[f64], depth: usize) {
         for (index, &item) in items.iter().enumerate() {
             self.write_member_separator(index == 0, depth);
             self.push_f64(item);
         }
-        self.newline_indent(depth);
-        self.out.push_byte(b']');
+        self.push_newline_indent(depth);
     }
 
     fn write_value_array(
@@ -370,20 +436,55 @@ impl Serializer<'_> {
         depth: usize,
     ) -> Result<(), FastError> {
         self.out.push_byte(b'[');
-        for (index, &value) in items.iter().enumerate() {
-            self.write_member_separator(index == 0, depth);
-            if value.is_empty() && self.mode.is_direct() {
-                return Err(FastError::Fallback);
+        if self.gap.is_empty() {
+            for (index, &value) in items.iter().enumerate() {
+                if index != 0 {
+                    self.out.push_byte(b',');
+                }
+                self.write_array_value(value, ctx, depth)?;
             }
-            if value.is_empty() || !self.write_value(value, ctx, depth + 1)? {
-                self.out.push_latin1(b"null");
-            }
+        } else {
+            self.write_value_array_indented(items, ctx, depth)?;
         }
-        self.newline_indent(depth);
         self.out.push_byte(b']');
         Ok(())
     }
 
+    #[inline]
+    fn write_array_value(
+        &mut self,
+        value: Value,
+        ctx: &Ctx<'_>,
+        depth: usize,
+    ) -> Result<(), FastError> {
+        if value.is_empty() && self.mode.is_direct() {
+            return Err(FastError::Fallback);
+        }
+        if value.is_empty() || !self.write_value(value, ctx, depth + 1)? {
+            self.out.push_latin1(b"null");
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn write_value_array_indented(
+        &mut self,
+        items: &[Value],
+        ctx: &Ctx<'_>,
+        depth: usize,
+    ) -> Result<(), FastError> {
+        for (index, &value) in items.iter().enumerate() {
+            self.write_member_separator(index == 0, depth);
+            self.write_array_value(value, ctx, depth)?;
+        }
+        self.push_newline_indent(depth);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn write_sparse_array(
         &mut self,
@@ -410,6 +511,13 @@ impl Serializer<'_> {
         self.out.push_byte(b']');
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn circular_error() -> FastError {
+    FastError::Error(super::type_error("Converting circular structure to JSON"))
 }
 
 fn write_string(out: &mut TextBuilder, id: StringId, heap: &Heap) {
@@ -493,12 +601,16 @@ pub(super) fn write_utf16_json(out: &mut TextBuilder, units: &[u16]) {
     out.push_byte(b'"');
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn unicode_escape(unit: u16) -> [u8; 6] {
     let hex = |shift: u32| super::HEX[usize::from((unit >> shift) & 0x0F)];
     [b'\\', b'u', hex(12), hex(8), hex(4), hex(0)]
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 pub(super) fn control_escape(byte: u8) -> ([u8; 6], usize) {
     match byte {
@@ -511,12 +623,15 @@ pub(super) fn control_escape(byte: u8) -> ([u8; 6], usize) {
     }
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn push_control_escape(out: &mut TextBuilder, byte: u8) {
     let (escape, len) = control_escape(byte);
     out.push_latin1(&escape[..len]);
 }
 
+#[cold]
 #[inline(never)]
 #[optimize(size)]
 fn push_ascii_escape(out: &mut TextBuilder, byte: u8) {
@@ -528,6 +643,8 @@ fn push_ascii_escape(out: &mut TextBuilder, byte: u8) {
     }
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn push_unicode_escape(out: &mut TextBuilder, unit: u16) {
     out.push_latin1(&unicode_escape(unit));

@@ -37,7 +37,9 @@ pub(crate) fn define_typed_numeric(
 mod methods;
 use methods::*;
 
-fn type_error(message: &str) -> JsError { super::err(ErrorKind::TypeError, message) }
+fn type_error(message: &str) -> JsError {
+    super::err(ErrorKind::TypeError, message)
+}
 pub(crate) use super::object::b as bool_value;
 pub(crate) fn desc_is_accessor(desc: &PropDesc) -> bool {
     desc.get.is_some() || desc.set.is_some()
@@ -60,12 +62,12 @@ pub(crate) fn complete_descriptor(mut desc: PropDesc) -> PropDesc {
     desc.configurable.get_or_insert(false);
     desc
 }
-#[optimize(size)]
 fn require_object(value: Value, method: &str) -> R<Value> {
-    if value.is_object() { return Ok(value); }
+    if value.is_object() {
+        return Ok(value);
+    }
     Err(type_error(&format!("{method} called on non-object")))
 }
-#[optimize(size)]
 fn keyed_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -77,14 +79,15 @@ fn keyed_target(
     Ok((target, atom))
 }
 fn object_id(value: Value) -> R<ObjectId> {
-    value.as_object().ok_or_else(|| type_error("target is not an object"))
+    value
+        .as_object()
+        .ok_or_else(|| type_error("target is not an object"))
 }
 pub(crate) use crate::vm::atom_key_value as atom_key;
 pub(crate) fn is_proxy(vm: &Vm, id: ObjectId) -> bool {
     crate::vm::property_cold::is_proxy_object(vm.heap.header(id))
 }
 pub(crate) use crate::vm::property_cold::ensure_dict;
-#[optimize(size)]
 pub(crate) fn ordinary_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -103,7 +106,6 @@ pub(crate) fn ordinary_own_descriptor(
     }
     crate::vm::property_cold::own_descriptor_atom(vm, host, id, atom)
 }
-#[optimize(size)]
 pub(crate) fn object_get_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -111,8 +113,28 @@ pub(crate) fn object_get_own_descriptor(
     atom: Atom,
 ) -> R<Option<PropDesc>> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) { return proxy::proxy_get_own_property_descriptor(vm, host, id, atom); }
+    if is_proxy(vm, id) {
+        return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
+    }
     ordinary_own_descriptor(vm, host, id, atom)
+}
+/// The getter and setter of a plain object's own accessor property. Accessors live in the
+/// dictionary, so this reads one without building a descriptor. Returns `None` when the target
+/// is not plain, the name is private, or the property is not an accessor.
+fn plain_accessor(vm: &Vm, id: ObjectId, atom: Atom) -> Option<(Value, Value)> {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || header.shape != ShapeId::DICT
+        || crate::vm::is_private_atom(atom)
+        || (header.elements.is_some() && crate::vm::property_cold::atom_index(vm, atom).is_some())
+    {
+        return None;
+    }
+    let entry = vm.heap.dicts.get_raw(header.aux)?.get(atom)?;
+    entry
+        .flags
+        .is_accessor()
+        .then_some((entry.value, entry.setter))
 }
 pub fn object_get(
     vm: &mut Vm,
@@ -124,6 +146,17 @@ pub fn object_get(
     let id = object_id(target)?;
     if let Some(found) = crate::vm::plain_object::read_cached(vm, id, atom) {
         return Ok(found);
+    }
+    if let Some((getter, setter)) = plain_accessor(vm, id, atom) {
+        if let Some(value) =
+            super::function_legacy::restricted_get(vm, host, receiver, atom, getter, setter)?
+        {
+            return Ok(value);
+        }
+        if !is_callable_value(vm, getter) {
+            return Ok(Value::UNDEFINED);
+        }
+        return vm.call_value(getter, receiver, &[], host);
     }
     with_roots(vm, |vm| {
         vm.root_temp(target);
@@ -166,7 +199,6 @@ pub(crate) fn object_delete(
         Ok(result)
     })
 }
-#[optimize(size)]
 fn ordinary_define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -181,7 +213,6 @@ fn ordinary_define_own(
     };
     super::object::define_own(vm, host, id, key, &object_desc)
 }
-#[optimize(size)]
 pub(crate) fn object_define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -190,7 +221,9 @@ pub(crate) fn object_define_own(
     desc: &PropDesc,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) { return proxy::proxy_define_own_property(vm, host, id, atom, desc); }
+    if is_proxy(vm, id) {
+        return proxy::proxy_define_own_property(vm, host, id, atom, desc);
+    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_atom(atom);
@@ -209,7 +242,6 @@ pub(crate) fn object_define_own(
         Ok(defined)
     })
 }
-#[optimize(size)]
 fn call_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -233,12 +265,22 @@ pub fn object_set(
     receiver: Value,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) { return proxy::proxy_set(vm, host, id, atom, value, receiver); }
+    if is_proxy(vm, id) {
+        return proxy::proxy_set(vm, host, id, atom, value, receiver);
+    }
+    if let Some((_, setter)) = plain_accessor(vm, id, atom) {
+        if !is_callable_value(vm, setter) {
+            return Ok(false);
+        }
+        vm.call_value(setter, receiver, &[value], host)?;
+        return Ok(true);
+    }
     // An index belongs with the elements, where a definition puts it.
     // Everything else ends up where an assignment to the target would put it.
-    if receiver.as_object() != Some(id)
-        && proxy::defines_on(vm, receiver, id)
-        && crate::vm::property_cold::atom_index(vm, atom).is_none()
+    let own = receiver.as_object() == Some(id);
+    if (own
+        || (proxy::defines_on(vm, receiver, id)
+            && crate::vm::property_cold::atom_index(vm, atom).is_none()))
         && crate::vm::plain_object::assign(vm, id, atom, value)
     {
         return Ok(true);
@@ -248,13 +290,15 @@ pub fn object_set(
         vm.root_temp(value);
         vm.root_temp(receiver);
         vm.root_atom(atom);
-        if receiver.as_object() == Some(id) {
+        if own {
             return set_property(vm, host, target, atom, value, false);
         }
         let mut writable = true;
         let mut current = Some(id);
         while let Some(obj) = current {
-            if is_proxy(vm, obj) { return proxy::proxy_set(vm, host, obj, atom, value, receiver); }
+            if is_proxy(vm, obj) {
+                return proxy::proxy_set(vm, host, obj, atom, value, receiver);
+            }
             let host_handle = match vm.heap.header(obj).kind {
                 ObjectKind::Host => Some(vm.heap.header(obj).host_handle()),
                 _ => None,
@@ -306,14 +350,15 @@ pub fn object_set(
         }
     })
 }
-#[optimize(size)]
 pub(crate) fn object_own_keys(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<Vec<Value>> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) { return proxy::proxy_own_keys(vm, host, id); }
+    if is_proxy(vm, id) {
+        return proxy::proxy_own_keys(vm, host, id);
+    }
     crate::vm::materialize_closure_meta(vm, id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -356,7 +401,9 @@ pub(crate) fn object_is_extensible(
     target: Value,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) { return proxy::proxy_is_extensible(vm, host, id); }
+    if is_proxy(vm, id) {
+        return proxy::proxy_is_extensible(vm, host, id);
+    }
     let header = vm.heap.header(id);
     Ok(header.flags & FLAG_EXTENSIBLE != 0
         && (header.kind != ObjectKind::Host
@@ -369,7 +416,9 @@ pub(crate) fn object_prevent_extensions(
     target: Value,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) { return proxy::proxy_prevent_extensions(vm, host, id); }
+    if is_proxy(vm, id) {
+        return proxy::proxy_prevent_extensions(vm, host, id);
+    }
     if vm.heap.header(id).kind == ObjectKind::TypedArray
         && super::object::typed_array_prevent_extensions_blocked(vm, id)
     {

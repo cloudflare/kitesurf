@@ -14,6 +14,7 @@ use crate::vm::{Vm, caught_value, get_property, is_callable, resume_async_fn, re
 use super::jobs::{Job, enqueue};
 use super::{combinators, protocol, state};
 
+#[inline]
 fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
     let value = arg(args, index);
     value.as_object().filter(|_| is_callable(vm, value))
@@ -46,33 +47,43 @@ fn plain_then(
     Value::from_object(derived)
 }
 
+/// The plain fast path for a promise whose `then` and constructor are the originals.
+pub(super) fn then_plain(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    args: &[Value],
+) -> R<Value> {
+    Ok(plain_then(
+        vm,
+        host,
+        promise,
+        handler(vm, args, 0),
+        handler(vm, args, 1),
+    ))
+}
+
 pub(super) fn promise_then(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let Some(promise) = state::promise_id(vm, this) else {
-        // Resolving with a host promise finds this `then` on the shared prototype, so it has
-        // to subscribe through the host: only the host can read the state of its own promise.
-        let host_promise = this
-            .as_object()
-            .filter(|&id| vm.heap.kind_of(id) == ObjectKind::Host);
-        let result =
-            host_promise.and_then(|_| host.host_call_builtin(vm, "Promise", "then", this, args));
-        return match result {
-            Some(result) => result,
-            None => Err(err(
-                ErrorKind::TypeError,
-                "Promise.prototype.then called on non-promise",
-            )),
-        };
-    };
-    if protocol::is_plain(vm, promise) {
-        return Ok(plain_then(
-            vm,
-            host,
-            promise,
-            handler(vm, args, 0),
-            handler(vm, args, 1),
-        ));
+    if let Some(id) = this.as_object() {
+        if protocol::is_plain(vm, id) {
+            return then_plain(vm, host, id, args);
+        }
+        match vm.heap.kind_of(id) {
+            ObjectKind::Promise => return promise_then_slow(vm, host, this, args, id),
+            // Resolving with a host promise finds this `then` on the shared prototype, so it
+            // has to subscribe through the host: only the host knows its own promise state.
+            ObjectKind::Host => {
+                if let Some(result) = host.host_call_builtin(vm, "Promise", "then", this, args) {
+                    return result;
+                }
+            }
+            _ => {}
+        }
     }
-    promise_then_slow(vm, host, this, args, promise)
+    Err(err(
+        ErrorKind::TypeError,
+        "Promise.prototype.then called on non-promise",
+    ))
 }
 
 #[inline(never)]
@@ -120,6 +131,12 @@ pub(crate) fn await_value(vm: &mut Vm, host: Host<'_>, value: Value, reaction: R
     with_roots(vm, |vm| {
         vm.root_temp(value);
         reaction.visit(&mut |value| vm.root_temp(value));
+        if let Some(promise) = state::promise_id(vm, value)
+            && protocol::is_plain(vm, promise)
+        {
+            state::react_to(vm, host, promise, reaction);
+            return Ok(());
+        }
         let operand = resolve_intrinsic(vm, host, value)?;
         wait_for(vm, host, operand, reaction);
         Ok(())
@@ -128,7 +145,13 @@ pub(crate) fn await_value(vm: &mut Vm, host: Host<'_>, value: Value, reaction: R
 
 /// `PromiseResolve(%Promise%, value)`, for engine code that must not see a `Promise` that
 /// the page replaced. The caller has opened a root frame that holds `value`.
+#[inline]
 pub(crate) fn resolve_intrinsic(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
+    if let Some(id) = state::promise_id(vm, value)
+        && protocol::is_plain(vm, id)
+    {
+        return Ok(value);
+    }
     let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
     protocol::promise_resolve(vm, host, ctor, value)
 }
@@ -160,7 +183,9 @@ pub(super) fn run(
             };
             let reason = match outcome {
                 Ok(value) => {
-                    vm.root_temp(value);
+                    if value.is_gc_managed() {
+                        vm.root_temp(value);
+                    }
                     match protocol::settle_target(vm, host, target, Ok(value)) {
                         Ok(()) => return Ok(()),
                         Err(error) => caught_value(vm, &error),
@@ -168,7 +193,9 @@ pub(super) fn run(
                 }
                 Err(reason) => reason,
             };
-            vm.root_temp(reason);
+            if reason.is_gc_managed() {
+                vm.root_temp(reason);
+            }
             protocol::settle_target(vm, host, target, Err(reason))
         }
         Reaction::Adopt(promise) => {
@@ -202,14 +229,13 @@ pub(super) fn call_then(
     thenable: ObjectId,
     then: ObjectId,
 ) {
-    let [then, receiver] = [then, thenable].map(Value::from_object);
-    if protocol::plain_then(vm, thenable) == Some(then) {
+    if vm.intrinsics.promise.then == Some(then) && protocol::is_plain(vm, thenable) {
         return state::react_to(vm, host, thenable, Reaction::Adopt(promise));
     }
+    let [then, receiver] = [then, thenable].map(Value::from_object);
     state::call_with_resolving_functions(vm, host, promise, then, receiver);
 }
 
-#[optimize(size)]
 pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if let Some(promise) = this.as_object()
         && protocol::is_plain(vm, promise)

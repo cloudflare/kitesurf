@@ -88,6 +88,7 @@ impl Job {
     }
 }
 
+#[inline]
 pub(super) fn enqueue(vm: &mut Vm, host: Host<'_>, job: Job) {
     if host.queue_microtask(vm, job).is_none() {
         vm.microtasks.push_back(job);
