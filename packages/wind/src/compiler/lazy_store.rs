@@ -13,7 +13,9 @@ use crate::compiler::bytecode::{
     ChunkArena, ChunkBody, ChunkFlags, Opcode, UpvalueDesc, encode_abx, trim_list,
 };
 use crate::compiler::emit::Compiler;
-use crate::compiler::lazy::{LazyCompilerSnapshot, find_function_id, shift_chunk_spans, wrapper_offset};
+use crate::compiler::lazy::{
+    LazyCompilerSnapshot, find_function_id, method_params_offset, shift_chunk_spans, wrapper_offset,
+};
 use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError, Span};
 use crate::heap::Heap;
@@ -440,8 +442,18 @@ pub(crate) fn compile_script_source(
     source: &str,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
-    let program =
-        crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+    let preparse_min_bytes = if vm.lazy_policy.force {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
+    let program = crate::parser::parse_script_with_lazy(
+        source,
+        &mut vm.atoms,
+        false,
+        vm.proposals,
+        preparse_min_bytes,
+    )?;
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;
         let script = store.reserve_script(source.len());
@@ -526,12 +538,6 @@ pub(crate) fn compile_lazy_entry(
         .ok_or_else(|| internal("lazy function span out of bounds"))?;
     let strict = span.flags & FLAG_STRICT != 0;
     let context = &span.context;
-    let origin_offset = match span.kind {
-        FunctionKind::Expression => 1,
-        FunctionKind::Arrow | FunctionKind::Declaration => wrapper_offset(source, span.flags),
-        FunctionKind::Method => 0,
-    };
-    let delta = i64::from(span.source_start) - i64::from(origin_offset);
     let rules = crate::parser::EvalRules {
         allow_super: context.allow_super,
         allow_super_call: context.allow_super_call,
@@ -544,13 +550,39 @@ pub(crate) fn compile_lazy_entry(
         decode_surrogates: false,
         proposals: context.proposals,
         skip_lazy_blocks: false,
+        preparse_min_bytes: 0,
     };
-    let parsed = if origin_offset == 0 {
-        parse_script_rules(source, atoms, strict, rules)
-    } else {
-        parse_script_rules(&format!("({source})"), atoms, strict, rules)
-    }
-    .map_err(|error| shift_error(error, delta))?;
+    let (parsed, delta) = match span.kind {
+        FunctionKind::Method => {
+            let params_off = method_params_offset(source)
+                .filter(|&offset| offset > 0)
+                .ok_or_else(|| internal("lazy method header has no parameter list"))?;
+            // Pad the synthetic key so every wrapped span maps to the original source bytes.
+            let key = "m".repeat(params_off);
+            let wrapped = format!("({{{key}{}}})", &source[params_off..]);
+            let delta = i64::from(span.source_start) - 2;
+            let parsed = parse_script_rules(&wrapped, atoms, strict, rules)
+                .map_err(|error| shift_error(error, delta))?;
+            (parsed, delta)
+        }
+        _ => {
+            let origin_offset = match span.kind {
+                FunctionKind::Expression => 1,
+                FunctionKind::Arrow | FunctionKind::Declaration => {
+                    wrapper_offset(source, span.flags)
+                }
+                FunctionKind::Method => unreachable!(),
+            };
+            let delta = i64::from(span.source_start) - i64::from(origin_offset);
+            let parsed = if origin_offset == 0 {
+                parse_script_rules(source, atoms, strict, rules)
+            } else {
+                parse_script_rules(&format!("({source})"), atoms, strict, rules)
+            }
+            .map_err(|error| shift_error(error, delta))?;
+            (parsed, delta)
+        }
+    };
     let fn_id = find_function_id(&parsed)
         .ok_or_else(|| internal("lazy source did not contain a function"))?;
     let first_id = chunks.mark();
@@ -585,7 +617,8 @@ pub(crate) fn compile_lazy_entry(
                 }
             };
             compiler.lazy_store = Some(std::mem::take(store));
-            let result = compiler.compile_function_chunk(fn_id, parent, 0);
+            let extra_flags = entry.chunk_flags & ChunkFlags::METHOD;
+            let result = compiler.compile_function_chunk(fn_id, parent, extra_flags);
             *store = compiler.lazy_store.take().unwrap_or_default();
             result
         },
@@ -600,6 +633,13 @@ pub(crate) fn compile_lazy_entry(
         body.param_count = entry.param_count;
     }
     shift_chunk_spans(chunks, first_id, delta).map_err(PError::into_inner)?;
+    if span.kind == FunctionKind::Method
+        && let Some(body) = chunks
+            .get_mut(chunk_id)
+            .and_then(|chunk| chunk.as_resident_mut())
+    {
+        body.text_span = Span::new(span.source_start, span.source_end);
+    }
     Ok(chunk_id)
 }
 
@@ -723,7 +763,7 @@ impl<'a> Compiler<'a> {
             || bits.has(LazyBits::DYNAMIC)
             || func.is_generator
             || func.is_async
-            || extra_flags != 0
+            || (extra_flags & !ChunkFlags::METHOD) != 0
         {
             return false;
         }
@@ -743,6 +783,14 @@ impl<'a> Compiler<'a> {
         };
         if full_end as usize > script.len {
             return false;
+        }
+        if func.kind == FunctionKind::Method {
+            let Some(slice) = script.source.get(full_start as usize..full_end as usize) else {
+                return false;
+            };
+            if !method_params_offset(slice).is_some_and(|offset| offset > 0) {
+                return false;
+            }
         }
         policy.force || full_end - full_start >= policy.min_bytes
     }

@@ -288,7 +288,8 @@ impl Parser<'_> {
         self.push_lazy_body_scope();
         self.enter_arrow_body_context(is_async);
         self.allow_in = saved.allow_in;
-        let (body_range, expr_body, body_end, had_use_strict) = self.parse_arrow_body()?;
+        let (body_range, expr_body, body_end, had_use_strict, preparsed) =
+            self.parse_arrow_body(start, is_async, &params)?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let span = Span::new(start, body_end);
@@ -307,22 +308,32 @@ impl Parser<'_> {
             },
             saved,
         );
+        if preparsed {
+            self.arena.functions[func.0 as usize]
+                .lazy
+                .set(crate::parser::ast::LazyBits::PREPARSED);
+        }
         Ok(self.arena.push_expr(ExprKind::Arrow(func), span))
     }
 
     #[optimize(size)]
-    fn parse_arrow_body(&mut self) -> Result<(Range, ExprId, u32, bool), JsError> {
+    fn parse_arrow_body(
+        &mut self,
+        start: u32,
+        is_async: bool,
+        params: &FormalParams,
+    ) -> Result<(Range, ExprId, u32, bool, bool), JsError> {
         if self.at_punct(Punct::LBrace) {
             let saved_allow_in = self.allow_in;
             self.allow_in = true;
-            let parsed = self.parse_function_body_block();
+            let parsed = self.parse_or_preparse_body(start, is_async, false, params, None, true);
             self.allow_in = saved_allow_in;
-            let (range, had_use_strict, span) = parsed?;
-            return Ok((range, ExprId::NONE, span.end, had_use_strict));
+            let (range, had_use_strict, span, preparsed) = parsed?;
+            return Ok((range, ExprId::NONE, span.end, had_use_strict, preparsed));
         }
         let expr = self.parse_assignment_expression()?;
         let end = self.arena.expr(expr).span.end;
-        Ok((Range::EMPTY, expr, end, false))
+        Ok((Range::EMPTY, expr, end, false, false))
     }
 }
 

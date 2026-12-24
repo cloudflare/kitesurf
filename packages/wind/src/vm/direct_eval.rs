@@ -371,9 +371,21 @@ pub(crate) fn indirect_eval(
         ControlFlow::Break(result) => return result,
         ControlFlow::Continue(source) => source,
     };
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
+    let preparse_min_bytes = if !lazy {
+        0
+    } else if vm.lazy_policy.force {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         decode_surrogates,
         proposals: vm.proposals,
+        preparse_min_bytes,
         ..Default::default()
     };
     let mut program =
@@ -384,10 +396,6 @@ pub(crate) fn indirect_eval(
         script: true,
         ..EvalScope::default()
     };
-    let lazy = vm.lazy_enabled
-        && !vm.installing_builtins
-        && !decode_surrogates
-        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
     let (script, arc) = match &source {
         EvalSource::Shared(arc) => {
             let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(arc)));
@@ -548,6 +556,17 @@ fn prepare_direct_eval(
         .collect();
     let class_init = args.b1() & 1 != 0;
     eval_scope.super_call = args.b1() & 4 != 0;
+    let lazy = vm.lazy_enabled
+        && !vm.installing_builtins
+        && !decode_surrogates
+        && source.len() >= MIN_LAZY_EVAL_SOURCE;
+    let preparse_min_bytes = if !lazy {
+        0
+    } else if vm.lazy_policy.force {
+        1
+    } else {
+        vm.lazy_policy.min_bytes
+    };
     let rules = crate::parser::EvalRules {
         allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
         allow_super_call: eval_scope.super_call,
@@ -560,6 +579,7 @@ fn prepare_direct_eval(
         yield_reserved: false,
         proposals: vm.proposals,
         skip_lazy_blocks: true,
+        preparse_min_bytes,
     };
     let mut program =
         crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;
@@ -567,10 +587,6 @@ fn prepare_direct_eval(
         declare_eval_functions(vm, host, &program)?;
     }
     let first = vm.chunks.mark();
-    let lazy = vm.lazy_enabled
-        && !vm.installing_builtins
-        && !decode_surrogates
-        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
     let (script, source) = if lazy {
         let text: std::sync::Arc<str> = match source {
             EvalSource::Shared(arc) => arc,

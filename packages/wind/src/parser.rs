@@ -15,6 +15,7 @@ pub(crate) mod skip_scan;
 mod messages;
 mod module;
 mod pattern;
+mod preparse;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -246,6 +247,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
+    pub(crate) preparse_min_bytes: u32,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
     pub(crate) has_dynamic: bool,
@@ -280,6 +282,22 @@ pub fn parse_script_with_proposals(
     parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
 }
 
+/// Parses a script with proposal syntax and zero-AST preparsing above `preparse_min_bytes`.
+pub fn parse_script_with_lazy(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    proposals: bool,
+    preparse_min_bytes: u32,
+) -> Result<Program, JsError> {
+    let rules = EvalRules {
+        proposals,
+        preparse_min_bytes,
+        ..EvalRules::default()
+    };
+    parse_script_inner(source, atoms, strict, rules).map_err(PError::into_inner)
+}
+
 /// What direct eval or lazy function source may name, taken from enclosing code.
 #[derive(Clone, Default)]
 pub(crate) struct EvalRules {
@@ -294,6 +312,7 @@ pub(crate) struct EvalRules {
     pub(crate) yield_reserved: bool,
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
+    pub(crate) preparse_min_bytes: u32,
 }
 
 pub(crate) fn parse_script_rules(
@@ -325,6 +344,11 @@ fn parse_script_inner(
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
     parser.skip_lazy_blocks = rules.skip_lazy_blocks;
+    parser.preparse_min_bytes = if rules.decode_surrogates {
+        0
+    } else {
+        rules.preparse_min_bytes
+    };
     parser.parse_script_program()
 }
 
@@ -430,6 +454,7 @@ impl<'a> Parser<'a> {
             decode_surrogates: false,
             proposals: false,
             skip_lazy_blocks: false,
+            preparse_min_bytes: 0,
             lazy_refs: None,
             lazy_depth: 0,
             has_dynamic: false,

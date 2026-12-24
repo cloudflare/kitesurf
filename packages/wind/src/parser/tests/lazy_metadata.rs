@@ -58,7 +58,7 @@ fn function_refs_include_outer_and_inner_names() {
 }
 
 #[test]
-fn method_arrow_records_super_and_this_and_method_is_not_allowed() {
+fn method_arrow_records_super_and_this_and_method_is_allowed() {
     let source =
         "class B { get x() { return 1 } } class C extends B { m() { return () => super.x } }";
     let (program, atoms) = parse_program(source, false).expect("parse");
@@ -73,7 +73,7 @@ fn method_arrow_records_super_and_this_and_method_is_not_allowed() {
         .iter()
         .find(|func| func.kind == crate::parser::ast::FunctionKind::Method)
         .expect("method");
-    assert!(!method.lazy.has(LazyBits::ALLOWED));
+    assert!(method.lazy.has(LazyBits::ALLOWED));
 }
 
 #[test]
