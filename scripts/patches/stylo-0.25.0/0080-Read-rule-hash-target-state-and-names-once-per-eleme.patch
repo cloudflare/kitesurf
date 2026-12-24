@@ -28,10 +28,11 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  color/mix.rs                                  |  10 +
  color/to_css.rs                               |  13 +
  data.rs                                       |  32 +-
+ dom.rs                                        |  10 +
  dom_apis.rs                                   | 129 ++--
  invalidation/element/relative_selector.rs     |  17 +-
  invalidation/viewport_units.rs                |  60 +-
- matching.rs                                   |  32 +-
+ matching.rs                                   |  60 +-
  media_queries/media_list.rs                   |  17 +-
  parallel.rs                                   |  66 ++-
  properties/declaration_block.rs               |  11 +-
@@ -48,7 +49,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  style_resolver.rs                             | 119 +++-
  stylesheets/container_rule.rs                 |   6 +
  stylesheets/scope_rule.rs                     |  94 ++-
- stylist.rs                                    | 373 ++++++++++--
+ stylist.rs                                    | 391 +++++++++---
  traversal.rs                                  |  22 +-
  typed_om/mod.rs                               |  22 +
  url/servo.rs                                  |   8 +
@@ -68,7 +69,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/specified/color.rs                     |  10 +
  values/specified/image.rs                     |  17 +
  values/specified/position.rs                  |  10 +
- 45 files changed, 2300 insertions(+), 629 deletions(-)
+ 46 files changed, 2338 insertions(+), 647 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -222,6 +223,34 @@ index a045440..2ba5ac1 100644
              }
          }
 
+diff --git a/dom.rs b/dom.rs
+index 3922b82..08f8577 100644
+--- a/dom.rs
++++ b/dom.rs
+@@ -457,6 +457,13 @@ pub trait TElement:
+         true
+     }
+
++    /// Whether any non-document style rule data (shadow trees or slots) can apply to this
++    /// element. Returning false lets rule-data walks skip those lookups.
++    #[inline]
++    fn has_non_document_style_data(&self) -> bool {
++        true
++    }
++
+     /// Get this node's parent element from the perspective of a restyle
+     /// traversal.
+     fn traversal_parent(&self) -> Option<Self> {
+@@ -883,6 +890,9 @@ pub trait TElement:
+
+         let target = self.ultimate_originating_element();
+         let matches_user_and_content_rules = target.matches_user_and_content_rules();
++        if !target.has_non_document_style_data() {
++            return matches_user_and_content_rules;
++        }
+         let mut doc_rules_apply = matches_user_and_content_rules;
+
+         // Use the same rules to look for the containing host as we do for rule
 diff --git a/dom_apis.rs b/dom_apis.rs
 index 2562835..3d4af44 100644
 --- a/dom_apis.rs
@@ -729,7 +758,7 @@ index 06faeb1..65dd304 100644
 +    )
  }
 diff --git a/matching.rs b/matching.rs
-index f9870c3..b9126e4 100644
+index f9870c3..e0a6034 100644
 --- a/matching.rs
 +++ b/matching.rs
 @@ -12,7 +12,7 @@ use crate::computed_value_flags::ComputedValueFlags;
@@ -749,7 +778,46 @@ index f9870c3..b9126e4 100644
      fn process_animations(
          &self,
          context: &mut StyleContext<Self>,
-@@ -1065,6 +1066,10 @@ pub trait MatchMethods: TElement {
+@@ -550,15 +551,6 @@ trait PrivateMatchMethods: TElement {
+         use crate::animation::AnimationSetKey;
+         use crate::dom::TDocument;
+
+-        let ui = new_resolved_styles.primary_style().get_ui();
+-        if new_resolved_styles.pseudos.is_empty()
+-            && !ui.specifies_animations()
+-            && (old_styles.primary.is_none() || !ui.specifies_transitions())
+-            && context.shared.animations.sets.read().is_empty()
+-        {
+-            return;
+-        }
+-
+         let style_changed = self.process_animations_for_style(
+             context,
+             &mut old_styles.primary,
+@@ -1055,16 +1047,27 @@ pub trait MatchMethods: TElement {
+         mut new_styles: ResolvedElementStyles,
+         important_rules_changed: bool,
+     ) -> RestyleHint {
+-        self.process_animations(
+-            context,
+-            &mut data.styles,
+-            &mut new_styles,
+-            important_rules_changed,
+-        );
++        let ui = new_styles.primary_style().get_ui();
++        if !new_styles.pseudos.is_empty()
++            || ui.specifies_animations()
++            || (data.styles.primary.is_some() && ui.specifies_transitions())
++            || self.may_have_animations()
++        {
++            self.process_animations(
++                context,
++                &mut data.styles,
++                &mut new_styles,
++                important_rules_changed,
++            );
++        }
+
          // First of all, update the styles.
          let old_styles = data.set_styles(new_styles);
 
@@ -760,7 +828,7 @@ index f9870c3..b9126e4 100644
          let new_primary_style = data.styles.primary.as_ref().unwrap();
 
          let is_root = new_primary_style
-@@ -1090,6 +1095,31 @@ pub trait MatchMethods: TElement {
+@@ -1090,6 +1093,31 @@ pub trait MatchMethods: TElement {
          self.finish_restyle_update(context, data, old_styles, is_root)
      }
 
@@ -3417,7 +3485,7 @@ index 836c657..db48daa 100644
              // ALL scope roots to figure out whch one didn't end.
          }
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..9cb6efd 100644
+index 65bc7e1..adfe5ca 100644
 --- a/stylist.rs
 +++ b/stylist.rs
 @@ -16,7 +16,7 @@ use crate::custom_properties::ComputedCustomProperties;
@@ -3497,7 +3565,29 @@ index 65bc7e1..9cb6efd 100644
          invalidations
      }
 
-@@ -1972,6 +1993,18 @@ impl Stylist {
+@@ -1853,7 +1874,20 @@ impl Stylist {
+             CaseSensitivity::CaseSensitive => {},
+         }
+
+-        self.any_applicable_rule_data(element, |data| data.mapped_ids.contains_str(id))
++        let (len_bit, first_bit) = id_masks(id);
++        if !element.has_non_document_style_data() {
++            let user_agent = &self.cascade_data.user_agent.cascade_data.mapped_ids;
++            let user = &self.cascade_data.user.mapped_ids;
++            let author = &self.cascade_data.author.mapped_ids;
++            return user_agent.contains_str_with_masks(id, len_bit, first_bit)
++                || user.contains_str_with_masks(id, len_bit, first_bit)
++                || (element.matches_user_and_content_rules()
++                    && author.contains_str_with_masks(id, len_bit, first_bit));
++        }
++        self.any_applicable_rule_data(element, |data| {
++            data.mapped_ids
++                .contains_str_with_masks(id, len_bit, first_bit)
++        })
+     }
+
+     /// Looks up a CascadeData-dependent rule for a given element.
+@@ -1972,6 +2006,18 @@ impl Stylist {
      where
          E: TElement,
      {
@@ -3516,7 +3606,7 @@ index 65bc7e1..9cb6efd 100644
          let mut matching_context = MatchingContext::new_for_revalidation(
              bloom,
              selector_caches,
-@@ -1989,10 +2022,8 @@ impl Stylist {
+@@ -1989,10 +2035,8 @@ impl Stylist {
          // `each_applicable_non_document_style_rule_data` only visits shadow
          // data when one of these holds; otherwise it returns `true` without
          // visiting anything. Keep that common path out of line.
@@ -3529,7 +3619,7 @@ index 65bc7e1..9cb6efd 100644
          {
              self.match_non_document_revalidation_selectors(
                  element,
-@@ -2003,22 +2034,36 @@ impl Stylist {
+@@ -2003,22 +2047,36 @@ impl Stylist {
              true
          };
 
@@ -3574,7 +3664,7 @@ index 65bc7e1..9cb6efd 100644
                      &mut matching_context,
                      &mut *selectors_matched,
                  );
-@@ -2027,6 +2072,15 @@ impl Stylist {
+@@ -2027,6 +2085,15 @@ impl Stylist {
          result
      }
 
@@ -3590,7 +3680,7 @@ index 65bc7e1..9cb6efd 100644
      /// Visits the shadow-tree revalidation selector maps that apply to `element`.
      #[cold]
      #[inline(never)]
-@@ -2067,6 +2121,56 @@ impl Stylist {
+@@ -2067,6 +2134,56 @@ impl Stylist {
          false
      }
 
@@ -3647,7 +3737,7 @@ index 65bc7e1..9cb6efd 100644
      /// Computes currently active scopes for the given element for revalidation purposes.
      pub fn revalidate_scopes<E: TElement>(
          &self,
-@@ -2643,6 +2747,9 @@ pub(crate) struct RevalidationSelectorAndHashes {
+@@ -2643,6 +2760,9 @@ pub(crate) struct RevalidationSelectorAndHashes {
      selector: Selector<SelectorImpl>,
      pub(crate) selector_offset: usize,
      pub(crate) hashes: AncestorHashes,
@@ -3657,7 +3747,7 @@ index 65bc7e1..9cb6efd 100644
  }
 
  impl RevalidationSelectorAndHashes {
-@@ -2668,13 +2775,78 @@ impl RevalidationSelectorAndHashes {
+@@ -2668,13 +2788,78 @@ impl RevalidationSelectorAndHashes {
              }
          };
 
@@ -3736,7 +3826,7 @@ index 65bc7e1..9cb6efd 100644
      #[inline(always)]
      fn matches_for_revalidation<E: TElement>(
          &self,
-@@ -2697,16 +2869,26 @@ impl RevalidationSelectorAndHashes {
+@@ -2697,16 +2882,26 @@ impl RevalidationSelectorAndHashes {
          matching_context: &mut MatchingContext<E::Impl>,
      ) -> bool {
          if self.selector_offset != 0 {
@@ -3770,7 +3860,17 @@ index 65bc7e1..9cb6efd 100644
  }
 
  impl SelectorMapEntry for RevalidationSelectorAndHashes {
-@@ -3167,7 +3349,7 @@ impl ScopeConditionReference {
+@@ -2745,8 +2940,7 @@ impl MappedIds {
+
+     #[cfg(feature = "servo")]
+     #[inline]
+-    fn contains_str(&self, id: &str) -> bool {
+-        let (len_bit, first_bit) = id_masks(id);
++    fn contains_str_with_masks(&self, id: &str, len_bit: u64, first_bit: u64) -> bool {
+         (self.len_mask & len_bit) != 0
+             && (self.first_mask & first_bit) != 0
+             && self.set.contains(&crate::selector_map::StrAtomKey(id))
+@@ -3167,7 +3361,7 @@ impl ScopeConditionReference {
  /// All potential sscope root candidates.
  pub struct ScopeRootCandidates {
      /// List of scope root candidates.
@@ -3779,7 +3879,7 @@ index 65bc7e1..9cb6efd 100644
      /// Is the scope condition matching these candidates trivial? See `ScopeBoundsWithHashes::is_trivial`.
      pub is_trivial: bool,
  }
-@@ -3175,7 +3357,7 @@ pub struct ScopeRootCandidates {
+@@ -3175,7 +3369,7 @@ pub struct ScopeRootCandidates {
  impl Default for ScopeRootCandidates {
      fn default() -> Self {
          Self {
@@ -3788,7 +3888,7 @@ index 65bc7e1..9cb6efd 100644
              is_trivial: true,
          }
      }
-@@ -3184,7 +3366,7 @@ impl Default for ScopeRootCandidates {
+@@ -3184,7 +3378,7 @@ impl Default for ScopeRootCandidates {
  impl ScopeRootCandidates {
      fn empty(is_trivial: bool) -> Self {
          Self {
@@ -3797,7 +3897,7 @@ index 65bc7e1..9cb6efd 100644
              is_trivial,
          }
      }
-@@ -3197,6 +3379,7 @@ pub struct ScopeBoundWithHashes {
+@@ -3197,6 +3391,7 @@ pub struct ScopeBoundWithHashes {
      #[ignore_malloc_size_of = "Arc"]
      selectors: SelectorList<SelectorImpl>,
      hashes: SmallVec<[AncestorHashes; 1]>,
@@ -3805,7 +3905,7 @@ index 65bc7e1..9cb6efd 100644
  }
 
  impl ScopeBoundWithHashes {
-@@ -3205,7 +3388,12 @@ impl ScopeBoundWithHashes {
+@@ -3205,7 +3400,12 @@ impl ScopeBoundWithHashes {
          for selector in selectors.slice() {
              hashes.push(AncestorHashes::new(selector, quirks_mode));
          }
@@ -3819,7 +3919,7 @@ index 65bc7e1..9cb6efd 100644
      }
 
      fn new_no_hash(selectors: SelectorList<SelectorImpl>) -> Self {
-@@ -3216,7 +3404,22 @@ impl ScopeBoundWithHashes {
+@@ -3216,7 +3416,22 @@ impl ScopeBoundWithHashes {
                  packed_hashes: [0, 0, 0],
              })
              .collect();
@@ -3843,7 +3943,7 @@ index 65bc7e1..9cb6efd 100644
      }
  }
 
-@@ -3336,7 +3539,7 @@ where
+@@ -3336,7 +3551,7 @@ where
              }
          }
          (
@@ -3852,7 +3952,7 @@ index 65bc7e1..9cb6efd 100644
              scope_start_matches_shadow_host(&start.selectors),
          )
      } else {
-@@ -3374,7 +3577,7 @@ where
+@@ -3374,7 +3589,7 @@ where
              scope_subject_map,
          )
      } else {
@@ -3861,7 +3961,7 @@ index 65bc7e1..9cb6efd 100644
          for activation in outer_result.candidates {
              let mut this_result = collect_scope_roots(
                  *element,
-@@ -3394,7 +3597,7 @@ where
+@@ -3394,7 +3609,7 @@ where
      }
 
      let candidates = if let Some(end) = bounds.end.as_ref() {
@@ -3870,7 +3970,7 @@ index 65bc7e1..9cb6efd 100644
          // If any scope-end selector matches, we're not in scope.
          for scope_root in potential_scope_roots {
              if end
-@@ -3981,11 +4184,10 @@ impl CascadeData {
+@@ -3981,11 +4196,10 @@ impl CascadeData {
          self.scope_conditions.len() > 1 || self.container_conditions.len() > 1
      }
 
@@ -3883,7 +3983,7 @@ index 65bc7e1..9cb6efd 100644
          stylist: &Stylist,
          element: E,
          context: &mut MatchingContext<E::Impl>,
-@@ -3993,26 +4195,45 @@ impl CascadeData {
+@@ -3993,26 +4207,45 @@ impl CascadeData {
      where
          E: TElement,
      {
@@ -3943,7 +4043,7 @@ index 65bc7e1..9cb6efd 100644
      }
 
      #[cold]
-@@ -4324,22 +4545,19 @@ impl CascadeData {
+@@ -4324,22 +4557,19 @@ impl CascadeData {
          Ok(())
      }
 
@@ -3969,7 +4069,7 @@ index 65bc7e1..9cb6efd 100644
          for rule in rules {
              // Handle leaf rules first, as those are by far the most common
              // ones, and are always effective, so we can skip some checks.
-@@ -4631,12 +4849,29 @@ impl CascadeData {
+@@ -4631,12 +4861,29 @@ impl CascadeData {
                      }
                  },
                  CssRule::Container(ref rule) => {
@@ -4004,7 +4104,7 @@ index 65bc7e1..9cb6efd 100644
                      containing_rule_state.container_condition_id = id;
 
                      if rebuild_kind.should_rebuild_invalidation() {
-@@ -4675,7 +4910,7 @@ impl CascadeData {
+@@ -4675,7 +4922,7 @@ impl CascadeData {
                          containing_rule_state.saw_implicit_scope_root = true;
                          // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
                          // root here should be safe.
@@ -4013,7 +4113,7 @@ index 65bc7e1..9cb6efd 100644
                              matches_shadow_host = root.matches_shadow_host();
                              match root {
                                  ImplicitScopeRoot::InLightTree(_)
-@@ -4723,7 +4958,15 @@ impl CascadeData {
+@@ -4723,7 +4970,15 @@ impl CascadeData {
                              .add_bound_start(&selectors.selectors, quirks_mode);
                      }
 
@@ -4030,7 +4130,7 @@ index 65bc7e1..9cb6efd 100644
                      self.scope_conditions.push(ScopeConditionReference {
                          parent: containing_rule_state.containing_scope_rule_state.id,
                          condition: Some(replaced),
-@@ -4750,7 +4993,7 @@ impl CascadeData {
+@@ -4750,7 +5005,7 @@ impl CascadeData {
                      children.iter(),
                      device,
                      quirks_mode,
@@ -4039,7 +4139,7 @@ index 65bc7e1..9cb6efd 100644
                      sheet_index,
                      guard,
                      rebuild_kind,
-@@ -4846,7 +5089,7 @@ impl CascadeData {
+@@ -4846,7 +5101,7 @@ impl CascadeData {
              contents.rules(guard).iter(),
              device,
              quirks_mode,
@@ -4048,7 +4148,7 @@ index 65bc7e1..9cb6efd 100644
              sheet_index,
              guard,
              rebuild_kind,
-@@ -5372,7 +5615,7 @@ impl Rule {
+@@ -5372,7 +5627,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.

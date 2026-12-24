@@ -565,9 +565,10 @@ impl<'a> WaveNode<'a> {
                 flags |= CANDIDATE_MAY_MATCH_ID_RULES;
             }
         }
-        if self.containing_shadow().is_some()
-            || el.shadow_root().is_some()
-            || (!doc.assigned_slot.is_empty() && doc.assigned_slot.contains_key(&self.id))
+        if (doc.has_shadow_roots() || !doc.assigned_slot.is_empty())
+            && (self.containing_shadow().is_some()
+                || el.shadow_root().is_some()
+                || (!doc.assigned_slot.is_empty() && doc.assigned_slot.contains_key(&self.id)))
         {
             flags |= CANDIDATE_HAS_SHADOW_OR_SLOT;
         }
@@ -1846,6 +1847,10 @@ impl<'doc> TElement for WaveNode<'doc> {
         Some(el.stylo_data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
+    #[inline] fn has_non_document_style_data(&self) -> bool {
+        let doc = self.doc();
+        doc.has_shadow_roots() || !doc.assigned_slot.is_empty()
+    }
     #[inline(always)] fn may_have_animations(&self) -> bool {
         self.element().is_some_and(|el| el.may_have_animations())
     }
