@@ -4,6 +4,7 @@
 
 //! Bit-exact ASCII advances for advance-only measurement, built from the shaper itself.
 
+use rustc_hash::FxHashMap;
 use wave_text::shape::{CapsMode, ShapeContext, ShapeFeatures, ShapeRunParams, ShapedBuffer, Shaper};
 
 const FIRST: u8 = 0x20;
@@ -42,13 +43,32 @@ struct LutKey {
     ligatures: bool,
 }
 
+/// Exact scaled advances of one interacting pair, from shaping the pair alone.
+#[derive(Clone, Copy, Debug)]
+struct PairKern {
+    /// Scaled advance of the first glyph when followed by the second.
+    first: f32,
+    /// Scaled advance of the second glyph when preceded by the first.
+    second: f32,
+    /// Bit 0: first differs from its single-character advance; bit 1: second does.
+    flags: u8,
+}
+
 #[derive(Debug)]
 struct AsciiEntry {
     key: LutKey,
     /// None when the font is not additive over ASCII, so later runs skip the probes.
     lut: Option<AsciiAdvanceLut>,
-    /// One bit per ordered pair of printable ASCII bytes checked as non-interacting.
+    /// One bit per ordered pair of printable ASCII bytes checked with no advance effect.
     verified: [u64; PAIR_WORDS],
+    /// One bit per ordered pair of printable ASCII bytes accepted as a kerning pair.
+    kerned: [u64; PAIR_WORDS],
+    /// Interacting pairs resolved once: additive kerning, or None to leave them to shaping.
+    pairs: FxHashMap<u16, Option<PairKern>>,
+    /// Neutral neighbour before a character, 0 unknown, 0xff none found.
+    neutral_before: [u8; COUNT],
+    /// Neutral neighbour after a character, 0 unknown, 0xff none found.
+    neutral_after: [u8; COUNT],
 }
 
 /// ASCII advance tables of one layout pass, invalidated when the font registry changes.
@@ -95,19 +115,27 @@ impl AsciiLuts {
                     key,
                     lut,
                     verified: [0; PAIR_WORDS],
+                    kerned: [0; PAIR_WORDS],
+                    pairs: FxHashMap::default(),
+                    neutral_before: [0; COUNT],
+                    neutral_after: [0; COUNT],
                 });
                 self.entries.len() - 1
             }
         };
         let entry = &mut self.entries[index];
-        let lut = match entry.lut {
-            Some(lut) => lut,
-            None => return None,
+        let Some(lut) = entry.lut.as_ref() else {
+            return None;
         };
+        let mut has_kern = false;
         for (offset, window) in bytes.windows(2).enumerate() {
             let bit = usize::from(window[0] - FIRST) * COUNT + usize::from(window[1] - FIRST);
             let (word, mask) = (bit / 64, 1u64 << (bit % 64));
             if entry.verified[word] & mask != 0 {
+                continue;
+            }
+            if entry.kerned[word] & mask != 0 {
+                has_kern = true;
                 continue;
             }
             if shaper.graphemes_interact(
@@ -115,16 +143,44 @@ impl AsciiLuts {
                 &text[offset..offset + 1],
                 &text[offset + 1..offset + 2],
             ) {
-                return None;
+                let pair = u16::from(window[0]) << 8 | u16::from(window[1]);
+                let cached = entry.pairs.get(&pair).copied();
+                let kern = match cached {
+                    Some(kern) => kern,
+                    None => {
+                        let built = build_pair(
+                            shaper,
+                            params,
+                            features,
+                            lut,
+                            window[0],
+                            window[1],
+                            scratch,
+                            &mut entry.neutral_before,
+                            &mut entry.neutral_after,
+                        );
+                        entry.pairs.insert(pair, built);
+                        built
+                    }
+                };
+                let Some(kern) = kern else {
+                    return None;
+                };
+                if kern.flags == 0 {
+                    entry.verified[word] |= mask;
+                } else {
+                    entry.kerned[word] |= mask;
+                    has_kern = true;
+                }
+            } else {
+                entry.verified[word] |= mask;
             }
-            entry.verified[word] |= mask;
         }
-        let (width, trailing) = sum_advances(&lut, bytes, trim);
-        let (first, last, widest) = if clusters {
-            extents(&lut, bytes)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
+        if has_kern {
+            return sum_kerned(lut, &entry.pairs, bytes, trim, clusters);
+        }
+        let (width, trailing) = sum_advances(lut, bytes, trim);
+        let (first, last, widest) = extents(lut, bytes, clusters);
         Some((width, trailing, first, last, widest))
     }
 }
@@ -287,7 +343,10 @@ fn has_pair_interaction(shaper: &mut Shaper, params: &ShapeRunParams<'_>, probe:
     })
 }
 
-fn extents(lut: &AsciiAdvanceLut, bytes: &[u8]) -> (f32, f32, f32) {
+fn extents(lut: &AsciiAdvanceLut, bytes: &[u8], clusters: bool) -> (f32, f32, f32) {
+    if !clusters {
+        return (0.0, 0.0, 0.0);
+    }
     let first = lut.advances[usize::from(bytes[0] - FIRST)];
     let last = lut.advances[usize::from(bytes[bytes.len() - 1] - FIRST)];
     let mut widest = 0.0f32;
@@ -307,4 +366,209 @@ fn sum_advances(lut: &AsciiAdvanceLut, bytes: &[u8], trim: usize) -> (f32, f32) 
         }
     }
     (total, trailing)
+}
+
+/// Sum the per-glyph advances of an ASCII word with verified kerning pairs applied.
+/// Returns None when one glyph has both a left and a right adjustment that cannot add up.
+fn sum_kerned(
+    lut: &AsciiAdvanceLut,
+    pairs: &FxHashMap<u16, Option<PairKern>>,
+    bytes: &[u8],
+    trim: usize,
+    clusters: bool,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let (mut total, mut trailing) = (0.0f32, 0.0f32);
+    let (mut first, mut last, mut widest) = (0.0f32, 0.0f32, 0.0f32);
+    let mut left: Option<PairKern> = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let right = bytes
+            .get(index + 1)
+            .and_then(|&next| pairs.get(&(u16::from(byte) << 8 | u16::from(next))))
+            .copied()
+            .flatten();
+        let advance = glyph_advance(lut, byte, left, right)?;
+        left = right;
+        if index == 0 {
+            first = advance;
+        }
+        last = advance;
+        widest = widest.max(advance);
+        total += advance;
+        if index >= trim {
+            trailing += advance;
+        }
+    }
+    let (first, last, widest) = clusters
+        .then_some((first, last, widest))
+        .unwrap_or_default();
+    Some((total, trailing, first, last, widest))
+}
+
+fn glyph_advance(
+    lut: &AsciiAdvanceLut,
+    byte: u8,
+    left: Option<PairKern>,
+    right: Option<PairKern>,
+) -> Option<f32> {
+    let right = right.filter(|kern| kern.flags & 1 != 0);
+    let left = left.filter(|kern| kern.flags & 2 != 0);
+    match (left, right) {
+        (Some(_), Some(_)) => None,
+        (None, Some(kern)) => Some(kern.first),
+        (Some(kern), None) => Some(kern.second),
+        (None, None) => Some(lut.advances[usize::from(byte - FIRST)]),
+    }
+}
+
+/// Resolve one interacting pair as additive kerning, or None to leave it to shaping.
+fn build_pair(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    lut: &AsciiAdvanceLut,
+    first: u8,
+    second: u8,
+    scratch: &mut ShapedBuffer,
+    neutral_before: &mut [u8; COUNT],
+    neutral_after: &mut [u8; COUNT],
+) -> Option<PairKern> {
+    if first == b' ' || second == b' ' {
+        return None;
+    }
+    let (first_advance, second_advance) =
+        pair_advances(shaper, params, features, first, second, scratch)?;
+    let mut flags = 0u8;
+    if first_advance.to_bits() != lut.advances[usize::from(first - FIRST)].to_bits() {
+        flags |= 1;
+    }
+    if second_advance.to_bits() != lut.advances[usize::from(second - FIRST)].to_bits() {
+        flags |= 2;
+    }
+    let kern = PairKern {
+        first: first_advance,
+        second: second_advance,
+        flags,
+    };
+    let before = neutral_neighbor(shaper, params, neutral_before, first, true)?;
+    let after = neutral_neighbor(shaper, params, neutral_after, second, false)?;
+    let base_before = lut.advances[usize::from(before - FIRST)];
+    let base_after = lut.advances[usize::from(after - FIRST)];
+    let ok = probe_three(
+        shaper,
+        params,
+        features,
+        [before, first, second],
+        [base_before, kern.first, kern.second],
+        scratch,
+    ) && probe_three(
+        shaper,
+        params,
+        features,
+        [first, second, after],
+        [kern.first, kern.second, base_after],
+        scratch,
+    );
+    ok.then_some(kern)
+}
+
+/// Scaled advances of the two glyphs that the pair shapes to, when it does not ligate.
+fn pair_advances(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    first: u8,
+    second: u8,
+    scratch: &mut ShapedBuffer,
+) -> Option<(f32, f32)> {
+    let bytes = [first, second];
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut out = [0.0f32; 2];
+    probe_advances(shaper, params, features, text, &mut out, scratch).then_some((out[0], out[1]))
+}
+
+/// Check that a three-character probe shapes to the predicted glyph advances.
+fn probe_three(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    text: [u8; 3],
+    expected: [f32; 3],
+    scratch: &mut ShapedBuffer,
+) -> bool {
+    let Ok(text) = std::str::from_utf8(&text) else {
+        return false;
+    };
+    let mut out = [0.0f32; 3];
+    probe_advances(shaper, params, features, text, &mut out, scratch)
+        && out
+            .iter()
+            .zip(expected)
+            .all(|(got, want)| got.to_bits() == want.to_bits())
+}
+
+/// Shape a short ASCII probe out of the word cache and collect each glyph's advance.
+fn probe_advances(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    text: &str,
+    out: &mut [f32],
+    scratch: &mut ShapedBuffer,
+) -> bool {
+    let probe_params = ShapeRunParams {
+        text,
+        source_offset: 0,
+        word_spacing: 1.0,
+        ..*params
+    };
+    let (glyph_mark, run_mark) = (scratch.glyphs.len(), scratch.runs.len());
+    shaper.shape_run_with_features(probe_params, features, scratch);
+    let glyphs = &scratch.glyphs[glyph_mark..];
+    let ok = glyphs.len() == out.len()
+        && glyphs
+            .iter()
+            .enumerate()
+            .all(|(index, glyph)| glyph.cluster == index as u32 && glyph.x_advance.is_finite());
+    if ok {
+        for (slot, glyph) in out.iter_mut().zip(glyphs) {
+            *slot = glyph.x_advance;
+        }
+    }
+    scratch.glyphs.truncate(glyph_mark);
+    scratch.runs.truncate(run_mark);
+    ok
+}
+
+/// A printable non-space byte that shapes apart from `ch` on the given side.
+fn neutral_neighbor(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    table: &mut [u8; COUNT],
+    ch: u8,
+    before: bool,
+) -> Option<u8> {
+    let slot = &mut table[usize::from(ch - FIRST)];
+    if *slot == 0 {
+        *slot = u8::MAX;
+        for candidate in FIRST..=LAST {
+            if candidate == b' ' || candidate == ch {
+                continue;
+            }
+            let (left, right) = if before {
+                (candidate, ch)
+            } else {
+                (ch, candidate)
+            };
+            let pair = [left, right];
+            let Ok(pair) = std::str::from_utf8(&pair) else {
+                continue;
+            };
+            if !shaper.graphemes_interact(*params, &pair[..1], &pair[1..]) {
+                *slot = candidate;
+                break;
+            }
+        }
+    }
+    let found = *slot;
+    (found != u8::MAX).then_some(found)
 }
