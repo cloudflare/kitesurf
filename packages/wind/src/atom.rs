@@ -333,6 +333,7 @@ pub struct AtomTable {
     /// parses, because clearing it for every short function would cost more than it saves.
     last_users: Vec<u32>,
     users: u32,
+    has_known_names: bool,
 }
 
 impl AtomTable {
@@ -351,7 +352,20 @@ impl AtomTable {
         for byte in 0..0x80_u8 {
             table.intern(char::from(byte).encode_utf8(&mut [0; 4]));
         }
+        table.has_known_names = true;
         table
+    }
+
+    #[inline(always)]
+    fn static_atom(&self, bytes: &[u8]) -> Option<Atom> {
+        if !self.has_known_names || bytes.len() > 1 {
+            return None;
+        }
+        match bytes {
+            [] => Some(Atom(Atom::FIRST_TEXT)),
+            [byte] if *byte < 0x80 => Some(Atom(Atom::FIRST_TEXT + 1 + u32::from(*byte))),
+            _ => None,
+        }
     }
 
     /// Reserves room for roughly `additional` more atoms before parsing.
@@ -375,8 +389,12 @@ impl AtomTable {
     pub fn intern(&mut self, s: &str) -> Atom {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
-        let hash = hash_bytes(s.as_bytes());
-        match self.find_hashed(hash, s.as_bytes()) {
+        let bytes = s.as_bytes();
+        if let Some(atom) = self.static_atom(bytes) {
+            return atom;
+        }
+        let hash = hash_bytes(bytes);
+        match self.find_hashed(hash, bytes) {
             Some(atom) => atom,
             None => self.add(hash, s),
         }
@@ -401,6 +419,9 @@ impl AtomTable {
     pub(crate) fn enter(&mut self, name: &[u8]) -> (Atom, bool) {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
+        if let Some(atom) = self.static_atom(name) {
+            return (atom, false);
+        }
         let hash = hash_bytes(name);
         match self.find_hashed(hash, name) {
             Some(atom) => (atom, false),
@@ -466,6 +487,9 @@ impl AtomTable {
     }
 
     pub(crate) fn find_bytes(&self, name: &[u8]) -> Option<Atom> {
+        if let Some(atom) = self.static_atom(name) {
+            return Some(atom);
+        }
         self.find_hashed(hash_bytes(name), name)
     }
 
@@ -522,10 +546,14 @@ impl AtomTable {
             free,
             live_count,
             reclaims,
+            has_known_names,
             ..
         } = self;
         let mut freed = 0usize;
         for id in 0..offsets.len() {
+            if *has_known_names && id < Atom::KNOWN_COUNT as usize {
+                continue;
+            }
             let (offset, len) = offsets[id];
             if offset == FREE_OFFSET {
                 continue;
@@ -665,6 +693,47 @@ mod tests {
         assert_eq!(Atom::of_static(StringId(StringId::FIRST_DYNAMIC)), None);
         assert_eq!(table.intern("longer").static_text(), None);
         assert_eq!(Atom::OWN_KEYS.static_text(), None);
+    }
+
+    #[test]
+    fn static_ascii_fast_path_matches_intern_enter_find_and_survives_reclaim() {
+        let mut table = AtomTable::with_known_names();
+        let mut cases = vec![(String::new(), StringId::EMPTY)];
+        for byte in 0..0x80_u8 {
+            cases.push((char::from(byte).to_string(), StringId(u32::from(byte) + 1)));
+        }
+        for (s, id) in &cases {
+            let expected = Atom::of_static(*id).unwrap();
+            assert_eq!(table.intern(s), expected);
+            assert_eq!(table.enter(s.as_bytes()), (expected, false));
+            assert_eq!(table.find(s), Some(expected));
+            assert_eq!(table.find_bytes(s.as_bytes()), Some(expected));
+            assert_eq!(table.resolve(expected), Some(s.as_str()));
+        }
+        assert_eq!(table.find_bytes(&[0x80]), None);
+        assert_eq!(table.find("é"), None);
+        let (atom, is_new) = table.enter("é".as_bytes());
+        assert!(is_new);
+        assert_eq!(table.find("é"), Some(atom));
+        let dead = table.intern("temporary_name");
+        let live = vec![false; table.len()];
+        assert_eq!(table.reclaim(&live), 2);
+        assert_eq!(table.resolve(dead), None);
+        assert_eq!(table.find("é"), None);
+        let empty = Atom::of_static(StringId::EMPTY).unwrap();
+        let a = Atom::of_static(StringId(u32::from(b'a') + 1)).unwrap();
+        let del = Atom::of_static(StringId(128)).unwrap();
+        assert_eq!(table.resolve(empty), Some(""));
+        assert_eq!(table.resolve(a), Some("a"));
+        assert_eq!(table.resolve(del), Some("\x7f"));
+        let a_again = table.intern("a");
+        assert_eq!(table.resolve(a_again), Some("a"));
+        assert_eq!(table.find("\x7f"), Some(del));
+        assert_eq!(table.resolve(Atom::PROTOTYPE), Some("prototype"));
+        assert_eq!(table.live_len(), Atom::KNOWN_COUNT as usize);
+        let empty_table = AtomTable::new();
+        assert_eq!(empty_table.find("a"), None);
+        assert_eq!(empty_table.find(""), None);
     }
 
     #[test]
