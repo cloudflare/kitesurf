@@ -1398,7 +1398,7 @@ impl RecordingScene {
                 let content_hash = if encoded_payload {
                     blob_content_hash(&img.data)
                 } else {
-                    image_hash_u64(rgba)
+                    image_content_hash(&img.data)
                 };
                 mix64(content_hash ^ ((img.width as u64) << 32), img.height)
             }
@@ -2592,14 +2592,25 @@ fn extract_glyph_outline(
 
 const MAX_CACHED_BLOB_HASHES: usize = 256;
 
-type BlobHashCache = HashMap<(usize, usize), (WeakBlob<u8>, u64)>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BlobHashKind {
+    Fx,
+    Image,
+}
+
+type BlobHashKey = (usize, usize, BlobHashKind);
+type BlobHashCache = HashMap<BlobHashKey, (WeakBlob<u8>, u64)>;
 
 thread_local! {
     static BLOB_HASH_CACHE: std::cell::RefCell<BlobHashCache> =
         std::cell::RefCell::new(HashMap::new());
 }
 
-fn insert_blob_hash(cache: &mut BlobHashCache, key: (usize, usize), blob: &Blob<u8>, hash: u64) {
+fn blob_hash_key(blob: &Blob<u8>, kind: BlobHashKind) -> BlobHashKey {
+    (blob.data().as_ptr() as usize, blob.len(), kind)
+}
+
+fn insert_blob_hash(cache: &mut BlobHashCache, key: BlobHashKey, blob: &Blob<u8>, hash: u64) {
     if cache.len() >= MAX_CACHED_BLOB_HASHES {
         cache.retain(|_, (owner, _)| owner.upgrade().is_some());
         if cache.len() >= MAX_CACHED_BLOB_HASHES {
@@ -2609,16 +2620,12 @@ fn insert_blob_hash(cache: &mut BlobHashCache, key: (usize, usize), blob: &Blob<
     cache.insert(key, (blob.downgrade(), hash));
 }
 
-/// Remember `hash` for `blob` so the first paint does not hash its bytes again.
-pub(crate) fn remember_blob_hash(blob: &Blob<u8>, hash: u64) {
-    let key = (blob.data().as_ptr() as usize, blob.len());
-    BLOB_HASH_CACHE.with(|c| insert_blob_hash(&mut c.borrow_mut(), key, blob, hash));
-}
-
-/// Content hash of `blob`, remembered by address while its data is alive. A freed address can be
-/// reused by other data, so an entry whose blob is gone never counts.
-pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
-    let key = (blob.data().as_ptr() as usize, blob.len());
+fn cached_blob_hash(
+    blob: &Blob<u8>,
+    kind: BlobHashKind,
+    compute: impl FnOnce(&[u8]) -> u64,
+) -> u64 {
+    let key = blob_hash_key(blob, kind);
     BLOB_HASH_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if let Some((owner, hash)) = cache.get(&key) {
@@ -2626,10 +2633,35 @@ pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
                 return *hash;
             }
         }
-        let hash = fx_hash_u64(blob.data());
+        let hash = compute(blob.data());
         insert_blob_hash(&mut cache, key, blob, hash);
         hash
     })
+}
+
+/// Remember `hash` for `blob` so the first paint does not hash its bytes again.
+pub(crate) fn remember_blob_hash(blob: &Blob<u8>, hash: u64) {
+    let key = blob_hash_key(blob, BlobHashKind::Fx);
+    BLOB_HASH_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if let Some((owner, _)) = cache.get(&key) {
+            if owner.upgrade().is_some() {
+                return;
+            }
+        }
+        insert_blob_hash(&mut cache, key, blob, hash);
+    });
+}
+
+/// Content hash of `blob`, remembered by address while its data is alive. A freed address can be
+/// reused by other data, so an entry whose blob is gone never counts.
+pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
+    cached_blob_hash(blob, BlobHashKind::Fx, fx_hash_u64)
+}
+
+/// Raw RGBA content hash of `blob`, cached the same way so a repaint does not rehash pixels.
+fn image_content_hash(blob: &Blob<u8>) -> u64 {
+    cached_blob_hash(blob, BlobHashKind::Image, image_hash_u64)
 }
 
 fn mix_coord_hash(blob_h: u64, coord_bytes: &[u8]) -> u64 {
@@ -2937,6 +2969,22 @@ mod tests {
             let second = Blob::from(vec![!round as u8; 4096]);
             reused += u32::from(second.data().as_ptr() == address);
             assert_eq!(blob_content_hash(&second), fx_hash_u64(second.data()));
+        }
+        assert!(reused > 0, "the allocator never reused an address");
+    }
+
+    #[test]
+    fn a_reused_image_address_gets_its_new_hash() {
+        let mut reused = 0;
+        for round in 0..200u32 {
+            let first = Blob::from(vec![round as u8; 4096]);
+            let address = first.data().as_ptr();
+            assert_eq!(image_content_hash(&first), image_hash_u64(first.data()));
+            drop(first);
+
+            let second = Blob::from(vec![!round as u8; 4096]);
+            reused += u32::from(second.data().as_ptr() == address);
+            assert_eq!(image_content_hash(&second), image_hash_u64(second.data()));
         }
         assert!(reused > 0, "the allocator never reused an address");
     }

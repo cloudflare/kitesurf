@@ -35,7 +35,7 @@ use wave_paint::{
 use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
-use crate::paint::scene_record::{mix64, RecordingScene, ENGINE_KEY_MARKER};
+use crate::paint::scene_record::{mix64, remember_blob_hash, RecordingScene, ENGINE_KEY_MARKER};
 use crate::svg_snapshot::{decode_svg_raster, image_transform};
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
@@ -791,7 +791,7 @@ impl<'a> WaveRecordingSink<'a> {
         let Some(transform) = self.image_transform(rect, width, height) else {
             return;
         };
-        if let Some(data) = raster_blob(rgba, hash) {
+        if let Some(data) = raster_blob(rgba, width, height, hash) {
             self.paint_image_blob(transform, width, height, data);
         }
     }
@@ -1841,7 +1841,7 @@ impl PaintSink for WaveRecordingSink<'_> {
         if !edges.iter().all(|edge| edge.is_finite()) {
             return true;
         }
-        let Some(data) = raster_blob(rgba, image_hash) else {
+        let Some(data) = raster_blob(rgba, width, height, image_hash) else {
             return true;
         };
         let [x0, y0, x1, y1] = edges.map(f64::from);
@@ -2284,9 +2284,16 @@ fn scene_part(part: PaintPartKind) -> Option<ScenePart> {
     }
 }
 
-fn raster_blob(rgba: &Arc<Vec<u8>>, hash: u64) -> Option<Blob<u8>> {
+fn raster_blob(rgba: &Arc<Vec<u8>>, width: u32, height: u32, hash: u64) -> Option<Blob<u8>> {
     if !rgba.is_empty() {
-        return Some(Blob::new(rgba.clone()));
+        let blob = Blob::new(rgba.clone());
+        let raw_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if raw_len != Some(rgba.len()) {
+            remember_blob_hash(&blob, hash);
+        }
+        return Some(blob);
     }
     if hash & ENGINE_KEY_MARKER == 0 {
         return None;
