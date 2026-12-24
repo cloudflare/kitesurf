@@ -45,11 +45,20 @@ impl ChangedStructs {
     }
 }
 
-/// Defines `classify`, which compares only the listed longhands of the style structs that differ.
-/// Logical longhands are absent: they share the value of a physical one, and a new writing mode
-/// is itself a layout change.
+/// What one style struct contributes to a restyle, after its shared `Arc` check.
+#[derive(Clone, Copy, PartialEq)]
+enum StructDiff {
+    Same,
+    Paint,
+    Ink,
+    Layout,
+}
+
+/// Defines `classify`, which checks each style struct by `Arc` identity first and only calls the
+/// outlined `#[inline(never)]` diff for the structs that differ. Logical longhands are absent:
+/// they share the value of a physical one, and a new writing mode is itself a layout change.
 macro_rules! classified_longhands {
-    ($($getter:ident: layout [$($layout:ident)*], overflow [$($overflow:ident)*];)*) => {
+    ($($getter:ident => $diff:ident: layout [$($layout:ident)*], overflow [$($overflow:ident)*];)*) => {
         fn classify(
             old_style: &ComputedValues,
             new_style: &ComputedValues,
@@ -58,27 +67,54 @@ macro_rules! classified_longhands {
             let mut change = StyleChange::None;
             let mut structs = ChangedStructs::default();
             $({
-                let (old, new) = (old_style.$getter(), new_style.$getter());
-                if !std::ptr::eq(old, new) && old != new {
-                    structs.note(stringify!($getter));
-                    if change == StyleChange::None {
-                        change = StyleChange::Paint;
+                if !std::ptr::eq(old_style.$getter(), new_style.$getter()) {
+                    let found = $diff(old_style, new_style, buffers, change != StyleChange::Ink);
+                    if found != StructDiff::Same {
+                        structs.note(stringify!($getter));
+                        match found {
+                            StructDiff::Layout => return (StyleChange::Layout, structs),
+                            StructDiff::Ink => change = StyleChange::Ink,
+                            StructDiff::Paint if change == StyleChange::None => {
+                                change = StyleChange::Paint;
+                            }
+                            _ => {}
+                        }
                     }
-                    $(if old.$layout != new.$layout
-                        && serializes_differently(old_style, new_style, stringify!($layout), buffers)
-                    {
-                        return (StyleChange::Layout, structs);
-                    })*
-                    $(if change != StyleChange::Ink
-                        && old.$overflow != new.$overflow
-                        && serializes_differently(old_style, new_style, stringify!($overflow), buffers)
-                    {
-                        change = StyleChange::Ink;
-                    })*
                 }
             })*
             (change, structs)
         }
+
+        $(
+            /// Compares only the listed longhands of one differing style struct.
+            #[inline(never)]
+            fn $diff(
+                old_style: &ComputedValues,
+                new_style: &ComputedValues,
+                buffers: &mut Option<(String, String)>,
+                want_ink: bool,
+            ) -> StructDiff {
+                let (old, new) = (old_style.$getter(), new_style.$getter());
+                let mut differs = false;
+                $(if old.$layout != new.$layout {
+                    differs = true;
+                    if serializes_differently(old_style, new_style, stringify!($layout), buffers) {
+                        return StructDiff::Layout;
+                    }
+                })*
+                $(if want_ink && old.$overflow != new.$overflow {
+                    differs = true;
+                    if serializes_differently(old_style, new_style, stringify!($overflow), buffers) {
+                        return StructDiff::Ink;
+                    }
+                })*
+                if differs || old != new {
+                    StructDiff::Paint
+                } else {
+                    StructDiff::Same
+                }
+            }
+        )*
 
         #[cfg(test)]
         const FIELDS: &[&str] = &[$($(stringify!($layout),)* $(stringify!($overflow),)*)*];
@@ -86,13 +122,13 @@ macro_rules! classified_longhands {
 }
 
 classified_longhands! {
-    get_background: layout [], overflow [];
-    get_border: layout [
+    get_background => diff_background: layout [], overflow [];
+    get_border => diff_border: layout [
         border_bottom_style border_bottom_width border_left_style border_left_width
         border_right_style border_right_width border_top_style border_top_width
         box_decoration_break
     ], overflow [];
-    get_box: layout [
+    get_box => diff_box: layout [
         _servo_top_layer alignment_baseline baseline_shift baseline_source block_step_align
         block_step_insert block_step_round block_step_size break_after break_before break_inside
         clear contain container_type content_visibility display fit_tolerance float line_clamp
@@ -102,17 +138,17 @@ classified_longhands! {
         offset_path perspective perspective_origin rotate scale transform transform_box
         transform_origin transform_style translate
     ];
-    get_column: layout [
+    get_column => diff_column: layout [
         column_count column_fill column_height column_rule_width column_span column_width
         column_wrap
     ], overflow [];
-    get_counters: layout [
+    get_counters => diff_counters: layout [
         content counter_increment counter_reset counter_set
     ], overflow [];
-    get_effects: layout [], overflow [
+    get_effects => diff_effects: layout [], overflow [
         backdrop_filter box_shadow clip filter
     ];
-    get_font: layout [
+    get_font => diff_font: layout [
         _moz_min_font_size_ratio _x_lang _x_text_scale font_family font_feature_settings
         font_kerning font_language_override font_optical_sizing font_palette font_size
         font_size_adjust font_style font_synthesis_position font_synthesis_small_caps
@@ -121,18 +157,18 @@ classified_longhands! {
         font_variant_position font_variation_settings font_weight font_width line_height
         math_style
     ], overflow [];
-    get_inherited_box: layout [
+    get_inherited_box => diff_inherited_box: layout [
         direction dominant_baseline image_orientation orphans text_orientation widows
         writing_mode
     ], overflow [];
-    get_inherited_svg: layout [
+    get_inherited_svg => diff_inherited_svg: layout [
         marker_end marker_mid marker_start stroke_linecap stroke_linejoin stroke_miterlimit
         stroke_width text_anchor
     ], overflow [];
-    get_inherited_table: layout [
+    get_inherited_table => diff_inherited_table: layout [
         border_collapse border_spacing caption_side
     ], overflow [];
-    get_inherited_text: layout [
+    get_inherited_text => diff_inherited_text: layout [
         _webkit_text_security hyphenate_character hyphenate_limit_chars hyphens letter_spacing
         line_break overflow_wrap ruby_align ruby_overhang ruby_position tab_size text_align
         text_align_all text_align_last text_autospace text_box_edge text_combine_upright
@@ -143,25 +179,25 @@ classified_longhands! {
         text_decoration_skip_ink text_emphasis_style text_shadow text_underline_offset
         text_underline_position
     ];
-    get_inherited_ui: layout [], overflow [];
-    get_list: layout [
+    get_inherited_ui => diff_inherited_ui: layout [], overflow [];
+    get_list => diff_list: layout [
         list_style_image list_style_position list_style_type quotes
     ], overflow [];
-    get_margin: layout [
+    get_margin => diff_margin: layout [
         margin_bottom margin_left margin_right margin_top
     ], overflow [
         overflow_clip_margin
     ];
-    get_outline: layout [], overflow [
+    get_outline => diff_outline: layout [], overflow [
         outline_offset outline_style outline_width
     ];
-    get_padding: layout [
+    get_padding => diff_padding: layout [
         padding_bottom padding_left padding_right padding_top
     ], overflow [];
-    get_page: layout [
+    get_page => diff_page: layout [
         page page_orientation size
     ], overflow [];
-    get_position: layout [
+    get_position => diff_position: layout [
         align_content align_items align_self aspect_ratio bottom box_sizing column_gap
         contain_intrinsic_height contain_intrinsic_width flex_basis flex_direction flex_grow
         flex_line_count flex_shrink flex_wrap grid_auto_columns grid_auto_flow grid_auto_rows
@@ -171,22 +207,22 @@ classified_longhands! {
         order position_anchor position_area position_try_fallbacks position_try_order
         position_visibility right row_gap top width
     ], overflow [];
-    get_svg: layout [
+    get_svg => diff_svg: layout [
         cx cy d r rx ry vector_effect x y
     ], overflow [];
-    get_table: layout [
+    get_table => diff_table: layout [
         table_layout
     ], overflow [];
-    get_text: layout [
+    get_text => diff_text: layout [
         initial_letter text_box_trim unicode_bidi
     ], overflow [
         text_decoration_inset text_decoration_line text_decoration_style
         text_decoration_thickness
     ];
-    get_ui: layout [
+    get_ui => diff_ui: layout [
         field_sizing scrollbar_width
     ], overflow [];
-    get_xul: layout [
+    get_xul => diff_xul: layout [
         _moz_box_orient
     ], overflow [];
 }
