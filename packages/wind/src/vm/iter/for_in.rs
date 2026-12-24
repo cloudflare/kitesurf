@@ -60,13 +60,19 @@ pub(crate) fn for_in_start(
 }
 
 fn new_state(vm: &mut Vm, target: Value, list: Value) -> Value {
-    vm.root_temp(list);
     let header = ObjHeader::new(ObjectKind::Ordinary);
-    let state = vm.rooted_alloc_object(SlabClass::Class2, header);
-    vm.heap.set_inline_value(state, TARGET, target);
     let first = Value::from_i32(FIRST_ITEM as i32);
-    vm.heap.set_inline_value(state, CURSOR, first);
-    vm.heap.set_inline_value(state, LIST, list);
+    #[cfg(feature = "gc_zeal")]
+    let state = {
+        let base = vm.enter_roots();
+        vm.root_temp(target);
+        vm.root_temp(list);
+        let id = vm.heap.alloc_class2_inline3(header, target, first, list);
+        vm.exit_roots(base);
+        id
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    let state = vm.heap.alloc_class2_inline3(header, target, first, list);
     Value::from_object(state)
 }
 
@@ -331,7 +337,7 @@ pub(super) fn for_in_next(
         };
         if let Some(key) = key {
             let position = Value::from_i32(cursor as i32);
-            vm.heap.set_inline_value(state, CURSOR, position);
+            vm.heap.set_inline_primitive(state, CURSOR, position);
             return Ok((key, false));
         }
     }
@@ -355,15 +361,18 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
     let Some(id) = source.as_object() else {
         return false;
     };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || header.elements.is_some()
-        || vm.global_object == Some(id)
-    {
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return false;
+    };
+    let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
+    let elements = ElementsId::from_raw(word1 as u32);
+    let shape = ShapeId(word0 as u32);
+    let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    if kind != ObjectKind::Ordinary || elements.is_some() || vm.global_object == Some(id) {
         return false;
     }
-    if header.shape == ShapeId::EMPTY {
-        if crate::vm::name_lists::proto_is_empty_for_in(vm, header.proto) {
+    if shape == ShapeId::EMPTY {
+        if crate::vm::name_lists::proto_is_empty_for_in(vm, proto) {
             if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
                 *slot = Value::NULL;
             }
@@ -371,22 +380,18 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
         }
         return false;
     }
-    if !header.shape.is_dynamic() {
+    if !shape.is_dynamic() {
         return false;
     }
-    if !crate::vm::name_lists::proto_is_empty_for_in(vm, header.proto)
-        && !inherits_no_elements(vm, header.proto)
+    if !crate::vm::name_lists::proto_is_empty_for_in(vm, proto) && !inherits_no_elements(vm, proto)
     {
         return false;
     }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let Some(list) = vm.name_lists.find(header.shape, header.proto, epoch) else {
+    let Some(list) = vm.name_lists.find(shape, proto, epoch) else {
         return false;
     };
-    let roots = vm.enter_roots();
-    vm.root_temp(source);
     let state = new_state(vm, source, Value::from_object(list));
-    vm.exit_roots(roots);
     if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
         *slot = state;
     }
@@ -408,9 +413,10 @@ pub(crate) fn for_in_next_fast(
         return core::num::NonZeroI32::new(2 + delta);
     }
     let state = state_val.as_object()?;
-    let target_id = vm.heap.inline_value(state, TARGET).as_object()?;
-    let cursor = vm.heap.inline_value(state, CURSOR).as_i32()? as usize;
-    let list_id = vm.heap.inline_value(state, LIST).as_object()?;
+    let (target_val, cursor_val, list_val) = vm.heap.inline_values3(state)?;
+    let target_id = target_val.as_object()?;
+    let cursor = cursor_val.as_i32()? as usize;
+    let list_id = list_val.as_object()?;
     let elements_id = vm.heap.elements_of(list_id)?;
     let ElementsKind::PackedValues(items) = vm.heap.elements.get(elements_id)? else {
         return None;
@@ -428,7 +434,7 @@ pub(crate) fn for_in_next_fast(
     let offset = *items.get(cursor + 1)?;
     let key_id = key.as_string()?;
     vm.heap
-        .set_inline_value(state, CURSOR, Value::from_i32((cursor + 2) as i32));
+        .set_inline_primitive(state, CURSOR, Value::from_i32((cursor + 2) as i32));
     if let Some(off) = offset.as_i32()
         && off >= 0
     {

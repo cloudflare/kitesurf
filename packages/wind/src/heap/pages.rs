@@ -57,6 +57,19 @@ fn decode_header(word0: u64, word1: u64, word2: u64, word3: u64) -> ObjHeader {
     }
 }
 
+#[inline(always)]
+fn fresh_header_words(class: SlabClass, header: &ObjHeader) -> ([u64; 2], [u64; 2]) {
+    let proto = header.proto.map_or(0, ObjectId::raw);
+    let elements = header.elements.map_or(0, ElementsId::raw);
+    let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+    let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+    let word3 = u64::from(header.flags)
+        | (u64::from(header.kind.as_u8()) << 16)
+        | (u64::from(class.inline_slots()) << 24)
+        | (u64::from(header.aux_u32) << 32);
+    ([word0, word1], [header.payload, word3])
+}
+
 // Checks word 3 before words 0..2 and skips `dispose` for free, plain ordinary, plain
 // closure, and plain array cells whose cleanup needs no complex header decoding.
 #[inline(always)]
@@ -322,6 +335,66 @@ impl Heap {
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
+    /// Allocates a `Class2` cell with three inline slots populated directly.
+    /// Skips write barriers and redundant undefined fills for freshly born cells.
+    #[inline]
+    pub(crate) fn alloc_class2_inline3(
+        &mut self,
+        header: ObjHeader,
+        v0: Value,
+        v1: Value,
+        v2: Value,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
+        let granule = self.take_granule(SlabClass::Class2);
+        let (first, second) = fresh_header_words(SlabClass::Class2, &header);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + 4];
+        cells[0] = first;
+        cells[1] = second;
+        cells[2] = [v0.0, v1.0];
+        cells[3] = [v2.0, Value::UNDEFINED.to_bits()];
+        self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[SlabClass::Class2.index()] =
+            self.allocs_since_gc[SlabClass::Class2.index()].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+    }
+
+    /// Reads the first three inline slots of a `Class2` cell under one slice check.
+    /// Avoids three separate bounds checks when stepping `for-in` state objects.
+    #[inline(always)]
+    pub(crate) fn inline_values3(&self, id: ObjectId) -> Option<(Value, Value, Value)> {
+        let pair = self
+            .cells
+            .get(id.raw() as usize + 2..)?
+            .first_chunk::<2>()?;
+        Some((Value(pair[0][0]), Value(pair[0][1]), Value(pair[1][0])))
+    }
+
+    /// Writes inline slot `slot` on a freshly allocated or already-dirty cell.
+    /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[inline(always)]
+    pub(crate) fn set_inline_fresh(&mut self, id: ObjectId, slot: u8, value: Value) {
+        debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        let index = id.raw() as usize + 2 + usize::from(slot >> 1);
+        if let Some(cell) = self.cells.get_mut(index) {
+            cell[usize::from(slot & 1)] = value.0;
+        }
+    }
+
+    /// Writes `ObjHeader::shape` on a young or write-admitted cell without `note_write`.
+    /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[inline(always)]
+    pub(crate) fn set_shape_admitted(&mut self, id: ObjectId, shape: ShapeId) {
+        debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        if let Some(cell) = self.cells.get_mut(id.raw() as usize) {
+            cell[0] = (cell[0] & 0xFFFF_FFFF_0000_0000) | u64::from(shape.0);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
@@ -583,5 +656,31 @@ mod tests {
         let second = crate::gc::collect(&mut heap, &roots, &mut hooks);
         assert_eq!(second.objects_freed, 0);
         assert!(heap.is_live(kept));
+    }
+
+    #[test]
+    fn fresh_alloc_and_write_helpers_populate_slots_and_leave_clean_clear() {
+        let mut heap = Heap::new();
+        let id = heap.alloc_class2_inline3(
+            ObjHeader::new(ObjectKind::Ordinary),
+            Value::from_i32(10),
+            Value::from_i32(20),
+            Value::from_i32(30),
+        );
+        assert_eq!(
+            heap.inline_values3(id),
+            Some((
+                Value::from_i32(10),
+                Value::from_i32(20),
+                Value::from_i32(30)
+            ))
+        );
+        assert_eq!(heap.inline_value(id, 3), Value::UNDEFINED);
+        assert_eq!(heap.header(id).inline_cap, 4);
+        assert_eq!(heap.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        heap.set_inline_fresh(id, 2, Value::from_i32(99));
+        heap.set_shape_admitted(id, ShapeId::DENSE_ARRAY);
+        assert_eq!(heap.inline_value(id, 2), Value::from_i32(99));
+        assert_eq!(heap.shape_of(id), ShapeId::DENSE_ARRAY);
     }
 }

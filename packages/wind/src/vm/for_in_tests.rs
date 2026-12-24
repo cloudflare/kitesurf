@@ -600,6 +600,32 @@ fn for_in_hint_is_invalidated_across_gc() {
 }
 
 #[test]
+fn for_in_state_survives_young_gc_and_updates_cursor_cleanly() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var warm = { a: 1, b: 2, c: 3 };
+             for (var k in warm) { }
+             var o1 = { a: 10, b: 20, c: 30 };
+             function* g(o) { for (const k in o) yield k + ':' + o[k]; }
+             var o2 = { a: 1, b: 2 };
+             o2[0] = 99;
+             var it1 = g(o1), it2 = g(o2);",
+        )
+        .expect("setup");
+    assert_eq!(engine.eval_script("it1.next().value").expect("it1"), "a:10");
+    assert_eq!(engine.eval_script("it2.next().value").expect("it2"), "0:99");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("it1.next().value").expect("it1"), "b:20");
+    assert_eq!(engine.eval_script("it2.next().value").expect("it2"), "a:1");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("it1.next().value").expect("it1"), "c:30");
+    assert_eq!(engine.eval_script("it1.next().done").expect("it1"), "true");
+    assert_eq!(engine.eval_script("it2.next().value").expect("it2"), "b:2");
+    assert_eq!(engine.eval_script("it2.next().done").expect("it2"), "true");
+}
+
+#[test]
 fn for_in_empty_nullish_and_proto_mutations() {
     let source = r#"
         (() => {
