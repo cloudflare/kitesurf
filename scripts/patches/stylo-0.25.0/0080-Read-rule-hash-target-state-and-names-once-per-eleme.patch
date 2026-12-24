@@ -25,33 +25,41 @@ log-level check out of test_candidate, and outline its revalidation arm.
 
 Also fold downstream crates' duplicate Stylo monomorphizations: serialize AbsoluteColor, urls, registered computed custom properties and media lists through concrete non-generic entry points, route Image and MediaList Debug formatting through to_css_string instead of a Formatter writer, pass the typed value match through a single-method trait object, borrow computed values in computed_or_resolved_value instead of cloning in every arm, and expose concrete calc-node typed-value entry points.
 
+Also collapse the remaining downstream calc and image monomorphizations: keep CalcLengthPercentage::resolve and CalcLengthPercentage::clone out of line, route calc node cloning and tree simplification/numeric typing through concrete leaf entry points, clone computed colors through a concrete Clone impl, and format images through a concrete ImageDebugCss impl so downstream Debug formatting reuses one ToCss copy. Make CascadeData::add_rule_list non-generic over the stylesheet type so only the stylesheet wrapper is monomorphized, hoist the sharing probe's log-level checks out of test_candidate, and pack its probe flags while dropping its unused parent argument.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
----
- bloom.rs                                       |   2 +
- color/to_css.rs                                |   4 +
- data.rs                                        |  32 +-
- invalidation/viewport_units.rs                 |  60 +++-
- matching.rs                                    |  32 +-
- media_queries/media_list.rs                    |  17 +-
- parallel.rs                                    |  66 +++--
- properties/helpers/animated_properties.mako.rs |  15 +-
- properties/mod.rs                              |   4 +-
- properties/properties.mako.rs                  |  41 ++-
- properties_and_values/value.rs                 |   8 +
- rule_collector.rs                              |  72 +++--
- selector_map.rs                                | 385 ++++++++++++++++++++-----
- sharing/checks.rs                              |   2 +-
- sharing/mod.rs                                 | 155 ++++++----
- style_resolver.rs                              | 107 +++++--
- stylist.rs                                     |  76 ++++-
- traversal.rs                                   |   2 +-
- typed_om/mod.rs                                |  22 ++
- url/servo.rs                                   |   8 +
- values/computed/length_percentage.rs           |  13 +
- values/generics/image.rs                       |   2 +-
- values/mod.rs                                  |  14 +
- values/specified/calc.rs                       |  11 +
- 24 files changed, 898 insertions(+), 252 deletions(-)
+
+[2114 more lines in file. Use offset=29 to continue.]---
+  bloom.rs                                       |   2 +
+  color/to_css.rs                                |   4 +
+  data.rs                                        |  32 +-
+  invalidation/viewport_units.rs                 |  60 +++-
+  matching.rs                                    |  32 +-
+  media_queries/media_list.rs                    |  17 +-
+  parallel.rs                                    |  66 +++--
+  properties/helpers/animated_properties.mako.rs |  15 +-
+  properties/mod.rs                              |   4 +-
+  properties/properties.mako.rs                  |  41 ++-
+  properties_and_values/value.rs                 |   8 +
+  rule_collector.rs                              |  72 +++--
+  selector_map.rs                                | 385 ++++++++++++++++++++-----
+  sharing/checks.rs                              |   2 +-
+  sharing/mod.rs                                 | 224 ++++++++------
+  style_resolver.rs                              | 107 +++++--
+  stylist.rs                                     |  91 ++++--
+  traversal.rs                                   |   2 +-
+  typed_om/mod.rs                                |  22 ++
+  url/servo.rs                                   |   8 +
+  values/computed/calc.rs                        |  14 +
+  values/computed/image.rs                       |   7 +
+  values/computed/length_percentage.rs           |  36 ++-
+  values/generics/calc.rs                        |  70 +++--
+  values/generics/color.rs                       |  15 +-
+  values/generics/image.rs                       |  11 +-
+  values/mod.rs                                  |  14 +
+  values/specified/calc.rs                       |  32 ++
+  values/specified/image.rs                      |   7 +
+  29 files changed, 1082 insertions(+), 318 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -1373,10 +1381,23 @@ index c470e32..8c20d54 100644
      target: &mut StyleSharingTarget<E>,
      candidate: &mut StyleSharingCandidate<E>,
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 9aae533..8372995 100644
+index 9aae533..c6e7027 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
-@@ -658,16 +658,6 @@ impl<E: TElement> StyleSharingTarget<E> {
+@@ -491,6 +491,12 @@ const CANDIDATE_SPECIAL_MASK: u16 = CANDIDATE_NONTRIVIAL_SCOPED
+     | CANDIDATE_HAS_PRES_HINTS
+     | CANDIDATE_MAY_MATCH_ID_RULES;
+ 
++/// Probe flag bits packed alongside `target_flags` in `test_candidate`'s `probe_flags`.
++const PROBE_SAFE_FOR_COUSIN: u32 = 1 << 16;
++const PROBE_LOG_SHIFT: u32 = 17;
++const LOG_DEBUG: u8 = 1;
++const LOG_TRACE: u8 = 2;
++
+ #[inline]
+ fn element_sharing_flags<E: TElement>(element: E, shared: &SharedStyleContext) -> u16 {
+     if let Some(flags) = element.fast_sharing_flags(shared) {
+@@ -658,16 +664,6 @@ impl<E: TElement> StyleSharingTarget<E> {
          }
      }
  
@@ -1393,7 +1414,7 @@ index 9aae533..8372995 100644
      fn class_list(&mut self) -> &[AtomIdent] {
          self.validation_data.class_list(self.element)
      }
-@@ -809,7 +799,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
+@@ -809,7 +805,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
      referenced: u64,
      clock_hand: u8,
      len: u8,
@@ -1404,7 +1425,7 @@ index 9aae533..8372995 100644
  }
  
  impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
-@@ -823,7 +815,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
+@@ -823,7 +821,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
              referenced: 0,
              clock_hand: 0,
              len: 0,
@@ -1413,7 +1434,7 @@ index 9aae533..8372995 100644
          }
      }
  }
-@@ -1084,8 +1076,13 @@ type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
+@@ -1084,8 +1082,13 @@ type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
  
  thread_local! {
      // See the comment on bloom.rs about why do we leak this.
@@ -1429,7 +1450,7 @@ index 9aae533..8372995 100644
  }
  
  /// A set of LRU caches of the last few nodes seen, one per DOM depth, so that we can try to
-@@ -1100,7 +1097,7 @@ thread_local! {
+@@ -1100,7 +1103,7 @@ thread_local! {
  pub struct StyleSharingCache<E: TElement> {
      /// The per-depth LRU caches, with the type cast away to allow persisting the allocation across
      /// traversals.
@@ -1438,7 +1459,7 @@ index 9aae533..8372995 100644
      /// Last inheritance parent's `(opaque_node, primary_style_ptr, safe_for_cousin)` so
      /// consecutive sibling lookups skip `parent.borrow_data()`.
      last_parent: Option<(OpaqueNode, OpaqueComputedValues, bool)>,
-@@ -1133,7 +1130,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1133,7 +1136,7 @@ impl<E: TElement> StyleSharingCache<E> {
      }
  
      fn cache_slot_mut(
@@ -1447,7 +1468,7 @@ index 9aae533..8372995 100644
          index: usize,
      ) -> &mut SharingCache<E> {
          let base: &mut TypelessSharingCache = &mut cache_typeless[index % SHARING_MAX_LEVELS];
-@@ -1270,7 +1267,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1270,7 +1273,7 @@ impl<E: TElement> StyleSharingCache<E> {
  
      /// Clear the style sharing candidate cache (all depths).
      pub fn clear(&mut self) {
@@ -1456,7 +1477,7 @@ index 9aae533..8372995 100644
              c.clear();
          }
          self.last_parent = None;
-@@ -1299,14 +1296,14 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1299,14 +1302,14 @@ impl<E: TElement> StyleSharingCache<E> {
      }
  
      /// Cold key computation for elements without a fast sharing key. Returns `None` when the
@@ -1473,7 +1494,7 @@ index 9aae533..8372995 100644
          if target.element.has_unique_presentational_hints() {
              debug!(
                  "{:?} Cannot share style: unique presentational hints",
-@@ -1321,11 +1318,23 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1321,11 +1324,23 @@ impl<E: TElement> StyleSharingCache<E> {
              return None;
          }
  
@@ -1501,7 +1522,82 @@ index 9aae533..8372995 100644
      }
  
      /// Attempts to share a style with another node.
-@@ -1386,15 +1395,12 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1337,11 +1352,23 @@ impl<E: TElement> StyleSharingCache<E> {
+         selector_caches: &mut SelectorCaches,
+         target: &mut StyleSharingTarget<E>,
+     ) -> Option<ResolvedElementStyles> {
++        // Compute the log level once per element, not once per candidate probe.
++        let log_flags = if log_enabled!(log::Level::Debug) {
++            if log_enabled!(log::Level::Trace) {
++                LOG_DEBUG | LOG_TRACE
++            } else {
++                LOG_DEBUG
++            }
++        } else {
++            0
++        };
+         if shared_context.options.disable_style_sharing_cache {
+-            std::hint::black_box(Self::log_miss as fn(E, &str))(
+-                target.element,
+-                "style sharing cache disabled",
+-            );
++            if log_flags & LOG_DEBUG != 0 {
++                std::hint::black_box(Self::log_miss as fn(E, &str))(
++                    target.element,
++                    "style sharing cache disabled",
++                );
++            }
+             return None;
+         }
+ 
+@@ -1349,27 +1376,33 @@ impl<E: TElement> StyleSharingCache<E> {
+         debug_assert_eq!(target.element.as_node().depth(), dom_depth);
+         let cache = Self::cache_slot_mut(&mut self.cache_typeless, dom_depth);
+         if cache.dom_depth != dom_depth || cache.entries.len() == 0 {
+-            std::hint::black_box(Self::log_depth_miss as fn(E, usize, usize))(
+-                target.element,
+-                cache.dom_depth,
+-                dom_depth,
+-            );
++            if log_flags & LOG_DEBUG != 0 {
++                std::hint::black_box(Self::log_depth_miss as fn(E, usize, usize))(
++                    target.element,
++                    cache.dom_depth,
++                    dom_depth,
++                );
++            }
+             return None;
+         }
+ 
+         let Some(parent) = target.inheritance_parent() else {
+-            std::hint::black_box(Self::log_miss as fn(E, &str))(
+-                target.element,
+-                "element has no parent",
+-            );
++            if log_flags & LOG_DEBUG != 0 {
++                std::hint::black_box(Self::log_miss as fn(E, &str))(
++                    target.element,
++                    "element has no parent",
++                );
++            }
+             return None;
+         };
+ 
+         if !target.matches_user_and_content_rules() {
+-            std::hint::black_box(Self::log_miss as fn(E, &str))(
+-                target.element,
+-                "content rules",
+-            );
++            if log_flags & LOG_DEBUG != 0 {
++                std::hint::black_box(Self::log_miss as fn(E, &str))(
++                    target.element,
++                    "content rules",
++                );
++            }
+             return None;
+         }
+ 
+@@ -1386,15 +1419,12 @@ impl<E: TElement> StyleSharingCache<E> {
              },
          };
          target.validation_data.parent_safe_for_cousin = safe_for_cousin;
@@ -1519,7 +1615,7 @@ index 9aae533..8372995 100644
              FastSharingPrep::Fallback => {
                  let fallback = std::hint::black_box(
                      Self::fallback_sharing_key
-@@ -1402,14 +1408,15 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1402,16 +1432,20 @@ impl<E: TElement> StyleSharingCache<E> {
                              &mut StyleSharingTarget<E>,
                              usize,
                              &SharedStyleContext,
@@ -1536,16 +1632,23 @@ index 9aae533..8372995 100644
 +        target.cached_flags = Some(target_flags);
          target.checked_shareable = true;
          target.cached_key = Some((target_key, parent_ptr));
++        let probe_flags = (target_flags as u32)
++            | if safe_for_cousin { PROBE_SAFE_FOR_COUSIN } else { 0 }
++            | ((log_flags as u32) << PROBE_LOG_SHIFT);
          cache
-@@ -1421,6 +1428,7 @@ impl<E: TElement> StyleSharingCache<E> {
+             .entries
+             .lookup_keyed(target_key, parent_ptr, |candidate| {
+@@ -1419,8 +1453,7 @@ impl<E: TElement> StyleSharingCache<E> {
+                     target,
+                     candidate,
                      parent,
-                     parent_ptr,
-                     safe_for_cousin,
-+                    target_flags,
+-                    parent_ptr,
+-                    safe_for_cousin,
++                    probe_flags,
                      shared_context,
                      bloom_filter,
                      selector_caches,
-@@ -1428,12 +1436,14 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1428,12 +1461,12 @@ impl<E: TElement> StyleSharingCache<E> {
              })
      }
  
@@ -1554,20 +1657,24 @@ index 9aae533..8372995 100644
          target: &mut StyleSharingTarget<E>,
          candidate: &mut StyleSharingCandidate<E>,
          target_parent: E,
-         parent_ptr: usize,
-         safe_for_cousin: bool,
-+        target_flags: u16,
+-        parent_ptr: usize,
+-        safe_for_cousin: bool,
++        probe_flags: u32,
          shared: &SharedStyleContext,
          bloom: &StyleBloom<E>,
          selector_caches: &mut SelectorCaches,
-@@ -1447,10 +1457,16 @@ impl<E: TElement> StyleSharingCache<E> {
-             parent_ptr,
-             candidate.parent_style_identity().0.as_ptr() as usize
-         );
-+        // One max-level check for every miss log below keeps the probe body free of repeated
-+        // logger probes and their static indirect calls.
-+        let debug = log_enabled!(log::Level::Debug);
-+        let trace = debug && log_enabled!(log::Level::Trace);
+@@ -1443,14 +1476,16 @@ impl<E: TElement> StyleSharingCache<E> {
+ 
+         // `lookup_keyed` already verified identical `parent_style_identity` pointers.
+         // Only reject cousins when either parent forbids cousin sharing.
+-        debug_assert_eq!(
+-            parent_ptr,
+-            candidate.parent_style_identity().0.as_ptr() as usize
+-        );
++        let safe_for_cousin = probe_flags & PROBE_SAFE_FOR_COUSIN != 0;
++        let target_flags = (probe_flags & 0xffff) as u16;
++        let log_flags = (probe_flags >> PROBE_LOG_SHIFT) as u8;
++        let trace = log_flags & LOG_TRACE != 0;
          if !(safe_for_cousin && candidate.parent_safe_for_cousin())
              && candidate.element.inheritance_parent() != Some(target_parent)
          {
@@ -1578,7 +1685,7 @@ index 9aae533..8372995 100644
              return None;
          }
  
-@@ -1461,36 +1477,17 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1461,36 +1496,17 @@ impl<E: TElement> StyleSharingCache<E> {
              Some(true) => true,
              Some(false) => return None,
              None => {
@@ -1589,8 +1696,9 @@ index 9aae533..8372995 100644
 -
 -                if target.namespace() != candidate.element.namespace() {
 -                    trace!("Miss: Namespace");
--                    return None;
--                }
++                if !Self::slow_same_sharing_basics(target, candidate) {
+                     return None;
+                 }
 -
 -                // We do not ignore visited state here, because Gecko needs to store
 -                // extra bits on visited styles, so these contexts cannot be shared.
@@ -1601,9 +1709,8 @@ index 9aae533..8372995 100644
 -
 -                if !checks::have_same_class(target, candidate) {
 -                    trace!("Miss: Class");
-+                if !Self::slow_same_sharing_basics(target, candidate) {
-                     return None;
-                 }
+-                    return None;
+-                }
 -
                  false
              },
@@ -1619,7 +1726,7 @@ index 9aae533..8372995 100644
              return None;
          }
  
-@@ -1498,7 +1495,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1498,7 +1514,9 @@ impl<E: TElement> StyleSharingCache<E> {
          // after insertion, so a cached candidate can start an animation later in the traversal.
          // `Some(true)` above already proved the candidate has no running animations.
          if !animations_known_absent && candidate.element.has_animations(shared) {
@@ -1630,7 +1737,7 @@ index 9aae533..8372995 100644
              return None;
          }
  
-@@ -1510,7 +1509,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1510,7 +1528,9 @@ impl<E: TElement> StyleSharingCache<E> {
          }
  
          if !checks::revalidate(target, candidate, shared, bloom, selector_caches) {
@@ -1641,7 +1748,7 @@ index 9aae533..8372995 100644
              return None;
          }
  
-@@ -1520,17 +1521,49 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1520,17 +1540,49 @@ impl<E: TElement> StyleSharingCache<E> {
          if (candidate.candidate_flags & CANDIDATE_NONTRIVIAL_SCOPED != 0)
              && !checks::revalidate_scope(target, candidate, shared, selector_caches)
          {
@@ -1656,7 +1763,7 @@ index 9aae533..8372995 100644
 -            "Sharing allowed between {:?} and {:?}",
 -            target.element, candidate.element
 -        );
-+        if debug {
++        if log_flags & LOG_DEBUG != 0 {
 +            std::hint::black_box(Self::log_sharing_allowed as fn(E, E))(
 +                target.element,
 +                candidate.element,
@@ -1841,7 +1948,7 @@ index 9878ff9..d10bb68 100644
              return None;
          }
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..7c49871 100644
+index 65bc7e1..95b9ad1 100644
 --- a/stylist.rs
 +++ b/stylist.rs
 @@ -48,7 +48,8 @@ use crate::rule_tree::{
@@ -1967,7 +2074,60 @@ index 65bc7e1..7c49871 100644
      /// Computes currently active scopes for the given element for revalidation purposes.
      pub fn revalidate_scopes<E: TElement>(
          &self,
-@@ -5372,7 +5430,7 @@ impl Rule {
+@@ -4324,22 +4382,19 @@ impl CascadeData {
+         Ok(())
+     }
+ 
+-    fn add_rule_list<S>(
++    fn add_rule_list(
+         &mut self,
+         rules: std::slice::Iter<CssRule>,
+         device: &Device,
+         quirks_mode: QuirksMode,
+-        stylesheet: &S,
++        implicit_scope_root: Option<ImplicitScopeRoot>,
+         sheet_index: usize,
+         guard: &SharedRwLockReadGuard,
+         rebuild_kind: SheetRebuildKind,
+         containing_rule_state: &mut ContainingRuleState,
+         mut precomputed_pseudo_element_decls: Option<&mut PrecomputedPseudoElementDeclarations>,
+         mut difference: Option<&mut CascadeDataDifference>,
+-    ) -> Result<(), AllocErr>
+-    where
+-        S: StylesheetInDocument + 'static,
+-    {
++    ) -> Result<(), AllocErr> {
+         for rule in rules {
+             // Handle leaf rules first, as those are by far the most common
+             // ones, and are always effective, so we can skip some checks.
+@@ -4675,7 +4730,7 @@ impl CascadeData {
+                         containing_rule_state.saw_implicit_scope_root = true;
+                         // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
+                         // root here should be safe.
+-                        if let Some(root) = stylesheet.implicit_scope_root() {
++                        if let Some(root) = implicit_scope_root {
+                             matches_shadow_host = root.matches_shadow_host();
+                             match root {
+                                 ImplicitScopeRoot::InLightTree(_)
+@@ -4750,7 +4805,7 @@ impl CascadeData {
+                     children.iter(),
+                     device,
+                     quirks_mode,
+-                    stylesheet,
++                    implicit_scope_root,
+                     sheet_index,
+                     guard,
+                     rebuild_kind,
+@@ -4846,7 +4901,7 @@ impl CascadeData {
+             contents.rules(guard).iter(),
+             device,
+             quirks_mode,
+-            stylesheet,
++            stylesheet.implicit_scope_root(),
+             sheet_index,
+             guard,
+             rebuild_kind,
+@@ -5372,7 +5427,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
@@ -2048,15 +2208,65 @@ index 979d448..8452aa3 100644
      fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
      where
          W: Write,
+diff --git a/values/computed/calc.rs b/values/computed/calc.rs
+index 4149b18..b16f2e1 100644
+--- a/values/computed/calc.rs
++++ b/values/computed/calc.rs
+@@ -53,6 +53,20 @@ impl ComputedLeaf {
+ }
+ 
+ impl calc::CalcNodeLeaf for ComputedLeaf {
++    #[inline(never)]
++    fn simplify_and_sort_node(
++        node: &mut calc::GenericCalcNode<Self>,
++    ) -> SimplificationResult {
++        node.simplify_and_sort_node_impl()
++    }
++
++    #[inline(never)]
++    fn node_numeric_type(
++        node: &calc::GenericCalcNode<Self>,
++    ) -> Result<NumericType, ()> {
++        node.numeric_type_impl()
++    }
++
+     fn numeric_type(&self) -> NumericType {
+         match self {
+             Self::Length(_) => NumericType::length(),
+diff --git a/values/computed/image.rs b/values/computed/image.rs
+index c06b6db..f47f445 100644
+--- a/values/computed/image.rs
++++ b/values/computed/image.rs
+@@ -31,6 +31,13 @@ pub use specified::{ImageDecoding, ImageRendering};
+ /// <https://drafts.csswg.org/css-images/#image-values>
+ pub type Image = generic::GenericImage<Gradient, ComputedUrl, Color, Percentage, Resolution>;
+ 
++impl generic::ImageDebugCss for Image {
++    #[inline(never)]
++    fn image_debug_css(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++}
++
+ impl ToTyped for Image {
+     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+         match *self {
 diff --git a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
-index 6d63d98..ddb8898 100644
+index 6d63d98..24481f8 100644
 --- a/values/computed/length_percentage.rs
 +++ b/values/computed/length_percentage.rs
-@@ -559,6 +559,19 @@ impl<'de> Deserialize<'de> for LengthPercentage {
+@@ -559,9 +559,28 @@ impl<'de> Deserialize<'de> for LengthPercentage {
  /// The computed version of a calc() node for `<length-percentage>` values.
  pub type CalcNode = calc::GenericCalcNode<ComputedLeaf>;
  
 +impl CalcNode {
++    /// Clones the node through this crate's monomorphization so downstream
++    /// `.clone()` calls reuse this copy.
++    #[inline(never)]
++    pub fn clone(&self) -> Self {
++        <Self as Clone>::clone(self)
++    }
++
 +    /// Serializes the typed value through this crate's monomorphization so
 +    /// downstream crates do not instantiate the calc node conversion.
 +    pub fn to_typed_value(&self) -> Option<crate::typed_om::TypedValue> {
@@ -2071,17 +2281,277 @@ index 6d63d98..ddb8898 100644
 +
  /// The representation of a calc() function with mixed lengths and percentages.
  #[derive(
-     Clone,
+-    Clone,
+     Debug,
+     Deserialize,
+     MallocSizeOf,
+@@ -581,6 +600,16 @@ pub struct CalcLengthPercentage {
+     node: CalcNode,
+ }
+ 
++impl Clone for CalcLengthPercentage {
++    #[inline(never)]
++    fn clone(&self) -> Self {
++        Self {
++            clamping_mode: self.clamping_mode,
++            node: self.node.clone(),
++        }
++    }
++}
++
+ /// Type for anchor side in `calc()` and other math fucntions.
+ pub type CalcAnchorSide = GenericAnchorSide<Box<CalcNode>>;
+ 
+@@ -636,8 +665,9 @@ impl From<&CalcAnchorSide> for AnchorSide {
+ }
+ 
+ impl CalcLengthPercentage {
+-    /// Resolves the percentage.
+-    #[inline]
++    /// Resolves the percentage. Kept out of line so downstream crates share one
++    /// monomorphization of the calc tree resolver instead of copying it per crate.
++    #[inline(never)]
+     pub fn resolve(&self, basis: Length) -> Length {
+         let resolved = self
+             .node
+diff --git a/values/generics/calc.rs b/values/generics/calc.rs
+index 18e0666..9579544 100644
+--- a/values/generics/calc.rs
++++ b/values/generics/calc.rs
+@@ -652,6 +652,12 @@ pub trait CalcNodeLeaf: Clone + Sized + PartialEq + ToCss + ToTyped + fmt::Debug
+     fn should_serialize_with_root_calc_wrapper(&self) -> bool {
+         true
+     }
++
++    /// Simplifies and sorts the calculation tree rooted at `node`.
++    fn simplify_and_sort_node(node: &mut GenericCalcNode<Self>) -> SimplificationResult;
++
++    /// Returns the numeric type of the calculation tree rooted at `node`.
++    fn node_numeric_type(node: &GenericCalcNode<Self>) -> Result<NumericType, ()>;
+ }
+ 
+ /// The level of any argument being serialized in `to_css_impl`.
+@@ -704,23 +710,28 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+     /// If the node has a valid type outcome, then return it, otherwise fail. Note that this
+     /// type may not represent a valid CSS production and it is the responsibility of the caller
+     /// to determine whether this type is acceptable (see NumericType::as_calc_type).
++    #[inline]
+     pub fn numeric_type(&self) -> Result<NumericType, ()> {
++        L::node_numeric_type(self)
++    }
++
++    pub(crate) fn numeric_type_impl(&self) -> Result<NumericType, ()> {
+         Ok(match self {
+             CalcNode::Leaf(l) => l.numeric_type(),
+-            CalcNode::Negate(child) | CalcNode::Abs(child) => child.numeric_type()?,
++            CalcNode::Negate(child) | CalcNode::Abs(child) => child.numeric_type_impl()?,
+             CalcNode::Sum(children) => {
+-                let mut ty = children.first().unwrap().numeric_type()?;
++                let mut ty = children.first().unwrap().numeric_type_impl()?;
+                 for child in children.iter().skip(1) {
+-                    let child_ty = child.numeric_type()?;
++                    let child_ty = child.numeric_type_impl()?;
+                     ty = NumericType::add_two_types(&ty, &child_ty)?;
+                 }
+                 ty
+             },
+             CalcNode::Product(children) => {
+-                let mut ty = children.first().unwrap().numeric_type()?;
++                let mut ty = children.first().unwrap().numeric_type_impl()?;
+ 
+                 for child in children.iter().skip(1) {
+-                    let child_ty = child.numeric_type()?;
++                    let child_ty = child.numeric_type_impl()?;
+ 
+                     // When typed arithmetic is not enabled, at most one side of the multiplication
+                     // operation can have a non-number type.
+@@ -734,38 +745,38 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+                 ty
+             },
+             CalcNode::MinMax(children, _) | CalcNode::Hypot(children) => {
+-                let mut ty = children.first().unwrap().numeric_type()?;
++                let mut ty = children.first().unwrap().numeric_type_impl()?;
+                 for child in children.iter().skip(1) {
+-                    let child_ty = child.numeric_type()?;
++                    let child_ty = child.numeric_type_impl()?;
+                     ty = NumericType::add_two_types(&ty, &child_ty)?;
+                 }
+                 ty
+             },
+             CalcNode::Clamp { min, center, max } => {
+-                let min_ty = min.numeric_type()?;
+-                let center_ty = center.numeric_type()?;
+-                let max_ty = max.numeric_type()?;
++                let min_ty = min.numeric_type_impl()?;
++                let center_ty = center.numeric_type_impl()?;
++                let max_ty = max.numeric_type_impl()?;
+ 
+                 let mut ty = NumericType::add_two_types(&min_ty, &center_ty)?;
+                 ty = NumericType::add_two_types(&ty, &max_ty)?;
+                 ty
+             },
+             CalcNode::Round { value, step, .. } => {
+-                let value_ty = value.numeric_type()?;
+-                let step_ty = step.numeric_type()?;
++                let value_ty = value.numeric_type_impl()?;
++                let step_ty = step.numeric_type_impl()?;
+                 NumericType::add_two_types(&value_ty, &step_ty)?
+             },
+             CalcNode::ModRem {
+                 dividend, divisor, ..
+             } => {
+-                let dividend_ty = dividend.numeric_type()?;
+-                let divisor_ty = divisor.numeric_type()?;
++                let dividend_ty = dividend.numeric_type_impl()?;
++                let divisor_ty = divisor.numeric_type_impl()?;
+                 NumericType::add_two_types(&dividend_ty, &divisor_ty)?
+             },
+             CalcNode::Sign(child) => {
+                 // sign() always resolves to a number, but we still need to make sure that the
+                 // child units make sense.
+-                let _ = child.numeric_type()?;
++                let _ = child.numeric_type_impl()?;
+                 NumericType::number()
+             },
+             CalcNode::Anchor(..) | CalcNode::AnchorSize(..) => {
+@@ -786,8 +797,8 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+             },
+             CalcNode::Atan2(a, b) => {
+                 // Ensure that the types of a and b can be made consistent
+-                let a_ty = a.numeric_type()?;
+-                let b_ty = b.numeric_type()?;
++                let a_ty = a.numeric_type_impl()?;
++                let b_ty = b.numeric_type_impl()?;
+                 let _ = NumericType::add_two_types(&a_ty, &b_ty)?;
+                 NumericType::angle()
+             },
+@@ -801,7 +812,7 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+             },
+             CalcNode::Invert(c) => {
+                 if typed_arithmetic_enabled() {
+-                    let mut ty = c.numeric_type()?;
++                    let mut ty = c.numeric_type_impl()?;
+                     ty.invert();
+                     ty
+                 } else {
+@@ -831,9 +842,9 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+             CalcNode::Progress {
+                 value, start, end, ..
+             } => {
+-                let value_ty = value.numeric_type()?;
+-                let start_ty = start.numeric_type()?;
+-                let end_ty = end.numeric_type()?;
++                let value_ty = value.numeric_type_impl()?;
++                let start_ty = start.numeric_type_impl()?;
++                let end_ty = end.numeric_type_impl()?;
+ 
+                 // Ensure that the types of the arguments are consistent.
+                 let _ = NumericType::add_two_types(&value_ty, &start_ty)?;
+@@ -841,11 +852,11 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+                 NumericType::number()
+             },
+             CalcNode::Random(random) => {
+-                let min_ty = random.min.numeric_type()?;
+-                let max_ty = random.max.numeric_type()?;
++                let min_ty = random.min.numeric_type_impl()?;
++                let max_ty = random.max.numeric_type_impl()?;
+                 let mut ty = NumericType::add_two_types(&min_ty, &max_ty)?;
+                 if let Some(step) = random.step.as_ref() {
+-                    let step_ty = step.numeric_type()?;
++                    let step_ty = step.numeric_type_impl()?;
+                     ty = NumericType::add_two_types(&ty, &step_ty)?;
+                 }
+                 ty
+@@ -2574,17 +2585,17 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+             Self::Leaf(ref mut l) => l.simplify(),
+             Self::Anchor(ref mut f) => {
+                 if let GenericAnchorSide::Percentage(ref mut n) = f.side {
+-                    n.simplify_and_sort();
++                    n.simplify_and_sort_node_impl();
+                     return SimplificationResult::Simplified;
+                 }
+                 if let Some(fallback) = f.fallback.as_mut() {
+-                    return fallback.node.simplify_and_sort();
++                    return fallback.node.simplify_and_sort_node_impl();
+                 }
+                 SimplificationResult::Unchanged
+             },
+             Self::AnchorSize(ref mut f) => {
+                 if let Some(fallback) = f.fallback.as_mut() {
+-                    return fallback.node.simplify_and_sort();
++                    return fallback.node.simplify_and_sort_node_impl();
+                 }
+                 SimplificationResult::Unchanged
+             },
+@@ -2592,7 +2603,12 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+     }
+ 
+     /// Simplifies and sorts the kids in the whole calculation subtree.
++    #[inline]
+     pub fn simplify_and_sort(&mut self) -> SimplificationResult {
++        L::simplify_and_sort_node(self)
++    }
++
++    pub(crate) fn simplify_and_sort_node_impl(&mut self) -> SimplificationResult {
+         let mut res = SimplificationResult::Unchanged;
+         self.visit_depth_first(|node| {
+             if let SimplificationResult::Simplified = node.simplify_and_sort_direct_children() {
+diff --git a/values/generics/color.rs b/values/generics/color.rs
+index e15a638..ab5cfce 100644
+--- a/values/generics/color.rs
++++ b/values/generics/color.rs
+@@ -17,7 +17,7 @@ use style_traits::{CssWriter, ToCss, owned_slice::OwnedSlice};
+ 
+ /// This struct represents a combined color from a numeric color and
+ /// the current foreground color (currentcolor keyword).
+-#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
++#[derive(Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
+ #[repr(C)]
+ pub enum GenericColor<Percentage> {
+     /// The actual numeric color.
+@@ -32,6 +32,19 @@ pub enum GenericColor<Percentage> {
+     ContrastColor(Box<Self>),
+ }
+ 
++impl Clone for GenericColor<crate::values::computed::Percentage> {
++    #[inline(never)]
++    fn clone(&self) -> Self {
++        match *self {
++            Self::Absolute(ref color) => Self::Absolute(color.clone()),
++            Self::ColorFunction(ref function) => Self::ColorFunction(function.clone()),
++            Self::CurrentColor => Self::CurrentColor,
++            Self::ColorMix(ref mix) => Self::ColorMix(mix.clone()),
++            Self::ContrastColor(ref color) => Self::ContrastColor(color.clone()),
++        }
++    }
++}
++
+ /// Flags used to modify the calculation of a color mix result.
+ #[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq, ToShmem)]
+ #[repr(C)]
 diff --git a/values/generics/image.rs b/values/generics/image.rs
-index b249bc2..6faa607 100644
+index b249bc2..87918b7 100644
 --- a/values/generics/image.rs
 +++ b/values/generics/image.rs
-@@ -407,7 +407,7 @@ where
-     Image<G, U, C, P, Resolution>: ToCss,
+@@ -402,12 +402,19 @@ impl ToCss for PaintWorklet {
+     }
+ }
+ 
++/// Serializes an image through a concrete implementation in this crate so
++/// downstream `Debug` formatting reuses this crate's `ToCss` copy.
++pub trait ImageDebugCss {
++    /// Returns the CSS text for the image.
++    fn image_debug_css(&self) -> String;
++}
++
+ impl<G, U, C, P, Resolution> fmt::Debug for Image<G, U, C, P, Resolution>
+ where
+-    Image<G, U, C, P, Resolution>: ToCss,
++    Image<G, U, C, P, Resolution>: ToCss + ImageDebugCss,
  {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 -        self.to_css(&mut CssWriter::new(f))
-+        f.write_str(&self.to_css_string())
++        f.write_str(&self.image_debug_css())
      }
  }
  
@@ -2118,13 +2588,41 @@ index b8a076f..ba3a47f 100644
      where
          W: Write,
 diff --git a/values/specified/calc.rs b/values/specified/calc.rs
-index cf82d55..6606181 100644
+index cf82d55..5f2014b 100644
 --- a/values/specified/calc.rs
 +++ b/values/specified/calc.rs
-@@ -914,6 +914,17 @@ pub type SpecifiedCalcNode = generic::GenericCalcNode<Leaf>;
+@@ -388,6 +388,20 @@ impl Default for CalcParseFlags {
+ }
+ 
+ impl generic::CalcNodeLeaf for Leaf {
++    #[inline(never)]
++    fn simplify_and_sort_node(
++        node: &mut generic::GenericCalcNode<Self>,
++    ) -> SimplificationResult {
++        node.simplify_and_sort_node_impl()
++    }
++
++    #[inline(never)]
++    fn node_numeric_type(
++        node: &generic::GenericCalcNode<Self>,
++    ) -> Result<NumericType, ()> {
++        node.numeric_type_impl()
++    }
++
+     fn numeric_type(&self) -> NumericType {
+         match self {
+             Leaf::Length(_) => NumericType::length(),
+@@ -914,6 +928,24 @@ pub type SpecifiedCalcNode = generic::GenericCalcNode<Leaf>;
  pub use self::SpecifiedCalcNode as CalcNode;
  
  impl CalcNode {
++    /// Clones the node through this crate's monomorphization so downstream
++    /// `.clone()` calls reuse this copy.
++    #[inline(never)]
++    pub fn clone(&self) -> Self {
++        <Self as Clone>::clone(self)
++    }
++
 +    /// Serializes the typed value through this crate's monomorphization so
 +    /// downstream crates do not instantiate the calc node conversion.
 +    pub fn to_typed_value(&self) -> Option<crate::typed_om::TypedValue> {
@@ -2139,3 +2637,21 @@ index cf82d55..6606181 100644
      /// Tries to parse a single element in the expression, that is, a
      /// `<length>`, `<angle>`, `<time>`, `<percentage>`, `<resolution>`, etc.
      ///
+diff --git a/values/specified/image.rs b/values/specified/image.rs
+index c3f6d63..1c41724 100644
+--- a/values/specified/image.rs
++++ b/values/specified/image.rs
+@@ -40,6 +40,13 @@ use thin_vec::ThinVec;
+ /// <https://drafts.csswg.org/css-images/#image-values>
+ pub type Image = generic::Image<Gradient, SpecifiedUrl, Color, Percentage, Resolution>;
+ 
++impl generic::ImageDebugCss for Image {
++    #[inline(never)]
++    fn image_debug_css(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++}
++
+ impl ToTyped for Image {
+     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+         match *self {
