@@ -110,9 +110,9 @@ fn reset<T: Clone>(slots: &mut Vec<T>, len: usize, value: T) {
 #[derive(Debug)]
 pub(crate) struct RecordLayout {
     pub(super) records: Records,
-    pub(super) widths: WordWidths,
+    pub(super) widths: Box<WordWidths>,
     pub(super) width_store: WidthStore,
-    pub(super) lines: Kept,
+    pub(super) lines: Box<Kept>,
     pub(super) inputs: LayoutInputs,
     pub(super) generation: u32,
     /// Node to first box of the last layout, refilled in place on the next one.
@@ -120,12 +120,12 @@ pub(crate) struct RecordLayout {
     /// The box tree `box_ids` was filled from, kept while the tree is untouched.
     box_identity: Option<BoxIdentity>,
     /// The style table of the last layout, kept while the document style epoch stays the same.
-    styles: Option<StylesCache>,
+    styles: Option<Box<StylesCache>>,
     /// Whether the document was in print media at the last layout.
     print_media: bool,
     /// Whether the box tree holds only the leaves that the old engine lays out.
     leaf_boxes: bool,
-    scratch: FragScratch,
+    scratch: Box<FragScratch>,
 }
 
 impl LayoutEngine {
@@ -138,6 +138,7 @@ impl LayoutEngine {
     }
 
     /// Lay the page out with the sweep and write its fragments. `Err` runs the old layout.
+    #[inline(never)]
     pub(crate) fn layout_with_records(
         &mut self,
         doc: &Document,
@@ -150,16 +151,6 @@ impl LayoutEngine {
         let can_keep = old
             .as_ref()
             .is_some_and(|layout| layout.inputs == inputs && layout.generation == generation);
-        let mut marks = Marks::default();
-        let mut scratch = match old.as_mut() {
-            Some(layout) => std::mem::take(&mut layout.scratch),
-            None => FragScratch::default(),
-        };
-        let cached = old.as_mut().and_then(|layout| layout.styles.take());
-        let mut styles = match cached {
-            Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
-            _ => Styles::new(doc),
-        };
         let identity = BoxIdentity::of(&self.boxes, doc, generation);
         // A clean document with the same style epoch, fonts and quirks keeps its box tree, and
         // only a replaced text or changed control metadata can touch the node to box map.
@@ -173,37 +164,47 @@ impl LayoutEngine {
                     Some(&text.fonts),
                 )
         });
-        let mut layout = match old {
-            Some(layout) if can_keep => layout,
-            Some(mut layout) => Box::new(RecordLayout {
-                records: Records::default(),
-                widths: WordWidths::default(),
-                width_store: WidthStore::default(),
-                lines: Kept::default(),
-                inputs,
-                generation,
-                box_ids: std::mem::take(&mut layout.box_ids),
-                box_identity: layout.box_identity,
-                styles: None,
-                print_media: doc.is_print_media(),
-                leaf_boxes: layout.leaf_boxes,
-                scratch: FragScratch::default(),
-            }),
-            None => Box::new(RecordLayout {
-                records: Records::default(),
-                widths: WordWidths::default(),
-                width_store: WidthStore::default(),
-                lines: Kept::default(),
-                inputs,
-                generation,
-                box_ids: NodeBoxes::default(),
-                box_identity: None,
-                styles: None,
-                print_media: doc.is_print_media(),
-                leaf_boxes: false,
-                scratch: FragScratch::default(),
-            }),
-        };
+        let mut styles = take_styles(doc, &mut old);
+        let mut layout = prepare_layout(old, can_keep, inputs, generation, doc);
+        self.prepare_boxes(
+            doc,
+            text,
+            &mut *styles,
+            &mut *layout,
+            keep_box_ids,
+            generation,
+        );
+        let mut missing: Vec<Option<Arc<BoxStyle>>> = Vec::new();
+        layout_phase(
+            doc,
+            text,
+            styles,
+            &self.boxes,
+            &mut *layout,
+            can_keep,
+            generation,
+            &mut missing,
+        )?;
+        if SKIP_FRAGMENT_BRIDGE {
+            skip_bridge(self, doc, viewport, &mut *layout);
+            self.records = Some(layout);
+            return Ok(());
+        }
+        self.write_layout(doc, text, viewport, &mut *layout, &missing)?;
+        self.records = Some(layout);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare_boxes(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        styles: &mut Styles<'_>,
+        layout: &mut RecordLayout,
+        keep_box_ids: bool,
+        generation: u32,
+    ) {
         if self.boxes.root().is_none() {
             // The sweep owns the block tree and needs boxes only for the leaves it hands out.
             if !keep_box_ids || !layout.leaf_boxes || layout.box_ids.is_empty() {
@@ -211,7 +212,7 @@ impl LayoutEngine {
                 self.boxes.set_auto_skipped(self.auto_skipped.clone());
                 self.boxes.set_auto_sizes(self.auto_sizes.clone());
                 layout.box_ids.clear();
-                build_leaf_boxes(doc, text, &mut styles, &mut self.boxes, &mut layout.box_ids);
+                build_leaf_boxes(doc, text, styles, &mut self.boxes, &mut layout.box_ids);
             }
             layout.leaf_boxes = true;
         } else {
@@ -221,101 +222,17 @@ impl LayoutEngine {
             layout.leaf_boxes = false;
         }
         layout.box_identity = Some(BoxIdentity::of(&self.boxes, doc, generation));
-        let mut since = since_for(
-            doc,
-            &mut styles,
-            &layout.records,
-            &mut layout.width_store,
-            &mut marks,
-            can_keep,
-            layout.print_media,
-        );
-        layout.width_store.reset_stats();
-        let box_ids = &layout.box_ids;
-        let old = OldLayout {
-            boxes: &self.boxes,
-            box_ids,
-        };
-        let mut finder = LineFinder::with_widths(text, std::mem::take(&mut layout.widths));
-        let mut records = Records::default();
-        let mut updated = false;
-        if let Since::Marked(marked) = since {
-            if update::apply(
-                &mut layout.records,
-                doc,
-                &mut styles,
-                &mut finder,
-                marked,
-                None,
-                Some(old),
-            ) == Outcome::Covered
-            {
-                layout.records.reuse = Default::default();
-                layout.records.live_memo.clear();
-                records = std::mem::take(&mut layout.records);
-                layout.lines = Kept::default();
-                updated = true;
-            } else if marked.counters {
-                layout.records = Records::default();
-                layout.lines = Kept::default();
-                since = Since::Unknown;
-            } else {
-                let last = std::mem::take(&mut layout.records);
-                layout.lines.start(last, generation);
-            }
-        } else {
-            let last = std::mem::take(&mut layout.records);
-            layout.lines.start(last, generation);
-        }
-        if !updated {
-            run_sweep(
-                doc,
-                &mut styles,
-                &mut finder,
-                old,
-                &mut records,
-                &mut layout.lines,
-                since,
-                &mut layout.width_store,
-            )?;
-        }
-        // Marks and the old records are only read during the sweep; drop them before the
-        // fragment bridge so old and new records are not both live at peak.
-        drop(marks);
-        layout.lines = Kept::default();
-        layout.widths = finder.into_widths();
-        if SKIP_FRAGMENT_BRIDGE {
-            let cache = (updated || !styles.has_stale()).then(|| styles.into_cache());
-            if cache.is_none() {
-                layout.widths = WordWidths::default();
-            }
-            layout.styles = cache;
-            self.fragments.clear();
-            self.fragments.set_viewport(viewport);
-            self.first_line_sources.clear();
-            layout.scratch = scratch;
-            layout.print_media = doc.is_print_media();
-            layout.records = records;
-            self.records = Some(layout);
-            return Ok(());
-        }
-        let boxes = &self.boxes;
-        map_blocks(boxes, &records, &layout.box_ids, &mut scratch)?;
-        prepare_paragraphs(&records, &mut scratch)?;
-        let mut missing: Vec<Option<Arc<BoxStyle>>> = vec![None; records.blocks.len() as usize];
-        fill_missing_styles(
-            doc,
-            &mut styles,
-            &records,
-            boxes,
-            &scratch.box_of,
-            &mut missing,
-        );
-        let cache = (updated || !styles.has_stale()).then(|| styles.into_cache());
-        if cache.is_none() {
-            layout.widths = WordWidths::default();
-        }
-        layout.styles = cache;
+    }
+
+    #[inline(never)]
+    fn write_layout(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        viewport: PhysicalSize,
+        layout: &mut RecordLayout,
+        missing: &[Option<Arc<BoxStyle>>],
+    ) -> Result<(), String> {
         let keep = KeepBand::new(
             self.inline_eviction_disabled,
             doc.is_print_media(),
@@ -325,21 +242,17 @@ impl LayoutEngine {
         let root = self.write_fragments(
             doc,
             text,
-            &records,
+            &layout.records,
             viewport,
             &layout.box_ids,
-            &mut scratch,
-            &missing,
+            &mut *layout.scratch,
+            missing,
             keep,
         )?;
-        drop(missing);
-        scratch.trim();
-        layout.scratch = scratch;
+        layout.scratch.trim();
         layout.print_media = doc.is_print_media();
-        layout.records = records;
         self.finish_tree(doc, viewport, root);
         self.fragments.shrink_to_fit();
-        self.records = Some(layout);
         Ok(())
     }
 
@@ -606,6 +519,202 @@ impl LayoutEngine {
             return Ok(root);
         }
     }
+}
+
+/// Take the styles cache of the old layout, or start a new table for this document.
+#[inline(never)]
+fn take_styles<'a>(doc: &'a Document, old: &mut Option<Box<RecordLayout>>) -> Box<Styles<'a>> {
+    let matches = old
+        .as_ref()
+        .and_then(|layout| layout.styles.as_deref())
+        .is_some_and(|cache| cache.matches(doc));
+    if matches {
+        if let Some(boxed) = old.as_mut().and_then(|layout| layout.styles.take()) {
+            return Box::new(Styles::with_cache(doc, *boxed));
+        }
+    } else if let Some(layout) = old.as_mut() {
+        layout.styles = None;
+    }
+    Box::new(Styles::new(doc))
+}
+
+/// Reuse the layout of the last pass, or start a new one for the changed inputs.
+#[inline(never)]
+fn prepare_layout(
+    old: Option<Box<RecordLayout>>,
+    can_keep: bool,
+    inputs: LayoutInputs,
+    generation: u32,
+    doc: &Document,
+) -> Box<RecordLayout> {
+    match old {
+        Some(layout) if can_keep => layout,
+        Some(mut layout) => {
+            let scratch = std::mem::take(&mut layout.scratch);
+            Box::new(RecordLayout {
+                records: Records::default(),
+                widths: Box::default(),
+                width_store: WidthStore::default(),
+                lines: Box::default(),
+                inputs,
+                generation,
+                box_ids: std::mem::take(&mut layout.box_ids),
+                box_identity: layout.box_identity,
+                styles: None,
+                print_media: doc.is_print_media(),
+                leaf_boxes: layout.leaf_boxes,
+                scratch,
+            })
+        }
+        None => Box::new(RecordLayout {
+            records: Records::default(),
+            widths: Box::default(),
+            width_store: WidthStore::default(),
+            lines: Box::default(),
+            inputs,
+            generation,
+            box_ids: NodeBoxes::default(),
+            box_identity: None,
+            styles: None,
+            print_media: doc.is_print_media(),
+            leaf_boxes: false,
+            scratch: Box::default(),
+        }),
+    }
+}
+
+/// Update the records, sweep, and map the records to boxes and styles for the bridge.
+#[inline(never)]
+fn layout_phase<'a>(
+    doc: &'a Document,
+    text: &'a mut TextContext,
+    styles: Box<Styles<'a>>,
+    boxes: &'a BoxTree,
+    layout: &'a mut RecordLayout,
+    can_keep: bool,
+    generation: u32,
+    missing: &mut Vec<Option<Arc<BoxStyle>>>,
+) -> Result<(), String> {
+    let mut styles = styles;
+    let mut marks = Marks::default();
+    let since = since_for(
+        doc,
+        &mut *styles,
+        &layout.records,
+        &mut layout.width_store,
+        &mut marks,
+        can_keep,
+        layout.print_media,
+    );
+    layout.width_store.reset_stats();
+    let old = OldLayout {
+        boxes,
+        box_ids: &layout.box_ids,
+    };
+    let widths = std::mem::take(&mut *layout.widths);
+    let mut finder = LineFinder::with_widths(text, widths);
+    let mut records = Records::default();
+    let mut updated = false;
+    let mut since = since;
+    if let Since::Marked(marked) = since {
+        if update::apply(
+            &mut layout.records,
+            doc,
+            &mut *styles,
+            &mut finder,
+            marked,
+            None,
+            Some(old),
+        ) == Outcome::Covered
+        {
+            layout.records.reuse = Default::default();
+            layout.records.live_memo.clear();
+            records = std::mem::take(&mut layout.records);
+            *layout.lines = Kept::default();
+            updated = true;
+        } else if marked.counters {
+            layout.records = Records::default();
+            *layout.lines = Kept::default();
+            since = Since::Unknown;
+        } else {
+            let last = std::mem::take(&mut layout.records);
+            layout.lines.start(last, generation);
+        }
+    } else {
+        let last = std::mem::take(&mut layout.records);
+        layout.lines.start(last, generation);
+    }
+    if !updated {
+        run_sweep(
+            doc,
+            &mut *styles,
+            &mut finder,
+            old,
+            &mut records,
+            &mut *layout.lines,
+            since,
+            &mut layout.width_store,
+        )?;
+    }
+    // Marks and the old records are only read during the sweep; drop them before the
+    // fragment bridge so old and new records are not both live at peak.
+    drop(marks);
+    *layout.lines = Kept::default();
+    *layout.widths = finder.into_widths();
+    layout.records = records;
+    if SKIP_FRAGMENT_BRIDGE {
+        store_styles(&mut layout.styles, &mut layout.widths, styles, updated);
+        return Ok(());
+    }
+    missing.clear();
+    missing.resize(layout.records.blocks.len() as usize, None);
+    map_blocks(
+        boxes,
+        &layout.records,
+        &layout.box_ids,
+        &mut *layout.scratch,
+    )?;
+    prepare_paragraphs(&layout.records, &mut *layout.scratch)?;
+    fill_missing_styles(
+        doc,
+        &mut *styles,
+        &layout.records,
+        boxes,
+        &layout.scratch.box_of,
+        missing,
+    );
+    store_styles(&mut layout.styles, &mut layout.widths, styles, updated);
+    Ok(())
+}
+
+/// Keep the style table when the pass did not leave stale entries.
+#[inline(never)]
+fn store_styles(
+    styles_slot: &mut Option<Box<StylesCache>>,
+    widths: &mut Box<WordWidths>,
+    styles: Box<Styles<'_>>,
+    updated: bool,
+) {
+    if updated || !styles.has_stale() {
+        *styles_slot = Some(Box::new((*styles).into_cache()));
+    } else {
+        *styles_slot = None;
+        *widths = Box::default();
+    }
+}
+
+/// Clear the fragments and keep the layout without a fragment bridge.
+#[inline(never)]
+fn skip_bridge(
+    engine: &mut LayoutEngine,
+    doc: &Document,
+    viewport: PhysicalSize,
+    layout: &mut RecordLayout,
+) {
+    engine.fragments.clear();
+    engine.fragments.set_viewport(viewport);
+    engine.first_line_sources.clear();
+    layout.print_media = doc.is_print_media();
 }
 
 #[inline(never)]
