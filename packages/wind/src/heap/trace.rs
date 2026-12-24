@@ -548,6 +548,7 @@ impl Heap {
             alloc_count: _,
             freed_count: _,
             gc_count: _,
+            id: _,
             gc_threshold: _,
             pace: _,
             last_room_request: _,

@@ -6,11 +6,18 @@
 
 use super::Heap;
 
+static NEXT_HEAP_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_heap_id() -> u64 {
+    NEXT_HEAP_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 impl Clone for Heap {
     #[inline(never)]
     #[optimize(size)]
     fn clone(&self) -> Self {
         Self {
+            id: next_heap_id(),
             cells: self.cells.clone(),
             marks: self.marks.clone(),
             written: self.written.clone(),
