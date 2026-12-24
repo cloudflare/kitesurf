@@ -149,6 +149,200 @@ index 585409d..c43ad96 100644
      pub(crate) fn segment_str<'s>(
          self,
          input: &'s str,
+diff --git a/src/line/v1.rs b/src/line/v1.rs
+--- a/src/line/v1.rs
++++ b/src/line/v1.rs
+@@ -155,37 +155,7 @@
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+         if self.options.strictness == LineBreakStrictness::Anywhere {
+-            use crate::grapheme::*;
+-            let mut grapheme_iter =
+-                GraphemeClusterBreakIterator(GraphemeClusterBreakIteratorInner::V1(
+-                    crate::rule_segmenter_v1::RuleBreakIterator {
+-                        input: self.input.clone(),
+-                        iter: self.iter.clone(),
+-                        len: self.len,
+-                        current_pos_data: self.current_pos_data,
+-                        data: match self.complex.grapheme.0 {
+-                            GraphemeClusterSegmenterBorrowedInner::V1(data) => data,
+-                            #[cfg(feature = "unstable")]
+-                            GraphemeClusterSegmenterBorrowedInner::V2(_) => unreachable!(),
+-                        },
+-                        result_cache: Default::default(),
+-                        complex: None,
+-                        boundary_property: 0,
+-                        locale_override: None,
+-                        handle_complex: crate::rule_segmenter_v1::empty_handle_complex::<Y>,
+-                    },
+-                ));
+-            let r = grapheme_iter.next();
+-            #[cfg_attr(not(feature = "unstable"), allow(irrefutable_let_patterns))]
+-            let GraphemeClusterBreakIterator(GraphemeClusterBreakIteratorInner::V1(grapheme_iter)) =
+-                grapheme_iter
+-            else {
+-                unreachable!();
+-            };
+-            self.iter = grapheme_iter.iter;
+-            self.len = grapheme_iter.len;
+-            self.current_pos_data = grapheme_iter.current_pos_data;
+-            return r;
++            return self.next_grapheme();
+         }
+ 
+         match self.check_eof() {
+@@ -225,6 +195,9 @@
+         // Whether LB9 was applied to a ZWJ, so that breaks at the current
+         // position must be suppressed.
+         let mut lb8a_after_lb9 = false;
++        // Raw property of the current left codepoint, carried from the right
++        // codepoint of the previous iteration.
++        let mut left_raw_prop: Option<u8> = None;
+ 
+         'a: loop {
+             debug_assert!(!self.is_eof());
+@@ -235,12 +208,19 @@
+                 return Some(self.len);
+             };
+ 
+-            let left_prop = lb9_left.unwrap_or_else(|| self.get_linebreak_property(left_codepoint));
+-            let right_prop = self.get_linebreak_property(right_codepoint);
++            let left_raw = match left_raw_prop {
++                Some(prop) => prop,
++                None => self.get_linebreak_property_raw(left_codepoint),
++            };
++            let left_mapped = self.map_linebreak_property(left_raw);
++            let left_prop = lb9_left.unwrap_or(left_mapped);
++            let right_raw = self.get_linebreak_property_raw(right_codepoint);
++            let right_prop = self.map_linebreak_property(right_raw);
++            left_raw_prop = Some(right_raw);
+ 
+             // UAX14 doesn't have Thai etc, so use another way.
+             if Y::CAN_CONTAIN_SA
+-                && self.get_linebreak_property(left_codepoint) == self.data.complex_property
++                && left_mapped == self.data.complex_property
+                 && right_prop == self.data.complex_property
+             {
+                 let result = (self.handle_complex)(self, left_codepoint);
+@@ -249,6 +229,7 @@
+                 }
+                 // The iterator is now on the last character of the run, and
+                 // the break after it is left to the rules.
++                left_raw_prop = None;
+                 continue 'a;
+             }
+ 
+@@ -379,6 +360,7 @@
+                                 self.current_pos_data = previous_pos_data;
+                                 if previous_is_after_zwj {
+                                     // Do not break [AK] [ZWJ] ÷ [AS] (eot).
++                                    left_raw_prop = None;
+                                     continue 'a;
+                                 } else {
+                                     return self.get_current_position();
+@@ -402,7 +384,10 @@
+                         }
+ 
+                         match self.data.get_break_state_from_table(index, prop) {
+-                            BreakState::Keep => continue 'a,
++                            BreakState::Keep => {
++                                left_raw_prop = None;
++                                continue 'a;
++                            },
+                             BreakState::NoMatch => {
+                                 self.iter = previous_iter;
+                                 self.current_pos_data = previous_pos_data;
+@@ -412,9 +397,11 @@
+                                     if is_intermediate_rule_no_match && !previous_is_after_zwj {
+                                         return self.get_current_position();
+                                     }
++                                    left_raw_prop = None;
+                                     continue 'a;
+                                 } else if previous_is_after_zwj {
+                                     // Do not break [AK] [ZWJ] ÷ [AS] [XX].
++                                    left_raw_prop = None;
+                                     continue 'a;
+                                 } else {
+                                     return self.get_current_position();
+@@ -422,6 +409,7 @@
+                             }
+                             BreakState::Break => {
+                                 if after_zwj {
++                                    left_raw_prop = None;
+                                     continue 'a;
+                                 } else {
+                                     return self.get_current_position();
+@@ -457,6 +445,41 @@
+ }
+ 
+ impl<Y: RuleBreakType> LineBreakIteratorV1<'_, '_, Y> {
++    #[inline(never)]
++    fn next_grapheme(&mut self) -> Option<usize> {
++        use crate::grapheme::*;
++        let mut grapheme_iter =
++            GraphemeClusterBreakIterator(GraphemeClusterBreakIteratorInner::V1(
++                crate::rule_segmenter_v1::RuleBreakIterator {
++                    input: self.input.clone(),
++                    iter: self.iter.clone(),
++                    len: self.len,
++                    current_pos_data: self.current_pos_data,
++                    data: match self.complex.grapheme.0 {
++                        GraphemeClusterSegmenterBorrowedInner::V1(data) => data,
++                        #[cfg(feature = "unstable")]
++                        GraphemeClusterSegmenterBorrowedInner::V2(_) => unreachable!(),
++                    },
++                    result_cache: Default::default(),
++                    complex: None,
++                    boundary_property: 0,
++                    locale_override: None,
++                    handle_complex: crate::rule_segmenter_v1::empty_handle_complex::<Y>,
++                },
++            ));
++        let r = grapheme_iter.next();
++        #[cfg_attr(not(feature = "unstable"), allow(irrefutable_let_patterns))]
++        let GraphemeClusterBreakIterator(GraphemeClusterBreakIteratorInner::V1(grapheme_iter)) =
++            grapheme_iter
++        else {
++            unreachable!();
++        };
++        self.iter = grapheme_iter.iter;
++        self.len = grapheme_iter.len;
++        self.current_pos_data = grapheme_iter.current_pos_data;
++        r
++    }
++
+     fn advance_iter(&mut self) {
+         self.current_pos_data = self.iter.next();
+     }
+@@ -495,11 +518,12 @@
+         self.current_pos_data.map(|(_, codepoint)| codepoint)
+     }
+ 
+-    fn get_linebreak_property(&self, codepoint: Y::CharType) -> u8 {
+-        match (
+-            (self.options.word_option, self.options.strictness),
+-            self.data.property_table.get32(codepoint.into()),
+-        ) {
++    fn get_linebreak_property_raw(&self, codepoint: Y::CharType) -> u8 {
++        self.data.property_table.get32(codepoint.into())
++    }
++
++    fn map_linebreak_property(&self, prop: u8) -> u8 {
++        match ((self.options.word_option, self.options.strictness), prop) {
+             // CJ is treated as NS by default, yielding strict line breaking.
+             // https://www.unicode.org/reports/tr14/#CJ
+             (
+@@ -518,6 +542,10 @@
+         }
+     }
+ 
++    fn get_linebreak_property(&self, codepoint: Y::CharType) -> u8 {
++        self.map_linebreak_property(self.get_linebreak_property_raw(codepoint))
++    }
++
+     fn get_current_linebreak_property(&self) -> Option<u8> {
+         self.get_current_codepoint()
+             .map(|c| self.get_linebreak_property(c))
 diff --git a/src/rule_segmenter_v1.rs b/src/rule_segmenter_v1.rs
 index 2edb6fb..c023fe1 100644
 --- a/src/rule_segmenter_v1.rs
