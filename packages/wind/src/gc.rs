@@ -11,7 +11,7 @@ use crate::value::{ObjectId, Value};
 
 pub(crate) use code::{Code, ReachedCode};
 pub use gray::{GrayGraphParts, GrayGraphSnapshot};
-pub(crate) use mark::Work;
+pub(crate) use mark::{FilteredEdges, Work};
 
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod burst_tests;

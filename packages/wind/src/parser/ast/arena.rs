@@ -294,12 +294,21 @@ impl AstArena {
             return arena;
         }
         const MAX_EXPR_HINT: usize = 2 * 1024 * 1024;
-        arena
-            .exprs
-            .reserve((source_len / 9).clamp(hint / 5, MAX_EXPR_HINT));
-        arena.expr_list.reserve(hint / 32);
-        arena.stmts.reserve(hint / 32);
-        arena.stmt_list.reserve(hint / 32);
+        const MAX_LIST_HINT: usize = 512 * 1024;
+        const MAX_STMT_HINT: usize = 256 * 1024;
+        let list_hint = if source_len > 256 * 1024 {
+            (source_len / 18).clamp(hint / 32, MAX_LIST_HINT)
+        } else {
+            hint / 32
+        };
+        let stmt_hint = if source_len > 256 * 1024 {
+            (source_len / 64).clamp(hint / 32, MAX_STMT_HINT)
+        } else {
+            hint / 32
+        };
+        arena.expr_list.reserve(list_hint);
+        arena.stmts.reserve(stmt_hint);
+        arena.stmt_list.reserve(list_hint);
         arena.pats.reserve(hint / 48);
         arena.pat_list.reserve(hint / 96);
         arena.functions.reserve(hint / 192);
@@ -310,6 +319,11 @@ impl AstArena {
         arena.declarator_list.reserve(hint / 96);
         arena.array_elem_list.reserve(hint / 512);
         arena.strings.reserve(hint / 96, hint / 8);
+        // Reserve `exprs` last so it sits at the heap tail and can grow in place
+        // without being pinned by smaller AST lists allocated alongside it.
+        arena
+            .exprs
+            .reserve((source_len / 9).clamp(hint / 5, MAX_EXPR_HINT));
         arena
     }
 
@@ -711,6 +725,46 @@ mod tests {
         assert_eq!(
             AstArena::with_source_hint(100_000_000).exprs.capacity(),
             2 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn source_hint_scales_stmt_and_list_reserves_only_above_256k() {
+        let tiny = AstArena::with_source_hint(100);
+        assert_eq!(
+            (
+                tiny.expr_list.capacity(),
+                tiny.stmt_list.capacity(),
+                tiny.stmts.capacity()
+            ),
+            (0, 0, 0)
+        );
+        let at_cap = AstArena::with_source_hint(256 * 1024);
+        assert_eq!(
+            (
+                at_cap.expr_list.capacity(),
+                at_cap.stmt_list.capacity(),
+                at_cap.stmts.capacity()
+            ),
+            (8_192, 8_192, 8_192)
+        );
+        let large = AstArena::with_source_hint(5_000_000);
+        assert_eq!(
+            (
+                large.expr_list.capacity(),
+                large.stmt_list.capacity(),
+                large.stmts.capacity()
+            ),
+            (5_000_000 / 18, 5_000_000 / 18, 5_000_000 / 64)
+        );
+        let huge = AstArena::with_source_hint(100_000_000);
+        assert_eq!(
+            (
+                huge.expr_list.capacity(),
+                huge.stmt_list.capacity(),
+                huge.stmts.capacity()
+            ),
+            (512 * 1024, 512 * 1024, 256 * 1024)
         );
     }
 
