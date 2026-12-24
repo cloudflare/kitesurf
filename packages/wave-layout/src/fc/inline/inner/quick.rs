@@ -227,8 +227,8 @@ impl WordWidths {
         let mask = (self.slots.len() / 2).checked_sub(1)?;
         let mut bucket = Self::home(key, mask);
         loop {
-            let low = self.slots[bucket * 2];
-            let high = self.slots[bucket * 2 + 1];
+            let low = *self.slots.get(bucket * 2)?;
+            let high = *self.slots.get(bucket * 2 + 1)?;
             if low.key == key {
                 return Some((low.width, low.trailing));
             }
@@ -1664,17 +1664,16 @@ fn fnv_bytes(mut key: u64, bytes: &[u8]) -> u64 {
 fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     key = (key ^ bytes.len() as u64).wrapping_mul(PRIME);
-    let whole = bytes.len() & !7;
-    let mut i = 0;
-    while i < whole {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
         let mut word = [0u8; 8];
-        word.copy_from_slice(&bytes[i..i + 8]);
+        word.copy_from_slice(chunk);
         key = (key ^ u64::from_le_bytes(word)).wrapping_mul(PRIME);
-        i += 8;
     }
     let mut tail = [0u8; 8];
-    let rest = &bytes[whole..];
-    tail[..rest.len()].copy_from_slice(rest);
+    for (out, &byte) in tail.iter_mut().zip(chunks.remainder()) {
+        *out = byte;
+    }
     (key ^ u64::from_le_bytes(tail)).wrapping_mul(PRIME)
 }
 
@@ -1863,7 +1862,9 @@ fn measure_segment<const RARE: bool>(
     };
     let generation = text.fonts.generation();
     let weight_bits = weight.to_bits();
-    let qs = &mut quick.style_list[qs_index as usize];
+    let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
+        return None;
+    };
     let mut key = if qs.key_cached
         && qs.key_gen == generation
         && qs.key_font == font as u32
@@ -2293,16 +2294,40 @@ const WORD_BYTES: [bool; 256] = {
     table
 };
 
-/// Where the word that starts at `from` ends, or `None` when a byte before the space is not a word byte.
+/// Closing ASCII punctuation that cannot open a break before a space or the chunk end.
+const TRAILING_PUNCT: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut at = 0usize;
+    while at < 256 {
+        let byte = at as u8;
+        table[at] = matches!(byte, b'.' | b',' | b';' | b':' | b')' | b']' | b'!' | b'?');
+        at += 1;
+    }
+    table
+};
+
+/// Where the word that starts at `from` ends, or `None` when a byte before the space is not a word
+/// byte or safe trailing punctuation.
 #[inline]
 fn word_scan(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
-    for (offset, &byte) in bytes[from..end].iter().enumerate() {
+    let mut alnum_before = false;
+    let mut trailing = false;
+    for (offset, &byte) in bytes.get(from..end)?.iter().enumerate() {
         if byte == b' ' {
             return Some(from + offset);
         }
-        if !WORD_BYTES[byte as usize] {
-            return None;
+        if WORD_BYTES[byte as usize] {
+            if trailing {
+                return None;
+            }
+            alnum_before = byte.is_ascii_alphanumeric();
+            continue;
         }
+        if TRAILING_PUNCT[byte as usize] && (trailing || alnum_before) {
+            trailing = true;
+            continue;
+        }
+        return None;
     }
     Some(end)
 }
@@ -3345,20 +3370,22 @@ fn segment_text_breaker(
     let mut last_start: Option<usize> = None;
     let mut first_segment = true;
     for (br_index, br) in breaks.iter().copied().enumerate() {
-        let end = usize::try_from(br.byte_offset).unwrap_or(source_len);
-        if end < segment_start || end > source_len {
+        let end = (br.byte_offset as usize).min(source_len);
+        if end < segment_start {
             continue;
         }
         let visible_end = if br.mandatory {
-            source[..end]
-                .char_indices()
-                .next_back()
+            source
+                .get(..end)
+                .and_then(|head| head.char_indices().next_back())
                 .map_or(end, |(offset, _)| offset)
         } else {
             end
         };
         if visible_end > segment_start {
-            let segment = &source[segment_start..visible_end];
+            let Some(segment) = source.get(segment_start..visible_end) else {
+                continue;
+            };
             let shaped = if event.transform {
                 transform_segment(
                     event.style,
