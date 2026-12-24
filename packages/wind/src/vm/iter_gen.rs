@@ -311,7 +311,7 @@ pub(crate) fn array_from_const(
 ) -> Result<Value, JsError> {
     let len = {
         let body = vm.chunk_body(chunk)?;
-        let Some(entry) = body.const_arrays.get(index) else {
+        let Some(entry) = body.const_arrays().get(index) else {
             return Err(JsError::new(
                 ErrorKind::InternalError,
                 "const array out of range",
@@ -322,7 +322,7 @@ pub(crate) fn array_from_const(
     vm.charge_work(len as u64)?;
     let kind = vm
         .chunk_body(chunk)?
-        .const_arrays
+        .const_arrays()
         .get(index)
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const array out of range"))?
         .to_elements_kind();
@@ -442,10 +442,10 @@ pub(crate) fn add_join_window(
 pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
     let entry = vm.chunks.get_mut(chunk)?;
     if entry.prologue.is_none() {
-        let end = entry.as_resident()?.body_start;
-        entry.prologue = Some(Prologue { end, chunk: None });
+        let end = entry.as_resident()?.body_start();
+        entry.prologue = Some(Box::new(Prologue { end, chunk: None }));
     }
-    entry.prologue
+    entry.prologue.as_deref().copied()
 }
 
 fn build_prologue_chunk(
@@ -467,6 +467,15 @@ fn build_prologue_chunk(
     let mut spans = body.spans.unpack();
     spans.resize(end, Span::default());
     spans.resize(end + 3, body.source_span);
+    let (spans, span_index) = SpanTable::pack_indexed(&spans);
+    let cold = ChunkBody::pack_cold(
+        body.atoms().to_vec(),
+        body.handlers().into(),
+        body.child_chunks().to_vec(),
+        body.const_arrays().into(),
+        span_index,
+        0,
+    );
     let chunk = ChunkBody {
         name: body.name,
         inferred_name: body.inferred_name,
@@ -474,19 +483,15 @@ fn build_prologue_chunk(
         param_count: body.param_count,
         length: body.length,
         max_regs: body.max_regs,
-        code,
+        code: code.into_boxed_slice(),
         consts: body.consts.clone(),
-        atoms: body.atoms.clone(),
         ics: body.ics.clone(),
+        ic_atoms: body.ic_atoms.clone(),
         pics: body.pics.clone(),
         upvalues: body.upvalues.clone(),
-        handlers: body.handlers.clone(),
-        child_chunks: body.child_chunks.clone(),
-        const_arrays: body.const_arrays.clone(),
-        spans: SpanTable::pack(&spans),
+        spans,
         source_span: body.source_span,
-        text_span: Span::default(),
-        body_start: 0,
+        cold,
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
     };
@@ -510,10 +515,10 @@ pub(super) fn prologue_chunk(
     }
     let built = build_prologue_chunk(vm, original, prologue.end as usize)?;
     if let Some(entry) = vm.chunks.get_mut(original) {
-        entry.prologue = Some(Prologue {
+        entry.prologue = Some(Box::new(Prologue {
             chunk: Some(built),
             ..prologue
-        });
+        }));
     }
     Ok(built)
 }

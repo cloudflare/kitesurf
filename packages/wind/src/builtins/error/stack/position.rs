@@ -19,7 +19,7 @@ pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) 
     let Some(body) = chunk.as_resident() else {
         return 0;
     };
-    let Some(span) = body.spans.get(pc.saturating_sub(1) as usize) else {
+    let Some(span) = body.span_at(pc.saturating_sub(1) as usize) else {
         return 0;
     };
     let text = chunk.text.as_ref().and_then(|(source, _)| {

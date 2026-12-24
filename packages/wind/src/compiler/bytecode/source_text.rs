@@ -28,28 +28,32 @@ const MAX_LONE_SOURCE_BYTES: usize = 64 * 1024;
 impl ChunkArena {
     /// Records `source` and the function span for resident chunks added after `mark`.
     pub fn set_source_text(&mut self, mark: ChunkMark, source: &Arc<str>) {
-        let mut new = self.since(mark).iter().filter_map(|&id| self.get(id));
-        let has_functions = new.any(|chunk| {
-            let body = chunk.as_resident();
-            body.is_some_and(|body| is_function_text(body.text_span))
-        });
+        let has_functions = self
+            .pending_text
+            .get(mark.1..)
+            .is_some_and(|pending| pending.iter().any(|&(_, span)| is_function_text(span)));
         if !has_functions && source.len() > MAX_LONE_SOURCE_BYTES {
             return;
         }
         self.update_since(mark, |chunk| {
-            let Some(span) = chunk.as_resident().map(|body| body.text_span) else {
-                return;
-            };
-            let span = if is_function_text(span) {
-                span
-            } else {
-                Span::default()
-            };
-            chunk.text = Some((Arc::clone(source), span));
+            if chunk.as_resident().is_some() {
+                chunk.text = Some((Arc::clone(source), Span::default()));
+            }
         });
+        let len = self.pending_text.len();
+        for at in mark.1.min(len)..len {
+            let (id, span) = self.pending_text[at];
+            if let Some(chunk) = self.get_mut(id) {
+                chunk.text = Some((Arc::clone(source), span));
+            }
+        }
+        self.pending_text.truncate(mark.1);
+        if self.pending_text.is_empty() {
+            self.pending_text = Vec::new();
+        }
     }
 }
 
-fn is_function_text(span: Span) -> bool {
+pub(super) fn is_function_text(span: Span) -> bool {
     span.end > span.start && span.end != u32::MAX
 }

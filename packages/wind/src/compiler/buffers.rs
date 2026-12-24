@@ -5,9 +5,12 @@
 //! The lists that grow most while a function is compiled. One function after the other fills the
 //! same ones, and keeps a copy without the room that was left for more.
 
+use core::mem::size_of;
+
 use smallvec::SmallVec;
 
-use crate::compiler::bytecode::{InlineCache, SpanTable};
+use crate::atom::Atom;
+use crate::compiler::bytecode::{Checkpoint, SpanTable};
 use crate::compiler::emit::FuncCtx;
 use crate::error::Span;
 
@@ -17,17 +20,15 @@ const CODE_HINT: usize = 24;
 /// Keeps multi-megabyte function lists from crowding low memory and pinning the upper span.
 const LARGE_BUF_BYTES: usize = 256 * 1024;
 
-fn take_in_place_with_hint<T>(list: &mut Vec<T>, hint: usize) -> Option<Vec<T>> {
+fn take_in_place_with_hint<T>(list: &mut Vec<T>, hint: usize) -> Option<Box<[T]>> {
     let bytes = list.len().saturating_mul(size_of::<T>());
     if bytes < LARGE_BUF_BYTES || hint == 0 || (list.as_ptr() as usize) >= hint {
         return None;
     }
-    let mut owned = core::mem::take(list);
-    owned.shrink_to_fit();
-    Some(owned)
+    Some(core::mem::take(list).into_boxed_slice())
 }
 
-fn finish_vec<T: Clone>(list: &mut Vec<T>) -> Vec<T> {
+fn finish_boxed<T: Clone>(list: &mut Vec<T>) -> Box<[T]> {
     let owned = list.as_slice().into();
     if list.capacity().saturating_mul(size_of::<T>()) >= LARGE_BUF_BYTES {
         *list = Vec::new();
@@ -46,7 +47,7 @@ fn release_or_clear<T>(list: &mut Vec<T>) {
 struct Buffers {
     code: Vec<u32>,
     spans: Vec<Span>,
-    ics: Vec<InlineCache>,
+    ic_atoms: Vec<Atom>,
 }
 
 /// Has a set of lists for every level that functions are nested in, less those in use. Most
@@ -57,9 +58,10 @@ pub(crate) struct BufferPool(SmallVec<[Buffers; 2]>);
 /// What a finished function keeps of its lists.
 /// It never adds anything to them.
 pub(crate) struct Finished {
-    pub(crate) code: Vec<u32>,
+    pub(crate) code: Box<[u32]>,
     pub(crate) spans: SpanTable,
-    pub(crate) ics: Vec<InlineCache>,
+    pub(crate) span_index: Box<[Checkpoint]>,
+    pub(crate) ic_atoms: Box<[Atom]>,
 }
 
 impl BufferPool {
@@ -67,25 +69,27 @@ impl BufferPool {
         let buffers = self.0.pop().unwrap_or_else(|| Buffers {
             code: Vec::with_capacity(CODE_HINT),
             spans: Vec::with_capacity(CODE_HINT),
-            ics: Vec::new(),
+            ic_atoms: Vec::new(),
         });
-        (f.code, f.spans, f.ics) = (buffers.code, buffers.spans, buffers.ics);
+        (f.code, f.spans, f.ic_atoms) = (buffers.code, buffers.spans, buffers.ic_atoms);
     }
 
     pub(crate) fn finish(&mut self, f: &mut FuncCtx) -> Finished {
         let hint = crate::heap::cell_table_hint();
         let code_bytes = f.code.capacity().saturating_mul(size_of::<u32>());
         let span_bytes = f.spans.capacity().saturating_mul(size_of::<Span>());
-        let ic_bytes = f.ics.capacity().saturating_mul(size_of::<InlineCache>());
+        let ic_bytes = f.ic_atoms.capacity().saturating_mul(size_of::<Atom>());
         if hint == 0
             || (code_bytes < LARGE_BUF_BYTES
                 && span_bytes < LARGE_BUF_BYTES
                 && ic_bytes < LARGE_BUF_BYTES)
         {
+            let (spans, span_index) = SpanTable::pack_indexed(&f.spans);
             let finished = Finished {
                 code: f.code.as_slice().into(),
-                spans: SpanTable::pack(&f.spans),
-                ics: f.ics.as_slice().into(),
+                spans,
+                span_index,
+                ic_atoms: f.ic_atoms.as_slice().into(),
             };
             self.take_back(f);
             return finished;
@@ -93,27 +97,34 @@ impl BufferPool {
         // Shrink a large low-heap code buffer in place first; if it sits above the cell table,
         // drop large spans first so its copy lands in the low-heap hole instead of pinning top.
         let code_in_place = take_in_place_with_hint(&mut f.code, hint);
-        let spans = SpanTable::pack(&f.spans);
+        let (spans, span_index) = SpanTable::pack_indexed(&f.spans);
         if span_bytes >= LARGE_BUF_BYTES {
             f.spans = Vec::new();
         }
-        let code = code_in_place.unwrap_or_else(|| finish_vec(&mut f.code));
-        let ics =
-            take_in_place_with_hint(&mut f.ics, hint).unwrap_or_else(|| finish_vec(&mut f.ics));
+        let code = code_in_place.unwrap_or_else(|| finish_boxed(&mut f.code));
+        let ic_atoms = take_in_place_with_hint(&mut f.ic_atoms, hint)
+            .unwrap_or_else(|| finish_boxed(&mut f.ic_atoms));
         self.take_back(f);
-        Finished { code, spans, ics }
+        Finished {
+            code,
+            spans,
+            span_index,
+            ic_atoms,
+        }
     }
 
     pub(crate) fn take_back(&mut self, f: &mut FuncCtx) {
         let mut buffers = Buffers {
             code: core::mem::take(&mut f.code),
             spans: core::mem::take(&mut f.spans),
-            ics: core::mem::take(&mut f.ics),
+            ic_atoms: core::mem::take(&mut f.ic_atoms),
         };
         release_or_clear(&mut buffers.code);
         release_or_clear(&mut buffers.spans);
-        release_or_clear(&mut buffers.ics);
-        if buffers.code.capacity() > 0 || buffers.spans.capacity() > 0 || buffers.ics.capacity() > 0
+        release_or_clear(&mut buffers.ic_atoms);
+        if buffers.code.capacity() > 0
+            || buffers.spans.capacity() > 0
+            || buffers.ic_atoms.capacity() > 0
         {
             self.0.push(buffers);
         }
@@ -122,7 +133,7 @@ impl BufferPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LARGE_BUF_BYTES, finish_vec, release_or_clear, take_in_place_with_hint};
+    use super::{LARGE_BUF_BYTES, finish_boxed, release_or_clear, take_in_place_with_hint};
     use crate::Engine;
     use crate::value::ChunkId;
 
@@ -155,9 +166,7 @@ mod tests {
                 let Some(body) = body else { continue };
                 // The code that runs the field initializers is added to a constructor later.
                 // Only its list may have room for more.
-                let is_patched = body.name == crate::atom::Atom::INVALID;
-                assert!(is_patched || body.code.capacity() == body.code.len());
-                assert_eq!(body.ics.capacity(), body.ics.len());
+                assert!(body.ics.is_empty() || body.ic_atoms.is_empty());
                 count += 1;
             }
             assert!(count >= 9, "{count}");
@@ -174,22 +183,20 @@ mod tests {
         assert!(take_in_place_with_hint(&mut big, ptr).is_none());
         let owned = take_in_place_with_hint(&mut big, ptr.saturating_add(1)).expect("taken");
         assert_eq!(owned.len(), count);
-        assert_eq!(owned.capacity(), count);
         assert_eq!(owned[0], 0);
         assert_eq!(owned[count - 1], (count - 1) as u32);
         assert_eq!(big.capacity(), 0);
 
         let mut pinned = Vec::with_capacity(count + 32);
         pinned.extend(1..=count as u32);
-        let copied = finish_vec(&mut pinned);
+        let copied = finish_boxed(&mut pinned);
         assert_eq!(copied.len(), count);
-        assert_eq!(copied.capacity(), count);
         assert_eq!(pinned.capacity(), 0);
 
         let mut small = Vec::with_capacity(32);
         small.extend([7u32, 8, 9]);
-        let small_copy = finish_vec(&mut small);
-        assert_eq!(small_copy, [7, 8, 9]);
+        let small_copy = finish_boxed(&mut small);
+        assert_eq!(&*small_copy, [7, 8, 9]);
         assert!(small.capacity() >= 32);
         release_or_clear(&mut small);
         assert!(small.is_empty() && small.capacity() >= 32);

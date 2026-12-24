@@ -77,7 +77,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
 
 fn find_handler(body: &ChunkBody, instruction_pc: u32) -> Option<ExceptionHandler> {
     let mut selected: Option<ExceptionHandler> = None;
-    for handler in &body.handlers {
+    for handler in body.handlers() {
         if instruction_pc < handler.try_start || instruction_pc >= handler.try_end {
             continue;
         }
@@ -165,7 +165,7 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         error.span = chunk.and_then(|chunk| {
             vm.chunk_body(chunk)
                 .ok()
-                .and_then(|body| body.spans.get(instruction_pc as usize))
+                .and_then(|body| body.span_at(instruction_pc as usize))
         });
     }
     super::call::store_pc(vm, instruction_pc + 1);

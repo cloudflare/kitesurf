@@ -145,12 +145,10 @@ pub(crate) fn shift_chunk_spans(
             .and_then(|chunk| chunk.as_resident_mut())
             .ok_or_else(|| CError::new(ErrorKind::InternalError, "missing lazy chunk"))?;
         body.source_span = shift_span(body.source_span, delta)?;
-        if body.text_span.start != body.text_span.end {
-            body.text_span = shift_span(body.text_span, delta)?;
-        }
         if !body.spans.shift(delta) {
             return Err(shift_overflow());
         }
     }
+    chunks.shift_text_spans(mark, |span| shift_span(span, delta))?;
     Ok(())
 }

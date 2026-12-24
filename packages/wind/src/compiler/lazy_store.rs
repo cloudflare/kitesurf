@@ -894,19 +894,18 @@ impl<'a> Compiler<'a> {
             param_count,
             length,
             max_regs: 2,
-            code: vec![
+            code: Box::from([
                 encode_abx(Opcode::CompileLazy, 0, 0),
                 lazy_id,
                 encode_abx(Opcode::Return, 0, 0),
-            ],
+            ]),
             upvalues: body_upvalues,
             // `shift_chunk_spans` adds the offset of the outer function to these.
             source_span: span,
-            text_span: span,
             ..ChunkBody::default()
         };
         verify_chunk(&body)?;
-        Ok(self.chunks.push(body))
+        Ok(self.chunks.push_with_text(body, span))
     }
 }
 

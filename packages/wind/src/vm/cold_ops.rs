@@ -119,7 +119,7 @@ fn top_chunk(vm: &Vm) -> Option<ChunkId> {
 }
 fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     let body = vm.chunk_body(chunk)?;
-    body.atoms
+    body.atoms()
         .get(usize::from(index))
         .copied()
         .ok_or_else(|| crate::error::error(ErrorKind::InternalError, "atom index out of range"))

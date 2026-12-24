@@ -113,7 +113,7 @@ pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, arg
     let flags = body.flags;
     if !flags.has(ChunkFlags::GENERATOR)
         || flags.has(ChunkFlags::ASYNC)
-        || body.body_start != 0
+        || body.body_start() != 0
         || body.lazy_id().is_some()
     {
         return false;

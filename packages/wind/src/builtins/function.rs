@@ -409,27 +409,26 @@ fn bound_call_trampoline(
 
 #[optimize(size)]
 fn bound_chunk(vm: &mut Vm) -> ChunkId {
-    let mut body = ChunkBody {
+    let mut code = Vec::with_capacity(8);
+    code.extend_from_slice(&encode_ext(ExtOp::CreateArguments, 3, 0));
+    code.extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 2, 0));
+    code.push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
+    code.push(encode_abx(Opcode::GetUpval, 0, 0));
+    code.push(encode_abc(Opcode::Call, 0, 2, 0));
+    code.push(encode_abx(Opcode::Return, 0, 0));
+    let body = ChunkBody {
         flags: ChunkFlags(BOUND_CHUNK_FLAG),
         max_regs: 4,
+        code: code.into_boxed_slice(),
         upvalues: vec![
             UpvalueDesc {
                 is_local: false,
-                index: 0
+                index: 0,
             };
             BOUND_CELLS
         ],
         ..ChunkBody::default()
     };
-    body.code
-        .extend_from_slice(&encode_ext(ExtOp::CreateArguments, 3, 0));
-    body.code
-        .extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 2, 0));
-    body.code
-        .push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
-    body.code.push(encode_abx(Opcode::GetUpval, 0, 0));
-    body.code.push(encode_abc(Opcode::Call, 0, 2, 0));
-    body.code.push(encode_abx(Opcode::Return, 0, 0));
     vm.register_chunk(body)
 }
 

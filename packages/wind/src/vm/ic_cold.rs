@@ -93,8 +93,10 @@ fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: &PicTable) {
 
 fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
     let body = vm.chunks.get_mut(chunk)?.as_resident_mut()?;
-    let index = body.pics.len() as u32;
-    body.pics.push(table.clone());
+    let mut pics = core::mem::take(&mut body.pics).into_vec();
+    let index = pics.len() as u32;
+    pics.push(table.clone());
+    body.pics = pics.into_boxed_slice();
     Some(index)
 }
 

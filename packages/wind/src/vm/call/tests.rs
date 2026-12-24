@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::atom::Atom;
-use crate::compiler::bytecode::{InlineCache, Opcode, encode_abc, encode_abx};
+use crate::compiler::bytecode::{Opcode, encode_abc, encode_abx};
 use crate::host::HostHandle;
 #[derive(Default)]
 struct MethodHost {
@@ -59,16 +59,16 @@ impl HostHooks<Vm> for MethodHost {
 fn method_chunk(vm: &mut Vm, receiver: Value, atom: Atom, arg: i32) -> ChunkId {
     let mut chunk = ChunkBody {
         max_regs: 4,
-        code: vec![
+        code: Box::from([
             encode_abx(Opcode::LoadConst, 1, 0),
             encode_abx(Opcode::LoadSmi, 2, arg as u16),
             encode_abc(Opcode::CallMethodIc, 0, 1, 0),
             encode_abx(Opcode::Return, 0, 0),
-        ],
+        ]),
         ..ChunkBody::default()
     };
     chunk.consts.push(receiver);
-    chunk.ics.push(InlineCache::new(atom));
+    chunk.ic_atoms = Box::from([atom]);
     vm.register_chunk(chunk)
 }
 #[test]
