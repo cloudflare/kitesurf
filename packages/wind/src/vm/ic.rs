@@ -26,8 +26,9 @@ pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_n
 use proto_cache::Accessor;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
-    accessor_target_ordinary, answered_by_kind, describe, find, inherited, lookup,
-    note_getter_miss, place, probe_place, record_accessor, watch,
+    accessor_target_ordinary, answered_by_kind, describe, find, inherited, is_absent_in_shape,
+    lookup, note_getter_miss, place, probe_ordinary_getter_set, probe_place, record_accessor,
+    watch,
 };
 pub(super) use typed_length::{fast_native_getter_tag, typed_length_fill};
 use typed_length::{pic_typed_length, view_elsewhere};
@@ -76,7 +77,7 @@ pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
 /// Reads property number `slot` of an object with a shape that has it. `word3` is the last word
 /// of its header, which says how many properties are in the cell.
 #[inline(always)]
-fn own_value(vm: &Vm, cells: *mut u64, id: ObjectId, word3: u64, slot: u32) -> Value {
+pub(super) fn own_value(vm: &Vm, cells: *mut u64, id: ObjectId, word3: u64, slot: u32) -> Value {
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
     if slot >= inline_cap {
         let Some(buffer) = OverflowId::from_raw((header_word(cells, id, 1) >> 32) as u32) else {
@@ -757,14 +758,10 @@ pub(crate) enum Entered {
 /// Finds an `IcKind::Accessor` PIC slot in one pass using a single 64-bit shape+kind key.
 /// Unrolls the first three slots where polymorphic accessor sites almost always hit.
 #[inline(always)]
-pub(crate) fn pic_accessor_slot(
-    vm: &Vm,
-    chunk: ChunkId,
-    pic_index: u32,
-    shape: ShapeId,
-) -> Option<u32> {
-    let body = vm.chunks.get(chunk)?.as_resident()?;
-    let table = body.pics.get(pic_index as usize)?;
+pub(crate) fn pic_accessor_slot(pic_index: u32, shape: ShapeId) -> Option<u32> {
+    let table = super::dispatch_cold::active_chunk_body()
+        .pics
+        .get(pic_index as usize)?;
     let want = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
     if table.shape_aux[0] == want {
         return Some(table.slot_or_target[0]);

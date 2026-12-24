@@ -115,10 +115,7 @@ impl Pin {
     }
     #[inline(always)]
     pub(super) fn body<'a>(self) -> &'a ChunkBody {
-        let ptr: *const ChunkBody = core::ptr::with_exposed_provenance(super::slot::active_body());
-        // SAFETY: the address comes from an active frame. evict_chunk spares those, and
-        // lazy_op renews the frame of the stub it replaces, which is the only one of it.
-        unsafe { &*ptr }
+        active_chunk_body()
     }
     #[inline(always)]
     pub(super) fn const_at(self, index: usize) -> Value {
@@ -141,6 +138,12 @@ impl Pin {
         // fixed while resident; verify_chunk bounds every IC index.
         unsafe { &*self.body().ics.as_ptr().add(usize::from(index)) }
     }
+}
+#[inline(always)]
+pub(super) fn active_chunk_body<'a>() -> &'a ChunkBody {
+    // SAFETY: the address comes from an active frame. evict_chunk spares those, and
+    // lazy_op renews the frame of the stub it replaces, which is the only one of it.
+    unsafe { &*core::ptr::with_exposed_provenance(super::slot::active_body()) }
 }
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
 /// and taking it from there costs as much as reading it from `vm`.
