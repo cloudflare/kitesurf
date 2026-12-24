@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
-use wave_dom::{Damage, Document};
+use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
@@ -202,10 +202,23 @@ impl LayoutEngine {
         viewport: PhysicalSize,
     ) -> Result<FragmentId, &'static str> {
         let boxes = &self.boxes;
+        let box_ids = node_boxes(boxes);
         let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
-        let mut walk = BoxWalk::new(boxes);
+        let mut used = vec![false; boxes.len()];
+        let mut skip_boxes = 0u32;
         for (id, block) in records.blocks.live() {
-            box_of[id as usize] = Some(walk.find_for(block).ok_or("box")?);
+            if id < skip_boxes {
+                continue;
+            }
+            if let Some((leaf_box, _)) = leaf_space_at(records, id) {
+                box_of[id as usize] = Some(leaf_box);
+                mark_used(&mut used, leaf_box);
+                skip_boxes = block.end.max(id + 1);
+                continue;
+            }
+            let found = find_box(boxes, &box_ids, &box_of, &used, block).ok_or("box")?;
+            mark_used(&mut used, found);
+            box_of[id as usize] = Some(found);
         }
         let mut rank = vec![0u32; boxes.len()];
         for (index, id) in BoxWalk::new(boxes).enumerate() {
@@ -345,28 +358,47 @@ impl LayoutEngine {
                     .children(box_id)
                     .filter(|&child| {
                         boxes.get(child).is_some_and(|node| {
-                            node.kind == BoxKind::AnonymousBlock
-                                && node.node_id.is_none()
-                                && boxes.pseudo_box(child).is_none()
+                            node.node_id.is_none() && boxes.pseudo_box(child).is_none()
                         })
                     })
                     .collect();
-                if anon_boxes.len() < list.len() {
-                    return Err("paragraph");
-                }
+                let mut used_anon = vec![false; anon_boxes.len()];
                 let x = edges.border[3] + edges.padding[3];
                 let width = content_width(&edges, block.width);
-                for (slot, &p_index) in list.iter().enumerate() {
+                for &p_index in list {
                     let para = records.paragraphs.get(p_index).ok_or("paragraph")?;
-                    let anon_box = anon_boxes[slot];
-                    let anon_node = boxes.get(anon_box).ok_or("box")?;
-                    let anon_style = boxes.style_by_id(anon_node.style_id);
-                    let anon_edges = resolve_edges(
-                        anon_style,
-                        cb_width,
-                        anon_style.writing_mode,
-                        anon_style.direction,
-                    );
+                    let picked = anon_boxes
+                        .iter()
+                        .enumerate()
+                        .find(|&(slot, &child)| {
+                            !used_anon[slot] && box_contains_node(boxes, child, para.first)
+                        })
+                        .or_else(|| {
+                            anon_boxes
+                                .iter()
+                                .enumerate()
+                                .find(|(slot, _)| !used_anon[*slot])
+                        })
+                        .map(|(slot, &child)| {
+                            used_anon[slot] = true;
+                            child
+                        });
+                    let (anon_box, anon_node, anon_style, padding, border) = match picked {
+                        Some(child) => {
+                            let node = boxes.get(child).ok_or("box")?;
+                            let style = boxes.style_by_id(node.style_id);
+                            let anon_edges =
+                                resolve_edges(style, cb_width, style.writing_mode, style.direction);
+                            (
+                                child,
+                                node.node_id,
+                                style,
+                                anon_edges.padding,
+                                anon_edges.border,
+                            )
+                        }
+                        None => (box_id, None, style, [0.0; 4], [0.0; 4]),
+                    };
                     let anon_rect = PhysicalRect {
                         x,
                         y: para.y,
@@ -375,10 +407,10 @@ impl LayoutEngine {
                     };
                     let init = finished_block_init(
                         anon_box,
-                        anon_node.node_id,
+                        anon_node,
                         anon_rect,
-                        anon_edges.padding,
-                        anon_edges.border,
+                        padding,
+                        border,
                         PhysicalEdges::default(),
                         anon_style,
                         false,
@@ -416,16 +448,18 @@ impl LayoutEngine {
                 else {
                     continue;
                 };
-                let paragraph_frag = paragraph_frags[p_index].ok_or("atomic")?;
+                let Some(paragraph_frag) = paragraph_frags[p_index] else {
+                    continue;
+                };
                 let (ox, oy) = paragraph_origins[p_index];
                 let specs = range.start as usize..range.start as usize + range.len as usize;
                 for spec in specs {
-                    let record = *atomic_records.get(spec).ok_or("atomic")?;
-                    let frag = frag_of
-                        .get(record as usize)
-                        .copied()
-                        .flatten()
-                        .ok_or("atomic")?;
+                    let Some(record) = atomic_records.get(spec).copied() else {
+                        continue;
+                    };
+                    let Some(frag) = frag_of.get(record as usize).copied().flatten() else {
+                        continue;
+                    };
                     if let Some(fragment) = ctx.fragments.get_mut(frag) {
                         fragment.border_rect.x -= ox;
                         fragment.border_rect.y -= oy;
@@ -686,30 +720,77 @@ impl<'a> BoxWalk<'a> {
             next: boxes.root(),
         }
     }
+}
 
-    fn find_for(&mut self, block: &BlockRecord) -> Option<BoxId> {
-        while let Some(id) = self.next() {
-            let node = self.boxes.get(id)?;
-            let matches = if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
-                let pseudo = if block.flags & RECORD_BEFORE != 0 {
-                    PseudoElement::Before
-                } else {
-                    PseudoElement::After
-                };
-                self.boxes
+fn box_contains_node(boxes: &BoxTree, root: BoxId, node: NodeId) -> bool {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return false;
+        }
+        let Some(box_node) = boxes.get(id) else {
+            continue;
+        };
+        if box_node.node_id == Some(node) {
+            return true;
+        }
+        stack.extend(boxes.children(id));
+    }
+    false
+}
+
+fn mark_used(used: &mut [bool], id: BoxId) {
+    if let Some(slot) = used.get_mut(id.index() as usize) {
+        *slot = true;
+    }
+}
+
+fn find_box(
+    boxes: &BoxTree,
+    box_ids: &FxHashMap<NodeId, BoxId>,
+    box_of: &[Option<BoxId>],
+    used: &[bool],
+    block: &BlockRecord,
+) -> Option<BoxId> {
+    let parent = (block.parent != NO_RECORD)
+        .then(|| box_of.get(block.parent as usize).copied().flatten())
+        .flatten()
+        .or_else(|| boxes.root());
+    let free = |id: &BoxId| !used.get(id.index() as usize).copied().unwrap_or(false);
+    if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
+        let pseudo = if block.flags & RECORD_BEFORE != 0 {
+            PseudoElement::Before
+        } else {
+            PseudoElement::After
+        };
+        let matches = |id: BoxId| {
+            free(&id)
+                && boxes
                     .pseudo_box(id)
                     .is_some_and(|source| source.origin == block.node && source.pseudo == pseudo)
-            } else if block.flags & RECORD_ANONYMOUS != 0 {
-                node.node_id.is_none()
-                    && node.kind == BoxKind::AnonymousBlock
-                    && self.boxes.pseudo_box(id).is_none()
-            } else {
-                node.node_id == Some(block.node)
-            };
-            if matches {
-                return Some(id);
-            }
-        }
-        None
+        };
+        return parent
+            .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
+            .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
     }
+    if block.flags & RECORD_ANONYMOUS != 0 {
+        let matches = |id: BoxId| {
+            free(&id)
+                && boxes
+                    .get(id)
+                    .is_some_and(|node| node.node_id.is_none() && boxes.pseudo_box(id).is_none())
+        };
+        return parent
+            .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
+            .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
+    }
+    if let Some(&id) = box_ids.get(&block.node) {
+        if free(&id) {
+            return Some(id);
+        }
+    }
+    BoxWalk::new(boxes)
+        .find(|&id| free(&id) && boxes.get(id).and_then(|node| node.node_id) == Some(block.node))
 }
