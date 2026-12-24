@@ -186,6 +186,8 @@ struct Builder<'a> {
     default_display_cache: FxHashMap<DisplayMode, StyleId>,
     depth: usize,
     child_stack: Vec<BoxId>,
+    /// Inline run bounds of `wrap_runs`, kept to reuse its capacity across calls.
+    run_scratch: Vec<(usize, usize)>,
     counters: CounterResolver,
     ordinals: ordinals::ListOrdinals,
     current_ordinal: i32,
@@ -233,6 +235,7 @@ impl<'a> Builder<'a> {
             default_display_cache: FxHashMap::default(),
             depth: 0,
             child_stack: Vec::new(),
+            run_scratch: Vec::new(),
             counters: CounterResolver::new(),
             ordinals: ordinals::ListOrdinals::default(),
             current_ordinal: 0,
@@ -1604,7 +1607,8 @@ impl Builder<'_> {
         style: StyleId,
         mut has_block: bool,
     ) -> Vec<BoxId> {
-        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut runs = std::mem::take(&mut self.run_scratch);
+        runs.clear();
         let mut read = 0usize;
         while read < children.len() {
             let child = children[read];
@@ -1622,11 +1626,12 @@ impl Builder<'_> {
             read = end;
         }
         if !has_block || runs.is_empty() {
+            self.run_scratch = runs;
             return children;
         }
         let mut out = Vec::with_capacity(children.len());
         let mut read = 0usize;
-        for (start, end) in runs {
+        for &(start, end) in &runs {
             out.extend_from_slice(&children[read..start]);
             read = end;
             let run = &children[start..end];
@@ -1640,6 +1645,7 @@ impl Builder<'_> {
             out.push(wrapper);
         }
         out.extend_from_slice(&children[read..]);
+        self.run_scratch = runs;
         out
     }
 
@@ -3460,7 +3466,6 @@ pub fn sync_dirty_styles(
         let kind = node.kind;
         let style_id = node.style_id;
         let parent_style = node.parent.and_then(|p| tree.get(p)).map(|p| p.style_id);
-        let children: Vec<BoxId> = tree.children(id).collect();
         let mut descend = node_id.is_none();
         let mut child_dirty = ancestor_dirty;
         let mut child_subtree = dirty_subtree;
@@ -3513,8 +3518,7 @@ pub fn sync_dirty_styles(
         }
         if descend {
             stack.extend(
-                children
-                    .into_iter()
+                tree.children(id)
                     .map(|child| (child, child_dirty, child_subtree)),
             );
         }
