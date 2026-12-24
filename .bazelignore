@@ -1,0 +1,5 @@
+# Root BUILD.bazel globs walk bazel-* symlinks before applying exclude patterns.
+# Ignoring them avoids 3-6 s scans and Skymeld ENOENT races while outputs write.
+bazel-bin
+bazel-out
+bazel-testlogs
