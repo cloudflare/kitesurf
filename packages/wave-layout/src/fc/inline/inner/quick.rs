@@ -1653,6 +1653,26 @@ fn fnv_bytes(mut key: u64, bytes: &[u8]) -> u64 {
     key
 }
 
+/// FNV-1a over a variable-length slice, eight bytes at a time with a branchless tail, so a short
+/// segment has no per-byte loop branch that mispredicts on its length.
+#[inline]
+fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    key = (key ^ bytes.len() as u64).wrapping_mul(PRIME);
+    let whole = bytes.len() & !7;
+    let mut i = 0;
+    while i < whole {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[i..i + 8]);
+        key = (key ^ u64::from_le_bytes(word)).wrapping_mul(PRIME);
+        i += 8;
+    }
+    let mut tail = [0u8; 8];
+    let rest = &bytes[whole..];
+    tail[..rest.len()].copy_from_slice(rest);
+    (key ^ u64::from_le_bytes(tail)).wrapping_mul(PRIME)
+}
+
 /// The hash of one style that the item cache key of a paragraph holds.
 fn style_key(style: &BoxStyle, shape_key: u64, font_key: u64) -> u64 {
     let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, &shape_key.to_le_bytes());
@@ -1857,16 +1877,16 @@ fn measure_segment<const RARE: bool>(
         qs.key_prefix = prefix;
         prefix
     };
-    key = fnv_bytes(key, segment.as_bytes());
+    key = fnv_segment(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
     key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     if level != 0 {
         key = fnv_bytes(key, &[level]);
     }
     if !context.before.is_empty() || !context.after.is_empty() {
-        key = fnv_bytes(key, context.before.as_bytes());
+        key = fnv_segment(key, context.before.as_bytes());
         key = fnv_bytes(key, &[0xff]);
-        key = fnv_bytes(key, context.after.as_bytes());
+        key = fnv_segment(key, context.after.as_bytes());
         key = fnv_bytes(key, &[0xfe]);
     }
     if key == 0 {
