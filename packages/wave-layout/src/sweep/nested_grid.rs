@@ -46,14 +46,14 @@ impl intrinsic::Containers for Containers {
     }
 }
 
-struct WalkGridWidths<'w, 'a, 's, 'f, 'c, 'd> {
+struct WalkGridWidths<'w, 'a, 's, 'f, 'c, 'd, 'p> {
     walk: &'w mut intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
     children: &'w [Child<'a>],
-    parent: ConstraintSpace,
+    parent: &'p ConstraintSpace,
     failed: bool,
 }
 
-impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_> {
+impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_, '_> {
     fn style(&self, n: usize) -> &BoxStyle {
         self.children[n].style
     }
@@ -78,7 +78,7 @@ impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_> {
     }
 
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
-        let space = intrinsic_space(&self.parent, block);
+        let space = intrinsic_space(self.parent, block);
         let Some(node) = self.children[n].node.node_id else {
             self.failed = true;
             return (0.0, 0.0);
@@ -129,7 +129,7 @@ fn grid_intrinsic_in<'a, 's, 'f, 'c, 'd>(
         let mut q = WalkGridWidths {
             walk,
             children: &kids,
-            parent: space.clone(),
+            parent: space,
             failed: false,
         };
         let result = grid.intrinsic(style, count, &mut q);
@@ -317,7 +317,7 @@ fn grid_intrinsic<'a, 'r>(
         let mut q = GridWidths {
             sweep,
             children: &kids,
-            parent: space.clone(),
+            parent: space,
             grids,
         };
         grid.intrinsic(child.style, count, &mut q)
@@ -371,14 +371,14 @@ fn intrinsic_widths<'a, 'r>(
     widths
 }
 
-struct GridWidths<'s, 'a, 'r> {
+struct GridWidths<'s, 'a, 'r, 'p> {
     sweep: &'s mut Sweep<'a, 'r>,
     children: &'s [Child<'a>],
-    parent: ConstraintSpace,
+    parent: &'p ConstraintSpace,
     grids: &'s mut Vec<Grid>,
 }
 
-impl ItemSizes for GridWidths<'_, '_, '_> {
+impl ItemSizes for GridWidths<'_, '_, '_, '_> {
     fn style(&self, n: usize) -> &BoxStyle {
         self.children[n].style
     }
@@ -403,13 +403,7 @@ impl ItemSizes for GridWidths<'_, '_, '_> {
     }
 
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
-        intrinsic_widths(
-            self.sweep,
-            self.children[n],
-            block,
-            &self.parent,
-            self.grids,
-        )
+        intrinsic_widths(self.sweep, self.children[n], block, self.parent, self.grids)
     }
 
     fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {

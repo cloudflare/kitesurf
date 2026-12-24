@@ -67,6 +67,34 @@ struct Replaced {
     hash: u64,
 }
 
+impl Replaced {
+    fn key(&self) -> [u32; 2] {
+        let key =
+            self.hash ^ u64::from(self.size.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        [key as u32, (key >> 32) as u32]
+    }
+
+    fn record(&self, node: NodeId, parent: u32, x: f32, end: u32, used: Used) -> BlockRecord {
+        BlockRecord {
+            node,
+            parent,
+            end,
+            flags: 0,
+            x,
+            y: 0.0,
+            width: self.size.width,
+            height: self.size.height,
+            first_baseline: self.first.unwrap_or(NO_BASELINE),
+            last_baseline: self.last.unwrap_or(NO_BASELINE),
+            margin_top: used.margin_top,
+            margin_bottom: used.margin_bottom,
+            reach_top: 0.0,
+            reach_bottom: self.size.height,
+            key: self.key(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::sweep) struct Mark {
     pub(in crate::sweep) block: u32,
@@ -403,26 +431,12 @@ impl Sweep<'_, '_> {
         space: &ConstraintSpace,
     ) -> Result<u32, String> {
         let parts = self.replaced_parts(node, style, space)?;
-        let (size, first, last, hash) = (parts.size, parts.first, parts.last, parts.hash);
-        let key = hash ^ u64::from(size.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let end = self.records.blocks.len() + 1;
-        Ok(self.records.blocks.push(BlockRecord {
-            node,
-            parent,
-            end,
-            flags: 0,
-            x: used.margin_left + used.shift.0,
-            y: 0.0,
-            width: size.width,
-            height: size.height,
-            first_baseline: first.unwrap_or(NO_BASELINE),
-            last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: used.margin_top,
-            margin_bottom: used.margin_bottom,
-            reach_top: 0.0,
-            reach_bottom: size.height,
-            key: [key as u32, (key >> 32) as u32],
-        }))
+        let x = used.margin_left + used.shift.0;
+        Ok(self
+            .records
+            .blocks
+            .push(parts.record(node, parent, x, end, used)))
     }
 
     /// A replaced block in the block flow. False when the old layout has to take it.
@@ -465,7 +479,6 @@ impl Sweep<'_, '_> {
         let Ok(parts) = self.replaced_parts(node, style, &space) else {
             return false;
         };
-        let (size, first, last, hash) = (parts.size, parts.first, parts.last, parts.hash);
         let entry = self.styles.get(style);
         let hides_baselines = entry.style.hides_baselines();
         let is_flow = matches!(
@@ -490,27 +503,15 @@ impl Sweep<'_, '_> {
         );
         let (edge_top, edge_left) = (frame.used.edge_top, frame.used.edge_left);
         let parent_record = frame.record;
-        let key = hash ^ u64::from(size.width.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let end = self.records.blocks.len() + 1;
-        let record = self.records.blocks.push(BlockRecord {
-            node,
-            parent: parent_record,
-            end,
-            flags: 0,
-            x: edge_left + used.margin_left + used.shift.0,
-            y: 0.0,
-            width: size.width,
-            height: size.height,
-            first_baseline: first.unwrap_or(NO_BASELINE),
-            last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: used.margin_top,
-            margin_bottom: used.margin_bottom,
-            reach_top: 0.0,
-            reach_bottom: size.height,
-            key: [key as u32, (key >> 32) as u32],
-        });
+        let x = edge_left + used.margin_left + used.shift.0;
+        let record = self
+            .records
+            .blocks
+            .push(parts.record(node, parent_record, x, end, used));
+        let height = parts.size.height;
         let ending = Ending {
-            height: size.height,
+            height,
             margin_bottom: used.margin_bottom,
             through: None,
         };
@@ -522,8 +523,8 @@ impl Sweep<'_, '_> {
             clears,
             clear,
             line: None,
-            width: size.width,
-            height: size.height,
+            width: parts.size.width,
+            height,
             margins,
             child: None,
             auto_inline: false,
@@ -536,11 +537,11 @@ impl Sweep<'_, '_> {
         let frame = &mut self.state.frames[index];
         if !hides_baselines {
             frame.note_baselines(
-                y + first.unwrap_or(NO_BASELINE),
-                y + last.unwrap_or(NO_BASELINE),
+                y + parts.first.unwrap_or(NO_BASELINE),
+                y + parts.last.unwrap_or(NO_BASELINE),
             );
         }
-        frame.note_reach(y, y + size.height);
+        frame.note_reach(y, y + height);
         self.advance(index, placed, ending);
         true
     }

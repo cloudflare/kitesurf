@@ -19,7 +19,7 @@ use crate::sort::stable_by;
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::width_store;
 use crate::sweep::table::{
-    ask, layout, refusal_name, ItemSize as KernelSize, ItemSizes, Kind, Refusal, TableOut,
+    ask, layout, refusal_name, Ask, ItemSize as KernelSize, ItemSizes, Kind, Refusal, TableOut,
     TableParts, TableScratch,
 };
 use crate::BoxId;
@@ -292,9 +292,47 @@ struct Questions<'s, 'i, 'a, 'r> {
     laid: &'s [CellPlan],
     last: &'s mut [Option<Question>],
     natural: &'s mut [f32],
-    parent: ConstraintSpace,
-    cells: usize,
+    parent: &'s ConstraintSpace,
     caption_basis: f32,
+}
+
+fn item_edges(
+    parts: &TableParts,
+    laid: &[CellPlan],
+    item: usize,
+    style: &BoxStyle,
+    caption_basis: f32,
+) -> (BoxId, [f32; 4], [f32; 4]) {
+    if let Some(plan) = laid.get(item) {
+        return (plan.cell.box_id, plan.padding, plan.border);
+    }
+    let id = copy_at(&parts.items, item, parts.table);
+    (id, padding_edges(style, caption_basis), edges(style.border))
+}
+
+#[inline(never)]
+fn leaf_space(
+    items: &mut Items<'_, '_, '_>,
+    style: &BoxStyle,
+    id: BoxId,
+    inline: f32,
+    padding: [f32; 4],
+    border: [f32; 4],
+    parent: &ConstraintSpace,
+    caption_basis: f32,
+) -> ConstraintSpace {
+    let boxes = items.sweep.islands.layout.boxes;
+    let mut ctx = items.sweep.context();
+    let mut run = Run {
+        ctx: &mut ctx,
+        boxes,
+        space: parent,
+        table_mode: WritingMode::HorizontalTb,
+        table_dir: style.direction,
+        percent_basis: caption_basis,
+        exclusions: ExclusionSpace::new(),
+    };
+    run.leaf_space(id, inline, padding, border)
 }
 
 impl<'s, 'i, 'a, 'r> Questions<'s, 'i, 'a, 'r> {
@@ -306,35 +344,29 @@ impl<'s, 'i, 'a, 'r> Questions<'s, 'i, 'a, 'r> {
     }
 
     fn edges(&self, item: usize) -> (BoxId, [f32; 4], [f32; 4]) {
-        if item < self.cells {
-            if let Some(laid) = self.laid.get(item) {
-                return (laid.cell.box_id, laid.padding, laid.border);
-            }
-        }
-        let id = copy_at(&self.parts.items, item, self.parts.table);
-        let style = self.child_style(item);
-        (
-            id,
-            padding_edges(style, self.caption_basis),
-            edges(style.border),
+        item_edges(
+            self.parts,
+            self.laid,
+            item,
+            self.child_style(item),
+            self.caption_basis,
         )
     }
 
     fn leaf(&mut self, item: usize, inline: f32) -> ConstraintSpace {
         let (id, padding, border) = self.edges(item);
         let style = self.child_style(item);
-        let boxes = self.items.sweep.islands.layout.boxes;
-        let mut ctx = self.items.sweep.context();
-        let mut run = Run {
-            ctx: &mut ctx,
-            boxes,
-            space: &self.parent,
-            table_mode: WritingMode::HorizontalTb,
-            table_dir: style.direction,
-            percent_basis: self.caption_basis,
-            exclusions: ExclusionSpace::new(),
-        };
-        run.leaf_space(id, inline, padding, border)
+        let (parent, caption_basis) = (self.parent, self.caption_basis);
+        leaf_space(
+            self.items,
+            style,
+            id,
+            inline,
+            padding,
+            border,
+            parent,
+            caption_basis,
+        )
     }
 }
 
@@ -352,17 +384,18 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             .children
             .get(item)
             .and_then(|child| child.node.node_id);
+        let cells = self.parts.cells.len();
         let fast = {
             let sweep = &mut *self.items.sweep;
             node.and_then(|node| {
-                if item < self.cells {
+                if item < cells {
                     let result = crate::sweep::intrinsic::cell_widths(
                         sweep.doc,
                         sweep.styles,
                         sweep.finder,
                         &mut *sweep.store,
                         node,
-                        &self.parent,
+                        self.parent,
                     );
                     if let Err(reason) = &result {
                         sweep.store.note_refusal(8, *reason);
@@ -377,7 +410,7 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                         sizes
                     })
                 } else {
-                    Some(sweep.intrinsic_widths(node, &self.parent))
+                    Some(sweep.intrinsic_widths(node, self.parent))
                 }
             })
         };
@@ -386,7 +419,7 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                 .sweep
                 .tally_old("widths", id, || "cell".to_string());
             let (mut ctx, store) = self.items.sweep.context_and_store();
-            width_store::old_measure(store, &mut ctx, id, node, &self.parent, item < self.cells)
+            width_store::old_measure(store, &mut ctx, id, node, self.parent, item < cells)
         });
         (sizes.min_content, sizes.max_content)
     }
@@ -398,12 +431,13 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
         let content = (inline - inset).max(0.0);
         let given = Given::new(id, &space, content, block);
         let mut fast = None;
-        if item < self.cells && matches!(self.items.live.get(item), Some(None)) {
-            if let Some(line) = self.items.sweep.work.cell_lines.get(&id).copied() {
-                let child = self.items.children[item];
+        if item < self.parts.cells.len() && matches!(self.items.live.get(item), Some(None)) {
+            let line = self.items.sweep.work.cell_lines.get(&id).copied();
+            let child = self.items.children.get(item).copied();
+            let plan = self.laid.get(item).map(|laid| (laid.padding, laid.border));
+            if let (Some(line), Some(child), Some((p, b))) = (line, child, plan) {
                 if let Some(node) = child.node.node_id {
-                    let laid = &self.laid[item];
-                    let (p, b) = (laid.padding, laid.border);
+                    let parent = self.items.parent;
                     let sweep = &mut *self.items.sweep;
                     let mut used = resolve(child.style, content, self.parent.pct_block);
                     used.width = content;
@@ -421,9 +455,8 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                     used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
                     let style_id = sweep.doc.element(node).and_then(|el| sweep.styles.of(el));
                     let start = sweep.records.mark();
-                    let record = style_id.and_then(|style_id| {
-                        sweep.plain_cell(node, style_id, self.items.parent, used, line)
-                    });
+                    let record = style_id
+                        .and_then(|style_id| sweep.plain_cell(node, style_id, parent, used, line));
                     if let Some(record) = record {
                         let end = sweep.records.mark();
                         let (w, h, first, last) = sweep
@@ -442,14 +475,18 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                             },
                             reads_height: false,
                         };
-                        self.items.live[item] = Some(Nested {
-                            start,
-                            end,
-                            given,
-                            answer,
-                            complete: true,
-                            order: child.order,
-                        });
+                        set_at(
+                            self.items.live,
+                            item,
+                            Some(Nested {
+                                start,
+                                end,
+                                given,
+                                answer,
+                                complete: true,
+                                order: child.order,
+                            }),
+                        );
                         fast = Some(answer);
                     }
                 }
@@ -457,16 +494,23 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
         }
         let answer = fast.unwrap_or_else(|| self.items.answer(item, content, block, &space, false));
         if block.is_none() {
-            self.natural[item] = answer.size.block;
+            set_at(self.natural, item, answer.size.block);
         }
-        let settled = self.items.live[item]
-            .as_ref()
+        let settled = self
+            .items
+            .live
+            .get(item)
+            .and_then(|live| live.as_ref())
             .is_some_and(|live| live.complete && live.given == given);
-        self.last[item] = Some(Question {
-            inline,
-            block,
-            settled,
-        });
+        set_at(
+            self.last,
+            item,
+            Some(Question {
+                inline,
+                block,
+                settled,
+            }),
+        );
         KernelSize {
             block: answer.size.block,
             first_baseline: answer.size.first,
@@ -475,13 +519,107 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
     }
 }
 
-impl Scratch {
-    #[cold]
-    #[inline(never)]
-    fn refuse(&mut self, laid: Vec<CellPlan>, reason: Refusal) -> Option<ItemSize> {
-        self.refused = Some(refusal_name(reason));
-        self.laid = laid;
-        None
+#[inline(never)]
+fn build_laid(
+    boxes: &BoxTree,
+    parts: &TableParts,
+    zeros: &[f32],
+    sx: f32,
+    caption_basis: f32,
+    laid: &mut Vec<CellPlan>,
+) {
+    laid.clear();
+    for cell in &parts.structure.cells {
+        let Some(cell_style) = boxes.style(cell.box_id) else {
+            continue;
+        };
+        let width = spanned_size(
+            zeros,
+            &parts.structure.collapsed_cols,
+            cell.col,
+            cell.col_span,
+            sx,
+        );
+        let border = cell_border(cell_style, parts.collapsed.as_ref(), cell);
+        let padding = padding_edges(cell_style, caption_basis);
+        laid.push(CellPlan {
+            cell: *cell,
+            natural: 0.0,
+            content: 0.0,
+            line: None,
+            padding,
+            border,
+            width,
+            frag: None,
+        });
+    }
+}
+
+#[inline(never)]
+fn run_kernel(
+    items: &mut Items<'_, '_, '_>,
+    parts: &TableParts,
+    laid: &[CellPlan],
+    last: &mut [Option<Question>],
+    natural: &mut [f32],
+    parent: &ConstraintSpace,
+    caption_basis: f32,
+    style: &BoxStyle,
+    ask: Ask,
+    kernel: &mut TableScratch,
+    out: &mut TableOut,
+) -> Result<(), Refusal> {
+    let input = parts.input(style, ask);
+    let mut q = Questions {
+        items,
+        parts,
+        laid,
+        last,
+        natural,
+        parent,
+        caption_basis,
+    };
+    layout(&input, &mut q, kernel, out)
+}
+
+#[inline(never)]
+fn place_final(
+    items: &mut Items<'_, '_, '_>,
+    parts: &TableParts,
+    laid: &[CellPlan],
+    parent: &ConstraintSpace,
+    last: &[Option<Question>],
+    caption_basis: f32,
+) {
+    for (i, question) in last.iter().enumerate() {
+        let Some(question) = question else { continue };
+        if question.settled {
+            continue;
+        }
+        let Some(&child) = items.children.get(i) else {
+            continue;
+        };
+        let (id, padding, border) = if i < parts.cells.len() {
+            let Some(plan) = laid.get(i) else {
+                continue;
+            };
+            (plan.cell.box_id, plan.padding, plan.border)
+        } else {
+            item_edges(parts, laid, i, child.style, caption_basis)
+        };
+        let space = leaf_space(
+            items,
+            child.style,
+            id,
+            question.inline,
+            padding,
+            border,
+            parent,
+            caption_basis,
+        );
+        let inset = padding[1] + padding[3] + border[1] + border[3];
+        let content = (question.inline - inset).max(0.0);
+        items.answer(i, content, question.block, &space, true);
     }
 }
 
@@ -524,12 +662,23 @@ impl Adapter for Scratch {
     }
 
     fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
-        let parts = self.parts.take()?;
-        self.kernel.cached = items.sweep.work.table_columns.remove(&parts.table);
+        let Self {
+            parts,
+            kernel,
+            out,
+            last,
+            natural,
+            emit: emit_scratch,
+            laid,
+            zeros,
+            chosen,
+            refused,
+        } = self;
+        let parts = parts.as_ref()?;
+        kernel.cached = items.sweep.work.table_columns.remove(&parts.table);
         let style = items.style;
         let is_item = items.space.used_inline.is_some();
         let ask = ask(items.space, style, is_item);
-        let input = parts.input(style, ask);
         let (border, padding, sx, _) = table_edges(style, parts.collapsed.as_ref(), ask.basis);
         let bp = border[1] + border[3] + padding[1] + padding[3];
         let caption_basis = ask.available + bp;
@@ -544,119 +693,52 @@ impl Adapter for Scratch {
         parent.pct_block = ask.pct_block;
         parent.fixed_inline = Some(ask.available);
         parent.available.inline = ask.available;
-        let mut zeros = std::mem::take(&mut self.zeros);
         zeros.clear();
         zeros.resize(parts.structure.cols, 0.0);
-        let mut laid = std::mem::take(&mut self.laid);
-        laid.clear();
-        {
-            let boxes = items.sweep.islands.layout.boxes;
-            for cell in &parts.structure.cells {
-                let Some(cell_style) = boxes.style(cell.box_id) else {
-                    continue;
-                };
-                let width = spanned_size(
-                    &zeros,
-                    &parts.structure.collapsed_cols,
-                    cell.col,
-                    cell.col_span,
-                    sx,
-                );
-                let border = cell_border(cell_style, parts.collapsed.as_ref(), cell);
-                let padding = padding_edges(cell_style, caption_basis);
-                laid.push(CellPlan {
-                    cell: *cell,
-                    natural: 0.0,
-                    content: 0.0,
-                    line: None,
-                    padding,
-                    border,
-                    width,
-                    frag: None,
-                });
-            }
-        }
-        self.zeros = zeros;
+        build_laid(
+            items.sweep.islands.layout.boxes,
+            parts,
+            zeros,
+            sx,
+            caption_basis,
+            laid,
+        );
         let count = parts.items.len();
-        self.last.clear();
-        self.last.resize(count, None);
-        self.natural.clear();
-        self.natural.resize(count, 0.0);
-        let result = {
-            let mut q = Questions {
-                items,
-                parts: &parts,
-                laid: &laid,
-                last: &mut self.last,
-                natural: &mut self.natural,
-                parent: parent.clone(),
-                cells: parts.cells.len(),
-                caption_basis,
-            };
-            layout(&input, &mut q, &mut self.kernel, &mut self.out)
-        };
-        if let Err(reason) = result {
-            return self.refuse(laid, reason);
+        last.clear();
+        last.resize(count, None);
+        natural.clear();
+        natural.resize(count, 0.0);
+        if let Err(reason) = run_kernel(
+            items,
+            parts,
+            laid,
+            last,
+            natural,
+            &parent,
+            caption_basis,
+            style,
+            ask,
+            kernel,
+            out,
+        ) {
+            *refused = Some(refusal_name(reason));
+            return None;
         }
         // Final placement of the cells and captions: the same question, now with its records.
-        for (i, question) in self.last.iter().enumerate() {
-            let Some(question) = question else { continue };
-            if question.settled {
-                continue;
-            }
-            let Some(&child) = items.children.get(i) else {
-                continue;
-            };
-            let (id, padding, border) = if i < parts.cells.len() {
-                let Some(laid) = laid.get(i) else { continue };
-                (laid.cell.box_id, laid.padding, laid.border)
-            } else {
-                let Some(&id) = parts.items.get(i) else {
-                    continue;
-                };
-                let s = child.style;
-                (id, padding_edges(s, caption_basis), edges(s.border))
-            };
-            let space = {
-                let style = child.style;
-                let boxes = items.sweep.islands.layout.boxes;
-                let mut ctx = items.sweep.context();
-                let mut run = Run {
-                    ctx: &mut ctx,
-                    boxes,
-                    space: &parent,
-                    table_mode: WritingMode::HorizontalTb,
-                    table_dir: style.direction,
-                    percent_basis: caption_basis,
-                    exclusions: ExclusionSpace::new(),
-                };
-                run.leaf_space(id, question.inline, padding, border)
-            };
-            let inset = padding[1] + padding[3] + border[1] + border[3];
-            let content = (question.inline - inset).max(0.0);
-            items.answer(i, content, question.block, &space, true);
-        }
-        emit(
-            items,
-            &parts,
-            &self.out,
-            &laid,
-            &self.natural,
-            &mut self.emit,
-        );
-        self.chosen = Some(self.out.inline_size);
-        self.parts = Some(parts);
-        self.laid = laid;
+        place_final(items, parts, laid, &parent, last, caption_basis);
+        emit(items, parts, out, laid, natural, emit_scratch);
+        *chosen = Some(out.inline_size);
         Some(ItemSize {
-            block: self.out.block_size,
-            first: self.out.first_baseline,
-            last: self.out.last_baseline,
+            block: out.block_size,
+            first: out.first_baseline,
+            last: out.last_baseline,
         })
     }
 }
 
 /// Write the table's records in document order: new ones for groups and rows, and a copy of the
 /// live range for a cell or a caption, with its parent and rectangle relative to its row.
+#[inline(never)]
 fn emit(
     items: &mut Items<'_, '_, '_>,
     parts: &TableParts,
@@ -904,6 +986,7 @@ fn emit(
 }
 
 /// How far the content of each cell moves inside it for `vertical-align`.
+#[inline(never)]
 fn cell_shifts(
     items: &Items<'_, '_, '_>,
     parts: &TableParts,
