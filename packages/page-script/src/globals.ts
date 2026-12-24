@@ -25,6 +25,7 @@ import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
+import { installStructuredCloneCompat } from "./structured-clone-compat.ts";
 import { installXhr } from "./xhr-idl.ts";
 import { installLazyAbortController, patchAbortSignalInterface } from "./abort-idl.ts";
 import {
@@ -1000,132 +1001,21 @@ export function installGlobals(
     }
 
     {
-      type StructuredCloneFunction = (value: unknown, options?: unknown) => unknown;
-      type StructuredCloneGlobal = Omit<typeof globalThis, "structuredClone"> & {
-        structuredClone?: StructuredCloneFunction;
+      const isBridged = (value: object): boolean => {
+        try {
+          return ks_is_bridged(value);
+        } catch {
+          return false;
+        }
       };
-      const pageGlobal = globalThis as StructuredCloneGlobal;
-      const nativeSC = pageGlobal.structuredClone;
-      if (typeof nativeSC === "function") {
-        const isBridged = (v: object): boolean => {
-          try {
-            return ks_is_bridged(v);
-          } catch {
-            return false;
-          }
-        };
-        const isContainer = (value: object): boolean => {
-          if (Array.isArray(value)) return true;
-          const proto: object | null = Object.getPrototypeOf(value);
-          return (
-            proto === Object.prototype || proto === null || (isBridged(value) && isBridged(proto))
-          );
-        };
-        const containsBridged = (value: unknown, seen: WeakSet<object>): boolean => {
-          if (value === null || typeof value !== "object") return false;
-          const objectValue = value as Record<string, unknown>;
-          if (seen.has(objectValue)) return false;
-          seen.add(objectValue);
-          if (isBridged(objectValue)) return true;
-          if (!isContainer(objectValue)) return false;
-          for (const key of Object.keys(objectValue)) {
-            if (containsBridged(objectValue[key], seen)) return true;
-          }
-          return false;
-        };
-        const materialize = (value: unknown, seen: WeakMap<object, unknown>): unknown => {
-          if (value === null || typeof value !== "object") return value;
-          const objectValue = value as Record<string, unknown>;
-          if (seen.has(objectValue)) return seen.get(objectValue);
-          if (Array.isArray(objectValue)) {
-            const out = new Array(objectValue.length) as unknown[] & Record<string, unknown>;
-            seen.set(objectValue, out);
-            for (const key of Object.keys(objectValue)) {
-              out[key] = materialize(objectValue[key], seen);
-            }
-            return out;
-          }
-          const proto: object | null = Object.getPrototypeOf(objectValue);
-          if (
-            proto === Object.prototype ||
-            proto === null ||
-            (isBridged(objectValue) && isBridged(proto))
-          ) {
-            const out: Record<string, unknown> = {};
-            seen.set(objectValue, out);
-            for (const key of Object.keys(objectValue)) {
-              out[key] = materialize(objectValue[key], seen);
-            }
-            return out;
-          }
-          return objectValue;
-        };
-        // DOM nodes are not serializable; throw DataCloneError instead of copying
-        // a real node into a plain object, while still cloning plain objects that
-        // happen to have `nodeType`/`nodeName` properties.
-        // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
-        const findNode = (
-          value: unknown,
-          seen: WeakSet<object>,
-          budget: { left: number },
-        ): boolean => {
-          if (value === null || typeof value !== "object") return false;
-          if (budget.left-- <= 0) return false;
-          const objectValue = value as Record<string, unknown>;
-          if (seen.has(objectValue)) return false;
-          seen.add(objectValue);
-          if (typeof objectValue.nodeType === "number" && isDomNode(objectValue)) return true;
-          if (Array.isArray(objectValue)) {
-            for (let i = 0; i < objectValue.length; i++) {
-              const item = objectValue[i];
-              if (item !== null && typeof item === "object" && findNode(item, seen, budget)) {
-                return true;
-              }
-            }
-            return false;
-          }
-          if (objectValue instanceof Map) {
-            for (const [k, v] of objectValue) {
-              if (findNode(k, seen, budget) || findNode(v, seen, budget)) return true;
-            }
-            return false;
-          }
-          if (objectValue instanceof Set) {
-            for (const v of objectValue) {
-              if (findNode(v, seen, budget)) return true;
-            }
-            return false;
-          }
-          if (!isContainer(objectValue)) return false;
-          for (const key of Object.keys(objectValue)) {
-            const prop = objectValue[key];
-            if (prop !== null && typeof prop === "object" && findNode(prop, seen, budget)) {
-              return true;
-            }
-          }
-          return false;
-        };
-        // Native structuredClone cannot traverse Boa proxies; materialize bridged containers first.
-        const wrapped: StructuredCloneFunction = function structuredClone(
-          value: unknown,
-          options?: unknown,
-        ): unknown {
-          if (findNode(value, new WeakSet(), { left: 10_000 })) {
-            throw new DOMException("Node object could not be cloned.", "DataCloneError");
-          }
-          let bridged = false;
-          try {
-            bridged = ks_bridge_ever_minted() && containsBridged(value, new WeakSet());
-          } catch {
-            bridged = containsBridged(value, new WeakSet());
-          }
-          const materializedValue = bridged ? materialize(value, new WeakMap()) : value;
-          return options === undefined
-            ? nativeSC(materializedValue)
-            : nativeSC(materializedValue, options);
-        };
-        pageGlobal.structuredClone = wrapped;
-      }
+      const bridgeEverMinted = (): boolean => {
+        try {
+          return ks_bridge_ever_minted();
+        } catch {
+          return true;
+        }
+      };
+      installStructuredCloneCompat(globalThis, { isDomNode, isBridged, bridgeEverMinted });
     }
 
     // jsg's decode rejects a boa typed array, which reaches V8 as our proxy;
@@ -1419,9 +1309,10 @@ export function installGlobals(
       }
     }
 
+    const ExistingBroadcastChannel: unknown = globalThis.BroadcastChannel;
     if (
-      typeof globalThis.BroadcastChannel !== "function" ||
-      !(globalThis.BroadcastChannel.prototype as any)?.postMessage
+      typeof ExistingBroadcastChannel !== "function" ||
+      !Reflect.get(ExistingBroadcastChannel.prototype, "postMessage")
     ) {
       const EventTargetConstructor =
         (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget;

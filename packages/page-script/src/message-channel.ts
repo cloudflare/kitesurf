@@ -10,6 +10,15 @@ type RealmGlobal = Record<PropertyKey, any>;
 
 type PageStructuredClone = (value: unknown, options?: { transfer: ArrayBuffer[] }) => unknown;
 
+export interface EventTargetCtorLike {
+  new (): {
+    addEventListener(type: any, listener: any, options?: any): void;
+    removeEventListener(type: any, listener: any, options?: any): void;
+    dispatchEvent(event: any): boolean;
+  };
+  readonly prototype: object;
+}
+
 export function installMessageChannel(
   ksGlobal: RealmGlobal,
   pageMessageEventCtor: () => unknown,
@@ -18,6 +27,7 @@ export function installMessageChannel(
   },
   canDispatch: () => boolean = () => true,
   isBridged: (value: unknown) => boolean = () => false,
+  eventTargetCtor?: EventTargetCtorLike,
 ): void {
   type QueuedMessage = { data: unknown; ports: KsMessagePort[]; userActivation: unknown };
   type PageMessageEventConstructor = new (
@@ -35,7 +45,7 @@ export function installMessageChannel(
       return error;
     }
   };
-  const EventTargetConstructor: typeof EventTarget = ksGlobal.EventTarget;
+  const EventTargetConstructor: EventTargetCtorLike = eventTargetCtor ?? ksGlobal.EventTarget;
   const MessageEventConstructor: unknown = ksGlobal.MessageEvent;
   const PORT_TOKEN = Symbol("kitesurf-port-token");
   // structuredClone cannot carry a MessagePort in either direction, so a transferred port is
@@ -204,6 +214,11 @@ export function installMessageChannel(
           if (peer) peer._peerCollected();
         })
       : null;
+  // WebIDL operations and accessors reject a receiver that is not a port.
+  function messagePortOf(receiver: unknown): KsMessagePort {
+    if (!(receiver instanceof KsMessagePort)) throw new TypeError("Illegal invocation");
+    return receiver;
+  }
   class KsMessagePort extends EventTargetConstructor {
     _peerRef: WeakRef<KsMessagePort> | null = null;
     _strongPeer: KsMessagePort | null = null;
@@ -218,9 +233,10 @@ export function installMessageChannel(
     _onmessageerror: any = null;
     _onclose: any = null;
     __ksOwnerIframe?: { isConnected?: boolean };
-    constructor(token?: any) {
+    // Rest parameters keep the interface's `.length` at 0; only the entangled peer token passes.
+    constructor(...args: unknown[]) {
       super();
-      if (token !== PORT_TOKEN) throw new TypeError("Illegal constructor");
+      if (args[0] !== PORT_TOKEN) throw new TypeError("Illegal constructor");
     }
     get _other(): KsMessagePort | null {
       return this._peerRef ? (this._peerRef.deref() ?? null) : this._strongPeer;
@@ -264,23 +280,24 @@ export function installMessageChannel(
       });
     }
     get onmessage(): any {
-      return this._onmessage;
+      return messagePortOf(this)._onmessage;
     }
     set onmessage(handler: any) {
-      this._onmessage = typeof handler === "function" ? handler : null;
-      this.start();
+      const port = messagePortOf(this);
+      port._onmessage = typeof handler === "function" ? handler : null;
+      port.start();
     }
     get onmessageerror(): any {
-      return this._onmessageerror;
+      return messagePortOf(this)._onmessageerror;
     }
     set onmessageerror(handler: any) {
-      this._onmessageerror = typeof handler === "function" ? handler : null;
+      messagePortOf(this)._onmessageerror = typeof handler === "function" ? handler : null;
     }
     get onclose(): any {
-      return this._onclose;
+      return messagePortOf(this)._onclose;
     }
     set onclose(handler: any) {
-      this._onclose = typeof handler === "function" ? handler : null;
+      messagePortOf(this)._onclose = typeof handler === "function" ? handler : null;
     }
     addEventListener(type: string, listener: any): void {
       if (
@@ -343,11 +360,13 @@ export function installMessageChannel(
       return !(event && event.defaultPrevented);
     }
     start(): void {
-      this._started = true;
-      livePorts.add(this);
-      while (this._queue.length) {
-        const queuedMessage = this._queue.shift()!;
-        this._deliver(queuedMessage.data, queuedMessage.ports, queuedMessage.userActivation);
+      const port = messagePortOf(this);
+      port._started = true;
+      livePorts.add(port);
+      const pending = port._queue;
+      port._queue = [];
+      for (const queuedMessage of pending) {
+        port._deliver(queuedMessage.data, queuedMessage.ports, queuedMessage.userActivation);
       }
     }
     _deliver(data: unknown, ports: KsMessagePort[] = [], userActivation: unknown = null): void {
@@ -368,21 +387,22 @@ export function installMessageChannel(
         const frozenPorts = Object.freeze(ports.slice());
         let event: object;
         try {
-          const createTrusted = MessageEventCtor?.__ksCreateTrusted;
-          event =
-            typeof createTrusted === "function"
-              ? createTrusted("message", {
-                  data,
-                  ports: frozenPorts,
-                  userActivation,
-                })
-              : new (MessageEventCtor as PageMessageEventConstructor)("message", {
-                  data,
-                  ports: frozenPorts,
-                  userActivation,
-                });
+          event = new (MessageEventCtor as PageMessageEventConstructor)("message", {
+            data,
+            ports: frozenPorts,
+            userActivation,
+          });
         } catch {
           event = { type: "message", data };
+        }
+        if (data === undefined) {
+          try {
+            Object.defineProperty(event, "data", {
+              value: undefined,
+              configurable: true,
+              enumerable: true,
+            });
+          } catch {}
         }
         for (const [propertyName, propertyValue] of [
           ["ports", frozenPorts],
@@ -404,7 +424,9 @@ export function installMessageChannel(
     _enqueue(data: unknown, ports: KsMessagePort[] = [], userActivation: unknown = null): void {
       if (this._closed) return;
       if (!this._started) {
-        this._queue.push({ data, ports, userActivation });
+        if (this._queue.length < 10_000) {
+          this._queue.push({ data, ports, userActivation });
+        }
         return;
       }
       this._deliver(data, ports, userActivation);
@@ -430,7 +452,8 @@ export function installMessageChannel(
       this._queue = [];
       return receivingPort;
     }
-    postMessage(data?: unknown, transferOrOptions?: unknown): void {
+    postMessage(message: unknown, transferOrOptions: unknown = undefined): void {
+      const sourcePort = messagePortOf(this);
       if (arguments.length === 0) {
         throw new TypeError(
           "Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.",
@@ -476,7 +499,8 @@ export function installMessageChannel(
         }
         if (seen.has(transferable)) throw dataCloneError("Duplicate transferable in transfer list");
         seen.add(transferable);
-        if (transferable === this) throw dataCloneError("The source port cannot be transferred");
+        if (transferable === sourcePort)
+          throw dataCloneError("The source port cannot be transferred");
         if (transferable instanceof KsMessagePort) {
           if (transferable._closed || transferable._detached)
             throw dataCloneError("MessagePort is already detached");
@@ -503,14 +527,14 @@ export function installMessageChannel(
       // A transferred port has no cloneable form, so every message that carries one is cloned
       // with placeholders that the delivery swaps back for the receiving ports.
       const hasPlaceholders = placeholders.size > 0;
-      let cloned: unknown = data;
+      let cloned: unknown = message;
       if (canStructuredClone) {
         const clone = (value: unknown): unknown =>
           buffers.length
             ? (ksGlobal.structuredClone as PageStructuredClone)(value, { transfer: buffers })
             : (ksGlobal.structuredClone as PageStructuredClone)(value);
         try {
-          cloned = clone(hasPlaceholders ? substitutePorts(data, placeholders) : data);
+          cloned = clone(hasPlaceholders ? substitutePorts(message, placeholders) : message);
         } catch (error) {
           throw cloneError(error);
         }
@@ -524,9 +548,9 @@ export function installMessageChannel(
         }
       }
       // Only now does a closed or detached port drop the message, so no port is neutered.
-      if (this._closed || this._detached) return;
+      if (sourcePort._closed || sourcePort._detached) return;
       const outputPorts = portsToTransfer.map((port) => port.__ksTransfer());
-      const peer = this._other;
+      const peer = sourcePort._other;
       if (!peer) return;
       const delivered =
         hasPlaceholders && canStructuredClone
@@ -538,38 +562,78 @@ export function installMessageChannel(
       peer._enqueue(delivered, outputPorts, userActivation);
     }
     close(): void {
-      if (this._closed) return;
-      this._closed = true;
-      livePorts.delete(this);
-      this.__ksTrackPeer(null);
-      const peer = this._other;
-      this._other = null;
+      const port = messagePortOf(this);
+      if (port._closed) return;
+      port._closed = true;
+      livePorts.delete(port);
+      port.__ksTrackPeer(null);
+      const peer = port._other;
+      port._other = null;
       if (!peer || peer._closed || peer._detached) return;
       peer._other = null;
       peer.__ksTrackPeer(null);
       peer._queueClose();
     }
   }
-  {
-    const desc = Object.getOwnPropertyDescriptor(KsMessagePort.prototype, "onmessageerror");
-    if (desc)
-      Object.defineProperty(KsMessagePort.prototype, "onmessageerror", {
-        ...desc,
-        enumerable: true,
-      });
-  }
+  // WebIDL puts these members on the prototype as enumerable, and postMessage/start/close carry
+  // the interface's argument counts (postMessage.length is 1 because of its defaulted parameter).
+  const interfaceIdentities: Array<
+    readonly [{ readonly prototype: object }, string, number, readonly string[]]
+  > = [
+    [
+      KsMessagePort,
+      "MessagePort",
+      0,
+      ["onmessage", "onmessageerror", "onclose", "postMessage", "start", "close"],
+    ],
+  ];
+  // The entangled ports live off-instance so a channel exposes port1/port2 only through its
+  // prototype accessors, as the interface does.
+  const channelPorts = new WeakMap<object, { port1: KsMessagePort; port2: KsMessagePort }>();
   class KsMessageChannel {
-    port1: KsMessagePort;
-    port2: KsMessagePort;
     constructor() {
-      this.port1 = new KsMessagePort(PORT_TOKEN);
-      this.port2 = new KsMessagePort(PORT_TOKEN);
-      this.port1._other = this.port2;
-      this.port2._other = this.port1;
-      this.port1.__ksTrackPeer(this.port2);
-      this.port2.__ksTrackPeer(this.port1);
+      const port1 = new KsMessagePort(PORT_TOKEN);
+      const port2 = new KsMessagePort(PORT_TOKEN);
+      port1._other = port2;
+      port2._other = port1;
+      port1.__ksTrackPeer(port2);
+      port2.__ksTrackPeer(port1);
+      channelPorts.set(this, { port1, port2 });
+    }
+    get port1(): KsMessagePort {
+      const pair = channelPorts.get(this);
+      if (!pair) throw new TypeError("Illegal invocation");
+      return pair.port1;
+    }
+    get port2(): KsMessagePort {
+      const pair = channelPorts.get(this);
+      if (!pair) throw new TypeError("Illegal invocation");
+      return pair.port2;
     }
   }
-  ksGlobal.MessageChannel = KsMessageChannel;
-  ksGlobal.MessagePort = KsMessagePort;
+  interfaceIdentities.push([KsMessageChannel, "MessageChannel", 0, ["port1", "port2"]]);
+  for (const [ctor, name, length, members] of interfaceIdentities) {
+    for (const key of members) {
+      const descriptor = Object.getOwnPropertyDescriptor(ctor.prototype, key);
+      if (descriptor) {
+        Object.defineProperty(ctor.prototype, key, { ...descriptor, enumerable: true });
+      }
+    }
+    Object.defineProperty(ctor, "name", { value: name, configurable: true });
+    Object.defineProperty(ctor, "length", { value: length, configurable: true });
+    Object.defineProperty(ctor.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  }
+  const installGlobal = (name: string, value: unknown): void => {
+    try {
+      Object.defineProperty(ksGlobal, name, {
+        value,
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      ksGlobal[name] = value;
+    }
+  };
+  installGlobal("MessageChannel", KsMessageChannel);
+  installGlobal("MessagePort", KsMessagePort);
 }
