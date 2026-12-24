@@ -407,6 +407,9 @@ fn map_size_id(vm: &Vm, id: ObjectId) -> Value {
     if kind != ObjectKind::Map {
         return Value::EMPTY;
     }
+    if payload == 0 {
+        return Value::ZERO;
+    }
     let Some(table) = vm.heap.maps.get_raw(payload) else {
         return Value::EMPTY;
     };
@@ -418,6 +421,9 @@ fn set_size_id(vm: &Vm, id: ObjectId) -> Value {
     let (kind, payload) = vm.heap.kind_payload_of(id);
     if kind != ObjectKind::Set {
         return Value::EMPTY;
+    }
+    if payload == 0 {
+        return Value::ZERO;
     }
     let Some(table) = vm.heap.sets.get_raw(payload) else {
         return Value::EMPTY;

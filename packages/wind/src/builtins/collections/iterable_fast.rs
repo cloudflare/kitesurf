@@ -218,20 +218,20 @@ pub(super) fn fill_set(
     let Some(set_id) = set.as_object() else {
         return Ok(());
     };
-    let payload = vm.heap.header(set_id).payload as u32;
     if iterable
         .as_object()
-        .is_some_and(|arr| insert_dense_array_into_set(vm, payload, arr))
+        .is_some_and(|arr| insert_dense_array_into_set(vm, set_id, arr))
     {
         return Ok(());
     }
     for_each_iterable(vm, host, iterable, |vm, _host, value| {
-        super::keyed::set_add_value(vm, payload, value);
+        let payload = vm.heap.header(set_id).payload as u32;
+        super::keyed::set_add_obj(vm, set_id, payload, value);
         Ok(())
     })
 }
 
-fn insert_dense_array_into_set(vm: &mut Vm, payload: u32, arr_id: ObjectId) -> bool {
+fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) -> bool {
     let header = vm.heap.header(arr_id);
     if header.kind != ObjectKind::Array
         || header.shape != ShapeId::DENSE_ARRAY
@@ -251,6 +251,17 @@ fn insert_dense_array_into_set(vm: &mut Vm, payload: u32, arr_id: ObjectId) -> b
     {
         return false;
     }
+    if matches!(kind, ElementsKind::Empty)
+        || matches!(kind, ElementsKind::PackedI32(items) if items.is_empty())
+        || matches!(kind, ElementsKind::PackedF64(items) if items.is_empty())
+        || matches!(kind, ElementsKind::PackedValues(items) if items.is_empty())
+    {
+        return true;
+    }
+    let payload = super::keyed::ensure_slot::<Value>(vm, set_id);
+    let Some(kind) = vm.heap.elements.get(elements_id) else {
+        return true;
+    };
     let sets = &mut vm.heap.sets;
     let strings = &mut vm.heap.strings;
     let bigints = &vm.heap.bigints;
@@ -306,7 +317,7 @@ pub(super) fn fill_map(
     }
     vm.root_temp(adder);
     let direct = is_native_fn(vm, adder, native_set)
-        .then(|| map.as_object().map(|id| vm.heap.header(id).payload as u32))
+        .then(|| map.as_object())
         .flatten();
     for_each_iterable(vm, host, iterable, |vm, host, entry| {
         insert_map_entry(vm, host, map, adder, direct, entry)
@@ -342,12 +353,13 @@ fn store_map_entry(
     host: Host<'_>,
     map: Value,
     adder: Value,
-    direct: Option<u32>,
+    direct: Option<ObjectId>,
     key: Value,
     value: Value,
 ) -> R<()> {
-    if let Some(payload) = direct {
-        super::keyed::map_store(vm, payload, key, value);
+    if let Some(map_id) = direct {
+        let payload = vm.heap.header(map_id).payload as u32;
+        super::keyed::map_store_obj(vm, map_id, payload, key, value);
         return Ok(());
     }
     vm.call_value(adder, map, &[key, value], host)?;
@@ -359,7 +371,7 @@ fn insert_map_entry(
     host: Host<'_>,
     map: Value,
     adder: Value,
-    direct: Option<u32>,
+    direct: Option<ObjectId>,
     entry: Value,
 ) -> R<()> {
     let Some(entry_id) = entry.as_object() else {

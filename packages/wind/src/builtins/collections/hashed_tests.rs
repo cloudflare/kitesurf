@@ -608,3 +608,111 @@ fn old_map_keeps_young_keys_and_values_across_young_collection() {
         "updated|yk|inserted|true|65"
     );
 }
+
+#[test]
+fn empty_maps_and_sets_allocate_no_arena_slots() {
+    let mut engine = Engine::new().expect("engine");
+    let source = "var m1 = new Map(), m2 = new Map([]), m3 = Map.groupBy([], x => x);
+        var s1 = new Set(), s2 = new Set([]), s3 = s1.union(s2);
+        var s4 = new Set([1]).intersection(new Set([2]));
+        [m1.size, m1.get('x'), m1.has('x'), m1.delete('x'), m1.clear(),
+         s1.size, s1.has(1), s1.delete(1), s1.clear(), s3.size, s4.size].join('|')";
+    assert_eq!(
+        engine.eval_script(source).expect("evaluate"),
+        "0||false|false||0|false|false||0|0"
+    );
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let vm = &mut engine.realm_mut().vm;
+    assert_eq!(vm.heap.maps.live_len(), 0);
+    assert_eq!(vm.heap.sets.live_len(), 0);
+    assert!(vm.heap.miscounted().is_empty());
+    let source = "m1.set('k', 7); s1.add(9); [m1.size, m1.get('k'), s1.size, s1.has(9)].join('|')";
+    assert_eq!(engine.eval_script(source).expect("evaluate"), "1|7|1|true");
+    let vm = &mut engine.realm_mut().vm;
+    assert_eq!(vm.heap.maps.live_len(), 1);
+    assert_eq!(vm.heap.sets.live_len(), 1);
+    assert!(vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn empty_collection_iterators_and_reentrancy_match_v8() {
+    let rows: &[(&str, &str)] = &[
+        (
+            r#"(() => { const m = new Map(), it = m.entries(); m.set('a', 1); m.set('b', 2); return JSON.stringify([it.next(), it.next(), it.next()]); })()"#,
+            r#"[{"value":["a",1],"done":false},{"value":["b",2],"done":false},{"done":true}]"#,
+        ),
+        (
+            r#"(() => { const m = new Map(), it = m.entries(), first = it.next(); m.set('a', 1); return JSON.stringify([first, it.next()]); })()"#,
+            r#"[{"done":true},{"done":true}]"#,
+        ),
+        (
+            r#"(() => { const s = new Set(), it1 = s.values(), it2 = s.values(), d1 = it2.next(); s.add(10); return JSON.stringify([it1.next(), it1.next(), d1, it2.next()]); })()"#,
+            r#"[{"value":10,"done":false},{"done":true},{"done":true},{"done":true}]"#,
+        ),
+        (
+            r#"(() => { const m = new Map([['a', 1], ['b', 2]]), seen = []; for (const [k, v] of m) { seen.push(k + ':' + v); if (k === 'a') { m.clear(); m.set('c', 3); } } return seen.join(','); })()"#,
+            "a:1,c:3",
+        ),
+        (
+            r#"(() => { const m = new Map([['a', 1]]), seen = []; m.forEach((v, k) => { seen.push(k + ':' + v); if (k === 'a') m.set('b', 2); }); return seen.join(','); })()"#,
+            "a:1,b:2",
+        ),
+        (
+            r#"(() => { const m = new Map(), r = m.getOrInsertComputed('k', () => { m.set('k', 99); return 42; }); return r + ':' + m.get('k') + ':' + m.size; })()"#,
+            "42:42:1",
+        ),
+        (
+            r#"(() => { const s = new Set(), like = { size: 1, has(v) { return v === 1; }, keys() { s.add(1); return [2][Symbol.iterator](); } }; return [...s.union(like)].join(',') + '|' + [...s].join(','); })()"#,
+            "1,2|1",
+        ),
+        (
+            r#"(() => { const s = new Set(), like = { get size() { s.add(1); return 1; }, has(v) { return v === 1; }, keys() { return [1][Symbol.iterator](); } }; return [...s.intersection(like)].join(',') + '|' + s.isSupersetOf(like) + '|' + s.isDisjointFrom(like); })()"#,
+            "1|true|false",
+        ),
+        (
+            r#"(() => { const s = new Set(), like = { size: 0, has() { return false; }, keys() { s.add(1); return [1][Symbol.iterator](); } }; return s.isSupersetOf(like) + '|' + s.size; })()"#,
+            "true|1",
+        ),
+        (
+            r#"(() => { let n = 0; for (const f of [() => Map.prototype.set.call({}, 1, 2), () => Set.prototype.add.call({}, 1)]) { try { f(); } catch (e) { if (e instanceof TypeError) n++; } } return String(n); })()"#,
+            "2",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(run(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn old_empty_collection_promotes_and_sweeps_cleanly() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_value("var m = new Map(), s = new Set(); 0")
+        .expect("setup");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let vm = &mut engine.realm_mut().vm;
+    assert_eq!(vm.heap.maps.live_len(), 0);
+    assert_eq!(vm.heap.sets.live_len(), 0);
+    let mutate = "var mk = { tag: 'mk' }, mv = { tag: 'mv' }, sv = { tag: 'sv' };
+        m.set(mk, mv); s.add(sv); mk = mv = sv = null; 0";
+    engine.eval_value(mutate).expect("mutate");
+    let _ = engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    let probe = "[...m.entries()].map(([k, v]) => k.tag + ':' + v.tag).join(',')
+        + '|' + [...s].map(x => x.tag).join(',')";
+    assert_eq!(engine.eval_script(probe).expect("probe"), "mk:mv|sv");
+    engine.eval_value("m = null; s = null; 0").expect("drop");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let vm = &mut engine.realm_mut().vm;
+    assert_eq!(vm.heap.maps.live_len(), 0);
+    assert_eq!(vm.heap.sets.live_len(), 0);
+    assert!(vm.heap.miscounted().is_empty());
+}

@@ -78,10 +78,15 @@ pub(super) fn set_dict_entry(
     }
 }
 
-pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
+pub(super) fn this_object_payload(
+    vm: &Vm,
+    this: Value,
+    kind: ObjectKind,
+    method: &'static str,
+) -> R<(ObjectId, u32)> {
     this.as_object()
         .filter(|&id| vm.heap.kind_of(id) == kind)
-        .map(|id| vm.heap.header(id).payload as u32)
+        .map(|id| (id, vm.heap.header(id).payload as u32))
         .ok_or_else(|| {
             let receiver = crate::builtins::describe::value_text(vm, this);
             error_parts(
@@ -94,6 +99,10 @@ pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'sta
                 ],
             )
         })
+}
+
+pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
+    this_object_payload(vm, this, kind, method).map(|(_, p)| p)
 }
 
 pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {

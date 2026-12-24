@@ -765,8 +765,8 @@ fn answer(
             bool_value(keyed::map_has(vm, map, first))
         }
         Shortcut::MAP_SET => {
-            let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            keyed::map_store(vm, map, first, second);
+            let (id, map) = miss!(object_payload_of(vm, this, ObjectKind::Map));
+            keyed::map_store_obj(vm, id, map, first, second);
             this
         }
         Shortcut::SET_HAS => {
@@ -774,8 +774,8 @@ fn answer(
             bool_value(keyed::set_has(vm, set, first))
         }
         Shortcut::SET_ADD => {
-            let set = miss!(payload_of(vm, this, ObjectKind::Set));
-            keyed::set_add_value(vm, set, first);
+            let (id, set) = miss!(object_payload_of(vm, this, ObjectKind::Set));
+            keyed::set_add_obj(vm, id, set, first);
             this
         }
         Shortcut::WEAK_MAP_GET => date_string::weak_map_get(vm, this, first, false),
@@ -905,9 +905,15 @@ fn is_array(vm: &Vm, value: Value) -> Value {
 }
 
 #[inline(always)]
+fn object_payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<(ObjectId, u32)> {
+    let id = this.as_object()?;
+    let (found, payload) = vm.heap.kind_payload_of(id);
+    (found == kind).then_some((id, payload))
+}
+
+#[inline(always)]
 fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
-    let (found, payload) = vm.heap.kind_payload_of(this.as_object()?);
-    (found == kind).then_some(payload)
+    object_payload_of(vm, this, kind).map(|(_, p)| p)
 }
 
 /// Handles `Reflect.get`, `Reflect.has`, and `Reflect.set` out-of-line so `answer` stays
