@@ -10,6 +10,7 @@ js_library(
     name = "srcs",
     srcs = ["package.json", "tsconfig.json"] + glob(["src/**"]),
     deps = [
+        ":node_modules/@kitesurf/dom-shim",
         ":node_modules/@kitesurf/jsrpc-types",
         ":node_modules/@kitesurf/page-script",
     ],

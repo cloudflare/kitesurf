@@ -208,6 +208,9 @@ importers:
 
   packages/worker-script:
     dependencies:
+      '@kitesurf/dom-shim':
+        specifier: workspace:*
+        version: link:../dom-shim
       '@kitesurf/jsrpc-types':
         specifier: workspace:*
         version: link:../jsrpc-types

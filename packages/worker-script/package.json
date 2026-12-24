@@ -17,6 +17,7 @@
     "types": "tsc --noEmit && node ../../scripts/ts-strict-ratchet.mjs --project tsconfig.strict.json --only src"
   },
   "dependencies": {
+    "@kitesurf/dom-shim": "workspace:*",
     "@kitesurf/jsrpc-types": "workspace:*",
     "@kitesurf/page-script": "workspace:*"
   },
