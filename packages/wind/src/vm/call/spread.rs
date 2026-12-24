@@ -14,8 +14,10 @@ use crate::value::{ElementsId, ShapeId, Value};
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT};
 use super::super::instance_of::constructor_prototype;
+use super::super::slot::slot_dispatch;
 use super::super::{Vm, iter};
 use super::instance;
+use super::leave::PackedResume;
 use super::start::{Place, closure_parts, push, target_cached};
 
 #[derive(Clone, Copy)]
@@ -331,6 +333,80 @@ fn copy_elements_to_regs(vm: &mut Vm, elements: ElementsId, dst: usize, len: usi
         }
         ElementsKind::Empty | ElementsKind::Sparse(_) => {}
     }
+}
+
+slot_dispatch! {
+    pub(crate) fn push_apply_arguments_fast -> (
+        push_apply_arguments_fast_slot,
+        push_apply_arguments_fast_slow,
+        push_apply_arguments_fast_body
+    )(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedResume
+}
+
+/// Enters a plain JS closure for `f.apply(this, arguments)` without leaving `run_u32`.
+/// Caller already checked the `arguments` slot is undefined; `NONE` leaves state untouched.
+#[inline(always)]
+fn push_apply_arguments_fast_body(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedResume {
+    let (caller_base, argc, depth_limit) = {
+        let Some(caller) = vm.frames.last() else {
+            return PackedResume::NONE;
+        };
+        (
+            caller.reg_base() as usize,
+            usize::from(caller.argc()),
+            caller.call_depth(vm.heap.call_limit()),
+        )
+    };
+    if vm.frames.len() >= depth_limit || usize::from(a) + 2 + argc > usize::from(u8::MAX) {
+        return PackedResume::NONE;
+    }
+    let window = caller_base + usize::from(a);
+    let Some(apply_fn) = vm.regs.get(window).and_then(|value| value.as_object()) else {
+        return PackedResume::NONE;
+    };
+    if Some(apply_fn) != vm.intrinsics.function_apply {
+        return PackedResume::NONE;
+    }
+    let Some(target_id) = vm.regs.get(window + 1).and_then(|value| value.as_object()) else {
+        return PackedResume::NONE;
+    };
+    let Some((index, chunk, marks)) = closure_parts(vm, target_id) else {
+        return PackedResume::NONE;
+    };
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return PackedResume::NONE;
+    }
+    let Some(target) = target_cached(vm, target_id, index, chunk) else {
+        return PackedResume::NONE;
+    };
+    let Some(mut this) = vm.regs.get(window + 2).copied() else {
+        return PackedResume::NONE;
+    };
+    if target.entry.has(Entry::CONVERTS_THIS) {
+        if this.is_nullish() {
+            let Some(global) = vm.global_object else {
+                return PackedResume::NONE;
+            };
+            this = Value::from_object(global);
+        } else if !this.is_object() {
+            return PackedResume::NONE;
+        }
+    }
+    const ASYNC_SHIFT: u32 = Entry::ASYNC_SYNC.trailing_zeros() - FRAME_IS_ASYNC.trailing_zeros();
+    let flags = ((target.entry.raw() >> ASYNC_SHIFT) as u16) & FRAME_IS_ASYNC;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
+    }
+    let base = window + 1;
+    let place = Place {
+        ret_dst: u16::from(a),
+        flags,
+        ..Place::new(base, argc)
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    copy_rest_regs(vm, caller_base + 1, base + 1, argc);
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
 #[cfg(test)]
@@ -673,5 +749,187 @@ new Pair(0, 0);
             }
         }
         assert_eq!(counts, [1, 1, 0]);
+    }
+
+    #[test]
+    fn apply_arguments_in_loop_fast_path_and_bailouts() {
+        let source = r#"
+(() => {
+  function take() {
+    let out = '';
+    for (let i = 0; i < arguments.length; i++) {
+      out += (i ? ',' : '') + arguments[i];
+    }
+    return arguments.length + ':' + out;
+  }
+  function sloppyText(a, b) {
+    return (this === globalThis ? 'g' : String(this)) + '/' + a + '/' + b +
+      '/' + arguments.length;
+  }
+  function sloppyPrim(a, b) {
+    return typeof this + ':' + this + '/' + a + '/' + b + '/' + arguments.length;
+  }
+  function strictText(a, b) {
+    'use strict';
+    return (this === null ? 'null' : this === undefined ? 'undefined' : String(this)) +
+      '/' + a + '/' + b + '/' + arguments.length;
+  }
+  const cap = 17;
+  function capTarget(a) { return a + cap; }
+  const arrowTarget = (a, b) => a * b + 5;
+  async function asyncTarget(a, b) { return a + b; }
+  function* genTarget(a, b) { return a * b + 9; }
+  function boundTarget(a, b) {
+    'use strict';
+    return this + '/' + a + '/' + b + '/' + arguments.length;
+  }
+  const bound = boundTarget.bind('b', 1);
+  const proxyTarget = new Proxy((a, b) => 'p:' + a + ',' + b, {});
+  class ClassTarget { constructor(a) { this.a = a; } }
+  function customTarget(a, b) { return a + b; }
+  customTarget.apply = function (thisArg, args) {
+    return 'custom:' + thisArg + ':' + args.length + ':' + args[0];
+  };
+
+  function fTake() { return take.apply(null, arguments); }
+  function fSloppyBox() { return sloppyText.apply('box', arguments); }
+  function fSloppyNull() { return sloppyText.apply(null, arguments); }
+  function fSloppyUndef() { return sloppyText.apply(undefined, arguments); }
+  function fSloppyPrim() { return sloppyPrim.apply('p', arguments); }
+  function fStrictBox() { return strictText.apply('box', arguments); }
+  function fStrictNull() { return strictText.apply(null, arguments); }
+  function fStrictPrim() { return strictText.apply(5, arguments); }
+  function fArrow() { return arrowTarget.apply(null, arguments); }
+  function fCap() { return capTarget.apply(null, arguments); }
+  function fAsync() { return asyncTarget.apply(null, arguments); }
+  function fGen() { return genTarget.apply(null, arguments); }
+  function fBound() { return bound.apply(null, arguments); }
+  function fProxy() { return proxyTarget.apply(null, arguments); }
+  function fClass() {
+    try {
+      ClassTarget.apply(null, arguments);
+      return 'ok';
+    } catch (e) {
+      return e.name;
+    }
+  }
+  function fMax() { return Math.max.apply(null, arguments); }
+  function mapped(a) {
+    a = 99;
+    return take.apply(null, arguments);
+  }
+  function written(a) {
+    arguments[0] = 88;
+    return take.apply(null, arguments);
+  }
+  function callCustom() { return customTarget.apply('s', arguments); }
+  function rec(n) { return rec.apply(null, arguments); }
+  function fRec() {
+    try {
+      rec(1);
+      return 'ok';
+    } catch (e) {
+      return e.name;
+    }
+  }
+  let out = '';
+  for (let round = 0; round < 3; round++) {
+    out = [
+      fTake(),
+      fTake(1),
+      fTake(1, 2),
+      fTake(1, 2, 3),
+      fTake(1, 2, 3, 4),
+      fTake(1, 2, 3, 4, 5, 6, 7, 8, 9),
+      fSloppyBox(2, 3),
+      fSloppyNull(2),
+      fSloppyUndef(2),
+      fSloppyPrim(2),
+      fStrictBox(2, 3),
+      fStrictNull(2),
+      fStrictPrim(2),
+      fArrow(3, 4),
+      fCap(5),
+      typeof fAsync(2, 3).then,
+      fGen(2, 3).next().value,
+      fBound(2),
+      fProxy(2, 3),
+      fClass(1),
+      fMax(3, 9, 4),
+      mapped(1, 2),
+      written(1, 2),
+      callCustom(7, 8),
+      fRec(),
+    ].join('|');
+  }
+  return out;
+})()
+"#;
+        let expected = "0:|1:1|2:1,2|3:1,2,3|4:1,2,3,4|\
+            9:1,2,3,4,5,6,7,8,9|box/2/3/2|g/2/undefined/1|g/2/undefined/1|\
+            object:p/2/undefined/1|box/2/3/2|null/2/undefined/1|5/2/undefined/1|\
+            17|22|function|15|b/1/2/2|p:2,3|TypeError|9|2:99,2|2:88,2|\
+            custom:s:2:7|RangeError";
+        assert_eq!(eval(source), expected);
+    }
+
+    #[test]
+    fn apply_arguments_in_loop_counters_parked_gen_wide_lazy_eviction_and_async() {
+        let setup = r#"
+function sum(a, b, c) { return (a || 0) + (b || 0) + (c || 0); }
+function fwd() { return sum.apply(null, arguments); }
+async function syncSum(a, b) { return a + b; }
+function fwdAsync() { return syncSum.apply(null, arguments); }
+var asyncOut = '';
+var parked = 0;
+function* gen() { yield 1; yield 2; yield 3; yield 4; }
+"#;
+        let mut engine = Engine::new().expect("engine");
+        engine.eval_script(setup).expect("setup");
+        let before_runs = total(Event::NestedRun);
+        let before_slow = total(Event::SlowCall);
+        let before_args = total(Event::ArgumentsObject);
+        let loop_source = "let s = 0; for (let i = 0; i < 40; i++) \
+            s += fwd() + fwd(i) + fwd(i, 2) + fwd(i, 2, 3); s";
+        assert_eq!(engine.eval_script(loop_source).expect("loop"), "2620");
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(total(Event::NestedRun) - before_runs, 1);
+            assert_eq!(total(Event::SlowCall) - before_slow, 0);
+            assert_eq!(total(Event::ArgumentsObject) - before_args, 0);
+        }
+
+        engine.realm_mut().vm.chunks.note_eviction();
+        assert_eq!(engine.eval_script("fwd(5, 6)").expect("evicted"), "11");
+
+        let promise = engine
+            .eval_value("fwdAsync(4, 5).then(v => { asyncOut = v; })")
+            .expect("async apply");
+        crate::finish_job(
+            &mut engine.realm_mut().vm,
+            &mut crate::DefaultHost,
+            promise,
+            usize::MAX,
+        )
+        .expect("jobs");
+        assert_eq!(engine.eval_script("asyncOut").expect("async out"), "9");
+
+        assert_eq!(
+            engine
+                .eval_script("for (const x of gen()) parked += fwd(x, 2); parked")
+                .expect("parked"),
+            "18"
+        );
+
+        let mut wide = String::from("(() => { let v0 = 0");
+        for index in 1..300 {
+            wide.push_str(&format!(", v{index} = {index}"));
+        }
+        wide.push_str("; return [fwd(v298, v299), v298, v299].join(','); })()");
+        assert_eq!(engine.eval_script(&wide).expect("wide"), "597,298,299");
+
+        let mut lazy = Engine::new().expect("lazy");
+        lazy.realm_mut().vm.enable_lazy_compilation_forced();
+        lazy.eval_script(setup).expect("lazy setup");
+        assert_eq!(lazy.eval_script("fwd(3, 4)").expect("lazy apply"), "7");
     }
 }

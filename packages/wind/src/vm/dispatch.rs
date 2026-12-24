@@ -768,6 +768,14 @@ impl Vm {
                 number::ApplyArguments => {
                     let (a, list) = (decode_a(word), decode_b(word));
                     let next = pin.index(pc);
+                    if pin.reg(usize::from(list)).is_undefined()
+                        && let Some(callee) =
+                            super::call::push_apply_arguments_fast(self, a, next).into_option()
+                    {
+                        pin = callee.pin;
+                        pc = callee.pc;
+                        continue;
+                    }
                     apply_ran!(
                         self,
                         pin,

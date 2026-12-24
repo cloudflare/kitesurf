@@ -142,6 +142,7 @@ pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind
 pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
 pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
 pub(crate) use rounds::finish_round;
+pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
     Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };

@@ -321,6 +321,7 @@ const STRICT_CALLEES = [
   ],
   ["protoInherited", "wind[deadbeef]::vm::ic::proto_cache::inherited"],
   ["callKnown", "wind[deadbeef]::vm::call::call_known"],
+  ["pushApplyArgumentsFast", "wind[deadbeef]::vm::call::spread::push_apply_arguments_fast"],
   ["returnValue", "wind[deadbeef]::vm::call_cold::return_value"],
 ];
 
