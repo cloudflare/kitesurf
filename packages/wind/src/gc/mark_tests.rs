@@ -5,7 +5,10 @@
 use super::*;
 use crate::gc::young_tests::{engine, run};
 use crate::gc::{RootScope, collect, collect_young};
-use crate::heap::{ClosureData, ElementsKind, Phase, PromiseData, SlabClass, UpvalueCell, WeakMapData};
+use crate::heap::{
+    ClosureData, ElementsKind, FLAG_EXTENSIBLE, FLAG_SHARED_ELEMENTS, Phase, PromiseData,
+    SlabClass, UpvalueCell, WeakMapData,
+};
 use crate::host::NoopHostHooks;
 
 #[test]
@@ -710,4 +713,66 @@ fn js_dense_add_promotion_and_rope_survive_full_gc() {
         })()"#,
     );
     assert_eq!(tail, "100,q");
+}
+
+#[test]
+fn drain_fast_marks_shared_array_owner_and_reclaims_when_unreachable() {
+    let mut heap = Heap::new();
+    let mut hooks = NoopHostHooks;
+    let (owner, elems, a1, a2) = {
+        let mut scope = RootScope::new(&mut heap);
+        let owner = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+        scope.root_obj(owner);
+        let elems = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedI32(vec![10, 20, 30, 40]));
+        let mut owner_header = scope.heap().header(owner);
+        owner_header.shape = ShapeId::DENSE_ARRAY;
+        owner_header.elements = Some(elems);
+        owner_header.flags = FLAG_EXTENSIBLE;
+        scope.heap_mut().set_header(owner, &owner_header);
+        scope.heap_mut().elements.mark_shared(elems);
+        let a1 = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+        scope.root_obj(a1);
+        let mut a1_header = scope.heap().header(a1);
+        a1_header.shape = ShapeId::DENSE_ARRAY;
+        a1_header.elements = Some(elems);
+        a1_header.payload = u64::from(owner.raw());
+        a1_header.flags = FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS;
+        scope.heap_mut().set_header(a1, &a1_header);
+        let a2 = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+        scope.root_obj(a2);
+        let mut a2_header = scope.heap().header(a2);
+        a2_header.shape = ShapeId::DENSE_ARRAY;
+        a2_header.elements = Some(elems);
+        a2_header.payload = u64::from(owner.raw());
+        a2_header.flags = FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS;
+        scope.heap_mut().set_header(a2, &a2_header);
+        (owner, elems, a1, a2)
+    };
+    let roots = [Value::from_object(a1), Value::from_object(a2)];
+    for _ in 0..2 {
+        collect_young(&mut heap, &roots, &mut hooks);
+        collect(&mut heap, &roots, &mut hooks);
+        assert!(heap.is_live(a1));
+        assert!(heap.is_live(a2));
+        assert!(heap.is_live(owner));
+        assert!(matches!(
+            heap.elements.get(elems),
+            Some(ElementsKind::PackedI32(values)) if values.as_slice() == [10, 20, 30, 40]
+        ));
+        assert_eq!(heap.miscounted(), []);
+    }
+    collect(&mut heap, &[], &mut hooks);
+    assert!(!heap.is_live(a1));
+    assert!(!heap.is_live(a2));
+    assert!(!heap.is_live(owner));
+    assert!(heap.elements.get(elems).is_none());
+    assert_eq!(heap.miscounted(), []);
 }

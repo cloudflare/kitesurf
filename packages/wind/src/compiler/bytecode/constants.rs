@@ -75,7 +75,7 @@ impl ConstArray {
     }
 }
 
-pub(crate) const CONST_ARRAY_MIN_LEN: usize = 16;
+pub(crate) const CONST_ARRAY_MIN_LEN: usize = 4;
 
 /// Packs a side-effect-free primitive literal slice into a chunk constant array.
 /// Two passes reject mixed expressions without allocating and size the output once.
