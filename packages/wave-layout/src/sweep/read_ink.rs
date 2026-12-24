@@ -27,6 +27,48 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     }
 }
 
+/// The ink facts of a style id, when it has any.
+fn style_ink_at(style_inks: &[Option<StyleInk>], index: u32) -> Option<&StyleInk> {
+    style_inks
+        .get(index as usize)
+        .and_then(|entry| entry.as_ref())
+}
+
+/// Whether a style clips its content, so ink does not pass through the record.
+fn clips_at(style_inks: &[Option<StyleInk>], style_index: u32) -> bool {
+    style_index != u32::MAX && style_ink_at(style_inks, style_index).is_some_and(|ink| ink.clips)
+}
+
+/// The old engine's ink for a record, when it still has a live fragment of the same node.
+fn old_ink(view: RecordView<'_>, id: u32, block: &BlockRecord) -> Option<PhysicalRect> {
+    let tree = view.old_fragments()?;
+    let fid = view.old_fragment(RecordPiece(id))?;
+    let fragment = tree.get(fid)?;
+    (fragment.node_id == Some(block.node)).then(|| fragment.ink_overflow(tree))
+}
+
+/// Advance the cursor back past the paragraphs of records that skip accepts.
+fn skip_paragraphs(
+    order: &[u32],
+    records: &Records,
+    cursor: &mut usize,
+    skip: impl Fn(u32) -> bool,
+) {
+    while *cursor > 0 {
+        let Some(index) = order.get(*cursor - 1).copied() else {
+            break;
+        };
+        let Some(paragraph) = records.paragraphs.get(index) else {
+            *cursor -= 1;
+            continue;
+        };
+        if !skip(paragraph.block) {
+            break;
+        }
+        *cursor -= 1;
+    }
+}
+
 fn border_rect(block: &BlockRecord) -> PhysicalRect {
     PhysicalRect {
         x: 0.0,
@@ -274,12 +316,7 @@ impl Build<'_> {
                 .get(ancestor as usize)
                 .copied()
                 .unwrap_or(u32::MAX);
-            let clips = style_index != u32::MAX
-                && style_inks
-                    .get(style_index as usize)
-                    .and_then(|ink| ink.as_ref())
-                    .is_some_and(|ink| ink.clips);
-            if record.flags & RECORD_DEAD != 0 || clips {
+            if record.flags & RECORD_DEAD != 0 || clips_at(style_inks, style_index) {
                 break;
             }
             let moved = PhysicalRect {
@@ -348,11 +385,7 @@ fn paragraph_ink(
 }
 
 impl<'a> InkAnswers<'a> {
-    pub(crate) fn new(
-        doc: &'a Document,
-        records: &'a Records,
-        view: RecordView<'a>,
-    ) -> Self {
+    pub(crate) fn new(doc: &'a Document, records: &'a Records, view: RecordView<'a>) -> Self {
         let build = Build { doc, records, view };
         let style_count = view.style_count();
         let mut style_inks: Vec<Option<StyleInk>> = vec![None; style_count];
@@ -365,12 +398,9 @@ impl<'a> InkAnswers<'a> {
             }
             if let Some(style_index) = view.style_index(index as u32) {
                 record_styles[index] = style_index as u32;
-                if style_inks
-                    .get(style_index)
-                    .is_some_and(|entry| entry.is_none())
-                {
-                    if let Some(style) = view.style_at(style_index) {
-                        if let Some(slot) = style_inks.get_mut(style_index) {
+                if let Some(style) = view.style_at(style_index) {
+                    if let Some(slot) = style_inks.get_mut(style_index) {
+                        if slot.is_none() {
                             *slot = Some(compute_style_ink(doc, block.node, style));
                         }
                     }
@@ -407,62 +437,20 @@ impl<'a> InkAnswers<'a> {
             if block.flags & RECORD_DEAD != 0 {
                 continue;
             }
-            while paragraph_cursor > 0 {
-                let Some(index) = order.get(paragraph_cursor - 1).copied() else {
-                    break;
-                };
-                let Some(paragraph) = records.paragraphs.get(index) else {
-                    paragraph_cursor -= 1;
-                    continue;
-                };
-                if paragraph.block > id {
-                    paragraph_cursor -= 1;
-                } else {
-                    break;
-                }
-            }
+            skip_paragraphs(&order, records, &mut paragraph_cursor, |block| block > id);
             let style_index = record_styles[id as usize];
-            let style_ink = if style_index == u32::MAX {
-                &NO_STYLE
-            } else {
-                style_inks
-                    .get(style_index as usize)
-                    .and_then(|entry| entry.as_ref())
-                    .unwrap_or(&NO_STYLE)
-            };
+            let style_ink = style_ink_at(&style_inks, style_index).unwrap_or(&NO_STYLE);
             let border = border_rect(&block);
             let pending = rects[id as usize];
-            let mut ink = if pending.width == 0.0
-                && pending.height == 0.0
-                && pending.x == 0.0
-                && pending.y == 0.0
-            {
+            let mut ink = if pending == PhysicalRect::default() {
                 border
             } else {
                 union_rect(border, pending)
             };
             if block.flags & RECORD_ISLAND != 0 {
-                while paragraph_cursor > 0 {
-                    let Some(index) = order.get(paragraph_cursor - 1).copied() else {
-                        break;
-                    };
-                    let Some(paragraph) = records.paragraphs.get(index) else {
-                        paragraph_cursor -= 1;
-                        continue;
-                    };
-                    if paragraph.block != id {
-                        break;
-                    }
-                    paragraph_cursor -= 1;
-                }
-                if let Some(tree) = view.old_fragments() {
-                    if let Some(fid) = view.old_fragment(RecordPiece(id)) {
-                        if let Some(fragment) = tree.get(fid) {
-                            if fragment.node_id == Some(block.node) {
-                                ink = union_rect(ink, fragment.ink_overflow(tree));
-                            }
-                        }
-                    }
+                skip_paragraphs(&order, records, &mut paragraph_cursor, |block| block == id);
+                if let Some(old) = old_ink(view, id, &block) {
+                    ink = union_rect(ink, old);
                 }
             } else {
                 let edges = style_ink.box_edges;
@@ -528,30 +516,12 @@ impl<'a> InkAnswers<'a> {
                         }
                     }
                 } else {
-                    while paragraph_cursor > 0 {
-                        let Some(index) = order.get(paragraph_cursor - 1).copied() else {
-                            break;
-                        };
-                        let Some(paragraph) = records.paragraphs.get(index) else {
-                            paragraph_cursor -= 1;
-                            continue;
-                        };
-                        if paragraph.block != id {
-                            break;
-                        }
-                        paragraph_cursor -= 1;
-                    }
+                    skip_paragraphs(&order, records, &mut paragraph_cursor, |block| block == id);
                 }
             }
             if refuse[id as usize] {
-                if let Some(tree) = view.old_fragments() {
-                    if let Some(fid) = view.old_fragment(RecordPiece(id)) {
-                        if let Some(fragment) = tree.get(fid) {
-                            if fragment.node_id == Some(block.node) {
-                                ink = union_rect(ink, fragment.ink_overflow(tree));
-                            }
-                        }
-                    }
+                if let Some(old) = old_ink(view, id, &block) {
+                    ink = union_rect(ink, old);
                 }
             }
             if style_ink.marker {
@@ -574,12 +544,7 @@ impl<'a> InkAnswers<'a> {
             } else if block.parent != super::record::NO_RECORD {
                 let parent = block.parent as usize;
                 let parent_style = record_styles.get(parent).copied().unwrap_or(u32::MAX);
-                let parent_clips = parent_style != u32::MAX
-                    && style_inks
-                        .get(parent_style as usize)
-                        .and_then(|entry| entry.as_ref())
-                        .is_some_and(|entry| entry.clips);
-                if !parent_clips && parent < rects.len() {
+                if !clips_at(&style_inks, parent_style) && parent < rects.len() {
                     let contribution = if style_ink.transformed {
                         moved(view, id, &block, ink)
                     } else {

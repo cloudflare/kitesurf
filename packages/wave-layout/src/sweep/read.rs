@@ -527,23 +527,12 @@ impl<'a> RecordView<'a> {
     }
 
     fn containing_width(&self, id: u32) -> f32 {
-        let Some(block) = self.records.blocks.get(id) else {
-            return self.doc.viewport().width;
+        let viewport = self.doc.viewport().width;
+        let Some(chain) = self.chain(RecordPiece(id)) else {
+            return viewport;
         };
-        if block.parent == NO_RECORD {
-            return self.doc.viewport().width;
-        }
-        let mut chain: SmallVec<[u32; 16]> = SmallVec::new();
-        let mut current = block.parent;
-        while current != NO_RECORD {
-            let Some(parent) = self.records.blocks.get(current) else {
-                break;
-            };
-            chain.push(current);
-            current = parent.parent;
-        }
-        let mut basis = self.doc.viewport().width;
-        for &id in chain.iter().rev() {
+        let mut basis = viewport;
+        for &id in chain.iter().rev().skip(1) {
             let Some(parent) = self.records.blocks.get(id) else {
                 break;
             };
@@ -735,54 +724,27 @@ impl<'a> RecordView<'a> {
         let Some(root) = self.roots().next() else {
             return (out, visited);
         };
-        let Some(first) = self.records.blocks.get(root.0) else {
-            return (out, visited);
-        };
-        let end_limit = first.end.max(root.0 + 1);
-        let mut index = root.0;
-        let mut origin = Origin::default();
-        let mut stack: Vec<(u32, Origin)> = Vec::new();
-        while index < end_limit {
-            let Some(block) = self.records.blocks.get(index) else {
-                break;
+        self.walk(root, Placement::default(), |piece, rel, placement| {
+            visited += 1;
+            let Some(block) = self.block(piece) else {
+                return false;
             };
-            if block.flags & RECORD_DEAD != 0 {
-                index = block.end;
-            } else {
-                let (rect_rel, _) = block.rounded(origin);
-                let child_origin = self.moved_origin(*block, index, block.parent, origin);
-                visited += 1;
-                let top = child_origin.exact.1 + block.reach_top;
-                let bottom = child_origin.exact.1 + block.reach_bottom;
-                if !Self::meets(rect, top, bottom) {
-                    index = block.end;
-                } else {
-                    let absolute = PhysicalRect {
-                        x: child_origin.rounded.0,
-                        y: child_origin.rounded.1,
-                        width: rect_rel.width,
-                        height: rect_rel.height,
-                    };
-                    if Self::intersects(absolute, rect) {
-                        out.push(RecordPiece(index));
-                    }
-                    if block.end > index + 1 {
-                        stack.push((block.end, origin));
-                        origin = child_origin;
-                        index += 1;
-                    } else {
-                        index = block.end;
-                    }
-                }
+            let top = placement.exact.1 + block.reach_top;
+            let bottom = placement.exact.1 + block.reach_bottom;
+            if !Self::meets(rect, top, bottom) {
+                return false;
             }
-            while let Some(&(end, saved)) = stack.last() {
-                if index < end {
-                    break;
-                }
-                stack.pop();
-                origin = saved;
+            let absolute = PhysicalRect {
+                x: placement.rounded.0,
+                y: placement.rounded.1,
+                width: rel.width,
+                height: rel.height,
+            };
+            if Self::intersects(absolute, rect) {
+                out.push(piece);
             }
-        }
+            true
+        });
         (out, visited)
     }
 

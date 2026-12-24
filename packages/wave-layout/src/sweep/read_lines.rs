@@ -212,24 +212,10 @@ impl<'a> LineView<'a> {
         let Some(list) = self.block_paragraphs(piece) else {
             return Some(Vec::new());
         };
-        let records = self.view.records;
         let mut out = Vec::new();
         for &paragraph in list {
             let lines = self.lines_of(paragraph)?;
-            let record = records.paragraphs.get(paragraph)?;
-            let block = RecordPiece(record.block);
-            let (ox, oy) = if block == piece {
-                (0.0, 0.0)
-            } else {
-                if self.view.block(block)?.parent != piece.0 {
-                    return None;
-                }
-                let rect = self.view.border_box(block)?.0;
-                (rect.x, rect.y)
-            };
-            let edges = self.view.edges(block)?;
-            let edge_top = edges.border.top + edges.padding.top;
-            let dy = record.y - edge_top + oy;
+            let (ox, dy) = paragraph_shift(&self.view, piece, paragraph)?;
             for line in lines {
                 let rect = PhysicalRect {
                     x: line.x + ox,
@@ -402,6 +388,27 @@ impl<'a> LineView<'a> {
     }
 }
 
+/// The offset of a paragraph's lines from the border box of its piece.
+fn paragraph_shift(
+    view: &RecordView<'_>,
+    piece: RecordPiece,
+    paragraph: u32,
+) -> Option<(f32, f32)> {
+    let record = view.records.paragraphs.get(paragraph)?;
+    let block = RecordPiece(record.block);
+    let (ox, oy) = if block == piece {
+        (0.0, 0.0)
+    } else {
+        if view.block(block)?.parent != piece.0 {
+            return None;
+        }
+        let rect = view.border_box(block)?.0;
+        (rect.x, rect.y)
+    };
+    let edges = view.edges(block)?;
+    Some((ox, record.y - (edges.border.top + edges.padding.top) + oy))
+}
+
 fn shape_bytes(shape: &ParagraphShape) -> usize {
     shape.lines.capacity() * size_of::<LineBox>()
         + shape.items.capacity() * size_of::<LineItem>()
@@ -458,30 +465,31 @@ impl<'a> LineCache<'a> {
 
     fn block_paragraphs(&self, piece: RecordPiece) -> Option<Vec<u32>> {
         let records = self.view.records;
-        let count = records.paragraphs.len();
-        let direct: Vec<u32> = (0..count)
-            .filter(|&i| {
+        let node = self.view.node(piece);
+        let mut direct = Vec::new();
+        let mut by_node = Vec::new();
+        for index in 0..records.paragraphs.len() {
+            let Some(paragraph) = records.paragraphs.get(index) else {
+                continue;
+            };
+            if paragraph.block == piece.0 {
+                direct.push(index as u32);
+            } else if node.is_some_and(|node| {
                 records
-                    .paragraphs
-                    .get(i)
-                    .is_some_and(|paragraph| paragraph.block == piece.0)
-            })
-            .collect();
+                    .blocks
+                    .get(paragraph.block)
+                    .is_some_and(|block| block.node == node)
+            }) {
+                by_node.push(index as u32);
+            }
+        }
         if !direct.is_empty() {
             return Some(direct);
         }
-        let node = self.view.node(piece)?;
-        Some(
-            (0..count)
-                .filter(|&i| {
-                    records
-                        .paragraphs
-                        .get(i)
-                        .and_then(|paragraph| records.blocks.get(paragraph.block))
-                        .is_some_and(|block| block.node == node)
-                })
-                .collect(),
-        )
+        if node.is_none() {
+            return None;
+        }
+        Some(by_node)
     }
 
     fn ensure(&self, index: u32) -> Result<(), Refusal> {
@@ -548,7 +556,6 @@ impl<'a> LineCache<'a> {
 
     fn build_lines(&self, piece: RecordPiece, list: &[u32]) -> Option<LinesRef> {
         let state = self.state.borrow();
-        let records = self.view.records;
         let mut out = LinesRef {
             lines: Vec::new(),
             items: Vec::new(),
@@ -559,20 +566,7 @@ impl<'a> LineCache<'a> {
         };
         for &paragraph in list {
             let entry = state.entries.get(&paragraph)?;
-            let record = records.paragraphs.get(paragraph)?;
-            let block = RecordPiece(record.block);
-            let (ox, oy) = if block == piece {
-                (0.0, 0.0)
-            } else {
-                if self.view.block(block)?.parent != piece.0 {
-                    return None;
-                }
-                let rect = self.view.border_box(block)?.0;
-                (rect.x, rect.y)
-            };
-            let edges = self.view.edges(block)?;
-            let edge_top = edges.border.top + edges.padding.top;
-            let dy = record.y - edge_top + oy;
+            let (ox, dy) = paragraph_shift(&self.view, piece, paragraph)?;
             let glyph_base = out.glyphs.len() as u32;
             out.glyphs.extend_from_slice(&entry.glyphs);
             let item_base = out.items.len() as u32;

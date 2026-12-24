@@ -8,9 +8,7 @@ use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
 use super::read::{NodeIndex, RecordPiece, RecordView};
-use super::record::{
-    BlockRecord, NO_RECORD, RECORD_ANONYMOUS, RECORD_DEAD, RECORD_ISLAND,
-};
+use super::record::{BlockRecord, NO_RECORD, RECORD_ANONYMOUS, RECORD_DEAD, RECORD_ISLAND};
 use super::walk::Records;
 use crate::fc::replaced_oof::{
     absolute_length, adjust_overconstrained_axis, resolve_length, resolved_border,
@@ -24,9 +22,19 @@ use crate::query::{
     StickyChain, IDENTITY,
 };
 use crate::style_extract::{
-    mul_mat4, translate_mat4, BoxStyle, OverflowMode, PositionKind,
+    mul_mat4, translate_mat4, BoxStyle, DisplayMode, OverflowMode, PositionKind,
 };
 use crate::FragmentId;
+
+/// The content box of a border rect, inside its border and padding.
+fn content_of(rect: PhysicalRect, border: PhysicalEdges, padding: PhysicalEdges) -> PhysicalRect {
+    PhysicalRect {
+        x: rect.x + border.left + padding.left,
+        y: rect.y + border.top + padding.top,
+        width: (rect.width - border.left - border.right - padding.left - padding.right).max(0.0),
+        height: (rect.height - border.top - border.bottom - padding.top - padding.bottom).max(0.0),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Rare {
@@ -78,7 +86,6 @@ impl<'a> RecordTransform<'a> {
             if block.flags & (RECORD_ISLAND | RECORD_ANONYMOUS) != 0 {
                 continue;
             }
-            let piece = RecordPiece(id);
             let Some(style) = self.view.style(id) else {
                 continue;
             };
@@ -218,23 +225,21 @@ impl<'a> RecordTransform<'a> {
         self.style(id).is_some_and(|style| {
             matches!(
                 style.display,
-                crate::style_extract::DisplayMode::TableCell
-                    | crate::style_extract::DisplayMode::Table
-                    | crate::style_extract::DisplayMode::TableRow
+                DisplayMode::TableCell | DisplayMode::Table | DisplayMode::TableRow
             )
         })
     }
 
-    fn border(&self, id: FragmentId) -> PhysicalEdges {
-        self.view
-            .edges(self.piece(id))
-            .map_or_else(PhysicalEdges::default, |edges| edges.border)
+    /// The border and padding edges of a record, from one lookup.
+    fn edges(&self, id: FragmentId) -> (PhysicalEdges, PhysicalEdges) {
+        self.view.edges(self.piece(id)).map_or(
+            (PhysicalEdges::default(), PhysicalEdges::default()),
+            |edges| (edges.border, edges.padding),
+        )
     }
 
-    fn padding(&self, id: FragmentId) -> PhysicalEdges {
-        self.view
-            .edges(self.piece(id))
-            .map_or_else(PhysicalEdges::default, |edges| edges.padding)
+    fn border(&self, id: FragmentId) -> PhysicalEdges {
+        self.edges(id).0
     }
 
     fn margin(&self, id: FragmentId) -> PhysicalEdges {
@@ -305,10 +310,7 @@ impl<'a> RecordTransform<'a> {
                 }
                 _ => PhysicalPoint::default(),
             };
-            m = mat_mul(
-                mat_translate(border.x + shift.x, border.y + shift.y),
-                m,
-            );
+            m = mat_mul(mat_translate(border.x + shift.x, border.y + shift.y), m);
             if id == start && self.root == Some(id) && !fixed_below {
                 m = self.scroll_translate(m, scroll, id);
             }
@@ -551,35 +553,39 @@ impl<'a> RecordTransform<'a> {
             base.x += shift.x;
             base.y += shift.y;
         }
-        let border = self.border(container);
-        let use_padding = self.root != Some(container) && self.clips_overflow(container);
-        let padding = if use_padding {
-            self.padding(container)
-        } else {
-            PhysicalEdges::default()
-        };
         let offset = if self.fixed_ancestor_before(id, container) {
             PhysicalPoint::default()
         } else {
             context.scroll.get(container)
         };
+        let (base_axis, frame, offset_axis) = if horizontal {
+            (base.x, frame_rect.width, offset.x)
+        } else {
+            (base.y, frame_rect.height, offset.y)
+        };
         if self.root == Some(container) {
             let viewport = self.doc.viewport();
-            return Some(if horizontal {
-                (offset.x, viewport.width)
+            let size = if horizontal {
+                viewport.width
             } else {
-                (offset.y, viewport.height)
-            });
+                viewport.height
+            };
+            return Some((offset_axis, size));
         }
-        if horizontal {
-            let start = base.x + border.left + padding.left + offset.x;
-            let size = (frame_rect.width - border.left - border.right - padding.left - padding.right).max(0.0);
-            Some((start, size))
+        let (border, padding) = self.edges(container);
+        let padding = if self.root != Some(container) && self.clips_overflow(container) {
+            padding
         } else {
-            let start = base.y + border.top + padding.top + offset.y;
-            let size = (frame_rect.height - border.top - border.bottom - padding.top - padding.bottom).max(0.0);
-            Some((start, size))
-        }
+            PhysicalEdges::default()
+        };
+        let (start_edge, end_edge, pad_start, pad_end) = if horizontal {
+            (border.left, border.right, padding.left, padding.right)
+        } else {
+            (border.top, border.bottom, padding.top, padding.bottom)
+        };
+        let start = base_axis + start_edge + pad_start + offset_axis;
+        let size = (frame - start_edge - end_edge - pad_start - pad_end).max(0.0);
+        Some((start, size))
     }
 
     fn containing_block(
@@ -608,14 +614,8 @@ impl<'a> RecordTransform<'a> {
         let cb = if self.clips_overflow(cb_id) {
             self.scroll_content_rect(cb_id, border)?
         } else {
-            let edges = self.border(cb_id);
-            let padding = self.padding(cb_id);
-            PhysicalRect {
-                x: border.x + edges.left + padding.left,
-                y: border.y + edges.top + padding.top,
-                width: (border.width - edges.left - edges.right - padding.left - padding.right).max(0.0),
-                height: (border.height - edges.top - edges.bottom - padding.top - padding.bottom).max(0.0),
-            }
+            let (edges, padding) = self.edges(cb_id);
+            content_of(border, edges, padding)
         };
         self.inset_by_margins(id, cb, context)
     }
@@ -655,31 +655,29 @@ impl<'a> RecordTransform<'a> {
     }
 
     fn scroll_content_rect(&self, id: FragmentId, border: PhysicalRect) -> Option<PhysicalRect> {
-        let edges = self.border(id);
-        let padding = self.padding(id);
+        let (edges, padding) = self.edges(id);
         let scroll = self.scroll_overflow_of(id)?;
-        let content_w = (border.width - edges.left - edges.right - padding.left - padding.right).max(0.0);
-        let content_h = (border.height - edges.top - edges.bottom - padding.top - padding.bottom).max(0.0);
+        let content = content_of(border, edges, padding);
         let overflow_w = if scroll.width > border.width {
-            (scroll.width - padding.right - edges.left - padding.left).max(content_w)
+            (scroll.width - padding.right - edges.left - padding.left).max(content.width)
         } else {
-            content_w
+            content.width
         };
         let overflow_h = if scroll.height > border.height {
-            (scroll.height - padding.bottom - edges.top - padding.top).max(content_h)
+            (scroll.height - padding.bottom - edges.top - padding.top).max(content.height)
         } else {
-            content_h
+            content.height
         };
         let (min_x, min_y) = self.child_min_origin(id)?;
         let origin_x = if min_x < 0.0 {
             border.x + min_x
         } else {
-            border.x + edges.left + padding.left
+            content.x
         };
         let origin_y = if min_y < 0.0 {
             border.y + min_y
         } else {
-            border.y + edges.top + padding.top
+            content.y
         };
         Some(PhysicalRect {
             x: origin_x,
@@ -700,6 +698,22 @@ impl<'a> RecordTransform<'a> {
         Some((min_x, min_y))
     }
 
+    /// The vertical and horizontal sticky containers that a constraint names.
+    fn sticky_axes(
+        &self,
+        id: FragmentId,
+        constraint: &StickyConstraint,
+    ) -> (Option<FragmentId>, Option<FragmentId>) {
+        let vertical = self.axis_container(id, constraint.scroll_container_fragment);
+        let horizontal = if self.is_table_part(id) {
+            vertical
+        } else {
+            self.axis_container(id, constraint.containing_block_fragment)
+                .or(vertical)
+        };
+        (vertical, horizontal)
+    }
+
     fn resolve_sticky_offset(
         &self,
         id: FragmentId,
@@ -708,13 +722,9 @@ impl<'a> RecordTransform<'a> {
         let _ = self.block(id)?;
         let constraint = self.constraint(id)?;
         let static_origin = self.sticky_static_origin(id, context)?;
-        let vertical = self.axis_container(id, constraint.scroll_container_fragment)?;
-        let horizontal = if self.is_table_part(id) {
-            vertical
-        } else {
-            self.axis_container(id, constraint.containing_block_fragment)
-                .unwrap_or(vertical)
-        };
+        let (vertical, horizontal) = self.sticky_axes(id, &constraint);
+        let vertical = vertical?;
+        let horizontal = horizontal.unwrap_or(vertical);
         let (port_y, port_h) = self.axis_port(id, vertical, context, false)?;
         let (port_x, port_w) = self.axis_port(id, horizontal, context, true)?;
         let cb = self
@@ -734,13 +744,25 @@ impl<'a> RecordTransform<'a> {
         Some(PhysicalPoint { x: dx, y: dy })
     }
 
+    /// The offset of the innermost sticky box in the chain of id, if the chain resolves.
+    fn innermost_sticky_offset(
+        &self,
+        id: FragmentId,
+        scroll: &ScrollState,
+    ) -> Option<PhysicalPoint> {
+        let mut chain = self.sticky_chain(id, scroll)?;
+        Some(
+            chain
+                .pop()
+                .map_or_else(PhysicalPoint::default, |(_, offset)| offset),
+        )
+    }
+
     fn compute_sticky_offset(&self, id: FragmentId, scroll: &ScrollState) -> PhysicalPoint {
         if !self.is_sticky_id(id) {
             return PhysicalPoint::default();
         }
-        self.sticky_chain(id, scroll)
-            .and_then(|mut chain| chain.pop())
-            .map_or_else(PhysicalPoint::default, |(_, offset)| offset)
+        self.innermost_sticky_offset(id, scroll).unwrap_or_default()
     }
 
     fn scroll_overflow_of(&self, id: FragmentId) -> Option<PhysicalSize> {
@@ -924,11 +946,11 @@ impl<'a> RecordTransform<'a> {
         cb_rect: PhysicalRect,
     ) -> Option<f32> {
         let viewport = self.doc.viewport();
-        let viewport_size = Some(if horizontal {
+        let viewport_size = if horizontal {
             viewport.width
         } else {
             viewport.height
-        });
+        };
         let fallback = if horizontal {
             cb_rect.width.max(0.0)
         } else {
@@ -936,33 +958,39 @@ impl<'a> RecordTransform<'a> {
         };
         if let Some((ancestor, _)) = container_box {
             if Some(ancestor) == self.root {
-                return viewport_size.or(Some(fallback));
+                return Some(viewport_size);
             }
         }
         let Some(scroll) = container else {
             if let Some((ancestor, _)) = container_box {
-                return self.styled_content_axis(ancestor, horizontal).or(Some(fallback));
+                return Some(
+                    self.styled_content_axis(ancestor, horizontal)
+                        .unwrap_or(fallback),
+                );
             }
-            return viewport_size.or(Some(fallback));
+            return Some(viewport_size);
         };
         if Some(scroll) == self.root {
-            return viewport_size.or(Some(fallback));
+            return Some(viewport_size);
         }
         if !self.clips_overflow(scroll) {
             return Some(fallback);
         }
         let rect = self.border_rect(scroll)?;
-        let border = self.border(scroll);
-        let padding = self.padding(scroll);
-        let content = if horizontal {
-            rect.width - border.left - border.right - padding.left - padding.right
+        let (border, padding) = self.edges(scroll);
+        let content = content_of(rect, border, padding);
+        let size = if horizontal {
+            content.width
         } else {
-            rect.height - border.top - border.bottom - padding.top - padding.bottom
+            content.height
         };
-        if content > 0.0 {
-            return Some(content);
+        if size > 0.0 {
+            return Some(size);
         }
-        self.styled_content_axis(scroll, horizontal).or(Some(fallback))
+        Some(
+            self.styled_content_axis(scroll, horizontal)
+                .unwrap_or(fallback),
+        )
     }
 
     fn sticky_constraint(&self, id: FragmentId) -> Option<StickyConstraint> {
@@ -976,8 +1004,7 @@ impl<'a> RecordTransform<'a> {
                 y: 0.0,
                 width: size.0,
                 height: size.1,
-            },
-        );
+            });
         let vertical_box = self.ancestor_scroll_container(id, false);
         let fallback_scroll = self
             .scroll_container_fragment(id)
@@ -1076,12 +1103,12 @@ impl<'a> RecordTransform<'a> {
             return Some(fallback);
         }
         let rect = self.border_rect(id)?;
-        let border = self.border(id);
-        let padding = self.padding(id);
+        let (border, padding) = self.edges(id);
+        let content = content_of(rect, border, padding);
         let size = if horizontal {
-            rect.width - border.left - border.right - padding.left - padding.right
+            content.width
         } else {
-            rect.height - border.top - border.bottom - padding.top - padding.bottom
+            content.height
         };
         Some(if size > 0.0 { size } else { fallback })
     }
@@ -1090,13 +1117,7 @@ impl<'a> RecordTransform<'a> {
         let id = self.sticky_fragment_for_node(node)?;
         let constraint = self.constraint(id)?;
         let style = self.style(id)?;
-        let vertical = self.axis_container(id, constraint.scroll_container_fragment);
-        let horizontal = if self.is_table_part(id) {
-            vertical
-        } else {
-            self.axis_container(id, constraint.containing_block_fragment)
-                .or(vertical)
-        };
+        let (vertical, horizontal) = self.sticky_axes(id, &constraint);
         let cb = constraint.containing_block;
         let port_w = self.scrollport_size(horizontal, true, cb.width.max(0.0), viewport);
         let port_h = self.scrollport_size(vertical, false, cb.height.max(0.0), viewport);
@@ -1152,6 +1173,18 @@ impl<'a> RecordTransform<'a> {
         self.to_viewport(id, Some(scroll), true)
     }
 
+    /// Where the border box of id lands on the screen.
+    fn border_client_rect(&self, id: FragmentId, scroll: &ScrollState) -> Option<PhysicalRect> {
+        let rect = self.border_rect(id)?;
+        let local = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: rect.width,
+            height: rect.height,
+        };
+        self.client_rect(id, Some(scroll), local)
+    }
+
     pub(crate) fn absolute_border_rect(
         &self,
         piece: RecordPiece,
@@ -1161,14 +1194,7 @@ impl<'a> RecordTransform<'a> {
             return None;
         }
         let id = self.id(piece)?;
-        let rect = self.border_rect(id)?;
-        let local = PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: rect.width,
-            height: rect.height,
-        };
-        self.client_rect(id, Some(scroll), local)
+        self.border_client_rect(id, scroll)
     }
 
     pub(crate) fn bounding_client_rect(
@@ -1185,14 +1211,7 @@ impl<'a> RecordTransform<'a> {
             return None;
         }
         let fid = FragmentId::from_index(id)?;
-        let rect = self.border_rect(fid)?;
-        let local = PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: rect.width,
-            height: rect.height,
-        };
-        self.client_rect(fid, Some(scroll), local)
+        self.border_client_rect(fid, scroll)
     }
 
     pub(crate) fn is_sticky(&self, piece: RecordPiece) -> Option<bool> {
@@ -1215,8 +1234,7 @@ impl<'a> RecordTransform<'a> {
         if !self.is_sticky_id(id) {
             return Some(PhysicalPoint::default());
         }
-        let mut chain = self.sticky_chain(id, scroll)?;
-        Some(chain.pop().map_or_else(PhysicalPoint::default, |(_, offset)| offset))
+        self.innermost_sticky_offset(id, scroll)
     }
 
     pub(crate) fn sticky_shift(
@@ -1247,13 +1265,7 @@ impl<'a> RecordTransform<'a> {
         }
         let id = self.id(piece)?;
         let chain = self.sticky_chain(id, scroll)?;
-        Some(
-            chain
-                .into_iter()
-                .rev()
-                .map(|(_, shift)| shift)
-                .collect(),
-        )
+        Some(chain.into_iter().rev().map(|(_, shift)| shift).collect())
     }
 
     pub(crate) fn sticky_nodes(&self) -> Vec<(RecordPiece, Option<NodeId>)> {
@@ -1327,4 +1339,3 @@ enum RectTransform {
     Affine([f32; 6]),
     Projective([f32; 16]),
 }
-

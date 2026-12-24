@@ -43,15 +43,15 @@ impl Strut {
     }
 
     pub(super) fn append_start(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
-        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, false)) {
-            self.quirky = self.quirky.max(margin);
-        } else {
-            self.append(margin);
-        }
+        self.append_edge(doc, node, false, margin);
     }
 
     pub(super) fn append_end(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
-        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, true)) {
+        self.append_edge(doc, node, true, margin);
+    }
+
+    fn append_edge(&mut self, doc: &Document, node: Option<NodeId>, end: bool, margin: f32) {
+        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, end)) {
             self.quirky = self.quirky.max(margin);
         } else {
             self.append(margin);
@@ -190,22 +190,18 @@ pub(super) fn resolve_in(
     let max = max.max(min);
     let (start, end) = (margin[start_side], margin[end_side]);
     let (start_or_zero, end_or_zero) = (start.unwrap_or(0.0), end.unwrap_or(0.0));
-    let (width, start_margin) = match bound(style.width, Some(basis), edges_x, sizing) {
-        Some(width) => {
-            let width = width.max(min).min(max).max(0.0);
-            let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
-            (width, used_start_margin(start, end, free))
-        }
-        None => {
-            let available = (basis - start_or_zero - end_or_zero - edges_x).max(0.0);
-            let width = available.max(min).min(max).max(0.0);
-            let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
-            (width, used_start_margin(start, end, free.max(0.0)))
-        }
+    let bound_width = bound(style.width, Some(basis), edges_x, sizing);
+    let width =
+        bound_width.unwrap_or_else(|| (basis - start_or_zero - end_or_zero - edges_x).max(0.0));
+    let width = width.max(min).min(max).max(0.0);
+    let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
+    let used_free = match bound_width {
+        Some(_) => free,
+        None => free.max(0.0),
     };
+    let start_margin = used_start_margin(start, end, used_free);
     let start_margin = match align {
         Some(align) if start.is_some() && end.is_some() => {
-            let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
             start_margin + justify_offset(align, free, dir)
         }
         _ => start_margin,

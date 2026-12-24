@@ -42,7 +42,8 @@ pub struct Marks {
     pub(super) roots: Vec<u32>,
     pub(super) counters: bool,
     candidates: Vec<(u32, NodeId, u32)>,
-    levels: Vec<(u32, u32)>,
+    /// Sort keys of (depth, index) that keep the deepest roots first.
+    levels: Vec<u64>,
     chain: Vec<(u32, NodeId)>,
     list_parents: Vec<NodeId>,
 }
@@ -146,14 +147,12 @@ impl Marks {
         self.levels.clear();
         for &(index, node, depth) in &self.candidates {
             if !self.has_marked_ancestor(doc, node, index, index_of) {
-                self.levels.push((depth, index));
+                self.levels
+                    .push((u64::from(u32::MAX - depth) << 32) | u64::from(index));
             }
         }
-        self.levels
-            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        for &(_, index) in &self.levels {
-            self.roots.push(index);
-        }
+        self.levels.sort_unstable();
+        self.roots.extend(self.levels.iter().map(|&key| key as u32));
     }
 }
 

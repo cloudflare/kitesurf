@@ -41,15 +41,13 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(has_paragraph || has_atomic || has_float)
     }
 
-    pub(super) fn content_rect(&self, block: &BlockRecord, facts: &Facts) -> (f32, f32) {
-        let x = facts.border.left + facts.padding.left;
-        let width = (block.width
+    pub(super) fn content_width(&self, block: &BlockRecord, facts: &Facts) -> f32 {
+        (block.width
             - facts.border.left
             - facts.border.right
             - facts.padding.left
             - facts.padding.right)
-            .max(0.0);
-        (x, width)
+            .max(0.0)
     }
 
     fn has_atomic(&self, index: u32) -> bool {
@@ -73,7 +71,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         block: &BlockRecord,
         facts: &Facts,
     ) -> Option<(PhysicalSize, PhysicalRect)> {
-        let (_, content_w) = self.content_rect(block, facts);
+        let content_w = self.content_width(block, facts);
         let content_y = facts.border.top + facts.padding.top;
         let border = PhysicalRect {
             x: 0.0,
