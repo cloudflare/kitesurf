@@ -459,12 +459,6 @@ fn prop_ic_common(
             "inline cache index out of range",
         );
     };
-    if live && cache.aux == IcKind::Accessor as u32 && cache.slot_or_pic < super::ic::GETTER_SLOTS {
-        let reg_end = vm.frames.last().map_or(0, |frame| frame.reg_end as usize);
-        if super::call::enter_fast_accessor(vm, cache, obj, None, u16::from(dest), reg_end) {
-            return OpResult::Caught;
-        }
-    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         return private_ops::read(vm, host, site, obj, live.then_some(dest));
     }
@@ -633,7 +627,7 @@ pub(crate) fn set_prop_ic(
     let Some(frame) = vm.top_frame() else {
         return OpResult::Unhandled;
     };
-    let (chunk, reg_end) = (frame.chunk, frame.reg_end as usize);
+    let chunk = frame.chunk;
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return exception::throw(
@@ -644,20 +638,6 @@ pub(crate) fn set_prop_ic(
         );
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
-    if !defines
-        && cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < super::ic::GETTER_SLOTS
-        && super::call::enter_fast_accessor(
-            vm,
-            cache,
-            target,
-            Some(value),
-            super::frame::NO_RESULT,
-            reg_end,
-        )
-    {
-        return OpResult::Caught;
-    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         return match defines {
             true => private_ops::define(vm, site, target, value),

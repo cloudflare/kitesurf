@@ -42,7 +42,7 @@ const ACCESSOR_SETTER: u8 = 1 << 1;
 const ACCESSOR_ABOVE: u8 = 1 << 2;
 
 /// One pre-resolved JS accessor for reads and writes: skips dict/proto lookups and `find_plain`.
-/// Not a GC root; `gc/sweep.rs` bumps all proto epochs on any freed object, invalidating it.
+/// Not a GC root; `own_accessor_epoch` and proto epochs invalidate stale entries on changes/GC.
 #[derive(Clone, Copy)]
 struct GetterEntry {
     subject: u64,
@@ -400,26 +400,25 @@ pub(crate) fn accessor_target_at(
         return None;
     }
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
-    let entry = *vm.proto_cache.getters.as_deref()?.get(slot as usize)?;
-    let target = entry.target?;
+    let entry = vm.proto_cache.getters.as_deref()?.get(slot as usize)?;
     let expected =
         u8::from(header.shape == ShapeId::DICT) | if is_setter { ACCESSOR_SETTER } else { 0 };
-    if entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) != expected {
+    if entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) != expected
+        || entry.code_epoch != vm.chunks.evictions()
+    {
         return None;
     }
-    let holder = if entry.flags & ACCESSOR_OWN != 0 {
-        id
+    let (holder, current_epoch) = if entry.flags & ACCESSOR_OWN != 0 {
+        (id, vm.heap.shapes.own_accessor_epoch())
     } else {
-        header.proto?
+        let proto = header.proto?;
+        let above = entry.flags & ACCESSOR_ABOVE != 0;
+        (proto, epoch(vm, proto, above))
     };
-    let above = entry.flags & ACCESSOR_ABOVE != 0;
-    if entry.subject == subject(holder.raw(), atom)
-        && entry.code_epoch == vm.chunks.evictions()
-        && entry.epoch == epoch(vm, holder, above)
-    {
-        return Some(target);
+    if entry.subject != subject(holder.raw(), atom) || entry.epoch != current_epoch {
+        return None;
     }
-    None
+    entry.target
 }
 
 pub(crate) fn record_accessor(
@@ -447,19 +446,20 @@ pub(crate) fn record_accessor(
         return None;
     }
     let (holder, epoch, flags) = if header.shape == ShapeId::DICT {
-        if is_setter || header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
+        if header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
             return None;
         }
         let dict = vm.heap.dicts.get_raw(header.aux)?;
         let entry = dict.get(atom)?;
+        let half = if is_setter { entry.setter } else { entry.value };
         if !entry.flags.is_accessor()
-            || entry.value.as_object() != Some(target.closure)
+            || half.as_object() != Some(target.closure)
             || entry.value.to_bits() == entry.setter.to_bits()
         {
             return None;
         }
-        watch(vm, id, Some(id));
-        (id, vm.heap.shapes.proto_epoch_for(id), ACCESSOR_OWN)
+        let flags = ACCESSOR_OWN | if is_setter { ACCESSOR_SETTER } else { 0 };
+        (id, vm.heap.shapes.own_accessor_epoch(), flags)
     } else {
         let start = header.proto?;
         let found = probe_entry::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)?;

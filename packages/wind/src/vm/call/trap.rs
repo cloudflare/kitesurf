@@ -23,7 +23,7 @@ use super::start::{self, Place, find_plain};
 
 /// The target, the name and what `set` assigns. A trap may assign to its parameters, so the
 /// caller gets registers of its own for these, right below the frame of the trap.
-const NOTE: usize = 3;
+pub(super) const NOTE: usize = 3;
 
 /// The traps get different numbers of arguments, which the frame knows anyway. That number
 /// tells the return which of them has finished.
@@ -103,7 +103,7 @@ fn trap_of_payload(
 /// Whether the own properties of `target` are in the heap. The embedder has those of its objects
 /// and of some typed arrays, and another proxy has traps of its own.
 #[inline(always)]
-fn answers_itself(vm: &Vm, target: Value) -> bool {
+pub(super) fn answers_itself(vm: &Vm, target: Value) -> bool {
     target.as_object().is_some_and(|id| {
         let header = vm.heap.header(id);
         header.shape != ShapeId::PROXY
@@ -155,7 +155,7 @@ fn push<const N: usize>(
     Some(OpResult::Caught)
 }
 
-fn atom_note(atom: Atom) -> Value {
+pub(super) fn atom_note(atom: Atom) -> Value {
     Value::from_i32(atom.0 as i32)
 }
 
@@ -408,8 +408,10 @@ fn finish_trap_fast_inner(
         GET_ARGS => {
             let id = target.as_object()?;
             let header = vm.heap.header(id);
-            let fast_ok = header.kind == ObjectKind::Ordinary
-                && header.elements.is_none()
+            let fast_ok = matches!(
+                header.kind,
+                ObjectKind::Ordinary | ObjectKind::Map | ObjectKind::Set
+            ) && header.elements.is_none()
                 && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
                 && (header.shape == ShapeId::EMPTY
                     || (header.shape.is_dynamic()

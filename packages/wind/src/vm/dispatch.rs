@@ -469,6 +469,13 @@ impl Vm {
                             continue;
                         }
                     }
+                    if let Some(callee) =
+                        super::call::enter_prop_get_fast(self, cache, obj, a, pin.index(pc))
+                    {
+                        pin = callee.pin;
+                        pc = callee.pc;
+                        continue;
+                    }
                     apply_op_result!(
                         self,
                         pin,
@@ -485,6 +492,19 @@ impl Vm {
                     let view = pin.raw(self);
                     let defines = word as u8 == number::DefinePropIc;
                     if fast_set_prop(self, view, cache, target, value, defines) {
+                        continue;
+                    }
+                    if !defines
+                        && let Some(callee) = super::call::enter_prop_set_fast(
+                            self,
+                            cache,
+                            target,
+                            value,
+                            pin.index(pc),
+                        )
+                    {
+                        pin = callee.pin;
+                        pc = callee.pc;
                         continue;
                     }
                     apply_void_result!(

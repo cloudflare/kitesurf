@@ -231,10 +231,14 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     let len_atom = is_array.then_some(Atom::LENGTH);
     let len = if is_array { super::array_len(vm, id) } else { 0 };
     let raw = vm.heap.header(id).aux;
-    {
+    let replaced = {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else { return Err(err(ErrorKind::InternalError, "invalid dictionary object")); };
-        dict.insert(atom, entry.flags, entry.value, entry.setter);
+        let replaced = dict.insert(atom, entry.flags, entry.value, entry.setter);
         if let Some(la) = len_atom && la != atom && !dict.contains_key(la) { dict.insert(la, WRITE, Value::from_number(f64::from(len)), Value::UNDEFINED); }
+        replaced
+    };
+    if replaced.is_some_and(|old| old.flags.is_accessor()) {
+        vm.heap.shapes.bump_own_accessor_epoch();
     }
     bump_proto(vm, id);
     Ok(())

@@ -163,6 +163,9 @@ pub(super) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         return None;
     }
+    if let Some(target) = target_cached(vm, callee, index, chunk) {
+        return (!target.entry.has(Entry::ASYNC_SYNC)).then_some(target);
+    }
     find(vm, callee, index, chunk, Entry::CALLS)
 }
 

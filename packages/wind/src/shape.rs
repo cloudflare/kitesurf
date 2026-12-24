@@ -288,6 +288,7 @@ pub struct ShapeTable {
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    own_accessor_epoch: u32,
     shapes_for_deletes: u16,
     extra_bytes: usize,
 }
@@ -317,6 +318,7 @@ impl ShapeTable {
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            own_accessor_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
         }
@@ -762,6 +764,20 @@ impl ShapeTable {
         self.global_proto_epoch
     }
 
+    /// Epoch bumped when any own dictionary accessor is replaced or removed, or objects are swept.
+    /// Lets `ProtoCache::getters` validate dictionary receivers without setting `FLAG_IS_PROTO`.
+    #[inline(always)]
+    pub(crate) fn own_accessor_epoch(&self) -> u32 {
+        self.own_accessor_epoch
+    }
+
+    /// Invalidates cached own-dictionary accessors after a dictionary accessor changes or drops.
+    /// Leaves prototype epochs untouched so unrelated prototype caches survive.
+    #[inline]
+    pub(crate) fn bump_own_accessor_epoch(&mut self) {
+        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+    }
+
     /// Returns the prototype epoch for bucket `bucket & 15`.
     #[inline]
     pub fn proto_epoch(&self, bucket: usize) -> u32 {
@@ -793,6 +809,7 @@ impl ShapeTable {
             *epoch = epoch.wrapping_add(1);
         }
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
     }
 }
 

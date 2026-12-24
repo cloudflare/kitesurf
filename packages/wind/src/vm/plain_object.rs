@@ -386,6 +386,9 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
     let mut dict = vm.heap.dicts.get_raw_mut(header.aux)?;
     let removed = dict.remove_if(atom, configurable);
     drop(dict);
+    if matches!(removed, Some(Ok(old)) if old.flags.is_accessor()) {
+        vm.heap.shapes.bump_own_accessor_epoch();
+    }
     if matches!(removed, Some(Ok(_))) && header.flags & FLAG_IS_PROTO != 0 {
         vm.heap.shapes.bump_proto_for_object(id);
     }

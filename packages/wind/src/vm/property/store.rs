@@ -57,9 +57,12 @@ pub(crate) fn add_property(
     };
     if next == ShapeId::DICT {
         let replaced = dict_to_extend(vm, id)?.insert(atom, flags, value, Value::UNDEFINED);
-        if replaced.is_some() {
+        if let Some(old) = replaced {
             let raw = vm.heap.header(id).aux;
             vm.heap.dicts.note_write(raw);
+            if old.flags.is_accessor() {
+                vm.heap.shapes.bump_own_accessor_epoch();
+            }
         }
         bump_proto_if_needed(vm, id);
         return Ok(());

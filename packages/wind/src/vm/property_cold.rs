@@ -121,12 +121,14 @@ pub(crate) fn forget_own_property(vm: &mut Vm, id: ObjectId, atom: Atom) -> bool
         .heap
         .dicts
         .get_raw_mut(raw)
-        .and_then(|mut dict| dict.remove(atom))
-        .is_some();
-    if removed {
+        .and_then(|mut dict| dict.remove(atom));
+    if let Some(old) = removed {
+        if old.flags.is_accessor() {
+            vm.heap.shapes.bump_own_accessor_epoch();
+        }
         bump_proto_if_needed(vm, id);
     }
-    removed
+    removed.is_some()
 }
 pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
     let header = vm.heap.header(id);
@@ -283,11 +285,14 @@ fn dict_define(
         }
     }
     let raw = ensure_dict(vm, id)?;
-    {
+    let replaced = {
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) else {
             return Err(type_error("invalid dictionary object"));
         };
-        dict.insert(atom, flags, value, setter);
+        dict.insert(atom, flags, value, setter)
+    };
+    if replaced.is_some_and(|old| old.flags.is_accessor()) {
+        vm.heap.shapes.bump_own_accessor_epoch();
     }
     bump_proto_if_needed(vm, id);
     Ok(true)
@@ -654,8 +659,13 @@ fn delete_own_key(
         return Ok(true);
     }
     if header.shape == ShapeId::DICT {
-        if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
-            dict.remove(atom);
+        let removed = vm
+            .heap
+            .dicts
+            .get_raw_mut(header.aux)
+            .and_then(|mut dict| dict.remove(atom));
+        if removed.is_some_and(|old| old.flags.is_accessor()) {
+            vm.heap.shapes.bump_own_accessor_epoch();
         }
     } else {
         let new_shape = vm.heap.shapes.delete_property(header.shape, atom);
