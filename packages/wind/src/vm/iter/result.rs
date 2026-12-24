@@ -10,6 +10,7 @@ use crate::shape::PropertyFlags;
 
 /// Returns the shape of `{ value, done }`. The realm remembers it, because looking up a property
 /// of the empty object takes a hash table with every name that any object started with.
+#[optimize(size)]
 pub(crate) fn iter_result_shape(vm: &mut Vm) -> ShapeId {
     let shapes = &mut vm.heap.shapes;
     let shape = shapes.transition(ShapeId::EMPTY, Atom::VALUE, PropertyFlags::DEFAULT);
@@ -21,10 +22,8 @@ pub(crate) fn iter_result_shape(vm: &mut Vm) -> ShapeId {
 pub(crate) fn make_iter_result(vm: &mut Vm, value: Value, done: bool) -> Result<Value, JsError> {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.proto = vm.intrinsics.object_proto;
-    header.shape = match vm.intrinsics.iter_result_shape {
-        Some(shape) => shape,
-        None => iter_result_shape(vm),
-    };
+    let shape = vm.intrinsics.iter_result_shape;
+    header.shape = shape.unwrap_or_else(|| iter_result_shape(vm));
     let roots = vm.heap.roots.len();
     vm.root_temp(value);
     let id = vm.rooted_alloc_object(SlabClass::Class1, header);

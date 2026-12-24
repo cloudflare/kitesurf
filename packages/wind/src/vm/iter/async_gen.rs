@@ -2,19 +2,17 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Async generators: the frame of a generator plus the queue of calls that wait for it.
-//! The first request belongs to the running body, and settling it is what a `yield` does.
+//! Async generators: a generator frame plus the queue of calls that wait for it.
 
 use super::gen_impl::*;
 use super::*;
-use crate::builtins::promise::{await_value, new_promise, reject_promise, resolve_promise};
+use crate::builtins::promise::{await_value, new_promise, reject_promise};
 use crate::builtins::with_roots;
 use crate::heap::data::GEN_FLAG_ASYNC;
 use crate::heap::{AsyncQueue, AsyncRequest, AsyncStage, AsyncState, Completion, Reaction};
 use crate::vm::{NATIVE_WORK_PER_STEP, VmRunGuard, caught_value};
 
-/// Why the body stopped. Values that `yield*` passes on are kept apart, because only an
-/// ordinary `yield` awaits its operand.
+/// Why the body stopped; values that `yield*` passes on are kept apart from `yield`.
 enum Stop {
     Await(Value),
     Yield(Value),
@@ -23,39 +21,24 @@ enum Stop {
     Throw(Value),
 }
 
-fn queue(vm: &Vm, generator: ObjectId) -> Option<&AsyncQueue> {
-    let payload = vm.heap.header(generator).payload as u32;
-    vm.heap
-        .generators
-        .get_raw(payload)?
-        .extra
-        .as_deref()?
-        .queue
-        .as_ref()
-}
-
-/// Changes the queue through a closure, because the arena counts the buffers of a record
-/// again when its borrow ends, and that has to happen before the VM is used for more.
-fn update_queue<T>(
-    vm: &mut Vm,
-    generator: ObjectId,
-    change: impl FnOnce(&mut AsyncQueue) -> T,
-) -> Option<T> {
-    let payload = vm.heap.header(generator).payload as u32;
-    let mut data = vm.heap.generators.get_raw_mut(payload)?;
-    data.extra.as_deref_mut()?.queue.as_mut().map(change)
-}
-
-fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
-    let _ = update_queue(vm, generator, |queue| queue.state = state);
-}
-
 fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
-    Some(queue(vm, generator)?.first()?.completion)
+    let payload = vm.heap.header(generator).payload as u32;
+    let data = vm.heap.generators.get_raw(payload)?;
+    Some(data.extra.as_deref()?.queue.as_ref()?.first()?.completion)
 }
 
-/// Turns a fresh generator into an async one. The queue is what tells them apart, so the
-/// methods of plain generators refuse the object from here on.
+/// Changes the queue through a short borrow so arena accounting ends before more VM use.
+fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
+    let payload = vm.heap.header(generator).payload as u32;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload)
+        && let Some(extra) = data.extra.as_deref_mut()
+        && let Some(queue) = extra.queue.as_mut()
+    {
+        queue.state = state;
+    }
+}
+
+/// Turns a fresh generator into an async one; the queue tells the two kinds apart.
 #[optimize(size)]
 pub(super) fn make_async(vm: &mut Vm, generator: Value) -> Value {
     if let Some(id) = generator.as_object() {
@@ -76,15 +59,10 @@ fn advance(
     op: GenOp,
     sent: Value,
 ) -> Stop {
-    let outcome = VmRunGuard::run(vm, |vm| step_frame(vm, host, generator, op, sent, false));
-    let returned = match outcome {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(reason)) => Err(reason),
-        Err(error) => Err(caught_value(vm, &error)),
-    };
-    let value = match returned {
-        Ok(value) => value,
-        Err(reason) => return Stop::Throw(reason),
+    let value = match VmRunGuard::run(vm, |vm| step_frame(vm, host, generator, op, sent, false)) {
+        Ok(Ok(value)) => value,
+        Ok(Err(reason)) => return Stop::Throw(reason),
+        Err(error) => return Stop::Throw(caught_value(vm, &error)),
     };
     let payload = vm.heap.header(generator).payload as u32;
     match suspension(vm, payload) {
@@ -95,8 +73,8 @@ fn advance(
     }
 }
 
-/// Settles the oldest request. The caller has opened a root frame that holds `generator`
-/// and the value in `outcome`.
+/// Settles the oldest request; the caller roots `generator` and `outcome`.
+#[inline(never)]
 #[optimize(size)]
 fn settle_request(
     vm: &mut Vm,
@@ -105,24 +83,27 @@ fn settle_request(
     outcome: Result<Value, Value>,
     done: bool,
 ) {
-    let request = update_queue(vm, generator, AsyncQueue::pop).flatten();
+    let payload = vm.heap.header(generator).payload as u32;
+    let mut request = None;
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload)
+        && let Some(extra) = data.extra.as_deref_mut()
+        && let Some(queue) = extra.queue.as_mut()
+    {
+        request = queue.pop();
+    }
     let Some(AsyncRequest { promise, .. }) = request else {
         return;
     };
     vm.root_temp(Value::from_object(promise));
-    match outcome
-        .and_then(|value| gen_result(vm, value, done).map_err(|error| caught_value(vm, &error)))
-    {
-        Ok(result) => {
-            vm.root_temp(result);
-            resolve_promise(vm, host, promise, result);
-        }
-        Err(reason) => reject_promise(vm, host, promise, reason),
-    }
+    let outcome = match outcome {
+        Ok(value) => gen_result(vm, value, done).map_err(|error| caught_value(vm, &error)),
+        Err(reason) => Err(reason),
+    };
+    settle_promise(vm, host, promise, outcome);
 }
 
-/// Subscribes the generator to `value`. The error of a `constructor` getter comes back as
-/// the reason that the waiting code has to see instead of an outcome.
+/// Subscribes the generator to `value`; a `constructor` error becomes the reason.
+#[inline(never)]
 #[optimize(size)]
 fn wait_for(
     vm: &mut Vm,
@@ -154,8 +135,8 @@ enum Waiting {
     Failed(Value),
 }
 
-/// Takes the next waiting request after a settled yield. The promise for it stays queued
-/// until the body yields again or ends, so a nested call still sees it at the front.
+/// Takes the next waiting request; its promise stays queued until the body yields again.
+#[inline(never)]
 #[optimize(size)]
 fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) -> Waiting {
     let Some(completion) = first_completion(vm, generator) else {
@@ -179,8 +160,45 @@ fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) 
     }
 }
 
-/// Runs the body and the requests it answers in one loop, so a delegation that yields
-/// through many queued requests uses no stack for them. Each round has its own roots.
+#[inline(never)]
+#[optimize(size)]
+fn wait_or_throw(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    stage: AsyncStage,
+    value: Value,
+) -> Option<Round> {
+    match wait_for(vm, host, generator, stage, value) {
+        Ok(()) => None,
+        Err(reason) => Some(Round::Body(GenOp::Throw, reason)),
+    }
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn after_yield(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    value: Value,
+) -> Option<Round> {
+    settle_request(vm, host, generator, Ok(value), false);
+    match next_waiting(vm, host, generator) {
+        Waiting::Resume(op, sent) => Some(Round::Body(op, sent)),
+        Waiting::Wait => None,
+        Waiting::Done => {
+            set_state(vm, generator, AsyncState::SuspendedYield);
+            None
+        }
+        Waiting::Failed(reason) => {
+            finish_body(vm, host, generator, Err(reason));
+            None
+        }
+    }
+}
+
+/// Runs the body and its requests in one loop, with no stack per queued request.
 #[optimize(size)]
 fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut round: Round) {
     loop {
@@ -189,50 +207,20 @@ fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut rou
         let next = match round {
             Round::Yield(value) => {
                 vm.root_temp(value);
-                settle_request(vm, host, generator, Ok(value), false);
-                match next_waiting(vm, host, generator) {
-                    Waiting::Resume(op, sent) => Some(Round::Body(op, sent)),
-                    Waiting::Wait => None,
-                    Waiting::Done => {
-                        set_state(vm, generator, AsyncState::SuspendedYield);
-                        None
-                    }
-                    Waiting::Failed(reason) => {
-                        finish_body(vm, host, generator, Err(reason));
-                        None
-                    }
-                }
+                after_yield(vm, host, generator, value)
             }
             Round::Body(op, sent) => {
                 vm.root_temp(sent);
                 match advance(vm, host, generator, op, sent) {
                     Stop::Await(value) => {
-                        match wait_for(vm, host, generator, AsyncStage::Body, value) {
-                            Ok(()) => None,
-                            Err(reason) => Some(Round::Body(GenOp::Throw, reason)),
-                        }
+                        wait_or_throw(vm, host, generator, AsyncStage::Body, value)
                     }
                     Stop::Yield(value) => {
-                        match wait_for(vm, host, generator, AsyncStage::Yield, value) {
-                            Ok(()) => None,
-                            Err(reason) => Some(Round::Body(GenOp::Throw, reason)),
-                        }
+                        wait_or_throw(vm, host, generator, AsyncStage::Yield, value)
                     }
                     Stop::Delegated(value) => {
                         vm.root_temp(value);
-                        settle_request(vm, host, generator, Ok(value), false);
-                        match next_waiting(vm, host, generator) {
-                            Waiting::Resume(op, sent) => Some(Round::Body(op, sent)),
-                            Waiting::Wait => None,
-                            Waiting::Done => {
-                                set_state(vm, generator, AsyncState::SuspendedYield);
-                                None
-                            }
-                            Waiting::Failed(reason) => {
-                                finish_body(vm, host, generator, Err(reason));
-                                None
-                            }
-                        }
+                        after_yield(vm, host, generator, value)
                     }
                     Stop::Return(value) => {
                         vm.root_temp(value);
@@ -280,13 +268,6 @@ fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, comple
     }
 }
 
-/// Answers the request that led to a `yield`. If another one is waiting, the body goes on
-/// with it at once, before any other job runs.
-#[optimize(size)]
-fn finish_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, value: Value) {
-    drive(vm, host, generator, Round::Yield(value));
-}
-
 #[optimize(size)]
 fn finish_body(
     vm: &mut Vm,
@@ -301,8 +282,7 @@ fn finish_body(
     drain(vm, host, generator);
 }
 
-/// Answers what is left once the body has ended. Only `return` can wait here, because its
-/// operand is awaited even though no code is left to see it.
+/// Answers what is left after the body ended; only `return` can wait here.
 #[optimize(size)]
 fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
     loop {
@@ -346,8 +326,7 @@ fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
     }
 }
 
-/// Continues after an awaited promise settled. The job that calls this has opened a root
-/// frame that holds the generator and the value in `outcome`.
+/// Continues after an awaited promise settled; the caller roots the reaction values.
 #[optimize(size)]
 pub(crate) fn resume_async_generator(
     vm: &mut Vm,
@@ -364,7 +343,7 @@ pub(crate) fn resume_async_generator(
         (_, Err(reason)) => run_body(vm, host, generator, GenOp::Throw, reason),
         (AsyncStage::Body, Ok(value)) => run_body(vm, host, generator, GenOp::Next, value),
         (AsyncStage::Return, Ok(value)) => run_body(vm, host, generator, GenOp::Return, value),
-        (AsyncStage::Yield, Ok(value)) => finish_yield(vm, host, generator, value),
+        (AsyncStage::Yield, Ok(value)) => drive(vm, host, generator, Round::Yield(value)),
     }
 }
 
@@ -409,8 +388,8 @@ fn add_request(
 fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     let id = value.as_object()?;
     let (kind, payload) = vm.heap.kind_payload_of(id);
-    let data = (kind == ObjectKind::Generator).then(|| vm.heap.generators.get_raw(payload));
-    data.flatten()?.is_async_queue().then_some(id)
+    (kind == ObjectKind::Generator && vm.heap.generators.get_raw(payload)?.is_async_queue())
+        .then_some(id)
 }
 
 #[optimize(size)]
@@ -425,23 +404,20 @@ fn call(
         vm.root_temp(completion.value());
         let promise = new_promise(vm);
         vm.root_temp(Value::from_object(promise));
-        match is_async_generator(vm, this) {
-            Some(generator) => {
-                add_request(
-                    vm,
-                    host,
-                    generator,
-                    AsyncRequest {
-                        completion,
-                        promise,
-                    },
-                );
-            }
-            None => {
-                let error = type_error("AsyncGenerator method called on incompatible receiver");
-                let reason = caught_value(vm, &error);
-                reject_promise(vm, host, promise, reason);
-            }
+        if let Some(generator) = is_async_generator(vm, this) {
+            add_request(
+                vm,
+                host,
+                generator,
+                AsyncRequest {
+                    completion,
+                    promise,
+                },
+            );
+        } else {
+            let error = type_error("AsyncGenerator method called on incompatible receiver");
+            let reason = caught_value(vm, &error);
+            reject_promise(vm, host, promise, reason);
         }
         Ok(Value::from_object(promise))
     })

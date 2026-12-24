@@ -23,6 +23,10 @@ pub(super) struct IterState {
     iter: u8,
     next: u8,
     done: u8,
+    catch_reg: u8,
+    try_start: usize,
+    try_end: usize,
+    handler: usize,
 }
 
 fn immutable_assign(kind: BindingKind) -> ImmutableAssign {
@@ -34,17 +38,15 @@ fn immutable_assign(kind: BindingKind) -> ImmutableAssign {
 }
 
 fn keep_locals(excluded: &[ExcludedKey], saved: u16) -> u16 {
-    excluded
-        .iter()
-        .filter_map(|key| match *key {
-            ExcludedKey::Reg(reg) => Some(u16::from(reg) + 1),
-            ExcludedKey::Atom(_) => None,
-        })
-        .fold(saved, u16::max)
+    excluded.iter().fold(saved, |saved, key| match *key {
+        ExcludedKey::Reg(reg) => saved.max(u16::from(reg) + 1),
+        ExcludedKey::Atom(_) => saved,
+    })
 }
 
 impl<'a> Compiler<'a> {
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_default_if_undefined(
         &mut self,
         init: ExprId,
@@ -53,8 +55,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let name = inferred_name.filter(|_| self.is_anonymous_function_definition(init));
-        let skip = self.new_label();
-        let mark = self.temp_mark();
+        let (skip, mark) = (self.new_label(), self.temp_mark());
         let cmp = self.alloc_temp(span)?;
         self.emit_load_prim(PrimKind::Undefined, cmp, span);
         self.emit_abc(Opcode::StrictEq, cmp, value_reg, cmp, span);
@@ -111,8 +112,13 @@ impl<'a> Compiler<'a> {
         target: ExprId,
         lv: Option<LValue>,
         val: u8,
+        default_init: Option<ExprId>,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Some(init) = default_init {
+            let name = self.identifier_name(target);
+            self.emit_default_if_undefined(init, val, name, span)?;
+        }
         match lv {
             Some(lv) => self.store_lvalue(&lv, val, span),
             None => self.assign_target_value(target, val, span),
@@ -122,10 +128,7 @@ impl<'a> Compiler<'a> {
     fn named_key(&mut self, key: PropKey) -> Option<Atom> {
         match key {
             PropKey::Ident(atom) => Some(atom),
-            PropKey::String(id) => {
-                let text = self.arena.strings.to_lossy_string(id);
-                Some(self.atoms.intern(&text))
-            }
+            PropKey::String(id) => Some(self.atoms.intern(&self.arena.strings.to_lossy_string(id))),
             _ => None,
         }
     }
@@ -142,6 +145,7 @@ impl<'a> Compiler<'a> {
     }
     /// Binds a declaration/parameter pattern from a register value.
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn bind_pattern_from_reg(
         &mut self,
         pat: PatId,
@@ -152,11 +156,9 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let _guard = crate::nesting::guard()?;
-        let node = self.arena.pat(pat);
-        match &node.kind {
-            PatKind::Ident(atom) => self.store_name(*atom, value_reg, span),
+        match self.arena.pat(pat).kind {
+            PatKind::Ident(atom) => self.store_name(atom, value_reg, span),
             PatKind::Default { pat: inner, init } => {
-                let (inner, init) = (*inner, *init);
                 let name = match self.arena.pat(inner).kind {
                     PatKind::Ident(atom) if !inner.is_none() => Some(atom),
                     _ => None,
@@ -164,9 +166,9 @@ impl<'a> Compiler<'a> {
                 self.emit_default_if_undefined(init, value_reg, name, span)?;
                 self.bind_pattern_from_reg(inner, value_reg, span)
             }
-            PatKind::Rest(inner) => self.bind_pattern_from_reg(*inner, value_reg, span),
-            PatKind::Array { elems } => self.bind_array_pattern(*elems, value_reg, span),
-            PatKind::Object { props } => self.bind_object_pattern(*props, value_reg, span),
+            PatKind::Rest(inner) => self.bind_pattern_from_reg(inner, value_reg, span),
+            PatKind::Array { elems } => self.bind_array_pattern(elems, value_reg, span),
+            PatKind::Object { props } => self.bind_object_pattern(props, value_reg, span),
         }
     }
 
@@ -207,6 +209,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn bind_array_pattern(
         &mut self,
         elems: Range,
@@ -216,17 +219,14 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let items = arena.pat_items(elems);
         let iter = self.emit_get_iterator(value_reg, span)?;
-        let handler = self.emit_iter_open(span)?;
-        let saved_locals = self.ctx().locals_next;
-        let saved_wide = self.ctx().wide_locals_next;
+        let (saved_locals, saved_wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
         let mut rest: Option<PatId> = None;
         for &item in items {
             if !item.is_none() && matches!(self.arena.pat(item).kind, PatKind::Rest(_)) {
                 rest = Some(item);
                 break;
             }
-            let mark = self.temp_mark();
-            let scope = self.element_scope(item, span)?;
+            let (mark, scope) = (self.temp_mark(), self.element_scope(item, span)?);
             let val = self.alloc_temp(span)?;
             self.emit_iter_step(&iter, val, span)?;
             self.bind_element(item, scope, val, span.point())?;
@@ -238,85 +238,77 @@ impl<'a> Compiler<'a> {
                 PatKind::Rest(inner) => inner,
                 _ => PatId::NONE,
             };
-            let mark = self.temp_mark();
-            let scope = self.element_scope(inner, span)?;
+            let (mark, scope) = (self.temp_mark(), self.element_scope(inner, span)?);
             let array = self.alloc_temp(span)?;
             self.emit_ext(ExtOp::NewArray, array as u16, 0, span);
             self.collect_iter_rest(array, &iter, span)?;
             self.bind_element(inner, scope, array, span.point())?;
             self.free_temps(mark);
         }
-        self.emit_iter_guard(&iter, handler, span)
+        self.emit_iter_guard(&iter, span)
     }
 
-    fn emit_iter_open(&mut self, span: Span) -> Result<(u8, usize, usize, usize), JsError> {
-        let catch_reg = self.alloc_hidden_local(span)?;
-        let try_start = self.new_label();
-        let try_end = self.new_label();
-        let handler = self.new_label();
-        self.bind_label(try_start);
-        Ok((catch_reg, try_start, try_end, handler))
-    }
-
-    fn emit_iter_guard(
-        &mut self,
-        iter: &IterState,
-        handler: (u8, usize, usize, usize),
-        span: Span,
-    ) -> Result<(), JsError> {
+    #[optimize(size)]
+    #[inline(never)]
+    fn emit_iter_guard(&mut self, iter: &IterState, span: Span) -> Result<(), JsError> {
         self.ctx_mut().yield_cleanups.pop();
-        let (catch_reg, try_start, try_end, handler_label) = handler;
-        self.bind_label(try_end);
-        self.push_handler(try_start, try_end, handler_label, catch_reg);
+        self.bind_label(iter.try_end);
+        self.push_handler(iter.try_start, iter.try_end, iter.handler, iter.catch_reg);
         self.emit_iter_close(iter, span)?;
         let after = self.new_label();
         self.emit_jmp_label(after, span);
-        self.bind_label(handler_label);
-        self.emit_iter_close_on_throw(iter, catch_reg, span)?;
+        self.bind_label(iter.handler);
+        self.emit_iter_close_on_throw(iter, iter.catch_reg, span)?;
         self.bind_label(after);
         Ok(())
     }
 
+    #[optimize(size)]
+    #[inline(never)]
     fn emit_get_iterator(&mut self, source: u8, span: Span) -> Result<IterState, JsError> {
         let iter = self.alloc_hidden_locals(3, span)?;
+        let (next, done) = (iter + 1, iter + 2);
+        self.emit_bool(false, done, span);
+        self.emit_sync_iter_open(source, iter, next, span)?;
+        let catch_reg = self.alloc_hidden_local(span)?;
+        let (try_start, try_end) = (self.new_label(), self.new_label());
+        let handler = self.new_label();
+        self.bind_label(try_start);
         let state = IterState {
             iter,
-            next: iter + 1,
-            done: iter + 2,
+            next,
+            done,
+            catch_reg,
+            try_start,
+            try_end,
+            handler,
         };
-        self.emit_bool(false, state.done, span);
-        self.emit_sync_iter_open(source, state.iter, state.next, span)?;
         self.push_yield_cleanup(super::stmt::YieldCleanup::Iterator(state));
         Ok(state)
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_iter_step(&mut self, iter: &IterState, val_reg: u8, span: Span) -> Result<(), JsError> {
         self.emit_undefined(val_reg, span);
         let skip = self.new_label();
         self.emit_jmp_if_true_label(iter.done, skip, span);
-        let mark = self.temp_mark();
-        let catch_reg = self.alloc_hidden_local(span)?;
-        let try_start = self.new_label();
-        let try_end = self.new_label();
-        let handler = self.new_label();
-        let after = self.new_label();
+        let (mark, catch_reg) = (self.temp_mark(), self.alloc_hidden_local(span)?);
+        let (try_start, try_end) = (self.new_label(), self.new_label());
+        let (handler, after) = (self.new_label(), self.new_label());
         self.bind_label(try_start);
         self.emit_iter_jump(ExtOp::IterStep, val_reg, iter.iter, after, span);
         let step = self.alloc_temp(span)?;
         self.emit_call_zero(step, iter.next, iter.iter, span)?;
         self.emit_check_object(step, CHECK_STEP_RESULT, span);
-        let done_atom = self.atoms.intern("done");
         let done_val = self.alloc_temp(span)?;
-        self.emit_get_prop_atom(done_val, step, done_atom, span)?;
-        let not_done = self.new_label();
-        let finished = self.new_label();
+        self.emit_get_prop_atom(done_val, step, Atom::DONE, span)?;
+        let (not_done, finished) = (self.new_label(), self.new_label());
         self.emit_jmp_if_false_label(done_val, not_done, span);
         self.emit_bool(true, iter.done, span);
         self.emit_jmp_label(finished, span);
         self.bind_label(not_done);
-        let value_atom = self.atoms.intern("value");
-        self.emit_get_prop_atom(val_reg, step, value_atom, span)?;
+        self.emit_get_prop_atom(val_reg, step, Atom::VALUE, span)?;
         self.bind_label(finished);
         self.bind_label(try_end);
         self.push_handler(try_start, try_end, handler, catch_reg);
@@ -337,8 +329,7 @@ impl<'a> Compiler<'a> {
         // A return injected at a yield still lies inside the pattern's exception guard.
         // A throwing close must not make that guard call return a second time.
         self.emit_bool(true, iter.done, span);
-        let mark = self.temp_mark();
-        let ret = self.alloc_temp(span)?;
+        let (mark, ret) = (self.temp_mark(), self.alloc_temp(span)?);
         self.emit_iterator_return_call(iter.iter, ret, false, true, span)?;
         self.free_temps(mark);
         self.bind_label(skip);
@@ -346,19 +337,17 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_iter_close_on_throw(
         &mut self,
         iter: &IterState,
         error_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let rethrow = self.new_label();
+        let (mark, rethrow) = (self.temp_mark(), self.new_label());
         self.emit_jmp_if_true_label(iter.done, rethrow, span);
-        let try_start = self.new_label();
-        let try_end = self.new_label();
-        let swallow = self.new_label();
-        let dummy = self.alloc_hidden_local(span)?;
+        let (try_start, try_end) = (self.new_label(), self.new_label());
+        let (swallow, dummy) = (self.new_label(), self.alloc_hidden_local(span)?);
         self.bind_label(try_start);
         self.emit_iter_jump(ExtOp::IterSkipClose, iter.iter, iter.iter, rethrow, span);
         let ret = self.alloc_temp(span)?;
@@ -375,23 +364,20 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn collect_iter_rest(
         &mut self,
         array: u8,
         iter: &IterState,
         span: Span,
     ) -> Result<(), JsError> {
-        let loop_label = self.new_label();
-        let done = self.new_label();
+        let (loop_label, done) = (self.new_label(), self.new_label());
         self.bind_label(loop_label);
-        let mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
+        let (mark, val) = (self.temp_mark(), self.alloc_temp(span)?);
         self.emit_iter_step(iter, val, span)?;
         self.emit_jmp_if_true_label(iter.done, done, span);
-        let push_mark = self.temp_mark();
-        let win = self.alloc_temps(3, span)?;
-        let atom = self.atom_push;
-        self.emit_get_prop_atom(win, array, atom, span)?;
+        let (push_mark, win) = (self.temp_mark(), self.alloc_temps(3, span)?);
+        self.emit_get_prop_atom(win, array, self.atom_push, span)?;
         self.emit_mov(win + 1, array, span);
         self.emit_mov(win + 2, val, span);
         self.emit_abc(Opcode::Call, win, 1, 0, span);
@@ -403,6 +389,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn bind_object_pattern(
         &mut self,
         props: Range,
@@ -420,30 +407,25 @@ impl<'a> Compiler<'a> {
         // A nested pattern has no text of its own in the script. See `KnownError::NullPattern`.
         let nested = span.point();
         let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
+        let (saved_locals, saved_wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
         for prop in entries {
-            let saved_locals = self.ctx().locals_next;
-            let saved_wide = self.ctx().wide_locals_next;
             let result = (|| -> Result<(), JsError> {
                 match prop {
                     PatProp::KeyValue { key, value } => {
-                        let (key, value) = (*key, *value);
-                        let key = self.resolve_prop_key(key, span)?;
+                        let key = self.resolve_prop_key(*key, span)?;
                         excluded.push(key);
-                        let mark = self.temp_mark();
-                        let scope = self.element_scope(value, span)?;
+                        let (mark, scope) = (self.temp_mark(), self.element_scope(*value, span)?);
                         let out = self.alloc_temp(span)?;
                         self.get_keyed_value(out, value_reg, key, span)?;
-                        self.bind_element(value, scope, out, nested)?;
+                        self.bind_element(*value, scope, out, nested)?;
                         self.free_temps(mark);
                     }
                     PatProp::Shorthand { name, init } => {
                         let (name, init) = (*name, *init);
-                        let key = ExcludedKey::Atom(name);
-                        excluded.push(key);
-                        let mark = self.temp_mark();
-                        let scope = self.find_target_scope(name, span)?;
+                        excluded.push(ExcludedKey::Atom(name));
+                        let (mark, scope) = (self.temp_mark(), self.find_target_scope(name, span)?);
                         let out = self.alloc_temp(span)?;
-                        self.get_keyed_value(out, value_reg, key, span)?;
+                        self.get_keyed_value(out, value_reg, ExcludedKey::Atom(name), span)?;
                         if !init.is_none() {
                             self.emit_default_if_undefined(init, out, Some(name), span)?;
                         }
@@ -458,8 +440,7 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(())
             })();
-            let keep = keep_locals(&excluded, saved_locals);
-            self.restore_locals(keep, saved_wide);
+            self.restore_locals(keep_locals(&excluded, saved_locals), saved_wide);
             result?;
         }
         Ok(())
@@ -467,6 +448,7 @@ impl<'a> Compiler<'a> {
 
     /// Destructuring assignment to an Array/Object expression target.
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn assign_destructure_expr(
         &mut self,
         target: ExprId,
@@ -477,21 +459,15 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let _guard = crate::nesting::guard()?;
-        let node_kind = &self.arena.expr(target).kind;
-        match node_kind {
-            ExprKind::Array { elems } => {
-                let elems = *elems;
-                self.assign_array_pattern(elems, value_reg, span)
-            }
-            ExprKind::Object { props } => {
-                let props = *props;
-                self.assign_object_pattern(props, value_reg, span)
-            }
+        match self.arena.expr(target).kind {
+            ExprKind::Array { elems } => self.assign_array_pattern(elems, value_reg, span),
+            ExprKind::Object { props } => self.assign_object_pattern(props, value_reg, span),
             _ => self.assign_target_value(target, value_reg, span),
         }
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn assign_array_pattern(
         &mut self,
         elems: Range,
@@ -500,12 +476,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let iter = self.emit_get_iterator(value_reg, span)?;
-        let handler = self.emit_iter_open(span)?;
-        let saved_locals = self.ctx().locals_next;
-        let saved_wide = self.ctx().wide_locals_next;
+        let (saved_locals, saved_wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
         for elem in arena.array_elems(elems) {
-            let mark = self.temp_mark();
-            let val = self.alloc_temp(span)?;
+            let (mark, val) = (self.temp_mark(), self.alloc_temp(span)?);
             let ArrayElem::Expr(elem) = elem else {
                 self.emit_iter_step(&iter, val, span)?;
                 self.free_temps(mark);
@@ -518,26 +491,23 @@ impl<'a> Compiler<'a> {
                 self.emit_ext(ExtOp::NewArray, array as u16, 0, span);
                 let lv = self.prepare_optional_lvalue(arg, span)?;
                 self.collect_iter_rest(array, &iter, span)?;
-                self.store_target_value(arg, lv, array, span)?;
+                self.store_target_value(arg, lv, array, None, span)?;
                 self.free_temps(mark);
                 self.restore_locals(saved_locals, saved_wide);
                 break;
             }
             let (target, default_init) = self.destructure_target(elem);
-            let inferred = self.identifier_name(target);
             let lv = self.prepare_optional_lvalue(target, span)?;
             self.emit_iter_step(&iter, val, span)?;
-            if let Some(init) = default_init {
-                self.emit_default_if_undefined(init, val, inferred, span)?;
-            }
-            self.store_target_value(target, lv, val, span)?;
+            self.store_target_value(target, lv, val, default_init, span)?;
             self.free_temps(mark);
             self.restore_locals(saved_locals, saved_wide);
         }
-        self.emit_iter_guard(&iter, handler, span)
+        self.emit_iter_guard(&iter, span)
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn assign_object_pattern(
         &mut self,
         props: Range,
@@ -553,18 +523,17 @@ impl<'a> Compiler<'a> {
         };
         self.emit_require_object_coercible(value_reg, first, span);
         let mut excluded: SmallVec<[ExcludedKey; 4]> = SmallVec::new();
-        let saved_locals = self.ctx().locals_next;
-        let saved_wide = self.ctx().wide_locals_next;
+        let (saved_locals, saved_wide) = (self.ctx().locals_next, self.ctx().wide_locals_next);
         for &prop_id in entries {
             let result = self.assign_prop_item(prop_id, value_reg, &mut excluded, span);
-            let keep = keep_locals(&excluded, saved_locals);
-            self.restore_locals(keep, saved_wide);
+            self.restore_locals(keep_locals(&excluded, saved_locals), saved_wide);
             result?;
         }
         Ok(())
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn assign_prop_item(
         &mut self,
         prop_id: PropId,
@@ -579,27 +548,21 @@ impl<'a> Compiler<'a> {
                 let key = self.resolve_prop_key(key, span)?;
                 excluded.push(key);
                 let (target, default_init) = self.destructure_target(value);
-                let inferred = self.identifier_name(target);
                 let mark = self.temp_mark();
                 let lv = self.prepare_optional_lvalue(target, span)?;
                 let val = self.alloc_temp(span)?;
                 self.get_keyed_value(val, value_reg, key, span)?;
-                if let Some(init) = default_init {
-                    self.emit_default_if_undefined(init, val, inferred, span)?;
-                }
-                self.store_target_value(target, lv, val, span)?;
+                self.store_target_value(target, lv, val, default_init, span)?;
                 self.free_temps(mark);
                 Ok(())
             }
             PropAst::CoverInitialized { name, init } => {
                 let (name, init) = (*name, *init);
-                let key = ExcludedKey::Atom(name);
-                excluded.push(key);
+                excluded.push(ExcludedKey::Atom(name));
                 let mark = self.temp_mark();
-                let at = self.arena.expr(init).span.start;
-                let lv = self.prepare_name(name, at, span)?;
+                let lv = self.prepare_name(name, self.arena.expr(init).span.start, span)?;
                 let val = self.alloc_temp(span)?;
-                self.get_keyed_value(val, value_reg, key, span)?;
+                self.get_keyed_value(val, value_reg, ExcludedKey::Atom(name), span)?;
                 self.emit_default_if_undefined(init, val, Some(name), span)?;
                 self.store_lvalue(&lv, val, span)?;
                 self.free_temps(mark);
@@ -607,10 +570,9 @@ impl<'a> Compiler<'a> {
             }
             PropAst::Spread { arg } => {
                 let arg = *arg;
-                let mark = self.temp_mark();
-                let lv = self.prepare_optional_lvalue(arg, span)?;
+                let (mark, lv) = (self.temp_mark(), self.prepare_optional_lvalue(arg, span)?);
                 let rest = self.emit_object_rest(value_reg, excluded, span)?;
-                self.store_target_value(arg, lv, rest, span)?;
+                self.store_target_value(arg, lv, rest, None, span)?;
                 self.free_temps(mark);
                 Ok(())
             }
@@ -752,8 +714,7 @@ impl<'a> Compiler<'a> {
                 let immutable = kind == BindingKind::Const || kind == BindingKind::FunctionName;
                 if unready || immutable {
                     // In `let x = (x = 1)`, dst is the binding that the check must still see.
-                    let mark = self.temp_mark();
-                    let tmp = self.alloc_temp(span)?;
+                    let (mark, tmp) = (self.temp_mark(), self.alloc_temp(span)?);
                     self.compile_named_initializer(value, tmp, name, span)?;
                     if unready {
                         self.emit_check_tdz(reg, span);
@@ -816,8 +777,7 @@ impl<'a> Compiler<'a> {
         value: ExprId,
         span: Span,
     ) -> Result<(), JsError> {
-        let end = self.new_label();
-        let mark = self.temp_mark();
+        let (end, mark) = (self.new_label(), self.temp_mark());
         let target_use = TargetUse::Unknown;
         let lv = self.prepare_lvalue(unwrap_paren(self.arena, target), span, target_use)?;
         self.load_lvalue(&lv, dst, span)?;

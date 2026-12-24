@@ -40,6 +40,7 @@ pub fn mul(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
 }
 
 /// Divides two BigInts, truncating toward zero.
+#[optimize(size)]
 pub(crate) fn div(
     scratch: &mut DivisionScratch,
     x: &BigInt,
@@ -52,6 +53,7 @@ pub(crate) fn div(
 }
 
 /// Returns the remainder of BigInt division.
+#[optimize(size)]
 pub(crate) fn rem(
     scratch: &mut DivisionScratch,
     x: &BigInt,
@@ -64,18 +66,16 @@ pub(crate) fn rem(
 }
 
 /// Computes `base ** exponent`; negative exponents throw a RangeError.
+#[optimize(size)]
 pub fn pow(base: &BigInt, exponent: &BigInt) -> Result<BigInt, JsError> {
     if exponent.sign() == Sign::Minus {
         return Err(range_error("BigInt negative exponent"));
     }
-    if exponent.sign() == Sign::Zero {
+    if exponent.sign() == Sign::Zero || base == &BigInt::ONE {
         return Ok(BigInt::ONE);
     }
     if base.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
-    }
-    if base == &BigInt::ONE {
-        return Ok(BigInt::ONE);
     }
     if base == &BigInt::NEG_ONE {
         return Ok(if exponent.bit(0) {
@@ -111,15 +111,18 @@ pub fn not(x: &BigInt) -> BigInt {
 }
 
 /// Shifts a BigInt left; a negative amount shifts right.
+#[optimize(size)]
 pub fn shl(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
     shift_common(x, shift, false)
 }
 
 /// Shifts a BigInt right; a negative amount shifts left.
+#[optimize(size)]
 pub fn shr(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
     shift_common(x, shift, true)
 }
 
+#[optimize(size)]
 fn shift_common(x: &BigInt, amount: &BigInt, right: bool) -> Result<BigInt, JsError> {
     if x.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
@@ -127,23 +130,16 @@ fn shift_common(x: &BigInt, amount: &BigInt, right: bool) -> Result<BigInt, JsEr
     if amount.sign() == Sign::Zero {
         return Ok(x.clone());
     }
-    let left = (amount.sign() != Sign::Minus) != right;
-    if left {
-        shl_by_magnitude(x, amount.magnitude())
-    } else {
-        shr_by_magnitude(x, amount.magnitude())
+    let magnitude = amount.magnitude();
+    if (amount.sign() != Sign::Minus) != right {
+        let Some(shift) = u64::try_from(magnitude).ok() else {
+            return Err(overflow_error());
+        };
+        return x.checked_shl(shift).map_err(|_| overflow_error());
     }
-}
-
-fn shl_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
-    let Some(shift) = u64::try_from(amount).ok() else {
-        return Err(overflow_error());
-    };
-    x.checked_shl(shift).map_err(|_| overflow_error())
-}
-
-fn shr_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
-    let shift = u64::try_from(amount).ok().filter(|&shift| shift < x.bits());
+    let shift = u64::try_from(magnitude)
+        .ok()
+        .filter(|&shift| shift < x.bits());
     let Some(shift) = shift else {
         return Ok(if x.sign() == Sign::Minus {
             BigInt::NEG_ONE
@@ -156,51 +152,50 @@ fn shr_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
 }
 
 /// Wraps a BigInt to the signed `bits`-wide integer range.
+#[optimize(size)]
 pub fn as_int_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     wrap_bits(bits, value, true)
 }
 
 /// Wraps a BigInt to the unsigned `bits`-wide integer range.
+#[optimize(size)]
 pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     wrap_bits(bits, value, false)
 }
 
+#[optimize(size)]
 fn wrap_bits(bits: u32, value: &BigInt, signed: bool) -> Result<BigInt, JsError> {
     if bits == 0 {
         return Ok(BigInt::ZERO);
     }
-    let unchanged = if signed {
-        value.bits() < u64::from(bits)
+    let width = u64::from(bits);
+    let fits = if signed {
+        value.bits() < width
     } else {
-        value.sign() != Sign::Minus && value.bits() <= u64::from(bits)
+        value.sign() != Sign::Minus && value.bits() <= width
     };
-    if unchanged {
+    if fits {
         return Ok(value.clone());
     }
-    if u64::from(bits) > MAX_BIGINT_BITS {
+    if width > MAX_BIGINT_BITS {
         return Err(overflow_error());
     }
-    let low = BigInt::from(low_bits(value, bits).map_err(|_| overflow_error())?);
-    if signed && low.bit(u64::from(bits - 1)) {
-        let mut digits = low_digits(low.magnitude(), bits).map_err(|_| overflow_error())?;
+    let mut digits = low_digits(value.magnitude(), bits).map_err(|_| overflow_error())?;
+    if value.sign() == Sign::Minus && digits.iter().any(|&limb| limb != 0) {
+        twos_complement(&mut digits, bits);
+    }
+    let top = bits - 1;
+    if signed && (digits[top as usize / 64] >> (top % 64)) & 1 != 0 {
         twos_complement(&mut digits, bits);
         return Ok(BigInt::from_biguint(
             Sign::Minus,
             BigUint::from_u64_vec(digits),
         ));
     }
-    Ok(low)
+    Ok(BigInt::from(BigUint::from_u64_vec(digits)))
 }
 
-/// The value modulo `2 ** bits`, without a division.
-fn low_bits(value: &BigInt, bits: u32) -> Result<BigUint, BigIntOverflow> {
-    let mut digits = low_digits(value.magnitude(), bits)?;
-    if value.sign() == Sign::Minus && digits.iter().any(|&limb| limb != 0) {
-        twos_complement(&mut digits, bits);
-    }
-    Ok(BigUint::from_u64_vec(digits))
-}
-
+#[optimize(size)]
 fn low_digits(magnitude: &BigUint, bits: u32) -> Result<Vec<u64>, BigIntOverflow> {
     let words = bits.div_ceil(64) as usize;
     let mut digits = try_vec_with_capacity(words)?;
@@ -217,23 +212,23 @@ fn mask_top(digits: &mut [u64], bits: u32) {
     }
 }
 
+#[optimize(size)]
 fn twos_complement(digits: &mut [u64], bits: u32) {
     for limb in digits.iter_mut() {
         *limb = !*limb;
     }
     mask_top(digits, bits);
-    let mut carry = true;
     for limb in digits.iter_mut() {
-        let (sum, wrapped) = limb.overflowing_add(u64::from(carry));
+        let (sum, wrapped) = limb.overflowing_add(1);
         *limb = sum;
-        carry = wrapped;
-        if !carry {
+        if !wrapped {
             break;
         }
     }
 }
 
 /// Parses a `StringToBigInt` literal; `Ok(None)` is a syntax error.
+#[optimize(size)]
 pub fn from_str_ecma_checked(raw: &str) -> Result<Option<BigInt>, JsError> {
     let trimmed = raw.trim_matches(is_js_whitespace);
     if trimmed.is_empty() {
@@ -257,11 +252,13 @@ pub fn from_str_ecma_checked(raw: &str) -> Result<Option<BigInt>, JsError> {
 }
 
 /// Parses a `StringToBigInt` literal, returning `None` on syntax or size errors.
+#[optimize(size)]
 pub fn from_str_ecma(raw: &str) -> Option<BigInt> {
     from_str_ecma_checked(raw).ok().flatten()
 }
 
 /// Formats a BigInt using lowercase digits in the given radix.
+#[optimize(size)]
 pub fn to_string_radix(value: &BigInt, radix: u8) -> Result<String, JsError> {
     if !(2..=36).contains(&radix) {
         return Err(range_error(
@@ -284,7 +281,16 @@ pub(crate) fn round_shifted(magnitude: &BigUint, shift: u64) -> u64 {
     quotient
 }
 
+fn signed_infinity(negative: bool) -> f64 {
+    if negative {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    }
+}
+
 /// Converts a BigInt to the nearest Number value, rounding ties to even.
+#[optimize(size)]
 pub fn to_f64(value: &BigInt) -> f64 {
     if value.sign() == Sign::Zero {
         return 0.0;
@@ -294,11 +300,7 @@ pub fn to_f64(value: &BigInt) -> f64 {
     let sign_mask = if negative { 1u64 << 63 } else { 0 };
     let bits = magnitude.bits();
     if bits > 1024 {
-        return if negative {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        return signed_infinity(negative);
     }
     if bits <= 53 {
         let small = magnitude.low_u64();
@@ -313,17 +315,14 @@ pub fn to_f64(value: &BigInt) -> f64 {
     }
     let exponent_field = shift + 1075;
     if exponent_field >= 2047 {
-        return if negative {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        return signed_infinity(negative);
     }
     f64::from_bits(sign_mask | (exponent_field << 52) | (quotient & ((1u64 << 52) - 1)))
 }
 
 /// Converts an integral finite Number to the BigInt of the same value.
 /// Fractions and non-finite Numbers have no such BigInt and yield `None`.
+#[optimize(size)]
 pub fn from_f64_exact(number: f64) -> Option<BigInt> {
     if !number.is_finite() || number.fract() != 0.0 {
         return None;
@@ -342,6 +341,7 @@ pub fn from_f64_exact(number: f64) -> Option<BigInt> {
 
 /// Compares a BigInt with a Number by exact value; `to_f64` rounds past 2^53 and to infinity.
 /// A NaN Number is unordered, and the infinities lie beyond every BigInt.
+#[optimize(size)]
 pub fn cmp_f64(value: &BigInt, number: f64) -> Option<Ordering> {
     if number.is_nan() {
         return None;

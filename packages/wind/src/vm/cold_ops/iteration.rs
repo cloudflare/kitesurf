@@ -13,15 +13,9 @@ use crate::vm::Vm;
 
 #[optimize(size)]
 #[inline(never)]
-pub(super) fn iterator_op(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    op: ExtOp,
-    args: ExtArgs,
-    instr_pc: u32,
-    pc: &mut u32,
-    base: usize,
-) -> ExtOutcome {
+#[rustfmt::skip]
+pub(super) fn iterator_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    op: ExtOp, args: ExtArgs, instr_pc: u32, pc: &mut u32, base: usize) -> ExtOutcome {
     let regs = iter::BuiltinIter {
         value: base + usize::from(args.reg0()),
         iter: base + usize::from(args.arg0 >> 8),
@@ -47,14 +41,9 @@ pub(super) fn iterator_op(
 
 #[optimize(size)]
 #[inline(never)]
-pub(super) fn yield_op(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    op: ExtOp,
-    args: ExtArgs,
-    instr_pc: u32,
-    base: usize,
-) -> ExtOutcome {
+#[rustfmt::skip]
+pub(super) fn yield_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    op: ExtOp, args: ExtArgs, instr_pc: u32, base: usize) -> ExtOutcome {
     if op == ExtOp::Await && iter::is_async_fn_frame(vm) {
         return iter::await_in_async_fn(vm, host, base + usize::from(args.b0()), instr_pc);
     }

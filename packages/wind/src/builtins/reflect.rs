@@ -19,7 +19,7 @@ use super::proxy::{
     is_callable_value, is_constructor_value, to_property_descriptor,
 };
 pub use super::object::property_key_atom as key_to_atom;
-use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, sval, with_roots};
+use super::{R, arg, fresh_object, make_array_owned, sval, with_roots};
 
 #[path = "reflect_ta.rs"]
 mod reflect_ta;
@@ -37,12 +37,8 @@ pub(crate) fn define_typed_numeric(
 mod methods;
 use methods::*;
 
-fn type_error(message: &str) -> JsError {
-    JsError::new(ErrorKind::TypeError, message)
-}
-pub(crate) fn bool_value(value: bool) -> Value {
-    if value { TRUE } else { FALSE }
-}
+fn type_error(message: &str) -> JsError { super::err(ErrorKind::TypeError, message) }
+pub(crate) use super::object::b as bool_value;
 pub(crate) fn desc_is_accessor(desc: &PropDesc) -> bool {
     desc.get.is_some() || desc.set.is_some()
 }
@@ -64,12 +60,12 @@ pub(crate) fn complete_descriptor(mut desc: PropDesc) -> PropDesc {
     desc.configurable.get_or_insert(false);
     desc
 }
+#[optimize(size)]
 fn require_object(value: Value, method: &str) -> R<Value> {
-    if value.is_object() {
-        return Ok(value);
-    }
+    if value.is_object() { return Ok(value); }
     Err(type_error(&format!("{method} called on non-object")))
 }
+#[optimize(size)]
 fn keyed_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -81,15 +77,14 @@ fn keyed_target(
     Ok((target, atom))
 }
 fn object_id(value: Value) -> R<ObjectId> {
-    value
-        .as_object()
-        .ok_or_else(|| type_error("target is not an object"))
+    value.as_object().ok_or_else(|| type_error("target is not an object"))
 }
 pub(crate) use crate::vm::atom_key_value as atom_key;
 pub(crate) fn is_proxy(vm: &Vm, id: ObjectId) -> bool {
     crate::vm::property_cold::is_proxy_object(vm.heap.header(id))
 }
 pub(crate) use crate::vm::property_cold::ensure_dict;
+#[optimize(size)]
 pub(crate) fn ordinary_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -108,6 +103,7 @@ pub(crate) fn ordinary_own_descriptor(
     }
     crate::vm::property_cold::own_descriptor_atom(vm, host, id, atom)
 }
+#[optimize(size)]
 pub(crate) fn object_get_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -115,9 +111,7 @@ pub(crate) fn object_get_own_descriptor(
     atom: Atom,
 ) -> R<Option<PropDesc>> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_get_own_property_descriptor(vm, host, id, atom);
-    }
+    if is_proxy(vm, id) { return proxy::proxy_get_own_property_descriptor(vm, host, id, atom); }
     ordinary_own_descriptor(vm, host, id, atom)
 }
 pub fn object_get(
@@ -154,6 +148,7 @@ pub(crate) fn object_has(
         crate::vm::property_cold::has_property_full(vm, host, target, atom)
     })
 }
+#[optimize(size)]
 pub(crate) fn object_delete(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -171,6 +166,7 @@ pub(crate) fn object_delete(
         Ok(result)
     })
 }
+#[optimize(size)]
 fn ordinary_define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -185,6 +181,7 @@ fn ordinary_define_own(
     };
     super::object::define_own(vm, host, id, key, &object_desc)
 }
+#[optimize(size)]
 pub(crate) fn object_define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -193,9 +190,7 @@ pub(crate) fn object_define_own(
     desc: &PropDesc,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_define_own_property(vm, host, id, atom, desc);
-    }
+    if is_proxy(vm, id) { return proxy::proxy_define_own_property(vm, host, id, atom, desc); }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_atom(atom);
@@ -214,6 +209,7 @@ pub(crate) fn object_define_own(
         Ok(defined)
     })
 }
+#[optimize(size)]
 fn call_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -237,9 +233,7 @@ pub fn object_set(
     receiver: Value,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_set(vm, host, id, atom, value, receiver);
-    }
+    if is_proxy(vm, id) { return proxy::proxy_set(vm, host, id, atom, value, receiver); }
     // An index belongs with the elements, where a definition puts it.
     // Everything else ends up where an assignment to the target would put it.
     if receiver.as_object() != Some(id)
@@ -260,22 +254,12 @@ pub fn object_set(
         let mut writable = true;
         let mut current = Some(id);
         while let Some(obj) = current {
-            if is_proxy(vm, obj) {
-                return proxy::proxy_set(vm, host, obj, atom, value, receiver);
-            }
-            if vm.heap.header(obj).kind == ObjectKind::Host {
-                let handle = vm.heap.header(obj).host_handle();
-                let Some(desc) = ordinary_own_descriptor(vm, host, obj, atom)? else {
-                    current = host.host_get_proto(vm, handle)?;
-                    continue;
-                };
-                if desc_is_accessor(&desc) {
-                    return call_setter(vm, host, &desc, receiver, value);
-                }
-                writable = desc.writable.unwrap_or(false);
-                break;
-            }
-            if reflect_ta::is_typed_numeric_key(vm, obj, atom) {
+            if is_proxy(vm, obj) { return proxy::proxy_set(vm, host, obj, atom, value, receiver); }
+            let host_handle = match vm.heap.header(obj).kind {
+                ObjectKind::Host => Some(vm.heap.header(obj).host_handle()),
+                _ => None,
+            };
+            if host_handle.is_none() && reflect_ta::is_typed_numeric_key(vm, obj, atom) {
                 if receiver.as_object() == Some(obj) {
                     return set_property(vm, host, Value::from_object(obj), atom, value, false);
                 }
@@ -284,7 +268,10 @@ pub fn object_set(
                 }
             }
             let Some(desc) = ordinary_own_descriptor(vm, host, obj, atom)? else {
-                current = vm.heap.header(obj).proto;
+                current = match host_handle {
+                    Some(handle) => host.host_get_proto(vm, handle)?,
+                    None => vm.heap.header(obj).proto,
+                };
                 continue;
             };
             if desc_is_accessor(&desc) {
@@ -319,15 +306,14 @@ pub fn object_set(
         }
     })
 }
+#[optimize(size)]
 pub(crate) fn object_own_keys(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<Vec<Value>> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_own_keys(vm, host, id);
-    }
+    if is_proxy(vm, id) { return proxy::proxy_own_keys(vm, host, id); }
     crate::vm::materialize_closure_meta(vm, id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -338,6 +324,7 @@ pub(crate) fn object_own_keys(
     crate::builtins::object::own_keys_into(vm, id, false, true, &mut keys)?;
     Ok(keys)
 }
+#[optimize(size)]
 pub fn object_get_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -346,6 +333,7 @@ pub fn object_get_proto(
     let id = object_id(target)?;
     super::object::get_proto(vm, host, id)
 }
+#[optimize(size)]
 pub fn object_set_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -361,29 +349,27 @@ pub fn object_set_proto(
         super::object::set_proto(vm, host, id, proto)
     })
 }
+#[optimize(size)]
 pub(crate) fn object_is_extensible(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_is_extensible(vm, host, id);
-    }
+    if is_proxy(vm, id) { return proxy::proxy_is_extensible(vm, host, id); }
     let header = vm.heap.header(id);
     Ok(header.flags & FLAG_EXTENSIBLE != 0
         && (header.kind != ObjectKind::Host
             || host.host_is_extensible(vm, header.host_handle())?))
 }
+#[optimize(size)]
 pub(crate) fn object_prevent_extensions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
 ) -> R<bool> {
     let id = object_id(target)?;
-    if is_proxy(vm, id) {
-        return proxy::proxy_prevent_extensions(vm, host, id);
-    }
+    if is_proxy(vm, id) { return proxy::proxy_prevent_extensions(vm, host, id); }
     if vm.heap.header(id).kind == ObjectKind::TypedArray
         && super::object::typed_array_prevent_extensions_blocked(vm, id)
     {
@@ -410,6 +396,7 @@ const METHODS: &[MethodSpec] = &[
     MethodSpec::magic("setPrototypeOf", reflect_method, 13),
 ];
 /// Installs the global `Reflect` object and its thirteen methods.
+#[optimize(size)]
 pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let id = fresh_object(

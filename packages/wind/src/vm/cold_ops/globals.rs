@@ -7,7 +7,7 @@
 
 use super::super::{OpResult, exception, frame::FRAME_IS_STRICT};
 use super::direct_eval::{self, GlobalLookup};
-use super::{chunk_atom, read_reg, top_chunk};
+use super::{chunk_atom, not_defined_error, read_reg, top_chunk};
 use crate::atom::Atom;
 use crate::compiler::bytecode::{Opcode, decode_a, decode_bx, decode_op};
 use crate::error::{ErrorKind, JsError};
@@ -26,12 +26,10 @@ fn atom_at(vm: &mut Vm, index: u16) -> Result<Atom, JsError> {
 /// Runs `GetGlobalIc`, and `GetGlobalSlot` when its slot is empty. An emptied slot still has
 /// the name of its binding, which may be in another slot by now.
 #[optimize(size)]
-pub(in crate::vm) fn read_global(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    word: u32,
-    instr_pc: u32,
-) -> OpResult {
+#[inline(never)]
+#[rustfmt::skip]
+pub(in crate::vm) fn read_global(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    word: u32, instr_pc: u32) -> OpResult {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::GlobalMiss);
     let index = decode_bx(word);
@@ -60,7 +58,7 @@ pub(in crate::vm) fn read_global(
         Ok(GlobalLookup::Tdz) => direct_eval::tdz_error(vm, atom),
         Ok(GlobalLookup::Missing) => {
             let name = vm.atoms.resolve(atom).unwrap_or("<global>");
-            JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
+            not_defined_error(name)
         }
         Err(error) => error,
     };
@@ -70,13 +68,10 @@ pub(in crate::vm) fn read_global(
 /// Runs `SetGlobalIc`, and `SetGlobalSlot` when its slot cannot take the value. `index` is the
 /// index of the name in the running chunk.
 #[optimize(size)]
-pub(in crate::vm) fn write_global(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    reg: u8,
-    index: u16,
-    instr_pc: u32,
-) -> OpResult {
+#[inline(never)]
+#[rustfmt::skip]
+pub(in crate::vm) fn write_global(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    reg: u8, index: u16, instr_pc: u32) -> OpResult {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::GlobalMiss);
     let atom = match atom_at(vm, index) {

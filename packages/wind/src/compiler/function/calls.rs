@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
-use crate::compiler::expr::LargeCall;
+use crate::compiler::expr::{LargeCall, unwrap_paren};
 use crate::compiler::scope::Resolved;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
@@ -27,8 +27,7 @@ impl<'a> Compiler<'a> {
             self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
+        let (mark, dst) = (self.temp_mark(), self.alloc_temp(span)?);
         self.emit_undefined(dst, span);
         self.emit_abx(Opcode::Return, dst, 0, span);
         self.free_temps(mark);
@@ -64,7 +63,7 @@ impl<'a> Compiler<'a> {
         let StmtKind::Expr { expr } = arena.stmt(stmt).kind else {
             return false;
         };
-        let expr = crate::compiler::expr::unwrap_paren(arena, expr);
+        let expr = unwrap_paren(arena, expr);
         let ExprKind::Call {
             callee,
             optional: false,
@@ -73,7 +72,7 @@ impl<'a> Compiler<'a> {
         else {
             return false;
         };
-        let callee = crate::compiler::expr::unwrap_paren(arena, callee);
+        let callee = unwrap_paren(arena, callee);
         matches!(arena.expr(callee).kind, ExprKind::Super)
     }
 
@@ -91,8 +90,9 @@ impl<'a> Compiler<'a> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len() as u16;
+        let direct_eval = self.is_direct_eval_callee(callee);
         if self.args_have_spread(args) {
-            if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
+            if !direct_eval && !self.window_fits(dst, 1 + argc) {
                 if let ExprKind::Member {
                     object,
                     property,
@@ -118,45 +118,39 @@ impl<'a> Compiler<'a> {
         }
         if self.is_method_call(callee) {
             if let Some(list) = self.applied_arguments(callee, arg_ids) {
-                let mark = self.temp_mark();
-                let base = self.prepare_call_base(dst, span)?;
+                let (mark, base) = (self.temp_mark(), self.prepare_call_base(dst, span)?);
                 self.emit_apply_arguments(base, list, callee, arg_ids[0], span)?;
-                self.emit_mov(dst, base, span);
-                self.free_temps(mark);
-                return Ok(());
-            }
-            if self.window_fits(dst, 1 + argc)
-                && self.try_emit_method_chain(dst, callee, args, span)?
-            {
-                return Ok(());
+                return self.finish_window(dst, base, mark, Ok(()), span);
             }
             if !self.window_fits(dst, 1 + argc) {
                 return self.emit_large_method_call(dst, callee, arg_ids, true, span);
             }
-            let mark = self.temp_mark();
-            let base = self.prepare_call_base(dst, span)?;
+            if self.try_emit_method_chain(dst, callee, args, span)? {
+                return Ok(());
+            }
+            let (mark, base) = (self.temp_mark(), self.prepare_call_base(dst, span)?);
             let result = self.fill_method_two_phase(base, callee, arg_ids, span);
             return self.finish_window(dst, base, mark, result, span);
         }
-        let inner = crate::compiler::expr::unwrap_paren(self.arena, callee);
-        let dynamic_callee = self.is_dynamic_name(inner)?;
-        if !dynamic_callee
-            && !self.is_direct_eval_callee(callee)
-            && !self.window_fits(dst, 1 + argc)
-        {
-            let call = LargeCall::Plain(callee);
-            return self.emit_large_call(dst, call, arg_ids, true, span);
+        let dynamic_callee = self.is_dynamic_name(unwrap_paren(self.arena, callee))?;
+        if !direct_eval && !self.window_fits(dst, 1 + argc) {
+            let mark = self.temp_mark();
+            let result = self.emit_large_call(dst, LargeCall::Plain(callee), arg_ids, true, span);
+            self.free_temps(mark);
+            return result;
         }
         let mark = self.temp_mark();
         if dynamic_callee {
-            if !self.is_direct_eval_callee(callee) && !self.window_fits(dst, 1 + argc) {
-                let call = LargeCall::Plain(callee);
-                let result = self.emit_large_call(dst, call, arg_ids, true, span);
-                self.free_temps(mark);
-                return result;
-            }
             let base = self.prepare_window_base(dst, 1 + argc, span)?;
-            let result = self.emit_plain_call_window(base, argc, callee, arg_ids, span);
+            let result = (|| {
+                self.emit_callee(callee, base, span)?;
+                self.emit_call_args(base + 2, arg_ids, false, span)?;
+                if direct_eval {
+                    return self.emit_direct_eval(base, argc as u8, false, span);
+                }
+                self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+                Ok(())
+            })();
             return self.finish_window(dst, base, mark, result, span);
         }
         let base = self.prepare_call_base(dst, span)?;
@@ -164,7 +158,6 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(callee, base)?;
             let window = self.alloc_temps(1, span)?;
             debug_assert_eq!(window, base + 1);
-            let direct_eval = self.is_direct_eval_callee(callee);
             if direct_eval {
                 self.emit_undefined(base + 1, span);
             }
@@ -184,6 +177,29 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
+    fn emit_spread_call_tail(
+        &mut self,
+        base: u8,
+        argc: u16,
+        arg_ids: &[ExprId],
+        direct_eval: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if !direct_eval && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            return self.emit_rest_spread_call(base, prefix, rest, false, span);
+        }
+        self.emit_call_args(base + 2, arg_ids, true, span)?;
+        if direct_eval {
+            return self.emit_direct_eval(base, argc as u8, true, span);
+        }
+        let payload = (base + 2) as u32 | ((argc as u32) << 8);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        Ok(())
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
     fn emit_spread_call_into(
         &mut self,
         dst: u8,
@@ -218,46 +234,13 @@ impl<'a> Compiler<'a> {
         } else {
             self.emit_callee(callee, base, span)?;
         }
-        if !self.is_direct_eval_callee(callee)
-            && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids)
-        {
-            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
-            self.emit_mov(dst, base, span);
-            self.free_temps(mark);
-            return Ok(());
-        }
-        self.emit_call_args(base + 2, arg_ids, true, span)?;
-        if self.is_direct_eval_callee(callee) {
-            self.emit_direct_eval(base, argc as u8, true, span)?;
-        } else {
-            let payload = (base + 2) as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        }
-        self.emit_mov(dst, base, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_plain_call_window(
-        &mut self,
-        base: u8,
-        argc: u16,
-        callee: ExprId,
-        arg_ids: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let is_direct_eval = self.is_direct_eval_callee(callee);
-        self.emit_callee(callee, base, span)?;
-        self.emit_call_args(base + 2, arg_ids, false, span)?;
-        if is_direct_eval {
-            self.emit_direct_eval(base, argc as u8, false, span)?;
-        } else {
-            self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
-        }
-        Ok(())
+        let direct_eval = self.is_direct_eval_callee(callee);
+        self.emit_spread_call_tail(base, argc, arg_ids, direct_eval, span)?;
+        self.finish_window(dst, base, mark, Ok(()), span)
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_direct_eval(
         &mut self,
         base: u8,
@@ -277,17 +260,16 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
-        while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
-            callee = inner;
-        }
+    pub(super) fn is_direct_eval_callee(&self, callee: ExprId) -> bool {
+        let inner = unwrap_paren(self.arena, callee);
         matches!(
-            self.arena.expr(callee).kind,
+            self.arena.expr(inner).kind,
             ExprKind::Identifier(atom) if atom == self.atom_eval
         )
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
@@ -323,6 +305,8 @@ impl<'a> Compiler<'a> {
 
     /// An arrow can call `super()` after its constructor has returned. So it brings what it
     /// captured: the number of `this` plus one, and a register with `new.target`. Else zeros.
+    #[optimize(size)]
+    #[inline(never)]
     fn emit_captured_constructor(&mut self, span: Span) -> Result<(u8, u8), JsError> {
         let Resolved::Upval { index: this, .. } = self.resolve_static(self.atom_this)? else {
             return Ok((0, 0));
@@ -353,6 +337,19 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    fn method_callee_parts(&self, callee: ExprId) -> Result<(ExprId, Atom), JsError> {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(atom),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
+            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
+        };
+        Ok((object, atom))
+    }
+
+    #[optimize(size)]
     pub(crate) fn emit_method_window(
         &mut self,
         callee: ExprId,
@@ -372,8 +369,10 @@ impl<'a> Compiler<'a> {
         }
         if has_spread {
             let base = self.alloc_temps(2 + argc, span)?;
-            self.fill_spread_method_window(base, callee, arg_ids, span)?;
-            return Ok(());
+            let (object, atom) = self.method_callee_parts(callee)?;
+            self.compile_expr_to(object, base + 1)?;
+            self.emit_atom_get(base, base + 1, atom, true, span)?;
+            return self.emit_spread_call_tail(base, argc, arg_ids, false, span);
         }
         let base = self.alloc_temp(span)?;
         self.fill_method_two_phase(base, callee, arg_ids, span)
@@ -403,6 +402,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn fill_method_two_phase(
         &mut self,
         base: u8,
@@ -410,15 +410,7 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
-        let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(callee).kind
-        else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
-        let MemberProp::Ident(atom) = property else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
+        let (object, atom) = self.method_callee_parts(callee)?;
         let receiver = self.alloc_temps(1, span)?;
         debug_assert_eq!(receiver, base + 1);
         self.compile_expr_to(object, base + 1)?;
@@ -473,35 +465,6 @@ impl<'a> Compiler<'a> {
         Ok(Some(slot))
     }
 
-    #[optimize(size)]
-    fn fill_spread_method_window(
-        &mut self,
-        base: u8,
-        callee: ExprId,
-        arg_ids: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(callee).kind
-        else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
-        let MemberProp::Ident(atom) = property else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
-        self.compile_expr_to(object, base + 1)?;
-        self.emit_atom_get(base, base + 1, atom, true, span)?;
-        if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
-            return self.emit_rest_spread_call(base, prefix, rest, false, span);
-        }
-        self.emit_call_args(base + 2, arg_ids, true, span)?;
-        let argc = arg_ids.len() as u16;
-        let payload = (base + 2) as u32 | ((argc as u32) << 8);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        Ok(())
-    }
-
     /// Evaluates a chain of `a.m(...).n(...)` calls iteratively in a fixed window.
     #[optimize(size)]
     fn try_emit_method_chain(
@@ -520,11 +483,7 @@ impl<'a> Compiler<'a> {
                 return Ok(false);
             };
             let arg_ids = self.arena.expr_items(method_args);
-            if arg_ids.len() > 200
-                || arg_ids
-                    .iter()
-                    .any(|id| matches!(self.arena.expr(*id).kind, ExprKind::Spread { .. }))
-            {
+            if arg_ids.len() > 200 || self.args_have_spread(method_args) {
                 return Ok(false);
             }
             steps.push((method_callee, method_args));
@@ -553,8 +512,7 @@ impl<'a> Compiler<'a> {
         if steps.len() < 2 {
             return Ok(false);
         }
-        let mark = self.temp_mark();
-        let base_reg = self.prepare_call_base(dst, span)?;
+        let (mark, base_reg) = (self.temp_mark(), self.prepare_call_base(dst, span)?);
         let receiver = self.alloc_temps(1, span)?;
         debug_assert_eq!(receiver, base_reg + 1);
         let result = (|| {
@@ -562,13 +520,7 @@ impl<'a> Compiler<'a> {
             let window_mark = self.temp_mark();
             let count = steps.len();
             for (index, &(step_callee, step_args)) in steps.iter().rev().enumerate() {
-                let ExprKind::Member {
-                    property: MemberProp::Ident(atom),
-                    ..
-                } = self.arena.expr(step_callee).kind
-                else {
-                    return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-                };
+                let (_, atom) = self.method_callee_parts(step_callee)?;
                 let span = self.arena.expr(step_callee).span;
                 let arg_ids = self.arena.expr_items(step_args);
                 self.emit_method_call_from_receiver(base_reg, atom, arg_ids, span)?;
@@ -604,35 +556,23 @@ impl<'a> Compiler<'a> {
             self.emit_argument_array(base + 1, arg_ids, span)?;
             let payload = u32::from(base + 1) | (1u32 << 8) | (1u32 << 16);
             self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
-            self.emit_mov(dst, base, span);
-            self.free_temps(mark);
-            return Ok(());
+            return self.finish_window(dst, base, mark, Ok(()), span);
         }
         let base = self.prepare_window_base(dst, argc, span)?;
-        let result = self.emit_new_window(base, argc, callee, arg_ids, has_spread, span);
+        let result = (|| {
+            self.compile_expr_to(callee, base)?;
+            if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+                return self.emit_rest_spread_call(base, prefix, rest, true, span);
+            }
+            self.emit_call_args(base + 1, arg_ids, has_spread, span)?;
+            if has_spread {
+                let payload = (base + 1) as u32 | ((argc as u32) << 8);
+                self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
+            } else {
+                self.emit_abc(Opcode::Construct, base, argc as u8, 0, span);
+            }
+            Ok(())
+        })();
         self.finish_window(dst, base, mark, result, span)
-    }
-
-    fn emit_new_window(
-        &mut self,
-        base: u8,
-        argc: u16,
-        callee: ExprId,
-        args: &[ExprId],
-        has_spread: bool,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.compile_expr_to(callee, base)?;
-        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(args) {
-            return self.emit_rest_spread_call(base, prefix, rest, true, span);
-        }
-        self.emit_call_args(base + 1, args, has_spread, span)?;
-        if has_spread {
-            let payload = (base + 1) as u32 | ((argc as u32) << 8);
-            self.emit_ext(ExtOp::ConstructSpread, base as u16, payload, span);
-        } else {
-            self.emit_abc(Opcode::Construct, base, argc as u8, 0, span);
-        }
-        Ok(())
     }
 }

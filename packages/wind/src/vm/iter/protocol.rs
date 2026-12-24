@@ -10,31 +10,24 @@ use crate::vm::known_error::{not_an_object, value_not_iterable};
 
 use super::*;
 
-#[rustfmt::skip]
-pub(super) fn iterator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Option<Value>, JsError> {
+/// Whether calling the `[Symbol.iterator]` method of an iterator only gives back the iterator,
+/// as it does for generators and other built-in ones.
+pub(super) fn returns_receiver(vm: &Vm, method: Value, receiver: Value) -> bool {
+    receiver.is_object() && method.is_object() && method.as_object() == vm.intrinsics.iterator_self
+}
+
+pub(super) fn iterator_pair(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<(Value, Value)>, JsError> {
     let method = property::get_property(vm, host, value, iterator_atom())?;
     if method.is_nullish() {
         return Ok(None);
     }
-    if property::is_callable(vm, method) {
-        return Ok(Some(method));
+    if !property::is_callable(vm, method) {
+        return Err(value_not_iterable(vm, value));
     }
-    Err(value_not_iterable(vm, value))
-}
-
-/// Whether calling the `[Symbol.iterator]` method of an iterator only gives back the iterator,
-/// as it does for generators and other built-in ones.
-pub(super) fn returns_receiver(vm: &Vm, method: Value, receiver: Value) -> bool {
-    let same = method.is_object() && method.as_object() == vm.intrinsics.iterator_self;
-    same && receiver.is_object()
-}
-
-fn iterator_pair_from_method(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    method: Value,
-    value: Value,
-) -> Result<(Value, Value), JsError> {
     let iterator = if returns_receiver(vm, method, value) {
         value
     } else {
@@ -49,19 +42,8 @@ fn iterator_pair_from_method(
         if !property::is_callable(vm, next) {
             return Err(value_not_a_function(vm, next));
         }
-        Ok((iterator, next))
+        Ok(Some((iterator, next)))
     })
-}
-
-pub(super) fn iterator_pair(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<Option<(Value, Value)>, JsError> {
-    let Some(method) = iterator_method(vm, host, value)? else {
-        return Ok(None);
-    };
-    Ok(Some(iterator_pair_from_method(vm, host, method, value)?))
 }
 
 /// Performs `GetIterator` and requires an object iterator with a callable `next`.
@@ -70,8 +52,7 @@ pub(crate) fn get_iterator(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<(Value, Value), JsError> {
-    let method = iterator_method(vm, host, value)?.ok_or_else(|| value_not_iterable(vm, value))?;
-    iterator_pair_from_method(vm, host, method, value)
+    iterator_pair(vm, host, value)?.ok_or_else(|| value_not_iterable(vm, value))
 }
 
 #[rustfmt::skip]

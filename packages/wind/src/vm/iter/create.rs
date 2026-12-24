@@ -59,12 +59,12 @@ pub(super) fn create_plain(
 
 /// Remembers the original methods that generators have or inherit, for the steps and loops
 /// that would call them.
+#[optimize(size)]
 pub(crate) fn remember_generators(vm: &mut Vm, proto: Value, iterator_proto: Value) {
     if let Some(proto) = proto.as_object() {
         vm.intrinsics.generator = iterator_ids(vm, proto);
     }
-    let method = iterator_proto
-        .as_object()
-        .and_then(|id| own_entry(vm, id, iterator_atom()));
-    vm.intrinsics.iterator_self = method.and_then(|entry| entry.value.as_object());
+    vm.intrinsics.iterator_self = iterator_proto.as_object().and_then(|id| {
+        own_entry(vm, id, iterator_atom()).and_then(|entry| entry.value.as_object())
+    });
 }

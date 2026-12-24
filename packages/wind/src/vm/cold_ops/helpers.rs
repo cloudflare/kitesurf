@@ -4,29 +4,16 @@
 
 use super::*;
 
-pub(crate) fn template_object(
-    vm: &mut Vm,
-    chunk: ChunkId,
-    first: usize,
-    count: usize,
-) -> Result<crate::value::ObjectId, JsError> {
+#[inline(never)]
+#[optimize(size)]
+#[rustfmt::skip]
+pub(crate) fn template_object(vm: &mut Vm, chunk: ChunkId, first: usize,
+    count: usize) -> Result<crate::value::ObjectId, JsError> {
     use crate::builtins::object::define_data;
-    let (cooked, raw_values): (Vec<Value>, Vec<Value>) = {
-        let body = vm.chunk_body(chunk)?;
-        let mut cooked = Vec::with_capacity(count);
-        let mut raw = Vec::with_capacity(count);
-        for i in 0..count {
-            cooked.push(*body.consts.get(first + 1 + 2 * i).ok_or_else(|| {
-                JsError::new(ErrorKind::InternalError, "template const out of range")
-            })?);
-            raw.push(*body.consts.get(first + 2 + 2 * i).ok_or_else(|| {
-                JsError::new(ErrorKind::InternalError, "template const out of range")
-            })?);
-        }
-        (cooked, raw)
-    };
+    let raw_values = template_consts(vm, chunk, first + 2, count)?;
     let raw_value = crate::builtins::make_array_owned(vm, raw_values)?;
     vm.root_temp(raw_value);
+    let cooked = template_consts(vm, chunk, first + 1, count)?;
     let template = crate::builtins::make_array_owned(vm, cooked)?;
     let template_id = template.as_object().expect("array");
     vm.root_temp(template);
@@ -41,6 +28,21 @@ pub(crate) fn template_object(
     Ok(template_id)
 }
 
+#[optimize(size)]
+#[rustfmt::skip]
+fn template_consts(vm: &mut Vm, chunk: ChunkId, start: usize,
+    count: usize) -> Result<Vec<Value>, JsError> {
+    let body = vm.chunk_body(chunk)?;
+    (0..count)
+        .map(|i| {
+            body.consts.get(start + 2 * i).copied().ok_or_else(|| {
+                JsError::new(ErrorKind::InternalError, "template const out of range")
+            })
+        })
+        .collect()
+}
+
+#[optimize(size)]
 fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
     let header = vm.heap.header(id);
     if header.shape == crate::value::ShapeId::DICT
@@ -62,6 +64,7 @@ fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
     let Some(id) = holder.as_object() else { return Vec::new(); };
     let len = crate::builtins::array_len(vm, id);
@@ -72,11 +75,11 @@ pub(crate) fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
 
 /// An `await` outside async functions has no frame to suspend, so it runs the queue until
 /// the promise settles. Without anything left to run, the value stays unknown.
-pub(crate) fn await_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<Value, JsError> {
+#[inline(never)]
+#[optimize(size)]
+#[rustfmt::skip]
+pub(crate) fn await_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    value: Value) -> Result<Value, JsError> {
     if !value.is_object() {
         return Ok(value);
     }
@@ -103,13 +106,10 @@ pub(crate) fn await_value(
 /// distance to the next instruction, or one of the two numbers above.
 #[cold]
 #[inline(never)]
-pub(crate) fn exec_ext(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    instr_pc: u32,
-    header: u32,
-    payload: u32,
-) -> i32 {
+#[optimize(size)]
+#[rustfmt::skip]
+pub(crate) fn exec_ext(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    instr_pc: u32, header: u32, payload: u32) -> i32 {
     let mut pc = instr_pc + 2;
     match step_ext(vm, host, instr_pc, &mut pc, header, payload) {
         ExtOutcome::Continue => pc.wrapping_sub(instr_pc) as i32,
@@ -118,16 +118,11 @@ pub(crate) fn exec_ext(
     }
 }
 
-pub(crate) fn set_proto(
-    vm: &mut Vm,
-    target: Value,
-    proto: Value,
-    instr_pc: u32,
-) -> Result<bool, JsError> {
-    let Some(id) = target.as_object() else {
-        let _ = instr_pc;
-        return Err(JsError::new(ErrorKind::TypeError, "not an object"));
-    };
+#[optimize(size)]
+#[rustfmt::skip]
+pub(crate) fn set_proto(vm: &mut Vm, target: Value, proto: Value,
+    _instr_pc: u32) -> Result<bool, JsError> {
+    let id = object_or_type_error(target)?;
     if !proto.is_object() && !proto.is_null() {
         return Ok(false);
     }
@@ -138,4 +133,15 @@ pub(crate) fn set_proto(
         vm.heap.shapes.bump_proto_for_object(id);
     }
     Ok(true)
+}
+
+#[optimize(size)]
+#[rustfmt::skip]
+pub(crate) fn object_or_type_error(value: Value) -> Result<crate::value::ObjectId, JsError> {
+    value.as_object().ok_or_else(|| property::type_error("not an object"))
+}
+
+#[optimize(size)]
+pub(crate) fn not_defined_error(name: &str) -> JsError {
+    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
 }

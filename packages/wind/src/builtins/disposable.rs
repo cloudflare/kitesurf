@@ -22,8 +22,8 @@ use crate::shape::PropertyFlags;
 use crate::value::SymbolId;
 use crate::value::{ObjectId, ShapeId, Value};
 #[cfg(feature = "local-disposable")]
-use crate::vm::{NativeFnPtr, set_element};
-use crate::vm::{Vm, get_property};
+use crate::vm::set_element;
+use crate::vm::{NativeFnPtr, Vm, get_property};
 
 use super::object::{define_data, get_global};
 #[cfg(feature = "local-disposable")]
@@ -156,6 +156,7 @@ fn hidden_fn(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: &str) -> R<Value
 
 #[cfg(feature = "local-disposable")]
 /// Creates a symbol that page code cannot name.
+#[optimize(size)]
 fn hidden_symbol(vm: &mut Vm, description: &str) -> Value {
     let description = vm.heap.strings.intern_str(description);
     Value::from_symbol(vm.heap.alloc_symbol(Some(description), false))
@@ -174,6 +175,7 @@ fn ensure_prelude(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
 }
 
 #[cfg(feature = "local-disposable")]
+#[optimize(size)]
 fn root_call_args(vm: &mut Vm, this: Value, args: &[Value]) {
     vm.root_temp(this);
     for &arg in args { vm.root_temp(arg); }
@@ -181,25 +183,20 @@ fn root_call_args(vm: &mut Vm, this: Value, args: &[Value]) {
 
 #[cfg(feature = "local-disposable")]
 #[optimize(size)]
-fn sync_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     with_roots(vm, |vm| {
         root_call_args(vm, this, args);
+        if magic != 0 {
+            ensure_prelude(vm, host)?;
+            return async_dispose_async(vm, host, this, args);
+        }
         let dispose = hidden_fn(vm, host, HELPER_DISPOSE)?;
         vm.root_temp(dispose);
         vm.call_value(dispose, this, args, host)
     })
 }
 
-#[cfg(feature = "local-disposable")]
 #[optimize(size)]
-fn async_dispose_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    with_roots(vm, |vm| {
-        root_call_args(vm, this, args);
-        ensure_prelude(vm, host)?;
-        async_dispose_async(vm, host, this, args)
-    })
-}
-
 fn intrinsic_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> R<Option<ObjectId>> {
     let Some(ctor) = get_global(vm, name) else { return Ok(None); };
     let proto_atom = atom(vm, "prototype");
@@ -219,6 +216,7 @@ fn ctor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callee: Value, name: &s
 }
 
 #[cfg(feature = "local-disposable")]
+#[optimize(size)]
 fn state_slot(vm: &mut Vm, this: Value, key_global: &str) -> R<Option<ObjectId>> {
     let Some(id) = this.as_object() else { return Ok(None); };
     let key = hidden_key(vm, key_global)?;
@@ -243,9 +241,8 @@ fn attach_state(vm: &mut Vm, object: ObjectId, key_global: &str) -> R<ObjectId> 
 #[optimize(size)]
 fn require_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, key_global: &str, ctor_name: &str) -> R<ObjectId> {
     if let Some(state) = state_slot(vm, this, key_global)? { return Ok(state); }
-    let Some(id) = this.as_object() else {
-        return Err(error_parts(ErrorKind::TypeError, &[ctor_name, " method called on incompatible receiver"]));
-    };
+    let incompatible = || error_parts(ErrorKind::TypeError, &[ctor_name, " method called on incompatible receiver"]);
+    let Some(id) = this.as_object() else { return Err(incompatible()); };
     if id != vm.global_object.unwrap_or(id)
         && let Some(proto) = intrinsic_proto(vm, host, ctor_name)?
         && id != proto
@@ -256,28 +253,19 @@ fn require_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, key_glo
             current = next;
         }
     }
-    Err(error_parts(ErrorKind::TypeError, &[ctor_name, " method called on incompatible receiver"]))
+    Err(incompatible())
 }
 
 #[cfg(feature = "local-disposable")]
+#[optimize(size)]
 fn disposed_flag(vm: &mut Vm, state: ObjectId) -> bool {
     array_get(vm, state, 0).as_bool().unwrap_or(false)
 }
 
 #[cfg(feature = "local-disposable")]
+#[optimize(size)]
 fn resources_of(vm: &mut Vm, state: ObjectId) -> R<ObjectId> {
     array_get(vm, state, 1).as_object().ok_or_else(|| err(ErrorKind::InternalError, "invalid disposable resource list"))
-}
-
-#[cfg(feature = "local-disposable")]
-#[optimize(size)]
-fn mark_disposed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, state: ObjectId) -> R<()> {
-    with_roots(vm, |vm| {
-        let value = Value::from_object(state);
-        vm.root_temp(value);
-        let _ = set_element(vm, host, value, Value::from_i32(0), TRUE, false)?;
-        Ok(())
-    })
 }
 
 #[cfg(feature = "local-disposable")]
@@ -303,17 +291,6 @@ fn push_resource(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, resources: ObjectId,
         let _ = set_element(vm, host, target, Value::from_i32(array_len(vm, resources) as i32), record, false)?;
         Ok(())
     })
-}
-
-#[cfg(feature = "local-disposable")]
-#[optimize(size)]
-fn get_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value, symbol: SymbolId) -> R<Option<Value>> {
-    let method = get_property(vm, host, value, Atom::from_symbol(symbol))?;
-    if method.is_nullish() { return Ok(None); }
-    if !is_callable_value(vm, method) {
-        return Err(err(ErrorKind::TypeError, "dispose method is not callable"));
-    }
-    Ok(Some(method))
 }
 
 #[cfg(feature = "local-disposable")]
@@ -350,11 +327,13 @@ fn alloc_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: Sta
 }
 
 #[cfg(feature = "local-disposable")]
+#[optimize(size)]
 fn stack_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value], kind: StackKind) -> R<Value> {
     alloc_stack(vm, host, this, kind)
 }
 
 #[cfg(feature = "local-disposable")]
+#[optimize(size)]
 fn disposed_getter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value], kind: StackKind) -> R<Value> {
     let state = require_state(vm, host, this, kind.key(), kind.name())?;
     Ok(if disposed_flag(vm, state) { TRUE } else { FALSE })
@@ -381,7 +360,13 @@ fn use_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         };
         let mut found = None;
         for &symbol in symbols {
-            if let Some(method) = get_method(vm, host, value, symbol)? { found = Some((method, symbol)); break; }
+            let method = get_property(vm, host, value, Atom::from_symbol(symbol))?;
+            if method.is_nullish() { continue; }
+            if !is_callable_value(vm, method) {
+                return Err(err(ErrorKind::TypeError, "dispose method is not callable"));
+            }
+            found = Some((method, symbol));
+            break;
         }
         let Some((method, chosen)) = found else {
             let message = if matches!(kind, StackKind::Sync) { "value has no [Symbol.dispose] method" } else { "value has no dispose method" };
@@ -417,16 +402,6 @@ fn defer_or_adopt(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: 
 }
 
 #[cfg(feature = "local-disposable")]
-fn adopt_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind) -> R<Value> {
-    defer_or_adopt(vm, host, this, args, kind, true)
-}
-
-#[cfg(feature = "local-disposable")]
-fn defer_common(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], kind: StackKind) -> R<Value> {
-    defer_or_adopt(vm, host, this, args, kind, false)
-}
-
-#[cfg(feature = "local-disposable")]
 #[optimize(size)]
 fn move_common(
     vm: &mut Vm,
@@ -457,6 +432,19 @@ fn move_common(
     })
 }
 
+/// `magic` packs the stack kind in bit 2 and the method in the low two bits.
+#[cfg(feature = "local-disposable")]
+#[optimize(size)]
+fn stack_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], magic: u16) -> R<Value> {
+    let kind = if magic & 4 != 0 { StackKind::Async } else { StackKind::Sync };
+    match magic & 3 {
+        0 => use_common(vm, host, this, args, kind),
+        1 => defer_or_adopt(vm, host, this, args, kind, true),
+        2 => defer_or_adopt(vm, host, this, args, kind, false),
+        _ => move_common(vm, host, this, args, kind),
+    }
+}
+
 #[cfg(feature = "local-disposable")]
 macro_rules! stack_entry {
     ($name:ident, $kind:ident, $body:ident) => {
@@ -465,7 +453,6 @@ macro_rules! stack_entry {
         }
     };
 }
-
 #[cfg(feature = "local-disposable")]
 stack_entry!(sync_ctor, Sync, stack_ctor);
 #[cfg(feature = "local-disposable")]
@@ -474,22 +461,6 @@ stack_entry!(async_ctor, Async, stack_ctor);
 stack_entry!(sync_disposed, Sync, disposed_getter);
 #[cfg(feature = "local-disposable")]
 stack_entry!(async_disposed, Async, disposed_getter);
-#[cfg(feature = "local-disposable")]
-stack_entry!(sync_use, Sync, use_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(async_use, Async, use_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(sync_adopt, Sync, adopt_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(async_adopt, Async, adopt_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(sync_defer, Sync, defer_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(async_defer, Async, defer_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(sync_move, Sync, move_common);
-#[cfg(feature = "local-disposable")]
-stack_entry!(async_move, Async, move_common);
 
 #[cfg(feature = "local-disposable")]
 #[optimize(size)]
@@ -504,12 +475,13 @@ fn async_dispose_async(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _
                 return vm.call_value(helper, Value::UNDEFINED, &[message], host);
             }
         };
-        vm.root_temp(Value::from_object(state));
+        let state_value = Value::from_object(state);
+        vm.root_temp(state_value);
         if disposed_flag(vm, state) {
             let helper = hidden_fn(vm, host, HELPER_RESOLVE)?;
             return vm.call_value(helper, Value::UNDEFINED, &[], host);
         }
-        mark_disposed(vm, host, state)?;
+        let _ = set_element(vm, host, state_value, Value::from_i32(0), TRUE, false)?;
         let resources = resources_of(vm, state)?;
         let resources_val = Value::from_object(resources);
         vm.root_temp(resources_val);
@@ -547,81 +519,87 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
 }
 
 #[optimize(size)]
+fn proto_with_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: ObjectId,
+    name: &str,
+    func: NativeFnPtr,
+) -> (ObjectId, Value) {
+    let proto = alloc_proto(vm, Some(base));
+    let proto_value = Value::from_object(proto);
+    vm.root_temp(proto_value);
+    let ctor_value = ctor(vm, host, name, func, None);
+    vm.root_temp(ctor_value);
+    if let Some(ctor_id) = ctor_value.as_object() {
+        let key = atom(vm, "prototype");
+        let _ = define_data(vm, ctor_id, key, proto_value, NONE);
+    }
+    let ctor_key = atom(vm, "constructor");
+    let _ = define_data(vm, proto, ctor_key, ctor_value, HIDDEN);
+    (proto, ctor_value)
+}
+
+#[optimize(size)]
 fn install_suppressed_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
     let error_proto = vm.intrinsics.error_proto.unwrap_or(object_proto);
-    let proto = alloc_proto(vm, Some(error_proto));
-    let proto_value = Value::from_object(proto);
-    vm.root_temp(proto_value);
-    let ctor_value = ctor(vm, host, "SuppressedError", suppressed_error_ctor, None);
-    vm.root_temp(ctor_value);
-    if let Some(ctor_id) = ctor_value.as_object() {
-        let proto_atom = atom(vm, "prototype");
-        let _ = define_data(vm, ctor_id, proto_atom, proto_value, NONE);
-        if let Some(error_ctor) = get_global(vm, "Error").and_then(|value| value.as_object()) {
-            let mut header = vm.heap.header(ctor_id);
-            header.proto = Some(error_ctor);
-            vm.heap.set_header(ctor_id, &header);
-        }
+    let (proto, ctor_value) =
+        proto_with_ctor(vm, host, error_proto, "SuppressedError", suppressed_error_ctor);
+    if let Some(ctor_id) = ctor_value.as_object()
+        && let Some(error_ctor) = get_global(vm, "Error").and_then(|value| value.as_object())
+    {
+        let mut header = vm.heap.header(ctor_id);
+        header.proto = Some(error_ctor);
+        vm.heap.set_header(ctor_id, &header);
     }
-    let ctor_atom = atom(vm, "constructor");
-    let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
     let name = sval(vm, "SuppressedError"); vm.root_temp(name);
-    let name_atom = atom(vm, "name");
-    let _ = define_data(vm, proto, name_atom, name, HIDDEN);
+    let name_key = atom(vm, "name");
+    let _ = define_data(vm, proto, name_key, name, HIDDEN);
     let message = sval(vm, ""); vm.root_temp(message);
-    let message_atom = atom(vm, "message");
-    let _ = define_data(vm, proto, message_atom, message, HIDDEN);
+    let msg_key = atom(vm, "message");
+    let _ = define_data(vm, proto, msg_key, message, HIDDEN);
 }
 
 #[cfg(feature = "local-disposable")]
 const STACK_CTORS: [NativeFnPtr; 2] = [sync_ctor, async_ctor];
 #[cfg(feature = "local-disposable")]
 const SYNC_STACK_METHODS: [MethodSpec; 4] = [
-    MethodSpec::named("use", sync_use, 1),
-    MethodSpec::named("adopt", sync_adopt, 2),
-    MethodSpec::named("defer", sync_defer, 1),
-    MethodSpec::named("move", sync_move, 0),
+    MethodSpec::magic_named("use", stack_method, 0, 1),
+    MethodSpec::magic_named("adopt", stack_method, 1, 2),
+    MethodSpec::magic_named("defer", stack_method, 2, 1),
+    MethodSpec::magic_named("move", stack_method, 3, 0),
 ];
 #[cfg(feature = "local-disposable")]
 const ASYNC_STACK_METHODS: [MethodSpec; 4] = [
-    MethodSpec::named("use", async_use, 1),
-    MethodSpec::named("adopt", async_adopt, 2),
-    MethodSpec::named("defer", async_defer, 1),
-    MethodSpec::named("move", async_move, 0),
+    MethodSpec::magic_named("use", stack_method, 4, 1),
+    MethodSpec::magic_named("adopt", stack_method, 5, 2),
+    MethodSpec::magic_named("defer", stack_method, 6, 1),
+    MethodSpec::magic_named("move", stack_method, 7, 0),
 ];
 #[cfg(feature = "local-disposable")]
-const STACK_DISPOSE: [(&str, NativeFnPtr, SymbolId, NativeFnPtr); 2] = [
-    ("dispose", sync_dispose_entry, SYMBOL_DISPOSE, sync_disposed),
-    ("disposeAsync", async_dispose_entry, SYMBOL_ASYNC_DISPOSE, async_disposed),
+const STACK_DISPOSE: [(&str, u16, SymbolId, NativeFnPtr); 2] = [
+    ("dispose", 0, SYMBOL_DISPOSE, sync_disposed),
+    ("disposeAsync", 1, SYMBOL_ASYNC_DISPOSE, async_disposed),
 ];
 
 #[cfg(feature = "local-disposable")]
 #[optimize(size)]
 fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
-    let proto = alloc_proto(vm, Some(object_proto));
-    let proto_value = Value::from_object(proto);
-    vm.root_temp(proto_value);
     let name = kind.name();
-    let ctor_value = ctor(vm, host, name, STACK_CTORS[kind.index()], None);
-    vm.root_temp(ctor_value);
-    if let Some(ctor_id) = ctor_value.as_object() {
-        let proto_atom = atom(vm, "prototype");
-        let _ = define_data(vm, ctor_id, proto_atom, proto_value, NONE);
-    }
-    let ctor_atom = atom(vm, "constructor");
-    let _ = define_data(vm, proto, ctor_atom, ctor_value, HIDDEN);
+    let (proto, _) = proto_with_ctor(vm, host, object_proto, name, STACK_CTORS[kind.index()]);
+    let proto_value = Value::from_object(proto);
     let methods: &[MethodSpec] = match kind {
         StackKind::Sync => &SYNC_STACK_METHODS,
         StackKind::Async => &ASYNC_STACK_METHODS,
     };
     install_methods(vm, host, proto_value, methods);
-    let (dispose_name, dispose_func, dispose_symbol, disposed_fn) = STACK_DISPOSE[kind.index()];
+    let (dispose_name, dispose_magic, dispose_symbol, disposed_fn) = STACK_DISPOSE[kind.index()];
     let dispose_atom = atom(vm, dispose_name);
-    let Some(dispose_id) =
-        define_method_native(vm, dispose_atom, dispose_name, MethodImpl::Direct(dispose_func), 0)
-    else {
+    let Some(dispose_id) = define_method_native(
+        vm, dispose_atom, dispose_name, MethodImpl::Magic(dispose_entry, dispose_magic), 0,
+    ) else {
         return;
     };
     let dispose = Value::from_object(dispose_id);

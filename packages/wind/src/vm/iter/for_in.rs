@@ -17,22 +17,20 @@ use crate::vm::plain_object::{self, stores_names, visit_names};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Names = SmallVec<[Atom; 8]>;
 
-// A loop keeps its object, the position of the next item and a list in an object of its own that
-// only its register refers to. However the loop is left, nothing has to release it.
+// A loop keeps target, cursor and list in its own object that only its register refers to.
 const TARGET: u8 = 0;
 const CURSOR: u8 = 1;
 const LIST: u8 = 2;
 
-// A list starts with a shape, and an object that still has it also has all the names. After that
-// come the elements, as numbers, and then the names. Lists without elements can be shared.
+// A list holds shape, numeric elements, then names; lists without elements can be shared.
 const SHAPE: u32 = 0;
 const FIRST_ITEM: u32 = 1;
-/// Marks a list whose names all have to be looked up again. No object has this shape. A
-/// dictionary can lose a name without changing its shape, and so can a prototype.
+/// Marks a list whose names must be looked up again; no object has this shape.
 const NO_SHAPE: Value = Value::from_i32(-1);
 const NO_OFFSET: Value = Value::from_i32(-1);
 
 /// Starts a for-in enumerator over own and inherited enumerable keys.
+#[optimize(size)]
 pub(crate) fn for_in_start(
     vm: &mut Vm,
     host: Host<'_>,
@@ -70,8 +68,7 @@ fn new_state(vm: &mut Vm, target: Value, list: Value) -> Value {
     Value::from_object(state)
 }
 
-/// Lists the keys of any object. Proxies and the embedder answer for their own objects, which can
-/// run code of the page, so every key is asked about in turn.
+/// Lists the keys of any object, asking about each because page code can run.
 #[optimize(size)]
 fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, JsError> {
     let mut keys = Vec::new();
@@ -121,8 +118,8 @@ fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, J
     Ok(keys)
 }
 
-/// Starts a loop over an object whose names are all in shapes and dictionaries, and so are those
-/// of its prototypes. Returns `None` for the others.
+/// Starts a loop over an object and prototypes whose names are all in shapes and dictionaries.
+#[optimize(size)]
 fn start_named(vm: &mut Vm, source: Value) -> Result<Option<Value>, JsError> {
     let Some(id) = source.as_object() else {
         return Ok(None);
@@ -147,8 +144,7 @@ fn start_named(vm: &mut Vm, source: Value) -> Result<Option<Value>, JsError> {
     Ok(state)
 }
 
-/// Built-ins write elements without starting an epoch, so a shared list cannot answer this. An
-/// index that is inherited would come after the names of the object.
+/// Returns whether no prototype has elements; an inherited index would follow the names.
 fn inherits_no_elements(vm: &Vm, start: Option<ObjectId>) -> bool {
     let mut current = start;
     while let Some(id) = current {
@@ -168,8 +164,8 @@ fn stored_elements(vm: &Vm, elements: Option<ElementsId>) -> u64 {
     }
 }
 
-/// Returns the list of the names of `id`, which is the same for all objects with its shape and
-/// its prototype.
+/// Returns the name list of `id`, shared by objects with its shape and prototype.
+#[optimize(size)]
 fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
     let (shape, proto) = (header.shape, header.proto);
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
@@ -206,16 +202,14 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
         if let Some(proto) = proto {
             watch(vm, proto, None);
         }
-        // The allocation can have started a new epoch, and only a page changes prototypes.
-        // So what was collected is still true in the current one.
+        // Allocation can start a new epoch, but only page code changes prototypes.
         let epoch = vm.heap.shapes.global_proto_epoch() as u32;
         vm.name_lists.insert(shape, proto, epoch, list.as_object()?);
     }
     Some(list)
 }
 
-/// Collects the names of an object and its prototypes in the order of the loop, and tells whether
-/// all are its own. Returns `None` when something other than the names decides.
+/// Collects loop-order names of an object and prototypes, and whether all are its own.
 #[optimize(size)]
 fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
     let mut names = Names::new();
@@ -260,8 +254,7 @@ fn has_own_name(vm: &Vm, id: ObjectId, name: Atom) -> bool {
     length_of_array || own_entry(vm, id, name).is_some()
 }
 
-/// Makes a list for one object, with its elements before the shared names. They stay numbers
-/// until the loop gets to them, because each one needs a new string.
+/// Makes a list with elements before shared names; elements stay numbers until visited.
 #[optimize(size)]
 fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Value> {
     let names = vm.heap.elements_of(names.as_object()?)?;
@@ -298,9 +291,9 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
     Some(new_array(vm, ElementsKind::PackedValues(items)))
 }
 
-/// Stays out of the function that runs most other instructions, among them all loops over
-/// iterators. Those would have to set up the registers of this one, too.
+/// Stays out of the main instruction function so other loops need not set up its registers.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn for_in_next(
     vm: &mut Vm,
     host: Host<'_>,
@@ -334,8 +327,7 @@ pub(super) fn for_in_next(
     Ok((Value::UNDEFINED, true))
 }
 
-/// Starts a cached plain-object `for-in` loop without `exec_ext`. Returns `false` on a
-/// cache miss, elements, globals, or exotic objects so `for_in_start` takes over.
+/// Starts a cached plain-object `for-in` loop; false sends it to `for_in_start`.
 pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> bool {
     let source = vm
         .regs
@@ -370,8 +362,7 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
     true
 }
 
-/// Steps an unchanged dynamic-shape `for-in` loop in `loop_ops::run`, returning the word
-/// offset from `ipc` (2 to continue, `2 + delta` on exit) or `None` to fall back.
+/// Steps an unchanged dynamic-shape `for-in` loop; returns the offset or `None` to fall back.
 pub(crate) fn for_in_next_fast(
     vm: &mut Vm,
     base: usize,
@@ -413,8 +404,8 @@ pub(crate) fn for_in_next_fast(
     core::num::NonZeroI32::new(2)
 }
 
-/// The body may have deleted a key that the loop has not reached yet. The specification says that
-/// such a key must not be visited.
+/// The body may have deleted an unvisited key, which must not be visited.
+#[optimize(size)]
 fn key_if_present(
     vm: &mut Vm,
     host: Host<'_>,

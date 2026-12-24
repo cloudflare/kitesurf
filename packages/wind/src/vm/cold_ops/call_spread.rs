@@ -12,49 +12,26 @@ use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
 
-pub(super) fn call_spread(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    construct: bool,
-    instr_pc: u32,
-) -> Step {
+#[optimize(size)]
+#[rustfmt::skip]
+pub(super) fn call_spread(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    base: usize, args: ExtArgs, construct: bool, instr_pc: u32) -> Step {
     if args.b2() == SPREAD_REST_MODE {
         return call_spread_rest(vm, host, base, args, construct, instr_pc);
     }
-    let callee = read_reg(vm, base, args.reg0());
-    let receiver = if construct {
-        Value::UNDEFINED
-    } else {
-        read_reg(vm, base, args.reg0().saturating_add(1))
-    };
     let flattened = if args.b2() == 1 {
         let holder = read_reg(vm, base, args.b0());
         holder_array_values(vm, holder)
     } else {
         iter::spread_arguments(vm, host, base, args.b0(), args.b1())?
     };
-    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
-        return Ok(outcome);
-    }
-    let result = if construct {
-        super::super::call::construct_value(vm, host, callee, &flattened)
-    } else {
-        vm.call_value(callee, receiver, &flattened, host)
-    };
-    set_dest(vm, base + usize::from(args.reg0()), result?);
-    Ok(ExtOutcome::Continue)
+    finish_spread_call(vm, host, base, args, construct, &flattened, instr_pc)
 }
 
-fn call_spread_rest(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    construct: bool,
-    instr_pc: u32,
-) -> Step {
+#[optimize(size)]
+#[rustfmt::skip]
+fn call_spread_rest(vm: &mut Vm, host: &mut dyn HostHooks<Vm>,
+    base: usize, args: ExtArgs, construct: bool, instr_pc: u32) -> Step {
     let Some(frame) = vm.frames.last().copied() else {
         return Ok(ExtOutcome::Unhandled);
     };
@@ -69,13 +46,7 @@ fn call_spread_rest(
         if end <= usize::from(u8::MAX) {
             vm.claim_registers(base + end);
             copy_rest_regs(vm, base + 1 + leading, base + first + prefix, rest_count);
-            let resume_pc = instr_pc + 2;
-            let ran = if construct {
-                construct_ic(vm, host, args.reg0(), total as u8, instr_pc, resume_pc)
-            } else {
-                call_ic(vm, host, args.reg0(), total as u8, instr_pc, resume_pc)
-            };
-            return Ok(ran.into());
+            return Ok(call_ic_or_construct(vm, host, args, total as u8, construct, instr_pc));
         }
     }
     call_spread_rest_slow(vm, host, base, frame, args, construct, instr_pc)
@@ -97,15 +68,10 @@ fn copy_rest_regs(vm: &mut Vm, src: usize, dst: usize, count: usize) {
 }
 
 #[inline(never)]
-fn call_spread_rest_slow(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    frame: crate::vm::frame::CallFrame,
-    args: ExtArgs,
-    construct: bool,
-    instr_pc: u32,
-) -> Step {
+#[optimize(size)]
+#[rustfmt::skip]
+fn call_spread_rest_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, base: usize,
+    frame: crate::vm::frame::CallFrame, args: ExtArgs, construct: bool, instr_pc: u32) -> Step {
     let rest_obj_reg = (args.arg0 >> 8) as u8;
     let mut rest_obj = read_reg(vm, base, rest_obj_reg);
     if rest_obj.is_undefined() {
@@ -122,7 +88,14 @@ fn call_spread_rest_slow(
         flattened.extend_from_slice(slice);
     }
     flattened.extend_from_slice(&spread);
-    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
+    finish_spread_call(vm, host, base, args, construct, &flattened, instr_pc)
+}
+
+#[optimize(size)]
+#[rustfmt::skip]
+fn finish_spread_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, base: usize,
+    args: ExtArgs, construct: bool, values: &[Value], instr_pc: u32) -> Step {
+    if let Some(outcome) = call_in_window(vm, host, base, args, construct, values, instr_pc) {
         return Ok(outcome);
     }
     let callee = read_reg(vm, base, args.reg0());
@@ -132,9 +105,9 @@ fn call_spread_rest_slow(
         read_reg(vm, base, args.reg0().saturating_add(1))
     };
     let result = if construct {
-        super::super::call::construct_value(vm, host, callee, &flattened)
+        super::super::call::construct_value(vm, host, callee, values)
     } else {
-        vm.call_value(callee, receiver, &flattened, host)
+        vm.call_value(callee, receiver, values, host)
     };
     set_dest(vm, base + usize::from(args.reg0()), result?);
     Ok(ExtOutcome::Continue)
@@ -142,15 +115,10 @@ fn call_spread_rest_slow(
 
 /// Puts the arguments where a call without spread has them. The callee then runs in the current
 /// loop, not in a nested one. Returns `None` when an instruction cannot count that many.
-fn call_in_window(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    base: usize,
-    args: ExtArgs,
-    construct: bool,
-    values: &[Value],
-    instr_pc: u32,
-) -> Option<ExtOutcome> {
+#[optimize(size)]
+#[rustfmt::skip]
+fn call_in_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, base: usize,
+    args: ExtArgs, construct: bool, values: &[Value], instr_pc: u32) -> Option<ExtOutcome> {
     let callee = args.reg0();
     let first = usize::from(callee) + if construct { 1 } else { 2 };
     let end = first + values.len();
@@ -160,13 +128,21 @@ fn call_in_window(
     vm.claim_registers(base + end);
     vm.regs[base + first..base + end].copy_from_slice(values);
     let argc = values.len() as u8;
+    Some(call_ic_or_construct(vm, host, args, argc, construct, instr_pc))
+}
+
+#[optimize(size)]
+#[rustfmt::skip]
+fn call_ic_or_construct(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: ExtArgs,
+    argc: u8, construct: bool, instr_pc: u32) -> ExtOutcome {
+    let callee = args.reg0();
     let resume_pc = instr_pc + 2;
     let ran = if construct {
         construct_ic(vm, host, callee, argc, instr_pc, resume_pc)
     } else {
         call_ic(vm, host, callee, argc, instr_pc, resume_pc)
     };
-    Some(ran.into())
+    ran.into()
 }
 
 #[cfg(test)]

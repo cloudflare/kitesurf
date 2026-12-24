@@ -2,55 +2,42 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Async functions. Many never wait, and those run like any other function: only an `await`
-//! makes a record for the registers, and the promise is created when somebody can get it.
+//! Async functions: only an `await` makes a record for the registers and a promise.
 
 use super::resume::{close_captured, move_back, reopen_captured};
 use super::*;
-use crate::builtins::promise::{
-    new_promise, reject_promise, resolve_intrinsic, resolve_promise, wait_for,
-};
+use crate::builtins::promise::{new_promise, resolve_intrinsic, wait_for};
 use crate::builtins::with_roots;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::heap::Reaction;
-use crate::vm::call::{
-    ERR_MAX_STACK, pop_frame_cleanup, pop_frame_for_unwind, push_invoke_frame, push_suspended,
-};
+use crate::vm::call::{pop_frame_cleanup, pop_frame_for_unwind, push_invoke_frame, push_suspended};
 use crate::vm::cold_ops::error_outcome;
 use crate::vm::exception::raise_throw;
 use crate::vm::frame::FRAME_IS_ASYNC;
 use crate::vm::{NativeCallGuard, VmRunGuard, caught_value};
 
-/// What a record has in front of the registers: the closure, where it continues, and the
-/// number of arguments together with the register that gets the awaited value.
+/// Record prefix: closure, continuation, arguments and awaited-value register.
 const POSITION: usize = 3;
 
-/// A function that has waited at least once. The record is a generator object that no page
-/// code ever sees, and the promise is the one that the caller of the function got.
+/// A function that has waited: an invisible generator record and the caller's promise.
 #[derive(Clone, Copy)]
 struct Task {
     record: ObjectId,
     promise: ObjectId,
 }
 
-/// How a function used its turn. An error that is not a thrown value has already become
-/// the error object that a `catch` in the function would have seen.
+/// How a function used its turn; errors are already the object a `catch` would see.
 enum Turn {
     Wait(Task, Value),
     Return(Value),
     Throw(Value),
 }
 
-/// The `await` that a frame stopped at. The instruction names the registers, so the frame
-/// does not have to remember them.
+/// The `await` a frame stopped at; its instruction names the registers.
 struct Waiting {
     source: usize,
     dest: u8,
     in_use: usize,
-}
-
-fn stack_error() -> JsError {
-    JsError::new(ErrorKind::RangeError, ERR_MAX_STACK)
 }
 
 fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
@@ -72,16 +59,15 @@ fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
     })
 }
 
-/// Returns whether the running function is an async one that can wait here. The same `await`
-/// can run outside of one, where there is nobody to come back to.
+/// Returns whether the running function is an async one that can wait here.
 pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
     let frame = vm.frames.last();
     frame.is_some_and(|frame| frame.has_flag(FRAME_IS_ASYNC))
 }
 
-/// Runs an `await`. Looking at the operand can throw, which a `catch` around the `await` has
-/// to see, so that comes first. The frame then stays where it is, as only `run` can put it away.
+/// Runs an `await`; operand errors come first, and `run` puts the frame away.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn await_in_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -105,8 +91,9 @@ pub(crate) fn await_in_async_fn(
     ExtOutcome::Unhandled
 }
 
-/// Takes the error that ended the loop. A frame whose code could not be loaded is still
-/// there then, and nothing else would remove it.
+/// Takes the error that ended the loop and removes any frames left behind.
+#[inline(never)]
+#[optimize(size)]
 fn failure(vm: &mut Vm, callers: usize) -> Turn {
     while vm.frames.len() > callers {
         pop_frame_for_unwind(vm);
@@ -119,8 +106,8 @@ fn failure(vm: &mut Vm, callers: usize) -> Turn {
     Turn::Throw(thrown.unwrap_or_default())
 }
 
-/// Runs the top frame until the function ends or waits. `callers` is the number of frames
-/// below it, so one more than that afterwards means that it waits.
+/// Runs the top frame until it ends or waits; `callers` counts the frames below it.
+#[optimize(size)]
 fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<Task>) -> Turn {
     let value = loop {
         if let RunStep::Return(value) = vm.run_u32(host) {
@@ -142,15 +129,15 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
     }
 }
 
-/// Moves the registers of a waiting function to its record and removes the frame. Registers
-/// that the instruction does not list hold leftovers, which must not stay alive that long.
+/// Moves a waiting function's registers to its record and removes the frame.
+#[inline(never)]
+#[optimize(size)]
 fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) -> Turn {
     let base = frame.reg_base as usize;
     let source = vm.regs.get_mut(base + waiting.source);
     let operand = source.map(core::mem::take).unwrap_or_default();
     vm.root_temp(operand);
-    // Creating the record can collect garbage. The frame still has all registers then, and once
-    // it is gone nothing here allocates an object.
+    // Creating the record can collect; once the frame is gone nothing allocates an object.
     let task = task.unwrap_or_else(|| {
         let promise = new_promise(vm);
         vm.root_temp(Value::from_object(promise));
@@ -166,8 +153,7 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
     let captures = vm.open_upvals_top > frame.reg_base;
     if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
         let registers = &mut vm.regs[base..end];
-        // Later waits often need a few registers more than earlier ones.
-        // The spare room saves most of them from moving the list again.
+        // Spare room saves later waits from moving the list again.
         let size = (POSITION + registers.len()).next_multiple_of(4);
         data.state = GeneratorState::SuspendedYield;
         data.saved.clear();
@@ -177,8 +163,7 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
             Value::from_i32(frame.pc as i32),
             Value::from_i32((i32::from(frame.argc) << 8) | i32::from(waiting.dest)),
         ]);
-        // Closing captured variables still reads them from the registers. All others are moved,
-        // for the reason that `move_values` gives.
+        // Closing captures still reads the registers; all others are moved out.
         if captures {
             data.saved.extend_from_slice(registers);
         } else {
@@ -192,8 +177,9 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
     Turn::Wait(task, operand)
 }
 
-/// Makes a waiting function the top frame again and returns the register for the awaited
-/// value. The record keeps its list, since most functions that wait do so more than once.
+/// Makes a waiting function the top frame again and returns the awaited-value register.
+#[inline(never)]
+#[optimize(size)]
 fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
     let index = vm.heap.kind_payload_of(record).1;
     let data = vm.heap.generators.get_raw(index);
@@ -239,16 +225,21 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
     Ok(base + usize::from(rest as u8))
 }
 
-/// Settles the promise of a function that has ended, or subscribes one that waits. The caller
-/// has opened a root frame that holds `task`, and gets the promise.
+/// Settles the promise of a finished function, or subscribes one that waits.
+#[inline(never)]
+#[optimize(size)]
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Option<Task>, turn: Turn) -> ObjectId {
     let outcome = match turn {
         Turn::Wait(Task { record, promise }, operand) => {
-            let reaction = Reaction::Await {
-                frame: record,
-                promise,
-            };
-            wait_for(vm, host, operand, reaction);
+            wait_for(
+                vm,
+                host,
+                operand,
+                Reaction::Await {
+                    frame: record,
+                    promise,
+                },
+            );
             return promise;
         }
         Turn::Return(value) => Ok(value),
@@ -271,15 +262,13 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Option<Task>, turn: T
         None => new_promise(vm),
     };
     vm.root_temp(Value::from_object(promise));
-    match outcome {
-        Ok(value) => resolve_promise(vm, host, promise, value),
-        Err(reason) => reject_promise(vm, host, promise, reason),
-    }
+    settle_promise(vm, host, promise, outcome);
     promise
 }
 
-/// Continues a function whose awaited promise settled. The job that calls this has opened
-/// a root frame that holds everything in its reaction.
+/// Continues a function whose awaited promise settled; the caller roots its reaction.
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn resume_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -315,8 +304,8 @@ pub(crate) fn resume_async_fn(
     finish(vm, host, task, turn);
 }
 
-/// Calls an async function: runs it to its first `await` and returns its promise.
-/// Only running out of stack fails here, since every other error rejects the promise.
+/// Calls an async function to its first `await`; only stack exhaustion fails here.
+#[optimize(size)]
 pub(crate) fn call_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

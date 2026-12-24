@@ -7,13 +7,13 @@
 use crate::bigint::BigInt;
 
 use super::convert::to_primitive;
+use super::meta::{MethodSpec, install_methods};
 use super::number::{
     BOX_TAG_BIGINT, BuiltinHost, boxed_payload, is_construct_call, set_prototype_none,
     to_integer_arg, to_radix_arg,
 };
 use super::{arg, bigint_ops, err, number_ops, sval, with_roots, Host, R};
 use crate::error::ErrorKind;
-use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::Value;
@@ -21,11 +21,28 @@ use crate::vm::Vm;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+const CONSTRUCTOR_METHODS: [MethodSpec; 2] = [
+    MethodSpec::direct("asIntN", bigint_as_int_n),
+    MethodSpec::direct("asUintN", bigint_as_uint_n),
+];
+const PROTO_METHODS: [MethodSpec; 3] = [
+    MethodSpec::direct("toString", bigint_to_string_method),
+    MethodSpec::direct("valueOf", bigint_value_of),
+    MethodSpec::direct("toLocaleString", bigint_to_locale_string),
+];
 
 fn alloc_bigint(vm: &mut Vm, value: BigInt) -> Value {
     Value::from_bigint(vm.heap.alloc_bigint(value))
 }
 
+fn heap_bigint(vm: &Vm, value: Value) -> R<BigInt> {
+    value
+        .as_bigint()
+        .and_then(|id| vm.heap.bigint(id).cloned())
+        .ok_or_else(|| err(ErrorKind::TypeError, "invalid BigInt value"))
+}
+
+#[optimize(size)]
 fn bigint_from_f64(number: f64) -> R<BigInt> {
     bigint_ops::from_f64_exact(number).ok_or_else(|| {
         err(
@@ -39,17 +56,13 @@ fn bigint_from_f64(number: f64) -> R<BigInt> {
 }
 
 /// Converts a primitive to a BigInt, accepting BigInts, booleans and strings.
+#[optimize(size)]
 fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
-    if let Some(id) = value.as_bigint() {
-        return vm
-            .heap
-            .bigint(id)
-            .cloned()
-            .ok_or_else(|| err(ErrorKind::TypeError, "invalid BigInt value"));
+    if value.as_bigint().is_some() {
+        return heap_bigint(vm, value);
     }
     if value.is_bool() {
-        let integer = if super::to_bool(vm, value) { 1 } else { 0 };
-        return Ok(BigInt::from(integer));
+        return Ok(BigInt::from(u8::from(super::to_bool(vm, value))));
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
@@ -63,12 +76,8 @@ fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
     Err(err(ErrorKind::TypeError, "cannot convert value to BigInt"))
 }
 
-fn to_bigint_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<BigInt> {
-    let primitive = to_primitive(vm, host, value, false)?;
-    to_bigint_primitive(vm, primitive)
-}
-
-fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+#[optimize(size)]
+fn bigint_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if is_construct_call(vm, this, bigint_ctor) {
         return Err(err(ErrorKind::TypeError, "BigInt is not a constructor"));
     }
@@ -84,7 +93,18 @@ fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     Ok(alloc_bigint(vm, big))
 }
 
-fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigInt)> {
+#[optimize(size)]
+fn bigint_as_int_n(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    wrap_as_n(vm, host, args, true)
+}
+
+#[optimize(size)]
+fn bigint_as_uint_n(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+    wrap_as_n(vm, host, args, false)
+}
+
+#[optimize(size)]
+fn wrap_as_n(vm: &mut Vm, host: Host<'_>, args: &[Value], signed: bool) -> R<Value> {
     let bits = to_integer_arg(vm, host, arg(args, 0))?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&bits) {
         return Err(err(
@@ -93,30 +113,8 @@ fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigIn
         ));
     }
     let width = bits.min(f64::from(u32::MAX)) as u32;
-    let value = to_bigint_value(vm, host, arg(args, 1))?;
-    Ok((width, value))
-}
-
-fn bigint_as_int_n(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    wrap_as_n(vm, host, args, true)
-}
-
-fn bigint_as_uint_n(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    wrap_as_n(vm, host, args, false)
-}
-
-fn wrap_as_n(vm: &mut Vm, host: Host<'_>, args: &[Value], signed: bool) -> R<Value> {
-    let (width, value) = parse_as_n_args(vm, host, args)?;
+    let primitive = to_primitive(vm, host, arg(args, 1), false)?;
+    let value = to_bigint_primitive(vm, primitive)?;
     let result = if signed {
         bigint_ops::as_int_n(width, &value)?
     } else {
@@ -130,13 +128,10 @@ fn boxed_bigint(vm: &Vm, value: Value) -> Option<BigInt> {
     vm.heap.bigint(payload.as_bigint()?).cloned()
 }
 
+#[optimize(size)]
 fn this_bigint(vm: &Vm, this: Value) -> R<BigInt> {
-    if let Some(id) = this.as_bigint() {
-        return vm
-            .heap
-            .bigint(id)
-            .cloned()
-            .ok_or_else(|| err(ErrorKind::TypeError, "invalid BigInt value"));
+    if this.as_bigint().is_some() {
+        return heap_bigint(vm, this);
     }
     boxed_bigint(vm, this).ok_or_else(|| {
         err(
@@ -146,40 +141,27 @@ fn this_bigint(vm: &Vm, this: Value) -> R<BigInt> {
     })
 }
 
-fn bigint_to_string_method(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+#[optimize(size)]
+fn bigint_to_string_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let value = this_bigint(vm, this)?;
     let radix = to_radix_arg(vm, host, arg(args, 0))?;
     let text = bigint_ops::to_string_radix(&value, radix)?;
     Ok(sval(vm, &text))
 }
 
-fn bigint_value_of(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
+#[optimize(size)]
+fn bigint_value_of(vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let value = this_bigint(vm, this)?;
     Ok(alloc_bigint(vm, value))
 }
 
-fn bigint_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+#[optimize(size)]
+fn bigint_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let value = this_bigint(vm, this)?;
     let bigint = if this.as_bigint().is_some() {
         this
     } else {
-        let id = vm.heap.alloc_bigint(value);
-        Value::from_bigint(id)
+        alloc_bigint(vm, value)
     };
     crate::builtins::locale_number::format_with_intl_number_format(vm, host, bigint, args)
 }
@@ -209,23 +191,8 @@ pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         }
         let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
         let _ = super::object::define_data(vm, proto, ctor_atom, constructor, METHOD_FLAGS);
-        super::method(vm, &mut host, constructor, "asIntN", bigint_as_int_n);
-        super::method(vm, &mut host, constructor, "asUintN", bigint_as_uint_n);
-        super::method(
-            vm,
-            &mut host,
-            proto_value,
-            "toString",
-            bigint_to_string_method,
-        );
-        super::method(vm, &mut host, proto_value, "valueOf", bigint_value_of);
-        super::method(
-            vm,
-            &mut host,
-            proto_value,
-            "toLocaleString",
-            bigint_to_locale_string,
-        );
+        install_methods(vm, &mut host, constructor, &CONSTRUCTOR_METHODS);
+        install_methods(vm, &mut host, proto_value, &PROTO_METHODS);
         Ok(())
     });
 }

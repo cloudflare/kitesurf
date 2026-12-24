@@ -21,6 +21,7 @@ struct PseudoMersenne {
 }
 
 impl PseudoMersenne {
+    #[optimize(size)]
     fn detect(modulus: &[u64]) -> Option<Self> {
         let n = modulus.len();
         if !(2..=MAX_MODULUS_LIMBS).contains(&n) || modulus[0] == 0 {
@@ -31,27 +32,33 @@ impl PseudoMersenne {
             return None;
         }
         let shift = top.leading_zeros();
-        let bits = 64 * n - (shift as usize);
-        if bits < 128 {
+        let bits = 64 * n - shift as usize;
+        if bits < 128 || modulus[1..n - 1].iter().any(|&limb| limb != u64::MAX) {
             return None;
-        }
-        let top_mask = u64::MAX >> shift;
-        for &limb in &modulus[1..n - 1] {
-            if limb != u64::MAX {
-                return None;
-            }
         }
         Some(Self {
             n,
             shift,
-            top_mask,
+            top_mask: u64::MAX >> shift,
             c: 0u64.wrapping_sub(modulus[0]),
             m0: modulus[0],
             bits,
         })
     }
+
+    #[optimize(size)]
+    fn fold_top(self, r: &mut [u64], carry: u64) -> u64 {
+        if self.shift == 0 {
+            return carry;
+        }
+        let rshift = 64 - self.shift;
+        let overflow = (r[self.n - 1] >> rshift) | (carry << self.shift);
+        r[self.n - 1] &= self.top_mask;
+        overflow
+    }
 }
 
+#[optimize(size)]
 fn fold_high_limbs(x: &[u64], pm: PseudoMersenne, r: &mut ArrayVec<u64, MAX_MODULUS_LIMBS>) -> u64 {
     r.clear();
     for i in 0..pm.n {
@@ -59,80 +66,49 @@ fn fold_high_limbs(x: &[u64], pm: PseudoMersenne, r: &mut ArrayVec<u64, MAX_MODU
     }
     r[pm.n - 1] &= pm.top_mask;
     let mut carry = 0u64;
-    if pm.shift == 0 {
-        for (i, slot) in r.iter_mut().enumerate() {
-            let hi = x.get(pm.n + i).copied().unwrap_or(0);
-            let (p_hi, p_lo) = mul_wide(hi, pm.c);
-            let (s1, c1) = slot.overflowing_add(p_lo);
-            let (s2, c2) = s1.overflowing_add(carry);
-            *slot = s2;
-            carry = p_hi + u64::from(c1) + u64::from(c2);
-        }
-        return carry;
-    }
     let rshift = 64 - pm.shift;
     for (i, slot) in r.iter_mut().enumerate() {
         let lo_part = x.get(pm.n - 1 + i).copied().unwrap_or(0);
         let hi_part = x.get(pm.n + i).copied().unwrap_or(0);
-        let hi = (lo_part >> rshift) | (hi_part << pm.shift);
+        let hi = lo_part.checked_shr(rshift).unwrap_or(0) | (hi_part << pm.shift);
         let (p_hi, p_lo) = mul_wide(hi, pm.c);
         let (s1, c1) = slot.overflowing_add(p_lo);
         let (s2, c2) = s1.overflowing_add(carry);
         *slot = s2;
         carry = p_hi + u64::from(c1) + u64::from(c2);
     }
-    let top_bits = (r[pm.n - 1] >> rshift) | (carry << pm.shift);
-    r[pm.n - 1] &= pm.top_mask;
-    top_bits
+    pm.fold_top(r, carry)
 }
 
+#[optimize(size)]
+fn add_carry(limbs: &mut [u64], mut carry: u64) -> u64 {
+    for slot in limbs {
+        if carry == 0 {
+            return 0;
+        }
+        let (sum, wrapped) = slot.overflowing_add(carry);
+        *slot = sum;
+        carry = u64::from(wrapped);
+    }
+    carry
+}
+
+#[optimize(size)]
 fn add_u128_and_wrap(pm: PseudoMersenne, r: &mut [u64], hi: u64, lo: u64) {
     let (s0, c0) = r[0].overflowing_add(lo);
     r[0] = s0;
     let (s1, c1) = r[1].overflowing_add(hi);
     let (s1b, c2) = s1.overflowing_add(u64::from(c0));
     r[1] = s1b;
-    let mut carry = u64::from(c1) + u64::from(c2);
-    for slot in &mut r[2..pm.n] {
-        if carry == 0 {
-            break;
-        }
-        let (sum, wrapped) = slot.overflowing_add(carry);
-        *slot = sum;
-        carry = u64::from(wrapped);
-    }
-    let t2 = if pm.shift == 0 {
-        carry
-    } else {
-        let rshift = 64 - pm.shift;
-        let overflow = (r[pm.n - 1] >> rshift) | (carry << pm.shift);
-        r[pm.n - 1] &= pm.top_mask;
-        overflow
-    };
-    if t2 == 0 {
-        return;
-    }
-    let mut carry = pm.c;
-    for slot in &mut r[..pm.n] {
-        if carry == 0 {
-            break;
-        }
-        let (sum, wrapped) = slot.overflowing_add(carry);
-        *slot = sum;
-        carry = u64::from(wrapped);
+    let carry = add_carry(&mut r[2..pm.n], u64::from(c1) + u64::from(c2));
+    let t2 = pm.fold_top(r, carry);
+    if t2 != 0 {
+        add_carry(&mut r[..pm.n], pm.c);
     }
 }
 
-/// Reduces `x` modulo a pseudo-Mersenne `modulus` ($2^b - c$) into `out` when `x < 2^(2b)`.
-/// Returns `false` if `modulus` is not pseudo-Mersenne or `x` exceeds `2b` bits.
-pub(crate) fn reduce_slices(
-    x: &[u64],
-    modulus: &[u64],
-    out: &mut ArrayVec<u64, MAX_MODULUS_LIMBS>,
-) -> bool {
-    let Some(pm) = PseudoMersenne::detect(modulus) else {
-        return false;
-    };
+#[optimize(size)]
+fn reduce_pm(x: &[u64], pm: PseudoMersenne, out: &mut ArrayVec<u64, MAX_MODULUS_LIMBS>) -> bool {
     let x_len = x
         .iter()
         .rposition(|&limb| limb != 0)
@@ -165,25 +141,30 @@ pub(crate) fn reduce_slices(
     true
 }
 
+/// Reduces `x` modulo a pseudo-Mersenne `modulus` ($2^b - c$) into `out` when `x < 2^(2b)`.
+/// Returns `false` if `modulus` is not pseudo-Mersenne or `x` exceeds `2b` bits.
+#[cfg(test)]
+pub(crate) fn reduce_slices(
+    x: &[u64],
+    modulus: &[u64],
+    out: &mut ArrayVec<u64, MAX_MODULUS_LIMBS>,
+) -> bool {
+    let Some(pm) = PseudoMersenne::detect(modulus) else {
+        return false;
+    };
+    reduce_pm(x, pm, out)
+}
+
 /// Computes `x % y` via pseudo-Mersenne folding when `|y| = 2^b - c` ($b \ge 128$,
 /// $1 \le c < 2^{64}$) and `|x| < 2^(2b)`; exits on a single top-limb bit check otherwise.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
     let y_buf = y.magnitude().heap_limbs()?;
-    let n = y_buf.len();
-    if !(2..=MAX_MODULUS_LIMBS).contains(&n) {
-        return None;
-    }
-    let top = y_buf[n - 1];
-    if top & top.wrapping_add(1) != 0 {
-        return None;
-    }
+    let pm = PseudoMersenne::detect(y_buf)?;
     x.magnitude().with_u64_limbs(|x_buf| {
-        if x_buf.len() > 2 * n {
-            return None;
-        }
         let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
-        if !reduce_slices(x_buf, y_buf, &mut out) {
+        if !reduce_pm(x_buf, pm, &mut out) {
             return None;
         }
         Some(BigInt::from_u64_slice(x.sign(), &out))
