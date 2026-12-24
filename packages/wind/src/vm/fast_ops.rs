@@ -46,7 +46,9 @@ pub(super) fn append_array_element(
     if !is_plain_array_word3(word3) {
         return None;
     }
-    let elements = ElementsId::from_raw(word1 as u32)?;
+    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
+        return append_first_element(vm, id, word0, expected, index, value);
+    };
     if word0 != expected && !append_proto_clear(vm, word0, index) {
         return None;
     }
@@ -75,7 +77,7 @@ pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Val
         return Value::EMPTY;
     }
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
-        return Value::EMPTY;
+        return push_first_element(vm, id, word0, expected, value);
     };
     if word0 != expected {
         return push_array_element_slow(vm, word0, elements, value);
@@ -94,6 +96,33 @@ fn push_array_element_slow(vm: &mut Vm, word0: u64, elements: ElementsId, value:
         return Value::EMPTY;
     }
     vm.heap.elements.push_one(elements, value)
+}
+
+#[cold]
+#[inline(never)]
+fn append_first_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    word0: u64,
+    expected: u64,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    if index != 0 || (word0 != expected && !append_proto_clear(vm, word0, 0)) {
+        return None;
+    }
+    vm.heap.attach_first_element(id, value);
+    Some(true)
+}
+
+#[cold]
+#[inline(never)]
+fn push_first_element(vm: &mut Vm, id: ObjectId, word0: u64, expected: u64, value: Value) -> Value {
+    if word0 != expected && !append_proto_clear(vm, word0, 0) {
+        return Value::EMPTY;
+    }
+    vm.heap.attach_first_element(id, value);
+    Value::from_i32(1)
 }
 
 /// Writes an element of an object that has no other properties, as maps with numbers for keys do.
@@ -125,7 +154,10 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if !is_plain_array(header) {
         return None;
     }
-    let mut kind = vm.heap.elements.get_mut_to_pop(header.elements?)?;
+    let Some(elements) = header.elements else {
+        return Some(Value::UNDEFINED);
+    };
+    let mut kind = vm.heap.elements.get_mut_to_pop(elements)?;
     match &mut *kind {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),

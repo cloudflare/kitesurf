@@ -217,7 +217,7 @@ fn elements_promotion_and_holes_and_sparse() {
         arena.get(holes),
         Some(ElementsKind::PackedValues(_))
     ));
-    let sparse_id = arena.alloc(ElementsKind::Sparse(SparseElements::default()));
+    let sparse_id = arena.alloc(ElementsKind::Sparse(Box::default()));
     assert!(arena.set_elem(sparse_id, 1000, Value::TRUE));
     assert_eq!(arena.get_elem(sparse_id, 1000), Some(Value::TRUE));
     assert_eq!(arena.get_elem(sparse_id, 1), None);
@@ -758,7 +758,7 @@ fn numbers_in_an_old_array_do_not_concern_the_collector() {
     let ints = arena.alloc(ElementsKind::PackedI32(vec![1, 2]));
     let floats = arena.alloc(ElementsKind::PackedF64(vec![0.5]));
     let mixed = arena.alloc(ElementsKind::PackedValues(vec![Value::NULL, Value::EMPTY]));
-    let sparse = arena.alloc(ElementsKind::Sparse(SparseElements::with_len(4)));
+    let sparse = arena.alloc(ElementsKind::Sparse(Box::new(SparseElements::with_len(4))));
     let all = [ints, floats, mixed, sparse];
     arena.slots.begin_collection(true, |_, _| {});
     for id in all {
@@ -914,3 +914,6 @@ fn try_alloc_zeroed_bytes_and_array_buffer_oom() {
     .expect("oversized ArrayBuffer");
     assert_eq!(err, "RangeError");
 }
+
+#[path = "empty_array_tests.rs"]
+mod empty_array_tests;

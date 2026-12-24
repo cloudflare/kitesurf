@@ -128,7 +128,7 @@ fn reset_array_proto(vm: &mut Vm, array_proto: ObjectId) {
     header.shape = ShapeId::EMPTY;
     header.aux = 0;
     header.flags |= FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    header.elements = Some(vm.heap.alloc_elements(ElementsKind::Empty));
+    header.elements = None;
     vm.heap.set_header(array_proto, &header);
 }
 
@@ -414,7 +414,7 @@ pub(super) fn write_length(
         };
         if needs_elements {
             let kind = if length > MAX_DENSE_ARRAY_LEN {
-                ElementsKind::Sparse(SparseElements::with_len(length))
+                ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
             } else {
                 ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
             };
@@ -573,6 +573,9 @@ pub(super) fn array_from_kind(vm: &mut Vm, kind: ElementsKind) -> R<Value> {
             vm.intrinsics.array_proto,
         );
         let value = Value::from_object(id);
+        if matches!(kind, ElementsKind::Empty) {
+            return Ok(value);
+        }
         vm.root_temp(value);
         let elements = vm.heap.alloc_elements(kind);
         let mut header = vm.heap.header(id);

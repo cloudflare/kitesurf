@@ -175,21 +175,27 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn ensure_arena_room(&mut self) {
-        // The next list to grow may take the only hole another list was promised. That list then
-        // lands above the cell table, forcing the whole table to copy past it.
+        // A single imminent arena may extend in place if it sits at the end of the main heap.
+        // When two or more arenas are due together, one can block the other, so reserve both.
         let mut due: Option<(usize, usize, usize)> = None;
+        let mut max_old = 0usize;
         for_arenas!(
             self,
             |arena| if let Some((ptr, old, new)) = arena.imminent_growth() {
                 due = Some(match due {
-                    Some((first, first_old, sum)) if first_old >= old => {
-                        (first, first_old, sum.saturating_add(new))
+                    Some((first, _, sum)) if max_old >= old => (first, 0, sum.saturating_add(new)),
+                    Some((_, _, sum)) => {
+                        max_old = old;
+                        (ptr, 0, sum.saturating_add(new))
                     }
-                    Some((_, _, sum)) => (ptr, old, sum.saturating_add(new)),
-                    None => (ptr, old, new),
+                    None => {
+                        max_old = old;
+                        (ptr, old, new)
+                    }
                 });
             }
         );
+        let _ = max_old;
         self.make_room_below_table(due);
     }
 

@@ -18,7 +18,7 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
         return;
     }
     let kind = if length > MAX_DENSE_ARRAY_LEN {
-        ElementsKind::Sparse(SparseElements::with_len(length))
+        ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
     } else {
         ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
     };

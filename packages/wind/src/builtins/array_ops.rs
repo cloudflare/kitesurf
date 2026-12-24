@@ -622,7 +622,7 @@ mod tests {
     }
 
     fn sparse() -> ElementsKind {
-        ElementsKind::Sparse(Default::default())
+        ElementsKind::Sparse(Box::default())
     }
 
     fn i32_values(values: &[i32]) -> Vec<Value> {

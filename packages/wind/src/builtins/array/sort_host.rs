@@ -60,7 +60,7 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
         return Ok(None);
     }
     let Some(elements) = header.elements else {
-        return Ok(None);
+        return Ok((len == 0).then(|| (Vec::new(), 0)));
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
         return Ok(None);

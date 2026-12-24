@@ -581,17 +581,18 @@ fn results_are_stored_like_those_of_the_built_in() {
     let mut kind_of = |source: &str| {
         let list = engine.eval_value(source).expect(source).as_object();
         let heap = &engine.realm().vm.heap;
-        let elements = list.and_then(|id| heap.elements_of(id)).expect("elements");
-        heap.elements.get(elements).expect("kind").clone()
+        list.and_then(|id| heap.elements_of(id))
+            .and_then(|elements| heap.elements.get(elements))
+            .cloned()
     };
     let integers = kind_of("[1, 2, 3].map((v) => v * 2)");
-    assert!(matches!(integers, ElementsKind::PackedI32(data) if data == [2, 4, 6]));
+    assert!(matches!(integers, Some(ElementsKind::PackedI32(data)) if data == [2, 4, 6]));
     let doubles = kind_of("[1, 2, 3].filter((v) => v > 1).map((v) => v / 2)");
-    assert!(matches!(doubles, ElementsKind::PackedF64(data) if data == [1.0, 1.5]));
+    assert!(matches!(doubles, Some(ElementsKind::PackedF64(data)) if data == [1.0, 1.5]));
     let empty = kind_of("[1, 2, 3].filter(() => false)");
-    assert!(matches!(empty, ElementsKind::Empty));
+    assert!(empty.is_none());
     let holes = kind_of("[1, , 3].map((v) => v)");
-    assert!(matches!(holes, ElementsKind::PackedValues(data) if data.len() == 3));
+    assert!(matches!(holes, Some(ElementsKind::PackedValues(data)) if data.len() == 3));
 }
 
 /// The caller keeps running after a loop, so whatever the registers of the loop still held would
