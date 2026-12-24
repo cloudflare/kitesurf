@@ -83,6 +83,7 @@ function domException(message: string, name: string): Error {
 // Capture these before page code can replace URL or its prototype accessors: a worker's creator
 // origin and every redirect hop must be compared with an origin the page cannot forge.
 const NativeURL = URL;
+const nativeStructuredClone = structuredClone;
 const nativeApply = Reflect.apply;
 const nativeOriginGetter = Object.getOwnPropertyDescriptor(NativeURL.prototype, "origin")?.get;
 
@@ -110,6 +111,54 @@ function documentBase(): string {
     if (typeof base === "string" && base) return base;
   } catch {}
   return state.pageUrl;
+}
+
+type ImageDataLike = {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+  colorSpace?: string;
+  pixelFormat?: string;
+};
+
+// Iterative so a deeply nested message cannot overflow the isolate stack. ImageData fields live
+// in WeakMap-backed getters that workerd RPC drops, so copy them onto the instance as own
+// enumerable properties before the native clone. This also reaches ImageData inside Map or Set.
+function materializeImageData(root: unknown, ctor: Function): boolean {
+  if (root === null || typeof root !== "object") return false;
+  const stack: unknown[] = [root];
+  const seen = new Set<object>();
+  let found = false;
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || typeof value !== "object" || seen.has(value)) continue;
+    seen.add(value);
+    if (value instanceof ctor) {
+      const img = value as ImageDataLike;
+      Object.defineProperties(img, {
+        data: { value: img.data, enumerable: true },
+        width: { value: img.width, enumerable: true },
+        height: { value: img.height, enumerable: true },
+        colorSpace: { value: img.colorSpace ?? "srgb", enumerable: true },
+        pixelFormat: { value: img.pixelFormat ?? "rgba-unorm8", enumerable: true },
+      });
+      found = true;
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) stack.push(item);
+    } else if (value instanceof Map) {
+      for (const [key, item] of value) stack.push(key, item);
+    } else if (value instanceof Set) {
+      for (const item of value) stack.push(item);
+    } else {
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        for (const item of Object.values(value)) stack.push(item);
+      }
+    }
+  }
+  return found;
 }
 
 function cloneForWorker(message: unknown, transferOrOptions: unknown): unknown {
@@ -148,6 +197,12 @@ function cloneForWorker(message: unknown, transferOrOptions: unknown): unknown {
       "Failed to execute 'postMessage' on 'Worker': SharedArrayBuffer transfer requires self.crossOriginIsolated.",
       "DataCloneError",
     );
+  }
+  // Workerd RPC strips WeakMap-backed getters when crossing isolates; materialize ImageData into
+  // own fields only when the payload actually contains an ImageData instance.
+  const ImageDataCtor: unknown = ksGlobal.ImageData;
+  if (typeof ImageDataCtor === "function" && materializeImageData(data, ImageDataCtor)) {
+    return nativeStructuredClone(data);
   }
   return data;
 }

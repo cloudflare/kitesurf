@@ -132,6 +132,7 @@ import {
   type HtmlCollectionCls,
   type NodeListCls,
   rawElementFromPoint,
+  rawCaretPositionFromPoint,
   retargetToRoot,
   elementsFromPointForRoot,
 } from "./collections.js";
@@ -139,6 +140,8 @@ import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
+import { createCaretPosition } from "./misc-web-apis.js";
+import { startViewTransitionFor, type ViewTransition } from "./view-transition.js";
 import { applyLocalCookieWrite } from "./window.js";
 import { getOrMakeSyntheticScript } from "./current-script.js";
 import { animationsFor, getDocumentTimeline } from "./animations.js";
@@ -3073,6 +3076,12 @@ for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
 // The shared members idl/type-gaps.json leaves out of Idl.Document.
 interface SharedDocumentTypeGaps {
   createEvent(interfaceName: string): KsEvent | KsBeforeUnloadEvent;
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): Idl.CaretPosition | null;
+  startViewTransition(callbackOptions?: unknown): ViewTransition;
 }
 function bodyColor(body: Element | null, attribute: string): string {
   return body ? body.getAttribute(attribute) || "" : "";
@@ -3336,6 +3345,32 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
     state.initialized = false;
     state.dispatched = false;
     return ev;
+  },
+  caretPositionFromPoint(
+    x: number,
+    y: number,
+    options?: Idl.CaretPositionFromPointOptions,
+  ): Idl.CaretPosition | null {
+    if (arguments.length < 2) {
+      throw new TypeError(
+        "Failed to execute 'caretPositionFromPoint' on 'Document': 2 arguments required, but only " +
+          arguments.length +
+          " present.",
+      );
+    }
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) {
+      throw new TypeError(
+        "Failed to execute 'caretPositionFromPoint' on 'Document': The provided double value is non-finite.",
+      );
+    }
+    if (!(this instanceof DocumentImpl)) return null;
+    const hit = rawCaretPositionFromPoint(px, py, options);
+    return hit ? createCaretPosition(hit.node, hit.offset) : null;
+  },
+  startViewTransition(callbackOptions: unknown = undefined): ViewTransition {
+    return startViewTransitionFor(this, callbackOptions);
   },
 };
 for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {

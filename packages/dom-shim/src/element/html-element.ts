@@ -425,13 +425,6 @@ defineReflectedNullableEnum(
   "manual",
 );
 
-// Popover behavior lives in element/popover.ts; these stubs keep the members present until then.
-HTMLElement.prototype.showPopover = function () {};
-HTMLElement.prototype.hidePopover = function () {};
-HTMLElement.prototype.togglePopover = function (_force) {
-  return false;
-};
-
 export interface WrapHtmlElementOptions {
   readonly htmlInterfaces: readonly unknown[];
   readonly ctorTagNames: WeakMap<object, string>;

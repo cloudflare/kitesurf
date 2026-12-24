@@ -34,6 +34,7 @@ import {
   installValidityMixin,
 } from "./forms/validity.js";
 import { isLabelable, labelsForControl } from "./forms/labelable.js";
+import "./forms/submission.js";
 import { setFormDataEventConstructor } from "./forms/submission.js";
 import { notifyImageResults, notifyStylesheetResults, onImageInserted } from "./load-events.js";
 import {
@@ -121,12 +122,6 @@ import {
   HTMLUnknownElement,
 } from "./html-classes.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
-import {
-  HTMLMediaElement,
-  HTMLAudioElement,
-  HTMLVideoElement,
-  MEDIA_IDL_INTERFACES,
-} from "./media.js";
 import { SVGElement, SVG_ELEMENT_INTERFACES, resolveSvgElementClass } from "./svg.js";
 import {
   SVGAngle,
@@ -153,6 +148,12 @@ import {
   SVGTransformList,
   SVGUnitTypes,
 } from "./svg-types.js";
+import {
+  HTMLMediaElement,
+  HTMLAudioElement,
+  HTMLVideoElement,
+  MEDIA_IDL_INTERFACES,
+} from "./media.js";
 import { HTMLImageElement } from "./image.js";
 import {
   HTMLTableElement,
@@ -312,6 +313,14 @@ export {
   HTMLDialogElement,
   HTMLTemplateElement,
   HTMLSlotElement,
+  HTMLDataListElement,
+  HTMLMapElement,
+  HTMLEmbedElement,
+  HTMLIFrameElement,
+  HTMLFrameElement,
+  HTMLMarqueeElement,
+  HTMLSelectedContentElement,
+  MEDIA_IDL_INTERFACES,
   installShadowRootIdlGaps,
   installTemplateIdlGaps,
   manualAssignedSlotFor,
@@ -320,12 +329,14 @@ export {
   retargetHitTestElement,
   retargetHitTestElements,
   cloneClonableShadowRoot,
+  getTopModalDialog,
+  setFocusContextHooks,
+  wrapHtmlElementConstructor,
   resolveElementClass,
+  declaredElementNamespace,
   resolveSvgElementClass,
   SVGElement,
   SVG_ELEMENT_INTERFACES,
-  declaredElementNamespace,
-  MEDIA_IDL_INTERFACES,
   defineHTMLClass,
   runCloneSteps,
   runCloneStepsDeep,
@@ -372,10 +383,6 @@ export {
   pruneDisconnectedPopovers,
   pruneDisconnectedDialogs,
   registerElementClickHook,
-  setFocusContextHooks,
-  getTopModalDialog,
-  wrapHtmlElementConstructor,
-  HTMLSelectedContentElement,
 };
 
 setShadowCloneHook(cloneClonableShadowRoot);

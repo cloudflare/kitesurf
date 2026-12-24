@@ -91,7 +91,6 @@ import { getInternalState } from "../internal-state.js";
 import {
   REL_SUPPORTED,
   SANDBOX_SUPPORTED,
-  ELEMENT_NODE,
   HTML_NS,
   SVG_NS,
   MATHML_NS,
@@ -3303,20 +3302,6 @@ function inlineStyleOf(target: object): ReturnType<typeof makeStyleDeclaration> 
   return Reflect.get(Element.prototype, "style", target) as ReturnType<typeof makeStyleDeclaration>;
 }
 
-// [SameObject] live collections: rows, cells, options and areas share one instance per owner.
-function sameCollection(
-  cache: WeakMap<object, Idl.HTMLCollection>,
-  owner: object,
-  getList: () => Element[],
-): Idl.HTMLCollection {
-  let coll = cache.get(owner);
-  if (!coll) {
-    coll = makeHtmlCollection(getList);
-    cache.set(owner, coll);
-  }
-  return coll;
-}
-
 function focusElementDirect(target: Element): void {
   const old = activeElement;
   if (old === target) return;
@@ -3353,6 +3338,20 @@ function focusElementDirect(target: Element): void {
       new KsFocusEvent("focusin", createFocusEventInit(old || null, target.ownerDocument, true)),
     );
   } catch {}
+}
+
+// [SameObject] live collections: rows, cells, options and areas share one instance per owner.
+function sameCollection(
+  cache: WeakMap<object, Idl.HTMLCollection>,
+  owner: object,
+  getList: () => Element[],
+): Idl.HTMLCollection {
+  let coll = cache.get(owner);
+  if (!coll) {
+    coll = makeHtmlCollection(getList);
+    cache.set(owner, coll);
+  }
+  return coll;
 }
 
 export {

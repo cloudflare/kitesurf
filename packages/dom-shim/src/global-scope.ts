@@ -8,7 +8,12 @@
 // live on the internals record instead (internals.ts).
 
 import type { DocumentImpl } from "./document.js";
-import type { KsDataTransfer, KsFileList } from "./file-input.js";
+import type {
+  KsDataTransfer,
+  KsDataTransferItem,
+  KsDataTransferItemList,
+  KsFileList,
+} from "./file-input.js";
 import type * as Idl from "./idl/types.generated.js";
 
 // window.getComputedStyle's Proxy. The generated IDL type has no per-property members, so
@@ -30,8 +35,8 @@ export interface DomShimGlobals {
   // return. Optional: absent until installed, and absent for good in a bare WPT harness.
   FileList?: typeof KsFileList;
   DataTransfer?: typeof KsDataTransfer;
-  DataTransferItem?: unknown;
-  DataTransferItemList?: unknown;
+  DataTransferItem?: typeof KsDataTransferItem;
+  DataTransferItemList?: typeof KsDataTransferItemList;
   ImageData?: new (
     data: Uint8ClampedArray,
     width: number,

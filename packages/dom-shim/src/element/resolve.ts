@@ -221,9 +221,9 @@ const KNOWN_PLAIN_TAGS = new Set([
   "search",
 ]);
 const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
+
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
   if (namespaceURI === SVG_NS) return resolveSvgElementClass(localName);
-  // Any namespace but HTML and MathML keeps its identity instead of becoming an HTML interface.
   if (namespaceURI !== HTML_NS && namespaceURI !== MATHML_NS) return Element;
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;

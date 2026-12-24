@@ -131,10 +131,14 @@ import {
 } from "./resource-fetch.ts";
 import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.ts";
 import {
+  classifyScriptElement,
   drainWrittenScripts,
   evalInsertedOnBoa,
   isInShadowTree,
+  processInsertedImportMap,
   queueWrittenScript,
+  resetInsertedScriptTracking,
+  resetRuntimeImportMap,
   runInsertedExternalScript,
   setModulePreloadPins,
 } from "./inserted-scripts.ts";
@@ -1339,6 +1343,7 @@ function __decorateContentWindow(contentWindow: any) {
     "Document",
     "DocumentFragment",
     "DocumentType",
+    "ViewTransition",
     "Attr",
     "NamedNodeMap",
     "DOMTokenList",
@@ -2781,6 +2786,7 @@ function markFramePerformanceLoad(iframeElement: any): void {
 }
 
 function fireIframeLoad(iframeElement: any) {
+  if (!iframeElement || iframeElement.isConnected === false) return;
   markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
@@ -4178,6 +4184,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "teardown");
 
     dispatchWindowUnload();
+    state.resetCompatState();
+    state.resetCompatState = () => {};
+    resetRuntimeImportMap();
+    resetInsertedScriptTracking();
     setModulePreloadPins(navigateOptions?.modulePreloadPins ?? []);
 
     if (state.dom) {
@@ -4764,11 +4774,25 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       const source = typeof rec.source === "string" ? rec.source : "";
       const integrity = typeof rec.integrity === "string" ? rec.integrity : "";
       const nonce = typeof rec.nonce === "string" ? rec.nonce : "";
+      const type = typeof rec.type === "string" ? rec.type : "";
+      if (classifyScriptElement({ type }) === "importmap") {
+        processInsertedImportMap({
+          id: typeof rec.id === "number" ? rec.id : -1,
+          src,
+          source,
+          type,
+          integrity,
+          nonce,
+          crossOrigin: typeof rec.crossOrigin === "string" ? rec.crossOrigin : null,
+          written: rec.written === true,
+        });
+        return;
+      }
       if (src) {
         runInsertedExternalScript({
           id: typeof rec.id === "number" ? rec.id : -1,
           src,
-          type: typeof rec.type === "string" ? rec.type : "",
+          type,
           integrity,
           nonce,
           crossOrigin: typeof rec.crossOrigin === "string" ? rec.crossOrigin : null,
@@ -5654,7 +5678,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       if (DOMParserConstructor) {
         const parser = new DOMParserConstructor();
         const parserMime = pickDomParserMime(mimeType);
-        contentDoc = parser.parseFromString(sourceHtml, parserMime);
+        contentDoc = parser.parseFromString(sourceHtml, parserMime) as FrameDocument;
         if (contentDoc) (contentDoc as any)._mutable = true;
         // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
         // arrives separately for isEqualNode to compare.

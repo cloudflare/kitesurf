@@ -25,20 +25,9 @@ import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
-import { installStructuredCloneCompat } from "./structured-clone-compat.ts";
-import { createBrowserEnvIdl } from "./browser-env-idl.ts";
-import { installFileApiCompat } from "./file-api-compat.ts";
-import { installStreamsCompat } from "./streams-compat.ts";
-import { installWebMessagingCompat } from "./webmessaging-compat.ts";
-import { installWebCryptoCompat } from "./webcrypto-compat.ts";
-import { installClipboardCompat, type ClipboardCompatEnv } from "./clipboard-compat.ts";
-import { installPermissionsCompat } from "./permissions-compat.ts";
-import { installWebLocks } from "./web-locks.ts";
-import { installCookieStore } from "./cookie-store.ts";
-import { installNavigatorCompat } from "./navigator-compat.ts";
-import { installWindowCompat } from "./window-compat.ts";
 import { installXhr } from "./xhr-idl.ts";
 import { installLazyAbortController, patchAbortSignalInterface } from "./abort-idl.ts";
+import { createBrowserEnvIdl } from "./browser-env-idl.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
@@ -47,16 +36,28 @@ import {
   ksGlobalByKey,
   shimEventCtor,
   state,
-  type ShimEventCtors,
 } from "./state.ts";
-import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
 import {
   fetchGatedJsonModule,
   fetchGatedModuleSource,
   fetchGatedTextModule,
+  recordResolvedModuleSpecifier,
   releaseBlobModule,
+  resolveActiveRuntimeImportMap,
   retainBlobModule,
 } from "./inserted-scripts.ts";
+import { installFileApiCompat } from "./file-api-compat.ts";
+import { installStreamsCompat } from "./streams-compat.ts";
+import { installStructuredCloneCompat } from "./structured-clone-compat.ts";
+import { installWebMessagingCompat } from "./webmessaging-compat.ts";
+import { installWebCryptoCompat } from "./webcrypto-compat.ts";
+import { installClipboardCompat, type ClipboardCompatEnv } from "./clipboard-compat.ts";
+import { installPermissionsCompat } from "./permissions-compat.ts";
+import { installWebLocks } from "./web-locks.ts";
+import { installCookieStore } from "./cookie-store.ts";
+import { installNavigatorCompat } from "./navigator-compat.ts";
+import { installWindowCompat } from "./window-compat.ts";
+import { installSecurityCompat } from "./security-compat.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
@@ -783,7 +784,12 @@ export function installGlobals(
   }
   if (!ksGlobal.__ks_resolve_import_map) {
     ksGlobal.__ks_resolve_import_map = function (spec: unknown, referrerUrl?: string): string {
-      return resolveImportMap(spec, referrerUrl || ksGlobal.location?.href || "about:blank");
+      const ref = referrerUrl || ksGlobal.location?.href || "about:blank";
+      const specText = String(spec);
+      const runtimeResolved = resolveActiveRuntimeImportMap(specText, ref);
+      const resolved = runtimeResolved !== null ? runtimeResolved : resolveImportMap(spec, ref);
+      recordResolvedModuleSpecifier(specText, ref);
+      return resolved;
     };
   }
   if (!ksGlobal.__ks_import) {
@@ -888,6 +894,7 @@ export function installGlobals(
       }
     } catch {}
     globalThis.history = win.history;
+    if ((win as any).navigation) (globalThis as any).navigation = (win as any).navigation;
     ksGlobal.self = win;
     try {
       ksGlobal.postMessage = function (...a: any[]) {
@@ -1636,6 +1643,7 @@ export function installGlobals(
       queuePortTask,
       () => !state.scriptExecutionDisabled,
       ks_is_bridged,
+      (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget,
     );
 
     for (const eventName of Object.keys(built)) {
@@ -1674,6 +1682,11 @@ export function installGlobals(
     if (built.CSSStartingStyleRule) {
       ksGlobalByKey.CSSStartingStyleRule = built.CSSStartingStyleRule;
     }
+    if (built.DataTransfer) ksGlobalByKey.DataTransfer = built.DataTransfer;
+    if (built.DataTransferItem) ksGlobalByKey.DataTransferItem = built.DataTransferItem;
+    if (built.DataTransferItemList) ksGlobalByKey.DataTransferItemList = built.DataTransferItemList;
+    if (built.ClipboardEvent) ksGlobalByKey.ClipboardEvent = built.ClipboardEvent;
+    if (built.VTTCue) ksGlobalByKey.VTTCue = built.VTTCue;
     if (built.AnimationEffect) ksGlobal.AnimationEffect = built.AnimationEffect;
     if (built.KeyframeEffect) ksGlobal.KeyframeEffect = built.KeyframeEffect;
     if (built.AnimationTimeline) ksGlobal.AnimationTimeline = built.AnimationTimeline;
@@ -1698,6 +1711,7 @@ export function installGlobals(
     if (built.Element) globalThis.Element = built.Element;
     if (built.HTMLElement) globalThis.HTMLElement = built.HTMLElement;
     if (built.Node) globalThis.Node = built.Node;
+    if (built.CloseWatcher) globalThis.CloseWatcher = built.CloseWatcher;
     if (built.Window) globalThis.Window = built.Window;
     if (built.ModelContext) globalThis.ModelContext = built.ModelContext;
     if (built.Tool) Reflect.set(globalThis, "Tool", built.Tool);
@@ -1820,9 +1834,44 @@ export function installGlobals(
       "PageSwapEvent",
       "PageRevealEvent",
       "ProgressEvent",
+      "DOMPointReadOnly",
+      "DOMPoint",
+      "DOMQuad",
+      "DOMMatrixReadOnly",
+      "DOMMatrix",
+      "WebKitCSSMatrix",
+      "TextMetrics",
+      "ImageData",
+      "OffscreenCanvas",
+      "OffscreenCanvasRenderingContext2D",
+      "ImageBitmapRenderingContext",
+      "ElementInternals",
+      "CustomStateSet",
+      "CustomElementRegistry",
+      "Navigation",
+      "NavigateEvent",
+      "NavigationHistoryEntry",
+      "NavigationDestination",
+      "NavigationTransition",
+      "NavigationActivation",
+      "NavigationCurrentEntryChangeEvent",
+      "NavigationPrecommitController",
+      "MediaError",
+      "TimeRanges",
+      // AudioTrack/AudioTrackList/VideoTrack/VideoTrackList are stubs: the shim builds no
+      // track objects, so they are installed from the stub list instead.
       "MediaQueryList",
       "MediaQueryListEvent",
+      "CSSRuleList",
+      "StyleSheetList",
+      "CSSStyleProperties",
+      "CSSPageDescriptors",
+      "DOMStringList",
+      "HTMLAllCollection",
       "Sanitizer",
+      "NodeRange",
+      "CaretPosition",
+      "ViewTransition",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -1859,6 +1908,8 @@ export function installGlobals(
       "CSSKeyframeRule",
       "CSSCounterStyleRule",
       "CSSStyleDeclaration",
+      "CSSScopeRule",
+      "CSSNestedDeclarations",
       "MediaList",
       "StyleSheet",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
@@ -1958,11 +2009,17 @@ export function installGlobals(
           navigationUrl:
             win && win.location && typeof win.location.href === "string" ? win.location.href : "",
           EventTarget: ksGlobal.EventTarget,
+          Event: shimEventCtor("Event"),
         },
         options.resourceTimings ?? [],
       );
       setFetchTimingHook((sample) => recordResourceTiming(sample));
       resetKeepaliveInflightBytes();
+      try {
+        if (typeof built.installTextEncodingShims === "function") {
+          built.installTextEncodingShims(ksGlobal);
+        }
+      } catch {}
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
     if (typeof globalThis.MutationObserver !== "function") {
@@ -4224,7 +4281,6 @@ export function installGlobals(
       "CanvasGradient",
       "CanvasPattern",
       "CanvasRenderingContext2D",
-      "CloseWatcher",
       "CommandEvent",
       "CustomElementRegistry",
       "CustomStateSet",
@@ -4460,6 +4516,7 @@ export function installGlobals(
       }),
       dispatchTrustedEvent: compatDispatchTrusted,
     });
+    installSecurityCompat({ global: ksGlobalByKey, window: win, Event: compatEvent });
     state.resetCompatState = () => {
       try {
         webLocksHandle.releaseClient();
@@ -4573,6 +4630,7 @@ export function installGlobals(
       "Node",
       "Window",
       "EventTarget",
+      "CloseWatcher",
       "Text",
       "Comment",
       "CharacterData",
@@ -4731,20 +4789,28 @@ export function installGlobals(
       "DOMMatrix",
       "DOMMatrixReadOnly",
       "WebKitCSSMatrix",
+      "navigation",
+      "ResizeObserver",
+      "ResizeObserverEntry",
+      "ResizeObserverSize",
       "ToggleEvent",
       "CommandEvent",
       "FormDataEvent",
       "PageSwapEvent",
       "PageRevealEvent",
       "ProgressEvent",
-      "ResizeObserver",
-      "ResizeObserverEntry",
-      "ResizeObserverSize",
       "Sanitizer",
-      "Screen",
-      "VisualViewport",
+      "NodeRange",
+      "CaretPosition",
+      "ViewTransition",
+      "CSSStyleProperties",
+      "CSSPageDescriptors",
+      "StyleSheetList",
       "MediaQueryList",
       "MediaQueryListEvent",
+      "Screen",
+      "VisualViewport",
+      "CloseEvent",
       "WebSocket",
       "XMLHttpRequest",
       "XMLHttpRequestEventTarget",

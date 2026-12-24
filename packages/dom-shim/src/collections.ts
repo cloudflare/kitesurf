@@ -21,6 +21,7 @@ import {
   hitTestElementsViaPaint,
   elementFor,
   elementDocument,
+  nodeFor,
   setCollectionsClasses,
   shadowRootModes,
   shadowRootOptions,
@@ -86,7 +87,7 @@ import {
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
-import { cheapHit, layoutMode } from "./layout/cheap.js";
+import { cheapHit, cheapHitAll, isPointInViewport, layoutMode } from "./layout/cheap.js";
 import { Element, getHTMLOf, HTMLInputElement } from "./element/index.js";
 import type { HTMLOptionElement, HTMLSelectElement } from "./element/forms/select.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
@@ -482,6 +483,7 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
   const px = Number(x);
   const py = Number(y);
   if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  if (!isPointInViewport(px, py)) return null;
   if (hitTestViaPaint) {
     try {
       const id = hitTestViaPaint(px, py);
@@ -492,7 +494,7 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
   const dx = px + scroll.x;
   const dy = py + scroll.y;
   if (layoutMode() === "off") {
-    const id = cheapHit(dx, dy);
+    const id = cheapHit(px, py);
     if (id < 0) return null;
     return elementFor(id);
   }
@@ -507,10 +509,84 @@ export function rawElementFromPoint(x: number, y: number): Element | null {
     // wasm panic.
   }
   try {
-    const id = cheapHit(dx, dy);
+    const id = cheapHit(px, py);
     if (id >= 0) return elementFor(id);
   } catch {}
   return null;
+}
+
+function caretShadowRoots(options: unknown): readonly ShadowRootImpl[] {
+  if (options === undefined || options === null) return [];
+  if (typeof options !== "object" && typeof options !== "function") {
+    throw new TypeError(
+      "Failed to execute 'caretPositionFromPoint' on 'Document': The provided value is not of type 'CaretPositionFromPointOptions'.",
+    );
+  }
+  const raw: unknown = Reflect.get(options, "shadowRoots");
+  if (raw === undefined || raw === null) return [];
+  if (
+    (typeof raw !== "object" && typeof raw !== "function") ||
+    typeof Reflect.get(raw, Symbol.iterator) !== "function"
+  ) {
+    throw new TypeError(
+      "Failed to execute 'caretPositionFromPoint' on 'Document': The 'shadowRoots' member is not iterable.",
+    );
+  }
+  const roots: ShadowRootImpl[] = [];
+  for (const root of raw as Iterable<unknown>) {
+    if (!(root instanceof ShadowRootImpl)) {
+      throw new TypeError(
+        "Failed to execute 'caretPositionFromPoint' on 'Document': The provided value is not of type 'ShadowRoot'.",
+      );
+    }
+    roots.push(root);
+  }
+  return roots;
+}
+
+function retargetCaretNode(
+  node: NodeBase,
+  offset: number,
+  roots: readonly ShadowRootImpl[],
+): { node: NodeBase; offset: number } {
+  let cur: NodeBase = node;
+  let host: Element | null = null;
+  while (true) {
+    const root = cur.getRootNode();
+    if (!(root instanceof ShadowRootImpl)) break;
+    const rootHost = root.host;
+    if (!rootHost) break;
+    if (!roots.includes(root)) host = rootHost;
+    cur = rootHost;
+  }
+  return host ? { node: host, offset: 0 } : { node, offset };
+}
+
+export function rawCaretPositionFromPoint(
+  x: number,
+  y: number,
+  options?: unknown,
+): { node: NodeBase; offset: number } | null {
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  const roots = caretShadowRoots(options);
+  if (!isPointInViewport(px, py)) return null;
+  if (layoutMode() === "off") return null;
+  const scroll = scrollOffset();
+  let raw: unknown;
+  try {
+    raw = dom.caretFromPoint(px + scroll.x, py + scroll.y);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(raw)) return null;
+  const id: unknown = raw[0];
+  const offset: unknown = raw[1];
+  if (typeof id !== "number" || typeof offset !== "number") return null;
+  const node = nodeFor(id);
+  if (!node) return null;
+  return retargetCaretNode(node, offset, roots);
 }
 
 function isShadowIncludingInclusiveAncestor(ancestor: NodeBase, node: NodeBase): boolean {
@@ -544,7 +620,7 @@ export function retargetToRoot(el: Element, contextRoot: NodeBase): Element {
 export function elementsFromPointForRoot(x: number, y: number, contextRoot: NodeBase): Element[] {
   const px = Number(x);
   const py = Number(y);
-  if (!Number.isFinite(px) || !Number.isFinite(py)) return [];
+  if (!isPointInViewport(px, py)) return [];
   const scroll = scrollOffset();
   const dx = px + scroll.x;
   const dy = py + scroll.y;
@@ -558,14 +634,16 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
       out.push(retargeted);
     }
   };
+  if (layoutMode() === "off") {
+    const ids = cheapHitAll(px, py);
+    for (const id of ids) pushRetargeted(elementFor(id));
+    return out;
+  }
   if (layoutMode() !== "off" && hitTestElementsViaPaint) {
     try {
       const ids = hitTestElementsViaPaint(px, py);
       if (ids !== null) {
-        for (let i = 0; i < ids.length; i++) {
-          const id = ids[i];
-          pushRetargeted(id === undefined ? null : elementFor(id));
-        }
+        for (const id of ids) pushRetargeted(elementFor(id));
         return out;
       }
     } catch {}

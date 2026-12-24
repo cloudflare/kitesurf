@@ -5,7 +5,7 @@
 // Gates and runs scripts inserted after parsing.
 // Every inline insert and external fetch passes the shared script gate before it runs.
 
-import { scriptSourceDigest, type ModuleType } from "@kitesurf/script-gate";
+import { isJavaScriptMime, scriptSourceDigest, type ModuleType } from "@kitesurf/script-gate";
 import type { ModulePreloadPin } from "@kitesurf/jsrpc-types/page-script";
 import { ks_eval_page, ks_eval_page_at, ks_import } from "./wasm-glue.js";
 import { globalizeForBoa } from "./boa-classic.ts";
@@ -37,6 +37,13 @@ import {
   reportOnly,
 } from "./script-policy.ts";
 import { state } from "./state.ts";
+import { getActiveImportMapIntegrity, registerRuntimeImportMap } from "./runtime-import-map.ts";
+
+export {
+  recordResolvedModuleSpecifier,
+  resetRuntimeImportMap,
+  resolveActiveRuntimeImportMap,
+} from "./runtime-import-map.ts";
 
 // Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
 // apps insert ~70): the byte budget only applies after a fetch, and every element gets its
@@ -96,6 +103,14 @@ function fireLifecycle(nodeId: number, success: boolean): void {
   );
 }
 
+function fireLifecycleLater(nodeId: number, success: boolean): void {
+  nativeSetTimeout(() => {
+    try {
+      fireLifecycle(nodeId, success);
+    } catch {}
+  }, 0);
+}
+
 export interface InsertedScriptInfo {
   id: number;
   src: string;
@@ -104,6 +119,50 @@ export interface InsertedScriptInfo {
   nonce?: string;
   crossOrigin?: string | null;
   written?: boolean;
+}
+
+export type ScriptKind = "classic" | "module" | "importmap" | "ignore";
+
+// The ASCII whitespace code units only. `String.prototype.trim` also strips \u00A0 and \u3000,
+// which HTML does not treat as whitespace here.
+const ASCII_WHITESPACE_EDGES = /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g;
+
+export function stripAsciiWhitespace(value: string): string {
+  return value.replace(ASCII_WHITESPACE_EDGES, "");
+}
+
+// ASCII-only lowercasing: `toLowerCase` folds non-ASCII code points, so "MODULE" and "module"
+// must compare while a Turkish dotless i or a Kelvin sign must not.
+const ASCII_UPPER = /[A-Z]/g;
+
+function asciiLower(value: string): string {
+  return value.replace(ASCII_UPPER, (char) => String.fromCharCode(char.charCodeAt(0) + 0x20));
+}
+
+function isJavaScriptType(lower: string): boolean {
+  // isJavaScriptMime parses Content-Type syntax; a script type is one bare essence, so header
+  // parameters and comma-separated values must not match it.
+  return !lower.includes(";") && !lower.includes(",") && isJavaScriptMime(lower);
+}
+
+// HTML §4.12.1.1 "prepare the script element", plus the import maps type rules. A `type` with
+// surrounding whitespace is stripped and may run; `importmap` is matched before stripping, so
+// `type="importmap "` is ignored as an unknown type.
+export function classifyScriptElement(attrs: {
+  readonly type: string | null | undefined;
+}): ScriptKind {
+  const type = attrs.type ?? null;
+  if (type === "" || type === null) return "classic";
+  if (asciiLower(type) === "importmap") return "importmap";
+  const lower = asciiLower(stripAsciiWhitespace(type));
+  if (lower === "module") return "module";
+  return isJavaScriptType(lower) ? "classic" : "ignore";
+}
+
+export function resetInsertedScriptTracking(): void {
+  startedScriptIds.clear();
+  insertedBytes = 0;
+  insertedCount = 0;
 }
 
 // A document.write'd script is parser-inserted, so it runs in write order,
@@ -209,7 +268,6 @@ export async function drainWrittenScripts(timeoutMs: number): Promise<boolean> {
 // descendant script fetch options do, but not its integrity; a preload can supply its own pin.
 const moduleFetchNonces = new Map<string, string | null>();
 let modulePreloadIntegrity = new Map<string, string | null>();
-
 export function setModulePreloadPins(pins: readonly ModulePreloadPin[]): void {
   modulePreloadIntegrity = new Map(pins.map(({ url, integrity }) => [url, integrity]));
 }
@@ -226,7 +284,11 @@ function moduleGateAttributes(
       : (moduleFetchNonces.get(referrer) ?? null);
   return {
     nonce,
-    integrity: entry?.integrity || modulePreloadIntegrity.get(url) || null,
+    integrity:
+      entry?.integrity ||
+      modulePreloadIntegrity.get(url) ||
+      getActiveImportMapIntegrity(url) ||
+      null,
     parser: entry?.parser === true,
   };
 }
@@ -495,13 +557,18 @@ function runInsertedModuleScript(info: InsertedScriptInfo): void {
 
 export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const rawSrc = info.src;
-  if (info.type === "module") {
+  const kind = classifyScriptElement({ type: info.type });
+  // An unknown type returns before the element is marked: it never runs and never fetches.
+  if (kind === "ignore" || (info.id >= 0 && startedScriptIds.has(info.id))) return;
+  if (kind === "module") {
+    // The flag is set before the import starts, so a re-insert is inert.
+    if (info.id >= 0) startedScriptIds.add(info.id);
     runInsertedModuleScript(info);
     return;
   }
+  if (kind !== "classic") return;
   const url = resolveUrl(rawSrc);
   if (!url) return;
-  if (info.id >= 0 && startedScriptIds.has(info.id)) return;
   if (insertedCount >= MAX_INSERTED_SCRIPTS) {
     console.warn(
       `[ks-inserted-script] budget: skipping ${url} (cap ${MAX_INSERTED_SCRIPTS} per navigate)`,
@@ -582,9 +649,17 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
       });
 
       const cs = getInternalState();
+      // HTML §4.12.1.1 step 7: a shadow-tree script leaves currentScript null, and a nested insert
+      // restores the enclosing script's frame when it finishes instead of clearing it.
+      const prevSrc = cs.currentScriptSrc;
+      const prevDomIndex = cs.currentScriptDomIndex;
+      const prevBodyKey = cs.currentScriptBodyKey;
+      const prevRawSrc = cs.currentScriptRawSrc;
+      const prevNodeId = cs.currentScriptNodeId;
       if (info.written) writtenExecuting++;
       try {
-        if (!isInShadowTree(info.id)) cs.setCurrentScript?.(url, -1, "", rawSrc, info.id);
+        if (isInShadowTree(info.id)) cs.setCurrentScript?.(null);
+        else cs.setCurrentScript?.(url, -1, "", rawSrc, info.id);
         if (bakedModule) {
           await runBaked(bakedModule);
           sendUpstreamEvent({
@@ -603,7 +678,9 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
         outcome = "load";
       } finally {
         try {
-          if (cs.endClassicScript) await cs.endClassicScript();
+          if (prevSrc !== undefined) {
+            cs.setCurrentScript?.(prevSrc, prevDomIndex, prevBodyKey, prevRawSrc, prevNodeId);
+          } else if (cs.endClassicScript) await cs.endClassicScript();
           else cs.setCurrentScript?.(null);
         } catch {}
         if (info.written) writtenExecuting--;
@@ -631,4 +708,43 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
 
   if (info.written) queueWrittenScript(body, false);
   else void body();
+}
+
+export interface InsertedImportMapInfo extends InsertedScriptInfo {
+  readonly source?: string;
+}
+
+// Registers an inline `<script type="importmap">` for the rest of the document, or fires error
+// for an external or unparseable one. The element is marked started either way, so changing its
+// type later cannot run it as a classic script.
+export function processInsertedImportMap(info: InsertedImportMapInfo): void {
+  if (classifyScriptElement({ type: info.type }) !== "importmap") return;
+  if (info.id >= 0) startedScriptIds.add(info.id);
+  const warn = (message: string): void => {
+    try {
+      console.warn(message);
+    } catch {}
+  };
+  const fail = (reason: string): void => {
+    warn("[ks-inserted-script] import map rejected: " + reason);
+    fireLifecycleLater(info.id, false);
+  };
+  if (info.src !== "") {
+    fail("an import map cannot have a src attribute");
+    return;
+  }
+  let warnings: string[];
+  try {
+    warnings = registerRuntimeImportMap(
+      info.source ?? "",
+      state.documentUrl || state.pageUrl || "about:blank",
+    ).warnings;
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+    return;
+  }
+  for (const warning of warnings) {
+    warn("[ks-inserted-script] import map: " + warning);
+  }
+  fireLifecycleLater(info.id, true);
 }

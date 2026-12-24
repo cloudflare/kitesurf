@@ -18,6 +18,12 @@ import {
   HTML_NS,
 } from "./constants.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
+import {
+  CloseWatcher,
+  notifyCloseWatcherUserActivation,
+  processCloseWatcherCloseRequest,
+  resetCloseWatcherManager,
+} from "./close-watcher.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
 import { installFastpath } from "./fastpath.js";
@@ -55,6 +61,7 @@ import {
 } from "./state.js";
 import { MutationRecord, MutationObserverImpl } from "./mutations/observer.js";
 import {
+  registerTreeMutationHooks,
   KsEventTarget,
   NodeBase,
   CharacterDataNode,
@@ -63,7 +70,6 @@ import {
   DocumentTypeNode,
   GenericNode,
   applyNodeInfo,
-  registerTreeMutationHooks,
 } from "./node-base.js";
 import {
   BRANDED_NODE,
@@ -84,20 +90,28 @@ import {
   Element,
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
+  ValidityStateImpl,
+  HTMLInputElement,
   HTMLStyleElement,
   HTMLTemplateElement,
+  MEDIA_IDL_INTERFACES,
   installShadowRootIdlGaps,
   installTemplateIdlGaps,
   resolvedAssignedSlotFor,
-  ValidityStateImpl,
-  resolveElementClass,
-  declaredElementNamespace,
-  MEDIA_IDL_INTERFACES,
-  SVG_ELEMENT_INTERFACES,
-  SVG_TYPES,
-  HTMLInputElement,
   getTopModalDialog,
   setFocusContextHooks,
+  wrapHtmlElementConstructor,
+  resolveElementClass,
+  declaredElementNamespace,
+  runCloneSteps,
+  runCloneStepsDeep,
+  parseFragmentInContext,
+  installIdlHandlersOn,
+  InternalElementCtorToken,
+  notifyImageResults,
+  notifyStylesheetResults,
+  onImageInserted,
+  applyDeclarativeShadowRoots,
   setToggleEventConstructor,
   setFormDataEventConstructor,
   markSelectPresent,
@@ -109,72 +123,14 @@ import {
   pruneDisconnectedPopovers,
   pruneDisconnectedDialogs,
   registerElementClickHook,
-  wrapHtmlElementConstructor,
-  runCloneSteps,
-  runCloneStepsDeep,
-  parseFragmentInContext,
-  installIdlHandlersOn,
-  InternalElementCtorToken,
-  notifyImageResults,
-  notifyStylesheetResults,
-  onImageInserted,
-  applyDeclarativeShadowRoots,
   DOMRect,
   DOMRectReadOnly,
   DOMRectList,
+  SVG_ELEMENT_INTERFACES,
+  SVG_TYPES,
 } from "./element/index.js";
 import { installTextEncodingShims } from "./text-encoding.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
-import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
-import { installSanitizerApi, sanitizeTree } from "./sanitizer.js";
-import {
-  CloseWatcher,
-  notifyCloseWatcherUserActivation,
-  processCloseWatcherCloseRequest,
-  resetCloseWatcherManager,
-} from "./close-watcher.js";
-import { KsFormDataEvent } from "./form-data.js";
-import { createDragClipboardCompat } from "./events/drag-clipboard-compat.js";
-import {
-  getEffectivePointerCaptureTarget,
-  onNodeDisconnected,
-  resetPointerCapture,
-  setPointerCaptureDispatcher,
-} from "./events/pointer-capture-live.js";
-import { invokeButtonCommand } from "./element/forms/button.js";
-import { installFocusManagement } from "./focus-management.js";
-import {
-  CustomElementRegistry,
-  finalizeCustomElementRegistryInterface,
-  createGlobalCustomElementRegistry,
-  isValidCustomElementName,
-  getNodeCustomElementRegistry,
-  setNodeCustomElementRegistry,
-} from "./custom-element-registry-idl.js";
-import { VTTCue } from "./element/media.js";
-import {
-  MEDIA_QUERY_CSSOM_INTERFACES,
-  createMatchMedia,
-  evaluateMediaQueryList,
-} from "./media-query-cssom.js";
-import { createRegisterProperty } from "./css-property-registration.js";
-import { linkModernCssRuleParents } from "./cssom-modern-rules.js";
-import { cssEscape, installCssNamespace, patchStyleSheetProperties } from "./cssom-compat.js";
-import {
-  DOMPointReadOnly,
-  DOMPoint,
-  DOMQuad,
-  DOMMatrixReadOnly,
-  DOMMatrix,
-  finalizeGeometryInterfaces,
-} from "./geometry.js";
-import {
-  ElementInternals,
-  CustomStateSet,
-  finalizeElementInternalsInterfaces,
-  attachElementInternals,
-  createElementInternals,
-} from "./internals.js";
 import {
   AbstractRangeImpl,
   RangeImpl,
@@ -233,13 +189,6 @@ import {
   KsTransitionEvent,
   KsAnimationEvent,
   KsBeforeUnloadEventInterface,
-  KsToggleEvent,
-  KsCommandEvent,
-  KsPageSwapEvent,
-  KsPageRevealEvent,
-  KsProgressEvent,
-  installDeviceEventHandlers,
-  setPointerEventSecureContext,
   KsDeviceMotionEvent,
   KsDeviceMotionEventAcceleration,
   KsDeviceMotionEventRotationRate,
@@ -261,7 +210,15 @@ import {
   KsCompositionEvent,
   KsInputEvent,
   KsKeyboardEvent,
+  KsToggleEvent,
+  KsCommandEvent,
+  KsPageSwapEvent,
+  KsPageRevealEvent,
+  KsProgressEvent,
+  installDeviceEventHandlers,
+  setPointerEventSecureContext,
 } from "./events/event.js";
+import { KsFormDataEvent } from "./form-data.js";
 import { CSS_TYPED_OM_GLOBALS } from "./css-typed-om.js";
 import {
   CanvasGradientShim,
@@ -273,11 +230,57 @@ import {
   finalizeCanvasInterfaces,
 } from "./canvas2d.js";
 import {
+  DOMPointReadOnly,
+  DOMPoint,
+  DOMQuad,
+  DOMMatrixReadOnly,
+  DOMMatrix,
+  finalizeGeometryInterfaces,
+} from "./geometry.js";
+import {
   OffscreenCanvas,
   OffscreenCanvasRenderingContext2D,
   ImageBitmapRenderingContext,
   finalizeOffscreenCanvasInterfaces,
 } from "./offscreen-canvas.js";
+import {
+  ElementInternals,
+  CustomStateSet,
+  finalizeElementInternalsInterfaces,
+  attachElementInternals,
+  createElementInternals,
+} from "./internals.js";
+import {
+  CustomElementRegistry,
+  finalizeCustomElementRegistryInterface,
+  createGlobalCustomElementRegistry,
+  isValidCustomElementName,
+  getNodeCustomElementRegistry,
+  setNodeCustomElementRegistry,
+} from "./custom-element-registry-idl.js";
+import { NAVIGATION_INTERFACES, createNavigation } from "./navigation.js";
+import {
+  MEDIA_QUERY_CSSOM_INTERFACES,
+  createMatchMedia,
+  evaluateMediaQueryList,
+} from "./media-query-cssom.js";
+import {
+  getEffectivePointerCaptureTarget,
+  onNodeDisconnected,
+  resetPointerCapture,
+  setPointerCaptureDispatcher,
+} from "./events/pointer-capture-live.js";
+import { createDragClipboardCompat } from "./events/drag-clipboard-compat.js";
+import { invokeButtonCommand } from "./element/forms/button.js";
+import { createRegisterProperty } from "./css-property-registration.js";
+import { linkModernCssRuleParents } from "./cssom-modern-rules.js";
+import { VTTCue } from "./element/media.js";
+import { installFocusManagement } from "./focus-management.js";
+import { cssEscape, installCssNamespace, patchStyleSheetProperties } from "./cssom-compat.js";
+import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
+import { installSanitizerApi, sanitizeTree } from "./sanitizer.js";
+import { installMiscWebApiIdlGaps, createCaretPosition } from "./misc-web-apis.js";
+import { ViewTransition } from "./view-transition.js";
 import {
   cache,
   liveWrapper,
@@ -652,7 +655,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   cache.set(DOCUMENT_ID, document);
   setDocumentImpl(document);
 
-  const { window, Window } = installWindow(document);
+  const { window, Window } = installWindow(document, createNavigation);
   installNamedPropertiesObject();
   const startupScan: KsStartupScan = dom.startupScan();
   installInitialNamedGlobals(startupScan.namedIds);
@@ -669,6 +672,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
   });
 
+  installShadowRootIdlGaps(ShadowRootImpl.prototype);
+  installTemplateIdlGaps(HTMLTemplateElement.prototype);
   const coreDomInterfaces = installCoreDomIdlGaps({
     Node: NodeBase,
     CharacterData: CharacterDataNode,
@@ -679,6 +684,12 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     Document: DetachedDocument,
     DocumentImpl,
     ShadowRoot: ShadowRootImpl,
+    createCaretPosition: (offsetNode, offset) => {
+      if (!(offsetNode instanceof NodeBase)) {
+        throw new TypeError("CaretPosition offsetNode must be a Node");
+      }
+      return createCaretPosition(offsetNode, offset);
+    },
     createDocumentTimeline: () => new KsDocumentTimeline(),
   });
   const sanitizerApi = installSanitizerApi({
@@ -709,12 +720,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       },
     },
   });
-  installShadowRootIdlGaps(ShadowRootImpl.prototype);
-  installTemplateIdlGaps(HTMLTemplateElement.prototype);
-  installTreeMutationHooks(dom, nodeFor);
   setPointerEventSecureContext(true);
   setPointerCaptureDispatcher(dispatchTrustedEvent);
   registerNamedDocumentResetHook("livePointerCapture", resetPointerCapture);
+  linkModernCssRuleParents({
+    CSSRule: CSSRuleInterface,
+    CSSGroupingRule: CSSOM_GLOBALS.CSSGroupingRule,
+  });
   if (!buttonCommandHookRegistered) {
     buttonCommandHookRegistered = true;
     registerElementClickHook((el) => {
@@ -730,8 +742,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     ShadowRootProto: ShadowRootImpl.prototype,
     getActiveElement: () => activeElement,
   });
-  setFormDataEventConstructor(KsFormDataEvent);
-  setToggleEventConstructor(KsToggleEvent);
   Object.defineProperty(NodeBase.prototype, "assignedSlot", {
     configurable: true,
     enumerable: true,
@@ -739,14 +749,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       return resolvedAssignedSlotFor(this._id);
     },
   });
-  linkModernCssRuleParents({
-    CSSRule: CSSRuleInterface,
-    CSSGroupingRule: CSSOM_GLOBALS.CSSGroupingRule,
-  });
   patchStyleSheetProperties({
     styleElementPrototype: HTMLStyleElement.prototype,
     styleSheetPrototype: CSSOM_GLOBALS.StyleSheet.prototype,
   });
+  setFormDataEventConstructor(KsFormDataEvent);
+  setToggleEventConstructor(KsToggleEvent);
+  installTreeMutationHooks(dom, nodeFor);
   installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
@@ -898,6 +907,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeOffscreenCanvasInterfaces();
   finalizeElementInternalsInterfaces();
   finalizeCustomElementRegistryInterface();
+  const miscApis = installMiscWebApiIdlGaps({
+    AbstractRange: AbstractRangeImpl,
+    Range: RangeImpl,
+    StaticRange: StaticRangeImpl,
+  });
   const touchDataTransferCompat = createDragClipboardCompat(KsDragEvent);
 
   const bag = {
@@ -961,17 +975,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HTMLElement,
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
-    wrapHtmlElementConstructor,
-    CustomElementRegistry,
-    createGlobalCustomElementRegistry,
-    isValidCustomElementName,
-    getNodeCustomElementRegistry,
-    setNodeCustomElementRegistry,
     ...SVG_ELEMENT_INTERFACES,
     svgElementInterfaces: SVG_ELEMENT_INTERFACES,
     svgTypes: SVG_TYPES,
     ...MEDIA_IDL_INTERFACES,
     VTTCue,
+    ...NAVIGATION_INTERFACES,
+    ...MEDIA_QUERY_CSSOM_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
     CloseWatcher,
@@ -986,6 +996,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HTMLAllCollection: coreDomInterfaces.HTMLAllCollection,
     Document: DetachedDocument,
     XMLDocument,
+    ViewTransition,
     DocumentType: DocumentTypeNode,
     DOMImplementation: DOMImplementationCls,
     HTMLCollection: HtmlCollectionCls,
@@ -1010,9 +1021,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CSSRule: CSSRuleInterface,
     ...(CSSOM_GLOBALS as Omit<typeof CSSOM_GLOBALS, "CSSStyleSheet" | "CSSRule">),
     ...CSS_TYPED_OM_GLOBALS,
-    ...MEDIA_QUERY_CSSOM_INTERFACES,
-    createMatchMedia,
-    evaluateMediaQueryList,
     Path2D,
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,
@@ -1032,6 +1040,15 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CustomStateSet,
     attachElementInternals,
     createElementInternals,
+    CustomElementRegistry,
+    createGlobalCustomElementRegistry,
+    isValidCustomElementName,
+    getNodeCustomElementRegistry,
+    setNodeCustomElementRegistry,
+    wrapHtmlElementConstructor,
+    createMatchMedia,
+    evaluateMediaQueryList,
+    ...miscApis,
     DOMRect,
     DOMRectReadOnly,
     DOMRectList,
@@ -1119,6 +1136,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   return bag;
 };
 
+/** True for real DOM node instances from this shim, never plain duck-typed objects. */
 // The DOM shim's tree-mutation hooks: what insert, remove, move and adopt must settle outside
 // the node tree itself. Exported so a harness that installs the state without buildDocument can
 // register the same hooks.
@@ -1173,7 +1191,6 @@ export function installTreeMutationHooks(
   });
 }
 
-/** True for real DOM node instances from this shim, never plain duck-typed objects. */
 export function isDomNode(value: unknown): boolean {
   if (value === null || typeof value !== "object") return false;
   return (

@@ -8,6 +8,7 @@
 // Named-globals helpers live at module scope.
 
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "./style-declaration.js";
+import type { NavigationController, NavigationHost } from "./navigation.js";
 import {
   ksGlobal,
   ksGlobalByKey,
@@ -367,11 +368,17 @@ interface ParentWindowStub {
 export type ShimWindow = ReturnType<typeof installWindow>["windowObj"];
 
 // The return type is the window literal's own, inferred inside buildWindow.
-export function installWindow(document: DocumentImpl): ReturnType<typeof buildWindow> {
-  return buildWindow(document);
+export function installWindow(
+  document: DocumentImpl,
+  createNav?: (host: NavigationHost) => NavigationController,
+): ReturnType<typeof buildWindow> {
+  return buildWindow(document, createNav);
 }
 
-function buildWindow(document: DocumentImpl) {
+function buildWindow(
+  document: DocumentImpl,
+  createNav?: (host: NavigationHost) => NavigationController,
+) {
   type HistoryEntry = {
     url: string;
     state: unknown;
@@ -437,6 +444,52 @@ function buildWindow(document: DocumentImpl) {
     return targetHref;
   };
 
+  const MAX_HISTORY_ENTRIES = 1000;
+  const trimHistoryStack = () => {
+    if (historyStack.length <= MAX_HISTORY_ENTRIES) return;
+    const drop = historyStack.length - MAX_HISTORY_ENTRIES;
+    historyStack.splice(0, drop);
+    historyIndex = Math.max(0, historyIndex - drop);
+  };
+
+  const navController = createNav
+    ? createNav({
+        getCurrentUrl,
+        getDocumentUrl,
+        setCurrentUrl: setCurrentUrl ?? undefined,
+        onHistoryCommit: (navigationType, url, currentIndex) => {
+          // Classic history.state and Navigation API entry.getState() are separate slots
+          // (HTML §7.4.2.1); a navigation.navigate() commit leaves classic history.state null.
+          if (navigationType === "push") {
+            const current = historyStack[historyIndex];
+            if (current) {
+              current.scrollX = windowObj.scrollX;
+              current.scrollY = windowObj.scrollY;
+            }
+            historyStack.length = historyIndex + 1;
+            historyStack.push({ url, state: null, scrollX: 0, scrollY: 0 });
+            historyIndex = historyStack.length - 1;
+            trimHistoryStack();
+          } else if (navigationType === "replace") {
+            const current = historyStack[historyIndex];
+            historyStack[historyIndex] = {
+              url,
+              state: null,
+              scrollX: current?.scrollX ?? 0,
+              scrollY: current?.scrollY ?? 0,
+            };
+          } else if (
+            navigationType === "traverse" &&
+            currentIndex >= 0 &&
+            currentIndex < historyStack.length
+          ) {
+            historyIndex = currentIndex;
+          }
+        },
+        scrollTo: (x, y) => windowObj.scrollTo(x, y),
+      })
+    : null;
+
   const history = {
     get state() {
       return historyStack[historyIndex]?.state ?? null;
@@ -469,6 +522,7 @@ function buildWindow(document: DocumentImpl) {
       });
       historyIndex = historyStack.length - 1;
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
+      navController?.syncPush(target);
     },
     replaceState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "replaceState");
@@ -480,6 +534,7 @@ function buildWindow(document: DocumentImpl) {
         scrollY: current?.scrollY ?? 0,
       };
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
+      navController?.syncReplace(target);
     },
     go(n?: number) {
       const delta = n == null ? 0 : Number(n) | 0;
@@ -499,6 +554,7 @@ function buildWindow(document: DocumentImpl) {
       if (setCurrentUrl) {
         setCurrentUrl(nextUrl, sameDoc ? "hash" : "historyApi");
       }
+      navController?.syncTraverse(target);
       if (nextEntry && scrollRestoration !== "manual") {
         windowObj.scrollTo(nextEntry.scrollX, nextEntry.scrollY);
       }
@@ -552,6 +608,9 @@ function buildWindow(document: DocumentImpl) {
     },
     get history() {
       return history;
+    },
+    get navigation() {
+      return navController?.navigation;
     },
     get self(): WindowObj {
       return window;
@@ -1066,6 +1125,9 @@ function buildWindow(document: DocumentImpl) {
     });
   }
 
+  Reflect.set(windowObj, "stop", function stop() {
+    navController?.abortOngoing();
+  });
   for (const m of ["blur", "close", "focus", "print", "stop", "captureEvents", "releaseEvents"]) {
     if (typeof Reflect.get(windowObj, m) === "function") continue;
     Reflect.set(windowObj, m, { [m]: function () {} }[m]);
