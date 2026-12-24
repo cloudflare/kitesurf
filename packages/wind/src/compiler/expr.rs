@@ -318,6 +318,9 @@ impl<'a> Compiler<'a> {
                 if let Some(folded) = self.fold_expr(expr) {
                     return self.emit_folded(dst, &folded, span);
                 }
+                if op == BinaryOp::Add && self.try_emit_add_chain(dst, expr, span)? {
+                    return Ok(());
+                }
                 if self.chain_length(expr, chains::ChainLink::Binary) > CHAIN_LOOP_THRESHOLD {
                     return self.emit_binary_chain(dst, expr, span);
                 }

@@ -4,12 +4,16 @@
 
 //! Iterative lowering for long binary, logical, and member chains.
 
+use smallvec::SmallVec;
+
+use crate::compiler::bytecode::ExtOp;
 use crate::compiler::emit::Compiler;
+use crate::compiler::scope::Resolved;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
-use super::CHAIN_LOOP_THRESHOLD;
+use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
 
 #[derive(Clone, Copy)]
 pub(super) enum ChainLink {
@@ -70,6 +74,119 @@ impl<'a> Compiler<'a> {
         self.compile_expr_to(cur, dst)?;
         self.bind_label(end_label);
         Ok(())
+    }
+
+    #[optimize(size)]
+    pub(super) fn try_emit_add_chain(
+        &mut self,
+        dst: u8,
+        root: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            ..
+        } = self.arena.expr(root).kind
+        else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.arena.expr(unwrap_paren(self.arena, left)).kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        let mut links: SmallVec<[(ExprId, ExprId); 16]> = SmallVec::new();
+        let mut cur = root;
+        while let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = self.arena.expr(cur).kind
+        {
+            links.push((left, right));
+            cur = unwrap_paren(self.arena, left);
+        }
+        links.reverse();
+        let mut parts: SmallVec<[ExprId; 16]> = SmallVec::new();
+        parts.push(cur);
+        for &(_, right) in &links {
+            parts.push(right);
+        }
+        let m = parts.len();
+        let Some(first_str) = (0..m).find(|&index| {
+            let inner = unwrap_paren(self.arena, parts[index]);
+            matches!(self.arena.expr(inner).kind, ExprKind::String(_))
+        }) else {
+            return Ok(false);
+        };
+        let items: SmallVec<[ExprId; 16]> = if first_str <= 1 {
+            parts
+        } else {
+            if 1 + (m - first_str) < 3 {
+                return Ok(false);
+            }
+            let mut items: SmallVec<[ExprId; 16]> = SmallVec::new();
+            items.push(links[first_str - 1].0);
+            items.extend_from_slice(&parts[first_str..]);
+            items
+        };
+        let count = items.len();
+        let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
+        if count > 64
+            || !self.window_allowed(count)
+            || used + count + 32 > usize::from(crate::compiler::emit::MAX_LOCAL_REG)
+        {
+            return Ok(false);
+        }
+        let mut last_effect = None;
+        for index in (0..count).rev() {
+            if !self.unaffected_by_add(items[index])? {
+                last_effect = Some(index);
+                break;
+            }
+        }
+        let mark = self.temp_mark();
+        let start = self.alloc_temps(count as u16, span)?;
+        for (index, &item) in items.iter().enumerate() {
+            let target = start + index as u8;
+            self.compile_expr_to(item, target)?;
+            if last_effect.is_some_and(|last| index < last)
+                && !is_add_safe_primitive(self.arena, item, 4)
+            {
+                self.emit_ext(ExtOp::ToAddPrim, u16::from(target), u32::from(target), span);
+            }
+        }
+        let payload = u32::from(start) | (u32::from(count as u8) << 8);
+        self.emit_ext(ExtOp::AddJoin, u16::from(dst), payload, span);
+        self.free_temps(mark);
+        Ok(true)
+    }
+
+    fn unaffected_by_add(&mut self, expr: ExprId) -> Result<bool, JsError> {
+        let inner = unwrap_paren(self.arena, expr);
+        if is_pure_literal(self.arena, inner) {
+            return Ok(true);
+        }
+        match self.arena.expr(inner).kind {
+            ExprKind::This => Ok(!self.ctx().checks_uninitialized_this),
+            ExprKind::Identifier(atom) => Ok(self.locals_are_private()
+                && matches!(
+                    self.resolve_name(atom)?,
+                    Resolved::Local {
+                        needs_tdz: false,
+                        ..
+                    } | Resolved::WideLocal {
+                        needs_tdz: false,
+                        ..
+                    }
+                )),
+            _ => Ok(false),
+        }
     }
 
     #[optimize(size)]
@@ -179,5 +296,39 @@ impl<'a> Compiler<'a> {
         self.emit_mov(dst, work, span);
         self.free_temps(mark);
         Ok(())
+    }
+}
+
+fn is_pure_literal(arena: &AstArena, expr: ExprId) -> bool {
+    matches!(
+        arena.expr(unwrap_paren(arena, expr)).kind,
+        ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::BigInt(_)
+    )
+}
+
+fn is_add_safe_primitive(arena: &AstArena, expr: ExprId, depth: u32) -> bool {
+    match &arena.expr(unwrap_paren(arena, expr)).kind {
+        ExprKind::Number(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::String(_)
+        | ExprKind::Boolean(_)
+        | ExprKind::Null
+        | ExprKind::Template { .. }
+        | ExprKind::Unary { .. }
+        | ExprKind::Update { .. }
+        | ExprKind::Binary { .. } => true,
+        ExprKind::Conditional {
+            consequent,
+            alternate,
+            ..
+        } if depth > 0 => {
+            is_add_safe_primitive(arena, *consequent, depth - 1)
+                && is_add_safe_primitive(arena, *alternate, depth - 1)
+        }
+        _ => false,
     }
 }

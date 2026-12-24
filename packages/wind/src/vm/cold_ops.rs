@@ -265,6 +265,7 @@ fn run_ext_step(
         | ExtOp::JmpIfNullish
         | ExtOp::JmpIfNotNullish
         | ExtOp::ToPropertyKey
+        | ExtOp::ToAddPrim
         | ExtOp::ToObject => run_family(vm, instr_pc, run_ops, host, op, args, pc, base),
         ExtOp::DeleteProp
         | ExtOp::DeleteElem
@@ -329,6 +330,7 @@ fn run_ext_step(
         | ExtOp::CreateArguments
         | ExtOp::RestParams
         | ExtOp::TemplateConcat
+        | ExtOp::AddJoin
         | ExtOp::GetTemplate
         | ExtOp::GetWideLocal
         | ExtOp::SetWideLocal => run_family(vm, instr_pc, run_args, host, op, args, pc, base),
@@ -494,6 +496,11 @@ fn run_ops(
             let value = read_reg(vm, base, args.b0());
             let key = ops::to_property_key(vm, host, value)?;
             Ok(put(vm, base, reg, key))
+        }
+        ExtOp::ToAddPrim => {
+            let value = read_reg(vm, base, args.b0());
+            let text = ops::to_add_string(vm, host, value)?;
+            Ok(put(vm, base, reg, text))
         }
         ExtOp::ToObject => {
             let value = read_reg(vm, base, args.b0());
@@ -855,6 +862,10 @@ fn run_args(
         }
         ExtOp::TemplateConcat => {
             let value = iter::template_concat_window(vm, host, base, args.b0(), args.b1())?;
+            Ok(put(vm, base, reg, value))
+        }
+        ExtOp::AddJoin => {
+            let value = iter::add_join_window(vm, host, base, args.b0(), args.b1())?;
             Ok(put(vm, base, reg, value))
         }
         ExtOp::GetTemplate => {

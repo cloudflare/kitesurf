@@ -268,6 +268,13 @@ pub(crate) fn to_property_key(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Va
     to_string_value_with_host(vm, host, key)
 }
 
+/// Applies `ToPrimitive(Default)` then `ToString` for string-addition chains.
+/// Preserves `valueOf`-first coercion and throws TypeError on symbols.
+pub(crate) fn to_add_string(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<Value> {
+    let prim = to_primitive(vm, host, value, Hint::Default)?;
+    to_string_value_with_host(vm, host, prim)
+}
+
 pub(crate) fn value_to_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> Res<Atom> {
     if let Some(id) = key.as_string() {
         return Ok(string_to_atom(vm, id));

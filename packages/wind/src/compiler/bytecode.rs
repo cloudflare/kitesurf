@@ -275,6 +275,8 @@ impl ExtOp {
             38 => Self::SetHomeObject,
             39 => Self::SuperConstruct,
             40 => Self::InitFields,
+            41 => Self::AddJoin,
+            42 => Self::ToAddPrim,
             43 => Self::CallSpread,
             44 => Self::ConstructSpread,
             45 => Self::CallDirectEval,
@@ -452,6 +454,12 @@ pub enum ExtOp {
     /// Runs the field initializer of the class whose constructor is running. It names no
     /// register, as each may still hold an argument that the constructor has not looked at.
     InitFields = 40,
+    /// Joins an addition chain window with `ToPrimitive(Default)` string conversion.
+    /// `arg0` is the destination and `payload` packs `start | (count << 8)`.
+    AddJoin = 41,
+    /// Converts one addition-chain operand to its string form in place.
+    /// `arg0` is the register and `payload` repeats it in its low byte.
+    ToAddPrim = 42,
     CallSpread = 43,
     ConstructSpread = 44,
     CallDirectEval = 45,
