@@ -12,7 +12,7 @@ use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{pattern_names, NameList};
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{ExprId, ForHead, PatKind, StmtId, VarKind};
+use crate::parser::ast::{ExprId, ExprKind, ForHead, PatKind, PropAst, PropKey, StmtId, VarKind};
 use crate::value::Value;
 
 use super::stmt_using::collect_using_range_entries;
@@ -191,10 +191,14 @@ impl<'a> Compiler<'a> {
             .then(|| self.simple_pair_target(left))
             .flatten();
         let pair_ready = pair_target.map(|_| self.new_label());
+        let ident_target = self.simple_ident_target(left);
         self.bind_label(loop_label);
         self.reset_prepared_using(using.as_deref(), span);
         let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
+        let val = match ident_target {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
         let stepped = self.new_label();
         if let (Some(pair_reg), Some(ready)) = (pair_target, pair_ready) {
             self.emit_iter_jump(ExtOp::IterStepPair, pair_reg, iter, ready, span);
@@ -203,8 +207,14 @@ impl<'a> Compiler<'a> {
         if kind == IterKind::Sync {
             self.emit_iter_jump(ExtOp::IterStep, val, iter, stepped, span);
         }
-        let result = self.alloc_temp(span)?;
-        if kind == IterKind::Await {
+        let result = if kind == IterKind::Sync {
+            let base = self.alloc_temps(2, span)?;
+            self.emit_mov(base, next, span);
+            self.emit_mov(base + 1, iter, span);
+            self.emit_abc(Opcode::Call, base, 0, CALL_ITER_NEXT, span.point());
+            base
+        } else {
+            let result = self.alloc_temp(span)?;
             let sync_step = self.new_label();
             let result_ready = self.new_label();
             self.emit_jmp_if_false_label(async_mode, sync_step, span);
@@ -214,9 +224,8 @@ impl<'a> Compiler<'a> {
             self.bind_label(sync_step);
             self.emit_call_zero(result, next, iter, span)?;
             self.bind_label(result_ready);
-        } else {
-            self.emit_call_zero(result, next, iter, span)?;
-        }
+            result
+        };
         self.emit_check_object(result, CHECK_STEP_RESULT, span);
         let done_reg = self.alloc_temp(span)?;
         let done_atom = self.atoms.intern("done");
@@ -243,24 +252,28 @@ impl<'a> Compiler<'a> {
         // An error from the iterator itself must not call its return method.
         self.bind_label(try_start);
 
-        for &(reg, wide) in resets {
-            self.emit_reset_local(reg, wide, span)?;
-        }
-        let assigned = match left {
-            ForHead::Var(kind, decls) => {
-                if let Some(decl) = self.arena.declarators(*decls).first() {
-                    if kind.is_using() {
-                        self.emit_using_head_binding(ctx, decl.pat, val, span)
-                    } else {
-                        let span = self.arena.pat(decl.pat).span;
-                        self.bind_pattern_from_reg(decl.pat, val, span)
-                    }
-                } else {
-                    Ok(())
-                }
+        let assigned = if ident_target.is_some() {
+            Ok(())
+        } else {
+            for &(reg, wide) in resets {
+                self.emit_reset_local(reg, wide, span)?;
             }
-            ForHead::Expr(expr) => {
-                self.assign_destructure_expr(unwrap_paren(self.arena, *expr), val, span)
+            match left {
+                ForHead::Var(kind, decls) => {
+                    if let Some(decl) = self.arena.declarators(*decls).first() {
+                        if kind.is_using() {
+                            self.emit_using_head_binding(ctx, decl.pat, val, span)
+                        } else {
+                            let span = self.arena.pat(decl.pat).span;
+                            self.bind_pattern_from_reg(decl.pat, val, span)
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                ForHead::Expr(expr) => {
+                    self.assign_destructure_expr(unwrap_paren(self.arena, *expr), val, span)
+                }
             }
         };
         self.free_temps(iter_mark);
@@ -312,6 +325,22 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Returns the register when `left` is `let`/`const x` in a plain local binding.
+    /// Anything else (destructuring, wide, global, or dynamic) returns `None`.
+    fn simple_ident_target(&self, left: &ForHead) -> Option<u8> {
+        let ForHead::Var(VarKind::Let | VarKind::Const, decls) = left else {
+            return None;
+        };
+        let [decl] = self.arena.declarators(*decls) else {
+            return None;
+        };
+        let PatKind::Ident(atom) = self.arena.pat(decl.pat).kind else {
+            return None;
+        };
+        let bind = self.local_binding(atom)?;
+        (!bind.global && bind.wide_slot.is_none()).then_some(bind.reg)
+    }
+
     /// Returns the first register when `left` is `let`/`const [k, v]` in two adjacent locals.
     /// Anything else (defaults, holes, rest, nested, wide, or dynamic) returns `None`.
     fn simple_pair_target(&self, left: &ForHead) -> Option<u8> {
@@ -341,6 +370,58 @@ impl<'a> Compiler<'a> {
             && k_bind.wide_slot.is_none()
             && v_bind.wide_slot.is_none();
         (plain && v_bind.reg == k_bind.reg.checked_add(1)?).then_some(k_bind.reg)
+    }
+
+    #[optimize(size)]
+    pub(in crate::compiler) fn try_compile_return_iter_result(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0 {
+            return Ok(false);
+        }
+        let id = unwrap_paren(self.arena, expr);
+        let ExprKind::Object { props } = self.arena.expr(id).kind else {
+            return Ok(false);
+        };
+        let &[p0, p1] = self.arena.prop_items(props) else {
+            return Ok(false);
+        };
+        let (val_expr, val_shorthand) = match &self.arena.props[p0.0 as usize] {
+            PropAst::Init {
+                key: PropKey::Ident(Atom::VALUE),
+                value,
+                shorthand,
+            } => (*value, *shorthand),
+            _ => return Ok(false),
+        };
+        let (done_expr, done_shorthand) = match &self.arena.props[p1.0 as usize] {
+            PropAst::Init {
+                key: PropKey::Ident(Atom::DONE),
+                value,
+                shorthand,
+            } => (*value, *shorthand),
+            _ => return Ok(false),
+        };
+        if (!val_shorthand && self.is_anonymous_function_definition(val_expr))
+            || (!done_shorthand && self.is_anonymous_function_definition(done_expr))
+        {
+            return Ok(false);
+        }
+        let mark = self.temp_mark();
+        let val_reg = self.alloc_temp(span)?;
+        self.compile_expr_to(val_expr, val_reg)?;
+        let done_reg = if let Some(local) = self.try_direct_local(done_expr)? {
+            local
+        } else {
+            let tmp = self.alloc_temp(span)?;
+            self.compile_expr_to(done_expr, tmp)?;
+            tmp
+        };
+        self.emit_abc(Opcode::Return, val_reg, done_reg, RETURN_ITER_RESULT, span);
+        self.free_temps(mark);
+        Ok(true)
     }
 
     #[optimize(size)]

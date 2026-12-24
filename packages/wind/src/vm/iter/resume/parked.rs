@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use super::*;
-use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_op};
+use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::value::ChunkId;
 use crate::vm::dispatch_cold::Pin;
 use crate::vm::frame::{FRAME_HAS_PARKED, MAX_CALL_DEPTH};
@@ -432,12 +432,20 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
     {
         return None;
     }
+    let stepped = caller_after + usize::from(skip);
+    let exhausted = ((decode_bx(iter_word) >> 8) as u8).wrapping_add(2);
+    let skip_check = u32::from(
+        stepped + 1 < caller_body.code.len()
+            && caller_body.code.get(stepped).is_some_and(|&word| {
+                decode_op(word) == Opcode::JmpIfTrue && decode_a(word) == exhausted
+            }),
+    );
     let caller_code = caller_body.code.as_ptr();
     let caller_iter_ipc = caller_code
         .wrapping_add(caller_after - 2)
         .expose_provenance();
     let caller_pc = caller_code
-        .wrapping_add(caller_after + usize::from(skip))
+        .wrapping_add(stepped + skip_check as usize)
         .expose_provenance();
     let gen_code_start = vm
         .chunks
@@ -461,7 +469,7 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
     let gen_u32_pc = (gen_pc.wrapping_sub(gen_code_start) / size_of::<u32>()) as u32;
     let caller_next_u32_pc = caller.pc();
     frame.set_pc(gen_u32_pc);
-    caller.set_pc(caller_next_u32_pc.wrapping_add(u32::from(skip)));
+    caller.set_pc(caller_next_u32_pc.wrapping_add(u32::from(skip) + skip_check));
     caller.add_flags(FRAME_HAS_PARKED);
     let regs_ptr = vm.regs.as_mut_ptr();
     let parked_frame = *frame;

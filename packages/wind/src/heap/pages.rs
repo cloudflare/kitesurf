@@ -223,6 +223,40 @@ impl Heap {
         Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
     }
 
+    /// Allocates a `Class1` object and fills both inline slots without dirtying the fresh cell.
+    /// Skips the default `undefined` fill and `note_write` because new cells are never clean.
+    #[inline]
+    pub(crate) fn alloc_pair_object(
+        &mut self,
+        mut header: ObjHeader,
+        first: Value,
+        second: Value,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
+        header.inline_cap = SlabClass::Class1.inline_slots();
+        let granule = self.take_granule(SlabClass::Class1);
+        let proto = header.proto.map_or(0, ObjectId::raw);
+        let elements = header.elements.map_or(0, ElementsId::raw);
+        let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+        let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+        let word3 = u64::from(header.flags)
+            | (u64::from(header.kind.as_u8()) << 16)
+            | (u64::from(header.inline_cap) << 24)
+            | (u64::from(header.aux_u32) << 32);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + SlabClass::Class1.granules_per_cell() as usize];
+        cells[0] = [word0, word1];
+        cells[1] = [header.payload, word3];
+        cells[2] = [first.to_bits(), second.to_bits()];
+        self.live_bytes += SlabClass::Class1.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[SlabClass::Class1.index()] =
+            self.allocs_since_gc[SlabClass::Class1.index()].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+    }
+
     #[inline]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
         let index = class.index();

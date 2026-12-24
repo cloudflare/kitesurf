@@ -211,11 +211,8 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
 
 #[inline(never)]
 pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
-    let Some(frame) = vm.frames.last().copied() else {
-        return -1;
-    };
     let arg0 = decode_bx(word);
-    let iter = frame.reg_base() as usize + usize::from(arg0 >> 8);
+    let iter = vm.top_reg_base() + usize::from(arg0 >> 8);
     let Some(&[iterator, next]) = vm.regs.get(iter..iter + 2) else {
         return -1;
     };
@@ -628,10 +625,12 @@ pub(super) fn yield_from(
     if vm.parked_gen.is_some() {
         spill_parked(vm);
     }
-    let array = source
-        .as_object()
-        .is_some_and(|id| builtin::is_plain_array(vm, id));
-    let record = if array {
+    let object = source.as_object();
+    let record = if let Some(id) = object
+        && let Some(next) = builtin::plain_generator_next(vm, id)
+    {
+        Ok((source, next))
+    } else if object.is_some_and(|id| builtin::is_plain_array(vm, id)) {
         Ok((Value::from_i32(0), source))
     } else {
         iterator_from(vm, host, source, false)

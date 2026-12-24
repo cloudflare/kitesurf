@@ -4,7 +4,9 @@
 
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
-use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abci, encode_abx};
+use crate::compiler::bytecode::{
+    ChunkBody, Opcode, RETURN_ITER_RESULT, encode_abc, encode_abci, encode_abx,
+};
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
 
 fn returning(code: Vec<u32>) -> ChunkBody {
@@ -92,4 +94,26 @@ fn step_lt_jmp_verifier_rejects_bad_deltas_and_truncation() {
         ..ChunkBody::default()
     };
     assert!(verify_chunk(&oob_reg).is_err());
+}
+
+#[test]
+fn return_iter_result_operand_is_verified() {
+    let valid = ChunkBody {
+        max_regs: 2,
+        code: vec![encode_abc(Opcode::Return, 0, 1, RETURN_ITER_RESULT)],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&valid).is_ok());
+    let bad_b = ChunkBody {
+        max_regs: 2,
+        code: vec![encode_abc(Opcode::Return, 0, 2, RETURN_ITER_RESULT)],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&bad_b).is_err());
+    let bad_bx = ChunkBody {
+        max_regs: 2,
+        code: vec![encode_abx(Opcode::Return, 0, 2)],
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&bad_bx).is_err());
 }

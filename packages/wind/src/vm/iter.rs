@@ -103,7 +103,7 @@ pub(crate) use resume::{
     step_object_iter, yield_parked_fast, yield_plain,
 };
 mod result;
-pub(crate) use result::{iter_result_shape, make_iter_result};
+pub(crate) use result::{iter_result_shape, make_iter_result, make_iter_result_raw};
 
 fn push_state(
     vm: &mut Vm,

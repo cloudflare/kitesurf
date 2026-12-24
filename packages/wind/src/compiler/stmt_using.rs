@@ -560,6 +560,12 @@ impl<'a> Compiler<'a> {
             self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
             return Ok(());
         }
+        if !arg.is_none()
+            && finalized.is_none()
+            && self.try_compile_return_iter_result(arg, span)?
+        {
+            return Ok(());
+        }
         let mark = self.temp_mark();
         let reg = match finalized {
             Some(reg) => reg,
