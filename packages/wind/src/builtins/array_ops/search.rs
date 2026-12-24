@@ -85,6 +85,7 @@ pub(crate) fn search_shortcut_fwd(
             };
         }
         ElementsKind::Sparse(_) => return Value::EMPTY,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => return Value::EMPTY,
         ElementsKind::PackedI32(data) => (data.len() as u32, search_i32_fwd(data, wanted, 0)),
         ElementsKind::PackedF64(data) => (data.len() as u32, search_f64_fwd(data, wanted, 0, mode)),
         ElementsKind::PackedValues(data) => {
@@ -136,6 +137,7 @@ pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> V
     let hit = match kind {
         ElementsKind::Empty => return Value::from_i32(-1),
         ElementsKind::Sparse(_) => return Value::EMPTY,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => return Value::EMPTY,
         _ if len == 0 => return Value::from_i32(-1),
         ElementsKind::PackedI32(data) => search_i32_rev(data, wanted, len - 1),
         ElementsKind::PackedF64(data) => search_f64_rev(data, wanted, len - 1),
@@ -191,6 +193,7 @@ pub(crate) fn search_dense_fwd(
     match kind {
         ElementsKind::Empty => DenseHit::NOT_FOUND,
         ElementsKind::Sparse(_) => DenseHit::BAIL,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => DenseHit::BAIL,
         ElementsKind::PackedI32(data) => search_i32_fwd(data, search, from),
         ElementsKind::PackedF64(data) => search_f64_fwd(data, search, from, mode),
         ElementsKind::PackedValues(_) => {
@@ -241,6 +244,7 @@ pub(crate) fn search_dense_rev(
     match kind {
         ElementsKind::Empty => DenseHit::NOT_FOUND,
         ElementsKind::Sparse(_) => DenseHit::BAIL,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => DenseHit::BAIL,
         ElementsKind::PackedI32(data) => search_i32_rev(data, search, end),
         ElementsKind::PackedF64(data) => search_f64_rev(data, search, end),
         ElementsKind::PackedValues(_) => {
@@ -266,6 +270,19 @@ pub(super) fn index_of_dense_pure(
         ElementsKind::Empty | ElementsKind::Sparse(_) => None,
         ElementsKind::PackedI32(data) => search_i32_fwd(data, target, from).index(),
         ElementsKind::PackedF64(data) => search_f64_fwd(data, target, from, mode).index(),
+        ElementsKind::InlineI32 { len, data } => {
+            let data = ElementsKind::inline_i32_slice(*len, data);
+            search_i32_fwd(data, target, from).index()
+        }
+        ElementsKind::InlineValue(v) => {
+            let slice = core::slice::from_ref(v).get(from as usize..)?;
+            let found = if target.is_number() {
+                find_number_fwd(slice, target, mode)
+            } else {
+                find_u64_fwd(slice, target.to_bits())
+            };
+            found.map(|rel| from + rel as u32)
+        }
         ElementsKind::PackedValues(data) => {
             let slice = data.get(from as usize..)?;
             let found = if target.is_number() {

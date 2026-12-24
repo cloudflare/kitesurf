@@ -547,6 +547,9 @@ fn scan_array_fast(
                 push_slot_words(marks, strings, work, value);
             }
         }
+        Some(ElementsKind::InlineValue(value)) => {
+            push_slot_words(marks, strings, work, *value);
+        }
         Some(ElementsKind::Sparse(map)) => {
             for &value in map.values() {
                 push_slot_words(marks, strings, work, value);

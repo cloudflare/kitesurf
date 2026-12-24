@@ -199,6 +199,25 @@ fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
             }
             return Some(items.len());
         }
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            if items.len() <= room {
+                let slots = vm.regs.get_mut(first..first + items.len())?;
+                for (slot, &item) in slots.iter_mut().zip(items) {
+                    *slot = Value::from_i32(item);
+                }
+                return Some(items.len());
+            }
+            items.len()
+        }
+        ElementsKind::InlineValue(value) => {
+            if room >= 1 {
+                let slots = vm.regs.get_mut(first..first + 1)?;
+                slots[0] = *value;
+                return Some(1);
+            }
+            1
+        }
         ElementsKind::PackedI32(items) => items.len(),
         ElementsKind::PackedValues(items) => items.len(),
         ElementsKind::PackedF64(items) => items.len(),
@@ -255,6 +274,21 @@ fn spread_long(
                 .zip(items)
                 .for_each(|(slot, &item)| *slot = Value::from_f64(item));
             Some(length)
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data).get(..length)?;
+            slots
+                .iter_mut()
+                .zip(items)
+                .for_each(|(slot, &item)| *slot = Value::from_i32(item));
+            Some(length)
+        }
+        ElementsKind::InlineValue(value) => {
+            if length != 1 {
+                return None;
+            }
+            *slots.first_mut()? = *value;
+            Some(1)
         }
         ElementsKind::Empty | ElementsKind::Sparse(_) => None,
     }

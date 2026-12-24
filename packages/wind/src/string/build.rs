@@ -866,9 +866,7 @@ impl StringArena {
                     }
                 }
             }
-            crate::heap::ElementsKind::PackedF64(_) | crate::heap::ElementsKind::Sparse(_) => {
-                return None;
-            }
+            _ => return None,
         }
         if len == 0 {
             return Some((StringId::EMPTY, 0));

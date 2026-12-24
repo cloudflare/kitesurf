@@ -207,7 +207,10 @@ fn elements_promotion_and_holes_and_sparse() {
     assert!(arena.set_elem(empty_id, 0, Value::from_i32(7)));
     assert!(matches!(
         arena.get(empty_id),
-        Some(ElementsKind::PackedI32(_))
+        Some(ElementsKind::InlineI32 {
+            len: 1,
+            data: [7, _, _]
+        })
     ));
     let holes = arena.alloc(ElementsKind::Empty);
     assert!(arena.set_elem(holes, 2, Value::from_f64(2.5)));

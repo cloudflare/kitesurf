@@ -702,9 +702,17 @@ fn concat_item_into(
         && let Some(kind) = dense_concat_kind(vm, item, len)
     {
         let first = values.len();
-        let holds_values = matches!(kind, ElementsKind::PackedValues(_));
+        let holds_values = matches!(
+            kind,
+            ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
+        );
         match kind {
             ElementsKind::PackedValues(data) => values.extend_from_slice(data),
+            ElementsKind::InlineI32 { len, data } => {
+                let items = ElementsKind::inline_i32_slice(*len, data);
+                values.extend(items.iter().map(|&value| Value::from_i32(value)));
+            }
+            ElementsKind::InlineValue(value) => values.push(*value),
             ElementsKind::PackedI32(data) => {
                 values.extend(data.iter().map(|&value| Value::from_i32(value)));
             }

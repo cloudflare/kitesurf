@@ -188,10 +188,8 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
         Value::from_i32(*data.get(index as usize)?)
     } else if let ElementsKind::PackedValues(data) = kind {
         *data.get(index as usize)?
-    } else if let ElementsKind::Sparse(map) = kind {
-        *map.get(&index)?
     } else {
-        return None;
+        return kind.get_unusual(index);
     };
     if value.is_empty() { None } else { Some(value) }
 }

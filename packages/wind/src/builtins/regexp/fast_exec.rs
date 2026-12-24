@@ -115,8 +115,14 @@ fn alloc_match_array(vm: &mut Vm, input_value: V) -> Oid {
 }
 
 #[inline(always)]
-fn finish_match_array(vm: &mut Vm, id: Oid, start: u32, input_value: V, elements: Vec<V>) -> V {
-    let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
+fn finish_match_array(
+    vm: &mut Vm,
+    id: Oid,
+    start: u32,
+    input_value: V,
+    elements: ElementsKind,
+) -> V {
+    let elements_id = vm.heap.alloc_elements(elements);
     let base = id.raw() as usize;
     if let Some(cell) = vm.heap.cells.get_mut(base..base + 3) {
         cell[0][1] = u64::from(elements_id.raw());
@@ -169,7 +175,7 @@ fn build_match_array_0(vm: &mut Vm, input: Sid, packed: u64, single_raw: u32) ->
     } else {
         slice_range(vm, input, start, end)
     };
-    finish_match_array(vm, id, start, input_value, vec![first])
+    finish_match_array(vm, id, start, input_value, ElementsKind::InlineValue(first))
 }
 
 /// Builds a match array for a simple pattern without named groups or `d` indices.
@@ -187,17 +193,17 @@ pub(super) fn build_simple_match_array(
     let id = alloc_match_array(vm, input_value);
     let v0 = slice_range(vm, input, start, end);
     let elements = match captures {
-        [] => vec![v0],
+        [] => ElementsKind::InlineValue(v0),
         [c1] => {
             let v1 = slice_capture(vm, input, c1);
-            vec![v0, v1]
+            ElementsKind::PackedValues(vec![v0, v1])
         }
         [c1, c2] => {
             let v1 = slice_capture(vm, input, c1);
             let v2 = slice_capture(vm, input, c2);
-            vec![v0, v1, v2]
+            ElementsKind::PackedValues(vec![v0, v1, v2])
         }
-        _ => collect_many_captures(vm, input, v0, captures),
+        _ => ElementsKind::PackedValues(collect_many_captures(vm, input, v0, captures)),
     };
     finish_match_array(vm, id, start, input_value, elements)
 }

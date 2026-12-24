@@ -384,6 +384,9 @@ mod tests {
                             enqueue(val, &mut seen, &mut queue);
                         }
                     }
+                    ElementsKind::InlineValue(val) => {
+                        enqueue(*val, &mut seen, &mut queue);
+                    }
                     ElementsKind::Sparse(map) => {
                         for &val in map.values() {
                             enqueue(val, &mut seen, &mut queue);
@@ -391,7 +394,8 @@ mod tests {
                     }
                     ElementsKind::Empty
                     | ElementsKind::PackedI32(_)
-                    | ElementsKind::PackedF64(_) => {}
+                    | ElementsKind::PackedF64(_)
+                    | ElementsKind::InlineI32 { .. } => {}
                 }
             }
         }

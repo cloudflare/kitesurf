@@ -174,7 +174,12 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
     }
     let owner = alloc_shared_owner_empty(vm);
-    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(out));
+    let kind = if out.len() == 1 {
+        ElementsKind::InlineValue(out[0])
+    } else {
+        ElementsKind::PackedValues(out)
+    };
+    let elements = vm.heap.alloc_elements(kind);
     let mut owner_header = vm.heap.header(owner);
     owner_header.elements = Some(elements);
     vm.heap.set_header(owner, &owner_header);

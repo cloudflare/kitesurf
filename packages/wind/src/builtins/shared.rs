@@ -61,7 +61,12 @@ pub(crate) fn finish_split_array(
         vm.heap.set_header(holder, &header);
         return (Value::from_object(holder), None);
     }
-    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(parts));
+    let kind = if len == 1 {
+        ElementsKind::InlineValue(parts[0])
+    } else {
+        ElementsKind::PackedValues(parts)
+    };
+    let elements = vm.heap.alloc_elements(kind);
     header.elements = Some(elements);
     if share && len <= MAX_SHARED_ELEMENTS_LEN {
         vm.heap.set_header(holder, &header);

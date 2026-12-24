@@ -51,7 +51,12 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
             }
             Part::All(kind) => {
                 length += kind.len() as usize;
-                integers &= matches!(kind, ElementsKind::PackedI32(_) | ElementsKind::Empty);
+                integers &= matches!(
+                    kind,
+                    ElementsKind::PackedI32(_)
+                        | ElementsKind::InlineI32 { .. }
+                        | ElementsKind::Empty
+                );
             }
         }
         parts.push(part);
@@ -67,6 +72,9 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
             match part {
                 Part::One(value) => joined.extend(value.as_i32()),
                 Part::All(ElementsKind::PackedI32(data)) => joined.extend_from_slice(data),
+                Part::All(ElementsKind::InlineI32 { len, data }) => {
+                    joined.extend_from_slice(ElementsKind::inline_i32_slice(*len, data));
+                }
                 Part::All(_) => {}
             }
         }
@@ -85,7 +93,10 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
     if let Err(err) = vm.charge_work(length as u64) {
         return Some(Err(err));
     }
-    if matches!(kind, ElementsKind::PackedValues(_)) {
+    if matches!(
+        kind,
+        ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
+    ) {
         let base = vm.enter_roots();
         vm.root_temp(this);
         super::root_args(vm, args);
@@ -195,13 +206,37 @@ pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<
                 };
                 (sliced, (hi - lo) as u64)
             }
+            ElementsKind::InlineI32 { len, data } => {
+                let slice = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
+                if slice.is_empty() {
+                    (ElementsKind::Empty, 0)
+                } else {
+                    let mut out = [0; 3];
+                    out[..slice.len()].copy_from_slice(slice);
+                    let sliced = ElementsKind::InlineI32 {
+                        len: slice.len() as u8,
+                        data: out,
+                    };
+                    (sliced, slice.len() as u64)
+                }
+            }
+            ElementsKind::InlineValue(v) => {
+                if lo == hi {
+                    (ElementsKind::Empty, 0)
+                } else {
+                    (ElementsKind::InlineValue(*v), 1)
+                }
+            }
             ElementsKind::Sparse(_) => unreachable!(),
         }
     };
     if let Err(err) = vm.charge_work(work) {
         return Some(Err(err));
     }
-    if matches!(sliced, ElementsKind::PackedValues(_)) {
+    if matches!(
+        sliced,
+        ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
+    ) {
         let base = vm.enter_roots();
         vm.root_temp(this);
         let out = new_array(vm, sliced);
@@ -287,7 +322,10 @@ fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>>
     if let Err(err) = vm.charge_work(len as u64) {
         return Some(Err(err));
     }
-    if matches!(kind, ElementsKind::PackedValues(_)) {
+    if matches!(
+        kind,
+        ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
+    ) {
         let base = vm.enter_roots();
         vm.root_temp(this);
         vm.root_temp(other);

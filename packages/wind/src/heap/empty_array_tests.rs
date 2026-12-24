@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::heap::{BufferBytes, ElementsKind};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::heap::{Heap, WeakMapData, WeakSetData, room};
 use crate::{DefaultHost, Engine};
@@ -225,4 +226,142 @@ fn ensure_arena_room_clears_old_bytes_for_multiple_imminent_arenas() {
     };
     assert_eq!(heap.last_room_request, (expected_ptr, first.2 + second.2));
     assert_ne!(heap.cells.as_ptr(), before);
+}
+
+#[test]
+fn inline_i32_and_inline_value_storage_and_transitions() {
+    fn kind_of(engine: &mut Engine, source: &str) -> ElementsKind {
+        let value = engine.eval_value(source).expect(source);
+        let id = value.as_object().expect(source);
+        let heap = &engine.realm().vm.heap;
+        let elements = heap.elements_of(id).expect(source);
+        heap.elements.get(elements).cloned().expect(source)
+    }
+    let mut engine = Engine::new().expect("engine");
+    let i32_cases = [
+        ("[1]", 1u8, [1, 0, 0]),
+        ("[1, 2]", 2, [1, 2, 0]),
+        ("[1, 2, 3]", 3, [1, 2, 3]),
+        (
+            "var b = []; b.push(1); b.push(2); b.push(3); b",
+            3,
+            [1, 2, 3],
+        ),
+    ];
+    for (source, len, data) in i32_cases {
+        let kind = kind_of(&mut engine, source);
+        let bytes = kind.buffer_bytes();
+        assert!(
+            matches!(kind, ElementsKind::InlineI32 { len: l, data: d } if l == len && d == data),
+            "{source}: {kind:?}"
+        );
+        assert_eq!(bytes, 0, "{source}");
+    }
+    for source in [
+        "['a']",
+        "[{}]",
+        "[1.5]",
+        "/x/.exec('x')",
+        "var a = []; a.push('x'); a",
+    ] {
+        let kind = kind_of(&mut engine, source);
+        let bytes = kind.buffer_bytes();
+        assert!(
+            matches!(kind, ElementsKind::InlineValue(_)),
+            "{source}: {kind:?}"
+        );
+        assert_eq!(bytes, 0, "{source}");
+    }
+    assert!(matches!(
+        kind_of(&mut engine, "var b = [1, 2, 3]; b.push(4); b"),
+        ElementsKind::PackedI32(data) if data == [1, 2, 3, 4]
+    ));
+    assert!(matches!(
+        kind_of(&mut engine, "var f = []; f.push(1.5); f.push(2); f"),
+        ElementsKind::PackedF64(data) if data == [1.5, 2.0]
+    ));
+    assert!(matches!(
+        kind_of(&mut engine, "var c = [1, 2, 3]; c[1] = 2.5; c"),
+        ElementsKind::PackedF64(data) if data == [1.0, 2.5, 3.0]
+    ));
+    assert!(matches!(
+        kind_of(&mut engine, "var d = ['a']; delete d[0]; d"),
+        ElementsKind::PackedValues(data) if data.len() == 1 && data[0].is_empty()
+    ));
+}
+
+#[test]
+fn inline_elements_preserve_all_array_ops_and_gc_barriers() {
+    let mut engine = Engine::new().expect("engine");
+    let script = r#"(() => {
+        const log = [];
+        const a = [10, 20, 30];
+        a[1] = 25;
+        log.push(a[0] + ',' + a[1] + ',' + a[2]);
+        log.push([1, 2, 3].slice(3).join(','));
+        const r = [1, 2, 3];
+        r.reverse();
+        log.push(r.join(','));
+        const cw = [1, 2, 3];
+        cw.copyWithin(0, 1);
+        log.push(cw.join(','));
+        const s = [7, 8, 9];
+        log.push(s.shift(), s.shift(), s.shift(), s.length);
+        const p = [4, 5];
+        log.push(p.pop(), p.pop(), p.length);
+        const d = ['a', 'z'];
+        delete d[0];
+        log.push(d[1], d[0] === undefined ? 'a' : d[0], d.length - 2, d.length - 1, 0 in d);
+        const pv = ['p'];
+        pv.push('q');
+        log.push(pv.join(','));
+        const fv = [];
+        fv.push(1.5);
+        fv.push(2);
+        log.push(fv.join(','));
+        log.push([1, 2, 3].concat(['b']).join(','));
+        log.push(['b'].concat([1, 2]).join(','));
+        log.push([1, 2, 3].slice(1).join(','));
+        log.push([1, 2, 3].indexOf(1), ['q'].includes('q'), [1, 2, 3].lastIndexOf(2));
+        const so = [3, 1, 2];
+        so.sort();
+        log.push(so.join(','));
+        log.push(['m'].toSorted().join(','));
+        function fmt(...args) { return args.join(':'); }
+        log.push(fmt(...[1, 2, 3]), fmt(...['v']));
+        log.push(fmt.apply(null, [1, 2, 3]), fmt.apply(null, ['v']));
+        log.push(JSON.stringify([1, 2, 3]));
+        log.push(JSON.stringify(['v']));
+        log.push(new Set([1, 2, 3]).size, new Set(['v']).size);
+        const m = /foo/.exec('xxfooyy');
+        log.push(m[0], m.length);
+        const sh = 'only'.split(',');
+        const sh2 = 'only'.split(',');
+        sh[0] = 'mut';
+        log.push(sh[0], sh2[0]);
+        let sum = 0;
+        for (const v of [1, 2, 3]) sum += v;
+        log.push(sum);
+        return log.join('|');
+    })()"#;
+    let output = engine.eval_script(script).expect("script");
+    assert_eq!(
+        output,
+        r#"10,25,30||3,2,1|2,3,3|7|8|9|0|5|4|0|z|a|0|1|false|p,q|1.5,2|1,2,3,b|b,1,2|2,3|0|true|1|1,2,3|m|1:2:3|v|1:2:3|v|[1,2,3]|["v"]|3|1|foo|1|mut|only|6"#
+    );
+    engine
+        .eval_script("var oldV = ['init']; var oldV2 = [{ k: 11 }]; 0")
+        .expect("init");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script("oldV[0] = { k: 99 }; oldV2.push({ k: 22 }); 0")
+        .expect("write");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("oldV[0].k + ',' + oldV2[0].k + ',' + oldV2[1].k")
+            .expect("read"),
+        "99,11,22"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
 }

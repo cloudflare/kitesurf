@@ -518,6 +518,10 @@ pub(in crate::vm) fn step_array_iter(vm: &mut Vm, word: u32, payload: u32) -> Op
             Some(_) => return None,
             None => None,
         },
+        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data)
+            .get(index)
+            .map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
         Some(ElementsKind::Empty) | None => None,
         Some(ElementsKind::Sparse(_)) => return None,
     };

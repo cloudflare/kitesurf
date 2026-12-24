@@ -586,7 +586,13 @@ fn results_are_stored_like_those_of_the_built_in() {
             .cloned()
     };
     let integers = kind_of("[1, 2, 3].map((v) => v * 2)");
-    assert!(matches!(integers, Some(ElementsKind::PackedI32(data)) if data == [2, 4, 6]));
+    assert!(matches!(
+        integers,
+        Some(ElementsKind::InlineI32 {
+            len: 3,
+            data: [2, 4, 6]
+        })
+    ));
     let doubles = kind_of("[1, 2, 3].filter((v) => v > 1).map((v) => v / 2)");
     assert!(matches!(doubles, Some(ElementsKind::PackedF64(data)) if data == [1.0, 1.5]));
     let empty = kind_of("[1, 2, 3].filter(() => false)");

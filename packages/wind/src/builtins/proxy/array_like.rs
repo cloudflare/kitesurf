@@ -42,6 +42,16 @@ pub(crate) fn copy_elements(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
             let items = data.get(..length)?;
             Some(items.iter().map(|&item| Value::from_f64(item)).collect())
         }
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data).get(..length)?;
+            Some(items.iter().map(|&item| Value::from_i32(item)).collect())
+        }
+        ElementsKind::InlineValue(value) => {
+            if length > 1 {
+                return None;
+            }
+            Some(vec![*value])
+        }
         ElementsKind::Empty | ElementsKind::Sparse(_) => None,
     }
 }

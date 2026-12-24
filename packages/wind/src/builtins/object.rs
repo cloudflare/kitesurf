@@ -82,7 +82,15 @@ pub(crate) fn key_atom(vm: &mut Vm, key: KeyKind) -> Atom {
 }
 fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
     if let Some(mut kind) = vm.heap.own_elements(id).and_then(|e| vm.heap.elements.get_mut(e)) {
-        if matches!(&*kind, ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)) { kind.promote_to_values(); }
+        if matches!(
+            &*kind,
+            ElementsKind::PackedI32(_)
+                | ElementsKind::PackedF64(_)
+                | ElementsKind::InlineI32 { .. }
+                | ElementsKind::InlineValue(_)
+        ) {
+            kind.promote_to_values();
+        }
         match &mut *kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
     }
     bump_proto(vm, id); Ok(())

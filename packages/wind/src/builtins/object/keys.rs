@@ -113,6 +113,8 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
     match kind {
         ElementsKind::PackedI32(data) => return data.len() as u32,
         ElementsKind::PackedF64(data) => return data.len() as u32,
+        ElementsKind::InlineI32 { len, .. } => return u32::from(*len),
+        ElementsKind::InlineValue(_) => return 1,
         ElementsKind::PackedValues(values) if !values.iter().any(|value| value.is_empty()) => {
             return values.len() as u32;
         }

@@ -596,6 +596,10 @@ fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
             data.get(index as usize).copied().filter(|v| !v.is_empty())
         }
         ElementsKind::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
+        ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
+            .get(index as usize)
+            .map(|&v| Value::from_i32(v)),
+        ElementsKind::InlineValue(value) => (index == 0).then_some(*value),
         ElementsKind::Sparse(_) | ElementsKind::Empty => None,
     }
 }
