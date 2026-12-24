@@ -764,8 +764,13 @@ impl Vm {
                         pc = caller.pc;
                         continue;
                     }
-                    if super::call::finish_invoked(self) {
-                        return Some(RunStep::Return(value));
+                    match super::call::finish_invoked(self, value) {
+                        super::call::InvokeReturn::Return => return Some(RunStep::Return(value)),
+                        super::call::InvokeReturn::Rewound => {
+                            pc = pin.address(0);
+                            continue;
+                        }
+                        super::call::InvokeReturn::Slow => {}
                     }
                     match super::call::return_value(self, host, value) {
                         ReturnOutcome::Finished(value) => return Some(RunStep::Return(value)),

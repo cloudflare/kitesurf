@@ -8,7 +8,7 @@
 use smallvec::SmallVec;
 
 use crate::builtins::function::FLAG_BOUND;
-use crate::builtins::sort::OrderStep;
+use crate::builtins::sort::{OrderStep, machine::ActiveSort};
 use crate::builtins::to_num;
 use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
@@ -20,7 +20,9 @@ use super::super::frame::{
     FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR,
     FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
-use super::super::{NATIVE_WORK_PER_STEP, RunStep, Vm, VmRunGuard};
+use super::super::{
+    ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuard,
+};
 use super::start::{Place, closure_parts, find_plain, pass, push, rewind_known, target_cached};
 use super::{
     ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
@@ -33,7 +35,6 @@ pub(crate) struct Callback {
     callee: Value,
     this: Value,
     direct: Option<Direct>,
-    callers: usize, // the number of frames below the ones that this pushes
 }
 
 /// A function whose calls need a frame and nothing else. Generators, async functions, classes,
@@ -187,8 +188,9 @@ impl Callback {
         run(vm, host)
     }
 
-    /// Compares two values for a sort without returning a multi-word `Result` through memory.
-    /// Keeps the comparator frame alive across calls and checks safe points every 8 rounds.
+    /// Compares two values on the cold fallback path (bound, proxy, native, or exotic
+    /// comparators) without keeping a `FRAME_IS_ROUND` frame alive across calls.
+    #[cold]
     #[inline(never)]
     pub(crate) fn order_step(
         &self,
@@ -204,112 +206,13 @@ impl Callback {
             *error = Some(err);
             return OrderStep::Error;
         }
-        let Some(direct) = &self.direct else {
-            return self.order_cold(vm, host, left, right, error);
-        };
-        if !direct.bound.is_empty() || vm.frames.len() <= self.callers {
-            return self.order_cold(vm, host, left, right, error);
-        }
-        rewind_known(vm, 2, usize::from(direct.params));
-        pass(vm, vm.top_reg_base(), direct.this, [left, right]);
-        let rounds = vm.tier_up.rounds.wrapping_add(1);
-        vm.tier_up.rounds = rounds;
-        if rounds & 7 == 0 {
-            vm.safe_point(host);
-        }
-        let roots = vm.heap.roots.len();
-        let step = vm.run_u32(host);
-        vm.heap.roots.truncate(roots);
-        let RunStep::Return(value) = step else {
-            return self.finish_order_slow(vm, host, roots, error);
-        };
-        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
-            return take_order_error(vm, host, error);
-        }
-        if vm.pending_thrown_error.is_some() {
-            vm.clear_pending_thrown();
-        }
-        if let Some(int) = value.as_i32() {
-            return if int < 0 {
-                OrderStep::Less
-            } else {
-                OrderStep::NotLess
-            };
-        }
-        if value.is_f64() {
-            return if value.as_f64_unchecked() < 0.0 {
-                OrderStep::Less
-            } else {
-                OrderStep::NotLess
-            };
-        }
-        self.order_non_number(vm, host, value, error)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn order_cold(
-        &self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        left: Value,
-        right: Value,
-        error: &mut Option<JsError>,
-    ) -> OrderStep {
-        let args = [left, right];
-        let result = match &self.direct {
-            Some(direct) if direct.bound.is_empty() => {
-                if let Err(err) = direct.push(vm, args, FRAME_IS_ROUND) {
-                    *error = Some(err);
-                    return OrderStep::Error;
-                }
-                run(vm, host)
-            }
-            _ => self.invoke(vm, host, args),
-        };
-        match result {
-            Ok(value) => self.classify_order(vm, host, value, error),
+        let value = match self.invoke(vm, host, [left, right]) {
+            Ok(value) => value,
             Err(err) => {
                 *error = Some(err);
-                OrderStep::Error
+                return OrderStep::Error;
             }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn finish_order_slow(
-        &self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        roots: usize,
-        error: &mut Option<JsError>,
-    ) -> OrderStep {
-        loop {
-            let step = vm.run_u32(host);
-            vm.heap.roots.truncate(roots);
-            let RunStep::Return(value) = step else {
-                continue;
-            };
-            if vm.pending_error.is_some() || vm.pending_throw.is_some() {
-                return take_order_error(vm, host, error);
-            }
-            if vm.pending_thrown_error.is_some() {
-                vm.clear_pending_thrown();
-            }
-            return self.classify_order(vm, host, value, error);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn classify_order(
-        &self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        value: Value,
-        error: &mut Option<JsError>,
-    ) -> OrderStep {
+        };
         if let Some(int) = value.as_i32() {
             return if int < 0 {
                 OrderStep::Less
@@ -324,39 +227,13 @@ impl Callback {
                 OrderStep::NotLess
             };
         }
-        self.order_non_number(vm, host, value, error)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn order_non_number(
-        &self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        value: Value,
-        error: &mut Option<JsError>,
-    ) -> OrderStep {
-        self.release(vm);
         match to_num(vm, host, value) {
-            Ok(number) => {
-                if number < 0.0 {
-                    OrderStep::Less
-                } else {
-                    OrderStep::NotLess
-                }
-            }
+            Ok(number) if number < 0.0 => OrderStep::Less,
+            Ok(_) => OrderStep::NotLess,
             Err(err) => {
                 *error = Some(err);
                 OrderStep::Error
             }
-        }
-    }
-
-    /// Removes the frame that `order_step` has kept. A frame whose code could not be run is still
-    /// there as well, and nothing else would remove it.
-    fn release(&self, vm: &mut Vm) {
-        while vm.frames.len() > self.callers {
-            pop_frame_for_unwind(vm);
         }
     }
 }
@@ -365,17 +242,6 @@ impl Callback {
 #[inline(never)]
 fn charge_order_work(vm: &mut Vm) -> Result<(), JsError> {
     vm.charge_work(super::super::ELEMENT_ACCESS_WORK)
-}
-
-#[cold]
-#[inline(never)]
-fn take_order_error(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    error: &mut Option<JsError>,
-) -> OrderStep {
-    *error = Some(vm.take_failure(host));
-    OrderStep::Error
 }
 
 #[inline(always)]
@@ -421,14 +287,12 @@ pub(crate) fn with_callback<T>(
         callee,
         this,
         direct,
-        callers,
     };
     let mut guard = LoopGuard {
         run: VmRunGuard::new(vm, callers),
         entered,
     };
     let result = body(guard.run.vm, host, &callback);
-    callback.release(guard.run.vm);
     guard.run.armed = false;
     drop(guard);
     vm.exit_roots(base);
@@ -545,26 +409,274 @@ fn call_reaction_slow(
         .map_err(|error| crate::vm::caught_value(vm, &error))
 }
 
-/// Drops the frame of a function that Rust has called, unless its return needs more work. Such
-/// a frame starts after the registers of its caller, so nothing there has to be restored.
+/// Outcome of finishing an invoked frame at `Return`. `Rewound` reuses the active
+/// comparator frame in `run_u32` and jumps straight to PC 0 without leaving the loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvokeReturn {
+    Return,
+    Rewound,
+    Slow,
+}
+
+/// Drops the frame of a function that Rust has called, unless its return needs more work.
+/// Active sort frames step their comparator machine in-loop and rewind directly to PC 0.
 #[inline]
-pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
+pub(crate) fn finish_invoked(vm: &mut Vm, value: Value) -> InvokeReturn {
     const OTHER: u16 = FRAME_IS_ENTRY
         | FRAME_IS_GENERATOR
         | FRAME_IS_CONSTRUCT
         | FRAME_HAS_COLD
         | FRAME_HAS_PARKED;
     let Some(frame) = vm.frames.last() else {
-        return false;
+        return InvokeReturn::Slow;
     };
     let (flags, reg_base) = (frame.flags, frame.reg_base);
     if flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE || vm.open_upvals_top > reg_base {
-        return false;
+        return InvokeReturn::Slow;
     }
-    // A sort goes on with the same frame, see `Callback::order_step`. Its next comparison only
-    // has to replace the arguments.
     if flags & FRAME_IS_ROUND == 0 {
         vm.frames.pop();
+        return InvokeReturn::Return;
     }
+    if step_sort_fast(vm, reg_base, value) {
+        InvokeReturn::Rewound
+    } else {
+        InvokeReturn::Return
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_sort_extra(vm: &mut Vm, from: usize, to: usize) {
+    if let Some(missing) = vm.regs.get_mut(from..to) {
+        missing.fill(Value::UNDEFINED);
+    }
+}
+
+#[cfg(test)]
+fn rewind_sort_test_tail(vm: &mut Vm, from: usize) {
+    let end = vm.frames.last().map_or(0, |frame| frame.reg_end as usize);
+    if let Some(unwritten) = vm.regs.get_mut(from..end) {
+        unwritten.fill(Value::from_i32(-559_038_737));
+    }
+}
+
+#[inline(never)]
+fn step_sort_fast(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+    let less = if let Some(int) = value.as_i32() {
+        int < 0
+    } else if value.is_f64() {
+        value.as_f64_unchecked() < 0.0
+    } else {
+        return false;
+    };
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+        return false;
+    }
+    let next_fuel = if vm.fuel == u64::MAX {
+        None
+    } else {
+        let total = vm.work_remainder.wrapping_add(ELEMENT_ACCESS_WORK);
+        let steps = total / NATIVE_WORK_PER_STEP;
+        if vm.fuel <= steps {
+            return false;
+        }
+        Some((vm.fuel - steps, total % NATIVE_WORK_PER_STEP))
+    };
+    let base = reg_base as usize;
+    let frames_len = vm.frames.len();
+    let regs_len = vm.regs.len();
+    let Some(sort) = vm.active_sort.as_deref_mut() else {
+        return false;
+    };
+    let extra = usize::from(sort.extra_params);
+    if ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) != 0
+        || base + 3 + extra > regs_len
+    {
+        return false;
+    }
+    let Some((left, right)) = sort.machine.step(less) else {
+        return false;
+    };
+    vm.tier_up.rounds = rounds;
+    if let Some((fuel, rem)) = next_fuel {
+        vm.fuel = fuel;
+        vm.work_remainder = rem;
+    }
+    if let Some([a, b]) = vm.regs.get_mut(base + 1..base + 3) {
+        *a = left;
+        *b = right;
+    }
+    if extra != 0 {
+        clear_sort_extra(vm, base + 3, base + 3 + extra);
+    }
+    #[cfg(test)]
+    rewind_sort_test_tail(vm, base + 3 + extra);
     true
+}
+
+struct ActiveSortGuard<'a> {
+    vm: &'a mut Vm,
+    saved: Option<Box<ActiveSort>>,
+    callers: usize,
+}
+
+impl Drop for ActiveSortGuard<'_> {
+    fn drop(&mut self) {
+        while self.vm.frames.len() > self.callers {
+            pop_frame_for_unwind(self.vm);
+        }
+        if let Some(saved) = self.saved.take() {
+            self.vm.active_sort = Some(saved);
+        } else if let Some(slot) = self.vm.active_sort.as_deref_mut() {
+            slot.frame_depth = 0;
+            slot.machine.release_buffers();
+        }
+    }
+}
+
+fn sync_sort_frame(vm: &mut Vm) {
+    let reg_base = vm.top_reg_base();
+    let frame_depth = vm.frames.len();
+    if let Some(sort) = vm.active_sort.as_deref_mut() {
+        sort.reg_base = reg_base;
+        sort.frame_depth = frame_depth;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn classify_sort_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    callers: usize,
+) -> Result<bool, JsError> {
+    if let Some(int) = value.as_i32() {
+        return Ok(int < 0);
+    }
+    if value.is_f64() {
+        return Ok(value.as_f64_unchecked() < 0.0);
+    }
+    while vm.frames.len() > callers {
+        pop_frame_for_unwind(vm);
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let result = to_num(vm, host, value);
+    vm.exit_roots(base);
+    Ok(result? < 0.0)
+}
+
+fn run_sort_driver(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    direct: &Direct,
+    values: &mut Vec<Value>,
+    callers: usize,
+) -> Result<(), JsError> {
+    let (mut active, saved) = match vm.active_sort.take() {
+        Some(existing) if !existing.is_active() => (existing, None),
+        other => (Box::new(ActiveSort::new()), other),
+    };
+    let input = core::mem::take(values);
+    let Some((first_left, first_right)) = active.machine.start(input) else {
+        *values = active.machine.take_values();
+        vm.active_sort = saved.or(Some(active));
+        return Ok(());
+    };
+    active.extra_params = direct.params.saturating_sub(2);
+    vm.active_sort = Some(active);
+    let guard = ActiveSortGuard { vm, saved, callers };
+
+    if guard.vm.fuel != u64::MAX {
+        charge_order_work(guard.vm)?;
+    }
+    direct.push(guard.vm, [first_left, first_right], FRAME_IS_ROUND)?;
+    sync_sort_frame(guard.vm);
+
+    let roots = guard.vm.heap.roots.len();
+    loop {
+        let step = guard.vm.run_u32(host);
+        guard.vm.heap.roots.truncate(roots);
+        let RunStep::Return(value) = step else {
+            continue;
+        };
+        if guard.vm.pending_error.is_some() || guard.vm.pending_throw.is_some() {
+            return Err(guard.vm.take_failure(host));
+        }
+        if guard.vm.pending_thrown_error.is_some() {
+            guard.vm.clear_pending_thrown();
+        }
+        if guard
+            .vm
+            .active_sort
+            .as_deref()
+            .is_none_or(|sort| sort.machine.is_done())
+        {
+            break;
+        }
+        let less = classify_sort_slow(guard.vm, host, value, callers)?;
+        guard.vm.safe_point(host);
+        guard.vm.tier_up.rounds = guard.vm.tier_up.rounds.wrapping_add(1);
+        let next = guard
+            .vm
+            .active_sort
+            .as_deref_mut()
+            .and_then(|sort| sort.machine.step(less));
+        let Some((next_left, next_right)) = next else {
+            break;
+        };
+        if guard.vm.fuel != u64::MAX {
+            charge_order_work(guard.vm)?;
+        }
+        if guard.vm.frames.len() > callers {
+            rewind_known(guard.vm, 2, usize::from(direct.params));
+            let base = guard.vm.top_reg_base();
+            if let Some([a, b]) = guard.vm.regs.get_mut(base + 1..base + 3) {
+                *a = next_left;
+                *b = next_right;
+            }
+        } else {
+            direct.push(guard.vm, [next_left, next_right], FRAME_IS_ROUND)?;
+            sync_sort_frame(guard.vm);
+        }
+    }
+    if let Some(sort) = guard.vm.active_sort.as_deref_mut() {
+        *values = sort.machine.take_values();
+    }
+    Ok(())
+}
+
+/// Runs a plain JS sort comparator inside `run_u32` via `ActiveSort`, returning `Ok(false)`
+/// when the comparator needs the general `with_callback` path instead.
+pub(crate) fn sort_in_loop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: &mut Vec<Value>,
+    comparator: Value,
+) -> Result<bool, JsError> {
+    vm.clear_pending_thrown();
+    let Some(direct) =
+        Direct::new(vm, comparator, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
+    else {
+        return Ok(false);
+    };
+    if !vm.enter_stack_guard(1) {
+        return Ok(false);
+    }
+    let base_roots = vm.enter_roots();
+    vm.root_temp(comparator);
+    vm.root_temp(direct.this);
+    let callers = vm.frames.len();
+    let mut loop_guard = LoopGuard {
+        run: VmRunGuard::new(vm, callers),
+        entered: true,
+    };
+    let result = run_sort_driver(loop_guard.run.vm, host, &direct, values, callers);
+    loop_guard.run.armed = false;
+    drop(loop_guard);
+    vm.exit_roots(base_roots);
+    result.map(|()| true)
 }
