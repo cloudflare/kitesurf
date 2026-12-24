@@ -5,7 +5,7 @@
 //! Calls that stay in the interpreter loop. Each looks the callee up once and hands the loop
 //! what it found, because a short function costs less than finding its parts again.
 
-use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
+use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::Entry;
 use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
@@ -85,10 +85,10 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
 #[inline(always)]
 fn resolve_bound_target(vm: &mut Vm, index: u32) -> Option<(Target, Value)> {
     let data = vm.heap.closures.get_raw(index)?;
-    let target_id = data.env?;
-    let this = match data.home {
+    let (target_id, home, this_cell, _, _) = data.bound_parts()?;
+    let this = match home {
         Some(object) => Value::from_object(object),
-        None => vm.heap.upvalues.get_raw(data.upvalues.get(1)?.raw())?.value,
+        None => vm.heap.upvalues.get_raw(this_cell.raw())?.value,
     };
     let (target_index, chunk, marks) = closure_parts(vm, target_id)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
@@ -113,13 +113,10 @@ fn push_bound_fast(
     argc: u8,
     resume_pc: u32,
 ) -> Option<Resume> {
-    let own = vm
-        .heap
-        .closures
-        .get_raw(index)?
-        .upvalues
-        .len()
-        .checked_sub(BOUND_CELLS)?;
+    let own = {
+        let (_, _, _, arg0, rest) = vm.heap.closures.get_raw(index)?.bound_parts()?;
+        usize::from(arg0.is_some()) + rest.len()
+    };
     if own > 0 {
         return push_bound_args(vm, index, caller_base, a, argc, resume_pc, own);
     }
@@ -153,13 +150,16 @@ fn push_bound_args(
         return None;
     }
     let (b0, b1) = {
-        let upvalues = &vm.heap.closures.get_raw(index)?.upvalues;
-        let b0 = vm.heap.upvalues.get_raw(upvalues[BOUND_CELLS].raw())?.value;
+        let (_, _, _, arg0, rest) = vm.heap.closures.get_raw(index)?.bound_parts()?;
+        let c0 = arg0.or_else(|| rest.first().copied())?;
+        let b0 = vm.heap.upvalues.get_raw(c0.raw())?.value;
         let b1 = if own == 2 {
-            vm.heap
-                .upvalues
-                .get_raw(upvalues[BOUND_CELLS + 1].raw())?
-                .value
+            let c1 = if arg0.is_some() {
+                rest.first().copied()?
+            } else {
+                rest.get(1).copied()?
+            };
+            vm.heap.upvalues.get_raw(c1.raw())?.value
         } else {
             Value::UNDEFINED
         };

@@ -6,12 +6,12 @@
 
 use crate::atom::Atom;
 use crate::error::JsError;
-use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
-use crate::vm::Vm;
+use crate::vm::{Vm, closure_payload};
 
 use super::{R, arg, fresh_object, with_roots};
 
@@ -84,18 +84,10 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
+    header.payload = closure_payload(0, Some(chunk));
     let object = vm.rooted_alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(object);
     vm.root_temp(value);
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    });
-    let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(index);
-    vm.heap.set_header(object, &patched);
     value
 }
 

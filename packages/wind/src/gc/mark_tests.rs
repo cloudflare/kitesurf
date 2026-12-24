@@ -564,12 +564,11 @@ fn plain_closure_upvalue_batch_and_overflow_object_fast_paths() {
             value: Value::from_string(u_str),
             open: false,
         });
-        let closure_index = scope.heap_mut().alloc_closure(ClosureData {
-            chunk: None,
-            env: Some(env_obj),
-            upvalues: vec![u0, u1, u2, u3],
-            home: Some(home_obj),
-        });
+        let closure_index = scope.heap_mut().alloc_closure(ClosureData::with_meta(
+            Some(env_obj),
+            Some(home_obj),
+            vec![u0, u1, u2, u3],
+        ));
         scope
             .heap_mut()
             .set_payload(closure, u64::from(closure_index));

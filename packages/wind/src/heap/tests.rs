@@ -800,24 +800,47 @@ fn a_copy_counts_the_room_that_its_own_buffers_have() {
 }
 
 #[test]
-fn closures_reuse_the_lists_of_dead_ones() {
+fn closure_variants_account_buffers_and_sweep_cleanly() {
     let mut heap = Heap::new();
-    let mut hooks = crate::host::NoopHostHooks;
-    let cell = heap.alloc_upvalue(UpvalueCell::default());
-    let mut upvalues = heap.spare_lists.take(1);
-    upvalues.push(cell);
-    let list = upvalues.as_ptr();
-    let closure = heap.alloc_closure(ClosureData {
-        upvalues,
-        ..ClosureData::default()
+    let objects: [ObjectId; 5] = core::array::from_fn(|_| {
+        let id = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Closure));
+        heap.roots.push(Value::from_object(id));
+        id
     });
+    let home = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+    heap.roots.push(Value::from_object(home));
+    let target = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+    heap.roots.push(Value::from_object(target));
+    let cells = [(); 5].map(|_| heap.alloc_upvalue(UpvalueCell::default()));
+    let variants = [
+        ClosureData::from_upvalues(&cells[..1]),
+        ClosureData::with_home(home, &cells[..2]),
+        ClosureData::from_upvalues(&cells[..5]),
+        ClosureData::with_meta(Some(target), None, vec![cells[0]]),
+        ClosureData::bound(Some(target), Some(home), cells[0], cells[1], &[cells[2]]),
+    ];
+    assert!([0, 1, 4].iter().all(|&i| variants[i].buffer_bytes() == 0));
+    assert!(variants[2].buffer_bytes() > 0 && variants[3].buffer_bytes() > 0);
+    let mut slots = Vec::with_capacity(5);
+    for (object, data) in objects.into_iter().zip(variants) {
+        let slot = heap.alloc_closure(data);
+        heap.set_payload(object, u64::from(slot));
+        slots.push(slot);
+    }
+    heap.roots.pop();
+    heap.roots.pop();
+    let alive = |heap: &Heap, raw: u32| heap.upvalues.get_raw(raw).is_some();
+    let mut hooks = crate::host::NoopHostHooks;
     crate::gc::collect(&mut heap, &[], &mut hooks);
-    assert!(heap.closures.get_raw(closure).is_none());
-    let large = heap.spare_lists.take(9);
-    assert!(large.capacity() >= 9);
-    let reused = heap.spare_lists.take(3);
-    assert!(reused.is_empty());
-    assert_eq!(reused.as_ptr(), list);
+    assert!(slots.iter().all(|s| heap.closures.get_raw(*s).is_some()));
+    assert!(heap.is_live(home) && heap.is_live(target));
+    assert!(cells.iter().all(|c| alive(&heap, c.raw())));
+    while heap.roots.pop().is_some() {}
+    crate::gc::collect(&mut heap, &[], &mut hooks);
+    assert!(slots.iter().all(|s| heap.closures.get_raw(*s).is_none()));
+    assert!(objects.iter().all(|&o| !heap.is_live(o)));
+    assert!(!heap.is_live(home) && !heap.is_live(target));
+    assert!(cells.iter().all(|c| !alive(&heap, c.raw())));
     assert_eq!(heap.miscounted(), []);
 }
 

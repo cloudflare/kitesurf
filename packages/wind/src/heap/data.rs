@@ -21,69 +21,286 @@ pub struct SymbolData {
     pub registered: bool,
 }
 
-/// Closure data stored in the closure arena.
-#[derive(Clone, Debug, Default)]
-pub struct ClosureData {
-    /// Active bytecode chunk for the closure.
-    pub chunk: Option<ChunkId>,
-    /// Captured environment object.
+/// Maximum captured cells stored directly inside a closure slot without a heap allocation.
+/// Four covers almost every small closure while keeping `Option<ClosureData>` at 20 bytes.
+pub(crate) const INLINE_UPVALS: usize = 4;
+
+/// Cold closure metadata for `with`/`eval` scopes, `[[HomeObject]]`, and multi-arg binds.
+/// Boxed out of `ClosureData` so ordinary closures pay neither space nor tracing for them.
+#[derive(Clone, Debug)]
+pub struct ClosureMeta {
     pub env: Option<ObjectId>,
-    /// Captured upvalue cells.
-    pub upvalues: Vec<UpvalId>,
-    /// `[[HomeObject]]` of a method; arrow and eval closures copy their creator's, as
-    /// `super` resolves through the nearest non-arrow function.
     pub home: Option<ObjectId>,
+    pub upvalues: Box<[UpvalId]>,
 }
 
-/// Room in a list that can be used again. Most closures capture fewer variables, and those
-/// that capture more are created too rarely for the extra memory to pay off.
-const LIST_ROOM: usize = 4;
-/// About as many small closures as a program creates between two collections. A burst of more
-/// must not keep its memory afterwards.
-const MAX_SPARE_LISTS: usize = 8192;
+pub type BoundParts<'a> = (
+    ObjectId,
+    Option<ObjectId>,
+    UpvalId,
+    Option<UpvalId>,
+    &'a [UpvalId],
+);
 
-/// The lists of captured variables that dead closures leave behind. Code that keeps creating
-/// closures would otherwise spend more time in `malloc` and `free` than on the closures.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SpareLists(Vec<Vec<UpvalId>>);
+/// Closure payload stored in the closure arena; the `ChunkId` lives in `ObjHeader::payload`.
+/// Ordinary 0-upvalue closures skip allocating a slot altogether (`index == 0`).
+#[derive(Clone, Debug)]
+pub enum ClosureData {
+    Inline([Option<UpvalId>; INLINE_UPVALS]),
+    WithHome {
+        home: ObjectId,
+        ids: [Option<UpvalId>; 3],
+    },
+    Heap(Box<[UpvalId]>),
+    Bound {
+        target: ObjectId,
+        home: Option<ObjectId>,
+        this_cell: UpvalId,
+        arg0: Option<UpvalId>,
+    },
+    Meta(Box<ClosureMeta>),
+}
 
-impl SpareLists {
-    /// Returns an empty list for `count` captured variables. It stays where it is while the
-    /// arena grows, which the interpreter relies on for the function it runs.
-    #[inline]
-    pub(crate) fn take(&mut self, count: usize) -> Vec<UpvalId> {
-        if count == 0 {
-            return Vec::new();
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 20);
+
+impl Default for ClosureData {
+    fn default() -> Self {
+        Self::Inline([None; INLINE_UPVALS])
+    }
+}
+
+impl ClosureData {
+    pub fn from_upvalues(upvalues: &[UpvalId]) -> Self {
+        if upvalues.len() <= INLINE_UPVALS {
+            let mut ids = [None; INLINE_UPVALS];
+            for (slot, &upvalue) in ids.iter_mut().zip(upvalues) {
+                *slot = Some(upvalue);
+            }
+            Self::Inline(ids)
+        } else {
+            Self::Heap(upvalues.into())
         }
-        if count <= LIST_ROOM
-            && let Some(list) = self.0.pop()
+    }
+
+    pub fn from_vec(upvalues: Vec<UpvalId>) -> Self {
+        if upvalues.len() <= INLINE_UPVALS {
+            Self::from_upvalues(&upvalues)
+        } else {
+            Self::Heap(upvalues.into_boxed_slice())
+        }
+    }
+
+    pub fn with_home(home: ObjectId, upvalues: &[UpvalId]) -> Self {
+        if upvalues.len() <= 3 {
+            let mut ids = [None; 3];
+            for (slot, &upvalue) in ids.iter_mut().zip(upvalues) {
+                *slot = Some(upvalue);
+            }
+            Self::WithHome { home, ids }
+        } else {
+            Self::Meta(Box::new(ClosureMeta {
+                env: None,
+                home: Some(home),
+                upvalues: upvalues.into(),
+            }))
+        }
+    }
+
+    pub fn with_meta(
+        env: Option<ObjectId>,
+        home: Option<ObjectId>,
+        upvalues: Vec<UpvalId>,
+    ) -> Self {
+        if env.is_none() && home.is_none() {
+            return Self::from_vec(upvalues);
+        }
+        if env.is_none()
+            && let Some(home) = home
+            && upvalues.len() <= 3
         {
-            return list;
+            return Self::with_home(home, &upvalues);
         }
-        Vec::with_capacity(count.max(LIST_ROOM))
+        Self::Meta(Box::new(ClosureMeta {
+            env,
+            home,
+            upvalues: upvalues.into_boxed_slice(),
+        }))
     }
 
-    /// Takes back the list of a closure that was freed. All spare lists have the same room,
-    /// so that `take` never has to look for one that is large enough.
-    #[inline]
-    pub(crate) fn keep(&mut self, mut list: Vec<UpvalId>) {
-        if list.capacity() == LIST_ROOM && self.0.len() < MAX_SPARE_LISTS {
-            list.clear();
-            self.0.push(list);
+    pub fn bound(
+        target: Option<ObjectId>,
+        home: Option<ObjectId>,
+        helper: UpvalId,
+        this_cell: UpvalId,
+        extra: &[UpvalId],
+    ) -> Self {
+        if extra.len() <= 1
+            && let Some(target) = target
+        {
+            return Self::Bound {
+                target,
+                home,
+                this_cell,
+                arg0: extra.first().copied(),
+            };
+        }
+        let mut list = Vec::with_capacity(2 + extra.len());
+        list.push(helper);
+        list.push(this_cell);
+        list.extend_from_slice(extra);
+        Self::Meta(Box::new(ClosureMeta {
+            env: target,
+            home,
+            upvalues: list.into_boxed_slice(),
+        }))
+    }
+
+    #[inline(always)]
+    pub fn heap_slice(&self) -> Option<&[UpvalId]> {
+        match self {
+            Self::Heap(slice) => Some(slice),
+            Self::Meta(meta) => Some(&meta.upvalues),
+            _ => None,
         }
     }
 
-    /// Between two full collections there are several young ones, which bring new lists. So this
-    /// one can leave less behind when the program has stopped creating closures.
-    pub(super) fn trim(&mut self) {
-        self.0.truncate(MAX_SPARE_LISTS / 8);
-        self.0.shrink_to_fit();
+    #[inline(always)]
+    pub fn upval(&self, index: usize) -> Option<UpvalId> {
+        match self {
+            Self::Inline(ids) => *ids.get(index)?,
+            Self::WithHome { ids, .. } => *ids.get(index)?,
+            Self::Heap(slice) => slice.get(index).copied(),
+            Self::Bound {
+                this_cell, arg0, ..
+            } => match index {
+                1 => Some(*this_cell),
+                2 => *arg0,
+                _ => None,
+            },
+            Self::Meta(meta) => meta.upvalues.get(index).copied(),
+        }
     }
 
-    #[cfg(test)]
-    pub(super) fn capacity_bytes(&self) -> usize {
-        let lists = self.0.len() * LIST_ROOM * size_of::<UpvalId>();
-        self.0.capacity() * size_of::<Vec<UpvalId>>() + lists
+    #[inline(always)]
+    pub fn upval_count(&self) -> usize {
+        match self {
+            Self::Inline(ids) => {
+                let mut n = 0;
+                while n < INLINE_UPVALS && ids[n].is_some() {
+                    n += 1;
+                }
+                n
+            }
+            Self::WithHome { ids, .. } => {
+                let mut n = 0;
+                while n < 3 && ids[n].is_some() {
+                    n += 1;
+                }
+                n
+            }
+            Self::Heap(slice) => slice.len(),
+            Self::Bound { arg0, .. } => 2 + usize::from(arg0.is_some()),
+            Self::Meta(meta) => meta.upvalues.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn env(&self) -> Option<ObjectId> {
+        match self {
+            Self::Bound { target, .. } => Some(*target),
+            Self::Meta(meta) => meta.env,
+            Self::Inline(_) | Self::WithHome { .. } | Self::Heap(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn home(&self) -> Option<ObjectId> {
+        match self {
+            Self::WithHome { home, .. } => Some(*home),
+            Self::Bound { home, .. } => *home,
+            Self::Meta(meta) => meta.home,
+            Self::Inline(_) | Self::Heap(_) => None,
+        }
+    }
+
+    pub fn set_env(&mut self, env: ObjectId) {
+        if let Self::Meta(meta) = self {
+            meta.env = Some(env);
+            return;
+        }
+        if let Self::Bound { target, .. } = self {
+            *target = env;
+            return;
+        }
+        let home = self.home();
+        let upvalues = match self {
+            Self::Inline(ids) => ids.iter().flatten().copied().collect(),
+            Self::WithHome { ids, .. } => ids.iter().flatten().copied().collect(),
+            Self::Heap(slice) => slice.clone(),
+            _ => Box::new([]),
+        };
+        *self = Self::Meta(Box::new(ClosureMeta {
+            env: Some(env),
+            home,
+            upvalues,
+        }));
+    }
+
+    pub fn set_home(&mut self, home: ObjectId) {
+        if let Self::Meta(meta) = self {
+            meta.home = Some(home);
+            return;
+        }
+        if let Self::WithHome { home: slot, .. } = self {
+            *slot = home;
+            return;
+        }
+        if let Self::Bound { home: slot, .. } = self {
+            *slot = Some(home);
+            return;
+        }
+        if let Self::Inline(ids) = self
+            && ids[3].is_none()
+        {
+            let [a, b, c, _] = *ids;
+            *self = Self::WithHome {
+                home,
+                ids: [a, b, c],
+            };
+            return;
+        }
+        let env = self.env();
+        let upvalues = match self {
+            Self::Inline(ids) => ids.iter().flatten().copied().collect(),
+            Self::Heap(slice) => slice.clone(),
+            _ => Box::new([]),
+        };
+        *self = Self::Meta(Box::new(ClosureMeta {
+            env,
+            home: Some(home),
+            upvalues,
+        }));
+    }
+
+    #[inline(always)]
+    pub fn bound_parts(&self) -> Option<BoundParts<'_>> {
+        match self {
+            Self::Bound {
+                target,
+                home,
+                this_cell,
+                arg0,
+            } => Some((*target, *home, *this_cell, *arg0, &[])),
+            Self::Meta(meta) => Some((
+                meta.env?,
+                meta.home,
+                *meta.upvalues.get(1)?,
+                None,
+                meta.upvalues.get(2..)?,
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -546,7 +763,14 @@ impl super::arena::BufferBytes for SymbolData {}
 
 impl super::arena::BufferBytes for ClosureData {
     fn buffer_bytes(&self) -> usize {
-        self.upvalues.capacity() * core::mem::size_of::<UpvalId>()
+        match self {
+            Self::Inline(_) | Self::WithHome { .. } | Self::Bound { .. } => 0,
+            Self::Heap(upvalues) => upvalues.len() * core::mem::size_of::<UpvalId>(),
+            Self::Meta(meta) => {
+                core::mem::size_of::<ClosureMeta>()
+                    + meta.upvalues.len() * core::mem::size_of::<UpvalId>()
+            }
+        }
     }
 }
 

@@ -836,14 +836,7 @@ fn evict_native(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let closure = args[0].as_object().expect("closure");
-    let payload = vm.heap.header(closure).payload as u32;
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(payload)
-        .expect("data")
-        .chunk
-        .expect("chunk");
+    let chunk = crate::vm::upvalue::closure_chunk(vm.heap.header(closure)).expect("chunk");
     let evicted = evict_chunk(&mut vm.chunks, &vm.frames, chunk, &LostStore)?;
     assert!(evicted);
     Ok(Value::UNDEFINED)

@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 use crate::builtins::{sval, with_roots};
 use crate::error::JsError;
-use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ProxyData, SlabClass};
+use crate::heap::{ObjHeader, ProxyData, SlabClass};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId};
 use crate::value::{ShapeId, Value};
 use crate::vm::{Vm, define_own_property, prevent_extensions};
@@ -56,18 +56,7 @@ pub(crate) fn run_chunk(
     chunk: crate::value::ChunkId,
     host: &mut dyn HostHooks<Vm>,
 ) -> Res<Value> {
-    let mut header = ObjHeader::new(crate::heap::ObjectKind::Closure);
-    header.proto = vm.intrinsics.function_proto;
-    header.flags |= FLAG_CALLABLE;
-    let id = vm.alloc_object_with_closure(
-        &header,
-        ClosureData {
-            chunk: Some(chunk),
-            env: None,
-            upvalues: Vec::new(),
-            home: None,
-        },
-    );
+    let id = crate::vm::make_closure_value(vm, chunk);
     vm.call_value(Value::from_object(id), Value::UNDEFINED, &[], host)
 }
 

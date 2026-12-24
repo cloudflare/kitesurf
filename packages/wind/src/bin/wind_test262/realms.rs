@@ -11,14 +11,12 @@ use wind::builtins::install_bootstrap_realm;
 use wind::builtins::proxy::proxy_get_prototype_of;
 use wind::compiler::compile_script;
 use wind::error::{ErrorKind, JsError};
-use wind::heap::{
-    ClosureData, FLAG_CALLABLE, FLAG_CTOR, FLAG_ERROR, FLAG_EXTENSIBLE, ObjHeader, ObjectKind,
-};
+use wind::heap::{FLAG_CALLABLE, FLAG_CTOR, FLAG_ERROR, FLAG_EXTENSIBLE, ObjHeader, ObjectKind};
 use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::module::runtime::{ModuleSource, ModuleSourceLoader};
 use wind::parser::parse_script_with_proposals;
 use wind::realm::{Intrinsics, Realm};
-use wind::value::{ObjectId, Value};
+use wind::value::{ObjectId, UpvalId, Value};
 use wind::vm::{
     CallFrame, CallFrameCold, GlobalBinding, NativeFnPtr, OpenUpvalue, PendingCompletion, Vm,
     define_own_property, delete_property, get_element, get_own_property_desc, get_property,
@@ -374,17 +372,17 @@ fn root_exec_state(vm: &mut Vm) {
     }
 }
 #[rustfmt::skip]
-pub(crate) struct ExecState { frames: Vec<CallFrame>, cold: Vec<CallFrameCold>, regs: Vec<Value>, handles: Vec<Value>, open_upvals: Vec<OpenUpvalue>, open_top: u32, open_by: Vec<u32>, pending_error: Option<JsError>, pending_throw: Option<Value> }
+pub(crate) struct ExecState { frames: Vec<CallFrame>, cold: Vec<CallFrameCold>, regs: Vec<Value>, handles: Vec<Value>, open_upvals: Vec<OpenUpvalue>, open_top: u32, open_for_slot: Vec<Option<UpvalId>>, pending_error: Option<JsError>, pending_throw: Option<Value> }
 #[rustfmt::skip]
 pub(crate) fn suspend_exec_state(vm: &mut Vm) -> ExecState {
     vm.drop_unused_registers();
     vm.regs_limit = 0;
     root_exec_state(vm);
-    ExecState { frames: std::mem::take(&mut vm.frames), cold: std::mem::take(&mut vm.cold_frames), regs: std::mem::take(&mut vm.regs), handles: std::mem::take(&mut vm.handle_stack), open_upvals: std::mem::take(&mut vm.open_upvals), open_top: std::mem::replace(&mut vm.open_upvals_top, 0), open_by: std::mem::take(&mut vm.open_by_upval), pending_error: vm.pending_error.take(), pending_throw: vm.pending_throw.take() }
+    ExecState { frames: std::mem::take(&mut vm.frames), cold: std::mem::take(&mut vm.cold_frames), regs: std::mem::take(&mut vm.regs), handles: std::mem::take(&mut vm.handle_stack), open_upvals: std::mem::take(&mut vm.open_upvals), open_top: std::mem::replace(&mut vm.open_upvals_top, 0), open_for_slot: std::mem::take(&mut vm.open_for_slot), pending_error: vm.pending_error.take(), pending_throw: vm.pending_throw.take() }
 }
 #[rustfmt::skip]
 pub(crate) fn resume_exec_state(vm: &mut Vm, saved: ExecState) {
-    vm.frames = saved.frames; vm.cold_frames = saved.cold; vm.regs = saved.regs; vm.regs_limit = vm.regs.len(); vm.handle_stack = saved.handles; vm.open_upvals = saved.open_upvals; vm.open_upvals_top = saved.open_top; vm.open_by_upval = saved.open_by; vm.pending_error = saved.pending_error; vm.pending_throw = saved.pending_throw;
+    vm.frames = saved.frames; vm.cold_frames = saved.cold; vm.regs = saved.regs; vm.regs_limit = vm.regs.len(); vm.handle_stack = saved.handles; vm.open_upvals = saved.open_upvals; vm.open_upvals_top = saved.open_top; vm.open_for_slot = saved.open_for_slot; vm.pending_error = saved.pending_error; vm.pending_throw = saved.pending_throw;
 }
 #[rustfmt::skip]
 fn install_fresh_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Intrinsics, JsError> {
@@ -667,10 +665,9 @@ pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sourc
         vm.attach_source(first, source);
         chunk
     };
-    let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues: Vec::new(), home: None });
     let mut header = ObjHeader::new(wind::ObjectKind::Closure); header.proto = vm.intrinsics.function_proto; header.flags |= FLAG_CALLABLE;
+    header.payload = u64::from(chunk.0.get()) << 32;
     let id = vm.heap.alloc_object(SlabClass::Class0, header); let callee = Value::from_object(id); vm.heap.keep_alive_until_job_end(callee);
-    let mut patched = vm.heap.header(id); patched.payload = u64::from(index); vm.heap.set_header(id, &patched);
     let this_atom = vm.atoms.intern("globalThis");
     let this = vm.global_binding(this_atom).filter(|b| b.defined).map_or(Value::UNDEFINED, |b| b.value);
     vm.call_value(callee, this, &[], host)

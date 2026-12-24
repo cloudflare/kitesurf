@@ -456,14 +456,10 @@ fn make_eval_closure(
     vm.heap.roots.push(value);
     let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base(), &descriptors);
     let home = upvalue::closure_home(vm, frame.closure());
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env,
-        upvalues,
-        home,
-    });
+    let data = ClosureData::with_meta(env, home, upvalues);
+    let index = vm.heap.alloc_closure(data);
     let mut patched = vm.heap.header(object);
-    patched.payload = u64::from(index);
+    patched.payload = call::closure_payload(index, Some(chunk));
     vm.heap.set_header(object, &patched);
     vm.exit_roots(base);
     Ok(value)

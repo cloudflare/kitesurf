@@ -111,10 +111,7 @@ fn global_chunk(vm: &Vm, name: &str) -> ChunkId {
         .unwrap_or_else(|| panic!("no global {name}"))
         .value;
     let id = value.as_object().expect("global is not an object");
-    vm.heap
-        .closures
-        .get_raw(vm.heap.header(id).payload as u32)
-        .and_then(|data| data.chunk)
+    crate::vm::upvalue::closure_chunk(vm.heap.header(id))
         .unwrap_or_else(|| panic!("{name} has no chunk"))
 }
 

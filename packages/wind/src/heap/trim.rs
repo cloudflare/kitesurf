@@ -72,7 +72,6 @@ impl Heap {
         self.strings.trim_compound();
         self.elements.trim_has_values();
         self.trim_pages(at_once);
-        self.spare_lists.trim();
         self.external.trim();
         self.roots.trim();
         trim_map(&mut self.key_strings);
@@ -87,7 +86,6 @@ impl Heap {
             + self.marks.capacity_bytes()
             + self.page_class.capacity()
             + self.written.capacity() * size_of::<super::ObjectId>()
-            + self.spare_lists.capacity_bytes()
             + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>();
         for_arenas!(self, |arena| bytes += arena.capacity_bytes());
         bytes

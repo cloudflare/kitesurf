@@ -9,11 +9,12 @@ use core::num::NonZeroU32;
 
 use crate::builtins::function::FLAG_BOUND;
 use crate::compiler::bytecode::{ChunkBody, ChunkStorage, Entry};
-use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::heap::{ClosureData, FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::super::upvalue::{UPVALS_PACKED_BIT, UPVALS_SLOT_BIT};
 
 /// Registers added at once when the stack of registers is full. All but one of many calls then
 /// have to compare two numbers and nothing else.
@@ -71,17 +72,77 @@ pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
         return None;
     }
     let index = payload as u32;
-    let chunk = match NonZeroU32::new((payload >> 32) as u32) {
-        Some(raw) => ChunkId::new(raw),
-        None => unnamed_chunk(vm, index)?,
-    };
+    let chunk = NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
     Some((index, chunk, word as u16))
 }
 
-/// Built-ins that create a closure themselves do not all name its code.
-#[cold]
-fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
-    vm.heap.closures.get_raw(index)?.chunk
+const MISSING_UPVALS: u32 = u32::MAX;
+
+#[cfg(target_pointer_width = "32")]
+type UpvalsForFrame = u64;
+#[cfg(not(target_pointer_width = "32"))]
+type UpvalsForFrame = (usize, u32);
+
+#[inline(always)]
+fn pack_upvals(upvals: usize, len: u32) -> UpvalsForFrame {
+    #[cfg(target_pointer_width = "32")]
+    {
+        upvals as u32 as u64 | (u64::from(len) << 32)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        (upvals, len)
+    }
+}
+
+#[inline(always)]
+fn unpack_upvals(packed: UpvalsForFrame) -> (usize, u32) {
+    #[cfg(target_pointer_width = "32")]
+    {
+        (packed as u32 as usize, (packed >> 32) as u32)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        packed
+    }
+}
+
+#[inline(never)]
+fn upvals_for_frame(vm: &Vm, index: u32) -> UpvalsForFrame {
+    let Some(data) = vm.heap.closures.get_raw(index) else {
+        return pack_upvals(0, MISSING_UPVALS);
+    };
+    let (upvals, len) = match data {
+        ClosureData::Inline(ids) => match *ids {
+            [None, ..] => (0, 0),
+            [Some(a), None, ..] => (a.raw() as usize, UPVALS_PACKED_BIT),
+            [Some(a), Some(b), None, ..] if b.raw() < UPVALS_SLOT_BIT => {
+                (a.raw() as usize, UPVALS_PACKED_BIT | b.raw())
+            }
+            _ => (
+                index as usize,
+                (data.upval_count() as u32) | UPVALS_PACKED_BIT | UPVALS_SLOT_BIT,
+            ),
+        },
+        ClosureData::WithHome { ids, .. } => match *ids {
+            [None, ..] => (0, 0),
+            [Some(a), None, ..] => (a.raw() as usize, UPVALS_PACKED_BIT),
+            [Some(a), Some(b), None, ..] if b.raw() < UPVALS_SLOT_BIT => {
+                (a.raw() as usize, UPVALS_PACKED_BIT | b.raw())
+            }
+            _ => (
+                index as usize,
+                (data.upval_count() as u32) | UPVALS_PACKED_BIT | UPVALS_SLOT_BIT,
+            ),
+        },
+        ClosureData::Heap(slice) => (slice.as_ptr().expose_provenance(), slice.len() as u32),
+        ClosureData::Meta(meta) => (
+            meta.upvalues.as_ptr().expose_provenance(),
+            meta.upvalues.len() as u32,
+        ),
+        ClosureData::Bound { .. } => (0, 0),
+    };
+    pack_upvals(upvals, len)
 }
 
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
@@ -115,9 +176,10 @@ pub(super) fn find(
     };
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
-        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
-        upvals = captured.as_ptr().expose_provenance();
-        upvals_len = captured.len() as u32;
+        (upvals, upvals_len) = unpack_upvals(upvals_for_frame(vm, index));
+        if upvals_len == MISSING_UPVALS {
+            return None;
+        }
     }
     Some(Target {
         chunk,
@@ -140,9 +202,10 @@ pub(super) fn target_cached(
     let cached = super::cache::lookup(vm, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
-        let captured = &vm.heap.closures.get_raw(index)?.upvalues;
-        upvals = captured.as_ptr().expose_provenance();
-        upvals_len = captured.len() as u32;
+        (upvals, upvals_len) = unpack_upvals(upvals_for_frame(vm, index));
+        if upvals_len == MISSING_UPVALS {
+            return None;
+        }
     }
     Some(Target {
         chunk,

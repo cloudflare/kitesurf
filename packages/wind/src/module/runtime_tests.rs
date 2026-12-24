@@ -1098,12 +1098,7 @@ fn module_function_to_string_returns_source() {
     let class = get(&mut r.vm, ns, "default");
     let id = class
         .as_object()
-        .and_then(|id| {
-            r.vm.heap
-                .closures
-                .get_raw(r.vm.heap.header(id).payload as u32)
-        })
-        .and_then(|data| data.chunk)
+        .and_then(|id| crate::vm::upvalue::closure_chunk(r.vm.heap.header(id)))
         .expect("a class");
     let text = r.vm.chunks.get(id).and_then(|chunk| chunk.source_text());
     assert_eq!(text, Some("class { x = 1 }"));

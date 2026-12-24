@@ -738,7 +738,7 @@ fn scan_closure_fast(
     index: usize,
     word0: u64,
     word3: u64,
-    payload: u32,
+    payload: u64,
 ) {
     let mut cached = work.last_closure_proto;
     scan_plain_fast(
@@ -754,11 +754,13 @@ fn scan_closure_fast(
         word3,
     );
     work.last_closure_proto = cached;
-    if let Some(closure) = closures.settle(payload) {
+    if let Some(closure) = closures.settle(payload as u32) {
         closure.trace(work);
     }
+    if let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32) {
+        work.code(ChunkId::new(chunk));
+    }
 }
-
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_marked_object(
@@ -846,7 +848,7 @@ fn scan_marked_object(
         return None;
     }
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
-        let payload = second[0] as u32;
+        let payload = second[0];
         *visited += 1;
         scan_closure_fast(
             cells,

@@ -739,14 +739,7 @@ pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> Option<bo
 }
 #[inline(always)]
 pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value> {
-    if index >= super::slot::active_upvals_len() as usize {
-        return None;
-    }
-    let upvals: *const crate::value::UpvalId =
-        core::ptr::with_exposed_provenance(super::slot::active_upvals());
-    // SAFETY: `active_upvals` points into the active frame's closure upvalue
-    // vector, refreshed on every frame switch, and the index check bounds it.
-    let raw = unsafe { (*upvals.add(index)).raw() };
+    let raw = super::upvalue::active_upval_raw(vm, index)?;
     let cell = vm.heap.upvalues.get_raw(raw)?;
     if !cell.open {
         return Some(cell.value);
@@ -767,14 +760,9 @@ pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Op {
 }
 #[inline(always)]
 pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
-    if index >= super::slot::active_upvals_len() as usize {
+    let Some(raw) = super::upvalue::active_upval_raw(vm, index) else {
         return false;
-    }
-    let upvals: *const crate::value::UpvalId =
-        core::ptr::with_exposed_provenance(super::slot::active_upvals());
-    // SAFETY: `active_upvals` points into the active frame's closure upvalue
-    // vector, refreshed on every frame switch, and the index check bounds it.
-    let raw = unsafe { (*upvals.add(index)).raw() };
+    };
     let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
     };

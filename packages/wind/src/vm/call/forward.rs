@@ -10,7 +10,7 @@ use core::num::NonZeroU32;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
+use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::proxy::stored_length;
 use crate::compiler::bytecode::{ChunkStorage, Entry};
 use crate::error::{ErrorKind, JsError};
@@ -313,11 +313,11 @@ fn spread_array_like(
 #[inline(always)]
 fn forward_bound(vm: &mut Vm, index: u32, site: CallSite) -> Option<(Target, CallSite)> {
     let data = vm.heap.closures.get_raw(index)?;
-    let target_id = data.env?;
-    let own = data.upvalues.len().checked_sub(BOUND_CELLS)?;
-    let this = match data.home {
+    let (target_id, home, this_cell, arg0, rest) = data.bound_parts()?;
+    let own = usize::from(arg0.is_some()) + rest.len();
+    let this = match home {
         Some(object) => Value::from_object(object),
-        None => vm.heap.upvalues.get_raw(data.upvalues.get(1)?.raw())?.value,
+        None => vm.heap.upvalues.get_raw(this_cell.raw())?.value,
     };
     let target = target_of_id(vm, target_id)?;
     if own > 0 {
@@ -338,9 +338,15 @@ fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Opti
         1 => vm.regs[given + own] = vm.regs[given],
         _ => vm.regs.copy_within(given..given + argc, given + own),
     }
-    let cells = &vm.heap.closures.get_raw(index)?.upvalues;
-    for (at, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
+    let (_, _, _, arg0, rest) = vm.heap.closures.get_raw(index)?.bound_parts()?;
+    let mut at = 0;
+    if let Some(cell) = arg0 {
+        vm.regs[given] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+        at = 1;
+    }
+    for cell in rest.iter() {
         vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+        at += 1;
     }
     Some(())
 }
@@ -654,19 +660,19 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
         vm.chunks.get_mut(chunk)?.enter(Entry::BINDS)?;
     }
     let data = vm.heap.closures.get_raw(index)?;
-    let target = Value::from_object(data.env?);
-    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
-    let this = match data.home {
+    let (target_id, home, this_cell, arg0, rest) = data.bound_parts()?;
+    let target = Value::from_object(target_id);
+    let read = |cell: UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
+    let this = match home {
         Some(object) => Value::from_object(object),
-        None => read(data.upvalues.get(1)?)?,
+        None => read(this_cell)?,
     };
     Some(BoundFunction {
         target,
         this,
-        args: data
-            .upvalues
-            .iter()
-            .skip(BOUND_CELLS)
+        args: arg0
+            .into_iter()
+            .chain(rest.iter().copied())
             .map(read)
             .collect::<Option<_>>()?,
     })

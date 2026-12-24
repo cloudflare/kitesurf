@@ -78,7 +78,7 @@ mod string_key;
 mod super_construct;
 pub(crate) use stack_guard::NativeCallGuard;
 mod instance_of;
-mod upvalue;
+pub(crate) mod upvalue;
 mod wide_ops;
 #[cfg(test)]
 mod loop_tests;
@@ -134,10 +134,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 /// Back-edge count before the first tier-up yield.
 pub const TIER_UP_BACK_EDGES: u32 = 4096;
@@ -324,7 +324,7 @@ pub struct Vm {
     global_cache: global_cache::GlobalCache,
     pub open_upvals: Vec<OpenUpvalue>,
     pub open_upvals_top: u32,
-    pub open_by_upval: Vec<u32>,
+    pub open_for_slot: Vec<Option<UpvalId>>,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
@@ -414,7 +414,7 @@ impl Vm {
             global_cache: global_cache::GlobalCache::default(),
             open_upvals: Vec::new(),
             open_upvals_top: 0,
-            open_by_upval: Vec::new(),
+            open_for_slot: Vec::new(),
             natives: Vec::new(),
             native_objects: Vec::new(),
             host_roots: HostRoots::default(),
@@ -789,36 +789,11 @@ impl Vm {
 }
 
 pub(crate) fn make_closure_value(vm: &mut Vm, chunk: ChunkId) -> ObjectId {
-    let data = ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    };
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
-    vm.alloc_object_with_closure(&header, data)
-}
-
-impl Vm {
-    /// Allocates a closure object and its arena payload while keeping it rooted.
-    pub(crate) fn alloc_object_with_closure(
-        &mut self,
-        header: &ObjHeader,
-        data: ClosureData,
-    ) -> ObjectId {
-        let base = self.enter_roots();
-        let id = self.heap.alloc_object(SlabClass::Class0, *header);
-        self.heap.roots.push(Value::from_object(id));
-        let chunk = data.chunk;
-        let index = self.heap.alloc_closure(data);
-        let mut patched = self.heap.header(id);
-        patched.payload = call::closure_payload(index, chunk);
-        self.heap.set_header(id, &patched);
-        self.exit_roots(base);
-        id
-    }
+    header.payload = call::closure_payload(0, Some(chunk));
+    vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
 #[cfg(test)]

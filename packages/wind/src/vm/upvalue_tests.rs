@@ -285,3 +285,134 @@ fn create_closure_restores_evicted_parent_and_child_chunks() {
     }
     assert!(bare.eval_script("make(7)()").is_err());
 }
+
+#[test]
+fn zero_upvalue_closure_meta_and_home_promotion() {
+    check(
+        r#"(() => {
+            const zero = function f(a, b) { return a + b; };
+            const base = { tag() { return 'ok'; } };
+            const sub = { __proto__: base, m() { return super.tag(); } };
+            return [zero(3, 4), zero.length, zero.name, sub.m()].join(',');
+        })()"#,
+        "7,2,f,ok",
+    );
+}
+
+#[test]
+fn inline_and_heap_captures_survive_arena_growth_and_reentrancy() {
+    check(
+        r#"(() => {
+            function runWithArenaGrowth() {
+                let a = 1, b = 2, c = 3, d = 4, e = 5, f = 6;
+                const f1 = () => ++a;
+                const f4 = () => {
+                    const junk = [];
+                    for (let i = 0; i < 600; i++) {
+                        let local = i;
+                        junk.push(() => local);
+                    }
+                    const mapped = [10, 20].map((v) => v + b);
+                    a += 1; d += 2;
+                    return a + b + c + d + mapped[0] + mapped[1] + junk[599]();
+                };
+                const f6 = () => {
+                    e += 10; f += 20;
+                    return a + b + c + d + e + f;
+                };
+                return [f1(), f4(), f6()].join(',');
+            }
+            return runWithArenaGrowth();
+        })()"#,
+        "2,647,55",
+    );
+}
+
+#[test]
+fn arrows_with_home_object_inline_and_spilled() {
+    check(
+        r#"(() => {
+            class Base { val(x) { return x * 2; } }
+            class Sub extends Base {
+                m0() { const fn = () => super.val(3); return fn(); }
+                m3() {
+                    let a = 1, b = 2, c = 3;
+                    const fn = () => super.val(a + b + c);
+                    a = 4;
+                    return fn();
+                }
+                m5() {
+                    let a = 1, b = 2, c = 3, d = 4, e = 5;
+                    const fn = () => super.val(a + b + c + d + e);
+                    e = 10;
+                    return fn();
+                }
+            }
+            const s = new Sub();
+            return [s.m0(), s.m3(), s.m5()].join(',');
+        })()"#,
+        "6,18,40",
+    );
+}
+
+#[test]
+fn bound_closures_inline_and_spilled_calls_and_construct() {
+    check(
+        r#"(() => {
+            function sum(a, b, c, d) {
+                return (this && this.base || 0) + a + b + c + d;
+            }
+            function Pair(a, b, c) { this.out = a + ':' + b + ':' + c; }
+            const b0 = sum.bind({ base: 100 });
+            const b1 = sum.bind({ base: 10 }, 1);
+            const b1p = sum.bind(null, 5);
+            const b2 = sum.bind({ base: 20 }, 1, 2);
+            const b3 = sum.bind(undefined, 1, 2, 3);
+            const n0 = new (Pair.bind({}))(1, 2, 3).out;
+            const n1 = new (Pair.bind(null, 'x'))('y', 'z').out;
+            const n2 = new (Pair.bind(null, 'p', 'q'))('r').out;
+            return [b0(1,2,3,4), b1(2,3,4), b1p(1,2,3), b2(3,4), b3(4),
+                b0.length, b1.length, b2.length, b3.length, n0, n1, n2].join(',');
+        })()"#,
+        "110,20,11,30,10,4,3,2,1,1:2:3,x:y:z,p:q:r",
+    );
+}
+
+#[test]
+fn out_of_order_captures_and_inner_scope_close() {
+    check(
+        r#"(() => {
+            function outer() {
+                let a = 10, b = 20;
+                let first, second;
+                {
+                    let inner = 1;
+                    first = () => inner + a;
+                    second = () => b + inner;
+                    inner = 5;
+                }
+                a += 1; b += 2;
+                return [first(), second()].join(',');
+            }
+            return outer();
+        })()"#,
+        "16,27",
+    );
+}
+
+#[test]
+fn with_env_promotes_zero_and_inline_closures() {
+    check(
+        r#"(() => {
+            let x = 2, y = 3;
+            let f0, f2;
+            with ({ z: 10 }) {
+                f0 = function () { return z; };
+                f2 = function () { return x + y + z; };
+            }
+            x = 20;
+            return [f0(), f2()].join(',');
+        })()"#,
+        "10,33",
+    );
+}

@@ -32,6 +32,8 @@ const NON_COLD_CALL = new RegExp(
     "vm::fast_ops::(?:append_array_element|set_lone_element)$",
     "ElementsKind>>::record_write_at$",
     "vm::ic::proto_cache::inherited$",
+    "vm::call::start::upvals_for_frame$",
+    "vm::upvalue::inline_slot_upval_raw$",
     "vm::call::call_known$",
     "vm::call_cold::return_value$",
   ].join("|"),

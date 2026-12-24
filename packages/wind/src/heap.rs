@@ -30,11 +30,12 @@ mod tests;
 
 pub use arena::{Arena, ArenaMut, ArenaMutFixed, BufferBytes};
 pub use data::{
-    ArgumentsData, ArrayBufferData, ClosureData, CompiledHandle, FinalizationRegistration,
-    FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData, RegExpData, StackFrame,
-    StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    ArgumentsData, ArrayBufferData, ClosureData, ClosureMeta, CompiledHandle,
+    FinalizationRegistration, FinalizationRegistryData, GeneratorData, GeneratorState, ProxyData,
+    RegExpData, StackFrame, StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData,
+    WeakRefData, WeakSetData,
 };
-pub(crate) use data::{RegExpLookups, RegExpProtocol};
+pub(crate) use data::{INLINE_UPVALS, RegExpLookups, RegExpProtocol};
 pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
 pub(crate) use promise::{
@@ -183,7 +184,6 @@ pub struct Heap {
     pub(crate) dicts: Arena<DictObject>,
     pub(crate) closures: Arena<ClosureData>,
     pub(crate) upvalues: Arena<UpvalueCell>,
-    pub(crate) spare_lists: data::SpareLists,
     pub(crate) array_buffers: buffer_arena::BufferArena,
     pub(crate) typed_arrays: Arena<TypedArrayData>,
     pub(crate) maps: Arena<MapData>,
@@ -247,7 +247,6 @@ impl Heap {
             dicts: Arena::new(),
             closures: Arena::new(),
             upvalues: Arena::new(),
-            spare_lists: data::SpareLists::default(),
             array_buffers: buffer_arena::BufferArena::new(),
             typed_arrays: Arena::new(),
             maps: Arena::new(),

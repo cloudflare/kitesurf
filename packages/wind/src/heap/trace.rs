@@ -126,14 +126,49 @@ impl Trace for DictObject {
 
 impl Trace for ClosureData {
     fn trace(&self, edges: &mut impl Edges) {
-        if let Some(chunk) = self.chunk {
-            edges.code(chunk);
-        }
-        for object in self.env.into_iter().chain(self.home) {
-            edges.value(Value::from_object(object));
-        }
-        for &upvalue in &self.upvalues {
-            edges.upvalue(upvalue);
+        match self {
+            Self::Inline(ids) => {
+                for &upvalue in ids.iter().flatten() {
+                    edges.upvalue(upvalue);
+                }
+            }
+            Self::WithHome { home, ids } => {
+                edges.value(Value::from_object(*home));
+                for id in ids.iter().flatten() {
+                    edges.upvalue(*id);
+                }
+            }
+            Self::Heap(upvalues) => {
+                for &upvalue in upvalues.iter() {
+                    edges.upvalue(upvalue);
+                }
+            }
+            Self::Bound {
+                target,
+                home,
+                this_cell,
+                arg0,
+            } => {
+                edges.value(Value::from_object(*target));
+                if let Some(home) = home {
+                    edges.value(Value::from_object(*home));
+                }
+                edges.upvalue(*this_cell);
+                if let Some(arg0) = arg0 {
+                    edges.upvalue(*arg0);
+                }
+            }
+            Self::Meta(meta) => {
+                if let Some(env) = meta.env {
+                    edges.value(Value::from_object(env));
+                }
+                if let Some(home) = meta.home {
+                    edges.value(Value::from_object(home));
+                }
+                for &upvalue in meta.upvalues.iter() {
+                    edges.upvalue(upvalue);
+                }
+            }
         }
     }
 }
@@ -420,6 +455,11 @@ impl Heap {
         if header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED {
             edges.value(Value::from_bits(header.payload));
         }
+        if header.kind == ObjectKind::Closure
+            && let Some(chunk) = core::num::NonZeroU32::new((header.payload >> 32) as u32)
+        {
+            edges.code(ChunkId::new(chunk));
+        }
     }
 
     /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
@@ -470,7 +510,7 @@ impl Heap {
     }
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
-    /// which lets a dead one leave its list of captured variables to the next.
+    /// so their captured-cell lists are released by the closure sweep.
     #[inline(always)]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
         if let Some(elements) = header.elements
@@ -553,7 +593,6 @@ impl Heap {
             allocs_since_gc: _,
             key_strings: _,
             shapes: _,
-            spare_lists: _,
             regexp_lookups: _,
             stack_trace_objects: _,
             external: _,

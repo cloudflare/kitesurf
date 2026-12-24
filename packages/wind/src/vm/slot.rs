@@ -203,7 +203,7 @@ fn empty_placeholder() -> Vm {
         global_cache: super::global_cache::GlobalCache::default(),
         open_upvals: Vec::new(),
         open_upvals_top: 0,
-        open_by_upval: Vec::new(),
+        open_for_slot: Vec::new(),
         natives: Vec::new(),
         native_objects: Vec::new(),
         host_roots: super::HostRoots::default(),

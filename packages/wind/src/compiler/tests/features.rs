@@ -834,9 +834,8 @@ fn code_that_comes_back_can_be_called_again() {
     let vm = &mut engine.realm_mut().vm;
     let atom = vm.intern("f");
     let closure = vm.global_binding(atom).expect("f").value.as_object();
-    let index = vm.heap.header(closure.expect("function")).payload as u32;
-    let chunk = vm.heap.closures.get_raw(index).expect("data").chunk;
-    let id = chunk.expect("chunk");
+    let id = crate::vm::upvalue::closure_chunk(vm.heap.header(closure.expect("function")))
+        .expect("chunk");
     let store = MemStore::new(1);
     assert!(evict_chunk(&mut vm.chunks, &vm.frames, id, &store).expect("evict"));
     let error = engine.eval_script("g()").expect_err("evicted code");
@@ -864,14 +863,7 @@ fn name_and_length_survive_eviction() {
         .expect("function");
     let header = vm.heap.header(target);
     assert_eq!(header.flags & crate::builtins::object::CLOSURE_META_FLAG, 0);
-    let index = header.payload as u32;
-    let chunk = vm
-        .heap
-        .closures
-        .get_raw(index)
-        .expect("data")
-        .chunk
-        .expect("chunk");
+    let chunk = crate::vm::upvalue::closure_chunk(header).expect("chunk");
     let store = MemStore::new(1);
     assert!(evict_chunk(&mut vm.chunks, &vm.frames, chunk, &store).expect("evict"));
     assert_eq!(

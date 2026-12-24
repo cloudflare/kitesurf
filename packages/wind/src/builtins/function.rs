@@ -16,6 +16,7 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, StringId, UpvalId, Value};
+use crate::vm::upvalue::closure_chunk;
 use crate::vm::{
     NativeFn, Vm, bound_function, closure_payload, encode_ext, get_property, is_bound_value,
     object_with, unwind_bound_chain,
@@ -39,7 +40,7 @@ const SOURCE_SLOT: &str = "\0ksFunctionSource";
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 /// The helper and the receiver cell. Bound arguments follow, each in a cell of its own;
-/// `ClosureData.env` holds the target and `ClosureData.home` holds an object receiver.
+/// `ClosureData::env` holds the target and `ClosureData::home` holds an object receiver.
 pub(crate) const BOUND_CELLS: usize = 2;
 // Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
 // checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
@@ -82,10 +83,7 @@ pub(crate) fn closure_chunk_of(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
     if header.kind != ObjectKind::Closure {
         return None;
     }
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    closure_chunk(header)
 }
 
 fn closure_body(vm: &Vm, value: Value) -> Option<&ChunkBody> {
@@ -100,7 +98,7 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
         return None;
     }
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    data.env.map(Value::from_object)
+    data.env().map(Value::from_object)
 }
 
 fn push_source_escape(out: &mut String, unit: u16) {
@@ -188,16 +186,8 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
-    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    });
-    vm.heap
-        .set_payload(object, closure_payload(index, Some(chunk)));
-    Value::from_object(object)
+    header.payload = closure_payload(0, Some(chunk));
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class2, header))
 }
 
 #[optimize(size)]
@@ -445,11 +435,13 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let mut header = ObjHeader::new(ObjectKind::Closure);
         header.flags |= CLOSURE_META_FLAG | FLAG_BOUND;
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
-        let upvalues = [helper, Value::UNDEFINED, Value::NULL]
-            .map(|value| closed_cell(vm, value))
-            .into_iter()
-            .collect();
-        set_bound_data(vm, object, chunk, (None, None), upvalues);
+        let cells = [helper, Value::UNDEFINED, Value::NULL].map(|value| closed_cell(vm, value));
+        set_bound_data(
+            vm,
+            object,
+            chunk,
+            ClosureData::bound(None, None, cells[0], cells[1], &cells[2..]),
+        );
         Ok(Value::from_object(object))
     })?;
     vm.native_objects.push(template);
@@ -464,10 +456,10 @@ fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)>
     let template = vm.intrinsics.bound_template?;
     let header = vm.heap.header(template);
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    let &[helper, undef, null] = data.upvalues.as_slice() else {
-        return None;
-    };
-    Some((data.chunk?, helper, undef, null))
+    let helper = data.upval(0)?;
+    let undef = data.upval(1)?;
+    let null = data.upval(2)?;
+    Some((closure_chunk(header)?, helper, undef, null))
 }
 
 #[inline(always)]
@@ -488,19 +480,8 @@ fn bound_this_cell(
     (home, cell)
 }
 
-fn set_bound_data(
-    vm: &mut Vm,
-    object: ObjectId,
-    chunk: ChunkId,
-    (env, home): (Option<ObjectId>, Option<ObjectId>),
-    upvalues: Vec<UpvalId>,
-) {
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env,
-        upvalues,
-        home,
-    });
+fn set_bound_data(vm: &mut Vm, object: ObjectId, chunk: ChunkId, data: ClosureData) {
+    let index = vm.heap.alloc_closure(data);
     vm.heap
         .set_payload(object, closure_payload(index, Some(chunk)));
 }
@@ -538,14 +519,13 @@ fn alloc_bound_closure(
         }
     };
     // Nothing can collect from here on, as a collection would free cells without a closure.
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
     let (home, this_cell) = bound_this_cell(vm, this, undef, null);
-    upvalues.push(helper);
-    upvalues.push(this_cell);
+    let mut extra = Vec::with_capacity(args.len());
     for &value in args {
-        upvalues.push(closed_cell(vm, value));
+        extra.push(closed_cell(vm, value));
     }
-    set_bound_data(vm, object, chunk, (target.as_object(), home), upvalues);
+    let data = ClosureData::bound(target.as_object(), home, helper, this_cell, &extra);
+    set_bound_data(vm, object, chunk, data);
     Ok(Value::from_object(object))
 }
 
@@ -571,14 +551,7 @@ pub(crate) fn bind_plain_closure(
     {
         return Value::EMPTY;
     }
-    let target_chunk = core::num::NonZeroU32::new((target_header.payload >> 32) as u32)
-        .map(ChunkId::new)
-        .or_else(|| {
-            vm.heap
-                .closures
-                .get_raw(target_header.payload as u32)
-                .and_then(|data| data.chunk)
-        });
+    let target_chunk = closure_chunk(target_header);
     let Some(target_entry) = target_chunk.and_then(|chunk| vm.chunks.get(chunk)) else {
         return Value::EMPTY;
     };
@@ -595,24 +568,30 @@ pub(crate) fn bind_plain_closure(
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
     header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
     let object = vm.rooted_alloc_object(SlabClass::Class1, header);
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + bound_count);
     let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
-    upvalues.push(helper);
-    upvalues.push(this_cell);
     match bound_count {
-        0 => {}
-        1 => upvalues.push(closed_cell(vm, first_bound)),
+        0 => {
+            let data = ClosureData::bound(Some(target_id), home, helper, this_cell, &[]);
+            set_bound_data(vm, object, chunk, data);
+        }
+        1 => {
+            let c0 = closed_cell(vm, first_bound);
+            let data = ClosureData::bound(Some(target_id), home, helper, this_cell, &[c0]);
+            set_bound_data(vm, object, chunk, data);
+        }
         _ => {
-            upvalues.push(closed_cell(vm, first_bound));
+            let mut extra = Vec::with_capacity(bound_count);
+            extra.push(closed_cell(vm, first_bound));
             let start = window + 4;
             let end = start + (bound_count - 1);
             for slot in start..end {
                 let value = vm.regs.get(slot).copied().unwrap_or_default();
-                upvalues.push(closed_cell(vm, value));
+                extra.push(closed_cell(vm, value));
             }
+            let data = ClosureData::bound(Some(target_id), home, helper, this_cell, &extra);
+            set_bound_data(vm, object, chunk, data);
         }
     }
-    set_bound_data(vm, object, chunk, (Some(target_id), home), upvalues);
     Value::from_object(object)
 }
 
@@ -767,12 +746,7 @@ fn function_to_string(
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure {
-        let entry = vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.chunk)
-            .and_then(|chunk| vm.chunks.get(chunk));
+        let entry = closure_chunk(header).and_then(|chunk| vm.chunks.get(chunk));
         if let Some(entry) = entry
             && let Some(text) = entry.source_text()
         {
@@ -791,11 +765,7 @@ fn function_to_string(
         }
     }
     let name = match header.kind {
-        ObjectKind::Closure => vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.chunk)
+        ObjectKind::Closure => closure_chunk(header)
             .and_then(|chunk| vm.chunks.get(chunk))
             .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
             .unwrap_or(""),

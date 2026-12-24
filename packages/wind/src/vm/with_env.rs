@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ExtOp, SCOPE_FROM_CLOSURE};
 use crate::error::{ErrorKind, JsError, error_wrap};
-use crate::heap::{FLAG_VAR_OBJECT, ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{ClosureData, FLAG_VAR_OBJECT, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ShapeId, Value};
@@ -89,7 +89,7 @@ pub(super) fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
         let frame = vm.frames.last().copied()?;
         let header = vm.heap.header(frame.closure());
         let closure = vm.heap.closures.get_raw(header.payload as u32)?;
-        return closure.env.map(Value::from_object);
+        return closure.env().map(Value::from_object);
     }
     let value = read_reg(vm, base, source);
     (!value.is_undefined()).then_some(value)
@@ -134,8 +134,18 @@ pub(super) fn capture_closure_env(
         return;
     };
     let header = vm.heap.header(object);
-    if let Some(mut data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
-        data.env = Some(env);
+    let index = header.payload as u32;
+    if index == 0 {
+        let data = ClosureData::with_meta(Some(env), None, Vec::new());
+        let new_index = vm.heap.alloc_closure(data);
+        vm.heap.set_payload(
+            object,
+            crate::vm::closure_payload(new_index, super::upvalue::closure_chunk(header)),
+        );
+        return;
+    }
+    if let Some(mut data) = vm.heap.closures.get_raw_mut(index) {
+        data.set_env(env);
     }
 }
 
