@@ -1267,10 +1267,11 @@ fn find_box(
     if let Some(id) = splits.get(&block.node).copied().filter(free) {
         return Some(id);
     }
-    if let Some(id) = box_ids.get(block.node) {
-        if free(&id) {
-            return Some(id);
-        }
+    let Some(id) = box_ids.get(block.node) else {
+        return None;
+    };
+    if free(&id) {
+        return Some(id);
     }
     all_boxes(boxes)
         .find(|&id| free(&id) && boxes.get(id).and_then(|node| node.node_id) == Some(block.node))
