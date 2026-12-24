@@ -1277,11 +1277,19 @@ fn canvas_background(
     resources: Option<&dyn PaintResourceProvider>,
 ) -> Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)> {
     let html = element_child(doc, doc.root(), "html")?;
+    let body = element_child(doc, html, "body");
+    let has_background = |node: NodeId| {
+        doc.with_computed_style(node, style_extract::has_background)
+            .unwrap_or(false)
+    };
+    if !has_background(html) && !body.is_some_and(has_background) {
+        return None;
+    }
     let position = canvas_position_box(doc, view, html, viewport_clip, root_scroll);
     if let Some(layers) = canvas_layers_for(doc, html, &position, viewport_clip, resources) {
         return Some((html, layers));
     }
-    let body = element_child(doc, html, "body")?;
+    let body = body?;
     let layers = canvas_layers_for(doc, body, &position, viewport_clip, resources)?;
     Some((body, layers))
 }
@@ -1347,11 +1355,11 @@ fn paint_fragment_entry<S: PaintSink>(
                 style::values::computed::Visibility::Visible
             )
         });
-    let text_color = style.map_or(Rgba8::BLACK, |cv| {
-        style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
-    });
     if entry.phase == stacking::PaintPhase::ForegroundAndLines {
         if view.has_lines(fragment) || view.lines(fragment).next().is_some() {
+            let text_color = style.map_or(Rgba8::BLACK, |cv| {
+                style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
+            });
             let ctx = backgrounds_text::LinePaintContext {
                 doc: Some(doc),
                 frag_node: node,
@@ -1454,13 +1462,6 @@ fn paint_fragment_entry<S: PaintSink>(
         ) && has_collapsed_table_ancestor(view, doc, fragment);
         borders_shadows::should_suppress_empty_table_part(doc, view, piece, cv, collapsed)
     });
-    let circular_radii = borders_shadows::shadow_radii(radii);
-    let corner_shapes = style.map_or([borders_shadows::CornerShape::Round; 4], |cv| {
-        style_extract::border_corner_shapes(cv)
-    });
-    let all_corners_round = corner_shapes
-        .iter()
-        .all(|shape| *shape == borders_shadows::CornerShape::Round);
     let has_shadows =
         !suppress_empty_table && style.is_some_and(|cv| !cv.get_effects().box_shadow.0.is_empty());
     let shadows = if has_shadows {
@@ -1470,18 +1471,30 @@ fn paint_fragment_entry<S: PaintSink>(
     } else {
         Vec::new()
     };
-    let is_canvas_source = node.is_some() && node == propagated_node;
-    let outset_shadow_clip = if style.is_some_and(|cv| {
-        !is_canvas_source
-            && cv.get_effects().opacity >= 1.0
-            && style_extract::background_covers_border_box(cv)
-    }) && all_corners_round
-    {
-        borders_shadows::OutsetShadowClip::Unclipped
+    let (circular_radii, corner_shapes) = if has_shadows {
+        (
+            borders_shadows::shadow_radii(radii),
+            style.map_or([borders_shadows::CornerShape::Round; 4], |cv| {
+                style_extract::border_corner_shapes(cv)
+            }),
+        )
     } else {
-        borders_shadows::OutsetShadowClip::ToBorderShape
+        ([0.0; 4], [borders_shadows::CornerShape::Round; 4])
     };
+    let is_canvas_source = node.is_some() && node == propagated_node;
     if shadows.iter().any(|shadow| !shadow.inset) {
+        let outset_shadow_clip = if style.is_some_and(|cv| {
+            !is_canvas_source
+                && cv.get_effects().opacity >= 1.0
+                && style_extract::background_covers_border_box(cv)
+        }) && corner_shapes
+            .iter()
+            .all(|shape| *shape == borders_shadows::CornerShape::Round)
+        {
+            borders_shadows::OutsetShadowClip::Unclipped
+        } else {
+            borders_shadows::OutsetShadowClip::ToBorderShape
+        };
         let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
         borders_shadows::paint_box_shadows(
             sink,
@@ -1492,7 +1505,8 @@ fn paint_fragment_entry<S: PaintSink>(
             outset_shadow_clip,
         );
     }
-    if let Some(cv) = style.filter(|_| !suppress_empty_table) {
+    if let Some(cv) = style.filter(|cv| !suppress_empty_table && style_extract::has_background(cv))
+    {
         if !is_canvas_source {
             let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
                 return;
@@ -2164,6 +2178,24 @@ fn paint_replaced_content<S: PaintSink>(
     let Some(node) = view.node(piece) else {
         return;
     };
+    let replaced = doc.element(node).and_then(|el| el.replaced());
+    let resource = resources.and_then(|provider| provider.replaced(node));
+    if replaced.is_none() && resource.is_none() {
+        let paints_control = doc.default_form_control_state(node).is_some_and(|state| {
+            !matches!(
+                state,
+                FormControlState::TextInput { .. } | FormControlState::TextArea { .. }
+            )
+        });
+        if !paints_control {
+            let radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
+                style_extract::border_radii(cv, bounds)
+            });
+            if effects_replaced::replaced_clip_shape(bounds, radii).is_none() {
+                return;
+            }
+        }
+    }
     let Some(Rounded(content_local)) = view.content_box(piece) else {
         return;
     };
@@ -2171,8 +2203,6 @@ fn paint_replaced_content<S: PaintSink>(
         return;
     };
     let content_box = local_to_abs(content_local, border_rect, abs_origin);
-    let resource = resources.and_then(|provider| provider.replaced(node));
-    let replaced = doc.element(node).and_then(|el| el.replaced());
     let fit = style.map_or(effects_replaced::ObjectFit::Fill, |cv| {
         style_extract::object_fit(cv)
     });

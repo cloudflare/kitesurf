@@ -185,6 +185,15 @@ pub fn has_background(cv: &ComputedValues) -> bool {
         .any(|image| !matches!(image, Image::None))
 }
 
+/// Whether any background layer clips to the text glyphs.
+pub fn has_background_clip_text(cv: &ComputedValues) -> bool {
+    cv.get_background()
+        .background_clip
+        .0
+        .iter()
+        .any(|clip| matches!(clip, BackgroundClip::Text))
+}
+
 /// Whether an opaque border-box background hides anything painted beneath the border shape.
 pub fn background_covers_border_box(cv: &ComputedValues) -> bool {
     let bg = cv.get_background();

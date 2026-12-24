@@ -11,8 +11,8 @@ use crate::selected_text::{source_text, split_selected, SelectedTexts, SourceTex
 use crate::style_extract::{
     absolute_to_rgba8, border_radii, computed_border_widths, extract_background_clip_text_layers,
     extract_background_layers_with_viewport, extract_border_spec, extract_inline_effect_spec,
-    extract_text_decoration, extract_text_shadows, resolve_box_element, resolve_color,
-    resolve_element_node, text_run_font,
+    extract_text_decoration, extract_text_shadows, has_background_clip_text, resolve_box_element,
+    resolve_color, resolve_element_node, text_run_font,
 };
 use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
@@ -1233,6 +1233,11 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     let (wants_text, mut last_source) = (sink.wants_text_run_hint(), None);
     let mut decorations: Vec<(usize, usize)> = Vec::new();
     let mut cull_cache = LineCullCache::default();
+    let mut line_cache = LineInlineCache::default();
+    let mut style_cache: FxHashMap<
+        (Option<NodeId>, Option<BoxId>, u32),
+        Option<ResolvedTextRunStyle>,
+    > = FxHashMap::default();
     let mut fragment_lines = view.lines_with_items(fragment);
     let mut record_index = 0usize;
     loop {
@@ -1250,10 +1255,9 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
             continue;
         }
         decorations.clear();
-        let mut line_cache = LineInlineCache {
-            line_rect: line_bounds(ctx, line),
-            ..LineInlineCache::default()
-        };
+        line_cache.decorations.clear();
+        line_cache.steps.clear();
+        line_cache.line_rect = line_bounds(ctx, line);
         for (index, item) in items.iter().enumerate() {
             if let LineItem::InlineBoxDecoration {
                 node_id,
@@ -1327,7 +1331,21 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
         for item in items {
             if matches!(item, LineItem::TextRun { .. }) && !item.is_newline() {
                 let generated = generated_text_for(ctx, frag_box_id, item, &mut last_generated);
-                if let Some(style) = resolve_text_run_style(ctx, generated, item) {
+                let LineItem::TextRun {
+                    node_id,
+                    generated_by,
+                    font_size_px,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                let key = (*node_id, *generated_by, font_size_px.to_bits());
+                if !style_cache.contains_key(&key) {
+                    let resolved = resolve_text_run_style(ctx, generated, item);
+                    style_cache.insert(key, resolved);
+                }
+                if let Some(style) = style_cache.get(&key).and_then(Option::as_ref) {
                     let effects = text_run_effects(ctx, line, item, generated, &mut line_cache);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
                     let (doc, selection) = (ctx.doc, ctx.selection);
@@ -1480,6 +1498,8 @@ struct LineInlineCache {
     decorations: FxHashMap<NodeId, PhysicalRect>,
     line_rect: Option<PhysicalRect>,
     steps: FxHashMap<NodeId, InlineEffectStep>,
+    terminal_steps: FxHashMap<NodeId, InlineEffectStep>,
+    effect_chains: FxHashMap<NodeId, ()>,
     opacity: FxHashMap<NodeId, f32>,
 }
 
@@ -1591,10 +1611,14 @@ fn inline_effect_specs(
     let Some(doc) = ctx.doc else {
         return specs;
     };
+    if cache.effect_chains.contains_key(&start_node) {
+        return specs;
+    }
     let Some(start) = resolve_element_node(doc, start_node) else {
         return specs;
     };
     let mut current = Some(start);
+    let mut any_effect = false;
     while let Some(id) = current {
         if Some(id) == ctx.frag_node {
             break;
@@ -1617,12 +1641,23 @@ fn inline_effect_specs(
         let fixed =
             own.is_none() && (cache.decorations.contains_key(&id) || cache.line_rect.is_some());
         let step = if fixed {
-            if let Some(found) = cache.steps.get(&id) {
+            if let Some(found) = cache
+                .terminal_steps
+                .get(&id)
+                .or_else(|| cache.steps.get(&id))
+            {
                 Some(found.clone())
             } else {
                 let step = inline_effect_step(doc, id, candidate_rect);
                 if let Some(found) = step.as_ref() {
-                    cache.steps.insert(id, found.clone());
+                    match found {
+                        InlineEffectStep::Apply(_) => {
+                            cache.steps.insert(id, found.clone());
+                        }
+                        _ => {
+                            cache.terminal_steps.insert(id, found.clone());
+                        }
+                    }
                 }
                 step
             }
@@ -1631,6 +1666,7 @@ fn inline_effect_specs(
         };
         match step {
             Some(InlineEffectStep::Apply(spec)) => {
+                any_effect = true;
                 specs.push(spec);
                 current = flat_parent(doc, id);
             }
@@ -1639,6 +1675,9 @@ fn inline_effect_specs(
                 current = flat_parent(doc, id);
             }
         }
+    }
+    if !any_effect {
+        cache.effect_chains.insert(start_node, ());
     }
     specs.reverse();
     specs
@@ -2206,6 +2245,7 @@ struct ResolvedTextRunStyle {
     decorations: DecorationList,
     shadows: Vec<TextShadowSpec>,
     glyph_style: GlyphRunStyle,
+    rtl_override: bool,
 }
 
 fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationList {
@@ -2348,20 +2388,29 @@ fn resolve_text_run_style(
     generated: Option<&GeneratedText>,
     item: &LineItem,
 ) -> Option<ResolvedTextRunStyle> {
-    let fallback = |decorations| ResolvedTextRunStyle {
-        color: ctx.text_color,
-        opacity: ctx.opacity,
-        decorations,
-        shadows: Vec::new(),
-        glyph_style: GlyphRunStyle::default(),
-    };
     let LineItem::TextRun {
         node_id,
         font_size_px,
         ..
     } = item
     else {
-        return Some(fallback(fallback_decorations(ctx.decoration)));
+        return Some(ResolvedTextRunStyle {
+            color: ctx.text_color,
+            opacity: ctx.opacity,
+            decorations: fallback_decorations(ctx.decoration),
+            shadows: Vec::new(),
+            glyph_style: GlyphRunStyle::default(),
+            rtl_override: false,
+        });
+    };
+    let rtl_override = node_id.is_some_and(|id| text_run_rtl_override(ctx, Some(id)));
+    let fallback = |decorations| ResolvedTextRunStyle {
+        color: ctx.text_color,
+        opacity: ctx.opacity,
+        decorations,
+        shadows: Vec::new(),
+        glyph_style: GlyphRunStyle::default(),
+        rtl_override,
     };
     let Some(doc) = ctx.doc else {
         if ctx.fragment_hidden {
@@ -2466,6 +2515,7 @@ fn resolve_text_run_style(
         decorations,
         shadows,
         glyph_style,
+        rtl_override,
     })
 }
 
@@ -2594,23 +2644,28 @@ fn text_clip_background(
     };
     let doc = ctx.doc?;
     if let Some((text, cv)) = generated.and_then(|text| Some((text, text.style.as_deref()?))) {
-        let boxes = if text.owns_fragment {
-            TextClipBoxes::of_fragment(ctx, view, fragment)?
-        } else {
-            let run = text_run_rect(ctx, line, item);
-            let mut target = line_bounds(ctx, line).unwrap_or(run);
-            if !*is_vertical {
-                (target.x, target.width) = (run.x, run.width);
+        if has_background_clip_text(cv) {
+            let boxes = if text.owns_fragment {
+                TextClipBoxes::of_fragment(ctx, view, fragment)?
+            } else {
+                let run = text_run_rect(ctx, line, item);
+                let mut target = line_bounds(ctx, line).unwrap_or(run);
+                if !*is_vertical {
+                    (target.x, target.width) = (run.x, run.width);
+                }
+                TextClipBoxes::of_inline(target, cv)
+            };
+            let own = text_clip_layers(ctx, cv, text.origin, &boxes);
+            if own.is_some() {
+                return own;
             }
-            TextClipBoxes::of_inline(target, cv)
-        };
-        let own = text_clip_layers(ctx, cv, text.origin, &boxes);
-        if own.is_some() {
-            return own;
         }
     }
     let element = resolve_box_element(doc, node_id.or(ctx.frag_node)?)?;
     doc.with_computed_style(element, |cv| {
+        if !has_background_clip_text(cv) {
+            return None;
+        }
         let boxes = if ctx.frag_node == Some(element) && frag_node == Some(element) {
             TextClipBoxes::of_fragment(ctx, view, fragment)?
         } else {
@@ -2636,7 +2691,7 @@ fn paint_text_run<S: PaintSink>(
     line: &LineBox,
     item: &LineItem,
     ctx: &LinePaintContext<'_>,
-    style: ResolvedTextRunStyle,
+    style: &ResolvedTextRunStyle,
     generated: Option<&GeneratedText>,
     text: Option<&SourceText<'_>>,
     glyph_scratch: &mut Vec<PaintGlyph>,
@@ -2676,8 +2731,7 @@ fn paint_text_run<S: PaintSink>(
         )
     };
     let se = *source_end;
-    let rtl_override = text_run_rtl_override(ctx, *node_id);
-    let rtl = *is_rtl || rtl_override;
+    let rtl = *is_rtl || style.rtl_override;
     let ascending = source
         .windows(2)
         .all(|pair| pair[0].cluster <= pair[1].cluster);
@@ -2784,38 +2838,40 @@ fn paint_text_run<S: PaintSink>(
     if vert {
         sink.push_transform([0.0, 1.0, -1.0, 0.0, f64::from(bx), f64::from(by)]);
     }
-    let mut shadow_glyphs: Vec<PaintGlyph> = Vec::with_capacity(glyph_scratch.len());
-    for shadow in style.shadows.iter().rev() {
-        let color = shadow.color.with_opacity(style.opacity);
-        if color.is_transparent() {
-            continue;
-        }
-        let (dx, dy, baseline) = if vert {
-            (shadow.dy, -shadow.dx, by)
-        } else {
-            (shadow.dx, shadow.dy, by + shadow.dy)
-        };
-        shadow_glyphs.clear();
-        shadow_glyphs.extend(glyph_scratch.iter().map(|glyph| PaintGlyph {
-            x: glyph.x + dx,
-            y: glyph.y + dy,
-            ..*glyph
-        }));
-        let blurred = shadow.blur > 0.0;
-        if blurred {
-            sink.push_layer_filter(&[FilterOp::GaussianBlur(shadow.blur * 0.5)]);
-            sink.push_layer(BlendModeKind::Normal, 1.0, None);
-        }
-        sink.draw_glyph_run(PaintGlyphRun {
-            font_id: *font_id,
-            font_size_px: *font_size_px,
-            color,
-            baseline_y: baseline,
-            is_vertical: vert,
-            glyphs: &shadow_glyphs,
-        });
-        if blurred {
-            sink.pop_layer();
+    if !style.shadows.is_empty() {
+        let mut shadow_glyphs: Vec<PaintGlyph> = Vec::with_capacity(glyph_scratch.len());
+        for shadow in style.shadows.iter().rev() {
+            let color = shadow.color.with_opacity(style.opacity);
+            if color.is_transparent() {
+                continue;
+            }
+            let (dx, dy, baseline) = if vert {
+                (shadow.dy, -shadow.dx, by)
+            } else {
+                (shadow.dx, shadow.dy, by + shadow.dy)
+            };
+            shadow_glyphs.clear();
+            shadow_glyphs.extend(glyph_scratch.iter().map(|glyph| PaintGlyph {
+                x: glyph.x + dx,
+                y: glyph.y + dy,
+                ..*glyph
+            }));
+            let blurred = shadow.blur > 0.0;
+            if blurred {
+                sink.push_layer_filter(&[FilterOp::GaussianBlur(shadow.blur * 0.5)]);
+                sink.push_layer(BlendModeKind::Normal, 1.0, None);
+            }
+            sink.draw_glyph_run(PaintGlyphRun {
+                font_id: *font_id,
+                font_size_px: *font_size_px,
+                color,
+                baseline_y: baseline,
+                is_vertical: vert,
+                glyphs: &shadow_glyphs,
+            });
+            if blurred {
+                sink.pop_layer();
+            }
         }
     }
     if let Some(node) = node_id {

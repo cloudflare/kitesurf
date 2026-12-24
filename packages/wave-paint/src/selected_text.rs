@@ -76,6 +76,9 @@ pub(crate) fn split_selected<'g>(
     glyphs: &'g [PaintGlyph],
     selected: &Range<usize>,
 ) -> [(&'g [PaintGlyph], bool); 3] {
+    if selected.start >= selected.end {
+        return [(glyphs, false), (&[], false), (&[], false)];
+    }
     let is_selected = |glyph: &PaintGlyph| {
         let end = glyph.source_end.max(glyph.source_start.saturating_add(1));
         (glyph.source_start as usize) < selected.end && end as usize > selected.start

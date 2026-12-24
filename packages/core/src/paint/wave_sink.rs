@@ -496,15 +496,14 @@ impl<'a> WaveRecordingSink<'a> {
     fn masked_ancestor(&mut self, node: NodeId) -> Option<NodeId> {
         let doc = self.doc;
         let mut current = Some(node);
+        let mut visited: smallvec::SmallVec<[NodeId; 8]> = smallvec::SmallVec::new();
         let mut found = None;
         while let Some(id) = current {
             if let Some(&cached) = self.mask_ancestors.get(&id) {
                 found = cached;
-                if id == node {
-                    return found;
-                }
                 break;
             }
+            visited.push(id);
             let has_mask = doc
                 .dom
                 .with_computed_style(id, effects_replaced::has_mask_image)
@@ -515,7 +514,9 @@ impl<'a> WaveRecordingSink<'a> {
             }
             current = doc.links(id).and_then(|links| links.parent);
         }
-        self.mask_ancestors.insert(node, found);
+        for id in visited {
+            self.mask_ancestors.insert(id, found);
+        }
         found
     }
 
