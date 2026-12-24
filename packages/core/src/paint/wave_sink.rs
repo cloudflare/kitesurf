@@ -487,15 +487,15 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     fn masked_ancestor(&mut self, node: NodeId) -> Option<NodeId> {
-        if let Some(cached) = self.mask_ancestors.get(&node) {
-            return *cached;
-        }
         let doc = self.doc;
         let mut current = Some(node);
         let mut found = None;
         while let Some(id) = current {
             if let Some(&cached) = self.mask_ancestors.get(&id) {
                 found = cached;
+                if id == node {
+                    return found;
+                }
                 break;
             }
             let has_mask = doc
@@ -523,6 +523,7 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     /// The mask of one masked ancestor, the same for every descendant part that asks for it.
+    #[inline(never)]
     fn compute_part_mask(&self, masked: NodeId) -> Option<MaskSpec> {
         let doc = self.doc;
         let view = doc.layout.view();
@@ -571,19 +572,25 @@ impl<'a> WaveRecordingSink<'a> {
         mask: Option<Rc<MaskSpec>>,
     ) {
         if let Some(spec) = &mask {
-            self.push_scene_layer(
-                BlendModeKind::Normal,
-                ISOLATION_ALPHA,
-                Some(spec.clip.clone()),
-                None,
-                None,
-            );
+            self.push_part_mask_layer(spec);
         }
         self.part_stack.push(ActivePart {
             node,
             scene_part_emitted,
             mask,
         });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_part_mask_layer(&mut self, spec: &Rc<MaskSpec>) {
+        self.push_scene_layer(
+            BlendModeKind::Normal,
+            ISOLATION_ALPHA,
+            Some(spec.clip.clone()),
+            None,
+            None,
+        );
     }
 
     /// Whether a pseudo-element is being drawn. A first letter names its text node as a part,
@@ -1503,6 +1510,13 @@ impl<'a> WaveRecordingSink<'a> {
             AntiAliasing::Enabled,
         );
     }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_part_mask_layer(&mut self, spec: &Rc<MaskSpec>) {
+        effects_replaced::paint_mask_layers(self, spec.as_ref());
+        self.scene.pop_layer();
+    }
 }
 
 impl PaintSink for WaveRecordingSink<'_> {
@@ -1597,14 +1611,13 @@ impl PaintSink for WaveRecordingSink<'_> {
     fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
         let transform = self.current_transform();
         let shape = to_kurbo_rect(rect);
-        self.scene.fill(
-            Fill::NonZero,
-            transform,
-            to_peniko_color(color),
-            None,
-            &shape,
-            AntiAliasing::Enabled,
-        );
+        let rgba = peniko::color::Rgba8 {
+            r: color.0[0],
+            g: color.0[1],
+            b: color.0[2],
+            a: color.0[3],
+        };
+        self.scene.fill_solid_rect(transform, rgba, shape);
     }
 
     fn fill_rounded_rect(&mut self, rect: PhysicalRect, radii: [f32; 4], color: Rgba8) {
@@ -2032,8 +2045,7 @@ impl PaintSink for WaveRecordingSink<'_> {
             return;
         };
         if let Some(spec) = &active.mask {
-            effects_replaced::paint_mask_layers(self, spec.as_ref());
-            self.scene.pop_layer();
+            self.pop_part_mask_layer(spec);
         }
         if active.scene_part_emitted {
             self.scene.end_part();

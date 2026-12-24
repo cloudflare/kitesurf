@@ -128,6 +128,24 @@ fn fits_q3(v: f32) -> bool {
     v.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
 }
 
+/// Round half away from zero without the libm roundf call; wasm has floor and copysign.
+#[inline]
+fn round_half_away(v: f32) -> f32 {
+    let abs = v.abs();
+    let whole = abs.floor();
+    let rounded = if abs - whole >= 0.5 {
+        whole + 1.0
+    } else {
+        whole
+    };
+    rounded.copysign(v)
+}
+
+#[inline]
+fn q3_value(v: f32) -> i16 {
+    round_half_away(v * Q3_UNITS_PER_PIXEL).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FontKey {
     blob_ptr: usize,
@@ -997,10 +1015,11 @@ impl RecordingScene {
     fn w_rect_coords(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         if fits_q3(x0) && fits_q3(y0) && fits_q3(x1) && fits_q3(y1) {
             self.w_u8(PATH_PREC_RECT_Q3);
-            self.w_q3(x0);
-            self.w_q3(y0);
-            self.w_q3(x1);
-            self.w_q3(y1);
+            let mut bytes = [0u8; 8];
+            for (slot, value) in bytes.chunks_exact_mut(2).zip([x0, y0, x1, y1]) {
+                slot.copy_from_slice(&q3_value(value).to_le_bytes());
+            }
+            self.buf.extend_from_slice(&bytes);
         } else {
             self.w_u8(PATH_PREC_RECT_F32);
             self.w_f32(x0);
@@ -1163,10 +1182,7 @@ impl RecordingScene {
 
     #[inline]
     fn w_q3(&mut self, v: f32) {
-        let q = (v * Q3_UNITS_PER_PIXEL)
-            .round()
-            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        self.buf.extend_from_slice(&q.to_le_bytes());
+        self.buf.extend_from_slice(&q3_value(v).to_le_bytes());
     }
 
     /// Writes `tag` and its payload, collapsing an identical repeat to `PAINT_SAME_AS_PREV`.
@@ -1199,9 +1215,25 @@ impl RecordingScene {
         self.last_paint = None;
     }
 
-    fn w_paint(&mut self, p: &PaintRef<'_>, scale: (f64, f64), pattern_scale: (f64, f64)) {
+    #[inline]
+    fn w_paint(&mut self, p: &PaintRef<'_>, transform: Affine, brush_transform: Option<Affine>) {
+        if let Paint::Solid(c) = p {
+            self.w_solid_paint(c.to_rgba8());
+            return;
+        }
+        self.w_paint_other(p, transform, brush_transform);
+    }
+
+    #[inline(never)]
+    fn w_paint_other(
+        &mut self,
+        p: &PaintRef<'_>,
+        transform: Affine,
+        brush_transform: Option<Affine>,
+    ) {
+        let scale = affine_scale(transform);
+        let pattern_scale = affine_scale(transform * brush_transform.unwrap_or(Affine::IDENTITY));
         match p {
-            Paint::Solid(c) => self.w_solid_paint(c.to_rgba8()),
             Paint::Gradient(g) => self.w_paint_op(PAINT_GRADIENT, |s| s.w_gradient(g)),
             Paint::Image(img_ref) => {
                 let hash = self.record_image(img_ref, scale);
@@ -1597,8 +1629,7 @@ impl RecordingScene {
     #[cold]
     #[inline(never)]
     fn w_glyph_brush(&mut self, paint_ref: &PaintRef<'_>, transform: Affine) {
-        let scale = affine_scale(transform);
-        self.w_paint(paint_ref, scale, scale);
+        self.w_paint(paint_ref, transform, None);
     }
 
     /// Emit the pending text for a run of `glyph_count` glyphs, then clear its ranges.
@@ -1725,6 +1756,58 @@ impl RecordingScene {
             glyphs,
             AntiAliasing::Enabled,
         );
+    }
+
+    /// Record a solid axis-aligned fill, the common background and border path, with one write.
+    pub(crate) fn fill_solid_rect(&mut self, transform: Affine, color: Rgba8, rect: kurbo::Rect) {
+        if self.next_path.is_some() {
+            self.fill(
+                PenikoFill::NonZero,
+                transform,
+                Color::from_rgba8(color.r, color.g, color.b, color.a),
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            );
+            return;
+        }
+        let color = if color.a == 255 {
+            color
+        } else {
+            Color::from_rgba8(color.r, color.g, color.b, color.a).to_rgba8()
+        };
+        self.tag(TAG_FILL, OP_FILL);
+        self.w_u8(0);
+        self.w_transform(transform);
+        self.w_brush_transform(None);
+        self.w_solid_paint(color);
+        let coords = [
+            rect.x0 as f32,
+            rect.y0 as f32,
+            rect.x1 as f32,
+            rect.y1 as f32,
+        ];
+        self.w_rect_coords(coords[0], coords[1], coords[2], coords[3]);
+        self.note_opaque_bg(color, coords, transform);
+    }
+
+    /// Record an opaque full-viewport background candidate for the replay pre-scan.
+    fn note_opaque_bg(&mut self, color: Rgba8, coords: [f32; 4], transform: Affine) {
+        if self.depth != 0 || color.a != 255 || transform != Affine::IDENTITY {
+            return;
+        }
+        let [x0, y0, x1, y1] = coords;
+        let (rx0, rx1) = (x0.min(x1) as f64, x0.max(x1) as f64);
+        let (ry0, ry1) = (y0.min(y1) as f64, y0.max(y1) as f64);
+        const EPS: f64 = 1e-3;
+        let on_edge = |v: f64| {
+            let frac = v - v.floor();
+            frac <= EPS || frac >= 1.0 - EPS
+        };
+        if rx0 <= 0.0 && ry0 <= 0.0 && on_edge(rx0) && on_edge(ry0) && on_edge(rx1) && on_edge(ry1)
+        {
+            self.opaque_bg_rects.push((rx1, ry1));
+        }
     }
 }
 
@@ -2088,11 +2171,7 @@ impl anyrender::PaintScene for RecordingScene {
         }
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        self.w_paint(
-            &paint_ref,
-            affine_scale(transform),
-            affine_scale(transform * brush_transform.unwrap_or(Affine::IDENTITY)),
-        );
+        self.w_paint(&paint_ref, transform, brush_transform);
         if !self.w_path(shape, transform) {
             self.dropped_paths += 1;
         }
@@ -2121,33 +2200,13 @@ impl anyrender::PaintScene for RecordingScene {
         });
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        self.w_paint(
-            &paint_ref,
-            affine_scale(transform),
-            affine_scale(transform * brush_transform.unwrap_or(Affine::IDENTITY)),
-        );
+        self.w_paint(&paint_ref, transform, brush_transform);
         let (has_path, maybe_rect) = self.w_path_opt_rect(shape, true, transform);
         if !has_path {
             self.dropped_paths += 1;
         }
-        if self.depth == 0 {
-            if let (Paint::Solid(c), Some([x0, y0, x1, y1])) = (&paint_ref, maybe_rect) {
-                if c.to_rgba8().a == 255 && transform == Affine::IDENTITY {
-                    let (rx0, rx1) = (x0.min(x1) as f64, x0.max(x1) as f64);
-                    let (ry0, ry1) = (y0.min(y1) as f64, y0.max(y1) as f64);
-                    const EPS: f64 = 1e-3;
-                    let on_edge = |v: f64| (v - v.round()).abs() <= EPS;
-                    if rx0 <= 0.0
-                        && ry0 <= 0.0
-                        && on_edge(rx0)
-                        && on_edge(ry0)
-                        && on_edge(rx1)
-                        && on_edge(ry1)
-                    {
-                        self.opaque_bg_rects.push((rx1, ry1));
-                    }
-                }
-            }
+        if let (Paint::Solid(c), Some(coords)) = (&paint_ref, maybe_rect) {
+            self.note_opaque_bg(c.to_rgba8(), coords, transform);
         }
     }
 
