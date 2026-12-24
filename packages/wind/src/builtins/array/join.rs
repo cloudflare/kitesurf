@@ -148,6 +148,22 @@ mod tests {
     }
 
     #[test]
+    fn nested_and_cyclic_arrays_match_v8() {
+        for depth in [50, 200] {
+            let source = format!(
+                "let a = 1; for (let i = 0; i < {depth}; i++) a = [a]; \
+                 [a.join(), a.toString(), String(a), `${{a}}`, '' + a, a + ''].join('|')"
+            );
+            assert_eq!(eval(&source), "1|1|1|1|1|1", "depth {depth}");
+        }
+        let cyclic = "let a = []; a.push(a); \
+                      [a.join(), a.toString(), String(a), `${a}`, '' + a].join('|')";
+        assert_eq!(eval(cyclic), "||||");
+        let mutual = "let a = [1], b = [2, a]; a.push(b); a.join()";
+        assert_eq!(eval(mutual), "1,2,");
+    }
+
+    #[test]
     fn lone_surrogates_survive_join() {
         let source = r#"(function(){
             var a = ['\uD83D', '\uDE00'].join(''), b = ['a', '\uD800'].join();

@@ -64,6 +64,9 @@ pub(crate) fn shape_props(vm: &Vm, shape: ShapeId) -> ShapeProps {
     entries.reverse();
     entries
 }
+// Built-in -> property lookup -> accessor -> run_u32 spans ~10 Wasm frames per cycle, so charge
+// three stack-guard units (1.5 KiB), matching proxy traps, to stop before V8's native stack.
+pub(super) const ACCESSOR_STACK_WEIGHT: u32 = 3;
 pub(super) fn get_hidden_private(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -85,7 +88,7 @@ pub(super) fn get_hidden_private(
     };
     let (flags, value, _) = own_private(vm, owner, atom).unwrap_or(MISSING);
     if flags.is_accessor() && is_callable(vm, value) {
-        return vm.call_value(value, recv, &[], host);
+        return vm.call_value_weighted(value, recv, &[], host, ACCESSOR_STACK_WEIGHT);
     }
     Ok(value)
 }
@@ -349,7 +352,7 @@ fn get_dict_property(
             return Ok(Some(value));
         }
         if is_callable(vm, getter) {
-            let value = vm.call_value(getter, recv, &[], host)?;
+            let value = vm.call_value_weighted(getter, recv, &[], host, ACCESSOR_STACK_WEIGHT)?;
             return Ok(Some(value));
         }
         return Ok(Some(Value::UNDEFINED));
@@ -518,7 +521,7 @@ pub(super) fn try_set_own(
         if entry.flags.is_accessor() {
             let setter = entry.setter;
             if is_callable(vm, setter) {
-                vm.call_value(setter, recv, &[value], host)?;
+                vm.call_value_weighted(setter, recv, &[value], host, ACCESSOR_STACK_WEIGHT)?;
             } else if strict {
                 return Err(property_errors::read_only(vm, recv, atom));
             }
