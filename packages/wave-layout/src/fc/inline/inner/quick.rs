@@ -324,7 +324,8 @@ impl WordWidths {
             + self.para_align.len() * std::mem::size_of::<AlignGroup>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
             + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
-            + (self.para_map.len() + self.para_id.len()) * 32
+            + self.para_map.len() * 32
+            + self.para_id.len() * 128
     }
 
     /// The segmented items of the paragraph with this key, when they were kept.
@@ -696,26 +697,27 @@ struct ParaVariant {
     line_height: u32,
 }
 
-/// A start and length in a paragraph table: 20 bits of start and 12 of length.
+/// A start and length in a paragraph table.
 #[derive(Clone, Copy, Debug)]
-struct ParaSpan(u32);
-
-const PARA_SPAN_LEN_BITS: u32 = 12;
+struct ParaSpan {
+    start: u32,
+    len: u32,
+}
 
 impl ParaSpan {
     fn new(start: usize, len: usize) -> Option<Self> {
-        if start >= 1 << 20 || len >= 1 << PARA_SPAN_LEN_BITS {
-            return None;
-        }
-        Some(Self(((start as u32) << PARA_SPAN_LEN_BITS) | len as u32))
+        Some(Self {
+            start: u32::try_from(start).ok()?,
+            len: u32::try_from(len).ok()?,
+        })
     }
 
     fn start(self) -> usize {
-        (self.0 >> PARA_SPAN_LEN_BITS) as usize
+        self.start as usize
     }
 
     fn len(self) -> usize {
-        (self.0 & ((1 << PARA_SPAN_LEN_BITS) - 1)) as usize
+        self.len as usize
     }
 }
 
@@ -741,6 +743,8 @@ const PARA_PLAIN: u8 = 16;
 struct ParaEntry {
     range: ParaRange,
     flags: u8,
+    /// The lines of the last width they were broken at, with that width's bits.
+    lines: Option<(u32, Lines)>,
 }
 
 fn kind_code(kind: Kind) -> u8 {
@@ -1145,7 +1149,7 @@ fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8>
     if style.writing_mode != WritingMode::HorizontalTb {
         return fail(fails, 1);
     }
-    if style.word_break != WordBreak::Normal {
+    if !matches!(style.word_break, WordBreak::Normal | WordBreak::BreakAll) {
         return fail(fails, 6);
     }
     if !matches!(
@@ -3116,6 +3120,7 @@ fn load_para_entry(quick: &mut Quick, entry: ParaEntry) -> bool {
 /// Break a cached paragraph's stored items at a new width without loading them into `items`.
 fn cached_lines(
     quick: &mut Quick,
+    ident: u64,
     entry: ParaEntry,
     style: &BoxStyle,
     block_qs: u32,
@@ -3123,37 +3128,46 @@ fn cached_lines(
     floats: &mut Option<FloatBand<'_>>,
 ) -> Option<Lines> {
     let range = entry.range;
-    let Quick {
-        table,
-        alignment,
-        style_list,
-        line_state,
-        ..
-    } = quick;
-    let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
     let (start, len) = (range.align.start(), range.align.len());
     let end = start.checked_add(len)?;
-    let groups = table.para_align.get(start..end)?;
-    alignment.clear();
-    alignment.restore(groups);
-    let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
-    let plain = floats.is_none()
-        && range.atomics.len() == 0
-        && groups.is_empty()
-        && cfg.wrap
-        && !cfg.break_word
-        && entry.flags & PARA_PLAIN != 0;
-    if plain {
-        return Some(break_lines_para_plain(&view, &cfg, line_state));
+    let no_floats = floats.is_none();
+    let bits = inline.to_bits();
+    let reused = no_floats && entry.lines.is_some_and(|(at, _)| at == bits);
+    let lines = {
+        let Quick {
+            table,
+            alignment,
+            style_list,
+            line_state,
+            ..
+        } = quick;
+        let groups = table.para_align.get(start..end)?;
+        alignment.clear();
+        alignment.restore(groups);
+        if reused {
+            entry.lines?.1
+        } else {
+            let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
+            let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
+            let plain = no_floats
+                && range.atomics.len() == 0
+                && groups.is_empty()
+                && cfg.wrap
+                && !cfg.break_word
+                && entry.flags & PARA_PLAIN != 0;
+            if plain {
+                break_lines_para_plain(&view, &cfg, line_state)
+            } else {
+                break_lines(alignment, &view, &cfg, floats.take(), None, line_state)
+            }
+        }
+    };
+    if no_floats {
+        if let Some(entry) = quick.table.para_id.get_mut(&ident) {
+            entry.lines = Some((bits, lines));
+        }
     }
-    Some(break_lines(
-        alignment,
-        &view,
-        &cfg,
-        floats.take(),
-        None,
-        line_state,
-    ))
+    Some(lines)
 }
 
 pub(super) fn segment_events(
@@ -3768,7 +3782,7 @@ fn segment_text_event(
 ) -> Result<(i32, f32), u8> {
     let ja_zh = lang & 0x40 != 0 || (lang & 0x80 != 0 && lang & 0x3f != 0);
     let cfg = LineBreakConfig {
-        word_break: WordBreak::Normal,
+        word_break: style.word_break,
         overflow_wrap: style.overflow_wrap,
         line_break: style.line_break,
         white_space: style.white_space,
@@ -3796,9 +3810,13 @@ fn segment_text_event(
         break_spaces: style.white_space == WhiteSpaceMode::BreakSpaces,
         rare,
     };
-    let last_char = match fast_ascii_words(quick, text, boxes, &text_event, scratch, runs)? {
-        Some(last_char) => last_char,
-        None => segment_text_breaker(quick, text, boxes, &text_event, breaks, scratch, runs)?,
+    let last_char = if style.word_break == WordBreak::Normal {
+        match fast_ascii_words(quick, text, boxes, &text_event, scratch, runs)? {
+            Some(last_char) => last_char,
+            None => segment_text_breaker(quick, text, boxes, &text_event, breaks, scratch, runs)?,
+        }
+    } else {
+        segment_text_breaker(quick, text, boxes, &text_event, breaks, scratch, runs)?
     };
     Ok(resolve_pick(quick, text, boxes, style_id, qs, last_char))
 }
@@ -5013,7 +5031,9 @@ pub(super) fn find(
         quick.table.para_id.remove(&ident);
     } else if let Some(entry) = quick.table.para_id.get(&ident).copied() {
         if matches!(style.overflow_wrap, OverflowWrap::Normal) {
-            if let Some(lines) = cached_lines(quick, entry, style, block_qs, inline, &mut floats) {
+            if let Some(lines) =
+                cached_lines(quick, ident, entry, style, block_qs, inline, &mut floats)
+            {
                 set_para_flags(quick, entry.flags);
                 quick.quick_paragraphs += 1;
                 return Some(lines);
@@ -5112,10 +5132,14 @@ pub(super) fn find(
                     | u8::from(quick.cjk_para) * PARA_CJK
                     | u8::from(quick.text_rtl) * PARA_RTL
                     | u8::from(plain) * PARA_PLAIN;
-                quick
-                    .table
-                    .para_id
-                    .insert(ident, ParaEntry { range, flags });
+                quick.table.para_id.insert(
+                    ident,
+                    ParaEntry {
+                        range,
+                        flags,
+                        lines: None,
+                    },
+                );
             }
             None => {
                 quick.table.para_id.remove(&ident);
