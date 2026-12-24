@@ -118,15 +118,36 @@ fn collapse_no_map(input: &str, mode: WhiteSpaceMode, trim_leading_space: bool, 
     collapse_single_line(input, trim_leading_space, out);
 }
 
+#[inline]
+fn find_next_byte(bytes: &[u8], start: usize, needle: u8) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat};
+        let target = u8x16_splat(needle);
+        while i + 16 <= len {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[i..i + 16]) else {
+                break;
+            };
+            let bits = u32::from(u8x16_bitmask(u8x16_eq(load_v128(chunk), target)));
+            if bits != 0 {
+                return i + bits.trailing_zeros() as usize;
+            }
+            i += 16;
+        }
+    }
+    while i < len && bytes[i] != needle {
+        i += 1;
+    }
+    i
+}
+
 fn copy_preserving_newlines(input: &str, out: &mut String) {
     let bytes = input.as_bytes();
     let mut run_start = 0;
-    let mut i = 0;
+    let mut i = find_next_byte(bytes, 0, b'\r');
     while i < bytes.len() {
-        if bytes[i] != b'\r' {
-            i += 1;
-            continue;
-        }
         out.push_str(&input[run_start..i]);
         out.push('\n');
         if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
@@ -135,6 +156,7 @@ fn copy_preserving_newlines(input: &str, out: &mut String) {
             i += 1;
         }
         run_start = i;
+        i = find_next_byte(bytes, i, b'\r');
     }
     out.push_str(&input[run_start..]);
 }
@@ -218,6 +240,19 @@ fn is_ascii_whitespace_byte(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
+/// Safe 16-byte unaligned load; LLVM lowers it to a single v128.load.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn load_v128(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
+    let lo = u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+    ]);
+    core::arch::wasm32::u64x2(lo, hi)
+}
+
 /// Find the first whitespace byte that is not a lone space inside a word.
 /// Returns `bytes.len()` when the remaining slice needs no collapsing.
 #[inline]
@@ -228,25 +263,20 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
     }
     let rest = &bytes[start..];
     let mut prev_was_space = false;
+    let mut offset = 0usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq, u8x16_splat, v128_or};
-        let tab = u8x16_splat(b'\t');
-        let newline = u8x16_splat(b'\n');
-        let carriage = u8x16_splat(b'\r');
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_le, u8x16_splat};
+        let limit = u8x16_splat(0x20);
         let space = u8x16_splat(b' ');
-        let mut offset = 0usize;
         while offset + 16 <= rest.len() {
-            let chunk = &rest[offset..offset + 16];
-            let low = u64::from_le_bytes(chunk[..8].try_into().unwrap());
-            let high = u64::from_le_bytes(chunk[8..].try_into().unwrap());
-            let value = u64x2(low, high);
-            let ctrl = v128_or(
-                u8x16_eq(value, tab),
-                v128_or(u8x16_eq(value, newline), u8x16_eq(value, carriage)),
-            );
-            let ctrl_bits = u32::from(u8x16_bitmask(ctrl));
+            let Ok(chunk) = <&[u8; 16]>::try_from(&rest[offset..offset + 16]) else {
+                break;
+            };
+            let value = load_v128(chunk);
+            let low_bits = u32::from(u8x16_bitmask(u8x16_le(value, limit)));
             let sp_bits = u32::from(u8x16_bitmask(u8x16_eq(value, space)));
+            let ctrl_bits = low_bits & !sp_bits;
             let bad_sp = sp_bits & ((sp_bits << 1) | u32::from(prev_was_space));
             if ctrl_bits != 0 || bad_sp != 0 {
                 let scan_start = offset.saturating_sub(usize::from(prev_was_space));
@@ -255,46 +285,43 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
             prev_was_space = (sp_bits & (1 << 15)) != 0;
             offset += 16;
         }
-        let tail_start = offset.saturating_sub(usize::from(prev_was_space));
-        return scan_collapse_point(bytes, start + tail_start);
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        const LOW_BITS: u64 = 0x0101_0101_0101_0101;
-        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-        let has_byte = |word: u64, byte: u8| -> u64 {
-            let x = word ^ (u64::from(byte) * LOW_BITS);
-            x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let has_byte = |word: u64, byte: u8| -> u64 {
+        let x = word ^ (u64::from(byte) * LOW_BITS);
+        x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
+    };
+    while offset + 8 <= rest.len() {
+        let Ok(chunk) = <&[u8; 8]>::try_from(&rest[offset..offset + 8]) else {
+            break;
         };
-        let mut offset = 0usize;
-        while offset + 8 <= rest.len() {
-            let word = u64::from_le_bytes(rest[offset..offset + 8].try_into().unwrap());
-            // Bytes below 0x21 cover tabs, newlines, carriage returns and spaces; lone
-            // spaces are cleared so plain prose never leaves the word-at-a-time loop.
-            let low = word.wrapping_sub(LOW_BITS * 0x21) & !word & HIGH_BITS;
-            let sp = has_byte(word, b' ');
-            let ctrl = low & !sp;
-            let carry = if prev_was_space { 0x80u64 } else { 0 };
-            let double_sp = sp & ((sp << 8) | carry);
-            let bits = ctrl | double_sp;
-            if bits != 0 {
-                let p = bits.trailing_zeros() as usize / 8;
-                let at = start + offset + p;
-                if double_sp & (0x80u64 << (p * 8)) != 0 {
-                    return at - 1;
-                }
-                if matches!(bytes[at], b'\t' | b'\n' | b'\r') {
-                    return at;
-                }
-                let scan_start = offset.saturating_sub(usize::from(prev_was_space));
-                return scan_collapse_point(bytes, start + scan_start);
+        let word = u64::from_le_bytes(*chunk);
+        // Bytes below 0x21 cover tabs, newlines, carriage returns and spaces; lone
+        // spaces are cleared so plain prose never leaves the word-at-a-time loop.
+        let low = word.wrapping_sub(LOW_BITS * 0x21) & !word & HIGH_BITS;
+        let sp = has_byte(word, b' ');
+        let ctrl = low & !sp;
+        let carry = if prev_was_space { 0x80u64 } else { 0 };
+        let double_sp = sp & ((sp << 8) | carry);
+        let bits = ctrl | double_sp;
+        if bits != 0 {
+            let p = bits.trailing_zeros() as usize / 8;
+            let at = start + offset + p;
+            if double_sp & (0x80u64 << (p * 8)) != 0 {
+                return at - 1;
             }
-            prev_was_space = (sp & (0x80u64 << 56)) != 0;
-            offset += 8;
+            if matches!(bytes[at], b'\t' | b'\n' | b'\r') {
+                return at;
+            }
+            let scan_start = offset.saturating_sub(usize::from(prev_was_space));
+            return scan_collapse_point(bytes, start + scan_start);
         }
-        let tail_start = offset.saturating_sub(usize::from(prev_was_space));
-        scan_collapse_point(bytes, start + tail_start)
+        prev_was_space = (sp & (0x80u64 << 56)) != 0;
+        offset += 8;
     }
+    let tail_start = offset.saturating_sub(usize::from(prev_was_space));
+    scan_collapse_point(bytes, start + tail_start)
 }
 
 #[inline]
@@ -303,10 +330,11 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
     let mut k = start;
     while k < len {
         let b = bytes[k];
-        if b == b'\t' || b == b'\n' || b == b'\r' {
-            return k;
-        }
-        if b == b' ' && (k + 1 == len || is_ascii_whitespace_byte(bytes[k + 1])) {
+        let next = bytes.get(k + 1).copied().unwrap_or(0);
+        let ctrl = u8::from(matches!(b, b'\t' | b'\n' | b'\r'));
+        let space = u8::from(b == b' ');
+        let next_ws = u8::from(k + 1 == len) | u8::from(is_ascii_whitespace_byte(next));
+        if (ctrl | (space & next_ws)) != 0 {
             return k;
         }
         k += 1;
@@ -844,8 +872,12 @@ pub fn line_break_opportunities_configured(
     if !is_ascii && !breaks_anywhere {
         use_ascii_breaks(text.as_bytes(), out);
     }
-    let extras = extra_break_opportunities(text, cfg);
-    merge_breaks(out, extras);
+    if cfg.white_space == WhiteSpaceMode::BreakSpaces
+        || cfg.line_break == LineBreakStrictnessMode::Anywhere
+    {
+        let extras = extra_break_opportunities(text, cfg);
+        merge_breaks(out, extras);
+    }
     if !is_ascii {
         for item in out.iter_mut() {
             item.soft_hyphen = is_soft_hyphen_boundary(text, item.byte_offset as usize);
@@ -1152,32 +1184,74 @@ fn ascii_break_at(bytes: &[u8], at: usize) -> bool {
     }
 }
 
-fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
-    let len = bytes.len();
-    let mut at = 1;
-    while at < len {
-        let prev = bytes[at - 1];
-        let kind = ASCII_BREAK_KIND[prev as usize];
-        if kind != BREAK_NONE {
-            let next = bytes[at];
-            let offset = saturating_u32(at);
-            if kind == BREAK_NEWLINE || (kind == BREAK_CR && next != b'\n') {
-                out.push(BreakOpportunity::new(offset, true));
-            } else if kind == BREAK_SPACE {
-                if !matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
-                    out.push(BreakOpportunity::new(offset, false));
-                }
-            } else if kind == BREAK_HYPHEN {
-                if !matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
-                    let before = if at >= 2 { bytes[at - 2] } else { 0 };
-                    if ascii_hyphen_question_break(before, prev, next) {
-                        out.push(BreakOpportunity::new(offset, false));
-                    }
-                }
-            } else if matches!(next, b'(' | b'<' | b'[' | b'{') {
+#[inline]
+fn ascii_line_break_step(bytes: &[u8], at: usize, out: &mut Vec<BreakOpportunity>) {
+    let prev = bytes[at - 1];
+    let kind = ASCII_BREAK_KIND[prev as usize];
+    if kind == BREAK_NONE {
+        return;
+    }
+    let next = bytes[at];
+    let offset = saturating_u32(at);
+    if kind == BREAK_NEWLINE || (kind == BREAK_CR && next != b'\n') {
+        out.push(BreakOpportunity::new(offset, true));
+    } else if kind == BREAK_SPACE {
+        if !matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
+            out.push(BreakOpportunity::new(offset, false));
+        }
+    } else if kind == BREAK_HYPHEN {
+        if !matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
+            let before = if at >= 2 { bytes[at - 2] } else { 0 };
+            if ascii_hyphen_question_break(before, prev, next) {
                 out.push(BreakOpportunity::new(offset, false));
             }
         }
+    } else if matches!(next, b'(' | b'<' | b'[' | b'{') {
+        out.push(BreakOpportunity::new(offset, false));
+    }
+}
+
+fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
+    let len = bytes.len();
+    let mut at = 1;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_le, u8x16_splat, v128_or};
+        let limit = u8x16_splat(0x20);
+        let hyphen = u8x16_splat(b'-');
+        let question = u8x16_splat(b'?');
+        let open_paren = u8x16_splat(b'(');
+        let open_angle = u8x16_splat(b'<');
+        let open_square = u8x16_splat(b'[');
+        let open_brace = u8x16_splat(b'{');
+        while at + 16 <= len {
+            let Ok(prev_chunk) = <&[u8; 16]>::try_from(&bytes[at - 1..at + 15]) else {
+                break;
+            };
+            let Ok(next_chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                break;
+            };
+            let prev = load_v128(prev_chunk);
+            let next = load_v128(next_chunk);
+            let prev_cand = v128_or(
+                u8x16_le(prev, limit),
+                v128_or(u8x16_eq(prev, hyphen), u8x16_eq(prev, question)),
+            );
+            let next_open = v128_or(
+                v128_or(u8x16_eq(next, open_paren), u8x16_eq(next, open_angle)),
+                v128_or(u8x16_eq(next, open_square), u8x16_eq(next, open_brace)),
+            );
+            let mut cand = u32::from(u8x16_bitmask(v128_or(prev_cand, next_open)));
+            while cand != 0 {
+                let j = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                ascii_line_break_step(bytes, at + j, out);
+            }
+            at += 16;
+        }
+    }
+    while at < len {
+        ascii_line_break_step(bytes, at, out);
         at += 1;
     }
 }
