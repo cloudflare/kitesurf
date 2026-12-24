@@ -11,6 +11,8 @@ use crate::vm::dispatch_cold::bool_value;
 /// read to `get_elem_slow`. An `Option` or a result would go through memory.
 #[inline(never)]
 pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
+    #[cfg(feature = "counters")]
+    crate::vm::statistics::values(crate::vm::statistics::Exit::ElementByName, vm, object, key);
     let Some(id) = object.as_object() else {
         return crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY);
     };
@@ -33,6 +35,8 @@ pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value 
 /// false and has changed nothing. A write to the global object also has to reach its binding.
 #[inline(never)]
 pub(crate) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
+    #[cfg(feature = "counters")]
+    crate::vm::statistics::values(crate::vm::statistics::Exit::ElementByName, vm, object, key);
     let id = object
         .as_object()
         .filter(|&id| vm.global_object != Some(id));
@@ -48,6 +52,8 @@ pub(crate) fn get_elem_slow(
     key_slot: Option<usize>,
     instr_pc: u32,
 ) -> OpResult {
+    #[cfg(feature = "counters")]
+    crate::vm::statistics::values(crate::vm::statistics::Exit::ElementRead, vm, obj, key);
     crate::vm::call::store_pc(vm, instr_pc + 1);
     if let Some(slot) = key_slot
         && key.is_object()
@@ -122,6 +128,8 @@ pub(crate) fn set_elem_slow(
     value: Value,
     instr_pc: u32,
 ) -> OpResult {
+    #[cfg(feature = "counters")]
+    crate::vm::statistics::values(crate::vm::statistics::Exit::ElementWrite, vm, target, key);
     crate::vm::call::store_pc(vm, instr_pc + 1);
     let strict = vm
         .frames

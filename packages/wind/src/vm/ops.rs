@@ -537,6 +537,8 @@ fn bigint_mix_error(vm: &mut Vm, pc: u32) -> OpResult {
 
 /// Computes `left + right` for non-fast-path operands.
 pub(crate) fn add_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     if Value::both_bigint(left, right) {
         return super::bigint_fast::add(vm, left, right, pc);
     }
@@ -619,6 +621,8 @@ fn binary_numeric_slow(
 
 #[inline(never)]
 pub(crate) fn sub_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     if Value::both_bigint(left, right) {
         return super::bigint_fast::sub(vm, left, right, pc);
     }
@@ -647,6 +651,8 @@ pub(crate) fn numeric_sub_slow(
     right: Value,
     pc: u32,
 ) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     if left.is_bigint() {
         return super::bigint_fast::sub_i32(vm, left, right, pc);
     }
@@ -666,6 +672,8 @@ pub(crate) fn numeric_sub_slow(
 
 #[inline(never)]
 pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     if Value::both_bigint(left, right) {
         return super::bigint_fast::mul(vm, left, right, pc);
     }
@@ -673,10 +681,14 @@ pub(crate) fn mul_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, p
 }
 
 pub(crate) fn div_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Div)
 }
 
 pub(crate) fn mod_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Mod)
 }
 
@@ -689,6 +701,8 @@ pub(crate) fn bitwise_slow(
     right: Value,
     pc: u32,
 ) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     let (left, right) = match primitive_pair(vm, host, left, right, PrimitiveHint::Number, pc) {
         Ok(pair) => pair,
         Err(result) => return result,
@@ -731,6 +745,8 @@ pub(crate) fn bitwise_slow(
 
 #[inline(never)]
 pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, value, value);
     let value = match primitive_arg(vm, host, value, PrimitiveHint::Number, pc) {
         Ok(value) => value,
         Err(result) => return result,
@@ -750,6 +766,8 @@ pub(crate) fn neg_slow(vm: &mut Vm, host: Host<'_>, value: Value, pc: u32) -> Op
 }
 
 pub(crate) fn pow_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc: u32) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Arithmetic, vm, left, right);
     binary_numeric_slow(vm, host, left, right, pc, NumBinOp::Pow)
 }
 
@@ -789,6 +807,8 @@ pub(crate) fn ge_slow(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, pc
 
 /// Infallible strict equality for callers without mutable fuel; VM comparisons charge instead.
 pub(crate) fn strict_eq_value(vm: &Vm, left: Value, right: Value) -> bool {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::StrictEqual, vm, left, right);
     strict_eq(vm, left, right)
 }
 
@@ -798,7 +818,7 @@ pub(crate) fn instance_of(
     left: Value,
     right: Value,
 ) -> Result<bool, JsError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::SlowInstanceOf);
     let base = vm.enter_roots();
     vm.root_temp(left);

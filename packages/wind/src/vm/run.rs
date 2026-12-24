@@ -109,7 +109,7 @@ impl Vm {
 
     /// Runs the tier-up trampoline until the current entry completes.
     pub fn run_to_completion(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "counters"))]
         crate::counters::count(crate::counters::Event::NestedRun);
         self.clear_pending_thrown();
         let callers = self.frames.len().saturating_sub(1);

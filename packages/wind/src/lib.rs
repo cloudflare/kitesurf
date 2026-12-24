@@ -13,7 +13,7 @@ mod browser_parity_tests;
 pub mod builtins;
 pub mod compiler;
 mod cold_sort;
-#[cfg(test)]
+#[cfg(any(test, feature = "counters"))]
 mod counters;
 pub mod error;
 pub mod gc;

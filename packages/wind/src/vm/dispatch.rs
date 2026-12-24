@@ -46,8 +46,26 @@ macro_rules! with_registers {
         result
     }};
 }
+
+/// Tells the statistics build something, and is nothing at all in every other one.
+/// So the loop that ships stays the same down to the last instruction.
+macro_rules! note {
+    ($($call:tt)*) => {
+        #[cfg(feature = "counters")]
+        super::statistics::$($call)*;
+    };
+}
+
+macro_rules! note_left {
+    () => {
+        #[cfg(feature = "counters")]
+        super::statistics::exit(super::statistics::Exit::LeftLoop, 0);
+    };
+}
+
 macro_rules! apply_op_result {
     ($vm:expr, $pin:expr, $result:expr, $dest:expr) => {{
+        note_left!();
         let packed: Packed = with_registers!($vm, $pin, $result);
         if packed.is_value() {
             $pin.set_reg(usize::from($dest), packed.value());
@@ -58,6 +76,7 @@ macro_rules! apply_op_result {
 }
 macro_rules! apply_void_result {
     ($vm:expr, $pin:expr, $result:expr) => {{
+        note_left!();
         let packed: Packed = with_registers!($vm, $pin, $result);
         if !packed.is_value() {
             return if packed.is_caught() { None } else { ENDED };
@@ -66,13 +85,14 @@ macro_rules! apply_void_result {
 }
 /// For helpers that stored their own result, so they only report how they ended.
 macro_rules! apply_ran {
-    ($vm:expr, $pin:expr, $ran:expr) => {
+    ($vm:expr, $pin:expr, $ran:expr) => {{
+        note_left!();
         match with_registers!($vm, $pin, $ran) {
             Ran::Done => {}
             Ran::Caught => return None,
             Ran::Unhandled => return ENDED,
         }
-    };
+    }};
 }
 
 macro_rules! bail_fuel {
@@ -199,6 +219,7 @@ impl Vm {
         let mut back_edges = BackEdges::new(self.tier_up.threshold);
         let mut rounds = back_edges.left;
         loop {
+            note!(exit(super::statistics::Exit::LoopEntered, 0));
             if let Some(step) = self.run_frames(host, &mut rounds, &mut back_edges) {
                 return step;
             }
@@ -245,6 +266,7 @@ impl Vm {
             // the active frame pins the chunk so code stays resident.
             let word = unsafe { *ipc };
             pc = ipc.wrapping_add(1);
+            note!(step(self.frames.len(), ipc));
             match word as u8 {
                 number::Mov => {
                     // Moves often come in rows, so the next one runs without a new dispatch.
@@ -257,6 +279,7 @@ impl Vm {
                         if word as u8 != number::Mov {
                             break;
                         }
+                        note!(step(self.frames.len(), pc));
                         pc = pc.wrapping_add(1);
                     }
                 }
@@ -475,7 +498,11 @@ impl Vm {
                         let value = view_own(self, view.cells, cache.shape, slot_aux, obj);
                         if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
-                            pc = follow_get_prop(self, pin, view, pc);
+                            let next_pc = follow_get_prop(self, pin, view, pc);
+                            if next_pc != pc {
+                                note!(step(self.frames.len(), pc));
+                            }
+                            pc = next_pc;
                             continue;
                         }
                     } else {
@@ -489,6 +516,12 @@ impl Vm {
                     if let Some(callee) =
                         super::call::enter_prop_get_fast(self, cache, obj, a, pin.index(pc))
                     {
+                        note!(in_loop_accessor(
+                            super::statistics::Exit::ReadMiss,
+                            self,
+                            cache,
+                            obj,
+                        ));
                         pin = callee.pin;
                         pc = callee.pc;
                         continue;
@@ -520,6 +553,12 @@ impl Vm {
                             pin.index(pc),
                         )
                     {
+                        note!(in_loop_accessor(
+                            super::statistics::Exit::WriteMiss,
+                            self,
+                            cache,
+                            target,
+                        ));
                         pin = callee.pin;
                         pc = callee.pc;
                         continue;
@@ -591,6 +630,7 @@ impl Vm {
                         if next as u8 != number::GetElemAt {
                             continue;
                         }
+                        note!(step(self.frames.len(), pc));
                         ipc = pc;
                         word = next;
                     }
@@ -791,6 +831,7 @@ impl Vm {
                         }
                         FastReturn::Slow => {}
                     }
+                    note_left!();
                     match super::call::finish_invoked(self, value) {
                         super::call::InvokeReturn::Return => return Some(RunStep::Return(value)),
                         super::call::InvokeReturn::Rewound => {
@@ -1034,6 +1075,7 @@ impl Vm {
                     } else if super::loop_ops::runs_in_loop(op_byte)
                         && let Some(step) = super::loop_ops::run(self, pin, word, payload, ipc)
                     {
+                        note!(exit(super::statistics::Exit::LoopOp, 0));
                         pc = ipc.wrapping_offset(step.get() as isize);
                         continue;
                     } else if let Some(result) = match op_byte {
@@ -1077,6 +1119,7 @@ impl Vm {
                             ipc,
                         )
                     {
+                        note!(exit(super::statistics::Exit::LoopOp, 0));
                         pin = self.parked_gen.caller_pin();
                         pc = next_pc.as_ptr().cast_const();
                         continue;
@@ -1084,6 +1127,7 @@ impl Vm {
                         && self.parked_gen.is_parked()
                         && let Some(next_pc) = super::iter::resume_parked_fast(self, ipc)
                     {
+                        note!(exit(super::statistics::Exit::LoopOp, 0));
                         pin = self.parked_gen.gen_pin();
                         pc = next_pc.as_ptr().cast_const();
                         continue;
@@ -1091,8 +1135,12 @@ impl Vm {
                         && pin.reg(usize::from(decode_bx(word) >> 8)).is_object()
                     {
                         match super::iter::step_object_iter(self, word, payload, pin.index(ipc)) {
-                            0 => return None,
+                            0 => {
+                                note_left!();
+                                return None;
+                            }
                             2 => {
+                                note!(exit(super::statistics::Exit::LoopOp, 0));
                                 pc = ipc.wrapping_add(2);
                                 continue;
                             }
@@ -1102,6 +1150,7 @@ impl Vm {
                         && let Some(step) =
                             super::iter::builtin::step_array_iter(self, word, payload)
                     {
+                        note!(exit(super::statistics::Exit::LoopOp, 0));
                         pc = ipc.wrapping_offset(step.get() as isize);
                         continue;
                     } else if (op_byte == ExtOp::InitFields as u8
@@ -1114,10 +1163,12 @@ impl Vm {
                             pin.index(ipc),
                         )
                     {
+                        note!(exit(super::statistics::Exit::LoopOp, 0));
                         pin = next.pin;
                         pc = next.pc;
                         continue;
                     }
+                    note_left!();
                     let at = pin.index(ipc);
                     match with_registers!(
                         self,

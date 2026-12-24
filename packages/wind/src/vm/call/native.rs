@@ -348,6 +348,15 @@ pub(super) fn call(
     resume_pc: u32,
 ) -> Ran {
     let window = caller_base + usize::from(a);
+    #[cfg(feature = "counters")]
+    {
+        let first = if argc >= 1 {
+            vm.regs.get(window + 2).copied().unwrap_or(Value::UNDEFINED)
+        } else {
+            Value::UNDEFINED
+        };
+        crate::vm::statistics::builtin(vm, native.index, first);
+    }
     // Most built-ins have no shortcut, and many of those are short as well. One comparison is
     // all that they may pay for the others, and skipping CallSite avoids shadow-stack spills.
     if native.shortcut != Shortcut::NONE {
@@ -420,7 +429,7 @@ fn call_native_slow(
     };
     let window = site.window();
     let (this, first, second) = read_operands(vm, window, argc);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::BuiltinCall);
     store_pc(vm, resume_pc);
     let few = [first, second];

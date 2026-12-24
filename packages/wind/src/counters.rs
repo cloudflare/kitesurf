@@ -8,6 +8,7 @@
 use core::cell::Cell;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "counters", derive(Debug))]
 pub(crate) enum Event {
     ReadMiss,
     WriteMiss,
@@ -31,12 +32,15 @@ thread_local! {
 }
 
 pub(crate) fn count(event: Event) {
+    #[cfg(feature = "counters")]
+    crate::vm::statistics::event(event);
     COUNTS.with(|counts| {
         let cell = &counts[event as usize];
         cell.set(cell.get() + 1);
     });
 }
 
+#[cfg(test)]
 pub(crate) fn total(event: Event) -> u32 {
     COUNTS.with(|counts| counts[event as usize].get())
 }

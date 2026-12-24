@@ -481,6 +481,8 @@ fn call_other(
         match target {
             forward::Target::Closure { id, index, chunk } => {
                 if enter::push_known(vm, MAX_CALL_DEPTH, id, index, chunk, site).is_some() {
+                    #[cfg(feature = "counters")]
+                    super::statistics::exit(super::statistics::Exit::CallRetried, 0);
                     return 1;
                 }
                 let outcome = push_js_frame(vm, host, id, site, false);
@@ -497,6 +499,8 @@ fn call_other(
         return 3 | (u32::from(site.argc) << 8);
     }
     if enter::push_call(vm, MAX_CALL_DEPTH, callee, site).is_some() {
+        #[cfg(feature = "counters")]
+        super::statistics::exit(super::statistics::Exit::CallRetried, 0);
         return 1;
     }
     let header = vm.heap.header(callee);
@@ -555,6 +559,8 @@ pub(crate) fn call_known(
     let Some(callee_id) = callee.as_object() else {
         return fail_callee_ran(vm, instr_pc, callee);
     };
+    #[cfg(feature = "counters")]
+    super::statistics::callee(vm, Value::from_object(callee_id));
     vm.safe_point(host);
     if Some(callee_id) == vm.intrinsics.function_call
         && argc >= 3
@@ -639,6 +645,8 @@ fn construct_any(
     let Some(callee_id) = callee.as_object() else {
         return fail_constructor(vm, instr_pc, callee);
     };
+    #[cfg(feature = "counters")]
+    super::statistics::callee(vm, callee);
     vm.safe_point(host);
     // Direct `new Array(n)` cannot throw for non-negative i32 lengths and uses the fixed
     // Array.prototype, so skip SmallVec arg copying and native dispatch.
@@ -657,11 +665,13 @@ fn construct_any(
         }
     }
     if super_call::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
+        #[cfg(feature = "counters")]
+        super::statistics::exit(super::statistics::Exit::CallRetried, 0);
         return CallOutcome::Pushed;
     }
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "counters"))]
         crate::counters::count(crate::counters::Event::SlowCall);
         return push_js_frame(vm, host, callee_id, site, true);
     }

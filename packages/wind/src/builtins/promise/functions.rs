@@ -20,7 +20,7 @@ use super::{combinators, protocol, state};
 /// All of these functions have the same two properties, so a shape that already has them
 /// turns creating one into a single allocation. The caller roots what `slots` refers to.
 pub(super) fn alloc(vm: &mut Vm, slots: NativeSlots, length: i32) -> Value {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::StatefulFunction);
     let promise = vm.intrinsics.promise;
     let mut header = ObjHeader::new(ObjectKind::NativeFn);

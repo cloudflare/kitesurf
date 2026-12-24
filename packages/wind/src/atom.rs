@@ -373,7 +373,7 @@ impl AtomTable {
 
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "counters"))]
         crate::counters::count(crate::counters::Event::Intern);
         let hash = hash_bytes(s.as_bytes());
         match self.find_hashed(hash, s.as_bytes()) {
@@ -399,7 +399,7 @@ impl AtomTable {
     /// Interns UTF-8 text and tells whether it is new. No object can have a property of a name
     /// that is new, so nobody has to search for it.
     pub(crate) fn enter(&mut self, name: &[u8]) -> (Atom, bool) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "counters"))]
         crate::counters::count(crate::counters::Event::Intern);
         let hash = hash_bytes(name);
         match self.find_hashed(hash, name) {

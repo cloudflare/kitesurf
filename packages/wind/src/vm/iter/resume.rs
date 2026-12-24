@@ -376,7 +376,7 @@ fn resume(
     sent: Value,
     consumer: Consumer,
 ) -> Option<Option<Delegate>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::UnusualStep);
     let payload = vm.heap.kind_payload_of(generator).1;
     let data = vm.heap.generators.get_raw(payload)?;
@@ -474,7 +474,7 @@ pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: 
 /// Copies the registers of a running generator to its buffer, along with where it continues.
 /// These are fewer than its frame can own: `apply` adds some, which are free after the call.
 fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Delegate>) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::UnusualStep);
     let base = frame.reg_base() as usize;
     let size = chunk_max_regs(vm, frame.chunk()).max(usize::from(frame.argc()) + 1);
@@ -918,7 +918,7 @@ fn step_nested(
         let result = step(vm, host, generator, Value::UNDEFINED, consumer);
         let failed = match &result {
             Ok(Step::Running) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "counters"))]
                 crate::counters::count(crate::counters::Event::NestedRun);
                 vm.run_top_frame(host).err()
             }

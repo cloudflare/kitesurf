@@ -827,6 +827,8 @@ pub(super) fn cold_compare(
     right: Value,
     pc: u32,
 ) -> Op {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Compare, vm, left, right);
     if op == Opcode::Lt {
         ops::lt_slow(vm, host, left, right, pc)
     } else {

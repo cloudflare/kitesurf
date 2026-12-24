@@ -138,7 +138,7 @@ impl ReachedCode {
             let Some(chunk) = chunks.get(id) else {
                 continue;
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "counters"))]
             crate::counters::count(crate::counters::Event::CodeVisit);
             if !chunks.is_builtin(id) {
                 self.bytes += chunk.bytes();

@@ -32,7 +32,7 @@ pub(in crate::vm) fn read_global(
     word: u32,
     instr_pc: u32,
 ) -> OpResult {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::GlobalMiss);
     let index = decode_bx(word);
     let resolved = decode_op(word) == Opcode::GetGlobalSlot;
@@ -77,7 +77,7 @@ pub(in crate::vm) fn write_global(
     index: u16,
     instr_pc: u32,
 ) -> OpResult {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::GlobalMiss);
     let atom = match atom_at(vm, index) {
         Ok(atom) => atom,

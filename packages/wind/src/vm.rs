@@ -65,6 +65,8 @@ pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;
 mod private_errors;
+#[cfg(feature = "counters")]
+pub mod statistics;
 mod private_members;
 mod private_ops;
 pub(crate) mod property;

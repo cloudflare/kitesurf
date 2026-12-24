@@ -274,7 +274,7 @@ pub(crate) fn create(
     frame: CallFrame,
     payload: u32,
 ) -> Result<Value, JsError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::ArgumentsObject);
     let argc = usize::from(frame.argc());
     let (mut values, root) = rooted_values(vm, base, argc);

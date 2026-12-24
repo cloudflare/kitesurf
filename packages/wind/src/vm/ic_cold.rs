@@ -446,12 +446,18 @@ fn prop_ic_common(
         && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
         && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
     {
+        #[cfg(feature = "counters")]
+        super::statistics::miss(super::statistics::Exit::ReadMiss, vm, &cache, obj);
         return result;
     }
     let entered = if may_have_accessor(cache.aux()) {
         if live {
             match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
-                Entered::Entered => return OpResult::Caught,
+                Entered::Entered => {
+                    #[cfg(feature = "counters")]
+                    super::statistics::accessor(super::statistics::Exit::ReadMiss, vm, &cache, obj);
+                    return OpResult::Caught;
+                }
                 Entered::Done(result) => return result,
                 other => other,
             }
@@ -569,6 +575,8 @@ fn get_prop_ic_with(
 ) -> OpResult {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
+    #[cfg(feature = "counters")]
+    super::statistics::miss(super::statistics::Exit::ReadMiss, vm, &cache, obj);
     let ic = IcWrite {
         chunk,
         index: ic_index,
@@ -668,7 +676,11 @@ pub(crate) fn set_prop_ic(
     // A definition replaces an accessor, but it can share its cache with an assignment.
     let entered = if !defines && may_have_accessor(cache.aux()) {
         match enter_setter(vm, cache, target, value, instr_pc, chunk, ic_index) {
-            Entered::Entered => return OpResult::Caught,
+            Entered::Entered => {
+                #[cfg(feature = "counters")]
+                super::statistics::accessor(super::statistics::Exit::WriteMiss, vm, &cache, target);
+                return OpResult::Caught;
+            }
             other => other,
         }
     } else {
@@ -676,6 +688,8 @@ pub(crate) fn set_prop_ic(
     };
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::WriteMiss);
+    #[cfg(feature = "counters")]
+    super::statistics::miss(super::statistics::Exit::WriteMiss, vm, &cache, target);
     let target_id = target.as_object();
     let in_place = !defines || elements::defines_in_place(vm, target, cache.atom);
     if defines && !in_place {

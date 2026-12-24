@@ -787,7 +787,7 @@ fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, guarded: bool) 
     run_generator_loop_inner(vm, host)
 }
 fn run_generator_loop_inner(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::NestedRun);
     loop {
         match vm.run_bytecode(host) {

@@ -263,7 +263,7 @@ impl Heap {
     /// Prefers a larger free buffer to a new page. Power-of-two requests halve cleanly, while
     /// non-power-of-two sizes carve a full run of matching blocks so tiny slivers do not pile up.
     fn take_buffer(&mut self, size: usize) -> OverflowId {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "counters"))]
         crate::counters::count(crate::counters::Event::Buffer);
         let need = granules_of(size);
         let found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);

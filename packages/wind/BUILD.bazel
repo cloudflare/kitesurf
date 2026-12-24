@@ -18,7 +18,7 @@ rust_library(
     name = "wind",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
-    crate_features = ["annex-b", "host-delegation"],
+    crate_features = ["annex-b", "host-delegation", "counters"],
     crate_name = "wind",
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -37,6 +37,7 @@ rust_library(
     aliases = aliases(),
     crate_features = [
         "annex-b",
+        "counters",
         "local-unicode-normalize",
         "local-date-parse",
         "local-number-formatters",

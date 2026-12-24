@@ -533,3 +533,21 @@ pub(crate) fn try_alloc_zeroed_vec(len: usize) -> Option<Vec<u8>> {
     // and every byte in `0..len` is initialized to zero.
     Some(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
+
+// zoo/build.sh copies this file into the benchmark build and sets this name only there. Nothing
+// else of a branch gets into that build, so this is where Wind's statistics find the console.
+#[cfg(shipped_allocator)]
+mod statistics_output {
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console)]
+        fn log(text: &str);
+    }
+
+    #[wasm_bindgen(start)]
+    pub fn connect() {
+        wind::vm::statistics::set_output(|text| log(text));
+    }
+}

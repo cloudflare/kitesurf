@@ -97,6 +97,8 @@ pub(super) fn raise_fuel_error(vm: &mut Vm, pc: u32) -> bool {
 #[inline(never)]
 pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
     if Value::both_bigint(left, right) {
+        #[cfg(feature = "counters")]
+        super::statistics::values(super::statistics::Exit::StrictEqual, vm, left, right);
         return if super::bigint_fast::eq_bigints(&vm.heap, left, right) {
             PureEq::True
         } else {
@@ -104,6 +106,8 @@ pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
         };
     }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        #[cfg(feature = "counters")]
+        super::statistics::values(super::statistics::Exit::StrictEqual, vm, left, right);
         if a == b {
             return PureEq::True;
         }
@@ -199,6 +203,8 @@ fn unsigned_slow(
 /// texts that a script puts together are new strings, and a double can hold an integer.
 #[inline(never)]
 pub(super) fn equals_constant(vm: &mut Vm, value: Value, constant: Value) -> PureEq {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::StrictEqual, vm, value, constant);
     if let (Some(left), Some(right)) = (value.as_string(), constant.as_string()) {
         if left == right {
             return PureEq::True;
@@ -305,6 +311,8 @@ pub(super) fn compare_slow(
     right: Value,
     pc: u32,
 ) -> CompareVerdict {
+    #[cfg(feature = "counters")]
+    super::statistics::values(super::statistics::Exit::Compare, vm, left, right);
     if let Some(equal) = super::bigint_fast::compare_jump(&vm.heap, test, left, right) {
         return CompareVerdict::Bool(equal);
     }
@@ -343,6 +351,7 @@ pub(super) fn compare_slow(
 /// may move and the loop may have to continue at a handler.
 macro_rules! compared_slowly {
     ($vm:expr, $host:expr, $pin:expr, $test:expr, $left:expr, $right:expr, $ipc:expr) => {{
+        note_left!();
         let ipc = $pin.index($ipc);
         match with_registers!(
             $vm,

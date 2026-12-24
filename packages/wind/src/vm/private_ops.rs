@@ -247,7 +247,7 @@ fn try_read(
         }
         return members::read_private(vm, host, object, key).map(OpResult::Value);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::ReadMiss);
     if object.as_object() == Some(owner) {
         site.remember(vm, owner, key);
@@ -288,7 +288,7 @@ fn try_write(
         members::assign_private(vm, host, target, key, value)?;
         return Ok(OpResult::Value(Value::TRUE));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::WriteMiss);
     members::write_private(vm, owner, key, flags, value)?;
     if target.as_object() == Some(owner) {
@@ -312,7 +312,7 @@ fn try_define(
     target: Value,
     value: Value,
 ) -> Result<OpResult, JsError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::WriteMiss);
     let key = site.key(vm)?;
     let id = target

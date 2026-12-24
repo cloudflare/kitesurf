@@ -177,7 +177,7 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
     if let Some(list) = vm.name_lists.find(shape, proto, epoch) {
         return Some(Value::from_object(list));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "counters"))]
     crate::counters::count(crate::counters::Event::NameList);
     let (names, all_own) = collect_names(vm, id)?;
     let fast = all_own && shape.is_dynamic();
