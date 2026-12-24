@@ -88,6 +88,8 @@ impl Shortcut {
     pub(super) const STRING_SPLIT: Self = Self(78);
     pub(super) const OBJECT_ENTRIES: Self = Self(79);
     pub(super) const OBJECT_ASSIGN: Self = Self(80);
+    pub(super) const ARRAY_SLICE: Self = Self(81);
+    pub(super) const ARRAY_CONCAT: Self = Self(82);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

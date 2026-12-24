@@ -7,7 +7,7 @@
 
 use crate::heap::{Heap, ObjectKind};
 use crate::string::{Text, TextBuilder};
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
 
 /// Work a dense run does before returning to be charged, so a join overruns its fuel by at
@@ -57,11 +57,12 @@ const SHORT_ARRAY: u32 = 64;
 #[inline(never)]
 pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<Value> {
     let id = array.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 || word0 as u32 != ShapeId::DENSE_ARRAY.0
+    {
         return None;
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return (separator.is_undefined() || separator.is_string())
             .then_some(Value::from_string(StringId::EMPTY));
     };
@@ -101,6 +102,7 @@ fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> 
 
 #[cfg(test)]
 mod tests {
+    use crate::counters::{Event, total};
     use crate::{Engine, eval_fresh};
 
     fn eval(source: &str) -> String {
@@ -317,5 +319,67 @@ mod tests {
         assert_eq!(numbers, ("1339".to_owned(), 10_000 - 116));
         let exhausted = fuel_after(&mut engine, 100, "a.join('ab')");
         assert_eq!(exhausted, ("InternalError".to_owned(), 0));
+    }
+
+    #[test]
+    fn inline_lists_and_byte_sep_join_match_v8() {
+        let source = r#"(function() {
+            const a = [
+                [1, 2, 3].join(),
+                [1, 2, 3].join("-"),
+                [1, 2, 3].join(""),
+                [1, 2, 3].join(", "),
+                [1, 2, 3].join("–"),
+                [1000000, 2000000, 3000000].join(","),
+            ].join("|");
+            let sepErr = "none";
+            try { ["a"].join({ toString() { throw "sep"; } }); } catch (e) { sepErr = e; }
+            const b = [
+                ["x"].join(","),
+                ["long string over 14"].join(","),
+                ["é"].join(","),
+                [""].join(","),
+                [null].join(","),
+                [undefined].join(","),
+                [true].join(","),
+                [false].join(","),
+                [1.5].join(","),
+                [{ toString() { return "o"; } }].join(","),
+                sepErr,
+            ].join("|");
+            Array.prototype[1] = "P";
+            const holeMid = ["a", , "b"].join(",");
+            delete Array.prototype[1];
+            const c = [
+                ["a", "", "b"].join(","),
+                ["", null, undefined, "x"].join(","),
+                ["a", "bc", "def", "g"].join("-"),
+                ["abcd", "efgh", "ijkl", "m"].join(","),
+                holeMid,
+            ].join("|");
+            return a + " || " + b + " || " + c;
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "1,2,3|1-2-3|123|1, 2, 3|1–2–3|1000000,2000000,3000000 || \
+             x|long string over 14|é||||true|false|1.5|o|sep || \
+             a,,b|,,,x|a-bc-def-g|abcd,efgh,ijkl,m|a,P,b"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = Engine::new().expect("engine");
+            engine
+                .eval_script("var s = ['a', 'b', 'c', 'd'], n = [1, 2, 3], u = ['only'];")
+                .expect("setup");
+            let before = total(Event::BuiltinCall);
+            let out = engine
+                .eval_script(
+                    "(function() { let sum = 0; for (let i = 0; i < 10; i++) { \
+                     sum += s.join(',').length + n.join('-').length + u.join(',').length; \
+                     } return sum; })()",
+                )
+                .expect("loop");
+            assert_eq!(out, "160");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
     }
 }

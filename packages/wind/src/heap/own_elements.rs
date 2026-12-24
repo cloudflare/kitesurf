@@ -6,6 +6,10 @@
 
 use super::elements::{ElementsArena, ElementsKind};
 use crate::value::{ElementsId, Value};
+#[cfg(not(feature = "gc_zeal"))]
+use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
+#[cfg(not(feature = "gc_zeal"))]
+use crate::value::{ObjectId, ShapeId};
 
 impl ElementsKind {
     #[inline(always)]
@@ -142,5 +146,28 @@ impl super::Heap {
         let mut header = self.header(id);
         header.elements = Some(elements);
         self.set_header(id, &header);
+    }
+
+    /// Allocates a plain dense `Class0` array cell directly without encoding `ObjHeader`.
+    /// Keeps `new_array` off the general 4-class `alloc_object` path on non-zeal builds.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_dense_array_cell(
+        &mut self,
+        elements: Option<ElementsId>,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class0);
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let elem_raw = elements.map_or(0, ElementsId::raw);
+        let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let start = granule as usize;
+        self.cells[start] = [word0, u64::from(elem_raw)];
+        self.cells[start + 1] = [0, word3];
+        self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
     }
 }

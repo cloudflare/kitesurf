@@ -294,14 +294,15 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
 
 #[inline(always)]
 fn push_tiny_bytes<const N: usize>(out: &mut [u8; N], len: &mut usize, src: &[u8]) -> bool {
-    let end = *len + src.len();
-    if end > N {
+    let start = *len;
+    let end = start + src.len();
+    let Some(dst) = out.get_mut(start..end) else {
         return false;
+    };
+    for (slot, &byte) in dst.iter_mut().zip(src) {
+        *slot = byte;
     }
-    for &byte in src {
-        out[*len] = byte;
-        *len += 1;
-    }
+    *len = end;
     true
 }
 
@@ -442,6 +443,68 @@ fn fill_short_values(
         }
     }
     true
+}
+
+#[inline(always)]
+fn push_tiny_non_string_join(out: &mut [u8; SHORT], len: &mut usize, value: Value) -> bool {
+    if let Some(int) = value.as_i32() {
+        return push_tiny_i32(out, len, int);
+    }
+    if let Some(flag) = value.as_bool() {
+        return push_tiny_bytes(out, len, if flag { b"true" } else { b"false" });
+    }
+    false
+}
+
+#[inline(always)]
+fn fill_short_values_byte_sep(
+    strings: &StringArena,
+    items: &[Value],
+    sep: u8,
+    bytes: &mut [u8; SHORT],
+) -> Option<usize> {
+    let mut len = 0usize;
+    for (index, &value) in items.iter().enumerate() {
+        if index > 0 {
+            *bytes.get_mut(len)? = sep;
+            len += 1;
+        }
+        if let Some(id) = value.as_string() {
+            if !id.is_gc_managed() && id.0 != 0 {
+                *bytes.get_mut(len)? = (id.0 - 1) as u8;
+                len += 1;
+                continue;
+            }
+            if !id.is_gc_managed() {
+                continue;
+            }
+            let StringKind::Ascii(text) = &strings.get(id)?.kind else {
+                return None;
+            };
+            if !push_tiny_bytes(bytes, &mut len, text.as_bytes()) {
+                return None;
+            }
+            continue;
+        }
+        if !value.is_nullish() && !push_tiny_non_string_join(bytes, &mut len, value) {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+#[inline(always)]
+fn fill_short_i32(items: &[i32], sep: &[u8], bytes: &mut [u8; SHORT]) -> Option<usize> {
+    let mut len = 0usize;
+    for (index, &int) in items.iter().enumerate() {
+        if index > 0 && !push_tiny_bytes(bytes, &mut len, sep) {
+            return None;
+        }
+        if !push_tiny_i32(bytes, &mut len, int) {
+            return None;
+        }
+    }
+    Some(len)
 }
 
 /// Matches inline ASCII storage so short string-integer joins skip heap buffers.
@@ -826,48 +889,89 @@ impl StringArena {
 
     /// Joins short ASCII or integer elements directly in an inline 14-byte buffer, returning the
     /// string id and written unit count. Returns `None` on overflow, holes, non-ASCII, or objects.
+    #[inline(always)]
     pub(crate) fn join_short_ascii(
         &mut self,
         kind: &crate::heap::ElementsKind,
         separator: Value,
     ) -> Option<(StringId, usize)> {
-        let mut sep_byte = [0u8; 1];
-        let sep = sep_ascii(self, separator, &mut sep_byte)?;
+        let sep_one = if separator.is_undefined() {
+            Some(b',')
+        } else {
+            let id = separator.as_string()?;
+            (!id.is_gc_managed() && id.0 != 0).then(|| (id.0 - 1) as u8)
+        };
         let mut bytes = [0u8; SHORT];
-        let mut len = 0usize;
-        match kind {
+        let len = match kind {
             crate::heap::ElementsKind::Empty => return Some((StringId::EMPTY, 0)),
-            crate::heap::ElementsKind::PackedValues(items) => {
-                if items.is_empty() {
+            crate::heap::ElementsKind::InlineValue(item) => {
+                let mut sep_byte = [0u8; 1];
+                if sep_one.is_none() {
+                    sep_ascii(self, separator, &mut sep_byte)?;
+                }
+                if item.is_nullish() {
                     return Some((StringId::EMPTY, 0));
                 }
-                if items.len() == 1 {
-                    if items[0].is_nullish() {
+                if let Some(id) = item.as_string() {
+                    return Some((id, self.len(id) as usize));
+                }
+                let mut len = 0usize;
+                if !push_tiny_non_string_join(&mut bytes, &mut len, *item) {
+                    return None;
+                }
+                len
+            }
+            crate::heap::ElementsKind::PackedValues(items) => {
+                if let [item] = items.as_slice() {
+                    let mut sep_byte = [0u8; 1];
+                    if sep_one.is_none() {
+                        sep_ascii(self, separator, &mut sep_byte)?;
+                    }
+                    if item.is_nullish() {
                         return Some((StringId::EMPTY, 0));
                     }
-                    if let Some(id) = items[0].as_string() {
+                    if let Some(id) = item.as_string() {
                         return Some((id, self.len(id) as usize));
                     }
-                }
-                if !fill_short_values(self, items, sep, &mut bytes, &mut len) {
-                    return None;
+                    let mut len = 0usize;
+                    if !push_tiny_non_string_join(&mut bytes, &mut len, *item) {
+                        return None;
+                    }
+                    len
+                } else if let Some(byte) = sep_one {
+                    if items.is_empty() {
+                        return Some((StringId::EMPTY, 0));
+                    }
+                    fill_short_values_byte_sep(self, items, byte, &mut bytes)?
+                } else {
+                    let mut sep_byte = [0u8; 1];
+                    let sep = sep_ascii(self, separator, &mut sep_byte)?;
+                    if items.is_empty() {
+                        return Some((StringId::EMPTY, 0));
+                    }
+                    let mut len = 0usize;
+                    if !fill_short_values(self, items, sep, &mut bytes, &mut len) {
+                        return None;
+                    }
+                    len
                 }
             }
             crate::heap::ElementsKind::PackedI32(items) => {
+                let mut sep_byte = [0u8; 1];
+                let sep = sep_ascii(self, separator, &mut sep_byte)?;
                 if items.is_empty() {
                     return Some((StringId::EMPTY, 0));
                 }
-                for (index, &int) in items.iter().enumerate() {
-                    if index > 0 && !push_tiny_bytes(&mut bytes, &mut len, sep) {
-                        return None;
-                    }
-                    if !push_tiny_i32(&mut bytes, &mut len, int) {
-                        return None;
-                    }
-                }
+                fill_short_i32(items, sep, &mut bytes)?
+            }
+            crate::heap::ElementsKind::InlineI32 { len: count, data } => {
+                let mut sep_byte = [0u8; 1];
+                let sep = sep_ascii(self, separator, &mut sep_byte)?;
+                let items = crate::heap::ElementsKind::inline_i32_slice(*count, data);
+                fill_short_i32(items, sep, &mut bytes)?
             }
             _ => return None,
-        }
+        };
         if len == 0 {
             return Some((StringId::EMPTY, 0));
         }
