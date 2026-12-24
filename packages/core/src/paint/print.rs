@@ -97,6 +97,35 @@ fn record_stream_page(
     Ok(out)
 }
 
+/// Shapes the rows the printed pages show before they are planned. Fast-path pages
+/// already laid out with eviction on, so the far rows are shaped here instead.
+fn shape_print_rows(doc: &mut WaveDoc, content_h: u32) {
+    let max_height = crate::paint::pdf::max_printed_height(content_h) as f32;
+    let has_auto = !doc.layout.boxes().auto_nodes().is_empty();
+    if doc.layout.inline_keep_extent().is_some() {
+        return;
+    }
+    doc.layout.set_inline_keep_extent(Some((0.0, max_height)));
+    if has_auto {
+        // A print style added auto content after the boxes were built: lay it out again
+        // with the extent in place so its contents are built.
+        doc.layout.set_inline_eviction_enabled(false);
+        let WaveDoc {
+            dom, layout, text, ..
+        } = doc;
+        layout.layout_document_incremental(dom, text);
+        return;
+    }
+    doc.layout.set_inline_eviction_enabled(false);
+    {
+        let WaveDoc {
+            dom, layout, text, ..
+        } = doc;
+        layout.ensure_visible_inline_shaped(dom, text);
+    }
+    doc.layout.set_inline_eviction_enabled(true);
+}
+
 // Keep cleanup separate for the same pinned-toolchain WebAssemblyCFGStackify SIGBUS workaround.
 #[inline(never)]
 fn cleanup_stream_page(doc: &mut WaveDoc) -> std::thread::Result<()> {
@@ -250,6 +279,7 @@ impl DomHandle {
         self.resolve_until_images_settle();
 
         let mut doc = self.doc.try_borrow_mut().ok()?;
+        shape_print_rows(&mut doc, content_h);
         let (Ok(mut fonts), Ok(mut images)) = (
             self.rbi_font_bytes.try_borrow_mut(),
             self.rbi_image_cache.try_borrow_mut(),
@@ -302,11 +332,18 @@ impl DomHandle {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        doc.layout.set_inline_keep_extent(Some((
-            0.0,
-            crate::paint::pdf::max_printed_height(content_h) as f32,
-        )));
-        doc.layout.set_inline_eviction_enabled(false);
+        let max_height = crate::paint::pdf::max_printed_height(content_h) as f32;
+        // Auto content must be kept laid out across the printed range before the pass.
+        // Other pages evict the far rows after the pass and shape them again per page.
+        let keep_all =
+            !doc.layout.boxes().auto_nodes().is_empty() || doc.layout.boxes().root().is_none();
+        if keep_all {
+            doc.layout.set_inline_keep_extent(Some((0.0, max_height)));
+            doc.layout.set_inline_eviction_enabled(false);
+        } else {
+            doc.layout.set_inline_keep_extent(None);
+            doc.layout.set_inline_eviction_enabled(true);
+        }
         true
     }
 

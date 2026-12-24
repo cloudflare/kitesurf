@@ -56,8 +56,11 @@ pub(crate) fn record_doc_pdf_scenes(
             let average = page_bytes.checked_div(pages_done).unwrap_or(0);
             let estimate = average.saturating_mul(remaining);
             let wanted = out.len().saturating_add(estimate);
+            // A little headroom keeps a page that runs past the average from copying the
+            // whole envelope again, without the doubling spike.
+            let target = wanted.saturating_add(wanted / 8);
             if out.capacity() < wanted {
-                out.reserve_exact(wanted - out.len());
+                out.reserve_exact(target - out.len());
             }
         }
         let start = out.len();
@@ -163,6 +166,14 @@ pub(crate) fn record_doc_pdf_page(
 /// layout, so the sweep runs once the print keep extent has been cleared.
 pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
     if doc.layout.inline_keep_extent().is_some() {
+        return;
+    }
+    // A long print keeps every shaped row until the last page is written. Drop the rows
+    // far from the view directly; a full layout pass here would build a second tree
+    // while the envelope is still live.
+    let before = doc.layout.fragments().text_bytes();
+    doc.layout.evict_far_text();
+    if doc.layout.fragments().text_bytes() < before {
         return;
     }
     let WaveDoc {
@@ -294,7 +305,9 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
             avoid.push((top, bot));
         }
     }
-    stable_by(&mut forced, &mut |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    stable_by(&mut forced, &mut |a: &f32, b: &f32| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
     forced.dedup_by(|a, b| (*a - *b).abs() < 0.5);
     (forced, avoid)
 }
@@ -395,7 +408,9 @@ fn collect_orphan_guards(doc: &WaveDoc) -> Vec<(f32, f32)> {
 fn merge_break_intervals(ranges: &[(f32, f32)]) -> Vec<(f32, f32)> {
     const EPSILON: f32 = 0.25;
     let mut filtered: Vec<(f32, f32)> = ranges.iter().copied().filter(|&(t, b)| b > t).collect();
-    stable_by(&mut filtered, &mut |a: &(f32, f32), b: &(f32, f32)| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+    stable_by(&mut filtered, &mut |a: &(f32, f32), b: &(f32, f32)| {
+        a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal)
+    });
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(filtered.len());
     for (t, b) in filtered {
         if let Some(last) = out.last_mut() {
