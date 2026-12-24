@@ -29,6 +29,13 @@ const _: () = assert!(super::STATIC_LAST_ID as usize == super::STATIC_LATIN1.len
 const _: () = assert!(super::STATIC_STRING_COUNT == super::STATIC_LAST_ID + 1);
 const _: () = assert!(super::STATIC_LAST_ID <= u8::MAX as u32);
 
+#[path = "chunks.rs"]
+mod chunks;
+
+/// Chunk size for long Latin-1 builds; a power of two so `SmallVec` hits it without slack.
+/// Completed chunks become balanced rope leaves, avoiding doubling copies and multi-MiB holes.
+const CHUNK_BYTES: usize = 512 * 1024;
+
 enum Units {
     Latin1(SmallVec<[u8; 64]>),
     Utf16(Vec<u16>),
@@ -38,12 +45,14 @@ enum Units {
 /// UTF-8, so lone surrogates survive.
 pub(crate) struct TextBuilder {
     units: Units,
+    chunks: Option<Box<chunks::Latin1Chunks>>,
 }
 
 impl Default for TextBuilder {
     fn default() -> Self {
         Self {
             units: Units::Latin1(SmallVec::new()),
+            chunks: None,
         }
     }
 }
@@ -52,20 +61,27 @@ impl TextBuilder {
     pub(crate) fn with_capacity(bytes: usize) -> Self {
         Self {
             units: Units::Latin1(SmallVec::with_capacity(bytes)),
+            chunks: None,
         }
     }
 
     pub(crate) fn try_reserve(&mut self, more: usize) -> bool {
+        if self.len().saturating_add(more) > super::MAX_STRING_UNITS as usize {
+            return false;
+        }
         match &mut self.units {
             Units::Latin1(bytes) => {
-                if !bytes.spilled() {
-                    return bytes.try_reserve(more).is_ok();
-                }
-                let needed = bytes.len().saturating_add(more);
+                let limit = bytes.capacity().max(CHUNK_BYTES);
+                let needed = bytes.len().saturating_add(more).min(limit);
                 if needed <= bytes.capacity() {
                     return true;
                 }
-                let target = needed.max(bytes.capacity().saturating_mul(2)).max(256);
+                if !bytes.spilled() {
+                    return bytes.try_reserve(needed - bytes.len()).is_ok();
+                }
+                let target = needed
+                    .max(bytes.capacity().saturating_mul(2))
+                    .clamp(256, limit);
                 bytes.try_reserve(target - bytes.len()).is_ok()
             }
             Units::Utf16(units) => {
@@ -81,12 +97,17 @@ impl TextBuilder {
 
     pub(crate) fn len(&self) -> usize {
         match &self.units {
-            Units::Latin1(bytes) => bytes.len(),
+            Units::Latin1(bytes) => self.chunks.as_ref().map_or(0, |c| c.prefix) + bytes.len(),
             Units::Utf16(units) => units.len(),
         }
     }
 
-    pub(crate) fn as_text(&self) -> Text<'_> {
+    pub(crate) fn as_text(&mut self) -> Text<'_> {
+        if let Some(state) = self.chunks.take()
+            && let Units::Latin1(cur) = &mut self.units
+        {
+            chunks::flatten_latin1(state, cur);
+        }
         match &self.units {
             Units::Latin1(bytes) => Text::Latin1(bytes),
             Units::Utf16(units) => Text::Utf16(units),
@@ -94,21 +115,20 @@ impl TextBuilder {
     }
 
     pub(crate) fn push_text(&mut self, text: Text<'_>) {
-        if let (Units::Latin1(bytes), Text::Utf16(units)) = (&self.units, text) {
-            let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + units.len()));
-            wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
-            self.units = Units::Utf16(wide);
+        if let (Units::Latin1(_), Text::Utf16(units)) = (&self.units, text) {
+            self.widen_to_utf16(units.len());
         }
         match (&mut self.units, text) {
             // Separators, digits and most parts of a template are a few bytes, and a bulk copy in
             // Wasm leaves the compiled code even for one.
-            (Units::Latin1(out), Text::Latin1(&[byte])) => out.push(byte),
-            (Units::Latin1(out), Text::Latin1(bytes)) if bytes.len() <= FEW => {
-                for &byte in bytes {
-                    out.push(byte);
+            (Units::Latin1(out), Text::Latin1(&[byte])) => {
+                if out.len() == out.capacity() {
+                    chunks::push_byte_grow(&mut self.chunks, out, byte);
+                    return;
                 }
+                out.push(byte);
             }
-            (Units::Latin1(out), Text::Latin1(bytes)) => out.extend_from_slice(bytes),
+            (Units::Latin1(_), Text::Latin1(bytes)) => self.push_latin1(bytes),
             (Units::Utf16(out), Text::Latin1(bytes)) => {
                 out.extend(bytes.iter().map(|&byte| u16::from(byte)));
             }
@@ -117,20 +137,48 @@ impl TextBuilder {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn widen_to_utf16(&mut self, extra: usize) {
+        let prev = core::mem::replace(&mut self.units, Units::Latin1(SmallVec::new()));
+        let Units::Latin1(bytes) = prev else {
+            self.units = prev;
+            return;
+        };
+        let wide = if let Some(state) = self.chunks.take() {
+            chunks::widen_latin1_chunks(state, bytes, extra)
+        } else {
+            let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + extra));
+            wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            wide
+        };
+        self.units = Units::Utf16(wide);
+    }
+
+    #[inline(always)]
     pub(crate) fn push_byte(&mut self, byte: u8) {
         match &mut self.units {
-            Units::Latin1(out) => out.push(byte),
+            Units::Latin1(out) => {
+                if out.len() == out.capacity() {
+                    chunks::push_byte_grow(&mut self.chunks, out, byte);
+                    return;
+                }
+                out.push(byte);
+            }
             Units::Utf16(out) => out.push(u16::from(byte)),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn push_latin1(&mut self, bytes: &[u8]) {
         let Units::Latin1(out) = &mut self.units else {
             self.push_text(Text::Latin1(bytes));
             return;
         };
+        if bytes.len() > out.capacity() - out.len() {
+            chunks::push_latin1_grow(&mut self.chunks, out, bytes);
+            return;
+        }
         if bytes.len() <= FEW {
             for &byte in bytes {
                 out.push(byte);
@@ -174,24 +222,36 @@ impl TextBuilder {
 
     pub(crate) fn truncate(&mut self, len: usize) {
         match &mut self.units {
-            Units::Latin1(bytes) => bytes.truncate(len),
+            Units::Latin1(bytes) => {
+                if self.chunks.is_some() {
+                    chunks::truncate_chunks(&mut self.chunks, bytes, len);
+                } else {
+                    bytes.truncate(len);
+                }
+            }
             Units::Utf16(units) => units.truncate(len),
         }
     }
 
     pub(crate) fn finish(self, strings: &mut StringArena) -> StringId {
-        match self.units {
-            Units::Latin1(bytes) if bytes.spilled() => strings.adopt_latin1(bytes.into_vec()),
-            Units::Latin1(bytes) => strings.intern_latin1(&bytes),
-            Units::Utf16(units) => strings.intern_utf16(&units),
+        match (self.units, self.chunks) {
+            (Units::Latin1(bytes), Some(state)) => {
+                chunks::finish_latin1_chunks(strings, state, bytes)
+            }
+            (Units::Latin1(bytes), None) if bytes.spilled() => {
+                strings.adopt_latin1(bytes.into_vec())
+            }
+            (Units::Latin1(bytes), None) => strings.intern_latin1(&bytes),
+            (Units::Utf16(units), _) => strings.intern_utf16(&units),
         }
     }
 
     #[optimize(size)]
     pub(crate) fn into_lossy_string(self) -> String {
-        match self.units {
-            Units::Latin1(bytes) => bytes.iter().map(|&byte| char::from(byte)).collect(),
-            Units::Utf16(units) => String::from_utf16_lossy(&units),
+        match (self.units, self.chunks) {
+            (Units::Latin1(bytes), Some(state)) => chunks::chunks_to_lossy_string(state, bytes),
+            (Units::Latin1(bytes), None) => bytes.iter().map(|&byte| char::from(byte)).collect(),
+            (Units::Utf16(units), _) => String::from_utf16_lossy(&units),
         }
     }
 }
