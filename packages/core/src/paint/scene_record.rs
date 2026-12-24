@@ -2695,16 +2695,28 @@ pub(crate) fn font_data_key(blob_hash: u64, face_index: u32) -> u64 {
     mix64(blob_hash, face_index)
 }
 
-pub(crate) fn fx_hash_u64(bytes: &[u8]) -> u64 {
+pub(crate) const fn fx_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let mut h: u64 = SEED;
-    let (words, tail) = bytes.as_chunks::<8>();
-    for w in words {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 8;
     }
-    for &b in tail {
-        h = (h ^ b as u64).wrapping_mul(K);
+    while i < bytes.len() {
+        h = (h ^ bytes[i] as u64).wrapping_mul(K);
+        i += 1;
     }
     h ^ (bytes.len() as u64)
 }

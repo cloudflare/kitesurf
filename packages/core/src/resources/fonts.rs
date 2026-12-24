@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::paint::font_container::{inflate_font_container, FontContainer, MAX_DECOMPRESSED_FONT_BYTES};
-use crate::paint::scene_record::{blob_content_hash, font_data_key, fx_hash_u64};
+use crate::paint::scene_record::{blob_content_hash, font_data_key, fx_hash_u64, remember_blob_hash};
 use peniko::Blob;
 use wave_text::fonts::{
     decode_font_blob, FontFaceDescriptors as WaveFontFaceDescriptors, FontId as WaveFontId,
@@ -1824,6 +1824,201 @@ const MACOS_PROFILE: UaFontProfile = UaFontProfile {
 
 const UA_FONT_PROFILES: [&UaFontProfile; 2] = [&NOTO_PROFILE, &MACOS_PROFILE];
 
+struct StaticFontHash {
+    path: &'static str,
+    len: usize,
+    head: u64,
+    tail: u64,
+    hash: u64,
+}
+
+/// Const fx_hash_u64 of each shipped UA face (full and shaping), keyed by path and a length and
+/// edge fingerprint. A test checks every entry against the bundled asset.
+const STATIC_UA_FONT_HASHES: &[StaticFontHash] = &[
+    StaticFontHash {
+        path: "/fonts/NotoSans.ttf",
+        len: 1307768,
+        head: 0x0001150000000100,
+        tail: 0x00000083ece2e90b,
+        hash: 0xaac1f90e79d54fa6,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSans.ttf",
+        len: 397816,
+        head: 0x8000120000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0x1c7a306a56e6ed13,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSans-Italic.ttf",
+        len: 1418720,
+        head: 0x0001150000000100,
+        tail: 0x0083ece2e90b0505,
+        hash: 0xacc2419f7ad60450,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSans-Italic.ttf",
+        len: 415060,
+        head: 0x8000120000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0xabda44f3b7394981,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSerif.ttf",
+        len: 1149656,
+        head: 0x0001140000000100,
+        tail: 0x8413131316161105,
+        hash: 0x4ac5c0dd2da6ef65,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSerif.ttf",
+        len: 233168,
+        head: 0x8000110000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0xba9d50e9e22e1b5a,
+    },
+    StaticFontHash {
+        path: "/fonts/Arimo.ttf",
+        len: 496268,
+        head: 0x0001130000000100,
+        tail: 0x00000083171a1e1e,
+        hash: 0x0d4f39dc6ea6df70,
+    },
+    StaticFontHash {
+        path: "/fonts/Arimo.ttf",
+        len: 113308,
+        head: 0x8000100000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0xec14d4e345e74ee0,
+    },
+    StaticFontHash {
+        path: "/fonts/Arimo-Italic.ttf",
+        len: 543196,
+        head: 0x0001130000000100,
+        tail: 0x0083211e1e1e1715,
+        hash: 0xe0c862787b891447,
+    },
+    StaticFontHash {
+        path: "/fonts/Arimo-Italic.ttf",
+        len: 118720,
+        head: 0x8000100000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0xbbb147a12083b0dd,
+    },
+    StaticFontHash {
+        path: "/fonts/InterVariable.ttf",
+        len: 879708,
+        head: 0x0001130000000100,
+        tail: 0x8481f80081848108,
+        hash: 0x3fb62c05382d9012,
+    },
+    StaticFontHash {
+        path: "/fonts/InterVariable.ttf",
+        len: 272908,
+        head: 0x8000100000000100,
+        tail: 0x0000006e632e7466,
+        hash: 0x2818669b28f58ebe,
+    },
+    StaticFontHash {
+        path: "/fonts/InterVariable-Italic.ttf",
+        len: 910252,
+        head: 0x0001130000000100,
+        tail: 0x84812100818481c9,
+        hash: 0x23eeceac0aaa5c40,
+    },
+    StaticFontHash {
+        path: "/fonts/InterVariable-Italic.ttf",
+        len: 276528,
+        head: 0x8000100000000100,
+        tail: 0x0000006e632e626d,
+        hash: 0x088f5e639385212e,
+    },
+    StaticFontHash {
+        path: "/fonts/Tinos-Regular.ttf",
+        len: 521588,
+        head: 0x0001120000000100,
+        tail: 0x8d048e0403001f05,
+        hash: 0xcd44c9d935c6c9ed,
+    },
+    StaticFontHash {
+        path: "/fonts/Tinos-Regular.ttf",
+        len: 70140,
+        head: 0x8000100000000100,
+        tail: 0x0000004444000664,
+        hash: 0xe61fbca79d62c79c,
+    },
+    StaticFontHash {
+        path: "/fonts/Tinos-Bold.ttf",
+        len: 597880,
+        head: 0x0001120000000100,
+        tail: 0x8d048e0403001f05,
+        hash: 0x133679c3d39fedf3,
+    },
+    StaticFontHash {
+        path: "/fonts/Tinos-Bold.ttf",
+        len: 110228,
+        head: 0x8000100000000100,
+        tail: 0x0000004444000664,
+        hash: 0xea847ebaeb7b5fbd,
+    },
+    StaticFontHash {
+        path: "/fonts/Tinos-Italic.ttf",
+        len: 565016,
+        head: 0x0001120000000100,
+        tail: 0x8d048e0403001f05,
+        hash: 0xd1c8fe6585bd216e,
+    },
+    StaticFontHash {
+        path: "/fonts/Tinos-Italic.ttf",
+        len: 108788,
+        head: 0x8000100000000100,
+        tail: 0x0000004444000664,
+        hash: 0x6adfc345633b3cd5,
+    },
+    StaticFontHash {
+        path: "/fonts/Gelasio.ttf",
+        len: 168556,
+        head: 0x0001150000000100,
+        tail: 0x000000832314dde4,
+        hash: 0x931fa0732a72e618,
+    },
+    StaticFontHash {
+        path: "/fonts/Gelasio.ttf",
+        len: 40412,
+        head: 0x8000120000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0xd713f6e1a38d70cf,
+    },
+    StaticFontHash {
+        path: "/fonts/Gelasio-Italic.ttf",
+        len: 174212,
+        head: 0x0001150000000100,
+        tail: 0x0085afaf01852828,
+        hash: 0x361d93a8fc55bc6d,
+    },
+    StaticFontHash {
+        path: "/fonts/Gelasio-Italic.ttf",
+        len: 39568,
+        head: 0x8000120000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0xb1f6b9a365146e1e,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSansMono.ttf",
+        len: 929904,
+        head: 0x0001150000000100,
+        tail: 0x844041eaea1e1e11,
+        hash: 0xdfd2f972004bbffd,
+    },
+    StaticFontHash {
+        path: "/fonts/NotoSansMono.ttf",
+        len: 104708,
+        head: 0x8000120000000100,
+        tail: 0x008d04b085ff01b8,
+        hash: 0x1011647ff41844db,
+    },
+];
+
 fn ua_font_profile(name: &str) -> Option<&'static UaFontProfile> {
     UA_FONT_PROFILES.into_iter().find(|p| p.name == name)
 }
@@ -2006,10 +2201,49 @@ fn wave_register_ua_font_set(mut faces: UaFontBytes, profile: &str) -> bool {
         }
     }
     wave_populate_ua_fonts(faces, profile);
+    seed_static_ua_blob_hashes(profile);
     defer_ua_face_hashes(profile);
     UA_FONT_PROFILE.with(|c| c.set(Some(profile)));
     UA_FONTS_REGISTERED.with(|c| c.set(true));
     true
+}
+
+fn static_ua_font_hash(path: &str, bytes: &[u8]) -> Option<u64> {
+    let len = bytes.len();
+    if len < 8 {
+        return None;
+    }
+    let head = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+    let tail = u64::from_le_bytes(bytes[len - 8..].try_into().ok()?);
+    STATIC_UA_FONT_HASHES
+        .iter()
+        .find(|e| e.path == path && e.len == len && e.head == head && e.tail == tail)
+        .map(|e| e.hash)
+}
+
+/// Seed the scene hash cache for registered UA faces matching a shipped asset, so the first
+/// paint reuses the compile-time hash instead of scanning the font bytes.
+fn seed_static_ua_blob_hashes(profile: &UaFontProfile) {
+    let entries: Vec<(&'static str, Vec<(WaveFontId, u32)>)> = FONT_STATE.with(|s| {
+        let map = s.wave_path_ids.borrow();
+        profile
+            .paths_with_mono()
+            .into_iter()
+            .filter_map(|path| map.get(path).map(|ids| (path, ids.clone())))
+            .collect()
+    });
+    with_wave_font_registry(|reg| {
+        for (path, ids) in &entries {
+            for &(id, _) in ids {
+                let Some((blob, _)) = reg.font_blob(id) else {
+                    continue;
+                };
+                if let Some(hash) = static_ua_font_hash(path, blob.data()) {
+                    remember_blob_hash(blob, hash);
+                }
+            }
+        }
+    });
 }
 
 /// Queue registered UA faces last-first so `pop` yields the first profile face on a lookup.
@@ -2092,6 +2326,28 @@ mod tests {
         );
         reset_shared_wave_fonts();
         FONT_STATE.with(|s| s.font_asset_hashes.borrow_mut().clear());
+    }
+
+    #[test]
+    fn static_ua_font_hashes_match_shipped_assets() {
+        let paths = NOTO_PROFILE
+            .paths_with_mono()
+            .into_iter()
+            .chain(MACOS_PROFILE.paths_with_mono())
+            .filter(|p| !p.is_empty());
+        for path in paths {
+            for file in [path.to_string(), path.replace(".ttf", ".shaping.otf")] {
+                let bytes = read_asset(file.trim_start_matches("/fonts/"));
+                assert_eq!(
+                    static_ua_font_hash(path, &bytes),
+                    Some(fx_hash_u64(&bytes)),
+                    "{file}"
+                );
+            }
+        }
+        let mut tampered = read_asset("NotoSans.ttf");
+        tampered[0] ^= 1;
+        assert_eq!(static_ua_font_hash("/fonts/NotoSans.ttf", &tampered), None);
     }
 
     #[test]
