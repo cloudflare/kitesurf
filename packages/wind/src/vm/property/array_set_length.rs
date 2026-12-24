@@ -79,14 +79,13 @@ pub(super) fn set_array_length(
         }
         bump_proto_if_needed(vm, id);
     } else if final_len > MAX_DENSE_ARRAY_LEN
-        && let Some(elements_id) = vm.heap.header(id).elements
+        && let Some(elements_id) = vm.heap.own_elements(id)
         && let Some(mut kind) = vm.heap.elements.get_mut(elements_id)
         && !matches!(&*kind, crate::heap::ElementsKind::Sparse(_))
     {
         kind.make_sparse(final_len);
     }
-    let header = vm.heap.header(id);
-    let Some(elements_id) = header.elements else {
+    let Some(elements_id) = vm.heap.own_elements(id) else {
         attach_hole_elements(vm, id, final_len);
         return Ok(!blocked);
     };

@@ -4,7 +4,7 @@
 
 //! ECMA-262 `String` builtins, Annex B HTML wrappers, and URI globals.
 
-mod extra;
+pub(crate) mod extra;
 pub(crate) mod replace;
 
 use smallvec::SmallVec;

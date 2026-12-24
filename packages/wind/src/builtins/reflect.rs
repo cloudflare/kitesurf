@@ -305,8 +305,7 @@ pub(crate) fn object_has(
     Ok(false)
 }
 fn delete_dense(vm: &mut Vm, id: ObjectId, index: u32) -> bool {
-    let header = vm.heap.header(id);
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.own_elements(id) else {
         return false;
     };
     let Some(mut kind) = vm.heap.elements.get_mut(elements) else {

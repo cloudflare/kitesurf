@@ -12,7 +12,10 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
+use crate::heap::{
+    FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
+    ObjectKind,
+};
 use crate::host::HostHooks;
 use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -100,6 +103,8 @@ impl Shortcut {
     const REPLACE: Self = Self(51);
     const LAST_INDEX_OF: Self = Self(52);
     const BIND: Self = Self(53);
+    const OBJECT_KEYS: Self = Self(54);
+    const STRING_SPLIT: Self = Self(55);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -149,6 +154,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
             ("toLowerCase", Shortcut::TO_LOWER_CASE),
             ("toUpperCase", Shortcut::TO_UPPER_CASE),
             ("replace", Shortcut::REPLACE),
+            ("split", Shortcut::STRING_SPLIT),
         ],
     ),
     (
@@ -159,7 +165,13 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
         Owner::Prototype("Object"),
         &[("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY)],
     ),
-    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN)]),
+    (
+        Owner::Object("Object"),
+        &[
+            ("hasOwn", Shortcut::HAS_OWN),
+            ("keys", Shortcut::OBJECT_KEYS),
+        ],
+    ),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
     (
         Owner::Prototype("Array"),
@@ -613,7 +625,15 @@ fn take_shortcut(
         return Value::EMPTY.to_bits();
     }
     #[cfg(test)]
-    assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
+    {
+        let after = footprint(vm);
+        let expected = if matches!(shortcut, Shortcut::OBJECT_KEYS | Shortcut::STRING_SPLIT) {
+            (after.0, before.1, before.2, before.3)
+        } else {
+            before
+        };
+        assert_eq!(after, expected, "{shortcut:?} needs a call");
+    }
     value.to_bits()
 }
 
@@ -692,6 +712,23 @@ fn answer(
         }
         Shortcut::HAS_OWN => {
             plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
+        }
+        Shortcut::OBJECT_KEYS => first
+            .as_object()
+            .and_then(|id| crate::builtins::object::copy::copy_cached_keys(vm, id))
+            .unwrap_or(Value::EMPTY),
+        Shortcut::STRING_SPLIT => {
+            let (input, sep) = (miss!(this.as_string()), miss!(first.as_string()));
+            let lim = if second.is_undefined() {
+                u32::MAX
+            } else {
+                miss!(second.as_i32()) as u32
+            };
+            if lim == 0 {
+                return Value::EMPTY;
+            }
+            crate::builtins::string::extra::split_cached(vm, input, sep, lim)
+                .unwrap_or(Value::EMPTY)
         }
         Shortcut::IS_ARRAY => is_array(vm, first),
         Shortcut::PUSH if count == 1 => {
@@ -926,7 +963,8 @@ fn reflect_set(
     let same_target = receiver.as_object() == Some(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED;
+        let checked =
+            FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS;
         if header.flags & checked != FLAG_EXTENSIBLE {
             return None;
         }

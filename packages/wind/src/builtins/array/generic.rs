@@ -14,7 +14,7 @@ use crate::builtins::{
     R, array_len, array_with_len_proto, ensure_elements, err, make_array_owned_proto,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
+use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjectKind, ObjHeader};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -313,6 +313,7 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
         && header.shape != ShapeId::DICT
         && header.flags & FLAG_FROZEN == 0
         && header.flags & FLAG_SEALED == 0
+        && header.flags & FLAG_SHARED_ELEMENTS == 0
         && header.is_extensible()
         && array_length_writable(vm, id)
 }
@@ -348,6 +349,25 @@ pub(super) fn charged_dense(vm: &mut Vm, target: Value, units: u64) -> R<Option<
     charged_dense_range(vm, target, units, 0..u64::MAX)
 }
 
+/// Unshares a mutable shared array before a dense mutator runs its fast path.
+/// Cold because ordinary arrays never carry the shared flag.
+#[cold]
+#[inline(never)]
+fn unshare_shared_array(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array
+        || header.shape == ShapeId::DICT
+        || header.flags & FLAG_SHARED_ELEMENTS == 0
+        || header.flags & (FLAG_FROZEN | FLAG_SEALED) != 0
+        || !header.is_extensible()
+        || !array_length_writable(vm, id)
+    {
+        return false;
+    }
+    vm.heap.own_elements(id);
+    dense_mutable(vm, id)
+}
+
 /// Like `charged_dense`, for an operation that touches only the elements in `range`. Looking for
 /// holes in the others would make each small change to a long array linear.
 pub(super) fn charged_dense_range(
@@ -359,7 +379,11 @@ pub(super) fn charged_dense_range(
     let Some(id) = target.as_object() else {
         return Ok(None);
     };
-    if !dense_mutable(vm, id) || range_has_holes(vm, id, range) {
+    if !dense_mutable(vm, id) {
+        if !unshare_shared_array(vm, id) || range_has_holes(vm, id, range) {
+            return Ok(None);
+        }
+    } else if range_has_holes(vm, id, range) {
         return Ok(None);
     }
     vm.charge_work(units)?;
@@ -511,7 +535,9 @@ pub(super) fn put_at(
         if header.flags & FLAG_FROZEN != 0 {
             return Err(property_errors::read_only(vm, target, atom));
         }
-        if let (Some(slot), Some(elements)) = (element_slot, header.elements) {
+        if let Some(slot) = element_slot
+            && let Some(elements) = vm.heap.own_elements(id)
+        {
             vm.heap.elements.set_elem(elements, slot, value);
         }
         return Ok(());
@@ -607,7 +633,7 @@ pub(super) fn delete_at(
             return Err(property_errors::not_deletable(vm, target, atom));
         }
         if let Ok(slot) = u32::try_from(index)
-            && let Some(elements) = header.elements
+            && let Some(elements) = vm.heap.own_elements(id)
             && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         {
             clear_element(&mut kind, slot);

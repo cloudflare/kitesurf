@@ -12,10 +12,10 @@ use num_bigint::BigInt;
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
 use super::{
-    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_TRACE,
-    FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
-    UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
+    FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader,
+    ObjectKind, PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData,
+    TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::Work;
 use crate::shape::DictObject;
@@ -404,6 +404,12 @@ impl Heap {
         for value in self.outside_values(header) {
             edges.value(value);
         }
+        if header.kind == ObjectKind::Array
+            && header.flags & FLAG_SHARED_ELEMENTS != 0
+            && let Some(owner) = ObjectId::from_raw(header.payload as u32)
+        {
+            edges.value(Value::from_object(owner));
+        }
     }
 
     /// Reads the slots that `id` owns, except those that the collection has seen. An object
@@ -431,9 +437,12 @@ impl Heap {
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
     /// which lets a dead one leave its list of captured variables to the next.
+    #[inline(always)]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
-        if let Some(elements) = header.elements {
-            self.elements.free(elements);
+        if let Some(elements) = header.elements
+            && header.flags & FLAG_SHARED_ELEMENTS == 0
+        {
+            self.elements.free_owner(elements);
         }
         if let Some(dict) = self.dict_of(header) {
             self.dicts.free_raw(dict.raw());

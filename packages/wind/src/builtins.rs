@@ -42,6 +42,7 @@ pub mod proxy;
 pub mod reflect;
 pub mod regexp;
 pub mod regexp_cache;
+pub(crate) mod shared;
 pub mod sort;
 pub mod string;
 pub mod string_ops;
@@ -224,7 +225,7 @@ pub(crate) fn array_get(vm: &Vm, id: ObjectId, index: u32) -> Value {
 }
 
 pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {
-    if let Some(elements) = vm.heap.elements_of(id) {
+    if let Some(elements) = vm.heap.own_elements(id) {
         return Some(elements);
     }
     let elements = vm.heap.alloc_elements(ElementsKind::Empty);
@@ -279,10 +280,14 @@ pub(crate) fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
 pub(crate) fn set_array_values(vm: &mut Vm, id: ObjectId, values: &[Value]) {
     let new_id = vm.heap.alloc_elements(elements_from_values(values));
     let mut header = vm.heap.header(id);
-    if let Some(old) = header.elements {
-        vm.heap.elements.free(old);
+    if header.flags & crate::heap::FLAG_SHARED_ELEMENTS == 0
+        && let Some(old) = header.elements
+    {
+        vm.heap.elements.free_owner(old);
     }
     header.elements = Some(new_id);
+    header.flags &= !crate::heap::FLAG_SHARED_ELEMENTS;
+    header.payload = 0;
     vm.heap.set_header(id, &header);
 }
 

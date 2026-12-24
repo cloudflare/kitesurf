@@ -589,7 +589,9 @@ pub(super) fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Res
     if !element_flags(header).contains(PropertyFlags::CONFIGURABLE) {
         return Ok(false);
     }
-    if let Some(mut kind) = vm.heap.elements.get_mut(elements_id) {
+    if let Some(elements_id) = vm.heap.own_elements(id)
+        && let Some(mut kind) = vm.heap.elements.get_mut(elements_id)
+    {
         delete_dense_element(&mut kind, index);
     }
     bump_proto_if_needed(vm, id);

@@ -1,0 +1,300 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Shared copy-on-write array construction for cached built-in results.
+
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind, SlabClass};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
+use crate::vm::Vm;
+
+/// Allocates the hidden owner array that owns the elements of cached shared arrays.
+/// Its prototype is empty so only the shared result arrays are visible to scripts.
+pub(crate) fn alloc_shared_owner_empty(vm: &mut Vm) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.flags = FLAG_EXTENSIBLE;
+    vm.rooted_alloc_object(SlabClass::Class0, header)
+}
+
+/// Allocates an array sharing `elements` with `owner` until its first mutation.
+/// Roots `owner` across the allocation so `gc_zeal` cannot free it before linking.
+pub(crate) fn alloc_shared_array(vm: &mut Vm, owner: ObjectId, elements: ElementsId) -> Value {
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = vm.intrinsics.array_proto;
+    header.elements = Some(elements);
+    header.payload = u64::from(owner.raw());
+    header.flags = FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS;
+    #[cfg(feature = "gc_zeal")]
+    let id = {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(owner));
+        let id = vm.heap.alloc_object(SlabClass::Class0, header);
+        vm.exit_roots(base);
+        id
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    let id = vm.heap.alloc_object(SlabClass::Class0, header);
+    vm.heap.elements.mark_shared(elements);
+    Value::from_object(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::heap::FLAG_SHARED_ELEMENTS;
+    use crate::value::ObjectId;
+    use crate::vm::Vm;
+    use crate::{DefaultHost, Engine, eval_fresh};
+
+    fn run(source: &str) -> String {
+        eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}\n{source}"))
+    }
+
+    fn global_object(vm: &mut Vm, name: &str) -> ObjectId {
+        let atom = vm.atoms.intern(name);
+        vm.global_binding(atom)
+            .and_then(|binding| binding.value.as_object())
+            .unwrap_or_else(|| panic!("missing global object {name}"))
+    }
+
+    fn collect_all_and_check(engine: &mut Engine) {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut DefaultHost);
+        let roots = vm.collect_roots();
+        crate::gc::collect(&mut vm.heap, &roots, &mut DefaultHost);
+        assert!(
+            vm.heap.miscounted().is_empty(),
+            "{:?}",
+            vm.heap.miscounted()
+        );
+    }
+
+    #[test]
+    fn keys_and_split_share_elements_until_mutated() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var o = { a: 1, b: 2, c: 3 }; \
+                 var k1 = Object.keys(o), k2 = Object.keys(o); \
+                 var s1 = 'x,y,z'.split(','), s2 = 'x,y,z'.split(','); 0",
+            )
+            .expect("setup");
+        let (k1, k2, s1, s2) = {
+            let vm = &mut engine.realm_mut().vm;
+            (
+                global_object(vm, "k1"),
+                global_object(vm, "k2"),
+                global_object(vm, "s1"),
+                global_object(vm, "s2"),
+            )
+        };
+        assert_ne!(k1, k2);
+        assert_ne!(s1, s2);
+        {
+            let vm = &engine.realm().vm;
+            for (left, right) in [(k1, k2), (s1, s2)] {
+                let left_header = vm.heap.header(left);
+                let right_header = vm.heap.header(right);
+                assert_ne!(left_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert_ne!(right_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                assert!(left_header.elements.is_some());
+                assert_eq!(left_header.elements, right_header.elements);
+            }
+        }
+        engine
+            .eval_script("k1[1] = 'X'; s1.push('w'); 0")
+            .expect("mutate");
+        {
+            let vm = &engine.realm().vm;
+            let k1_header = vm.heap.header(k1);
+            let k2_header = vm.heap.header(k2);
+            let s1_header = vm.heap.header(s1);
+            let s2_header = vm.heap.header(s2);
+            assert_eq!(k1_header.flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_eq!(k1_header.payload, 0);
+            assert_ne!(k1_header.elements, k2_header.elements);
+            assert_eq!(s1_header.flags & FLAG_SHARED_ELEMENTS, 0);
+            assert_eq!(s1_header.payload, 0);
+            assert_ne!(s1_header.elements, s2_header.elements);
+        }
+        assert_eq!(
+            engine
+                .eval_script("k2.join(',') + '|' + s2.join(',')")
+                .expect("read"),
+            "a,b,c|x,y,z"
+        );
+    }
+
+    #[test]
+    fn keys_copy_on_write_across_all_mutators() {
+        let source = r#"(() => {
+  const o = { a: 1, b: 2, c: 3 };
+  const k1 = Object.keys(o), k2 = Object.keys(o);
+  if (!(k1 !== k2 && Object.isFrozen(k1) === false &&
+        Object.isSealed(k1) === false && Object.isExtensible(k1) === true)) {
+    throw new Error('identity/descriptors');
+  }
+  const out = [];
+  { const a = Object.keys(o); a[1] = 'X'; out.push(a.join(',')); }
+  { const b = Object.keys(o); b.push('d'); out.push(b.join(',')); }
+  { const c = Object.keys(o); const popped = c.pop();
+    out.push(c.join(',') + '/' + popped); }
+  { const d = Object.keys(o); const shifted = d.shift();
+    out.push(d.join(',') + '/' + shifted); }
+  { const e = Object.keys(o); e.unshift('z'); out.push(e.join(',')); }
+  { const f = Object.keys(o); f.splice(1, 1, 'm', 'n'); out.push(f.join(',')); }
+  { const g = Object.keys(o); g.reverse(); out.push(g.join(',')); }
+  { const h = Object.keys(o);
+    h.sort((x, y) => y.localeCompare(x)); out.push(h.join(',')); }
+  { const i = Object.keys(o); i.fill('q', 1, 2); out.push(i.join(',')); }
+  { const j = Object.keys(o); j.copyWithin(0, 1); out.push(j.join(',')); }
+  { const k = Object.keys(o); k.length = 1; out.push(k.join(',')); }
+  { const l = Object.keys(o); delete l[1];
+    out.push(l.hasOwnProperty(1) + '/' + l.join(',')); }
+  { const m = Object.keys(o);
+    Object.defineProperty(m, 0, { value: 'Z', writable: false });
+    out.push(m.join(',') + '/' +
+      Object.getOwnPropertyDescriptor(m, 0).writable); }
+  { const n = Object.keys(o); Reflect.set(n, 2, 'R');
+    Reflect.deleteProperty(n, 0);
+    out.push((0 in n) + '/' + n.join(',')); }
+  { const p = Object.keys(o); Object.seal(p); p[0] = 'S';
+    out.push(p.join(',') + '/' + Object.isSealed(p)); }
+  { const q = Object.keys(o); Object.freeze(q); q[0] = 'F';
+    out.push(q.join(',') + '/' + Object.isFrozen(q)); }
+  out.push(Object.keys(o).join(','));
+  return out.join(';');
+})()"#;
+        assert_eq!(
+            run(source),
+            "a,X,c;a,b,c,d;a,b/c;b,c/a;z,a,b,c;a,m,n,c;c,b,a;c,b,a;a,q,c;b,c,c;a;\
+             false/a,,c;Z,b,c/false;false/,b,R;S,b,c/true;a,b,c/true;a,b,c"
+        );
+    }
+
+    #[test]
+    fn keys_strict_edges_and_length_changes() {
+        let source = r#""use strict";
+(() => {
+  const o = { c: 1, a: 2, b: 3 };
+  const out = [];
+  const a1 = Object.keys(o);
+  a1.sort();
+  out.push(a1.join(','));
+  const a2 = Object.keys(o);
+  a2.length = 5;
+  out.push(a2.length + '/' + (4 in a2) + '/' + a2.join(','));
+  const a3 = Object.keys(o);
+  a3[5] = 'end';
+  out.push(a3.length + '/' + (4 in a3) + '/' + a3[5]);
+  const a4 = Object.keys(o);
+  Object.defineProperty(a4, 'length', { value: 1, writable: false });
+  out.push(a4.length + '/' + a4[0] + '/' +
+    Object.getOwnPropertyDescriptor(a4, 'length').writable);
+  const f = Object.keys(o);
+  Object.freeze(f);
+  let threw = false;
+  try { f[0] = 'x'; } catch (e) { threw = e instanceof TypeError; }
+  out.push(threw + '/' + f.join(','));
+  out.push(Object.keys(o).join(','));
+  return out.join(';');
+})()"#;
+        assert_eq!(
+            run(source),
+            "a,b,c;5/false/c,a,b,,;6/false/end;1/c/false;true/c,a,b;c,a,b"
+        );
+    }
+
+    #[test]
+    fn split_copy_on_write_limits_and_separators() {
+        let source = r#"(() => {
+  const a = 'x,y,z'.split(','), b = 'x,y,z'.split(',');
+  const out = [];
+  out.push(a !== b);
+  out.push(Object.isFrozen(a));
+  out.push(Object.isExtensible(a));
+  a[0] = 'A';
+  out.push(a.join(','));
+  const c = 'x,y,z'.split(',');
+  c.push('w');
+  out.push(c.join(','));
+  const d = 'x,y,z'.split(',', 2);
+  d.reverse();
+  out.push(d.join(','));
+  const e = 'x,y,z'.split(',', -1);
+  delete e[1];
+  out.push(e.hasOwnProperty(1) + '/' + e.join(','));
+  out.push(b.join(','));
+  const f = 'ab::cd::ef'.split('::');
+  f[1] = 'XX';
+  out.push(f.join(','));
+  const g = 'ab::cd::ef'.split('::');
+  out.push(g.join(','));
+  const h = 'abc'.split('');
+  h.pop();
+  out.push(h.join(','));
+  const i = 'abc'.split('');
+  out.push(i.join(','));
+  return out.join(';');
+})()"#;
+        assert_eq!(
+            run(source),
+            "true;false;true;A,y,z;x,y,z,w;y,x;false/x,,z;x,y,z;ab,XX,ef;ab,cd,ef;a,b;a,b,c"
+        );
+    }
+
+    #[test]
+    fn shared_arrays_survive_gc_and_keep_accounting_exact() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var o = { a: 1, b: 2, c: 3 }; \
+                 var liveKeys = Object.keys(o); \
+                 var liveSplit = 'p,q,r'.split(','); \
+                 var temp; \
+                 for (var i = 0; i < 200; i++) { \
+                     temp = Object.keys(o); \
+                     temp = 'p,q,r'.split(','); \
+                 } \
+                 temp = null; 0",
+            )
+            .expect("setup");
+        collect_all_and_check(&mut engine);
+        assert_eq!(
+            engine
+                .eval_script("liveKeys.join(',') + '|' + liveSplit.join(',')")
+                .expect("values"),
+            "a,b,c|p,q,r"
+        );
+        engine
+            .eval_script("liveKeys[1] = 'B'; liveSplit.push('s'); 0")
+            .expect("mutate old shared arrays");
+        collect_all_and_check(&mut engine);
+        assert_eq!(
+            engine
+                .eval_script(
+                    "liveKeys.join(',') + '|' + liveSplit.join(',') + '|' + \
+                     Object.keys(o).join(',') + '|' + 'p,q,r'.split(',').join(',')",
+                )
+                .expect("values after"),
+            "a,B,c|p,q,r,s|a,b,c|p,q,r"
+        );
+        let mut other = Engine::new().expect("engine");
+        assert_eq!(
+            other
+                .eval_script(
+                    "var o2 = { a: 1, b: 2, c: 3 }; var k = Object.keys(o2); \
+                     k[1] = 'Z'; k.join(',') + '|' + Object.keys(o2).join(',')",
+                )
+                .expect("other realm"),
+            "a,Z,c|a,b,c"
+        );
+        assert_eq!(
+            engine
+                .eval_script("liveKeys.join(',') + '|' + liveSplit.join(',')")
+                .expect("first realm"),
+            "a,B,c|p,q,r,s"
+        );
+    }
+}

@@ -456,8 +456,7 @@ pub(super) fn write_length(
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let length = length as u32;
-        let header = vm.heap.header(id);
-        let needs_elements = match header.elements {
+        let needs_elements = match vm.heap.own_elements(id) {
             Some(elements) => match vm.heap.elements.get_mut(elements) {
                 Some(mut kind) => resize_array_kind(&mut kind, length),
                 None => length > 0,
