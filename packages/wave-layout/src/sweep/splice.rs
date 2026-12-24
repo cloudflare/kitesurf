@@ -818,6 +818,7 @@ mod tests {
             origin: 2,
             logical: false,
             done: true,
+            next: NO_RECORD,
         });
         let mut new = records(&[(NO_RECORD, 3), (0, 3), (1, 3)])?;
         new.paragraphs.push(text(2, 11)?);
@@ -847,6 +848,7 @@ mod tests {
             origin: 2,
             logical: false,
             done: true,
+            next: NO_RECORD,
         });
         page.splice(1..3, new)?;
         let mut fresh = records(&[(NO_RECORD, 6), (0, 4), (1, 4), (2, 4), (0, 5), (0, 6)])?;
@@ -879,6 +881,7 @@ mod tests {
             origin: 2,
             logical: false,
             done: true,
+            next: NO_RECORD,
         });
         if page.blocks.len() != fresh.blocks.len() {
             return Err("blocks");
