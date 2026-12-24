@@ -28,27 +28,27 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  color/mix.rs                                  |  10 +
  color/to_css.rs                               |  13 +
  data.rs                                       |  32 +-
- dom_apis.rs                                   | 129 ++---
+ dom_apis.rs                                   | 129 ++--
  invalidation/element/relative_selector.rs     |  17 +-
- invalidation/viewport_units.rs                |  60 ++-
+ invalidation/viewport_units.rs                |  60 +-
  matching.rs                                   |  32 +-
  media_queries/media_list.rs                   |  17 +-
- parallel.rs                                   |  66 +--
+ parallel.rs                                   |  66 ++-
  properties/declaration_block.rs               |  11 +-
  .../helpers/animated_properties.mako.rs       |  15 +-
  properties/mod.rs                             |   4 +-
- properties/properties.mako.rs                 |  60 ++-
+ properties/properties.mako.rs                 |  60 +-
  properties_and_values/value.rs                |  51 +-
  rule_collector.rs                             |  72 ++-
- rule_tree/mod.rs                              | 203 +++++---
- selector_map.rs                               | 441 +++++++++++++++---
+ rule_tree/mod.rs                              | 203 ++++---
+ selector_map.rs                               | 560 +++++++++++++++---
  servo/selector_parser.rs                      |  19 +
  sharing/checks.rs                             |   2 +-
- sharing/mod.rs                                | 296 ++++++++----
- style_resolver.rs                             | 119 +++--
+ sharing/mod.rs                                | 296 +++++----
+ style_resolver.rs                             | 119 +++-
  stylesheets/container_rule.rs                 |   6 +
- stylesheets/scope_rule.rs                     |  85 +++-
- stylist.rs                                    | 233 +++++++--
+ stylesheets/scope_rule.rs                     |  85 ++-
+ stylist.rs                                    | 353 +++++++++--
  traversal.rs                                  |  22 +-
  typed_om/mod.rs                               |  22 +
  url/servo.rs                                  |   8 +
@@ -56,19 +56,19 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/computed/calc.rs                       |  14 +
  values/computed/color.rs                      |  23 +
  values/computed/image.rs                      |  17 +
- values/computed/length_percentage.rs          |  52 ++-
+ values/computed/length_percentage.rs          |  52 +-
  values/computed/position.rs                   |  10 +
  values/generics/basic_shape.rs                |  40 +-
- values/generics/calc.rs                       | 138 ++++--
+ values/generics/calc.rs                       | 138 +++--
  values/generics/color.rs                      |  15 +-
- values/generics/image.rs                      | 146 ++++--
- values/mod.rs                                 |  27 ++
+ values/generics/image.rs                      | 146 ++++-
+ values/mod.rs                                 |  27 +
  values/specified/basic_shape.rs               |   3 +
  values/specified/calc.rs                      |  38 ++
  values/specified/color.rs                     |  10 +
  values/specified/image.rs                     |  17 +
  values/specified/position.rs                  |  10 +
- 45 files changed, 2042 insertions(+), 581 deletions(-)
+ 45 files changed, 2245 insertions(+), 617 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -1637,7 +1637,7 @@ index c6bd802..8bda15f 100644
 
      /// Insert the given rules, that must be in proper order by specifity, and
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..81e6625 100644
+index 3fab5c7..06aaf21 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -16,6 +16,7 @@ use crate::stylist::{
@@ -1648,10 +1648,16 @@ index 3fab5c7..81e6625 100644
  use crate::{Atom, LocalName, Namespace, ShrinkIfNeeded, WeakAtom};
  use dom::ElementState;
  use hashbrown::hash_map;
-@@ -268,6 +269,19 @@ impl<T> SelectorMap<T> {
+@@ -268,6 +269,25 @@ impl<T> SelectorMap<T> {
          self.non_empty_mask == 0
      }
 
++    /// Whether this map has entries in the id bucket.
++    #[inline]
++    pub(crate) fn has_id_bucket(&self) -> bool {
++        (self.non_empty_mask & BUCKET_ID) != 0
++    }
++
 +    #[cfg(feature = "servo")]
 +    #[inline(always)]
 +    fn lookup_id_rules_by_str(
@@ -1668,7 +1674,7 @@ index 3fab5c7..81e6625 100644
      #[inline(always)]
      fn lookup_id_rules<E: TElement>(
          &self,
-@@ -277,10 +291,7 @@ impl<T> SelectorMap<T> {
+@@ -277,10 +297,7 @@ impl<T> SelectorMap<T> {
          #[cfg(feature = "servo")]
          {
              let id = element.id_str()?;
@@ -1680,7 +1686,7 @@ index 3fab5c7..81e6625 100644
          }
          #[cfg(feature = "gecko")]
          {
-@@ -288,6 +299,25 @@ impl<T> SelectorMap<T> {
+@@ -288,6 +305,25 @@ impl<T> SelectorMap<T> {
          }
      }
 
@@ -1706,7 +1712,7 @@ index 3fab5c7..81e6625 100644
      #[inline(always)]
      fn id_str_may_match(&self, id: &str) -> bool {
          let (len_bit, first_bit) = id_masks(id);
-@@ -321,6 +351,76 @@ impl<T> SelectorMap<T> {
+@@ -321,6 +357,92 @@ impl<T> SelectorMap<T> {
      pub fn len(&self) -> usize {
          self.count
      }
@@ -1780,10 +1786,26 @@ index 3fab5c7..81e6625 100644
 +            is_root: target.is_root(),
 +        }
 +    }
++
++    /// Reads the facts needed by revalidation, skipping the id scan when no
++    /// checked origin has id-bucketed revalidation selectors.
++    pub(crate) fn read_for_revalidation(target: &'a E, may_match_id: bool) -> Self {
++        #[cfg(not(feature = "servo"))]
++        let _ = may_match_id;
++        Self {
++            state: target.state(),
++            local_name: target.local_name(),
++            namespace: target.namespace(),
++            class_slice: target.class_slice(),
++            #[cfg(feature = "servo")]
++            id_str: if may_match_id { target.id_str() } else { None },
++            is_root: target.is_root(),
++        }
++    }
  }
 
  impl SelectorMap<Rule> {
-@@ -332,6 +432,7 @@ impl SelectorMap<Rule> {
+@@ -332,6 +454,7 @@ impl SelectorMap<Rule> {
          &'a self,
          element: E,
          rule_hash_target: E,
@@ -1791,7 +1813,7 @@ index 3fab5c7..81e6625 100644
          matching_rules_list: &mut ApplicableDeclarationList<'a>,
          matching_context: &mut MatchingContext<E::Impl>,
          cascade_level: CascadeLevel,
-@@ -346,50 +447,56 @@ impl SelectorMap<Rule> {
+@@ -346,50 +469,56 @@ impl SelectorMap<Rule> {
          }
 
          let quirks_mode = matching_context.quirks_mode();
@@ -1873,7 +1895,7 @@ index 3fab5c7..81e6625 100644
              }
          }
 
-@@ -399,37 +506,128 @@ impl SelectorMap<Rule> {
+@@ -399,39 +528,130 @@ impl SelectorMap<Rule> {
                      return;
                  }
                  if let Some(rules) = self.attribute_hash.get(name) {
@@ -1915,9 +1937,9 @@ index 3fab5c7..81e6625 100644
          if (mask & BUCKET_OTHER) != 0 {
 -            add(&self.other);
 +            add!(&self.other);
-+        }
-+    }
-+
+         }
+     }
+
 +    /// Whether any rule in this map can match an element with `facts`, without
 +    /// running selector matching. Conservative: `true` may still fail to match.
 +    pub(crate) fn may_match_facts<E: TElement>(
@@ -1935,7 +1957,7 @@ index 3fab5c7..81e6625 100644
 +        }
 +        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
 +            return true;
-         }
++        }
 +        if (mask & BUCKET_ID) != 0
 +            && self
 +                .lookup_id_rules_for_facts(element, facts, quirks_mode)
@@ -2009,10 +2031,12 @@ index 3fab5c7..81e6625 100644
 +                );
 +            }
 +        });
-     }
-
++    }
++
      /// Adds rules in `rules` that match `element` to the `matching_rules` list.
-@@ -450,24 +648,26 @@ impl SelectorMap<Rule> {
+     pub(crate) fn get_matching_rules<'a, E>(
+         element: E,
+@@ -450,24 +670,26 @@ impl SelectorMap<Rule> {
          if !cascade_data.has_scope_or_container_conditions() {
              // The filter is loop-invariant, so test it once instead of per rule.
              let Some(bloom) = matching_context.bloom_filter else {
@@ -2054,7 +2078,7 @@ index 3fab5c7..81e6625 100644
                  }
                  matching_rules.push(rule.to_applicable_declaration_block(
                      cascade_level,
-@@ -478,6 +678,56 @@ impl SelectorMap<Rule> {
+@@ -478,6 +700,56 @@ impl SelectorMap<Rule> {
              return;
          }
 
@@ -2111,7 +2135,7 @@ index 3fab5c7..81e6625 100644
          for rule in rules {
              if rule.scope_condition_id == ScopeConditionId::none()
                  && rule.container_condition_id == ContainerConditionId::none()
-@@ -921,10 +1171,12 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -921,12 +1193,15 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          // The filter is loop-invariant: hoist it so the common path pays no
          // `Option` test per entry.
          let Some(filter) = matching_context.bloom_filter else {
@@ -2127,11 +2151,23 @@ index 3fab5c7..81e6625 100644
 +            );
              return;
          };
++        let mut prev_sibling_hash = None;
          for entry in bucket {
-@@ -939,6 +1191,20 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
-         }
-     }
-
+             // Only selectors with a pseudo-element part have a non-zero offset,
+             // and those cannot be rejected by the ancestor bloom filter here.
+@@ -934,6 +1209,29 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                 selectors_matched.push(false);
+                 continue;
+             }
++            if !entry.sibling_may_match(element, &mut prev_sibling_hash) {
++                selectors_matched.push(false);
++                continue;
++            }
++            selectors_matched
++                .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
++        }
++    }
++
 +    #[cold]
 +    #[inline(never)]
 +    fn match_revalidation_slice_without_bloom<E: TElement>(
@@ -2140,24 +2176,32 @@ index 3fab5c7..81e6625 100644
 +        matching_context: &mut MatchingContext<E::Impl>,
 +        selectors_matched: &mut SmallBitVec,
 +    ) {
++        let mut prev_sibling_hash = None;
 +        for entry in bucket {
-+            selectors_matched
-+                .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
-+        }
-+    }
-+
-     /// Matches the revalidation selectors in every bucket that can apply to
-     /// `element`, appending one bit per selector to `selectors_matched`.
++            if !entry.sibling_may_match(element, &mut prev_sibling_hash) {
++                selectors_matched.push(false);
++                continue;
++            }
+             selectors_matched
+                 .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
+         }
+@@ -944,12 +1242,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
      ///
-@@ -948,6 +1214,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+     /// The per-entry loop lives in `match_revalidation_slice` so this dispatch
+     /// stays small and does not get eight loop copies.
+-    #[inline]
++    #[inline(never)]
      pub(crate) fn match_revalidation_buckets<E: TElement>(
          &self,
          element: E,
 +        facts: &RuleHashTargetFacts<'_, E>,
          quirks_mode: QuirksMode,
-         mut relevant_attributes: Option<&mut RelevantAttributes>,
+-        mut relevant_attributes: Option<&mut RelevantAttributes>,
++        relevant_attributes: &mut RelevantAttributes,
          matching_context: &mut MatchingContext<E::Impl>,
-@@ -969,19 +1236,19 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         selectors_matched: &mut SmallBitVec,
+     ) {
+@@ -969,55 +1268,39 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              };
          }
 
@@ -2174,16 +2218,17 @@ index 3fab5c7..81e6625 100644
          }
 
          if (mask & BUCKET_CLASS) != 0 {
-             let check_bloom = quirks_mode != QuirksMode::Quirks;
+-            let check_bloom = quirks_mode != QuirksMode::Quirks;
 -            if let Some(classes) = element.class_slice() {
-+            if let Some(classes) = facts.class_slice {
-                 for class in classes {
-                     if check_bloom && !self.class_bloom_may_match(class) {
-                         continue;
-@@ -991,14 +1258,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
-                     }
-                 }
-             } else {
+-                for class in classes {
+-                    if check_bloom && !self.class_bloom_may_match(class) {
+-                        continue;
+-                    }
+-                    if let Some(v) = self.class_hash.get(class, quirks_mode) {
+-                        visit!(v);
+-                    }
+-                }
+-            } else {
 -                element.each_class(|class| {
 -                    if check_bloom && !self.class_bloom_may_match(class) {
 -                        return;
@@ -2192,17 +2237,36 @@ index 3fab5c7..81e6625 100644
 -                        visit!(v);
 -                    }
 -                });
-+                Self::match_revalidation_classes_each(
-+                    self,
-+                    element,
-+                    quirks_mode,
-+                    matching_context,
-+                    selectors_matched,
-+                );
-             }
+-            }
++            Self::match_revalidation_classes(
++                self,
++                element,
++                facts,
++                quirks_mode,
++                matching_context,
++                selectors_matched,
++            );
          }
 
-@@ -1017,7 +1283,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         if (mask & BUCKET_ATTR) != 0 {
+-            element.each_attr_name(|name| {
+-                if !self.attr_bloom_may_match(name) {
+-                    return;
+-                }
+-                if let Some(v) = self.attribute_hash.get(name) {
+-                    if let Some(ref mut relevant_attributes) = relevant_attributes {
+-                        relevant_attributes.push(name.clone());
+-                    }
+-                    visit!(v);
+-                }
+-            });
++            Self::match_revalidation_attributes(
++                self,
++                element,
++                relevant_attributes,
++                matching_context,
++                selectors_matched,
++            );
          }
 
          if (mask & BUCKET_LOCAL_NAME) != 0 {
@@ -2211,7 +2275,7 @@ index 3fab5c7..81e6625 100644
              if self.local_name_bloom_may_match(local_name)
                  && let Some(v) = self.local_name_hash.get(local_name)
              {
-@@ -1026,13 +1292,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1026,13 +1309,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
 
          if (mask & BUCKET_NAMESPACE) != 0
@@ -2227,10 +2291,64 @@ index 3fab5c7..81e6625 100644
          {
              visit!(&self.rare_pseudo_classes);
          }
-@@ -1041,6 +1307,26 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1041,6 +1324,80 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              visit!(&self.other);
          }
      }
++
++    #[inline(never)]
++    fn match_revalidation_classes<E: TElement>(
++        map: &SelectorMap<RevalidationSelectorAndHashes>,
++        element: E,
++        facts: &RuleHashTargetFacts<'_, E>,
++        quirks_mode: QuirksMode,
++        matching_context: &mut MatchingContext<E::Impl>,
++        selectors_matched: &mut SmallBitVec,
++    ) {
++        let check_bloom = quirks_mode != QuirksMode::Quirks;
++        if let Some(classes) = facts.class_slice {
++            for class in classes {
++                if check_bloom && !map.class_bloom_may_match(class) {
++                    continue;
++                }
++                if let Some(v) = map.class_hash.get(class, quirks_mode) {
++                    Self::match_revalidation_slice(
++                        v,
++                        element,
++                        matching_context,
++                        selectors_matched,
++                    );
++                }
++            }
++        } else {
++            Self::match_revalidation_classes_each(
++                map,
++                element,
++                quirks_mode,
++                matching_context,
++                selectors_matched,
++            );
++        }
++    }
++
++    #[inline(never)]
++    fn match_revalidation_attributes<E: TElement>(
++        map: &SelectorMap<RevalidationSelectorAndHashes>,
++        element: E,
++        relevant_attributes: &mut RelevantAttributes,
++        matching_context: &mut MatchingContext<E::Impl>,
++        selectors_matched: &mut SmallBitVec,
++    ) {
++        element.each_attr_name(|name| {
++            if !map.attr_bloom_may_match(name) {
++                return;
++            }
++            if let Some(v) = map.attribute_hash.get(name) {
++                relevant_attributes.push(name.clone());
++                Self::match_revalidation_slice(v, element, matching_context, selectors_matched);
++            }
++        });
++    }
 +
 +    #[cold]
 +    #[inline(never)]
@@ -2254,7 +2372,7 @@ index 3fab5c7..81e6625 100644
  }
 
  #[derive(PartialEq)]
-@@ -1446,7 +1732,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+@@ -1446,7 +1803,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
          if self.0.is_empty() {
              return None;
          }
@@ -3200,7 +3318,7 @@ index 836c657..39ff0c6 100644
                          return true;
                      }
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..0d161d2 100644
+index 65bc7e1..60ee659 100644
 --- a/stylist.rs
 +++ b/stylist.rs
 @@ -16,7 +16,7 @@ use crate::custom_properties::ComputedCustomProperties;
@@ -3280,18 +3398,45 @@ index 65bc7e1..0d161d2 100644
          invalidations
      }
 
-@@ -2003,20 +2024,35 @@ impl Stylist {
-             true
-         };
-
+@@ -1972,6 +1993,18 @@ impl Stylist {
+     where
+         E: TElement,
+     {
 +        let cascade_data = &self.cascade_data;
 +        let ua_data = &cascade_data.user_agent.cascade_data;
 +        let user_data = &cascade_data.user;
 +        let author_data = &cascade_data.author;
-+        let check_author =
-+            matches_document_rules && !author_data.selectors_for_cache_revalidation.is_empty();
-+        let check_user = !user_data.selectors_for_cache_revalidation.is_empty();
-+        let check_ua = !ua_data.selectors_for_cache_revalidation.is_empty();
++        let has_author = !author_data.selectors_for_cache_revalidation.is_empty();
++        let has_user = !user_data.selectors_for_cache_revalidation.is_empty();
++        let has_ua = !ua_data.selectors_for_cache_revalidation.is_empty();
++        let may_have_shadow = element.may_have_shadow_context();
++        if !has_author && !has_user && !has_ua && !may_have_shadow {
++            return RevalidationResult::default();
++        }
++
+         let mut matching_context = MatchingContext::new_for_revalidation(
+             bloom,
+             selector_caches,
+@@ -1989,10 +2022,8 @@ impl Stylist {
+         // `each_applicable_non_document_style_rule_data` only visits shadow
+         // data when one of these holds; otherwise it returns `true` without
+         // visiting anything. Keep that common path out of line.
+-        let matches_document_rules = if element.may_have_shadow_context()
+-            && (element.containing_shadow().is_some()
+-                || element.shadow_root().is_some()
+-                || element.assigned_slot().is_some())
++        let matches_document_rules = if may_have_shadow
++            && Self::has_shadow_revalidation_context(&element)
+         {
+             self.match_non_document_revalidation_selectors(
+                 element,
+@@ -2003,22 +2034,36 @@ impl Stylist {
+             true
+         };
+
++        let check_author = matches_document_rules && has_author;
++        let check_user = has_user;
++        let check_ua = has_ua;
 +        if !check_ua && !check_user && !check_author {
 +            return result;
 +        }
@@ -3301,7 +3446,14 @@ index 65bc7e1..0d161d2 100644
 -
 -        for (data, origin) in self.cascade_data.iter_origins() {
 -            if origin == Origin::Author && !matches_document_rules {
-+        let facts = RuleHashTargetFacts::read(&element);
+-                continue;
+-            }
+-            if data.selectors_for_cache_revalidation.is_empty() {
++        let may_match_id = (check_author
++            && author_data.selectors_for_cache_revalidation.has_id_bucket())
++            || (check_user && user_data.selectors_for_cache_revalidation.has_id_bucket())
++            || (check_ua && ua_data.selectors_for_cache_revalidation.has_id_bucket());
++        let facts = RuleHashTargetFacts::read_for_revalidation(&element, may_match_id);
 +
 +        // Same order as `iter_origins`: author, user, then user agent.
 +        for (data, check) in [
@@ -3312,18 +3464,34 @@ index 65bc7e1..0d161d2 100644
 +            if !check {
                  continue;
              }
--            if data.selectors_for_cache_revalidation.is_empty() {
--                continue;
--            }
 -
              data.selectors_for_cache_revalidation
                  .match_revalidation_buckets(
                      element,
 +                    &facts,
                      self.quirks_mode,
-                     Some(&mut relevant_attributes),
+-                    Some(&mut relevant_attributes),
++                    &mut relevant_attributes,
                      &mut matching_context,
-@@ -2067,6 +2103,56 @@ impl Stylist {
+                     &mut *selectors_matched,
+                 );
+@@ -2027,6 +2072,15 @@ impl Stylist {
+         result
+     }
+
++    /// Whether `element` has shadow tree, host or slot context for shadow rules.
++    #[cold]
++    #[inline(never)]
++    fn has_shadow_revalidation_context<E: TElement>(element: &E) -> bool {
++        element.containing_shadow().is_some()
++            || element.shadow_root().is_some()
++            || element.assigned_slot().is_some()
++    }
++
+     /// Visits the shadow-tree revalidation selector maps that apply to `element`.
+     #[cold]
+     #[inline(never)]
+@@ -2067,6 +2121,56 @@ impl Stylist {
          false
      }
 
@@ -3380,7 +3548,130 @@ index 65bc7e1..0d161d2 100644
      /// Computes currently active scopes for the given element for revalidation purposes.
      pub fn revalidate_scopes<E: TElement>(
          &self,
-@@ -3197,6 +3283,7 @@ pub struct ScopeBoundWithHashes {
+@@ -2643,6 +2747,9 @@ pub(crate) struct RevalidationSelectorAndHashes {
+     selector: Selector<SelectorImpl>,
+     pub(crate) selector_offset: usize,
+     pub(crate) hashes: AncestorHashes,
++    /// Local-name hash required of the previous sibling by a `+` combinator.
++    /// Zero when the selector has no such prefilter.
++    pub(crate) sibling_local_name_hash: u32,
+ }
+
+ impl RevalidationSelectorAndHashes {
+@@ -2668,13 +2775,78 @@ impl RevalidationSelectorAndHashes {
+             }
+         };
+
++        let sibling_local_name_hash = {
++            use crate::bloom::AtomExt;
++            let mut iter = selector.iter();
++            for _ in &mut iter {}
++            let mut hash = 0;
++            loop {
++                match iter.next_sequence() {
++                    Some(Combinator::PseudoElement) => {
++                        for _ in &mut iter {}
++                    }
++                    Some(Combinator::NextSibling) => {
++                        let mut local_name = None;
++                        let mut is_simple = true;
++                        for component in &mut iter {
++                            match *component {
++                                Component::LocalName(ref name) => {
++                                    if local_name.is_some() || name.name != name.lower_name {
++                                        is_simple = false;
++                                        break;
++                                    }
++                                    local_name = Some(name.name.get_hash32());
++                                }
++                                Component::Namespace(..)
++                                | Component::DefaultNamespace(..)
++                                | Component::ExplicitAnyNamespace => {}
++                                _ => {
++                                    is_simple = false;
++                                    break;
++                                }
++                            }
++                        }
++                        if is_simple {
++                            if let Some(name_hash) = local_name {
++                                hash = name_hash;
++                            }
++                        }
++                        break;
++                    }
++                    _ => break,
++                }
++            }
++            hash
++        };
++
+         RevalidationSelectorAndHashes {
+             selector,
+             selector_offset,
+             hashes,
++            sibling_local_name_hash,
+         }
+     }
+
++    /// Whether the previous sibling can match the `+` left compound, when
++    /// this selector carries a single-local-name prefilter.
++    #[inline]
++    pub(crate) fn sibling_may_match<E: TElement>(
++        &self,
++        element: E,
++        prev_sibling_hash: &mut Option<u32>,
++    ) -> bool {
++        if self.sibling_local_name_hash == 0 {
++            return true;
++        }
++        let hash = *prev_sibling_hash.get_or_insert_with(|| {
++            use crate::bloom::AtomExt;
++            element
++                .prev_sibling_element()
++                .map_or(0, |sibling| sibling.local_name().get_hash32())
++        });
++        hash == self.sibling_local_name_hash
++    }
++
+     #[inline(always)]
+     fn matches_for_revalidation<E: TElement>(
+         &self,
+@@ -2697,16 +2869,26 @@ impl RevalidationSelectorAndHashes {
+         matching_context: &mut MatchingContext<E::Impl>,
+     ) -> bool {
+         if self.selector_offset != 0 {
+-            return matches_selector(
+-                &self.selector,
+-                self.selector_offset,
+-                Some(&self.hashes),
+-                element,
+-                matching_context,
+-            );
++            return self.matches_for_revalidation_pseudo(element, matching_context);
+         }
+         matches_selector(&self.selector, 0, None, element, matching_context)
+     }
++
++    #[cold]
++    #[inline(never)]
++    fn matches_for_revalidation_pseudo<E: TElement>(
++        &self,
++        element: E,
++        matching_context: &mut MatchingContext<E::Impl>,
++    ) -> bool {
++        matches_selector(
++            &self.selector,
++            self.selector_offset,
++            Some(&self.hashes),
++            element,
++            matching_context,
++        )
++    }
+ }
+
+ impl SelectorMapEntry for RevalidationSelectorAndHashes {
+@@ -3197,6 +3379,7 @@ pub struct ScopeBoundWithHashes {
      #[ignore_malloc_size_of = "Arc"]
      selectors: SelectorList<SelectorImpl>,
      hashes: SmallVec<[AncestorHashes; 1]>,
@@ -3388,7 +3679,7 @@ index 65bc7e1..0d161d2 100644
  }
 
  impl ScopeBoundWithHashes {
-@@ -3205,7 +3292,12 @@ impl ScopeBoundWithHashes {
+@@ -3205,7 +3388,12 @@ impl ScopeBoundWithHashes {
          for selector in selectors.slice() {
              hashes.push(AncestorHashes::new(selector, quirks_mode));
          }
@@ -3402,7 +3693,7 @@ index 65bc7e1..0d161d2 100644
      }
 
      fn new_no_hash(selectors: SelectorList<SelectorImpl>) -> Self {
-@@ -3216,7 +3308,22 @@ impl ScopeBoundWithHashes {
+@@ -3216,7 +3404,22 @@ impl ScopeBoundWithHashes {
                  packed_hashes: [0, 0, 0],
              })
              .collect();
@@ -3426,7 +3717,7 @@ index 65bc7e1..0d161d2 100644
      }
  }
 
-@@ -3336,7 +3443,7 @@ where
+@@ -3336,7 +3539,7 @@ where
              }
          }
          (
@@ -3435,7 +3726,7 @@ index 65bc7e1..0d161d2 100644
              scope_start_matches_shadow_host(&start.selectors),
          )
      } else {
-@@ -3981,11 +4088,10 @@ impl CascadeData {
+@@ -3981,11 +4184,10 @@ impl CascadeData {
          self.scope_conditions.len() > 1 || self.container_conditions.len() > 1
      }
 
@@ -3448,7 +3739,7 @@ index 65bc7e1..0d161d2 100644
          stylist: &Stylist,
          element: E,
          context: &mut MatchingContext<E::Impl>,
-@@ -3993,26 +4099,45 @@ impl CascadeData {
+@@ -3993,26 +4195,45 @@ impl CascadeData {
      where
          E: TElement,
      {
@@ -3508,7 +3799,7 @@ index 65bc7e1..0d161d2 100644
      }
 
      #[cold]
-@@ -4324,22 +4449,19 @@ impl CascadeData {
+@@ -4324,22 +4545,19 @@ impl CascadeData {
          Ok(())
      }
 
@@ -3534,7 +3825,7 @@ index 65bc7e1..0d161d2 100644
          for rule in rules {
              // Handle leaf rules first, as those are by far the most common
              // ones, and are always effective, so we can skip some checks.
-@@ -4631,12 +4753,29 @@ impl CascadeData {
+@@ -4631,12 +4849,29 @@ impl CascadeData {
                      }
                  },
                  CssRule::Container(ref rule) => {
@@ -3569,7 +3860,7 @@ index 65bc7e1..0d161d2 100644
                      containing_rule_state.container_condition_id = id;
 
                      if rebuild_kind.should_rebuild_invalidation() {
-@@ -4675,7 +4814,7 @@ impl CascadeData {
+@@ -4675,7 +4910,7 @@ impl CascadeData {
                          containing_rule_state.saw_implicit_scope_root = true;
                          // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
                          // root here should be safe.
@@ -3578,7 +3869,7 @@ index 65bc7e1..0d161d2 100644
                              matches_shadow_host = root.matches_shadow_host();
                              match root {
                                  ImplicitScopeRoot::InLightTree(_)
-@@ -4750,7 +4889,7 @@ impl CascadeData {
+@@ -4750,7 +4985,7 @@ impl CascadeData {
                      children.iter(),
                      device,
                      quirks_mode,
@@ -3587,7 +3878,7 @@ index 65bc7e1..0d161d2 100644
                      sheet_index,
                      guard,
                      rebuild_kind,
-@@ -4846,7 +4985,7 @@ impl CascadeData {
+@@ -4846,7 +5081,7 @@ impl CascadeData {
              contents.rules(guard).iter(),
              device,
              quirks_mode,
@@ -3596,7 +3887,7 @@ index 65bc7e1..0d161d2 100644
              sheet_index,
              guard,
              rebuild_kind,
-@@ -5372,7 +5511,7 @@ impl Rule {
+@@ -5372,7 +5607,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
