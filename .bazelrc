@@ -11,6 +11,10 @@ common --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
 common --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
 # Like cargo, a crate's dependents start on its metadata, not its codegen.
 common --@rules_rust//rust/settings:pipelined_compilation=true
+# Optimize third-party crates in tests while workspace crates keep fastbuild's opt-level 0, so
+# core_test runs with optimized dependencies and incremental kitesurf_core rebuilds stay fast.
+test --@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+crates__@-Copt-level=2
+test --@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+crates__@-Cdebug-assertions=on
 # Local Linux builds still autoconfigure their system compiler unless --config=sysroot
 # is requested. Repository tools also need a predictable PATH.
 common --repo_env=PATH=/usr/bin:/bin
