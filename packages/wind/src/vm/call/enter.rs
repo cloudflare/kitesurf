@@ -18,43 +18,91 @@ use super::leave::PackedResume;
 use super::start::{Place, Target, closure_parts, find, push, push_bound_args, target_cached};
 use super::CallSite;
 
-/// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
-/// to continue. `None` leaves everything as it was.
+pub(crate) enum FastCall {
+    Pushed(Resume),
+    Other(u32),
+}
+
 #[inline(always)]
-pub(crate) fn push_closure_fast<const METHOD: bool>(
+fn try_forward_method(
     vm: &mut Vm,
     callee: ObjectId,
+    receiver: Value,
     a: u8,
     argc: u8,
     resume_pc: u32,
 ) -> Option<Resume> {
-    if METHOD && Some(callee) == vm.intrinsics.function_call && argc <= 2 {
-        return push_fn_call_fast(vm, a, argc, resume_pc).into_option();
-    }
-    let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
-    if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
-        if METHOD && Some(callee) == vm.intrinsics.function_apply {
-            return push_apply_fast_packed(vm, a, argc, resume_pc).into_option();
+    if Some(callee) == vm.intrinsics.function_call && argc <= 2 {
+        let recv_id = receiver.as_object()?;
+        let &[_, word] = vm.heap.cells.get(recv_id.raw() as usize + 1)?;
+        if (word >> 16) & 0xFF == ObjectKind::Closure as u64 {
+            return push_fn_call_fast(vm, a, argc, resume_pc).into_option();
         }
         return None;
+    }
+    if Some(callee) == vm.intrinsics.function_apply {
+        return push_apply_fast_packed(vm, a, argc, resume_pc).into_option();
+    }
+    None
+}
+
+/// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
+/// to continue. `FastCall::Other` leaves everything as it was.
+#[inline(always)]
+pub(crate) fn push_closure_fast<const METHOD: bool>(
+    vm: &mut Vm,
+    callee: Value,
+    receiver: Value,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> FastCall {
+    let Some(callee) = callee.as_object() else {
+        return FastCall::Other(0);
+    };
+    let Some(&[payload, word]) = vm.heap.cells.get(callee.raw() as usize + 1) else {
+        return FastCall::Other(0);
+    };
+    let kind = (word >> 16) & 0xFF;
+    if kind != ObjectKind::Closure as u64 {
+        if kind != ObjectKind::NativeFn as u64 {
+            return FastCall::Other(0);
+        }
+        let shortcut = (payload >> 32) as u32;
+        if METHOD
+            && shortcut == super::native::Shortcut::FORWARD.0
+            && let Some(resume) = try_forward_method(vm, callee, receiver, a, argc, resume_pc)
+        {
+            return FastCall::Pushed(resume);
+        }
+        return FastCall::Other(shortcut);
     }
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
-    let caller = vm.frames.last()?;
+    let Some(caller) = vm.frames.last() else {
+        return FastCall::Other(0);
+    };
     if depth >= caller.call_depth(limit) {
-        return None;
+        return FastCall::Other(0);
     }
     let caller_base = caller.reg_base() as usize;
     let index = payload as u32;
-    let chunk = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
+    let Some(chunk) = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new) else {
+        return FastCall::Other(0);
+    };
     let marks = word as u16;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         if METHOD || marks & FLAG_CTOR != 0 {
-            return None;
+            return FastCall::Other(0);
         }
-        return push_bound_fast(vm, index, caller_base, a, argc, resume_pc).into_option();
+        return match push_bound_fast(vm, index, caller_base, a, argc, resume_pc).into_option() {
+            Some(resume) => FastCall::Pushed(resume),
+            None => FastCall::Other(0),
+        };
     }
-    let target = target_cached(vm, callee, index, chunk)?;
+    let Some(target) = target_cached(vm, callee, index, chunk) else {
+        return FastCall::Other(0);
+    };
     let site = CallSite {
         caller_base,
         a,
@@ -62,8 +110,10 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
         instr_pc: 0,
         resume_pc,
     };
-    let frame = push_target::<true>(vm, &target, site)?;
-    Some(Resume::at_code(vm, &frame, target.code))
+    let Some(frame) = push_target::<true>(vm, &target, site) else {
+        return FastCall::Other(0);
+    };
+    FastCall::Pushed(Resume::at_code(vm, &frame, target.code))
 }
 
 slot_dispatch! {

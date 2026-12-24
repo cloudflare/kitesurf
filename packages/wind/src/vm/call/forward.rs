@@ -57,6 +57,36 @@ fn argument(vm: &Vm, site: CallSite, index: u8) -> Value {
     value.copied().unwrap_or_default()
 }
 
+/// Resolves a direct `nativeFn.call(this, ...args)` shortcut without mutating registers.
+/// Excludes shortcuts that write frame state at `window` so callers pass `window + 1`.
+#[inline(always)]
+pub(super) fn try_unwrap_shortcut(
+    vm: &Vm,
+    callee: Value,
+    window: usize,
+    site_bits: u64,
+) -> Option<(super::native::Shortcut, u64)> {
+    let argc = (site_bits >> 8) as u8;
+    if argc == 0 || argc > 3 || callee.as_object() != vm.intrinsics.function_call {
+        return None;
+    }
+    let target_id = vm.regs.get(window + 1)?.as_object()?;
+    let &[payload, word] = vm.heap.cells.get(target_id.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::NativeFn as u64 {
+        return None;
+    }
+    let sc = super::native::Shortcut((payload >> 32) as u32);
+    if sc.0 < 2
+        || sc == super::native::Shortcut::NEXT
+        || sc == super::native::Shortcut::REFLECT_GET
+        || super::rounds::Method::of(sc.0).is_some()
+    {
+        return None;
+    }
+    let shifted = (site_bits & !0xFF00) | (u64::from(argc - 1) << 8);
+    Some((sc, shifted))
+}
+
 /// Returns a direct native target or unwraps `nativeFn.call(this, ...args)` in place.
 /// Leaves chains, non-natives, and >3 args to `call_other`.
 #[inline(always)]

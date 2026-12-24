@@ -19,7 +19,7 @@ use super::dispatch_cold::{
     fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
-use super::call::{FastReturn, call_known, fast_return, pack_call_one};
+use super::call::{FastCall, FastReturn, call_known_hint, fast_return, pack_call_one};
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
@@ -74,6 +74,24 @@ macro_rules! apply_ran {
             Ran::Unhandled => return ENDED,
         }
     };
+}
+
+macro_rules! finish_call_hint {
+    ($vm:expr, $host:expr, $pin:expr, $callee:expr, $a:expr, $argc:expr, $next:expr, $shortcut:expr) => {{
+        let before = $vm.regs.as_ptr();
+        let window =
+            (($pin.regs as usize).wrapping_sub(before as usize) >> 3) as u32 + u32::from($a);
+        let win_sc = u64::from(window) | (u64::from($shortcut) << 32);
+        let packed = call_known_hint($vm, $host, $callee, pack_call_one($a, $argc, $next), win_sc);
+        if $vm.regs.as_ptr() != before {
+            $pin.regs = Pin::registers($vm);
+        }
+        if packed.is_value() {
+            $pin.set_reg(usize::from($a), packed.value());
+        } else {
+            return if packed.is_caught() { None } else { ENDED };
+        }
+    }};
 }
 
 macro_rules! bail_fuel {
@@ -689,19 +707,22 @@ impl Vm {
                     }
                     let callee = pin.reg(usize::from(a));
                     let next = pin.index(pc);
-                    if let Some(callee_id) = callee.as_object()
-                        && let Some(callee) =
-                            super::call::push_closure_fast::<false>(self, callee_id, a, argc, next)
-                    {
-                        pin = callee.pin;
-                        pc = callee.pc;
-                        continue;
-                    }
-                    apply_ran!(
+                    let shortcut = match super::call::push_closure_fast::<false>(
                         self,
-                        pin,
-                        call_known(self, host, callee, pack_call_one(a, argc, next))
-                    );
+                        callee,
+                        Value::UNDEFINED,
+                        a,
+                        argc,
+                        next,
+                    ) {
+                        FastCall::Pushed(resume) => {
+                            pin = resume.pin;
+                            pc = resume.pc;
+                            continue;
+                        }
+                        FastCall::Other(shortcut) => shortcut,
+                    };
+                    finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::CallMethodIc => {
                     let a = decode_a(word);
@@ -741,20 +762,17 @@ impl Vm {
                         );
                         continue;
                     }
-                    if let Some(callee_id) = callee.as_object()
-                        && let Some(callee) =
-                            super::call::push_closure_fast::<true>(self, callee_id, a, argc, next)
-                    {
-                        pin = callee.pin;
-                        pc = callee.pc;
-                        continue;
-                    }
-                    pin.set_reg(usize::from(a), callee);
-                    apply_ran!(
-                        self,
-                        pin,
-                        call_known(self, host, callee, pack_call_one(a, argc, next))
-                    );
+                    let shortcut = match super::call::push_closure_fast::<true>(
+                        self, callee, receiver, a, argc, next,
+                    ) {
+                        FastCall::Pushed(resume) => {
+                            pin = resume.pin;
+                            pc = resume.pc;
+                            continue;
+                        }
+                        FastCall::Other(shortcut) => shortcut,
+                    };
+                    finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::KeepArguments => {
                     let a = decode_a(word);

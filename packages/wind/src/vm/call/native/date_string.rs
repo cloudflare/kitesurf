@@ -196,7 +196,7 @@ pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
 }
 
 #[inline(always)]
-fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Value) -> Value {
+pub(super) fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Value) -> Value {
     let Some(input) = this.as_string() else {
         return Value::EMPTY;
     };
@@ -214,7 +214,7 @@ fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Value) -> Valu
     if lim == 0 {
         return Value::EMPTY;
     }
-    crate::builtins::string::extra::split_cached(vm, input, sep, lim).unwrap_or(Value::EMPTY)
+    crate::builtins::string::extra::split_cached(vm, input, sep, lim)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,13 +245,6 @@ pub(super) fn extended_shortcut(
         )
         .to_bits();
     }
-    if shortcut == Shortcut::OBJECT_KEYS {
-        return first
-            .as_object()
-            .and_then(|id| crate::builtins::object::copy::copy_cached_keys(vm, id))
-            .unwrap_or(Value::EMPTY)
-            .to_bits();
-    }
     if shortcut == Shortcut::OBJECT_ENTRIES {
         return first
             .as_object()
@@ -267,9 +260,6 @@ pub(super) fn extended_shortcut(
             return first.to_bits();
         }
         return Value::EMPTY.to_bits();
-    }
-    if shortcut == Shortcut::STRING_SPLIT {
-        return split_shortcut(vm, this, first, second).to_bits();
     }
     #[cfg(test)]
     let before = super::footprint(vm);
