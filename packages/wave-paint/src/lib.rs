@@ -523,6 +523,8 @@ impl PaintSink for NullSink {
 
 /// Default cap on simultaneously active effect layers.
 pub(crate) const DEFAULT_MAX_LAYERS: u32 = 128;
+/// Retained glyph scratch capacity above this glyph count is released after a paint.
+const PAINT_SCRATCH_KEEP: usize = 1024;
 
 /// Top-level paint coordinator over a laid-out `LayoutView`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -877,12 +879,21 @@ impl DisplayListBuilder {
             paint_canvas(sink, &mut canvas, &mut work_budget);
         }
         debug_assert!(frames.is_empty());
+        self.trim_scratch();
         plan
     }
 
     /// Release transient paint scratch state.
     pub fn release_scratch(&mut self) {
         self.glyph_scratch = Vec::new();
+    }
+
+    fn trim_scratch(&mut self) {
+        if self.glyph_scratch.capacity() > PAINT_SCRATCH_KEEP {
+            self.glyph_scratch = Vec::new();
+        } else {
+            self.glyph_scratch.clear();
+        }
     }
 }
 

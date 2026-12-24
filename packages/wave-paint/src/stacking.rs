@@ -297,8 +297,9 @@ fn build_stacking_plan_with_context(
         cache,
     );
     let mut plan = StackingPlan::default();
-    PLAN_SCRATCH.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
+    PLAN_SCRATCH.with(|cell| {
+        let _trim = ScratchTrim(cell);
+        let mut scratch = cell.borrow_mut();
         scratch.begin();
         builder.prepare_root(root, &mut scratch);
         builder.emit_context(
@@ -316,6 +317,8 @@ fn build_stacking_plan_with_context(
 
 const NO_PSEUDO_GROUP: u32 = u32::MAX;
 const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
+/// Retained scratch capacity above this element count is released after a plan.
+const PLAN_SCRATCH_KEEP: usize = 1024;
 const CORNER_EPSILON: f32 = 1e-4;
 /// Far enough past any viewport that an unclipped axis never clips.
 const UNCLIPPED_REACH: f32 = 1.0e6;
@@ -390,13 +393,33 @@ struct ContextBuckets {
 }
 
 impl ContextBuckets {
+    fn buckets(&mut self) -> [&mut Vec<ContextItem>; 6] {
+        [
+            &mut self.negative,
+            &mut self.blocks,
+            &mut self.floats,
+            &mut self.foreground,
+            &mut self.zero,
+            &mut self.positive,
+        ]
+    }
+
     fn clear(&mut self) {
-        self.negative.clear();
-        self.blocks.clear();
-        self.floats.clear();
-        self.foreground.clear();
-        self.zero.clear();
-        self.positive.clear();
+        for bucket in self.buckets() {
+            bucket.clear();
+        }
+    }
+
+    fn trim(&mut self) {
+        for bucket in self.buckets() {
+            trim_vec(bucket);
+        }
+    }
+}
+
+fn trim_vec<T>(vec: &mut Vec<T>) {
+    if vec.capacity() > PLAN_SCRATCH_KEEP {
+        *vec = Vec::new();
     }
 }
 
@@ -467,11 +490,39 @@ impl PlanScratch {
         self.groups[index] = buckets;
         self.free_groups.push(index);
     }
+
+    /// Drop large retained buffers so one huge page does not pin memory for the thread.
+    fn trim(&mut self) {
+        trim_vec(&mut self.pending);
+        trim_vec(&mut self.frames_scratch);
+        trim_vec(&mut self.outline_entries);
+        trim_vec(&mut self.free_groups);
+        for buckets in &mut self.groups {
+            buckets.trim();
+        }
+        trim_vec(&mut self.groups);
+        for buckets in &mut self.bucket_pool {
+            buckets.trim();
+        }
+        trim_vec(&mut self.bucket_pool);
+        self.state.trim();
+    }
 }
 
 std::thread_local! {
     /// One frame's plan scratch, kept so the dense tables are not allocated and cleared again.
     static PLAN_SCRATCH: RefCell<PlanScratch> = RefCell::new(PlanScratch::default());
+}
+
+/// Trims the thread's plan scratch on scope exit, including early returns and panics.
+struct ScratchTrim<'a>(&'a RefCell<PlanScratch>);
+
+impl Drop for ScratchTrim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut scratch) = self.0.try_borrow_mut() {
+            scratch.trim();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -612,6 +663,15 @@ impl FragmentState {
         self.clip_infos.clear();
         self.legacy_rects.clear();
         self.frame_nodes.clear();
+    }
+
+    fn trim(&mut self) {
+        trim_vec(&mut self.slots);
+        trim_vec(&mut self.clip_infos);
+        trim_vec(&mut self.frame_nodes);
+        if self.legacy_rects.capacity() > PLAN_SCRATCH_KEEP {
+            self.legacy_rects = FxHashMap::default();
+        }
     }
 
     fn get(&self, id: Piece) -> Option<&FragmentSlot> {
