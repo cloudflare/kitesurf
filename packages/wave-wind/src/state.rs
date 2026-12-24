@@ -26,7 +26,7 @@ use wind::vm::{NativeFnPtr, Vm};
 
 use crate::events::EventRegistry;
 use crate::strings::{StringBridge, intern_js_str};
-use crate::traits::{WaveDocument, WavePage};
+use crate::traits::{WaveDocument, WaveNode, WavePage};
 
 thread_local! {
     static ACTIVE_STATE: RefCell<Option<Rc<RefCell<WaveWindState>>>> = const { RefCell::new(None) };
@@ -281,7 +281,7 @@ pub struct ReflectorTable {
 
 impl ReflectorTable {
     pub fn clear(&mut self) {
-        self.slots.clear();
+        self.slots = Vec::new();
         self.live_count = 0;
     }
 
@@ -321,31 +321,34 @@ impl ReflectorTable {
         }
     }
 
-    /// Visits all live reflectors that MUST be preserved across GC:
-    /// - Document root
-    /// - Any node with JS expandos (`dom_node_has_expandos`)
-    /// - Any node with registered event listeners (`EventRegistry::has_listeners`)
+    /// Preserves the document root and connected nodes with JS expandos or listeners. Detached
+    /// nodes keep their wrapper only while JS references it, so removed subtrees and framework
+    /// expandos can be collected.
     pub fn visit_preserved_roots(
         &self,
         vm: &Vm,
-        doc_root: NodeId,
+        page: &WavePage,
         events: &EventRegistry,
         visit: &mut dyn FnMut(Value),
     ) {
+        let doc_root = page.document_root();
         let any_listeners = events.has_any_listeners();
         for slot in &self.slots {
             let Some((_, obj)) = *slot else {
                 continue;
             };
-            let keep = vm.heap.dom_node_has_expandos(obj) || {
-                if let Some(payload) = vm.dom_node_payload(obj)
-                    && let Some(nid) = NodeId::from_raw(payload as u32)
-                {
-                    nid == doc_root || (any_listeners && events.has_node_listeners(nid))
-                } else {
-                    false
-                }
+            let Some(payload) = vm.dom_node_payload(obj) else {
+                continue;
             };
+            let Some(nid) = NodeId::from_raw(payload as u32) else {
+                continue;
+            };
+            if nid != doc_root && !page.is_connected(nid) && !page.is_fragment(nid) {
+                continue;
+            }
+            let keep = nid == doc_root
+                || vm.heap.dom_node_has_expandos(obj)
+                || (any_listeners && events.has_node_listeners(nid));
             if keep {
                 visit(Value::from_object(obj));
             }
@@ -432,6 +435,8 @@ pub enum HostObjData {
 #[derive(Default)]
 pub struct HostObjArena {
     entries: Vec<Option<HostObjData>>,
+    /// Freed slots reused by `alloc` so repeated wrapper churn never grows `entries` forever.
+    free: Vec<u32>,
     /// Cached `element.style` reflector per `NodeId` raw value so `el.style === el.style`.
     pub style_cache: FxHashMap<u32, ObjectId>,
     /// Cached `element.classList` reflector per `NodeId` raw value.
@@ -442,8 +447,17 @@ pub struct HostObjArena {
 
 impl HostObjArena {
     pub fn alloc(&mut self, data: HostObjData) -> HostHandle {
+        let mut data = Some(data);
+        while let Some(idx) = self.free.pop() {
+            if let Some(slot) = self.entries.get_mut(idx as usize)
+                && slot.is_none()
+            {
+                *slot = data.take();
+                return HostHandle::new(idx);
+            }
+        }
         let idx = self.entries.len() as u32;
-        self.entries.push(Some(data));
+        self.entries.push(data.take());
         HostHandle::new(idx)
     }
 
@@ -459,10 +473,16 @@ impl HostObjArena {
             .and_then(|o| o.as_mut())
     }
 
-    pub fn remove(&mut self, h: HostHandle) {
-        if let Some(slot) = self.entries.get_mut(h.raw() as usize) {
-            *slot = None;
+    pub fn remove(&mut self, h: HostHandle) -> Option<HostObjData> {
+        let idx = h.raw() as usize;
+        let data = self.entries.get_mut(idx)?.take()?;
+        while matches!(self.entries.last(), Some(None)) {
+            self.entries.pop();
         }
+        if idx < self.entries.len() {
+            self.free.push(h.raw());
+        }
+        Some(data)
     }
 
     pub fn visit_roots(&self, visit: &mut dyn FnMut(Value)) {
@@ -573,6 +593,36 @@ impl TimerQueue {
     }
 }
 
+/// Large JS/CSS bodies are released after one script/stylesheet fetch so the allocator can reuse
+/// their pages; smaller entries stay cached for repeat reads.
+const ONE_SHOT_RESOURCE_BYTES: usize = 32 * 1024;
+
+/// Returns true when a preloaded resource is a JS or CSS asset that one-shot loaders can release.
+fn is_script_or_style(content_type: &str, url: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim();
+    if ct.eq_ignore_ascii_case("text/css")
+        || ct.eq_ignore_ascii_case("text/javascript")
+        || ct.eq_ignore_ascii_case("application/javascript")
+        || ct.eq_ignore_ascii_case("application/x-javascript")
+        || ct.eq_ignore_ascii_case("application/ecmascript")
+        || ct.eq_ignore_ascii_case("text/ecmascript")
+        || ct.eq_ignore_ascii_case("module")
+    {
+        return true;
+    }
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    [".js", ".mjs", ".css"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
 /// Offline / embedder I/O resource map & callbacks (used by tests and the thin workerd shell).
 pub struct FetchResponse {
     pub status: u16,
@@ -642,16 +692,30 @@ impl ObserverRegistry {
     pub fn visit_roots(&self, visit: &mut dyn FnMut(Value)) {
         for m in &self.mutation_observers {
             visit(m.callback);
-            visit(m.observer_obj);
+            if !m.targets.is_empty() || !m.queue.is_empty() {
+                visit(m.observer_obj);
+            }
         }
         for r in &self.resize_observers {
             visit(r.callback);
-            visit(r.observer_obj);
+            if !r.targets.is_empty() {
+                visit(r.observer_obj);
+            }
         }
         for i in &self.intersection_observers {
             visit(i.callback);
-            visit(i.observer_obj);
+            if !i.targets.is_empty() {
+                visit(i.observer_obj);
+            }
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.next_id = 0;
+        self.mutation_observers.clear();
+        self.resize_observers.clear();
+        self.intersection_observers.clear();
+        self.pending_mutation_delivery = false;
     }
 }
 
@@ -811,12 +875,50 @@ impl WaveWindState {
         None
     }
 
+    /// Fetches a subresource for a one-shot `<script>` or `<link rel="stylesheet">` load.
+    /// Large JS/CSS bodies are removed from `preloaded_resources` and returned by value, so the
+    /// stored copy is neither cloned nor kept alive after the script or stylesheet consumes it.
+    pub fn take_script_or_stylesheet(&mut self, method: &str, url: &str) -> Option<FetchResponse> {
+        let resolved = self
+            .resolve_url(url)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| url.to_owned());
+        let key = if self.preloaded_resources.contains_key(&resolved) {
+            Some(resolved.clone())
+        } else if let Some((base, _)) = resolved.split_once('#')
+            && self.preloaded_resources.contains_key(base)
+        {
+            Some(base.to_owned())
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            let release = self.preloaded_resources.get(&key).is_some_and(|r| {
+                r.body.len() >= ONE_SHOT_RESOURCE_BYTES && is_script_or_style(&r.content_type, &key)
+            });
+            if release {
+                return self.preloaded_resources.remove(&key);
+            }
+            if let Some(r) = self.preloaded_resources.get(&key) {
+                return Some(FetchResponse {
+                    status: r.status,
+                    content_type: r.content_type.clone(),
+                    body: r.body.clone(),
+                });
+            }
+        }
+        if let Some(ref mut hook) = self.fetch_hook {
+            return hook(method, &resolved);
+        }
+        None
+    }
+
     pub fn visit_roots(&self, vm: &Vm, visit: &mut dyn FnMut(Value)) {
         self.strings.visit_roots(visit);
         self.events.visit_roots(visit);
         self.protos.visit_roots(visit);
         self.reflectors
-            .visit_preserved_roots(vm, self.page.document_root(), &self.events, visit);
+            .visit_preserved_roots(vm, &self.page, &self.events, visit);
         self.host_objs.visit_roots(visit);
         self.timers.visit_roots(visit);
         self.observers.visit_roots(visit);
@@ -863,11 +965,32 @@ impl HostHooks<Vm> for WaveWindHost {
     }
 
     fn on_dom_node_swept(&mut self, payload: u64) {
-        self.state.borrow_mut().reflectors.on_swept(payload);
+        let mut state = self.state.borrow_mut();
+        state.reflectors.on_swept(payload);
+        if let Some(node) = NodeId::from_raw(payload as u32) {
+            state.events.remove_all_for_node(node);
+        }
     }
 
     fn on_host_object_swept(&mut self, h: HostHandle) {
-        self.state.borrow_mut().host_objs.remove(h);
+        let mut state = self.state.borrow_mut();
+        if let Some(data) = state.host_objs.remove(h) {
+            match data {
+                HostObjData::MutationObserver { id } => {
+                    state.observers.mutation_observers.retain(|e| e.id != id);
+                }
+                HostObjData::ResizeObserver { id } => {
+                    state.observers.resize_observers.retain(|e| e.id != id);
+                }
+                HostObjData::IntersectionObserver { id } => {
+                    state
+                        .observers
+                        .intersection_observers
+                        .retain(|e| e.id != id);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn host_get_prop(

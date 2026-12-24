@@ -27,9 +27,19 @@ use wind::error::JsError;
 use wind::realm::Realm;
 use wind::value::Value;
 
-use crate::events::TargetKey;
-use crate::state::{FetchResponse, StateGuard, WaveWindHost, WaveWindState};
+use crate::events::{EventRegistry, TargetKey};
+use crate::state::{FetchResponse, StateGuard, TimerQueue, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
+
+/// Scripts at least this large run a full trim collection before and after execution so compile
+/// and runtime garbage does not grow Wasm linear memory.
+const LARGE_SCRIPT_BYTES: usize = 64 * 1024;
+/// `eval_js` runs a trim collection when one expression allocates at least this many objects.
+const GC_EVAL_ALLOCS: u64 = 4096;
+/// Timer steps drained by one `eval_js` call that count as heap churn.
+const GC_EVAL_TIMER_STEPS: usize = 64;
+/// `WASM_LAST_RESULT` buffers above this size are dropped before the next export writes a result.
+const LAST_RESULT_KEEP_BYTES: usize = 64 * 1024;
 
 /// High-level page runtime combining one Wind `Realm` + one `WaveWindState`.
 pub struct WaveWindEngine {
@@ -90,6 +100,20 @@ impl WaveWindEngine {
         );
     }
 
+    /// Returns true when the exact same response is already stored for `url`.
+    pub fn has_preloaded(
+        &self,
+        url: &str,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+    ) -> bool {
+        let s = self.state.borrow();
+        s.preloaded_resources.get(url).is_some_and(|r| {
+            r.status == status && r.content_type == content_type && r.body == body
+        })
+    }
+
     /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`
     /// resources from preloaded resources or the fetch hook, runs scripts, dispatches
     /// `DOMContentLoaded` + `load`, drains timers/microtasks, and runs Wave layout + KSC0 paint.
@@ -105,6 +129,7 @@ impl WaveWindEngine {
         let _guard = StateGuard::enter(&self.state);
         let mut scripts_executed = 0usize;
 
+        // Drop stale per-page state from a previous navigation before collecting old garbage.
         {
             let mut s = self.state.borrow_mut();
             s.url = Url::parse(url_str)
@@ -112,12 +137,25 @@ impl WaveWindEngine {
             s.ready_state = "loading";
             s.reflectors.clear();
             s.host_objs.clear_node_caches();
+            s.events = EventRegistry::default();
+            s.observers.clear();
+            s.timers = TimerQueue::default();
+            s.strings.clear_interned_cache();
+            s.console_logs.clear();
+            s.custom_elements.clear();
             s.pending_scripts.clear();
             s.pending_links.clear();
             s.errors.clear();
             s.history_stack = vec![(s.url.to_string(), Value::NULL)];
             s.history_index = 0;
+        }
+        // Free the previous page's wrappers and script garbage before parsing the new document.
+        let _ = self.realm.vm.collect_garbage(&mut host);
+        {
+            let mut s = self.state.borrow_mut();
             s.page.load_html(html, url_str);
+            s.page.text = wave_text::TextContext::new();
+            s.page.paint = wave_paint::DisplayListBuilder::new();
             for css in extra_css {
                 s.page.add_stylesheet(css);
             }
@@ -126,7 +164,10 @@ impl WaveWindEngine {
         // Load linked `<link rel="stylesheet" href="...">` stylesheets from preloaded/host resources.
         let linked_styles = self.collect_linked_stylesheets();
         for (node, href) in linked_styles {
-            let fetched = self.state.borrow_mut().fetch_resource("GET", &href);
+            let fetched = self
+                .state
+                .borrow_mut()
+                .take_script_or_stylesheet("GET", &href);
             if let Some(resp) = fetched
                 && resp.status < 400
                 && let Ok(css) = std::str::from_utf8(&resp.body)
@@ -140,6 +181,9 @@ impl WaveWindEngine {
         // Collect and execute `<script>` tags in document order.
         if run_scripts {
             let script_nodes = self.collect_scripts();
+            if !script_nodes.is_empty() {
+                dom_bindings::sync_named_properties(&mut self.realm.vm, &mut host);
+            }
             for snode in script_nodes {
                 if self.execute_script_node(snode, &mut host) {
                     scripts_executed += 1;
@@ -214,6 +258,9 @@ impl WaveWindEngine {
             self.state.borrow_mut().ready_state = "complete";
         }
 
+        // Reclaim script/compile garbage and trim Wind arenas before layout and paint.
+        let _ = self.realm.vm.collect_garbage(&mut host);
+
         if paint {
             let _ksc0 = self.state.borrow_mut().page.render_ksc0();
         }
@@ -225,12 +272,14 @@ impl WaveWindEngine {
     pub fn eval_js(&mut self, source: &str) -> Result<String, String> {
         let mut host = WaveWindHost::new(Rc::clone(&self.state));
         let _guard = StateGuard::enter(&self.state);
+        let allocs_before = self.realm.vm.heap.alloc_count();
         let val = self
             .realm
             .vm
             .eval_source(source, &mut host)
             .map_err(|e| format!("{e:?}"))?;
         let out = strings::with_js_str(&self.realm.vm, val, |s| s.to_owned());
+        let mut ran_scripts = 0usize;
         // Execute dynamic scripts queued by the expression (e.g. webpack chunk loads triggered by
         // a click handler). Each script drains its own microtasks; then flush timers once.
         for _ in 0..16 {
@@ -243,16 +292,24 @@ impl WaveWindEngine {
                 break;
             }
             for snode in scripts {
-                let _ = self.execute_script_node(snode, &mut host);
+                if self.execute_script_node(snode, &mut host) {
+                    ran_scripts += 1;
+                }
             }
         }
-        let _ = web_apis::drain_timers_and_microtasks(
+        let mut collected = false;
+        if self.realm.vm.heap.alloc_count().saturating_sub(allocs_before) >= GC_EVAL_ALLOCS {
+            let _ = self.realm.vm.collect_garbage(&mut host);
+            collected = true;
+        }
+        let timer_steps = web_apis::drain_timers_and_microtasks(
             &mut self.realm.vm,
             &mut host,
             2048,
             true,
             1000.0,
-        );
+        )
+        .unwrap_or(0);
         for _ in 0..16 {
             let _ = self.dispatch_pending_links(&mut host);
             let scripts: Vec<NodeId> = {
@@ -263,8 +320,20 @@ impl WaveWindEngine {
                 break;
             }
             for snode in scripts {
-                let _ = self.execute_script_node(snode, &mut host);
+                if self.execute_script_node(snode, &mut host) {
+                    ran_scripts += 1;
+                }
             }
+        }
+        let churned = self
+            .realm
+            .vm
+            .heap
+            .alloc_count()
+            .saturating_sub(allocs_before)
+            >= GC_EVAL_ALLOCS;
+        if ran_scripts > 0 || timer_steps >= GC_EVAL_TIMER_STEPS || (!collected && churned) {
+            let _ = self.realm.vm.collect_garbage(&mut host);
         }
         Ok(out)
     }
@@ -377,7 +446,10 @@ impl WaveWindEngine {
         }
 
         let (code, name) = if let Some(src_url) = src {
-            let resp = self.state.borrow_mut().fetch_resource("GET", &src_url);
+            let resp = self
+                .state
+                .borrow_mut()
+                .take_script_or_stylesheet("GET", &src_url);
             match resp {
                 Some(r) if r.status < 400 => match String::from_utf8(r.body) {
                     Ok(text) => (text, src_url),
@@ -398,8 +470,13 @@ impl WaveWindEngine {
             (inline_code, "<inline>".to_owned())
         };
 
+        let large = code.len() >= LARGE_SCRIPT_BYTES;
         self.state.borrow_mut().current_script = Some(node);
+        if large {
+            let _ = self.realm.vm.collect_garbage(host);
+        }
         let res = self.realm.vm.eval_source_named(host, &code, Some(&name));
+        drop(code);
         self.state.borrow_mut().current_script = None;
 
         if let Err(err) = res {
@@ -428,6 +505,9 @@ impl WaveWindEngine {
                 false,
                 web_apis::MAX_TIMER_ADVANCE_MS,
             );
+        }
+        if large {
+            let _ = self.realm.vm.collect_garbage(host);
         }
         true
     }
@@ -499,6 +579,26 @@ thread_local! {
     static WASM_LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drops the previous result buffer when it is large enough that holding it wastes memory.
+fn drop_large_last_result() {
+    WASM_LAST_RESULT.with(|r| {
+        let mut slot = r.borrow_mut();
+        if slot.capacity() > LAST_RESULT_KEEP_BYTES {
+            *slot = Vec::new();
+        }
+    });
+}
+
+fn store_last_result(bytes: Vec<u8>) {
+    WASM_LAST_RESULT.with(|r| {
+        let mut slot = r.borrow_mut();
+        if slot.capacity() > LAST_RESULT_KEEP_BYTES {
+            *slot = Vec::new();
+        }
+        *slot = bytes;
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ww_alloc(len: usize) -> *mut u8 {
     let mut buf = Vec::<u8>::with_capacity(len);
@@ -519,6 +619,7 @@ pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
     // Drop the previous engine before constructing the new one so peak memory never holds
     // two engines simultaneously.
     WASM_ENGINE.with(|cell| *cell.borrow_mut() = None);
+    WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
     match WaveWindEngine::new(width, height) {
         Ok(engine) => {
             WASM_ENGINE.with(|cell| *cell.borrow_mut() = Some(engine));
@@ -545,10 +646,15 @@ pub unsafe extern "C" fn ww_preload(
     if is_font_resource(url, ct) {
         return 0;
     }
-    let body = unsafe { std::slice::from_raw_parts(body_ptr, body_len) }.to_vec();
+    let body = unsafe { std::slice::from_raw_parts(body_ptr, body_len) };
     WASM_ENGINE.with(|cell| {
         if let Some(engine) = cell.borrow_mut().as_mut() {
-            engine.preload_resource(url.to_owned(), status, ct.to_owned(), body);
+            // Skip the copy when the same URL is preloaded twice (page HTML is often passed both
+            // directly and as a recorded resource).
+            if engine.has_preloaded(url, status, ct, body) {
+                return 0;
+            }
+            engine.preload_resource(url.to_owned(), status, ct.to_owned(), body.to_vec());
             0
         } else {
             -1
@@ -613,6 +719,7 @@ pub unsafe extern "C" fn ww_load_page(
 ) -> usize {
     let url = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
     let html = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(html_ptr, html_len)) };
+    WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(engine) = borrow.as_mut() else {
@@ -651,7 +758,7 @@ pub unsafe extern "C" fn ww_load_page(
         );
         let bytes = json.into_bytes();
         let len = bytes.len();
-        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        store_last_result(bytes);
         len
     })
 }
@@ -659,6 +766,7 @@ pub unsafe extern "C" fn ww_load_page(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ww_eval(src_ptr: *const u8, src_len: usize) -> usize {
     let src = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(src_ptr, src_len)) };
+    drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(engine) = borrow.as_mut() else {
@@ -667,7 +775,7 @@ pub unsafe extern "C" fn ww_eval(src_ptr: *const u8, src_len: usize) -> usize {
         let out = engine.eval_js(src).unwrap_or_else(|e| format!("ERR: {e}"));
         let bytes = out.into_bytes();
         let len = bytes.len();
-        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        store_last_result(bytes);
         len
     })
 }
@@ -679,6 +787,7 @@ pub extern "C" fn ww_result_ptr() -> *const u8 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ww_render_ksc0() -> usize {
+    drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(engine) = borrow.as_mut() else {
@@ -686,7 +795,7 @@ pub extern "C" fn ww_render_ksc0() -> usize {
         };
         let bytes = engine.render_ksc0();
         let len = bytes.len();
-        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        store_last_result(bytes);
         len
     })
 }
@@ -702,6 +811,7 @@ pub unsafe extern "C" fn ww_cdp(
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(method_ptr, method_len)) };
     let params =
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(params_ptr, params_len)) };
+    drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(engine) = borrow.as_mut() else {
@@ -709,7 +819,7 @@ pub unsafe extern "C" fn ww_cdp(
         };
         let bytes = cdp::dispatch_cdp(engine, method, params).into_bytes();
         let len = bytes.len();
-        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        store_last_result(bytes);
         len
     })
 }
