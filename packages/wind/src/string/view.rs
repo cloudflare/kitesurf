@@ -176,6 +176,59 @@ impl StringArena {
         None
     }
 
+    /// Returns the ASCII `&str` directly for static and flat ASCII strings without flattening.
+    /// Slices of ASCII, shared text and ASCII buffers run out-of-line; others return `None`.
+    #[inline(always)]
+    pub(crate) fn fast_ascii_str(&self, id: StringId) -> Option<&str> {
+        if !id.is_gc_managed() {
+            let end = id.0 as usize;
+            return Some(STATIC_TEXT.get(end.saturating_sub(1)..end).unwrap_or(""));
+        }
+        let data = self.get(id)?;
+        match &data.kind {
+            StringKind::Ascii(text) => Some(text.as_str()),
+            StringKind::Slice { parent, start, len } => {
+                self.slice_ascii_str(*parent, *start, *len, data.traits.is_ascii())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn slice_ascii_str(&self, parent: StringId, start: u32, len: u32, ascii: bool) -> Option<&str> {
+        if parent == StringId::EMPTY {
+            return self.shared_text(start)?.get(..len as usize);
+        }
+        if parent == super::BUFFER_PARENT {
+            if !ascii {
+                return None;
+            }
+            let bytes = self.buffer_bytes(start)?.get(..len as usize)?;
+            debug_assert!(bytes.is_ascii());
+            return core::str::from_utf8(bytes).ok();
+        }
+        let end = (start as usize).checked_add(len as usize)?;
+        let range = start as usize..end;
+        match &self.get(parent)?.kind {
+            StringKind::Ascii(text) => text.get(range),
+            StringKind::Slice {
+                parent: root,
+                start: slot,
+                ..
+            } if *root == StringId::EMPTY => self.shared_text(*slot)?.get(range),
+            StringKind::Slice {
+                parent: root,
+                start: slot,
+                ..
+            } if *root == super::BUFFER_PARENT && ascii => {
+                let bytes = self.buffer_bytes(*slot)?.get(range)?;
+                debug_assert!(bytes.is_ascii());
+                core::str::from_utf8(bytes).ok()
+            }
+            _ => None,
+        }
+    }
+
     /// Lends `id` to a matcher, as UTF-16 if `wide` is set. Only Latin-1 text outside ASCII has
     /// to be converted without that, because UTF-8 and UTF-16 both store it differently.
     #[inline(always)]

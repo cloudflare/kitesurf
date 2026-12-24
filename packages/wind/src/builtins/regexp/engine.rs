@@ -47,6 +47,7 @@ pub struct CompiledPattern {
     regress: CompiledRegExp,
     own: Option<OwnRegex>,
     has_named_groups: bool,
+    simple: bool,
 }
 
 pub(super) enum SimpleExec {
@@ -591,6 +592,110 @@ pub(super) fn exec_simple_cached<T>(
     Ok(outcome)
 }
 
+pub(super) const ASCII_NO_MATCH: u64 = u64::MAX;
+pub(super) const ASCII_FALLBACK: u64 = u64::MAX - 1;
+pub(super) const ASCII_HANDLE_MISS: u64 = u64::MAX - 2;
+pub(super) const ASCII_EXHAUSTED: u64 = u64::MAX - 3;
+pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
+
+/// Runs a cached simple ASCII match with `*budget`, writing steps spent back to `*budget`.
+/// Fits in five register params and returns a packed range or an `ASCII_*` sentinel.
+#[inline(never)]
+pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget: &mut u64) -> u64 {
+    let slot = handle_u64 as u32 as usize;
+    let stamp = (handle_u64 >> 32) as u32;
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let PatternCache {
+            entries,
+            tick,
+            total_units,
+            last_slot,
+            scratch,
+            ..
+        } = &mut *cache;
+        let entry_count = entries.len();
+        let Some(Some(entry)) = entries.get_mut(slot) else {
+            return ASCII_HANDLE_MISS;
+        };
+        if entry.stamp != stamp {
+            return ASCII_HANDLE_MISS;
+        }
+        if !entry.compiled.simple {
+            return ASCII_FALLBACK;
+        }
+        if (entry_count >= PATTERN_CACHE_CAPACITY / 2
+            || *total_units >= PATTERN_CACHE_MAX_UNITS / 2)
+            && *last_slot != slot as u32
+        {
+            *tick += 1;
+            *last_slot = slot as u32;
+            entry.used = *tick;
+        }
+        let limit = *budget;
+        let (found, used, exhausted) = entry.compiled.regress.regex.find_from_ascii_with_scratch(
+            text,
+            start as usize,
+            limit,
+            scratch,
+        );
+        #[cfg(test)]
+        crate::builtins::regexp_cache::add_steps_spent(used);
+        *budget = used;
+        if exhausted && limit != u64::MAX {
+            return ASCII_EXHAUSTED;
+        }
+        let Some(range) = found else {
+            return ASCII_NO_MATCH;
+        };
+        let packed = (range.start as u64) | ((range.end as u64) << 32);
+        if scratch.captures().is_empty() {
+            packed
+        } else {
+            packed | ASCII_HAS_CAPTURES
+        }
+    })
+}
+
+/// Resolves an uncached or evicted pattern handle in `PATTERN_CACHE` and remembers it on
+/// `regexp`. Returns `0` when the pattern is not yet compiled in the cache.
+#[inline(never)]
+pub(super) fn resolve_handle(
+    vm: &mut Vm,
+    regexp: ObjectId,
+    regexp_idx: u32,
+    flags: RegExpFlags,
+) -> u64 {
+    let Some(&data) = vm.heap.regexps.get_raw(regexp_idx) else {
+        return 0;
+    };
+    let resolved = PATTERN_CACHE.with(|cell| {
+        cell.borrow_mut()
+            .resolve_cached(vm, &data, flags)
+            .map(|(_, handle, was_cached)| (handle, was_cached))
+    });
+    let Some((handle, was_cached)) = resolved else {
+        return 0;
+    };
+    if !was_cached {
+        remember_handle(vm, regexp, handle);
+    }
+    u64::from(handle.slot) | (u64::from(handle.stamp) << 32)
+}
+
+/// Lends the capture slice populated by the immediately preceding ASCII match hit.
+/// Resets oversized scratch buffers before dropping the thread-local borrow.
+pub(super) fn with_last_captures<T>(run: impl FnOnce(&[Option<Range<usize>>]) -> T) -> T {
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let value = run(cache.scratch.captures());
+        if cache.scratch.captures().len() > 128 {
+            cache.scratch = regress::MatchScratch::default();
+        }
+        value
+    })
+}
+
 fn has_possible_named_group(units: &[u16]) -> bool {
     units
         .windows(3)
@@ -600,10 +705,13 @@ fn has_possible_named_group(units: &[u16]) -> bool {
 #[optimize(size)]
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     if !has_possible_named_group(units) {
+        let regress = CompiledRegExp::compile_with(units, flags, Vec::new())?;
+        let simple = !regress.has_indices();
         return Ok(CompiledPattern {
-            regress: CompiledRegExp::compile_with(units, flags, Vec::new())?,
+            regress,
             own: None,
             has_named_groups: false,
+            simple,
         });
     }
     let scan = scan_pattern(units, flags.0 & RegExpFlags::UNICODE_SETS != 0);
@@ -617,10 +725,12 @@ fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     } else {
         None
     };
+    let simple = own.is_none() && !has_named_groups && !regress.has_indices();
     Ok(CompiledPattern {
         regress,
         own,
         has_named_groups,
+        simple,
     })
 }
 

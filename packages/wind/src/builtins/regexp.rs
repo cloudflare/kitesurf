@@ -38,14 +38,16 @@ use crate::vm::{NativeFnPtr as NFn, Vm, get_element, get_property, set_element, 
 
 mod backtrack;
 mod engine;
+mod fast_exec;
 mod iterator;
 mod legacy;
 mod literal;
 mod plain;
 mod split;
 
+pub(crate) use fast_exec::exec_or_test_shortcut;
 pub(crate) use literal::replace_literal_shortcut;
-pub(crate) use plain::{exec_or_test_shortcut, match_text, replace_text, search_text};
+pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::split_text;
 
 type H<'a> = &'a mut dyn HostHooks<Vm>;

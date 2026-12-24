@@ -256,7 +256,7 @@ pub(super) fn extended_shortcut(
     value.to_bits()
 }
 
-#[inline(never)]
+#[inline(always)]
 pub(super) fn regexp_packed(
     vm: &mut Vm,
     shortcut: Shortcut,
@@ -265,14 +265,32 @@ pub(super) fn regexp_packed(
     instr_pc: u32,
     resume_pc: u32,
 ) -> u64 {
-    let result = regexp::exec_or_test_shortcut(vm, this, first, shortcut != Shortcut::REGEXP_EXEC);
-    match result {
+    let pcs = u64::from(instr_pc) | (u64::from(resume_pc) << 32);
+    regexp_packed_inner(vm, shortcut, this, first, pcs)
+}
+
+#[inline(never)]
+fn regexp_packed_inner(
+    vm: &mut Vm,
+    shortcut: Shortcut,
+    this: Value,
+    first: Value,
+    pcs: u64,
+) -> u64 {
+    let is_test = shortcut != Shortcut::REGEXP_EXEC;
+    match regexp::exec_or_test_shortcut(vm, this, first, is_test) {
         Ok(value) => value.to_bits(),
-        Err(error) => {
-            super::super::store_pc(vm, resume_pc);
-            Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
-        }
+        Err(error) => raise_regexp_error(vm, pcs, error),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn raise_regexp_error(vm: &mut Vm, pcs: u64, error: crate::error::JsError) -> u64 {
+    let instr_pc = pcs as u32;
+    let resume_pc = (pcs >> 32) as u32;
+    super::super::store_pc(vm, resume_pc);
+    Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
 }
 
 #[inline]

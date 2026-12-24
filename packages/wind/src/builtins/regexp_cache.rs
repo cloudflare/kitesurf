@@ -653,6 +653,11 @@ pub(crate) fn take_steps_spent() -> u64 {
     STEPS_SPENT.with(|spent| spent.replace(0))
 }
 
+#[cfg(test)]
+pub(crate) fn add_steps_spent(used: u64) {
+    STEPS_SPENT.with(|spent| spent.set(spent.get() + used));
+}
+
 thread_local! {
     /// Literals without errors. The same code is often parsed again, when a function is called
     /// for the first time or a script runs twice, and checking a pattern is slow.
