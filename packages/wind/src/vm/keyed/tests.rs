@@ -488,3 +488,141 @@ fn dense_array_hole_shortcut_skips_exotic_keys_and_receivers() {
          undefined,9,undefined|sub0,undefined"
     );
 }
+
+/// String-keyed dynamic-shape writes must match V8 across inline/overflow slots, frozen/sealed
+/// objects, read-only properties, prototype/own accessors, proxies, and element-bearing objects.
+#[test]
+fn keyed_write_fast_path_handles_edge_cases() {
+    let source = r#"(() => {
+        const strictFail = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+        const results = [];
+        {
+            const o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 };
+            const ks = ["a", "b", "c", "i"];
+            for (let n = 0; n < 8; n++) o[ks[n & 3]] = n;
+            o[ks[0]] = { x: 42 };
+            o[ks[3]] = "hello" + 1;
+            results.push([o.a.x, o.b, o.c, o.i].join(","));
+        }
+        {
+            const o = Object.freeze({ a: 1, b: 2 });
+            o["a"] = 9;
+            const s = strictFail(() => { "use strict"; o["a"] = 10; });
+            results.push([o.a, o.b, s].join(","));
+        }
+        {
+            const o = Object.seal({ a: 1 });
+            o["a"] = 7;
+            o["b"] = 9;
+            const s1 = strictFail(() => { "use strict"; o["a"] = 8; });
+            const s2 = strictFail(() => { "use strict"; o["b"] = 10; });
+            results.push([o.a, "b" in o, s1, s2].join(","));
+        }
+        {
+            const o = { a: 1 };
+            Object.defineProperty(o, "r", { value: 5, writable: false, configurable: true });
+            o["r"] = 6;
+            const s = strictFail(() => { "use strict"; o["r"] = 7; });
+            results.push([o.r, s].join(","));
+        }
+        {
+            const hits = [];
+            const p = { set x(v) { hits.push(v); } };
+            const o1 = Object.create(p);
+            o1["x"] = 4;
+            const o2 = Object.create(p);
+            Object.defineProperty(o2, "x", {
+                value: 1, writable: true, enumerable: true, configurable: true,
+            });
+            o2["x"] = 8;
+            results.push([hits.join("/"), o2.x, Object.hasOwn(o1, "x")].join(","));
+        }
+        {
+            let saved = 0;
+            const o = {
+                get ro() { return 3; },
+                get rw() { return saved; },
+                set rw(v) { saved = v * 2; },
+            };
+            o["ro"] = 9;
+            const s = strictFail(() => { "use strict"; o["ro"] = 10; });
+            o["rw"] = 6;
+            results.push([o.ro, s, o.rw].join(","));
+        }
+        {
+            const log = [];
+            const t = { a: 1 };
+            const px = new Proxy(t, {
+                set(target, k, v) { log.push(k + "=" + v); target[k] = v; return true; },
+            });
+            px["a"] = 3;
+            results.push([log.join("/"), t.a].join(","));
+        }
+        {
+            const p = { a: 1 };
+            const c = Object.create(p);
+            const read = (x) => x.a;
+            const before = [read(c), read(c)];
+            p["a"] = 1;
+            const same = read(c);
+            p["a"] = 42;
+            const after = read(c);
+            results.push([before.join("/"), same, after].join(","));
+        }
+        {
+            const o = { k123: 1 };
+            const fresh = "k" + (100 + 23);
+            o[fresh] = 99;
+            const e = { a: 1 };
+            e[0] = 10;
+            e["0"] = 20;
+            e["a"] = 30;
+            results.push([o.k123, e[0], e.a].join(","));
+        }
+        return results.join(" | ");
+    })()"#;
+    let expected = "42,5,6,hello1 | 1,2,TypeError | 8,false,ok,TypeError | 5,TypeError \
+                    | 4,8,false | 3,TypeError,12 | a=3,3 | 1/1,1,42 | 99,20,30";
+    assert_eq!(eval(source), expected);
+}
+
+/// Overwriting an old-generation object with a young value must trip the write barrier, and
+/// bit-identical prototype writes must leave the prototype epoch unchanged.
+#[test]
+fn keyed_write_fast_path_preserves_gc_barrier_and_proto_epoch() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var o = { a: 1, b: 2 };
+        var p = { a: 1 };
+        var c = Object.create(p);
+        function read(x) { return x.a; }
+        function miss(x) { return x.nope; }
+        function sameProto() { p["a"] = 1; }
+        function bumpProto() { p["a"] = 42; }
+        read(c); read(c); miss(c);
+        ""
+    "#;
+    engine.eval_script(setup).expect("setup");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    engine
+        .eval_script(r#"var ka = "a", kb = "b"; o[ka] = { v: 77 }; o[kb] = 9;"#)
+        .expect("write");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(
+        engine.eval_script("o.a.v + ':' + o.b").expect("read"),
+        "77:9"
+    );
+    let before_same = engine.realm().vm.heap.shapes.global_proto_epoch();
+    engine.eval_script("sameProto(); ''").expect("sameProto");
+    let after_same = engine.realm().vm.heap.shapes.global_proto_epoch();
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(after_same, before_same);
+    }
+    engine.eval_script("bumpProto(); ''").expect("bumpProto");
+    let after_bump = engine.realm().vm.heap.shapes.global_proto_epoch();
+    assert!(after_bump > after_same);
+    assert_eq!(engine.eval_script("read(c)").expect("read c"), "42");
+}

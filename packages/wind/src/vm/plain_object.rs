@@ -333,11 +333,12 @@ pub(super) fn overwrite(
     if !accepts_writes(slot.flags) {
         return Some(false);
     }
-    if read_own_slot(vm, id, header, slot.offset).to_bits() == value.to_bits() {
+    let is_proto = header.flags & FLAG_IS_PROTO != 0;
+    if is_proto && read_own_slot(vm, id, header, slot.offset).to_bits() == value.to_bits() {
         return Some(true);
     }
     let written = write_own_slot(vm, id, slot.offset, value).is_ok();
-    if written && header.flags & FLAG_IS_PROTO != 0 {
+    if written && is_proto {
         vm.heap.shapes.bump_proto_for_object(id);
     }
     Some(written)
