@@ -269,11 +269,23 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
         let mut offset = 0usize;
         while offset + 8 <= rest.len() {
             let word = u64::from_le_bytes(rest[offset..offset + 8].try_into().unwrap());
-            let ctrl = has_byte(word, b'\t') | has_byte(word, b'\n') | has_byte(word, b'\r');
+            // Bytes below 0x21 cover tabs, newlines, carriage returns and spaces; lone
+            // spaces are cleared so plain prose never leaves the word-at-a-time loop.
+            let low = word.wrapping_sub(LOW_BITS * 0x21) & !word & HIGH_BITS;
             let sp = has_byte(word, b' ');
+            let ctrl = low & !sp;
             let carry = if prev_was_space { 0x80u64 } else { 0 };
             let double_sp = sp & ((sp << 8) | carry);
-            if (ctrl | double_sp) != 0 {
+            let bits = ctrl | double_sp;
+            if bits != 0 {
+                let p = bits.trailing_zeros() as usize / 8;
+                let at = start + offset + p;
+                if double_sp & (0x80u64 << (p * 8)) != 0 {
+                    return at - 1;
+                }
+                if matches!(bytes[at], b'\t' | b'\n' | b'\r') {
+                    return at;
+                }
                 let scan_start = offset.saturating_sub(usize::from(prev_was_space));
                 return scan_collapse_point(bytes, start + scan_start);
             }
@@ -803,6 +815,16 @@ pub fn line_break_opportunities_configured(
     if text.is_empty() {
         return;
     }
+    let breaks_anywhere = cfg.word_break == WordBreak::BreakAll
+        || cfg.line_break == LineBreakStrictnessMode::Anywhere;
+    let estimate = if breaks_anywhere {
+        text.len().saturating_add(1)
+    } else {
+        text.len() / 6 + 4
+    };
+    if out.capacity() < estimate {
+        out.reserve(estimate);
+    }
     if is_ascii && cfg.word_break != WordBreak::BreakAll {
         ascii_line_breaks_configured(text.as_bytes(), out);
     } else {
@@ -819,8 +841,6 @@ pub fn line_break_opportunities_configured(
         }
         merge_breaks(out, breaks_after_hebrew_hyphens(text, segmenter));
     }
-    let breaks_anywhere = cfg.word_break == WordBreak::BreakAll
-        || cfg.line_break == LineBreakStrictnessMode::Anywhere;
     if !is_ascii && !breaks_anywhere {
         use_ascii_breaks(text.as_bytes(), out);
     }
@@ -978,7 +998,16 @@ fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'st
 }
 
 fn extra_break_opportunities(text: &str, cfg: LineBreakConfig) -> Vec<BreakOpportunity> {
-    let mut extras = Vec::new();
+    let breaks_spaces = cfg.white_space == WhiteSpaceMode::BreakSpaces;
+    let anywhere = cfg.line_break == LineBreakStrictnessMode::Anywhere;
+    let capacity = if anywhere {
+        text.len() / 2 + 4
+    } else if breaks_spaces {
+        text.len() / 8 + 4
+    } else {
+        0
+    };
+    let mut extras = Vec::with_capacity(capacity);
     if cfg.white_space == WhiteSpaceMode::BreakSpaces {
         for (index, ch) in text.char_indices() {
             if !matches!(ch, ' ' | '\t') {
@@ -1021,114 +1050,150 @@ fn merge_breaks(out: &mut Vec<BreakOpportunity>, mut extras: Vec<BreakOpportunit
     if extras.is_empty() {
         return;
     }
-    extras.sort_by_key(|item| item.byte_offset);
-    let mut merged: Vec<BreakOpportunity> = Vec::with_capacity(out.len() + extras.len());
-    let existing = std::mem::take(out);
-    let mut base = existing.into_iter().peekable();
-    let mut extra = extras.into_iter().peekable();
-    while base.peek().is_some() || extra.peek().is_some() {
-        let item = match (base.peek().copied(), extra.peek().copied()) {
-            (Some(b), Some(e)) if b.byte_offset < e.byte_offset => {
-                base.next();
-                b
-            }
-            (Some(b), Some(e)) if e.byte_offset < b.byte_offset => {
-                extra.next();
-                e
-            }
-            (Some(mut b), Some(e)) => {
-                base.next();
-                extra.next();
-                b.mandatory |= e.mandatory;
-                b.soft_hyphen |= e.soft_hyphen;
-                b
-            }
-            (Some(_), None) => base.next().expect("base break"),
-            (None, Some(_)) => extra.next().expect("extra break"),
-            (None, None) => break,
+    extras.sort_unstable_by_key(|item| item.byte_offset);
+    let base_len = out.len();
+    let extra_len = extras.len();
+    let total = base_len + extra_len;
+    out.resize(total, BreakOpportunity::new(0, false));
+    let mut i = base_len;
+    let mut j = extra_len;
+    let mut w = total;
+    while i > 0 || j > 0 {
+        let base_offset = if i > 0 { out[i - 1].byte_offset } else { 0 };
+        let extra_offset = if j > 0 { extras[j - 1].byte_offset } else { 0 };
+        let offset = if j == 0 || (i > 0 && base_offset > extra_offset) {
+            base_offset
+        } else {
+            extra_offset
         };
-        if let Some(last) = merged.last_mut() {
-            if last.byte_offset == item.byte_offset {
-                last.mandatory |= item.mandatory;
-                last.soft_hyphen |= item.soft_hyphen;
-                continue;
-            }
+        let mut item = BreakOpportunity::new(offset, false);
+        while i > 0 && out[i - 1].byte_offset == offset {
+            i -= 1;
+            item.mandatory |= out[i].mandatory;
+            item.soft_hyphen |= out[i].soft_hyphen;
         }
-        merged.push(item);
+        while j > 0 && extras[j - 1].byte_offset == offset {
+            j -= 1;
+            item.mandatory |= extras[j].mandatory;
+            item.soft_hyphen |= extras[j].soft_hyphen;
+        }
+        w -= 1;
+        out[w] = item;
     }
-    *out = merged;
+    if w > 0 {
+        out.copy_within(w..total, 0);
+    }
+    out.truncate(total - w);
 }
 
-/// Whether a line may break between two ASCII characters that are no white space. `before` is the
-/// character in front of them. This is what browsers do, and not UAX #14.
-fn ascii_pair_breaks(before: u8, prev: u8, next: u8) -> bool {
-    match (prev, next) {
-        (b'-', b'0'..=b'9') => before.is_ascii_alphanumeric(),
-        (b'-', b'!' | b'$' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}') => false,
-        (
-            b'?',
-            b'!' | b'"' | b'\'' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}',
-        ) => false,
-        (b'-' | b'?', _) => true,
-        (_, b'(' | b'<' | b'[' | b'{') => matches!(
-            prev,
-            b'!' | b'"'
-                | b'#'
-                | b'%'
-                | b'&'
-                | b')'
-                | b'*'
-                | b'+'
-                | b','
-                | b'.'
-                | b':'
-                | b';'
-                | b'='
-                | b'>'
-                | b'\\'
-                | b']'
-                | b'|'
-                | b'}'
-                | b'~'
-        ),
-        _ => false,
+/// Byte kinds for the ASCII break table.
+const BREAK_NONE: u8 = 0;
+const BREAK_NEWLINE: u8 = 1;
+const BREAK_CR: u8 = 2;
+const BREAK_SPACE: u8 = 3;
+const BREAK_HYPHEN: u8 = 4;
+const BREAK_BEFORE_OPEN: u8 = 5;
+
+/// Bytes that can start an ASCII break, so letters and digits skip the per-byte checks.
+const ASCII_BREAK_KIND: [u8; 256] = {
+    let mut kinds = [BREAK_NONE; 256];
+    kinds[b'\n' as usize] = BREAK_NEWLINE;
+    kinds[b'\r' as usize] = BREAK_CR;
+    kinds[b' ' as usize] = BREAK_SPACE;
+    kinds[b'\t' as usize] = BREAK_SPACE;
+    kinds[b'-' as usize] = BREAK_HYPHEN;
+    kinds[b'?' as usize] = BREAK_HYPHEN;
+    let before_open = *b"!\"#%&)*+,.:;=>\\]|}~";
+    let mut i = 0;
+    while i < before_open.len() {
+        kinds[before_open[i] as usize] = BREAK_BEFORE_OPEN;
+        i += 1;
     }
+    kinds
+};
+
+/// Whether a hyphen or question mark between two ASCII characters may break. `before` is the
+/// character in front of them. This is what browsers do, and not UAX #14.
+fn ascii_hyphen_question_break(before: u8, prev: u8, next: u8) -> bool {
+    if prev == b'-' {
+        if next.is_ascii_digit() {
+            return before.is_ascii_alphanumeric();
+        }
+        if matches!(
+            next,
+            b'!' | b'$' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+        ) {
+            return false;
+        }
+        return true;
+    }
+    !matches!(
+        next,
+        b'!' | b'"' | b'\'' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+    )
 }
 
 /// Whether a line may break at `at`, which lies between two ASCII characters.
 #[inline]
 fn ascii_break_at(bytes: &[u8], at: usize) -> bool {
-    let (prev, next) = (bytes[at - 1], bytes[at]);
-    if prev.is_ascii_alphanumeric() || matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
+    let prev = bytes[at - 1];
+    let next = bytes[at];
+    if matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
         return false;
     }
-    let before = if at >= 2 { bytes[at - 2] } else { 0 };
-    matches!(prev, b' ' | b'\t') || ascii_pair_breaks(before, prev, next)
+    match ASCII_BREAK_KIND[prev as usize] {
+        BREAK_SPACE => true,
+        BREAK_HYPHEN => {
+            let before = if at >= 2 { bytes[at - 2] } else { 0 };
+            ascii_hyphen_question_break(before, prev, next)
+        }
+        BREAK_BEFORE_OPEN => matches!(next, b'(' | b'<' | b'[' | b'{'),
+        _ => false,
+    }
 }
 
 fn ascii_line_breaks_configured(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
-    for at in 1..bytes.len() {
-        let (prev, next) = (bytes[at - 1], bytes[at]);
-        if prev == b'\n' || (prev == b'\r' && next != b'\n') {
-            push_break(out, at, true);
-        } else if ascii_break_at(bytes, at) {
-            push_break(out, at, false);
+    let len = bytes.len();
+    let mut at = 1;
+    while at < len {
+        let prev = bytes[at - 1];
+        let kind = ASCII_BREAK_KIND[prev as usize];
+        if kind != BREAK_NONE {
+            let next = bytes[at];
+            let offset = saturating_u32(at);
+            if kind == BREAK_NEWLINE || (kind == BREAK_CR && next != b'\n') {
+                out.push(BreakOpportunity::new(offset, true));
+            } else if kind == BREAK_SPACE {
+                if !matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
+                    out.push(BreakOpportunity::new(offset, false));
+                }
+            } else if kind == BREAK_HYPHEN {
+                if !matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
+                    let before = if at >= 2 { bytes[at - 2] } else { 0 };
+                    if ascii_hyphen_question_break(before, prev, next) {
+                        out.push(BreakOpportunity::new(offset, false));
+                    }
+                }
+            } else if matches!(next, b'(' | b'<' | b'[' | b'{') {
+                out.push(BreakOpportunity::new(offset, false));
+            }
         }
+        at += 1;
     }
 }
 
 /// Take the breaks between ASCII characters from the table, also in a text that has others.
 fn use_ascii_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
-    let mut found = std::mem::take(out).into_iter().peekable();
-    for at in 1..bytes.len() {
-        let own = found.next_if(|item| item.byte_offset as usize == at);
-        let is_ascii_pair = bytes[at - 1].is_ascii() && bytes[at].is_ascii();
-        if own.is_some_and(|item| item.mandatory) || !is_ascii_pair {
-            out.extend(own);
-        } else if ascii_break_at(bytes, at) {
-            push_break(out, at, false);
+    out.retain(|item| {
+        let at = item.byte_offset as usize;
+        if at == 0 || at >= bytes.len() {
+            return false;
         }
-    }
+        if item.mandatory || !(bytes[at - 1].is_ascii() && bytes[at].is_ascii()) {
+            return true;
+        }
+        ascii_break_at(bytes, at)
+    });
 }
 
 fn push_break(out: &mut Vec<BreakOpportunity>, offset: usize, mandatory: bool) {
@@ -1149,7 +1214,7 @@ fn ascii_line_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
 
 /// Find UAX #14 line break opportunities inside `text`.
 pub fn line_break_opportunities(text: &str) -> Vec<BreakOpportunity> {
-    let mut opportunities = Vec::new();
+    let mut opportunities = Vec::with_capacity(text.len() / 6 + 4);
     line_break_opportunities_into(text, &mut opportunities);
     opportunities
 }
