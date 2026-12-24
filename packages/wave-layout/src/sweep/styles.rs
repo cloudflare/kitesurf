@@ -208,79 +208,28 @@ impl<'a> Styles<'a> {
     pub(super) fn of(&mut self, el: &ElementData) -> Option<u32> {
         let data = el.stylo_data.borrow();
         let computed = data.styles.get_primary()?;
-        let key: *const style::properties::ComputedValues = &**computed;
         let pseudos = &data.styles.pseudos;
-        let mut bits = 0;
-        let mut first = false;
-        if !pseudos.is_empty() {
-            if pseudos.get(&PseudoElement::Before).is_some() {
-                bits |= HAS_BEFORE;
-            }
-            if pseudos.get(&PseudoElement::After).is_some() {
-                bits |= HAS_AFTER;
-            }
-            first = pseudos.get(&PseudoElement::FirstLine).is_some()
-                || pseudos.get(&PseudoElement::FirstLetter).is_some();
-        }
-        let bidi = !matches!(
-            *computed.get_unicode_bidi(),
-            style::values::computed::UnicodeBidi::Normal
-                | style::values::computed::UnicodeBidi::Isolate
-        );
-        let next = self.list.len() as u32;
-        let address = key as usize;
-        let slot = (address.wrapping_mul(0x9E37_79B9) >> 2) & (SLOTS - 1);
+        let address = &**computed as *const style::properties::ComputedValues as usize;
+        let slot = (address.wrapping_mul(0x9E37_79B9) >> (usize::BITS - 6)) & (SLOTS - 1);
         let known = self.slots[slot];
-        let id = if known.address == address && known.bits == bits {
+        let id = if known.address == address && known.bits == 0 && pseudos.is_empty() {
             known.id
         } else {
-            let id = *self.ids.entry((address, bits)).or_insert(next);
-            self.slots[slot] = Slot { address, bits, id };
-            id
-        };
-        if id == next {
-            let mut style = Arc::new(extract_box_style(computed));
-            let flows = !matches!(
-                style.display,
-                DisplayMode::Flex
-                    | DisplayMode::InlineFlex
-                    | DisplayMode::Grid
-                    | DisplayMode::InlineGrid
-            );
-            if flows && el.ns.is_html() && &*el.local_name == "button" {
-                let style = Arc::make_mut(&mut style);
-                style.rare_mut().align_content = AlignValue::Center;
-                if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
-                    Arc::make_mut(rare).align_content_unsafe = false;
-                }
-            }
-            let auto_visibility = *computed.get_content_visibility()
-                == style::values::computed::ContentVisibility::Auto;
-            let role = if auto_visibility {
-                Role::Island
+            let bits = pseudo_bits(pseudos);
+            if known.address == address && known.bits == bits {
+                known.id
             } else {
-                role_of(el, &style)
-            };
-            let mut flags = flags_of(&style);
-            if first {
-                flags |= STYLE_FIRST;
+                let next = self.list.len() as u32;
+                let id = *self.ids.entry((address, bits)).or_insert(next);
+                self.slots[slot] = Slot { address, bits, id };
+                if id == next {
+                    self.push_new(el, computed, address, bits, pseudos);
+                    return Some(id);
+                }
+                id
             }
-            if bidi {
-                flags |= STYLE_BIDI;
-            }
-            self.list.push(SweepStyle {
-                hash: style.hash64(),
-                address,
-                tag: el.local_name.clone(),
-                style,
-                text: None,
-                role,
-                flags,
-                pseudos: bits,
-                auto_visibility,
-                flat: flat::needs_flat(el),
-            });
-        } else if self.list[id as usize].tag != el.local_name {
+        };
+        if self.list[id as usize].tag != el.local_name {
             let entry = &mut self.list[id as usize];
             entry.tag = el.local_name.clone();
             entry.role = if entry.auto_visibility {
@@ -291,6 +240,64 @@ impl<'a> Styles<'a> {
             entry.flat = flat::needs_flat(el);
         }
         Some(id)
+    }
+
+    #[inline(never)]
+    fn push_new(
+        &mut self,
+        el: &ElementData,
+        computed: &style::properties::ComputedValues,
+        address: usize,
+        bits: u8,
+        pseudos: &style::data::EagerPseudoStyles,
+    ) {
+        let mut style = Arc::new(extract_box_style(computed));
+        let flows = !matches!(
+            style.display,
+            DisplayMode::Flex
+                | DisplayMode::InlineFlex
+                | DisplayMode::Grid
+                | DisplayMode::InlineGrid
+        );
+        if flows && el.ns.is_html() && &*el.local_name == "button" {
+            let style = Arc::make_mut(&mut style);
+            style.rare_mut().align_content = AlignValue::Center;
+            if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
+                Arc::make_mut(rare).align_content_unsafe = false;
+            }
+        }
+        let auto_visibility =
+            *computed.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
+        let role = if auto_visibility {
+            Role::Island
+        } else {
+            role_of(el, &style)
+        };
+        let mut flags = flags_of(&style);
+        if pseudos.get(&PseudoElement::FirstLine).is_some()
+            || pseudos.get(&PseudoElement::FirstLetter).is_some()
+        {
+            flags |= STYLE_FIRST;
+        }
+        if !matches!(
+            *computed.get_unicode_bidi(),
+            style::values::computed::UnicodeBidi::Normal
+                | style::values::computed::UnicodeBidi::Isolate
+        ) {
+            flags |= STYLE_BIDI;
+        }
+        self.list.push(SweepStyle {
+            hash: style.hash64(),
+            address,
+            tag: el.local_name.clone(),
+            style,
+            text: None,
+            role,
+            flags,
+            pseudos: bits,
+            auto_visibility,
+            flat: flat::needs_flat(el),
+        });
     }
 
     pub(super) fn get_mut(&mut self, id: u32) -> &mut SweepStyle {
@@ -368,6 +375,22 @@ impl<'a> Styles<'a> {
         self.pseudo_infos.insert(key as usize, info);
         info
     }
+}
+
+/// Which eager pseudo styles an element has that the sweep keys on.
+#[inline]
+fn pseudo_bits(pseudos: &style::data::EagerPseudoStyles) -> u8 {
+    if pseudos.is_empty() {
+        return 0;
+    }
+    let mut bits = 0;
+    if pseudos.get(&PseudoElement::Before).is_some() {
+        bits |= HAS_BEFORE;
+    }
+    if pseudos.get(&PseudoElement::After).is_some() {
+        bits |= HAS_AFTER;
+    }
+    bits
 }
 
 /// Elements whose boxes do not follow from their style alone.

@@ -10,7 +10,9 @@ use wave_dom::{Document, NodeId};
 
 use crate::context::MarginStrut;
 use crate::geometry::Direction;
-use crate::style_extract::{AlignValue, BoxSizing, BoxStyle, LengthPctAuto, PositionKind};
+use crate::style_extract::{
+    AlignValue, BoxSizing, BoxStyle, LengthPct, LengthPctAuto, PositionKind, RareBoxStyle,
+};
 
 /// Adjoining margins. A default margin of a quirks container goes into `quirky` and counts
 /// only while the strut does not ignore it.
@@ -103,7 +105,130 @@ fn justify_offset(align: AlignValue, free: f32, dir: Direction) -> f32 {
     }
 }
 
+/// `None` for a value that needs the general path: a percentage, calc or keyword.
+#[inline]
+fn auto_or_px(value: LengthPctAuto) -> Option<Option<f32>> {
+    match value {
+        LengthPctAuto::Auto => Some(None),
+        LengthPctAuto::Px(px) => Some(Some(px)),
+        _ => None,
+    }
+}
+
+/// The padding in px, or `None` if any side is not a plain length.
+#[inline]
+fn plain_padding(rare: Option<&RareBoxStyle>) -> Option<[f32; 4]> {
+    let values = rare.map_or([LengthPct::Px(0.0); 4], |rare| rare.padding);
+    let mut out = [0.0f32; 4];
+    for (slot, value) in out.iter_mut().zip(values) {
+        let LengthPct::Px(px) = value else {
+            return None;
+        };
+        *slot = px.max(0.0);
+    }
+    Some(out)
+}
+
+/// The common block: content-box sizing, auto or px width and height, px padding, auto or px
+/// margins, no min/max limits and no relative positioning.
+#[inline]
+fn resolve_plain(
+    style: &BoxStyle,
+    basis: f32,
+    dir: Direction,
+    align: Option<AlignValue>,
+) -> Option<Used> {
+    if style.box_sizing != BoxSizing::ContentBox
+        || style.position == PositionKind::Relative
+        || align.is_some()
+    {
+        return None;
+    }
+    let rare = style.rare.as_deref();
+    if let Some(rare) = rare {
+        if !matches!(rare.min_width, LengthPctAuto::Auto)
+            || !matches!(rare.min_height, LengthPctAuto::Auto)
+            || !matches!(rare.max_width, LengthPctAuto::Auto)
+            || !matches!(rare.max_height, LengthPctAuto::Auto)
+        {
+            return None;
+        }
+    }
+    let [pt, pr, pb, pl] = plain_padding(rare)?;
+    let [bt, br, bb, bl] = style.border.map(|value| value.max(0.0));
+    let [mt, mr, mb, ml] = [
+        auto_or_px(style.margin[0])?,
+        auto_or_px(style.margin[1])?,
+        auto_or_px(style.margin[2])?,
+        auto_or_px(style.margin[3])?,
+    ];
+    let bound_width = match style.width {
+        LengthPctAuto::Auto => None,
+        LengthPctAuto::Px(px) => Some(px.max(0.0)),
+        _ => return None,
+    };
+    let height = match style.height {
+        LengthPctAuto::Auto => None,
+        LengthPctAuto::Px(px) => Some(px.max(0.0)),
+        _ => return None,
+    };
+    let (ps, pe, bs, be, start, end) = match dir {
+        Direction::Ltr => (pl, pr, bl, br, ml, mr),
+        Direction::Rtl => (pr, pl, br, bl, mr, ml),
+    };
+    let edges_x = ps + pe + bs + be;
+    let edges_y = pt + pb + bt + bb;
+    let (start_or_zero, end_or_zero) = (start.unwrap_or(0.0), end.unwrap_or(0.0));
+    let width = bound_width
+        .unwrap_or_else(|| (basis - start_or_zero - end_or_zero - edges_x).max(0.0))
+        .max(0.0);
+    let free = basis - (width + edges_x) - start_or_zero - end_or_zero;
+    let used_free = match bound_width {
+        Some(_) => free,
+        None => free.max(0.0),
+    };
+    let start_margin = used_start_margin(start, end, used_free);
+    let margin_left = match dir {
+        Direction::Ltr => start_margin,
+        Direction::Rtl => basis - start_margin - (width + edges_x),
+    };
+    Some(Used {
+        width,
+        edge_top: bt + pt,
+        edge_left: bl + pl,
+        top_parts: (bt, pt),
+        edges_x,
+        edges_y,
+        has_top_edge: bt != 0.0 || pt != 0.0,
+        has_bottom_edge: bb != 0.0 || pb != 0.0,
+        margin_left,
+        margin_top: mt.unwrap_or(0.0),
+        margin_bottom: mb.unwrap_or(0.0),
+        min_height: 0.0,
+        max_height: f32::INFINITY,
+        height,
+        pct_height: height,
+        fill: None,
+        shift: (0.0, 0.0),
+    })
+}
+
 pub(super) fn resolve_in(
+    style: &BoxStyle,
+    basis: f32,
+    height_basis: Option<f32>,
+    dir: Direction,
+    align: Option<AlignValue>,
+) -> Used {
+    if let Some(used) = resolve_plain(style, basis, dir, align) {
+        return used;
+    }
+    resolve_general(style, basis, height_basis, dir, align)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_general(
     style: &BoxStyle,
     basis: f32,
     height_basis: Option<f32>,
