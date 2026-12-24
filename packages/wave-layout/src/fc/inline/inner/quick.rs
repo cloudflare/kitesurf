@@ -412,7 +412,12 @@ impl WordWidths {
             }
             let take = (PARA_CHUNK - at).min(items.len() - written);
             let chunk = &mut self.para_items.chunks[index / PARA_CHUNK];
-            for item in &items[written..written + take] {
+            let base = chunk.len();
+            chunk.resize(base + take, EMPTY_ITEM);
+            for (slot, item) in chunk[base..]
+                .iter_mut()
+                .zip(&items[written..written + take])
+            {
                 let (shift, group) = item.base.bits();
                 let wanted = ParaVariant {
                     shift,
@@ -444,11 +449,11 @@ impl WordWidths {
                     | (u8::from(item.break_after) << 4)
                     | ((item.flags & Q_OPAQUE) << 5)
                     | (u8::from(item.kept_space != 0.0) << 6);
-                chunk.push(ParaItem {
+                *slot = ParaItem {
                     width: item.width,
                     variant,
                     meta,
-                });
+                };
             }
             written += take;
         }
@@ -771,6 +776,13 @@ struct ParaItem {
 
 const _: () = assert!(std::mem::size_of::<ParaItem>() == 8);
 
+/// Zeroed item that a chunk resize fills before the item loop writes every slot.
+const EMPTY_ITEM: ParaItem = ParaItem {
+    width: 0.0,
+    variant: 0,
+    meta: 0,
+};
+
 /// Paragraph items in chunks that never move, indexed by the item's place in the table.
 #[derive(Debug, Default)]
 struct ParaItems {
@@ -817,7 +829,7 @@ impl ParaItems {
 }
 
 /// Baseline and extents shared by items of one paragraph, stored once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Hash)]
 struct ParaVariant {
     shift: u32,
     group: u32,
@@ -826,6 +838,20 @@ struct ParaVariant {
     line_height: u32,
     trail: u32,
 }
+
+impl PartialEq for ParaVariant {
+    fn eq(&self, other: &Self) -> bool {
+        (self.shift ^ other.shift)
+            | (self.group ^ other.group)
+            | (self.over ^ other.over)
+            | (self.under ^ other.under)
+            | (self.line_height ^ other.line_height)
+            | (self.trail ^ other.trail)
+            == 0
+    }
+}
+
+impl Eq for ParaVariant {}
 
 /// A start and length in a paragraph table.
 #[derive(Clone, Copy, Debug)]
@@ -3746,6 +3772,14 @@ fn segment_events_keyed(
     result
 }
 
+/// Trim the paragraph identity map after removals. The paragraph map only grows, so its
+/// capacity already matches its length.
+#[cold]
+#[inline(never)]
+fn shrink_para_id(table: &mut WordWidths) {
+    crate::fc::measure_cache::shrink_map(&mut table.para_id);
+}
+
 /// Keep the segmented items of a paragraph in the table, out of the lookup path.
 #[cold]
 #[inline(never)]
@@ -3754,8 +3788,8 @@ fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<ParaRange> {
     let range = quick
         .table
         .para_put(key, &quick.items, &quick.rare, &quick.atomics, groups);
-    crate::fc::measure_cache::shrink_map(&mut quick.table.para_map);
-    crate::fc::measure_cache::shrink_map(&mut quick.table.para_id);
+    let shrink: fn(&mut WordWidths) = shrink_para_id;
+    std::hint::black_box(shrink)(&mut quick.table);
     range
 }
 
@@ -5080,13 +5114,99 @@ fn break_line<I: QItemSource + ?Sized>(
     let mut tail = 0.0f32;
     let mut flags = 0u32;
     let mut plan_height = strut;
+    let edge_hangs_fn: fn(&I, usize, f32, usize, bool, &mut (usize, usize)) -> (bool, bool) =
+        edge_hangs::<I>;
+    let wrap_here_fn: fn(
+        &I,
+        usize,
+        usize,
+        bool,
+        bool,
+        f32,
+        bool,
+        f32,
+        BreakPos,
+        usize,
+        f32,
+        &mut LineState,
+    ) -> bool = wrap_here::<I>;
     'lines: while index < len {
         let (chunk, _) = items.chunk(index, len - index);
         for item in items.chunk_iter(&chunk) {
             let kind = item.kind();
             let width = item.width();
+            if kind == Kind::Text {
+                let trailing = item.trailing();
+                let kept = item.kept_space();
+                let trail = trailing
+                    + if width > 0.0 && kept >= width {
+                        tail
+                    } else {
+                        0.0
+                    };
+                if wrap {
+                    let threshold = used + width - trail.max(kept) + first_indent - FIT_SLACK;
+                    let over = threshold > band_width;
+                    // An item below the known lower end that fits changes nothing here.
+                    let matters =
+                        ((flags & FLAG_SHOWN) != 0) & (index > start) & (over | (threshold > lo));
+                    if matters {
+                        let breaks_at_prev = (flags & FLAG_PREV_BREAK) != 0;
+                        if over {
+                            if std::hint::black_box(wrap_here_fn)(
+                                items,
+                                index,
+                                start,
+                                false,
+                                breaks_at_prev,
+                                plan_height,
+                                (flags & FLAG_SHOWN) != 0,
+                                threshold,
+                                last_break,
+                                open_at,
+                                open_height,
+                                state,
+                            ) {
+                                index = state.wrap_index;
+                                plan_height = state.wrap_plan;
+                                flags = (flags & !FLAG_SHOWN)
+                                    | if state.wrap_shown { FLAG_SHOWN } else { 0 };
+                                break 'lines;
+                            }
+                        } else if breaks_at_prev
+                            || (last_break.index() > start && last_break.index() <= index)
+                        {
+                            lo = threshold;
+                        }
+                    }
+                }
+                if flags & FLAG_OPEN_EDGE != 0 {
+                    open_at = 0;
+                    flags &= !FLAG_OPEN_EDGE;
+                }
+                used += width;
+                flags |= u32::from(item.visible());
+                plan_height = plan_height.max(item.line_height());
+                if !(trailing > 0.0 && trailing >= width) {
+                    content_break = last_break;
+                    flags &= !FLAG_HAS_OPENED;
+                }
+                tail = trail;
+                let break_after = wrap
+                    && item.break_after()
+                    && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
+                flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
+                if break_after {
+                    last_break = BreakPos {
+                        at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
+                        height: plan_height,
+                    };
+                }
+                index += 1;
+                continue;
+            }
             let (hangs, eligible) = if matches!(kind, Kind::EdgeStart | Kind::EdgeEnd) {
-                edge_hangs(items, index, tail, len, wrap, &mut gap)
+                std::hint::black_box(edge_hangs_fn)(items, index, tail, len, wrap, &mut gap)
             } else {
                 (false, wrap)
             };
@@ -5106,7 +5226,6 @@ fn break_line<I: QItemSource + ?Sized>(
                 + first_indent
                 - FIT_SLACK;
             let over = eligible & (threshold > band_width);
-            // An item below the known lower end that fits changes nothing here.
             let matters = eligible
                 & ((flags & FLAG_SHOWN) != 0)
                 & (index > start)
@@ -5120,7 +5239,7 @@ fn break_line<I: QItemSource + ?Sized>(
                     last_break
                 };
                 if over {
-                    if wrap_here(
+                    if std::hint::black_box(wrap_here_fn)(
                         items,
                         index,
                         start,
@@ -5166,15 +5285,12 @@ fn break_line<I: QItemSource + ?Sized>(
             }
             used += width;
             flags |= u32::from(item.visible());
-            if matches!(kind, Kind::Text | Kind::Atomic) {
+            if kind == Kind::Atomic {
                 plan_height = plan_height.max(item.line_height());
-                if !(kind == Kind::Text && item.trailing() > 0.0 && item.trailing() >= width) {
-                    content_break = last_break;
-                    flags &= !FLAG_HAS_OPENED;
-                }
+                content_break = last_break;
+                flags &= !FLAG_HAS_OPENED;
                 tail = trail;
-                let break_after = (wrap || kind == Kind::Atomic)
-                    && item.break_after()
+                let break_after = item.break_after()
                     && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
                 flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
                 if break_after {
@@ -5238,14 +5354,77 @@ fn break_line_plain_para(
             let meta = item.meta;
             let kind = kind_from_code(meta & 7);
             let width = item.width;
-            let (hangs, eligible) = if kind == Kind::Text {
-                (false, wrap)
-            } else {
-                edge_hangs(items, index, tail, len, wrap, &mut gap)
-            };
             let variant = &items.variants[item.variant as usize];
             let item_trail = f32::from_bits(variant.trail);
             let kept = if meta & 64 != 0 { item_trail } else { 0.0 };
+            if kind == Kind::Text {
+                let trail = item_trail
+                    + if width > 0.0 && kept >= width {
+                        tail
+                    } else {
+                        0.0
+                    };
+                if wrap {
+                    let threshold = used + width - trail.max(kept) + first_indent - FIT_SLACK;
+                    let over = threshold > band_width;
+                    let matters =
+                        ((flags & FLAG_SHOWN) != 0) & (index > start) & (over | (threshold > lo));
+                    if matters {
+                        let breaks_at_prev = (flags & FLAG_PREV_BREAK) != 0;
+                        if over {
+                            if wrap_here(
+                                items,
+                                index,
+                                start,
+                                false,
+                                breaks_at_prev,
+                                plan_height,
+                                (flags & FLAG_SHOWN) != 0,
+                                threshold,
+                                last_break,
+                                open_at,
+                                open_height,
+                                state,
+                            ) {
+                                index = state.wrap_index;
+                                plan_height = state.wrap_plan;
+                                flags = (flags & !FLAG_SHOWN)
+                                    | if state.wrap_shown { FLAG_SHOWN } else { 0 };
+                                break 'lines;
+                            }
+                        } else if breaks_at_prev
+                            || (last_break.index() > start && last_break.index() <= index)
+                        {
+                            lo = threshold;
+                        }
+                    }
+                }
+                if flags & FLAG_OPEN_EDGE != 0 {
+                    open_at = 0;
+                    flags &= !FLAG_OPEN_EDGE;
+                }
+                used += width;
+                flags |= u32::from(meta & 8 != 0);
+                plan_height = plan_height.max(f32::from_bits(variant.line_height));
+                if !(item_trail > 0.0 && item_trail >= width) {
+                    content_break = last_break;
+                    flags &= !FLAG_HAS_OPENED;
+                }
+                tail = trail;
+                let break_after = wrap
+                    && (meta & 16 != 0)
+                    && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
+                flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
+                if break_after {
+                    last_break = BreakPos {
+                        at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
+                        height: plan_height,
+                    };
+                }
+                index += 1;
+                continue;
+            }
+            let (hangs, eligible) = edge_hangs(items, index, tail, len, wrap, &mut gap);
             let trail = item_trail
                 + if width > 0.0 && kept >= width {
                     tail
@@ -5315,25 +5494,6 @@ fn break_line_plain_para(
             }
             used += width;
             flags |= u32::from(meta & 8 != 0);
-            if kind == Kind::Text {
-                let lh = f32::from_bits(variant.line_height);
-                plan_height = plan_height.max(lh);
-                if !(item_trail > 0.0 && item_trail >= width) {
-                    content_break = last_break;
-                    flags &= !FLAG_HAS_OPENED;
-                }
-                tail = trail;
-                let break_after = wrap
-                    && (meta & 16 != 0)
-                    && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
-                flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
-                if break_after {
-                    last_break = BreakPos {
-                        at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
-                        height: plan_height,
-                    };
-                }
-            }
             index += 1;
         }
     }
