@@ -47,17 +47,17 @@ impl Entry {
     /// Callers with a different `new.target` then have to keep it in a cold frame.
     pub(crate) const NEEDS_NEW_TARGET: u64 = 1 << 42;
     pub(crate) const ASYNC_SYNC: u64 = 1 << 43;
+    pub(crate) const READS_EXTRA_ARGS: u64 = 1 << 44;
 
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
     fn of(body: &ChunkBody) -> Option<Self> {
-        if !ends_safely(body) {
-            return None;
-        }
+        let scan = scan_code(&body.code)?;
         const UNUSUAL: u16 = ChunkFlags::GENERATOR | ChunkFlags::ASYNC | ChunkFlags::BOUND;
         const NEVER_NEW: u16 =
             UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD | ChunkFlags::DERIVED_CTOR;
         let flags = body.flags;
+        let is_lazy = body.lazy_id().is_some();
         let resumes = flags.has(ChunkFlags::GENERATOR) != flags.has(ChunkFlags::ASYNC);
         let derived = flags.has(ChunkFlags::DERIVED_CTOR)
             && !flags.has(UNUSUAL | ChunkFlags::ARROW | ChunkFlags::METHOD)
@@ -66,7 +66,8 @@ impl Entry {
         // A lazy stub hides the code that reads `new.target` until the first call, so it
         // has to keep the cold frame that a function reading it may need.
         let needs_new_target = flags.has(ChunkFlags::BOUND)
-            || (constructible && (body.lazy_id().is_some() || reads_new_target(body)));
+            || (constructible
+                && (flags.has(ChunkFlags::DERIVED_CTOR) || is_lazy || scan & SCAN_NEW_TARGET != 0));
         let constructs = if flags.has(ChunkFlags::CONSTRUCTOR) {
             Self::CONSTRUCTS_CLASS
         } else {
@@ -74,8 +75,11 @@ impl Entry {
         };
         let async_sync = flags.has(ChunkFlags::ASYNC)
             && !flags.has(ChunkFlags::GENERATOR | ChunkFlags::BOUND)
-            && body.lazy_id().is_none()
-            && !has_await(body);
+            && !is_lazy
+            && scan & SCAN_AWAIT == 0;
+        let reads_extra_args = flags.has(ChunkFlags::NEEDS_ARGUMENTS | ChunkFlags::HAS_DYNAMIC_ENV)
+            || is_lazy
+            || scan & SCAN_EXTRA_ARGS != 0;
         let mut word = u64::from(body.max_regs) | (u64::from(body.param_count) << 16) | Self::RUNS;
         for (applies, bit) in [
             (!flags.has(UNUSUAL), Self::CALLS),
@@ -91,6 +95,7 @@ impl Entry {
             (derived, Self::CONSTRUCTS_DERIVED),
             (needs_new_target, Self::NEEDS_NEW_TARGET),
             (async_sync, Self::ASYNC_SYNC),
+            (reads_extra_args, Self::READS_EXTRA_ARGS),
         ] {
             word |= if applies { bit } else { 0 };
         }
@@ -137,61 +142,64 @@ fn is_default_derived_body(body: &ChunkBody) -> bool {
         && body.child_chunks.is_empty()
 }
 
-fn has_await(body: &ChunkBody) -> bool {
-    let mut pc = 0;
-    while pc < body.code.len() {
-        let word = body.code[pc];
-        if decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::Await as u8 {
-            return true;
-        }
-        pc += crate::compiler::verify::instruction_words(word);
-    }
-    false
-}
+const SCAN_NEW_TARGET: u8 = 1 << 0;
+const SCAN_AWAIT: u8 = 1 << 1;
+const SCAN_EXTRA_ARGS: u8 = 1 << 2;
 
-fn reads_new_target(body: &ChunkBody) -> bool {
-    if body.flags.has(ChunkFlags::DERIVED_CTOR | ChunkFlags::BOUND) {
-        return true;
-    }
-    let mut pc = 0;
-    while pc < body.code.len() {
-        let word = body.code[pc];
-        if decode_op(word) == Opcode::Ext {
-            let op = decode_a(word);
-            let reads = op == ExtOp::GetNewTarget as u8
-                || op == ExtOp::CallDirectEval as u8
-                || op == ExtOp::SuperConstruct as u8;
-            if reads {
-                return true;
-            }
-        }
-        pc += crate::compiler::verify::instruction_words(word);
-    }
-    false
-}
-
-pub(crate) fn ends_safely_code(code: &[u32]) -> bool {
+fn scan_code(code: &[u32]) -> Option<u8> {
     let mut pc = 0usize;
     let mut last = None;
+    let mut bits = 0u8;
     while pc < code.len() {
         let word = code[pc];
         let width = crate::compiler::instruction_words(word);
         if pc + width > code.len() {
-            return false;
+            return None;
+        }
+        match decode_op(word) {
+            Opcode::KeepArguments | Opcode::ApplyArguments => bits |= SCAN_EXTRA_ARGS,
+            Opcode::Ext => bits |= scan_ext(decode_a(word)),
+            _ => {}
         }
         last = Some((pc, word));
         pc += width;
     }
-    let Some((last_pc, word)) = last else {
-        return false;
-    };
-    match decode_op(word) {
+    let (last_pc, word) = last?;
+    let safe = match decode_op(word) {
         Opcode::Return => true,
         Opcode::Ext => last_pc + 2 == code.len() && decode_a(word) == ExtOp::Throw as u8,
         _ => false,
-    }
+    };
+    safe.then_some(bits)
 }
 
+fn scan_ext(op: u8) -> u8 {
+    if op == ExtOp::Await as u8 {
+        return SCAN_AWAIT;
+    }
+    if op == ExtOp::CallDirectEval as u8 {
+        return SCAN_NEW_TARGET | SCAN_EXTRA_ARGS;
+    }
+    if op == ExtOp::GetNewTarget as u8 || op == ExtOp::SuperConstruct as u8 {
+        return SCAN_NEW_TARGET;
+    }
+    if op == ExtOp::CreateArguments as u8
+        || op == ExtOp::RestParams as u8
+        || op == ExtOp::GetArgumentsLength as u8
+        || op == ExtOp::GetArgument as u8
+        || op == ExtOp::CallSpread as u8
+        || op == ExtOp::ConstructSpread as u8
+    {
+        return SCAN_EXTRA_ARGS;
+    }
+    0
+}
+
+pub(crate) fn ends_safely_code(code: &[u32]) -> bool {
+    scan_code(code).is_some()
+}
+
+#[cfg(test)]
 fn ends_safely(body: &ChunkBody) -> bool {
     ends_safely_code(&body.code)
 }
@@ -342,5 +350,49 @@ mod tests {
             ..ChunkBody::default()
         };
         assert!(ends_safely(&throwing));
+    }
+
+    #[test]
+    fn extra_args_entry_flag() {
+        let ret = encode_abx(Opcode::Return, 0, 0);
+        let make = |flags: u16, code: Vec<u32>| {
+            let mut chunk = Chunk::resident(ChunkBody {
+                flags: ChunkFlags(flags),
+                max_regs: 300,
+                param_count: 7,
+                code,
+                ..ChunkBody::default()
+            });
+            chunk.enter(Entry::RUNS).expect("code that ends").0
+        };
+        let plain = make(0, vec![ret]);
+        assert!(!plain.has(Entry::READS_EXTRA_ARGS));
+        let add_wrap = encode_abx(Opcode::AddWrap, 0, 0);
+        let payload = encode_abx(Opcode::Ext, ExtOp::CreateArguments as u8, 0);
+        let skipped = make(0, vec![add_wrap, payload, ret]);
+        assert!(!skipped.has(Entry::READS_EXTRA_ARGS));
+        for flags in [ChunkFlags::NEEDS_ARGUMENTS, ChunkFlags::HAS_DYNAMIC_ENV] {
+            let entry = make(flags, vec![ret]);
+            assert!(entry.has(Entry::READS_EXTRA_ARGS), "{flags:#x}");
+        }
+        let lazy = make(0, vec![encode_abx(Opcode::CompileLazy, 0, 0), 0, ret]);
+        assert!(lazy.has(Entry::READS_EXTRA_ARGS));
+        for op in [Opcode::KeepArguments, Opcode::ApplyArguments] {
+            let entry = make(0, vec![encode_abc(op, 0, 0, 0), ret]);
+            assert!(entry.has(Entry::READS_EXTRA_ARGS), "{op:?}");
+        }
+        for op in [
+            ExtOp::CreateArguments,
+            ExtOp::RestParams,
+            ExtOp::GetArgumentsLength,
+            ExtOp::GetArgument,
+            ExtOp::CallDirectEval,
+            ExtOp::CallSpread,
+            ExtOp::ConstructSpread,
+        ] {
+            let code = vec![encode_abx(Opcode::Ext, op as u8, 0), 0, ret];
+            let entry = make(0, code);
+            assert!(entry.has(Entry::READS_EXTRA_ARGS), "{op:?}");
+        }
     }
 }

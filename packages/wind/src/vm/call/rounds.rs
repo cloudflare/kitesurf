@@ -8,15 +8,14 @@
 use crate::builtins::array::{makes_plain_arrays, present_at, value_at};
 use crate::builtins::collections::keyed;
 use crate::builtins::{array_with_len, elements_from_owned};
-use crate::compiler::bytecode::WIDE_SLOT_BASE;
+use crate::compiler::bytecode::{Entry, WIDE_SLOT_BASE};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::{ElementsKind, Heap, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::frame::{
-    CallFrame, FRAME_HAS_COLD, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT,
-    PendingCompletion,
+    CallFrame, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
 };
 use super::super::packed::Packed;
 use super::super::{
@@ -24,7 +23,7 @@ use super::super::{
     TIER_UP_BACK_EDGES, Vm, exception, ops, upvalue,
 };
 use super::callback::{constant_receiver, missing_code};
-use super::start::{Place, find_plain, pass, push, rewind_known};
+use super::start::{Place, find_plain, push, rewind_known};
 use super::{fail_call, pop_frame_cleanup};
 
 #[cfg(test)]
@@ -83,22 +82,70 @@ impl Method {
     }
 }
 
-#[inline(always)]
-fn pack_method(method: Method, params: usize) -> Value {
-    let params = params.min(usize::from(u16::MAX)) as u32;
-    Value::from_i32((method.0 | (params << 8)) as i32)
-}
+const POS_MASK: u32 = (1 << 21) - 1;
+const END_SHIFT: u32 = 21;
+const METHOD_SHIFT: u32 = 42;
+const WRITE_ARGC_SHIFT: u32 = 46;
+const FLAG_SLOW_ONLY: u64 = 1 << 49;
+const FLAG_NEEDS_ELEM: u64 = 1 << 50;
+const FLAG_HAS_ACTION: u64 = 1 << 51;
+const FLAG_CHECK_BOOL: u64 = 1 << 52;
+const FLAG_READS_HOLES: u64 = 1 << 53;
+const FLAG_EXPECT_TRUE: u64 = 1 << 54;
+const FLAG_ANY_BOOL: u64 = 1 << 55;
 
+const _: () = assert!(crate::builtins::MAX_DENSE_ARRAY_LEN < POS_MASK);
 #[inline(always)]
-fn unpack_method(word: Value) -> (Method, usize) {
-    let raw = word.as_i32_unchecked() as u32;
-    (Method(raw & 0xFF), (raw >> 8) as usize)
+fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> Value {
+    let idx = u64::from(method.0 - Method::FOR_EACH.0);
+    let mut bits = (u64::from(end) << END_SHIFT)
+        | (idx << METHOD_SHIFT)
+        | ((write_argc as u64) << WRITE_ARGC_SHIFT);
+    if slow_only {
+        bits |= FLAG_SLOW_ONLY;
+    }
+    if method.needs_element() {
+        bits |= FLAG_NEEDS_ELEM;
+    }
+    if matches!(method, Method::MAP | Method::FILTER | Method::REDUCE) {
+        bits |= FLAG_HAS_ACTION;
+    }
+    if matches!(
+        method,
+        Method::FIND | Method::FIND_INDEX | Method::SOME | Method::EVERY | Method::FILTER
+    ) {
+        bits |= FLAG_CHECK_BOOL;
+    }
+    if method.reads_holes() {
+        bits |= FLAG_READS_HOLES;
+    }
+    if method == Method::EVERY {
+        bits |= FLAG_EXPECT_TRUE;
+    }
+    if method == Method::FILTER {
+        bits |= FLAG_ANY_BOOL;
+    }
+    Value::from_bits(bits)
 }
-
+#[inline(always)]
+fn next_pos_of(packed: u64) -> u32 {
+    (packed as u32) & POS_MASK
+}
+#[inline(always)]
+fn end_of(packed: u64) -> u32 {
+    ((packed >> END_SHIFT) as u32) & POS_MASK
+}
+#[inline(always)]
+fn method_of(packed: u64) -> Method {
+    Method(Method::FOR_EACH.0 + (((packed >> METHOD_SHIFT) & 0xF) as u32))
+}
+#[inline(always)]
+fn write_argc_of(packed: u64) -> usize {
+    ((packed >> WRITE_ARGC_SHIFT) & 0x7) as usize
+}
 /// The registers of a built-in while it runs. They start with those of its call, which nobody
 /// else needs until that ends, and belong to the caller. So an exception leaves nothing behind.
 type State = [Value; STATE];
-
 const METHOD: usize = 0;
 const SOURCE: usize = 1;
 const CALLBACK: usize = 2;
@@ -112,13 +159,11 @@ const END: usize = 5;
 const RESULT: usize = 6;
 const ELEMENT: usize = 7;
 const STATE: usize = 8;
-
 #[inline(always)]
 fn state(vm: &mut Vm, window: usize) -> &mut State {
     let registers = vm.regs[window..].first_chunk_mut();
     registers.expect("the caller owns these registers")
 }
-
 /// Starts `method` for the call at `site`. `Value::EMPTY` has changed nothing and leaves the call
 /// to the built-in itself, which knows all kinds of functions and objects and has the errors.
 #[allow(clippy::too_many_arguments)]
@@ -162,7 +207,15 @@ pub(super) fn start(
     let Some(object) = source.as_object() else {
         return Value::EMPTY.to_bits();
     };
-    let (position, end, result) = if method.visits_entries() {
+    let max_argc = if method == Method::REDUCE { 4 } else { 3 };
+    let params = entry.parameters();
+    let write_argc = if entry.has(Entry::READS_EXTRA_ARGS) {
+        max_argc
+    } else {
+        params.min(max_argc)
+    };
+    let param_word = Value::from_i32(params.min(usize::from(u16::MAX)) as i32);
+    let (packed, position, result) = if method.visits_entries() {
         let entries = method == Method::FOR_EACH_ENTRY;
         let kind = if entries {
             ObjectKind::Map
@@ -172,7 +225,11 @@ pub(super) fn start(
         if vm.heap.kind_of(object) != kind {
             return Value::EMPTY.to_bits();
         }
-        (0, 0, Value::UNDEFINED)
+        (
+            pack_state(method, 0, write_argc, true),
+            Value::from_number(0.0),
+            Value::UNDEFINED,
+        )
     } else {
         let Some(length) = dense_length(vm, object) else {
             return Value::EMPTY.to_bits();
@@ -189,19 +246,23 @@ pub(super) fn start(
             Method::REDUCE => extra.unwrap_or(Value::EMPTY),
             _ => Value::UNDEFINED,
         };
-        (-1, length as i32, result)
+        (
+            pack_state(method, length, write_argc, params > max_argc),
+            Value::UNDEFINED,
+            result,
+        )
     };
     vm.claim_registers(window + STATE);
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }
     *state(vm, window) = [
-        pack_method(method, entry.parameters()),
+        packed,
         source,
         callback,
         this,
-        Value::from_i32(position),
-        Value::from_i32(end),
+        position,
+        param_word,
         result,
         Value::UNDEFINED,
     ];
@@ -228,21 +289,14 @@ fn dense_length(vm: &Vm, array: ObjectId) -> Option<u32> {
         kind => Some(kind.len()),
     }
 }
-
 /// Creates the array for the results. No script can see it before it is complete, so it holds
 /// them in the simplest form until then. A species of the page gets its elements one by one.
 fn new_list(vm: &mut Vm, source: Value, length: u32) -> Option<Value> {
     if !makes_plain_arrays(vm, source) {
         return None;
     }
-    let list = array_with_len(vm, length).ok()?;
-    if length == 0 {
-        let elements = vm.heap.elements_of(list.as_object()?)?;
-        *vm.heap.elements.get_mut(elements)? = ElementsKind::PackedValues(Vec::new());
-    }
-    Some(list)
+    array_with_len(vm, length).ok()
 }
-
 /// Goes on with the built-in in whose function the top frame is, now that this returns `value`.
 /// `None` is for all other frames.
 #[inline(always)]
@@ -258,120 +312,183 @@ pub(crate) fn finish_round(
     let (reg_base, has_cold) = (frame.reg_base, frame.has_cold());
     Some(go_on(vm, host, reg_base, has_cold, value))
 }
-
 #[inline(always)]
-fn continues_fast(method: Method, value: Value) -> bool {
-    match method {
-        Method::FIND | Method::FIND_INDEX | Method::SOME => {
-            value.to_bits() == Value::FALSE.to_bits()
-        }
-        Method::EVERY => value.to_bits() == Value::TRUE.to_bits(),
-        Method::FILTER => value.is_bool(),
-        _ => true,
+fn continues_fast_bits(packed: u64, value: Value) -> bool {
+    if packed & FLAG_CHECK_BOOL == 0 {
+        return true;
     }
+    if packed & FLAG_ANY_BOOL != 0 {
+        return value.is_bool();
+    }
+    let want = Value::FALSE.to_bits() | ((packed >> 54) & 1);
+    value.to_bits() == want
 }
-
 #[inline(always)]
-fn next_round_fuel(vm: &Vm, method: Method) -> Option<Option<(u64, u64)>> {
-    let fuel = vm.fuel;
-    if fuel == u64::MAX {
-        return Some(None);
-    }
-    let total = vm
-        .work_remainder
-        .wrapping_add(NATIVE_WORK_PER_STEP + method.element_work());
+fn next_round_fuel(fuel: u64, rem: u64, packed: u64) -> Option<(u64, u64)> {
+    let work = if packed & FLAG_READS_HOLES != 0 {
+        NATIVE_WORK_PER_STEP + ELEMENT_ACCESS_WORK
+    } else {
+        NATIVE_WORK_PER_STEP + 2 * ELEMENT_ACCESS_WORK
+    };
+    let total = rem.wrapping_add(work);
     let steps = total / NATIVE_WORK_PER_STEP;
     if fuel > steps {
-        Some(Some((fuel - steps, total % NATIVE_WORK_PER_STEP)))
+        Some((fuel - steps, total % NATIVE_WORK_PER_STEP))
     } else {
         None
     }
 }
-
-/// Steps a dense-array round inside `fast_return` so hot callbacks never leave `run_frames`.
-/// Returns `false` without mutating state for any cold, terminating, or non-dense case.
 #[inline(always)]
-pub(super) fn step_fast(vm: &mut Vm, reg_base: u32, flags: u16, value: Value) -> bool {
-    if flags & FRAME_HAS_COLD != 0 {
-        return false;
+fn write_args(args: &mut [Value], write_argc: usize, elem: Value, pos: u32, source: Value) {
+    if write_argc == 1 {
+        if let Some([_, a1]) = args.first_chunk_mut::<2>() {
+            *a1 = elem;
+        }
+        return;
     }
+    match write_argc {
+        0 => {}
+        2 => {
+            if let Some([_, a1, a2]) = args.first_chunk_mut::<3>() {
+                *a1 = elem;
+                *a2 = Value::from_i32(pos as i32);
+            }
+        }
+        _ => {
+            if let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>() {
+                *a1 = elem;
+                *a2 = Value::from_i32(pos as i32);
+                *a3 = source;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn write_reduce_args(
+    args: &mut [Value],
+    write_argc: usize,
+    acc: Value,
+    elem: Value,
+    pos: u32,
+    source: Value,
+) {
+    if write_argc == 2 {
+        if let Some([_, a1, a2]) = args.first_chunk_mut::<3>() {
+            *a1 = acc;
+            *a2 = elem;
+        }
+        return;
+    }
+    match write_argc {
+        0 => {}
+        1 => {
+            if let Some([_, a1]) = args.first_chunk_mut::<2>() {
+                *a1 = acc;
+            }
+        }
+        3 => {
+            if let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>() {
+                *a1 = acc;
+                *a2 = elem;
+                *a3 = Value::from_i32(pos as i32);
+            }
+        }
+        _ => {
+            if let Some([_, a1, a2, a3, a4]) = args.first_chunk_mut::<5>() {
+                *a1 = acc;
+                *a2 = elem;
+                *a3 = Value::from_i32(pos as i32);
+                *a4 = source;
+            }
+        }
+    }
+}
+#[inline(always)]
+fn finish_step_test(vm: &mut Vm, window: usize, write_argc: usize) {
+    #[cfg(test)]
+    {
+        let params = state(vm, window)[END].as_i32_unchecked() as usize;
+        rewind_known(vm, write_argc, params);
+    }
+    let _ = (vm, window, write_argc);
+}
+
+/// Steps a dense-array round without popping or reloading the top frame.
+/// Returns `false` without mutating state for any cold, terminating, or non-dense case.
+#[inline(never)]
+pub(super) fn step_fast(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };
-    let Some(regs) = vm.regs.get(window..window + STATE) else {
+    let Some(tail) = vm.regs.get_mut(window..) else {
         return false;
     };
-    let (method, params) = unpack_method(regs[METHOD]);
-    if method.visits_entries() {
+    let Some((st, args)) = tail.split_first_chunk_mut::<STATE>() else {
+        return false;
+    };
+    let packed = st[METHOD].to_bits();
+    if packed & FLAG_SLOW_ONLY != 0 || !continues_fast_bits(packed, value) {
         return false;
     }
-    let is_reduce = method == Method::REDUCE;
-    let argc = if is_reduce { 4 } else { 3 };
-    if params > argc || !continues_fast(method, value) {
+    let next_pos = next_pos_of(packed);
+    if next_pos >= end_of(packed) {
         return false;
     }
-    let pos = regs[POSITION].as_i32_unchecked();
-    let end = regs[END].as_i32_unchecked();
-    let position = pos + 1;
-    if position >= end {
+    let write_argc = write_argc_of(packed);
+    if args.len() <= write_argc || vm.open_upvals_top > reg_base {
         return false;
     }
     let rounds = vm.tier_up.rounds.wrapping_add(1);
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
         return false;
     }
-    let Some(next_fuel) = next_round_fuel(vm, method) else {
-        return false;
+    let next_fuel = if vm.fuel == u64::MAX {
+        None
+    } else {
+        let Some(updated) = next_round_fuel(vm.fuel, vm.work_remainder, packed) else {
+            return false;
+        };
+        Some(updated)
     };
-    let source = regs[SOURCE];
+    let source = st[SOURCE];
     let Some(elem) = source
         .as_object()
-        .and_then(|id| dense_element(vm, id, position as u32))
+        .and_then(|id| dense_element(&vm.heap, id, next_pos))
     else {
         return false;
     };
-    let base = window + STATE;
-    if vm.regs.len() < base + 1 + argc {
-        return false;
-    }
-    let (this, result, element) = (regs[THIS], regs[RESULT], regs[ELEMENT]);
-    if method == Method::MAP {
-        store(vm, result, pos as u32, value);
-    } else if method == Method::FILTER && value.to_bits() == Value::TRUE.to_bits() {
-        append(vm, result, element);
-    }
-    if vm.open_upvals_top > reg_base {
-        upvalue::close_upvalues(vm, reg_base);
-    }
     vm.tier_up.rounds = rounds;
     if let Some((fuel, rem)) = next_fuel {
         vm.fuel = fuel;
         vm.work_remainder = rem;
     }
-    let key = Value::from_i32(position);
-    if let Some(all) = vm.regs.get_mut(window..base + 1 + argc) {
-        all[POSITION] = key;
-        if is_reduce {
-            all[RESULT] = value;
-            all[STATE] = this;
-            all[STATE + 1] = value;
-            all[STATE + 2] = elem;
-            all[STATE + 3] = key;
-            all[STATE + 4] = source;
-        } else {
-            if method.needs_element() {
-                all[ELEMENT] = elem;
-            }
-            all[STATE] = this;
-            all[STATE + 1] = elem;
-            all[STATE + 2] = key;
-            all[STATE + 3] = source;
+    st[METHOD] = Value::from_bits(packed + 1);
+    if packed & FLAG_HAS_ACTION == 0 {
+        if packed & FLAG_NEEDS_ELEM != 0 {
+            st[ELEMENT] = elem;
         }
+        write_args(args, write_argc, elem, next_pos, source);
+        finish_step_test(vm, window, write_argc);
+        return true;
     }
-    if cfg!(test) {
-        rewind_known(vm, argc, params);
-    } else if let Some(frame) = vm.frames.last_mut() {
-        frame.pc = 0;
+    let method = method_of(packed);
+    if method == Method::REDUCE {
+        st[RESULT] = value;
+        write_reduce_args(args, write_argc, value, elem, next_pos, source);
+        finish_step_test(vm, window, write_argc);
+        return true;
+    }
+    let result = st[RESULT];
+    let prev_elem = st[ELEMENT];
+    if packed & FLAG_NEEDS_ELEM != 0 {
+        st[ELEMENT] = elem;
+    }
+    write_args(args, write_argc, elem, next_pos, source);
+    finish_step_test(vm, window, write_argc);
+    if method == Method::MAP {
+        store_heap(&mut vm.heap, result, next_pos - 1, value);
+    } else if value.to_bits() == Value::TRUE.to_bits() {
+        append_heap(&mut vm.heap, result, prev_elem);
     }
     true
 }
@@ -392,14 +509,15 @@ fn go_on(
     }
     let window = reg_base as usize - STATE;
     let regs = state(vm, window);
-    let (method, params) = unpack_method(regs[METHOD]);
+    let packed = regs[METHOD].to_bits();
+    let method = method_of(packed);
+    let write_argc = write_argc_of(packed);
+    let params = regs[END].as_i32_unchecked() as usize;
     if method.visits_entries() {
         return go_on_slow(vm, host, window, true);
     }
-    let pos = regs[POSITION].as_i32_unchecked();
-    let end = regs[END].as_i32_unchecked();
+    let pos = (next_pos_of(packed) as i32) - 1;
     let source = regs[SOURCE];
-    let this = regs[THIS];
     let result = regs[RESULT];
     let element = regs[ELEMENT];
     if method == Method::REDUCE {
@@ -408,44 +526,32 @@ fn go_on(
     if let Some(done) = judge_fast(vm, method, pos, value, result, element) {
         return finish_early(vm, window, done);
     }
-    let position = pos + 1;
-    if position >= end {
+    let next_pos = next_pos_of(packed);
+    if next_pos >= end_of(packed) {
         return finish_end(vm, window, method);
     }
     let Some(elem) = source
         .as_object()
-        .and_then(|id| dense_element(vm, id, position as u32))
+        .and_then(|id| dense_element(&vm.heap, id, next_pos))
     else {
         return go_on_slow(vm, host, window, true);
     };
     if let Err(error) = charge_work(vm, NATIVE_WORK_PER_STEP + method.element_work()) {
         return fail_running(vm, error);
     }
-    let key = Value::from_i32(position);
-    let base = window + STATE;
-    if method == Method::REDUCE {
-        if let Some(all) = vm.regs.get_mut(window..base + 5) {
-            all[POSITION] = key;
-            all[STATE] = this;
-            all[STATE + 1] = value;
-            all[STATE + 2] = elem;
-            all[STATE + 3] = key;
-            all[STATE + 4] = source;
-        }
-        rewind_known(vm, 4, params);
-    } else {
-        if let Some(all) = vm.regs.get_mut(window..base + 4) {
-            all[POSITION] = key;
-            if method.needs_element() {
-                all[ELEMENT] = elem;
-            }
-            all[STATE] = this;
-            all[STATE + 1] = elem;
-            all[STATE + 2] = key;
-            all[STATE + 3] = source;
-        }
-        rewind_known(vm, 3, params);
+    let regs = state(vm, window);
+    regs[METHOD] = Value::from_bits(packed + 1);
+    if method.needs_element() {
+        regs[ELEMENT] = elem;
     }
+    let base = window + STATE;
+    let args = vm.regs.get_mut(base..).unwrap_or_default();
+    if method == Method::REDUCE {
+        write_reduce_args(args, write_argc, value, elem, next_pos, source);
+    } else {
+        write_args(args, write_argc, elem, next_pos, source);
+    }
+    rewind_known(vm, write_argc, params);
     count_round(vm, host)
 }
 
@@ -464,25 +570,24 @@ fn judge_fast(
         Method::SOME => is_truthy(vm, value).then_some(Value::TRUE),
         Method::EVERY => (!is_truthy(vm, value)).then_some(Value::FALSE),
         Method::MAP => {
-            store(vm, result, pos as u32, value);
+            store_heap(&mut vm.heap, result, pos as u32, value);
             None
         }
         Method::FILTER => {
             if is_truthy(vm, value) {
-                append(vm, result, element);
+                append_heap(&mut vm.heap, result, element);
             }
             None
         }
         _ => None,
     }
 }
-
 /// Reads an existing element directly without a cross-module call. Holes and out-of-bounds
 /// indices return `None` so the caller falls back to the full lookup path.
 #[inline(always)]
-fn dense_element(vm: &Vm, array: ObjectId, index: u32) -> Option<Value> {
-    let elements = vm.heap.elements_of(array)?;
-    match vm.heap.elements.get(elements)? {
+fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
+    let elements = heap.elements_of(array)?;
+    match heap.elements.get(elements)? {
         ElementsKind::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
         ElementsKind::PackedValues(data) => {
             data.get(index as usize).copied().filter(|v| !v.is_empty())
@@ -491,7 +596,6 @@ fn dense_element(vm: &Vm, array: ObjectId, index: u32) -> Option<Value> {
         ElementsKind::Sparse(_) | ElementsKind::Empty => None,
     }
 }
-
 /// Tests truthiness inline for booleans, which predicates return almost every time. Non-boolean
 /// results go to `ops::to_boolean` out of line to keep the hot frame small.
 #[inline(always)]
@@ -502,13 +606,11 @@ fn is_truthy(vm: &Vm, value: Value) -> bool {
         is_truthy_slow(vm, value)
     }
 }
-
 #[cold]
 #[inline(never)]
 fn is_truthy_slow(vm: &Vm, value: Value) -> bool {
     ops::to_boolean(vm, value)
 }
-
 #[inline(always)]
 fn charge_work(vm: &mut Vm, units: u64) -> Result<(), JsError> {
     let fuel = vm.fuel;
@@ -524,13 +626,11 @@ fn charge_work(vm: &mut Vm, units: u64) -> Result<(), JsError> {
     }
     charge_work_slow(vm, units)
 }
-
 #[cold]
 #[inline(never)]
 fn charge_work_slow(vm: &mut Vm, units: u64) -> Result<(), JsError> {
     vm.charge_work(units)
 }
-
 #[cold]
 #[inline(never)]
 fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> ReturnOutcome {
@@ -540,8 +640,9 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
     let value = end_unusual(vm, frame, value);
     let window = frame.reg_base as usize - STATE;
     let regs = state(vm, window);
-    let (method, _) = unpack_method(regs[METHOD]);
-    let pos = regs[POSITION].as_i32_unchecked();
+    let packed = regs[METHOD].to_bits();
+    let method = method_of(packed);
+    let pos = (next_pos_of(packed) as i32) - 1;
     let result = regs[RESULT];
     let element = regs[ELEMENT];
     if method == Method::REDUCE {
@@ -555,7 +656,6 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
     }
     go_on_slow(vm, host, window, false)
 }
-
 #[inline(never)]
 fn go_on_slow(
     vm: &mut Vm,
@@ -581,7 +681,6 @@ fn go_on_slow(
         Err(error) => throw(vm, error),
     }
 }
-
 #[cold]
 #[inline(never)]
 fn finish_early(vm: &mut Vm, window: usize, result: Value) -> ReturnOutcome {
@@ -622,10 +721,10 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
 }
 
 #[inline(never)]
-fn store(vm: &mut Vm, list: Value, index: u32, value: Value) {
-    let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
+fn store_heap(heap: &mut Heap, list: Value, index: u32, value: Value) {
+    let elements = list.as_object().and_then(|id| heap.elements_of(id));
     if let Some(elements) = elements
-        && let Some(mut kind) = vm.heap.elements.get_mut_storing_at(elements, index, value)
+        && let Some(mut kind) = heap.elements.get_mut_storing_at(elements, index, value)
         && let ElementsKind::PackedValues(values) = &mut *kind
         && let Some(slot) = values.get_mut(index as usize)
     {
@@ -634,14 +733,9 @@ fn store(vm: &mut Vm, list: Value, index: u32, value: Value) {
 }
 
 #[inline(never)]
-fn append(vm: &mut Vm, list: Value, value: Value) {
-    let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
-    let end = elements.map_or(0, |elements| vm.heap.elements.len(elements));
-    if let Some(elements) = elements
-        && let Some(mut kind) = vm.heap.elements.get_mut_at(elements, end)
-        && let ElementsKind::PackedValues(values) = &mut *kind
-    {
-        values.push(value);
+fn append_heap(heap: &mut Heap, list: Value, value: Value) {
+    if let Some(elements) = list.as_object().and_then(|id| heap.elements_of(id)) {
+        heap.elements.push_one(elements, value);
     }
 }
 
@@ -667,7 +761,10 @@ fn next(
     running: &mut bool,
 ) -> Result<Option<Value>, JsError> {
     let regs = state(vm, window);
-    let (method, params) = unpack_method(regs[METHOD]);
+    let packed = regs[METHOD].to_bits();
+    let method = method_of(packed);
+    let write_argc = write_argc_of(packed);
+    let params = regs[END].as_i32_unchecked() as usize;
     let (source, this) = (regs[SOURCE], regs[THIS]);
     let (value, key, work) = loop {
         let item = if method.visits_entries() {
@@ -691,13 +788,19 @@ fn next(
     // a function that catches it could otherwise keep adding to the set it is called for.
     charge_work(vm, NATIVE_WORK_PER_STEP + work)?;
     let base = window + STATE;
-    if method == Method::REDUCE {
+    let args = if method == Method::REDUCE {
         let so_far = state(vm, window)[RESULT];
-        call(vm, window, *running, 4, params)?;
-        pass(vm, base, this, [so_far, value, key, source]);
+        call(vm, window, *running, write_argc, params)?;
+        [so_far, value, key, source]
     } else {
-        call(vm, window, *running, 3, params)?;
-        pass(vm, base, this, [value, key, source]);
+        call(vm, window, *running, write_argc, params)?;
+        [value, key, source, Value::UNDEFINED]
+    };
+    if let Some((receiver, rest)) = vm.regs.get_mut(base..).and_then(|r| r.split_first_mut()) {
+        *receiver = this;
+        for (slot, item) in rest.iter_mut().zip(args).take(write_argc) {
+            *slot = item;
+        }
     }
     Ok(None)
 }
@@ -747,13 +850,13 @@ fn next_element(
     };
     loop {
         let registers = state(vm, window);
-        let position = registers[POSITION].as_i32_unchecked() + 1;
-        if position >= registers[END].as_i32_unchecked() {
+        let packed = registers[METHOD].to_bits();
+        let position = next_pos_of(packed);
+        if position >= end_of(packed) {
             return Ok(None);
         }
-        let key = Value::from_i32(position);
-        registers[POSITION] = key;
-        let (found, work) = match dense_element(vm, array, position as u32) {
+        registers[METHOD] = Value::from_bits(packed + 1);
+        let (found, work) = match dense_element(&vm.heap, array, position) {
             Some(value) => (Some(value), method.element_work()),
             None => {
                 // This can run a getter, which may look at the stack. The function has returned
@@ -768,6 +871,7 @@ fn next_element(
             if method.needs_element() {
                 state(vm, window)[ELEMENT] = value;
             }
+            let key = Value::from_i32(position as i32);
             return Ok(Some((value, key, work)));
         }
     }

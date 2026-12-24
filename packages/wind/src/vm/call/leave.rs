@@ -21,42 +21,61 @@ use super::{chunk_is_derived_ctor, instance};
 const LEAVES_LOOP: u16 =
     FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ASYNC | FRAME_HAS_PARKED;
 
-/// Returns `value` to a caller in the same loop, and tells the loop where to continue. `None`
+/// Outcome of an in-loop return attempt. `Rewound` keeps the current `Pin` and jumps
+/// straight to PC 0 without reading `vm.frames` again.
+pub(crate) enum FastReturn {
+    Resumed(Resume),
+    Rewound,
+    Slow,
+}
+
+/// Returns `value` to a caller in the same loop, and tells the loop where to continue. `Slow`
 /// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
-pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
+pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
     let [.., _, frame] = vm.frames.as_slice() else {
-        return None;
+        return FastReturn::Slow;
     };
-    let (flags, reg_base, ret_dst) = (frame.flags, frame.reg_base, frame.ret_dst);
-    let value = if flags
+    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let (ret_dst, value) = if flags
         & (LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP)
         != 0
     {
         if flags & LEAVES_LOOP != 0 {
-            return None;
+            return FastReturn::Slow;
         }
+        if flags & FRAME_IS_ROUND != 0 {
+            return if flags & FRAME_HAS_COLD == 0 && super::rounds::step_fast(vm, reg_base, value) {
+                FastReturn::Rewound
+            } else {
+                FastReturn::Slow
+            };
+        }
+        let ret_dst = frame.ret_dst;
         let value = finish_unusual(vm, value);
         if value.is_empty() {
-            return None;
+            return FastReturn::Slow;
         }
-        value
+        (ret_dst, value)
     } else {
+        let ret_dst = frame.ret_dst;
         if vm.open_upvals_top > reg_base {
             upvalue::close_upvalues(vm, reg_base);
         }
         vm.frames.pop();
-        value
+        (ret_dst, value)
     };
-    let caller = *vm.frames.last()?;
+    let Some(caller) = vm.frames.last().copied() else {
+        return FastReturn::Slow;
+    };
     let resume = Resume::at(vm, &caller);
     if ret_dst != NO_RESULT {
         resume.pin.set_reg(usize::from(ret_dst), value);
     }
-    Some(resume)
+    FastReturn::Resumed(resume)
 }
 
-/// Steps array rounds and finishes traps, constructors, and cold frames in one call.
+/// Finishes traps, constructors, and cold frames in one call.
 /// Returns `Value::EMPTY` when `return_value` must handle errors, yields, or completions.
 #[inline(never)]
 fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
@@ -64,13 +83,6 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
         return Value::EMPTY;
     };
     let (flags, reg_base) = (frame.flags, frame.reg_base);
-    if flags & FRAME_IS_ROUND != 0 {
-        return if super::rounds::step_fast(vm, reg_base, flags, value) {
-            Value::UNDEFINED
-        } else {
-            Value::EMPTY
-        };
-    }
     if flags & FRAME_IS_TRAP != 0 {
         if flags & FRAME_HAS_COLD != 0 {
             return Value::EMPTY;
