@@ -95,6 +95,21 @@ fn valid_escapes(bytes: &[u8], strict: bool) -> bool {
     true
 }
 
+/// Checks if `bytes[pos..]` starts with `=>` after horizontal whitespace; `None` needs `peek()`.
+#[inline]
+fn ident_is_arrow(bytes: &[u8], mut pos: usize) -> Option<bool> {
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b' ' | b'\t' | 0x0B | 0x0C => pos += 1,
+            b'\n' | b'\r' => return Some(false),
+            b'=' => return Some(bytes.get(pos + 1) == Some(&b'>')),
+            b'/' | 0x80..=0xFF => return None,
+            _ => return Some(false),
+        }
+    }
+    Some(false)
+}
+
 /// Checks if `(` at `open` closes right before `=>` without an intervening line terminator.
 fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
     let (mut pos, mut depth) = (open, 0u32);
@@ -316,111 +331,24 @@ impl Parser<'_> {
                 Ok(true)
             }
             TokenKind::Punct(Punct::LBrace) => self.pp_block(pp, &[]),
-            TokenKind::Keyword(Kw::Var) => {
-                self.bump()?;
-                self.has_var = true;
-                pp!(self
-                    .pp_var_decls(pp, lex, BindMode::Var, false)
-                    .map(|r| r.0));
-                self.expect_semicolon()?;
-                Ok(true)
-            }
-            TokenKind::Keyword(Kw::Const) if !single => {
-                self.bump()?;
-                pp!(self
-                    .pp_var_decls(pp, lex, BindMode::Const, false)
-                    .map(|r| r.0));
-                self.expect_semicolon()?;
-                Ok(true)
-            }
+            TokenKind::Keyword(Kw::Var) => self.pp_var_stmt(pp, lex, BindMode::Var),
+            TokenKind::Keyword(Kw::Const) if !single => self.pp_var_stmt(pp, lex, BindMode::Const),
             TokenKind::Keyword(Kw::Function) if !single && (top || self.strict) => {
                 self.pp_fn_decl(pp, lex, top, false)
             }
             TokenKind::Keyword(Kw::Class) if !single => self.pp_class(pp, Some(lex)),
-            TokenKind::Keyword(Kw::If) => {
-                loop {
-                    self.bump()?;
-                    pp!(self.pp_paren_expr(pp));
-                    pp!(self.pp_stmt(pp, lex, false, true));
-                    if !self.eat_kw(Kw::Else)? {
-                        break;
-                    }
-                    if !self.at_kw(Kw::If) {
-                        pp!(self.pp_stmt(pp, lex, false, true));
-                        break;
-                    }
-                }
-                Ok(true)
-            }
-            TokenKind::Keyword(Kw::While) => {
-                self.bump()?;
-                pp!(self.pp_paren_expr(pp));
-                self.ctx.in_loop += 1;
-                let r = self.pp_stmt(pp, lex, false, true);
-                self.ctx.in_loop -= 1;
-                r
-            }
-            TokenKind::Keyword(Kw::Do) => {
-                self.bump()?;
-                self.ctx.in_loop += 1;
-                let r = self.pp_stmt(pp, lex, false, true);
-                self.ctx.in_loop -= 1;
-                pp!(r);
-                self.expect_kw(Kw::While)?;
-                pp!(self.pp_paren_expr(pp));
-                let _ = self.eat_punct(Punct::Semicolon)?;
-                Ok(true)
-            }
+            TokenKind::Keyword(Kw::If) => self.pp_if(pp, lex),
+            TokenKind::Keyword(Kw::While) => self.pp_while(pp, lex),
+            TokenKind::Keyword(Kw::Do) => self.pp_do_while(pp, lex),
             TokenKind::Keyword(Kw::For) => self.pp_for(pp),
             TokenKind::Keyword(Kw::Switch) => self.pp_switch(pp),
             TokenKind::Keyword(Kw::Try) => self.pp_try(pp),
             TokenKind::Keyword(Kw::Return) if self.ctx.allow_return => {
-                self.bump()?;
-                if !matches!(
-                    self.cur.kind,
-                    TokenKind::Punct(Punct::Semicolon | Punct::RBrace) | TokenKind::Eof
-                ) && !self.cur.line_terminator_before
-                    && self.pp_expr(pp, true)?.is_none()
-                {
-                    return Ok(false);
-                }
-                self.expect_semicolon()?;
-                Ok(true)
+                self.pp_return_throw(pp, false)
             }
-            TokenKind::Keyword(Kw::Throw) => {
-                self.bump()?;
-                if self.cur.line_terminator_before || self.pp_expr(pp, true)?.is_none() {
-                    return Ok(false);
-                }
-                self.expect_semicolon()?;
-                Ok(true)
-            }
+            TokenKind::Keyword(Kw::Throw) => self.pp_return_throw(pp, true),
             TokenKind::Keyword(k @ (Kw::Break | Kw::Continue)) => {
-                let cont = k == Kw::Continue;
-                self.bump()?;
-                if !self.cur.line_terminator_before && self.at_ident() {
-                    let token = self.cur;
-                    let has_escape = matches!(token.kind, TokenKind::Ident { has_escape: true });
-                    self.bump()?;
-                    let atom = self.intern_ident_span(token.span, has_escape)?;
-                    self.check_identifier_reference(atom, token.span, has_escape)?;
-                    let found = pp.labels.iter().rev().find(|&&(a, _)| a == atom);
-                    let Some(&(_, is_iteration)) = found else {
-                        return Err(super::PError::syntax("Undefined label", self.cur.span));
-                    };
-                    if cont && !is_iteration {
-                        return Err(super::PError::syntax(
-                            "Continue label must denote an iteration statement",
-                            self.cur.span,
-                        ));
-                    }
-                } else if (cont && self.ctx.in_loop == 0)
-                    || (!cont && self.ctx.in_loop == 0 && self.ctx.in_switch == 0)
-                {
-                    return Ok(false);
-                }
-                self.expect_semicolon()?;
-                Ok(true)
+                self.pp_break_continue(pp, k == Kw::Continue)
             }
             TokenKind::Keyword(Kw::Debugger) => {
                 self.bump()?;
@@ -436,46 +364,7 @@ impl Parser<'_> {
                 | Kw::Function
                 | Kw::Return,
             ) => Ok(false),
-            TokenKind::Ident { .. } => {
-                if self.at_contextual("let") && self.let_starts_declaration()? {
-                    if single {
-                        return Ok(false);
-                    }
-                    self.bump()?;
-                    pp!(self
-                        .pp_var_decls(pp, lex, BindMode::Let, false)
-                        .map(|r| r.0));
-                    self.expect_semicolon()?;
-                    return Ok(true);
-                }
-                let next = self.peek()?;
-                if matches!(next.kind, TokenKind::Punct(Punct::Colon)) {
-                    return self.pp_labeled(pp, lex);
-                }
-                if self.at_async_keyword()
-                    && !next.line_terminator_before
-                    && matches!(next.kind, TokenKind::Keyword(Kw::Function))
-                {
-                    if single {
-                        return Ok(false);
-                    }
-                    self.bump()?;
-                    return self.pp_fn_decl(pp, lex, top, true);
-                }
-                if self.at_contextual("using")
-                    || (self.at_contextual("await")
-                        && !next.line_terminator_before
-                        && matches!(next.kind, TokenKind::Ident { has_escape: false })
-                        && self.slice(next.span) == "using")
-                {
-                    return Ok(false);
-                }
-                if self.pp_expr(pp, true)?.is_none() {
-                    return Ok(false);
-                }
-                self.expect_semicolon()?;
-                Ok(true)
-            }
+            TokenKind::Ident { .. } => self.pp_ident_stmt(pp, lex, top, single),
             _ => {
                 if self.pp_expr(pp, true)?.is_none() {
                     return Ok(false);
@@ -486,6 +375,164 @@ impl Parser<'_> {
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_var_stmt(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+        mode: BindMode,
+    ) -> PResult<bool> {
+        self.bump()?;
+        if mode == BindMode::Var {
+            self.has_var = true;
+        }
+        pp!(self.pp_var_decls(pp, lex, mode, false).map(|r| r.0));
+        self.expect_semicolon()?;
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_if(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> PResult<bool> {
+        loop {
+            self.bump()?;
+            pp!(self.pp_paren_expr(pp));
+            pp!(self.pp_stmt(pp, lex, false, true));
+            if !self.eat_kw(Kw::Else)? {
+                break;
+            }
+            if !self.at_kw(Kw::If) {
+                pp!(self.pp_stmt(pp, lex, false, true));
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_while(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> PResult<bool> {
+        self.bump()?;
+        pp!(self.pp_paren_expr(pp));
+        self.ctx.in_loop += 1;
+        let r = self.pp_stmt(pp, lex, false, true);
+        self.ctx.in_loop -= 1;
+        r
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_do_while(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+    ) -> PResult<bool> {
+        self.bump()?;
+        self.ctx.in_loop += 1;
+        let r = self.pp_stmt(pp, lex, false, true);
+        self.ctx.in_loop -= 1;
+        pp!(r);
+        self.expect_kw(Kw::While)?;
+        pp!(self.pp_paren_expr(pp));
+        let _ = self.eat_punct(Punct::Semicolon)?;
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_return_throw(&mut self, pp: &mut PpState, is_throw: bool) -> PResult<bool> {
+        self.bump()?;
+        if is_throw {
+            if self.cur.line_terminator_before || self.pp_expr(pp, true)?.is_none() {
+                return Ok(false);
+            }
+        } else if !matches!(
+            self.cur.kind,
+            TokenKind::Punct(Punct::Semicolon | Punct::RBrace) | TokenKind::Eof
+        ) && !self.cur.line_terminator_before
+            && self.pp_expr(pp, true)?.is_none()
+        {
+            return Ok(false);
+        }
+        self.expect_semicolon()?;
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_break_continue(&mut self, pp: &mut PpState, cont: bool) -> PResult<bool> {
+        self.bump()?;
+        if !self.cur.line_terminator_before && self.at_ident() {
+            let token = self.cur;
+            let has_escape = matches!(token.kind, TokenKind::Ident { has_escape: true });
+            self.bump()?;
+            let atom = self.intern_ident_span(token.span, has_escape)?;
+            self.check_identifier_reference(atom, token.span, has_escape)?;
+            let found = pp.labels.iter().rev().find(|&&(a, _)| a == atom);
+            let Some(&(_, is_iteration)) = found else {
+                return Err(super::PError::syntax("Undefined label", self.cur.span));
+            };
+            if cont && !is_iteration {
+                return Err(super::PError::syntax(
+                    "Continue label must denote an iteration statement",
+                    self.cur.span,
+                ));
+            }
+        } else if (cont && self.ctx.in_loop == 0)
+            || (!cont && self.ctx.in_loop == 0 && self.ctx.in_switch == 0)
+        {
+            return Ok(false);
+        }
+        self.expect_semicolon()?;
+        Ok(true)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_ident_stmt(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+        top: bool,
+        single: bool,
+    ) -> PResult<bool> {
+        if self.at_contextual("let") && self.let_starts_declaration()? {
+            if single {
+                return Ok(false);
+            }
+            return self.pp_var_stmt(pp, lex, BindMode::Let);
+        }
+        let next = self.peek()?;
+        if matches!(next.kind, TokenKind::Punct(Punct::Colon)) {
+            return self.pp_labeled(pp, lex);
+        }
+        if self.at_async_keyword()
+            && !next.line_terminator_before
+            && matches!(next.kind, TokenKind::Keyword(Kw::Function))
+        {
+            if single {
+                return Ok(false);
+            }
+            self.bump()?;
+            return self.pp_fn_decl(pp, lex, top, true);
+        }
+        if self.at_contextual("using")
+            || (self.at_contextual("await")
+                && !next.line_terminator_before
+                && matches!(next.kind, TokenKind::Ident { has_escape: false })
+                && self.slice(next.span) == "using")
+        {
+            return Ok(false);
+        }
+        if self.pp_expr(pp, true)?.is_none() {
+            return Ok(false);
+        }
+        self.expect_semicolon()?;
+        Ok(true)
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     fn pp_labeled(
         &mut self,
@@ -545,6 +592,7 @@ impl Parser<'_> {
         Ok(true)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn pp_for(&mut self, pp: &mut PpState) -> PResult<bool> {
         self.bump()?;
@@ -643,6 +691,7 @@ impl Parser<'_> {
         Ok(true)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn pp_switch(&mut self, pp: &mut PpState) -> PResult<bool> {
         self.bump()?;
@@ -680,6 +729,7 @@ impl Parser<'_> {
         Ok(ok)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn pp_try(&mut self, pp: &mut PpState) -> PResult<bool> {
         self.bump()?;
@@ -842,6 +892,8 @@ impl Parser<'_> {
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn pp_fn_decl(
         &mut self,
         pp: &mut PpState,
@@ -872,6 +924,7 @@ impl Parser<'_> {
         )
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn pp_fn_expr(&mut self, pp: &mut PpState, is_async: bool) -> PResult<Option<Lhs>> {
         self.expect_kw(Kw::Function)?;
@@ -888,6 +941,7 @@ impl Parser<'_> {
             .then_some(Lhs::Other))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn pp_class(
         &mut self,
@@ -951,11 +1005,14 @@ impl Parser<'_> {
             if is_static {
                 self.bump()?;
                 if self.at_punct(Punct::LBrace) {
-                    return Ok(false);
+                    pp!(self.pp_static_block(pp));
+                    continue;
                 }
             }
-            if self.at_contextual("accessor")
-                || matches!(self.cur.kind, TokenKind::PrivateIdent { .. })
+            if matches!(self.cur.kind, TokenKind::PrivateIdent { .. })
+                || (self.at_contextual("accessor")
+                    && !self.peek()?.line_terminator_before
+                    && !stop(self.peek()?.kind))
             {
                 return Ok(false);
             }
@@ -987,9 +1044,25 @@ impl Parser<'_> {
             if matches!(self.cur.kind, TokenKind::PrivateIdent { .. }) {
                 return Ok(false);
             }
-            let is_ctor = !is_static
-                && matches!(self.cur.kind, TokenKind::Ident { has_escape: false })
-                && self.slice(self.cur.span) == "constructor";
+            let is_name_tok = matches!(
+                self.cur.kind,
+                TokenKind::Ident { has_escape: false } | TokenKind::String
+            );
+            let key_is_ctor = is_name_tok
+                && matches!(
+                    self.slice(self.cur.span),
+                    "constructor" | "\"constructor\"" | "'constructor'"
+                );
+            let key_is_proto = is_static
+                && is_name_tok
+                && matches!(
+                    self.slice(self.cur.span),
+                    "prototype" | "\"prototype\"" | "'prototype'"
+                );
+            if key_is_proto {
+                return Ok(false);
+            }
+            let is_ctor = !is_static && key_is_ctor;
             pp!(self.pp_prop_key(pp));
             if is_async || is_gen || acc != 0 || self.at_punct(Punct::LParen) {
                 if !self.at_punct(Punct::LParen) {
@@ -1008,12 +1081,23 @@ impl Parser<'_> {
                 };
                 pp!(self.pp_nested_fn(pp, enter, None, false, false, acc));
             } else {
+                if key_is_ctor {
+                    return Ok(false);
+                }
                 if self.eat_punct(Punct::Assign)? {
                     let save = self.save_fn();
                     self.ctx.class_init = true;
                     self.ctx.in_function = true;
                     self.ctx.allow_super = true;
+                    self.ctx.allow_super_call = false;
+                    self.ctx.allow_await = false;
+                    self.ctx.await_reserved = self.is_module;
+                    self.ctx.in_generator = false;
+                    self.ctx.yield_reserved = true;
+                    let scope = self.push_lazy_scope();
+                    self.declare_lazy_specials(false);
                     let ok = self.pp_assign(pp, true)?.is_some();
+                    self.pop_lazy_scope(scope);
                     self.restore_fn(save, false);
                     if !ok {
                         return Ok(false);
@@ -1024,6 +1108,52 @@ impl Parser<'_> {
         }
         self.expect_punct(Punct::RBrace)?;
         Ok(true)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_static_block(&mut self, pp: &mut PpState) -> PResult<bool> {
+        let save = self.save_fn();
+        let saved_labels = std::mem::take(&mut pp.labels);
+        let fn_depth = self.lazy_depth;
+        self.enter_lazy_scope();
+        self.declare_lazy_specials(false);
+        self.mentions_arguments = false;
+        self.mentions_new_target = false;
+        self.has_var = false;
+        self.allow_in = true;
+        self.ctx = FuncContext {
+            in_function: true,
+            class_init: true,
+            allow_super: true,
+            await_reserved: true,
+            yield_reserved: true,
+            ..FuncContext::default()
+        };
+        let body_depth = self.push_lazy_scope();
+        let var_start = pp.vars.len();
+        self.expect_punct(Punct::LBrace)?;
+        let mut lex: SmallVec<[BoundName; 8]> = SmallVec::new();
+        let mut ok = true;
+        while !self.at_eof() && !self.at_punct(Punct::RBrace) {
+            if !self.pp_stmt(pp, &mut lex, true, false)? {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            self.expect_punct(Punct::RBrace)?;
+            check_lex(self.atoms, &lex, &pp.vars[var_start..], &[])?;
+        }
+        for &a in &pp.vars[var_start..] {
+            self.declare_lazy_name(a);
+        }
+        pp.vars.truncate(var_start);
+        pp.labels = saved_labels;
+        self.pop_lazy_scope(body_depth);
+        self.pop_lazy_scope(fn_depth);
+        self.restore_fn(save, false);
+        Ok(ok)
     }
 
     fn save_fn(&mut self) -> FnSave {
@@ -1236,8 +1366,15 @@ impl Parser<'_> {
         allow_in: bool,
     ) -> PResult<Option<Option<Lhs>>> {
         if self.at_ident() {
-            let next = self.peek()?;
-            if matches!(next.kind, TokenKind::Punct(Punct::Arrow)) && !next.line_terminator_before {
+            let arrow_ahead = match ident_is_arrow(self.lexer.bytes, self.cur.span.end as usize) {
+                Some(ahead) => ahead,
+                None => {
+                    let next = self.peek()?;
+                    matches!(next.kind, TokenKind::Punct(Punct::Arrow))
+                        && !next.line_terminator_before
+                }
+            };
+            if arrow_ahead {
                 let enter = ScopeEnter {
                     is_arrow: true,
                     ..ScopeEnter::new(self.strict, false, false)
@@ -1247,47 +1384,11 @@ impl Parser<'_> {
                         .then_some(Lhs::Other),
                 ));
             }
-            if self.at_async_keyword() && !next.line_terminator_before {
-                if matches!(next.kind, TokenKind::Ident { .. }) {
-                    self.bump()?;
-                    let enter = ScopeEnter {
-                        is_arrow: true,
-                        ..ScopeEnter::new(self.strict, true, false)
-                    };
-                    return Ok(Some(
-                        self.pp_nested_fn(pp, enter, None, false, true, 0)?
-                            .then_some(Lhs::Other),
-                    ));
-                }
-                if matches!(next.kind, TokenKind::Punct(Punct::LParen)) {
-                    match paren_is_arrow(self.lexer.bytes, next.span.start as usize) {
-                        Some(true) => {
-                            self.bump()?;
-                            let enter = ScopeEnter {
-                                is_arrow: true,
-                                ..ScopeEnter::new(self.strict, true, false)
-                            };
-                            return Ok(Some(
-                                self.pp_nested_fn(pp, enter, None, false, true, 0)?
-                                    .then_some(Lhs::Other),
-                            ));
-                        }
-                        None => return Ok(Some(None)),
-                        Some(false) => {}
-                    }
-                }
+            if self.at_async_keyword() {
+                return self.pp_try_async_arrow(pp);
             }
             if self.ctx.in_generator && self.at_contextual("yield") {
-                self.bump()?;
-                if !self.cur.line_terminator_before {
-                    if self.eat_punct(Punct::Star)? {
-                        return Ok(Some(self.pp_assign(pp, allow_in)?.map(|_| Lhs::Other)));
-                    }
-                    if self.token_starts_expression() {
-                        return Ok(Some(self.pp_assign(pp, allow_in)?.map(|_| Lhs::Other)));
-                    }
-                }
-                return Ok(Some(Some(Lhs::Other)));
+                return self.pp_yield_expr(pp, allow_in);
             }
         } else if self.at_punct(Punct::LParen) {
             match paren_is_arrow(self.lexer.bytes, self.cur.span.start as usize) {
@@ -1306,6 +1407,59 @@ impl Parser<'_> {
             }
         }
         Ok(None)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_try_async_arrow(&mut self, pp: &mut PpState) -> PResult<Option<Option<Lhs>>> {
+        let next = self.peek()?;
+        if next.line_terminator_before {
+            return Ok(None);
+        }
+        if matches!(next.kind, TokenKind::Ident { .. }) {
+            self.bump()?;
+            let enter = ScopeEnter {
+                is_arrow: true,
+                ..ScopeEnter::new(self.strict, true, false)
+            };
+            return Ok(Some(
+                self.pp_nested_fn(pp, enter, None, false, true, 0)?
+                    .then_some(Lhs::Other),
+            ));
+        }
+        if matches!(next.kind, TokenKind::Punct(Punct::LParen)) {
+            match paren_is_arrow(self.lexer.bytes, next.span.start as usize) {
+                Some(true) => {
+                    self.bump()?;
+                    let enter = ScopeEnter {
+                        is_arrow: true,
+                        ..ScopeEnter::new(self.strict, true, false)
+                    };
+                    return Ok(Some(
+                        self.pp_nested_fn(pp, enter, None, false, true, 0)?
+                            .then_some(Lhs::Other),
+                    ));
+                }
+                None => return Ok(Some(None)),
+                Some(false) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_yield_expr(&mut self, pp: &mut PpState, allow_in: bool) -> PResult<Option<Option<Lhs>>> {
+        self.bump()?;
+        if !self.cur.line_terminator_before {
+            if self.eat_punct(Punct::Star)? {
+                return Ok(Some(self.pp_assign(pp, allow_in)?.map(|_| Lhs::Other)));
+            }
+            if self.token_starts_expression() {
+                return Ok(Some(self.pp_assign(pp, allow_in)?.map(|_| Lhs::Other)));
+            }
+        }
+        Ok(Some(Some(Lhs::Other)))
     }
 
     fn pp_assign_inner(&mut self, pp: &mut PpState, allow_in: bool) -> PResult<Option<Lhs>> {
@@ -1485,25 +1639,7 @@ impl Parser<'_> {
                     lhs = Lhs::Member;
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
-                    if in_new {
-                        return Ok(None);
-                    }
-                    self.bump()?;
-                    if self.eat_punct(Punct::LBracket)? {
-                        if self.pp_expr(pp, true)?.is_none() {
-                            return Ok(None);
-                        }
-                        self.expect_punct(Punct::RBracket)?;
-                    } else if self.eat_punct(Punct::LParen)? {
-                        if !self.pp_args(pp)? {
-                            return Ok(None);
-                        }
-                    } else if matches!(
-                        self.cur.kind,
-                        TokenKind::Ident { .. } | TokenKind::Keyword(_)
-                    ) {
-                        self.bump()?;
-                    } else {
+                    if !self.pp_optional_chain(pp, in_new)? {
                         return Ok(None);
                     }
                     lhs = Lhs::Other;
@@ -1535,6 +1671,33 @@ impl Parser<'_> {
                 _ => return Ok(Some(lhs)),
             }
         }
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_optional_chain(&mut self, pp: &mut PpState, in_new: bool) -> PResult<bool> {
+        if in_new {
+            return Ok(false);
+        }
+        self.bump()?;
+        if self.eat_punct(Punct::LBracket)? {
+            if self.pp_expr(pp, true)?.is_none() {
+                return Ok(false);
+            }
+            self.expect_punct(Punct::RBracket)?;
+        } else if self.eat_punct(Punct::LParen)? {
+            if !self.pp_args(pp)? {
+                return Ok(false);
+            }
+        } else if matches!(
+            self.cur.kind,
+            TokenKind::Ident { .. } | TokenKind::Keyword(_)
+        ) {
+            self.bump()?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn pp_args(&mut self, pp: &mut PpState) -> PResult<bool> {
@@ -1573,48 +1736,15 @@ impl Parser<'_> {
             TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
                 Ok(self.pp_template(pp, false)?.then_some(Lhs::Other))
             }
-            TokenKind::Punct(Punct::Slash | Punct::SlashAssign) => {
-                let pos = self.cur.span.start;
-                self.lexer.restore(LexerState { pos });
-                self.cur = self.lexer.lex_regexp()?;
-                self.bump()?;
-                Ok(Some(Lhs::Other))
-            }
+            TokenKind::Punct(Punct::Slash | Punct::SlashAssign) => self.pp_regexp(),
             TokenKind::Keyword(Kw::This) => {
                 self.bump()?;
-                let a = self.atoms.intern("this");
+                let a = self.atoms.this_atom();
                 self.note_lazy_ref(a);
                 Ok(Some(Lhs::Other))
             }
-            TokenKind::Keyword(Kw::Super) => {
-                if !self.ctx.allow_super {
-                    return Ok(None);
-                }
-                self.bump()?;
-                self.mentions_super = true;
-                let a = self.atoms.intern("this");
-                self.note_lazy_ref(a);
-                let ok = if self.at_punct(Punct::LParen) {
-                    self.ctx.allow_super_call
-                } else {
-                    self.at_punct(Punct::Dot) || self.at_punct(Punct::LBracket)
-                };
-                Ok(ok.then_some(Lhs::Other))
-            }
-            TokenKind::Keyword(Kw::New) => {
-                self.bump()?;
-                if self.eat_punct(Punct::Dot)? {
-                    if !self.ctx.in_function || !self.at_contextual("target") {
-                        return Ok(None);
-                    }
-                    self.bump()?;
-                    self.mentions_new_target = true;
-                    let a = self.atoms.intern("new.target");
-                    self.note_lazy_ref(a);
-                    return Ok(Some(Lhs::Other));
-                }
-                Ok(self.pp_postfix(pp, true)?.map(|_| Lhs::Other))
-            }
+            TokenKind::Keyword(Kw::Super) => self.pp_super(),
+            TokenKind::Keyword(Kw::New) => self.pp_new(pp),
             TokenKind::Keyword(Kw::Function) => self.pp_fn_expr(pp, false),
             TokenKind::Keyword(Kw::Class) => Ok(self.pp_class(pp, None)?.then_some(Lhs::Other)),
             TokenKind::Ident { has_escape } => {
@@ -1653,28 +1783,78 @@ impl Parser<'_> {
                     Lhs::Other
                 }))
             }
-            TokenKind::Punct(Punct::LBracket) => {
-                self.bump()?;
-                while !self.at_punct(Punct::RBracket) && !self.at_eof() {
-                    if self.eat_punct(Punct::Comma)? {
-                        continue;
-                    }
-                    let _ = self.eat_punct(Punct::Ellipsis)?;
-                    if self.pp_assign(pp, true)?.is_none() {
-                        return Ok(None);
-                    }
-                    if !self.eat_punct(Punct::Comma)? {
-                        break;
-                    }
-                }
-                self.expect_punct(Punct::RBracket)?;
-                Ok(Some(Lhs::Destruct))
-            }
+            TokenKind::Punct(Punct::LBracket) => self.pp_array(pp),
             TokenKind::Punct(Punct::LBrace) => self.pp_object(pp),
             _ => Ok(None),
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_regexp(&mut self) -> PResult<Option<Lhs>> {
+        let pos = self.cur.span.start;
+        self.lexer.restore(LexerState { pos });
+        self.cur = self.lexer.lex_regexp()?;
+        self.bump()?;
+        Ok(Some(Lhs::Other))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_super(&mut self) -> PResult<Option<Lhs>> {
+        if !self.ctx.allow_super {
+            return Ok(None);
+        }
+        self.bump()?;
+        self.mentions_super = true;
+        let a = self.atoms.this_atom();
+        self.note_lazy_ref(a);
+        let ok = if self.at_punct(Punct::LParen) {
+            self.ctx.allow_super_call
+        } else {
+            self.at_punct(Punct::Dot) || self.at_punct(Punct::LBracket)
+        };
+        Ok(ok.then_some(Lhs::Other))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_new(&mut self, pp: &mut PpState) -> PResult<Option<Lhs>> {
+        self.bump()?;
+        if self.eat_punct(Punct::Dot)? {
+            if !self.ctx.in_function || !self.at_contextual("target") {
+                return Ok(None);
+            }
+            self.bump()?;
+            self.mentions_new_target = true;
+            let a = self.atoms.intern("new.target");
+            self.note_lazy_ref(a);
+            return Ok(Some(Lhs::Other));
+        }
+        Ok(self.pp_postfix(pp, true)?.map(|_| Lhs::Other))
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pp_array(&mut self, pp: &mut PpState) -> PResult<Option<Lhs>> {
+        self.bump()?;
+        while !self.at_punct(Punct::RBracket) && !self.at_eof() {
+            if self.eat_punct(Punct::Comma)? {
+                continue;
+            }
+            let _ = self.eat_punct(Punct::Ellipsis)?;
+            if self.pp_assign(pp, true)?.is_none() {
+                return Ok(None);
+            }
+            if !self.eat_punct(Punct::Comma)? {
+                break;
+            }
+        }
+        self.expect_punct(Punct::RBracket)?;
+        Ok(Some(Lhs::Destruct))
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     fn pp_object(&mut self, pp: &mut PpState) -> PResult<Option<Lhs>> {
         self.bump()?;
@@ -1768,6 +1948,7 @@ impl Parser<'_> {
         Ok(Some(Lhs::Destruct))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn pp_template(&mut self, pp: &mut PpState, tagged: bool) -> PResult<bool> {
         let no_sub = matches!(self.cur.kind, TokenKind::TemplateNoSub);

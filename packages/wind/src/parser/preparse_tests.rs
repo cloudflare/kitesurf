@@ -278,3 +278,50 @@ fn preparsed_es6_class_method_keeps_constructor_eager() {
         assert_eq!(free_names(&prep, method, &pa), ["ext"]);
     }
 }
+
+#[test]
+fn preparsed_single_param_arrow_comment_and_newline_rejection() {
+    let src = "function f() { const a = x /* c */ => x + ext; const b = y => y * 2; const c = async z => await z; return [a, b, c]; }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    let pf = &prep.arena.functions[0];
+    let ff = full.arena.functions.last().expect("outer");
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    assert!(pf.body.is_empty());
+    assert!(prep.arena.exprs.is_empty());
+    assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+    assert_eq!(free_names(&prep, pf, &pa), ["ext"]);
+
+    for bad in [
+        "function f() { return x\n=> x + 1; }",
+        "function f() { return x /*\n*/ => x + 1; }",
+    ] {
+        assert!(parse_lazy(bad, 0).is_err(), "full should reject: {bad}");
+        assert!(parse_lazy(bad, 1).is_err(), "preparse should reject: {bad}");
+    }
+}
+
+#[test]
+fn preparsed_class_fields_and_static_block_zero_ast() {
+    let src = "function outer(k) { class C { a; b = 1 + ext1; static s = ext2; [k] = this.b\n c = 3\n static { let t = ext3; this.ready = t; } m() { return this.b; } } return new C(); }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    assert_eq!(prep.arena.classes.len(), 0);
+    assert_eq!(prep.arena.functions.len(), 1);
+    assert!(prep.arena.exprs.is_empty());
+    let pf = &prep.arena.functions[0];
+    let ff = full.arena.functions.last().expect("outer");
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    assert!(pf.body.is_empty());
+    assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+    assert_eq!(free_names(&prep, pf, &pa), ["ext1", "ext2", "ext3"]);
+
+    for bad in [
+        "function f() { class C { constructor = 1; } }",
+        "function f() { class C { static prototype = 1; } }",
+        "function f() { class C { static { return 1; } } }",
+    ] {
+        assert!(parse_lazy(bad, 0).is_err(), "full should reject: {bad}");
+        assert!(parse_lazy(bad, 1).is_err(), "preparse should reject: {bad}");
+    }
+}
