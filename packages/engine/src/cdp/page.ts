@@ -6,6 +6,7 @@
 
 import type Protocol from "devtools-protocol";
 import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
+import { stripAndCollapseAsciiWhitespace } from "@kitesurf/dom-shim/strings";
 import {
   SANDBOX_ALLOW_ALL,
   committedOriginOfUrl,
@@ -544,12 +545,6 @@ async function saveCurrentHistoryScroll(ctx: DispatchCtx, target: TargetState): 
   } catch {}
 }
 
-// HTML/Infra "strip and collapse ASCII whitespace" (U+0009, U+000A, U+000C, U+000D, U+0020).
-function stripAndCollapseAsciiWhitespace(s: string | undefined): string {
-  if (!s) return "";
-  return s.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
-}
-
 function recordNavigationHistory(target: TargetState, url: string, transitionType: string): void {
   if (transitionType === "back_forward") return;
   if (transitionType === "reload") {
@@ -969,7 +964,7 @@ export const pageDomain = defineDomain("Page", {
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
-      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title);
+      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title ?? "");
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
@@ -1911,7 +1906,7 @@ async function navigatePage(
         () => scanDocument(scanInput),
         { bytes: html.length },
       );
-      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title);
+      target.title = stripAndCollapseAsciiWhitespace(target.docScan.title ?? "");
       pageHtml = html;
       if (
         scanInput instanceof Uint8Array &&
