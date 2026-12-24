@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use super::plain::{PlainRx, store_last_index_direct};
 use super::*;
-use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
+use crate::heap::RegExpProtocol;
 use crate::string::{MAX_STRING_UNITS, SHORT_ASCII, StringArena, Text};
 
 const META_LO: u64 =
@@ -268,45 +268,25 @@ pub(super) fn replace_literal(
 /// Errors and unsupported cases return `Value::EMPTY` before mutating `lastIndex` or statics.
 #[inline(never)]
 pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template: Sid) -> V {
-    let Some(id) = rx.as_object() else {
+    let Some(head) = super::fast_exec::fast_rx_head(vm, rx) else {
         return V::EMPTY;
     };
-    let header = vm.heap.header(id);
-    let Some(proto) = vm.intrinsics.regexp_proto else {
-        return V::EMPTY;
-    };
-    if header.kind != ObjectKind::RegExp
-        || header.proto != Some(proto)
-        || header.flags & FLAG_IS_PROTO != 0
-        || header.inline_cap == 0
-        || Some(header.shape) != vm.heap.regexp_lookups.object_shape
-    {
-        return V::EMPTY;
-    }
-    let raw_li = vm.heap.inline_value(id, 0);
-    if !raw_li.is_number() {
+    if !head.intrinsic_proto || !head.raw_li.is_number() {
         return V::EMPTY;
     }
     let verdict = plain::protocol(vm);
     if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
         return V::EMPTY;
     }
-    let Some(&data) = vm.heap.regexps.get_raw(header.payload as u32) else {
-        return V::EMPTY;
-    };
-    if data.flags_bits & RegExpData::PARSED == 0 {
+    if head.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
         return V::EMPTY;
     }
-    let flags = Flags(data.flags_bits as u16);
-    if flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
-        return V::EMPTY;
-    }
-    let global = flags.0 & Flags::GLOBAL != 0;
-    let Some(Ok(outcome)) = replace_literal_core(vm, data.source, input, template, global) else {
+    let global = head.flags.0 & Flags::GLOBAL != 0;
+    let Some(Ok(outcome)) = replace_literal_core(vm, head.source, input, template, global) else {
         return V::EMPTY;
     };
     if global {
-        plain::store_inline_li(vm, id, raw_li, 0);
+        plain::store_inline_li(vm, head.id, head.raw_li, 0);
     }
     match outcome {
         LiteralOutcome::Miss => sv(input),

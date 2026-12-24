@@ -74,12 +74,18 @@ impl AsciiText {
 
     /// Short text is checked again here, since only bytes can be stored without a pointer. Code
     /// that can work with bytes should use those.
-    #[inline]
+    #[inline(always)]
     pub fn as_str(&self) -> &str {
         match &self.0 {
-            Storage::Short { .. } => core::str::from_utf8(self.as_bytes()).unwrap_or_default(),
             Storage::Long(text) => text,
+            Storage::Short { .. } => self.short_as_str(),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn short_as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 
     #[inline]
