@@ -11,7 +11,17 @@ use super::Edges;
 use super::arena::BufferBytes;
 use crate::value::{ObjectId, Value};
 
+// Tags are ordered by reference count (0, 1, then 2 object ids in `payload`), so GC
+// marking classifies inline promises with range checks instead of matching every tag.
+pub(crate) const PROMISE_SPILLED: u32 = 0;
 pub(crate) const PROMISE_INLINE_FULFILLED: u32 = 1;
+pub(crate) const PROMISE_INLINE_PENDING: u32 = 2;
+pub(crate) const PROMISE_INLINE_ADOPT: u32 = 3;
+pub(crate) const PROMISE_INLINE_ASYNC_GEN: u32 = 4;
+pub(crate) const PROMISE_INLINE_ELEMENT: u32 = 5;
+pub(crate) const PROMISE_INLINE_THEN_FULFILL: u32 = 6;
+pub(crate) const PROMISE_INLINE_THEN_REJECT: u32 = 7;
+pub(crate) const PROMISE_INLINE_AWAIT: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PromiseState {
@@ -99,6 +109,27 @@ pub(crate) enum AsyncStage {
     Yield,
     Return,
     Drain,
+}
+
+impl AsyncStage {
+    pub(crate) const fn as_u8(self) -> u8 {
+        match self {
+            Self::Body => 0,
+            Self::Yield => 1,
+            Self::Return => 2,
+            Self::Drain => 3,
+        }
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Body),
+            1 => Some(Self::Yield),
+            2 => Some(Self::Return),
+            3 => Some(Self::Drain),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -255,6 +286,92 @@ impl Reaction {
     }
 }
 
+#[inline(always)]
+pub(crate) fn encode_inline_reaction(reaction: Reaction) -> Option<(u32, u64)> {
+    match reaction {
+        Reaction::Handlers {
+            on_fulfilled,
+            on_rejected: None,
+            target: ReactionTarget::Promise(derived),
+        } => Some((
+            PROMISE_INLINE_THEN_FULFILL,
+            u64::from(on_fulfilled.map_or(0, ObjectId::raw)) | (u64::from(derived.raw()) << 32),
+        )),
+        Reaction::Handlers {
+            on_fulfilled: None,
+            on_rejected: Some(on_rejected),
+            target: ReactionTarget::Promise(derived),
+        } => Some((
+            PROMISE_INLINE_THEN_REJECT,
+            u64::from(on_rejected.raw()) | (u64::from(derived.raw()) << 32),
+        )),
+        Reaction::Handlers { .. } => None,
+        Reaction::Adopt(target) => Some((PROMISE_INLINE_ADOPT, u64::from(target.raw()))),
+        Reaction::Await { frame, promise } => Some((
+            PROMISE_INLINE_AWAIT,
+            u64::from(frame.raw()) | (u64::from(promise.raw()) << 32),
+        )),
+        Reaction::AsyncGenerator { generator, stage } => Some((
+            PROMISE_INLINE_ASYNC_GEN,
+            u64::from(generator.raw()) | (u64::from(stage.as_u8()) << 32),
+        )),
+        Reaction::Element { combinator, index } => Some((
+            PROMISE_INLINE_ELEMENT,
+            u64::from(combinator.raw()) | (u64::from(index) << 32),
+        )),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn decode_inline_reaction(tag: u32, payload: u64) -> Option<Reaction> {
+    let lo = payload as u32;
+    let hi = (payload >> 32) as u32;
+    match tag {
+        PROMISE_INLINE_THEN_FULFILL => Some(Reaction::Handlers {
+            on_fulfilled: ObjectId::from_raw(lo),
+            on_rejected: None,
+            target: ReactionTarget::Promise(ObjectId::from_raw(hi)?),
+        }),
+        PROMISE_INLINE_THEN_REJECT => Some(Reaction::Handlers {
+            on_fulfilled: None,
+            on_rejected: Some(ObjectId::from_raw(lo)?),
+            target: ReactionTarget::Promise(ObjectId::from_raw(hi)?),
+        }),
+        PROMISE_INLINE_ADOPT => Some(Reaction::Adopt(ObjectId::from_raw(lo)?)),
+        PROMISE_INLINE_AWAIT => Some(Reaction::Await {
+            frame: ObjectId::from_raw(lo)?,
+            promise: ObjectId::from_raw(hi)?,
+        }),
+        PROMISE_INLINE_ASYNC_GEN => Some(Reaction::AsyncGenerator {
+            generator: ObjectId::from_raw(lo)?,
+            stage: AsyncStage::from_u8(hi as u8)?,
+        }),
+        PROMISE_INLINE_ELEMENT => Some(Reaction::Element {
+            combinator: ObjectId::from_raw(lo)?,
+            index: hi,
+        }),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn trace_inline_promise(tag: u32, payload: u64, edges: &mut impl Edges) {
+    if tag >= PROMISE_INLINE_THEN_FULFILL {
+        if let Some(lo) = ObjectId::from_raw(payload as u32) {
+            edges.value(Value::from_object(lo));
+        }
+        if let Some(hi) = ObjectId::from_raw((payload >> 32) as u32) {
+            edges.value(Value::from_object(hi));
+        }
+    } else if tag >= PROMISE_INLINE_ADOPT {
+        if let Some(lo) = ObjectId::from_raw(payload as u32) {
+            edges.value(Value::from_object(lo));
+        }
+    } else if tag == PROMISE_INLINE_FULFILLED {
+        edges.value(Value::from_bits(payload));
+    }
+}
+
 impl Reactions {
     pub(crate) fn push(&mut self, reaction: Reaction) {
         match self {
@@ -407,9 +524,135 @@ impl NativeSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::UpvalId;
 
     fn id(raw: u32) -> ObjectId {
         ObjectId::from_raw(raw).expect("id")
+    }
+
+    struct Collect(Vec<Value>);
+
+    impl Edges for Collect {
+        fn value(&mut self, value: Value) {
+            self.0.push(value);
+        }
+
+        fn upvalue(&mut self, _id: UpvalId) {}
+    }
+
+    #[test]
+    fn inline_reaction_codec_and_trace_cover_every_tag() {
+        let cases = [
+            (
+                Reaction::Handlers {
+                    on_fulfilled: Some(id(10)),
+                    on_rejected: None,
+                    target: ReactionTarget::Promise(id(20)),
+                },
+                PROMISE_INLINE_THEN_FULFILL,
+                vec![Value::from_object(id(10)), Value::from_object(id(20))],
+            ),
+            (
+                Reaction::Handlers {
+                    on_fulfilled: None,
+                    on_rejected: None,
+                    target: ReactionTarget::Promise(id(21)),
+                },
+                PROMISE_INLINE_THEN_FULFILL,
+                vec![Value::from_object(id(21))],
+            ),
+            (
+                Reaction::Handlers {
+                    on_fulfilled: None,
+                    on_rejected: Some(id(11)),
+                    target: ReactionTarget::Promise(id(22)),
+                },
+                PROMISE_INLINE_THEN_REJECT,
+                vec![Value::from_object(id(11)), Value::from_object(id(22))],
+            ),
+            (
+                Reaction::Adopt(id(30)),
+                PROMISE_INLINE_ADOPT,
+                vec![Value::from_object(id(30))],
+            ),
+            (
+                Reaction::Await {
+                    frame: id(40),
+                    promise: id(41),
+                },
+                PROMISE_INLINE_AWAIT,
+                vec![Value::from_object(id(40)), Value::from_object(id(41))],
+            ),
+            (
+                Reaction::Element {
+                    combinator: id(60),
+                    index: 12345,
+                },
+                PROMISE_INLINE_ELEMENT,
+                vec![Value::from_object(id(60))],
+            ),
+        ];
+        for (reaction, tag, expected) in cases {
+            let (encoded_tag, payload) = encode_inline_reaction(reaction).expect("encode");
+            assert_eq!(encoded_tag, tag);
+            assert_eq!(decode_inline_reaction(tag, payload), Some(reaction));
+            let mut traced = Collect(Vec::new());
+            trace_inline_promise(tag, payload, &mut traced);
+            assert_eq!(traced.0, expected);
+        }
+        for stage in [
+            AsyncStage::Body,
+            AsyncStage::Yield,
+            AsyncStage::Return,
+            AsyncStage::Drain,
+        ] {
+            let reaction = Reaction::AsyncGenerator {
+                generator: id(50),
+                stage,
+            };
+            let (tag, payload) = encode_inline_reaction(reaction).expect("encode");
+            assert_eq!(tag, PROMISE_INLINE_ASYNC_GEN);
+            assert_eq!(decode_inline_reaction(tag, payload), Some(reaction));
+            let mut traced = Collect(Vec::new());
+            trace_inline_promise(tag, payload, &mut traced);
+            assert_eq!(traced.0, vec![Value::from_object(id(50))]);
+        }
+        for reaction in [
+            Reaction::Handlers {
+                on_fulfilled: Some(id(1)),
+                on_rejected: Some(id(2)),
+                target: ReactionTarget::Promise(id(3)),
+            },
+            Reaction::Handlers {
+                on_fulfilled: Some(id(1)),
+                on_rejected: None,
+                target: ReactionTarget::Nothing,
+            },
+            Reaction::Handlers {
+                on_fulfilled: Some(id(1)),
+                on_rejected: None,
+                target: ReactionTarget::Functions {
+                    resolve: id(2),
+                    reject: id(3),
+                },
+            },
+        ] {
+            assert_eq!(encode_inline_reaction(reaction), None);
+        }
+        for tag in [
+            PROMISE_SPILLED,
+            PROMISE_INLINE_FULFILLED,
+            PROMISE_INLINE_PENDING,
+        ] {
+            assert_eq!(decode_inline_reaction(tag, 0), None);
+        }
+        let mut pending = Collect(Vec::new());
+        trace_inline_promise(PROMISE_INLINE_PENDING, 0, &mut pending);
+        assert!(pending.0.is_empty());
+        let mut fulfilled = Collect(Vec::new());
+        let payload = Value::from_object(id(70)).to_bits();
+        trace_inline_promise(PROMISE_INLINE_FULFILLED, payload, &mut fulfilled);
+        assert_eq!(fulfilled.0, vec![Value::from_object(id(70))]);
     }
 
     #[test]

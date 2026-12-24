@@ -18,7 +18,7 @@ use super::{
     WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
-use crate::heap::promise::PROMISE_INLINE_FULFILLED;
+use crate::heap::promise::{PROMISE_SPILLED, trace_inline_promise};
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
@@ -406,8 +406,8 @@ impl Heap {
         {
             edges.value(Value::from_object(owner));
         }
-        if header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED {
-            edges.value(Value::from_bits(header.payload));
+        if header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED {
+            trace_inline_promise(header.aux_u32, header.payload, edges);
         }
         if header.kind == ObjectKind::RegExp {
             edges.value(Value::from_string(StringId(header.payload as u32)));
@@ -424,7 +424,7 @@ impl Heap {
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
         let inline_kind = header.kind == ObjectKind::Ordinary
             || header.kind == ObjectKind::RegExp
-            || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED)
+            || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
             || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
         inline_kind
             && header.elements.is_none()
