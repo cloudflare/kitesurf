@@ -118,7 +118,9 @@ fn strict_eq_opcodes_handle_constants_and_charge_fuel() {
     let long = "x".repeat(10000);
     let cases = [
         String::from("var eq = (a === b); eq"),
+        String::from("var neq = (a !== b); neq"),
         String::from("if (a === b) 1; else 0"),
+        String::from("if (a !== b) 1; else 0"),
         format!("if (a === '{long}') 1; else 0"),
         format!(
             "switch (a) {{ case 'p': 1; break; case 'q': 2; break; case 'r': 3; break; case '{long}': 4; break; default: 0; }}"
@@ -135,4 +137,129 @@ fn strict_eq_opcodes_handle_constants_and_charge_fuel() {
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
         assert_eq!(engine.realm().vm.fuel, 0);
     }
+}
+
+#[test]
+fn strict_eq_fast_answers_non_string_non_bigint_and_mixed_kinds() {
+    use crate::value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+    use crate::vm::dispatch_cold::{ext_strict_not_eq, strict_eq_fast};
+
+    let s1 = Value::from_string(StringId(1));
+    let s2 = Value::from_string(StringId(2));
+    let sym1 = Value::from_symbol(SymbolId(1));
+    let sym2 = Value::from_symbol(SymbolId(2));
+    let bi1 = Value::from_bigint(BigIntId::from_raw(1).expect("bi1"));
+    let bi2 = Value::from_bigint(BigIntId::from_raw(2).expect("bi2"));
+    let obj1 = Value::from_object(ObjectId::from_raw(1).expect("obj1"));
+    let obj2 = Value::from_object(ObjectId::from_raw(2).expect("obj2"));
+    let hidden1 = Value::undetectable_object(ObjectId::from_raw(3).expect("hidden1"));
+    let hidden2 = Value::undetectable_object(ObjectId::from_raw(4).expect("hidden2"));
+    let zero_i32 = Value::from_i32(0);
+    let one_i32 = Value::from_i32(1);
+    let neg_zero = Value::from_f64(-0.0);
+    let one_f64 = Value::from_f64(1.0);
+    let near_one = Value::from_f64(1.0 + 1e-10);
+    let nan = Value::from_f64(f64::NAN);
+
+    let assert_both = |a: Value, b: Value, expected: Option<bool>| {
+        assert_eq!(strict_eq_fast(a, b), expected, "{a:?} === {b:?}");
+        assert_eq!(
+            ext_strict_not_eq(a, b),
+            expected.map(|v| !v),
+            "{a:?} !== {b:?}"
+        );
+    };
+
+    for v in [
+        Value::UNDEFINED,
+        Value::NULL,
+        Value::FALSE,
+        Value::TRUE,
+        zero_i32,
+        neg_zero,
+        one_f64,
+        s1,
+        sym1,
+        bi1,
+        obj1,
+        hidden1,
+    ] {
+        assert_both(v, v, Some(true));
+    }
+    assert_both(zero_i32, neg_zero, Some(true));
+    assert_both(one_i32, one_f64, Some(true));
+
+    for (a, b) in [
+        (nan, nan),
+        (nan, zero_i32),
+        (nan, s1),
+        (one_f64, near_one),
+        (Value::UNDEFINED, Value::NULL),
+        (Value::FALSE, Value::TRUE),
+        (Value::UNDEFINED, Value::FALSE),
+        (sym1, sym2),
+        (obj1, obj2),
+        (hidden1, hidden2),
+        (hidden1, obj1),
+        (hidden1, Value::UNDEFINED),
+        (hidden1, Value::NULL),
+        (s1, Value::UNDEFINED),
+        (s1, zero_i32),
+        (s1, one_f64),
+        (s1, sym1),
+        (s1, bi1),
+        (s1, obj1),
+        (bi1, zero_i32),
+        (bi1, one_f64),
+        (bi1, obj1),
+        (obj1, Value::NULL),
+    ] {
+        assert_both(a, b, Some(false));
+        assert_both(b, a, Some(false));
+    }
+
+    assert_both(s1, s2, None);
+    assert_both(bi1, bi2, None);
+}
+
+#[test]
+fn strict_eq_and_not_eq_across_all_value_kinds() {
+    let source = r#"(() => {
+  const s1 = Symbol("a"), s2 = Symbol("a"), sf = Symbol.for("eq-k");
+  const o1 = {}, o2 = {}, p1 = new Proxy(o1, {});
+  const d1 = "ab" + "c", d2 = "a" + "bc", d3 = "ab" + "d";
+  const b1 = 100000000000000000000n + 1n, b2 = 100000000000000000000n + 1n, b3 = 2n;
+  const vals = [
+    undefined, null, false, true,
+    0, -0.0, 1, 1.0 + 1e-10, NaN,
+    d1, d2, d3,
+    s1, s2, sf, Symbol.for("eq-k"),
+    b1, b2, b3,
+    o1, o2, p1, new Number(0), new String("abc"), Object(s1), Object(b1),
+  ];
+  const eqExpr = (a, b) => a === b;
+  const neqExpr = (a, b) => a !== b;
+  const eqBranch = (a, b) => { if (a === b) return true; return false; };
+  const neqBranch = (a, b) => { if (a !== b) return true; return false; };
+  let bad = 0, eq = 0;
+  for (let i = 0; i < vals.length; i++) {
+    for (let j = 0; j < vals.length; j++) {
+      const a = vals[i], b = vals[j];
+      const r1 = eqExpr(a, b), r2 = !neqExpr(a, b);
+      const r3 = eqBranch(a, b), r4 = !neqBranch(a, b);
+      if (r1 !== r2 || r1 !== r3 || r1 !== r4) bad++;
+      if (r1) eq++;
+    }
+  }
+  const c = [
+    d1 === "abc", d1 !== "abc", d3 === "abc", d3 !== "abc",
+    s1 === "abc", s1 !== "abc", o1 === "abc", o1 !== "abc",
+    undefined === "abc", undefined !== "abc", null === "abc", null !== "abc",
+    b1 === 1, b1 !== 1, o1 === null, o1 !== null,
+    s1 === undefined, s1 !== undefined, 1.0 + 1e-10 === 1, 1.0 + 1e-10 !== 1,
+    -0.0 === 0, -0.0 !== 0, NaN === 0, NaN !== 0,
+  ].map(Number).join("");
+  return bad + "|" + eq + "|" + c;
+})()"#;
+    eval_cases(&[(source, "0|33|100101010101010101011001")]);
 }

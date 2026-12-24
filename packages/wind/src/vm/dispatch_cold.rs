@@ -717,6 +717,12 @@ pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
     {
         return Some(a == b);
     }
+    // Numbers are already handled; among other tags only TAG_STRING (0xFFFA) and
+    // TAG_BIGINT (0xFFFC) have bit 48 clear, so any other unequal pair is false.
+    const TAG_BIT: u64 = 1 << 48;
+    if ((left.to_bits() ^ right.to_bits()) | (left.to_bits() & TAG_BIT)) >= TAG_BIT {
+        return Some(false);
+    }
     None
 }
 #[inline(always)]
@@ -727,15 +733,8 @@ pub(super) fn ext_ordered_opcode(op_byte: u8) -> Opcode {
     }
 }
 #[inline(always)]
-pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> Option<bool> {
-    if left.is_string() && right.is_string() && left.to_bits() != right.to_bits() {
-        return None;
-    }
-    let equal = match strict_eq_fast(left, right) {
-        Some(equal) => equal,
-        None => ops::strict_eq_value(vm, left, right),
-    };
-    Some(!equal)
+pub(super) fn ext_strict_not_eq(left: Value, right: Value) -> Option<bool> {
+    strict_eq_fast(left, right).map(|equal| !equal)
 }
 #[inline(always)]
 pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value> {

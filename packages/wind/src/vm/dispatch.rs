@@ -1055,7 +1055,7 @@ impl Vm {
                         op if op == ExtOp::StrictNotEq as u8 => {
                             let left = pin.reg(usize::from(payload as u8));
                             let right = pin.reg(usize::from((payload >> 8) as u8));
-                            ext_strict_not_eq(self, left, right)
+                            ext_strict_not_eq(left, right)
                         }
                         op if op == ExtOp::Eq as u8 || op == ExtOp::NotEq as u8 => {
                             let left = pin.reg(usize::from(payload as u8));
