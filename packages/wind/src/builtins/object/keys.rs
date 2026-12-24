@@ -16,30 +16,43 @@ use crate::vm::Vm;
 
 use super::imp::{KeyKind, complete, parse_index_string};
 
-pub(crate) trait OwnKeySink {
-    fn push_index(&mut self, vm: &mut Vm, index: u32);
-    fn push_atom(&mut self, vm: &mut Vm, atom: Atom);
+pub(crate) trait OwnKeyTarget {
+    fn sink(&mut self) -> OwnKeySink<'_>;
 }
 
-impl OwnKeySink for Vec<Value> {
+impl OwnKeyTarget for Vec<Value> {
+    #[inline]
+    fn sink(&mut self) -> OwnKeySink<'_> {
+        OwnKeySink::Values(self)
+    }
+}
+
+impl OwnKeyTarget for Vec<KeyKind> {
+    #[inline]
+    fn sink(&mut self) -> OwnKeySink<'_> {
+        OwnKeySink::Kinds(self)
+    }
+}
+
+pub(crate) enum OwnKeySink<'a> {
+    Values(&'a mut Vec<Value>),
+    Kinds(&'a mut Vec<KeyKind>),
+}
+
+impl OwnKeySink<'_> {
     #[inline]
     fn push_index(&mut self, vm: &mut Vm, index: u32) {
-        self.push(decimal_key(vm, index));
+        match self {
+            Self::Values(out) => out.push(decimal_key(vm, index)),
+            Self::Kinds(out) => out.push(KeyKind::Index(index)),
+        }
     }
     #[inline]
     fn push_atom(&mut self, vm: &mut Vm, atom: Atom) {
-        self.push(crate::vm::atom_key_value(vm, atom));
-    }
-}
-
-impl OwnKeySink for Vec<KeyKind> {
-    #[inline]
-    fn push_index(&mut self, _vm: &mut Vm, index: u32) {
-        self.push(KeyKind::Index(index));
-    }
-    #[inline]
-    fn push_atom(&mut self, _vm: &mut Vm, atom: Atom) {
-        self.push(KeyKind::Atom(atom));
+        match self {
+            Self::Values(out) => out.push(crate::vm::atom_key_value(vm, atom)),
+            Self::Kinds(out) => out.push(KeyKind::Atom(atom)),
+        }
     }
 }
 
@@ -120,12 +133,24 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
 }
 
 /// Writes every own key of an object that is neither a proxy nor a host object into `out`.
-pub(crate) fn own_keys_into<S: OwnKeySink>(
+#[inline]
+pub(crate) fn own_keys_into<S: OwnKeyTarget>(
     vm: &mut Vm,
     id: ObjectId,
     enumerable: bool,
     charge: bool,
     out: &mut S,
+) -> R<()> {
+    let mut sink = out.sink();
+    own_keys_into_sink(vm, id, enumerable, charge, &mut sink)
+}
+
+fn own_keys_into_sink(
+    vm: &mut Vm,
+    id: ObjectId,
+    enumerable: bool,
+    charge: bool,
+    out: &mut OwnKeySink<'_>,
 ) -> R<()> {
     if !enumerable {
         complete(vm, id);
@@ -190,11 +215,11 @@ pub(crate) fn own_keys_into<S: OwnKeySink>(
 }
 
 /// Built-in names come first even when they were stored after the properties a script added.
-fn push_leading_names<S: OwnKeySink>(
+fn push_leading_names(
     vm: &mut Vm,
     kind: ObjectKind,
     names: &mut SmallVec<[Atom; 8]>,
-    out: &mut S,
+    out: &mut OwnKeySink<'_>,
 ) {
     let leading: &[&str] = match kind {
         ObjectKind::Array => &["length"],

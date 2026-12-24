@@ -164,33 +164,6 @@ fn simple_escape(byte: u8) -> Option<u16> {
 fn hex_value(byte: u8) -> Option<u16> {
     char::from(byte).to_digit(16).map(|value| value as u16)
 }
-#[optimize(size)]
-#[rustfmt::skip]
-fn scan_number(input: &str, bytes: &[u8], start: usize) -> Result<usize, JsError> {
-    let mut pos = start;
-    if bytes.get(pos) == Some(&b'-') { pos += 1; }
-    match bytes.get(pos) {
-        Some(b'0') => {
-            pos += 1;
-            if matches!(bytes.get(pos), Some(b'0'..=b'9')) { return Err(fault(input, "Unexpected number", pos)); }
-        }
-        Some(b'1'..=b'9') => pos += 1,
-        _ => return Err(fault(input, "No number after minus sign", pos)),
-    }
-    while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
-    if bytes.get(pos) == Some(&b'.') {
-        pos += 1;
-        if !matches!(bytes.get(pos), Some(b'0'..=b'9')) { return Err(fault(input, "Unterminated fractional number", pos)); }
-        while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
-    }
-    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
-        pos += 1;
-        if matches!(bytes.get(pos), Some(b'+' | b'-')) { pos += 1; }
-        if !matches!(bytes.get(pos), Some(b'0'..=b'9')) { return Err(fault(input, "Exponent part is missing a number", pos)); }
-        while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
-    }
-    Ok(pos)
-}
 enum ParsedStr<'a> {
     Ascii(&'a str),
     Plain(&'a str),
@@ -879,6 +852,28 @@ fn parse_string_impl(
     heap.strings.restore_parse_text(taken);
     heap.roots.pop_frame(base);
     result
+}
+
+#[optimize(size)]
+pub(crate) fn validate_json_primitive_impl(input: &str) -> Result<(), JsError> {
+    let trimmed = input.trim_matches(|character| matches!(character, ' ' | '\t' | '\n' | '\r'));
+    if input.is_empty() || trimmed != input {
+        return Err(JsError::new(
+            ErrorKind::SyntaxError,
+            "invalid JSON.rawJSON text",
+        ));
+    }
+    let bytes = input.as_bytes();
+    if matches!(bytes[0], b'{' | b'[') {
+        return Err(JsError::new(
+            ErrorKind::SyntaxError,
+            "JSON.rawJSON requires a primitive value",
+        ));
+    }
+    let mut heap = Heap::new();
+    let mut atoms = AtomTable::new();
+    let _ = parse_impl(input, &mut heap, &mut atoms, None, None, None, None)?;
+    Ok(())
 }
 
 #[rustfmt::skip]

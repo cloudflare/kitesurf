@@ -586,15 +586,20 @@ impl<T: BufferBytes> Arena<T> {
         let last = self.slots.iter().rposition(Option::is_some);
         let len = last.unwrap_or(0) + 1;
         self.slots.truncate(len);
-        self.slots.shrink_to_fit();
+        let shrink = capacity >= len.saturating_mul(4);
+        if shrink {
+            self.slots.shrink_to_fit();
+        }
         self.meta.free.clear();
         for raw in (1..len as u32).rev() {
             if self.get_raw(raw).is_none() {
                 self.meta.free.push(raw);
             }
         }
-        self.meta.free.shrink_to_fit();
-        self.meta.scratch.shrink_to_fit();
+        if shrink {
+            self.meta.free.shrink_to_fit();
+            self.meta.scratch.shrink_to_fit();
+        }
         self.meta.finish_trim(len);
     }
 

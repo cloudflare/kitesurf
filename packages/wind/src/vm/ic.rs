@@ -251,7 +251,7 @@ pub(super) fn can_transition(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) 
     kind == ObjectKind::Ordinary || can_transition_other(vm, kind, flags, atom)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn can_transition_raw(vm: &Vm, word3: u64, atom: Atom) -> bool {
     let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
     let flags = (word3 as u16) & !FLAG_CLEAN;

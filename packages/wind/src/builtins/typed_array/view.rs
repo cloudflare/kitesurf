@@ -12,18 +12,17 @@ use crate::bigint::BigInt;
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::convert::to_primitive;
-use crate::builtins::meta::{MethodImpl, define_method_native};
-use crate::builtins::object::{define_data, set_function_meta};
+use crate::builtins::meta::{install_builtin_ctor, install_prop_table};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
 pub(super) use crate::builtins::typed_array_ops::{range_error as re, type_error as te};
-use crate::builtins::{R, alloc_proto, arg, ctor, set_prop, to_bool, to_num, with_roots};
+use crate::builtins::{R, alloc_proto, arg, to_bool, to_num, with_roots};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ArrayBufferData, ObjHeader, ObjectKind, SlabClass, TypedArrayData};
 use crate::host::HostHooks;
-use crate::shape::{DictObject, PropertyFlags};
+use crate::shape::DictObject;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::{NativeFnPtr, Vm, get_property};
+use crate::vm::{Vm, get_property};
 
 /// `TypedArrayData::kind` sentinel stored by DataView instances.
 pub(super) const VIEW_KIND: u8 = u8::MAX;
@@ -247,60 +246,6 @@ pub(super) fn dict_proto(vm: &mut Vm, parent: Option<ObjectId>) -> ObjectId {
     vm.heap.set_header(id, &header);
     id
 }
-/// Defines a getter accessor on a dictionary-mode prototype.
-#[inline(never)]
-#[optimize(size)]
-pub(super) fn define_getter(vm: &mut Vm, obj: ObjectId, name: &str, func: NativeFnPtr) -> Value {
-    let atom = vm.atoms.intern(name);
-    install_getter_atom(vm, obj, atom, &format!("get {name}"), func)
-}
-/// Defines a getter accessor under an explicit atom and function display name.
-#[rustfmt::skip]
-pub(super) fn install_getter_atom(
-    vm: &mut Vm,
-    obj: ObjectId,
-    atom: Atom,
-    display: &str,
-    func: NativeFnPtr,
-) -> Value {
-    let native = vm.register_native(atom, func);
-    set_function_meta(vm, native, display, 0);
-    let header = vm.heap.header(obj);
-    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
-        let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
-        dict.insert(atom, flags, native, Value::UNDEFINED);
-    }
-    native
-}
-/// Registers a non-constructor method with an explicit spec `length`.
-#[rustfmt::skip]
-pub(super) fn install_method_with_length(
-    vm: &mut Vm,
-    target: Value,
-    name: &str,
-    func: NativeFnPtr,
-    length: u32,
-) {
-    let Some(id) = target.as_object() else {
-        return;
-    };
-    let atom = vm.atoms.intern(name);
-    let Some(native) = define_method_native(vm, atom, name, MethodImpl::Direct(func), length)
-    else {
-        return;
-    };
-    let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let _ = define_data(vm, id, atom, Value::from_object(native), flags);
-}
-
-/// Records a constructor payload tag on a native constructor object.
-pub(super) fn tag_ctor(vm: &mut Vm, value: Value, tag: u64) {
-    if let Some(id) = value.as_object() {
-        let mut header = vm.heap.header(id);
-        header.payload = tag;
-        vm.heap.set_header(id, &header);
-    }
-}
 /// Returns the native constructor receiver id when its payload tag matches.
 pub(super) fn ctor_id(vm: &Vm, this: Value, expected: u64) -> R<ObjectId> {
     let id = this
@@ -397,13 +342,6 @@ pub(super) fn require_ctor_context(
         return Ok(());
     }
     Err(te("constructor requires new"))
-}
-
-pub(super) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
-    if let Some(id) = ctor.as_object() {
-        let atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(vm, id, atom, Value::from_object(proto), PropertyFlags::NONE);
-    }
 }
 
 pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
@@ -703,6 +641,8 @@ pub(super) fn read_values(
 use super::buffer::{dv_buffer, dv_byte_length, dv_byte_offset, dv_ctor, register_dv_methods};
 
 /// Installs the DataView prototype, methods, and constructor.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install_data_view(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -710,14 +650,19 @@ pub(super) fn install_data_view(
 ) -> ObjectId {
     let proto = dict_proto(vm, object_proto);
     let proto_value = Value::from_object(proto);
-    define_getter(vm, proto, "buffer", dv_buffer);
-    define_getter(vm, proto, "byteLength", dv_byte_length);
-    define_getter(vm, proto, "byteOffset", dv_byte_offset);
-    register_dv_methods(vm, proto_value);
-    let ctor_value = ctor(vm, host, "DataView", dv_ctor, Some(proto));
-    tag_ctor(vm, ctor_value, TAG_DV);
-    set_prop(vm, host, proto_value, "constructor", ctor_value);
-    lock_ctor_prototype(vm, ctor_value, proto);
+    install_prop_table(
+        vm,
+        host,
+        proto_value,
+        &[],
+        &[
+            ("buffer", dv_buffer),
+            ("byteLength", dv_byte_length),
+            ("byteOffset", dv_byte_offset),
+        ],
+    );
+    register_dv_methods(vm, host, proto_value);
+    let _ = install_builtin_ctor(vm, host, "DataView", dv_ctor, proto, Some(TAG_DV), false);
     base64_hex::install(vm, host);
     proto
 }
@@ -763,55 +708,33 @@ pub(crate) fn iteration_length(vm: &Vm, value: Value) -> R<Option<u64>> {
     Ok(Some(u64::from(ta_checked(vm, value)?.view.length)))
 }
 
-value_getter!(ta_buffer, |vm, _host, this| {
+pub(super) fn ta_buffer(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     Ok(Value::from_object(resolve_ta(vm, this)?.buf))
-});
-#[derive(Clone, Copy)]
-enum TaField {
-    Length,
-    ByteLength,
-    ByteOffset,
 }
-fn ta_field(vm: &mut Vm, host: HostRef<'_>, this: Value, field: TaField) -> R<f64> {
+
+/// Reads a TypedArray field by magic tag: 0 length, 1 byteLength, 2 byteOffset.
+pub(super) fn ta_field_getter(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    _: &[Value],
+    magic: u16,
+) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     let value = if !data.is_detached() && !parts.oob {
-        match field {
-            TaField::Length => parts.view.length,
-            TaField::ByteLength => parts.view.length.saturating_mul(parts.kind.elem_size()),
-            TaField::ByteOffset => parts.view.byte_offset,
+        match magic {
+            0 => parts.view.length,
+            1 => parts.view.length.saturating_mul(parts.kind.elem_size()),
+            _ => parts.view.byte_offset,
         }
     } else {
         0
     };
-    Ok(f64::from(value))
+    Ok(Value::from_number(f64::from(value)))
 }
-value_getter!(ta_byte_length, |vm, host, this| {
-    Ok(Value::from_number(ta_field(
-        vm,
-        host,
-        this,
-        TaField::ByteLength,
-    )?))
-});
-value_getter!(ta_byte_offset, |vm, host, this| {
-    Ok(Value::from_number(ta_field(
-        vm,
-        host,
-        this,
-        TaField::ByteOffset,
-    )?))
-});
-value_getter!(ta_length, |vm, host, this| {
-    Ok(Value::from_number(ta_field(
-        vm,
-        host,
-        this,
-        TaField::Length,
-    )?))
-});
 
 pub(super) fn ta_at(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
@@ -921,19 +844,19 @@ fn reverse_chunks(bytes: &mut [u8], size: usize) {
     }
 }
 
+/// Copies a view's element bytes out of its buffer.
+pub(super) fn copy_view_bytes(vm: &mut Vm, host: HostRef<'_>, parts: &ResolvedView) -> R<Vec<u8>> {
+    let size = parts.kind.elem_size() as usize;
+    let len = (parts.view.length as usize)
+        .checked_mul(size)
+        .ok_or_else(|| re("TypedArray length too large"))?;
+    copy_bytes(vm, host, parts.buf, parts.view.byte_offset as usize, len)
+}
+
 pub(super) fn ta_reversed(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let size = parts.kind.elem_size() as usize;
-    let byte_len = (parts.view.length as usize)
-        .checked_mul(size)
-        .ok_or_else(|| re("TypedArray length too large"))?;
-    let mut bytes = copy_bytes(
-        vm,
-        host,
-        parts.buf,
-        parts.view.byte_offset as usize,
-        byte_len,
-    )?;
+    let mut bytes = copy_view_bytes(vm, host, &parts)?;
     reverse_chunks(&mut bytes, size);
     let proto = typed_array_proto_for_kind(vm, host, parts.kind);
     alloc_ta_from_bytes(vm, parts.kind, proto, bytes)

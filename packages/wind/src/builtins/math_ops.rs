@@ -7,6 +7,7 @@
 #[cfg(not(any(feature = "local-math-cold", feature = "host-delegation")))]
 compile_error!("Cold Math kernels need local-math-cold or host-delegation");
 
+#[cfg(feature = "local-math-cold")]
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
 use crate::bigint::{BigInt, Sign};
 
@@ -26,6 +27,7 @@ fn keep_special(x: f64, kernel: impl Fn(f64) -> f64) -> f64 {
 }
 
 /// Applies an odd kernel that is undefined at infinity.
+#[cfg(feature = "local-math-cold")]
 #[inline]
 fn odd_kernel(x: f64, kernel: impl Fn(f64) -> f64) -> f64 {
     if x.is_nan() || x == 0.0 {
@@ -34,12 +36,14 @@ fn odd_kernel(x: f64, kernel: impl Fn(f64) -> f64) -> f64 {
     if x.is_infinite() { f64::NAN } else { kernel(x) }
 }
 
+#[cfg(feature = "local-math-cold")]
 enum LogBase {
     Natural,
     Ten,
     Two,
 }
 
+#[cfg(feature = "local-math-cold")]
 #[inline]
 fn log_common(x: f64, base: LogBase) -> f64 {
     if x.is_nan() || x == f64::INFINITY {
@@ -65,10 +69,12 @@ pub fn abs(x: f64) -> f64 {
     x.abs()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn acos(x: f64) -> f64 {
     x.acos()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn acosh(x: f64) -> f64 {
     if x.is_nan() || x == f64::INFINITY {
         return x;
@@ -85,6 +91,7 @@ pub fn acosh(x: f64) -> f64 {
     x.acosh()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn asin(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
@@ -95,6 +102,7 @@ pub fn asin(x: f64) -> f64 {
     x.asin()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn asinh(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 || x.is_infinite() {
         return x;
@@ -107,6 +115,7 @@ pub fn asinh(x: f64) -> f64 {
     x.asinh()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn atan(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
@@ -114,6 +123,7 @@ pub fn atan(x: f64) -> f64 {
     x.atan()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn atanh(x: f64) -> f64 {
     const V8_NAN: f64 = f64::from_bits(0x7ff4_0000_0000_0000);
     const TINY: f64 = f64::from_bits(0x3e30_0000_0000_0000);
@@ -142,6 +152,7 @@ pub fn atanh(x: f64) -> f64 {
     if x < 0.0 { -result } else { result }
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn atan2(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {
         return f64::NAN;
@@ -172,6 +183,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
     y.atan2(x)
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn cbrt(x: f64) -> f64 {
     keep_special(x, f64::cbrt)
 }
@@ -184,6 +196,7 @@ pub fn clz32(x: u32) -> u32 {
     x.leading_zeros()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn cos(x: f64) -> f64 {
     if x.is_nan() || x.is_infinite() {
         return f64::NAN;
@@ -194,6 +207,7 @@ pub fn cos(x: f64) -> f64 {
     x.cos()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn cosh(x: f64) -> f64 {
     if x.is_nan() {
         return x;
@@ -207,6 +221,7 @@ pub fn cosh(x: f64) -> f64 {
     x.cosh()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn exp(x: f64) -> f64 {
     if x.is_nan() || x == f64::INFINITY {
         return x;
@@ -220,6 +235,7 @@ pub fn exp(x: f64) -> f64 {
     x.exp()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn expm1(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 || x == f64::INFINITY {
         return x;
@@ -308,6 +324,7 @@ fn round_shift_half_even(value: u64, shift: u32) -> u64 {
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn hypot(values: &[f64]) -> f64 {
     if values.iter().any(|value| value.is_infinite()) {
         return f64::INFINITY;
@@ -341,10 +358,12 @@ pub fn imul(a: i32, b: i32) -> i32 {
     a.wrapping_mul(b)
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn log(x: f64) -> f64 {
     log_common(x, LogBase::Natural)
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn log1p(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 || x == f64::INFINITY {
         return x;
@@ -358,10 +377,12 @@ pub fn log1p(x: f64) -> f64 {
     x.ln_1p()
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn log10(x: f64) -> f64 {
     log_common(x, LogBase::Ten)
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn log2(x: f64) -> f64 {
     log_common(x, LogBase::Two)
 }
@@ -474,10 +495,12 @@ pub fn sign(x: f64) -> f64 {
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn sin(x: f64) -> f64 {
     odd_kernel(x, f64::sin)
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn sinh(x: f64) -> f64 {
     keep_special(x, f64::sinh)
 }
@@ -492,10 +515,12 @@ pub fn sqrt(x: f64) -> f64 {
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn tan(x: f64) -> f64 {
     odd_kernel(x, f64::tan)
 }
 
+#[cfg(feature = "local-math-cold")]
 pub fn tanh(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
@@ -618,7 +643,7 @@ fn dyadic_to_f64(total: &BigInt) -> f64 {
     f64::from_bits(sign_mask | (field << 52) | fraction)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "local-math-cold"))]
 mod tests {
     use super::*;
 

@@ -359,6 +359,7 @@ fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
     ))
 }
 
+#[optimize(size)]
 pub(super) fn sort_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -387,6 +388,7 @@ pub(super) fn sort_array_like(
     sort_generic(vm, host, target, comparator, len)
 }
 
+#[optimize(size)]
 pub(super) fn sort(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

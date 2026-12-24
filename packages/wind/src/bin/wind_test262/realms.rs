@@ -7,7 +7,6 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use smallvec::SmallVec;
 use wind::builtins::install_bootstrap_realm;
 use wind::builtins::proxy::proxy_get_prototype_of;
 use wind::compiler::compile_script;
@@ -667,7 +666,7 @@ pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sourc
         vm.attach_source(first, source);
         chunk
     };
-    let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues: SmallVec::new(), home: None });
+    let index = vm.heap.alloc_closure(ClosureData { chunk: Some(chunk), env: None, upvalues: Vec::new(), home: None });
     let mut header = ObjHeader::new(wind::ObjectKind::Closure); header.proto = vm.intrinsics.function_proto; header.flags |= FLAG_CALLABLE;
     let id = vm.heap.alloc_object(SlabClass::Class0, header); let callee = Value::from_object(id); vm.heap.keep_alive_until_job_end(callee);
     let mut patched = vm.heap.header(id); patched.payload = u64::from(index); vm.heap.set_header(id, &patched);

@@ -28,6 +28,7 @@ use crate::module::rewrite::{
 use crate::parser::parse_script_with_proposals;
 use crate::realm::{Intrinsics, Realm};
 use crate::value::Value;
+use crate::SmallMap;
 use crate::vm::{Vm, get_property, set_property};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -93,8 +94,8 @@ pub struct ModuleRuntime {
     graph: ModuleGraph,
     prepared: Prepared,
     modules: Modules,
-    namespaces: FxHashMap<ModuleId, Value>,
-    deferred_namespaces: FxHashMap<ModuleId, Value>,
+    namespaces: SmallMap<ModuleId, Value>,
+    deferred_namespaces: SmallMap<ModuleId, Value>,
     deferred_helpers: Vec<ModuleId>,
     host_base: u32,
     seed: u32,
@@ -107,8 +108,8 @@ impl Default for ModuleRuntime {
             graph: ModuleGraph::default(),
             prepared: Prepared::default(),
             modules: Modules::default(),
-            namespaces: FxHashMap::default(),
-            deferred_namespaces: FxHashMap::default(),
+            namespaces: SmallMap::default(),
+            deferred_namespaces: SmallMap::default(),
             deferred_helpers: Vec::new(),
             host_base: next_host_base(),
             seed: 0,

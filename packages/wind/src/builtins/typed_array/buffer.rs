@@ -10,13 +10,15 @@ use super::view::{
     alloc_immutable_buffer_parts, alloc_view_flags, bounded_trunc, buffer_byte_len,
     buffer_is_immutable, buffer_is_shared, buffer_meta, buffer_mut, buffer_ref, buffer_state,
     ctor_or_super_proto, dv_bounds, element_to_value, external_buffer_call, external_buffer_handle,
-    install_method_with_length, norm_rel, re, require_ctor_context, species_constructor,
-    sync_buffer_views, sync_external_buffer, te, to_index, value_to_element,
+    norm_rel, re, require_ctor_context, species_constructor, sync_buffer_views,
+    sync_external_buffer, te, to_index, value_to_element,
 };
+use crate::builtins::meta::{MethodSpec, install_methods};
+use crate::builtins::object::b;
 use crate::builtins::proxy::is_constructor_value;
 use crate::builtins::typed_array_ops::data_view;
 use crate::builtins::typed_array_ops::{TypedArrayKind as Kind, TypedElement};
-use crate::builtins::{FALSE, R, TRUE, arg, to_bool, with_roots};
+use crate::builtins::{R, arg, to_bool, with_roots};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
@@ -114,14 +116,11 @@ enum DvOp {
     Set(TypedElement),
 }
 
-fn dv_access(
-    vm: &mut Vm,
-    host: HostRef<'_>,
-    this: Value,
-    args: &[Value],
-    kind: Kind,
-    set: bool,
-) -> R<Value> {
+fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
+    let Some(kind) = Kind::from_code((magic / 2) as u8) else {
+        return Err(te("invalid DataView kind"));
+    };
+    let set = magic & 1 != 0;
     let (buf, _, _) = super::view::resolve_dv(vm, this)?;
     if set && buffer_is_immutable(vm, buf) {
         return Err(te("immutable ArrayBuffer"));
@@ -182,37 +181,48 @@ fn dv_access(
     }
 }
 
-macro_rules! dv_accessors {
-    ($($get:ident, $set:ident, $gn:literal, $sn:literal => $kind:ident;)+) => {
-        $(
-            fn $get(vm: &mut Vm, h: HostRef<'_>, this: Value, a: &[Value]) -> R<Value> {
-                dv_access(vm, h, this, a, Kind::$kind, false)
-            }
-            fn $set(vm: &mut Vm, h: HostRef<'_>, this: Value, a: &[Value]) -> R<Value> {
-                dv_access(vm, h, this, a, Kind::$kind, true)
-            }
-        )+
-        pub(super) fn register_dv_methods(vm: &mut Vm, p: Value) {
-            $(
-                install_method_with_length(vm, p, $gn, $get, 1);
-                install_method_with_length(vm, p, $sn, $set, 2);
-            )+
-        }
-    };
+const fn dv_magic(kind: Kind, set: bool) -> u16 {
+    kind.code() as u16 * 2 + if set { 1 } else { 0 }
 }
 
-dv_accessors! {
-    dv_get_int8, dv_set_int8, "getInt8", "setInt8" => Int8;
-    dv_get_uint8, dv_set_uint8, "getUint8", "setUint8" => Uint8;
-    dv_get_int16, dv_set_int16, "getInt16", "setInt16" => Int16;
-    dv_get_uint16, dv_set_uint16, "getUint16", "setUint16" => Uint16;
-    dv_get_int32, dv_set_int32, "getInt32", "setInt32" => Int32;
-    dv_get_uint32, dv_set_uint32, "getUint32", "setUint32" => Uint32;
-    dv_get_float16, dv_set_float16, "getFloat16", "setFloat16" => Float16;
-    dv_get_float32, dv_set_float32, "getFloat32", "setFloat32" => Float32;
-    dv_get_float64, dv_set_float64, "getFloat64", "setFloat64" => Float64;
-    dv_get_big_int64, dv_set_big_int64, "getBigInt64", "setBigInt64" => BigInt64;
-    dv_get_big_uint64, dv_set_big_uint64, "getBigUint64", "setBigUint64" => BigUint64;
+/// DataView accessors in installation order; magic is `kind * 2 + is_set`.
+const DV_METHODS: &[MethodSpec] = &[
+    MethodSpec::magic_named("getInt8", dv_access, dv_magic(Kind::Int8, false), 1),
+    MethodSpec::magic_named("setInt8", dv_access, dv_magic(Kind::Int8, true), 2),
+    MethodSpec::magic_named("getUint8", dv_access, dv_magic(Kind::Uint8, false), 1),
+    MethodSpec::magic_named("setUint8", dv_access, dv_magic(Kind::Uint8, true), 2),
+    MethodSpec::magic_named("getInt16", dv_access, dv_magic(Kind::Int16, false), 1),
+    MethodSpec::magic_named("setInt16", dv_access, dv_magic(Kind::Int16, true), 2),
+    MethodSpec::magic_named("getUint16", dv_access, dv_magic(Kind::Uint16, false), 1),
+    MethodSpec::magic_named("setUint16", dv_access, dv_magic(Kind::Uint16, true), 2),
+    MethodSpec::magic_named("getInt32", dv_access, dv_magic(Kind::Int32, false), 1),
+    MethodSpec::magic_named("setInt32", dv_access, dv_magic(Kind::Int32, true), 2),
+    MethodSpec::magic_named("getUint32", dv_access, dv_magic(Kind::Uint32, false), 1),
+    MethodSpec::magic_named("setUint32", dv_access, dv_magic(Kind::Uint32, true), 2),
+    MethodSpec::magic_named("getFloat16", dv_access, dv_magic(Kind::Float16, false), 1),
+    MethodSpec::magic_named("setFloat16", dv_access, dv_magic(Kind::Float16, true), 2),
+    MethodSpec::magic_named("getFloat32", dv_access, dv_magic(Kind::Float32, false), 1),
+    MethodSpec::magic_named("setFloat32", dv_access, dv_magic(Kind::Float32, true), 2),
+    MethodSpec::magic_named("getFloat64", dv_access, dv_magic(Kind::Float64, false), 1),
+    MethodSpec::magic_named("setFloat64", dv_access, dv_magic(Kind::Float64, true), 2),
+    MethodSpec::magic_named("getBigInt64", dv_access, dv_magic(Kind::BigInt64, false), 1),
+    MethodSpec::magic_named("setBigInt64", dv_access, dv_magic(Kind::BigInt64, true), 2),
+    MethodSpec::magic_named(
+        "getBigUint64",
+        dv_access,
+        dv_magic(Kind::BigUint64, false),
+        1,
+    ),
+    MethodSpec::magic_named(
+        "setBigUint64",
+        dv_access,
+        dv_magic(Kind::BigUint64, true),
+        2,
+    ),
+];
+
+pub(super) fn register_dv_methods(vm: &mut Vm, host: HostRef<'_>, p: Value) {
+    install_methods(vm, host, p, DV_METHODS);
 }
 
 fn buffer_receiver(vm: &Vm, this: Value, shared: bool) -> R<ObjectId> {
@@ -312,45 +322,37 @@ fn buffer_info(
     Ok((len, detached, resizable, growable, max))
 }
 
-value_getter!(ab_byte_length, |vm, host, this| {
-    let (len, detached, ..) = buffer_info(vm, host, this, false)?;
-    Ok(Value::from_number(if detached { 0.0 } else { len as f64 }))
-});
-value_getter!(ab_max_byte_length, |vm, host, this| {
-    let (len, detached, resizable, _, max) = buffer_info(vm, host, this, false)?;
-    let max = if resizable { max } else { len as u32 };
-    let max = if detached { 0 } else { max };
-    Ok(Value::from_number(f64::from(max)))
-});
-value_getter!(ab_resizable, |vm, host, this| {
-    let (_, _, resizable, _, _) = buffer_info(vm, host, this, false)?;
-    Ok(if resizable { TRUE } else { FALSE })
-});
-value_getter!(ab_detached, |vm, host, this| {
-    let (_, detached, _, _, _) = buffer_info(vm, host, this, false)?;
-    Ok(if detached { TRUE } else { FALSE })
-});
-value_getter!(ab_immutable, |vm, _host, this| {
-    let id = buffer_receiver(vm, this, false)?;
-    Ok(if buffer_is_immutable(vm, id) {
-        TRUE
-    } else {
-        FALSE
+/// Reads a buffer field by magic tag: 0/5 byteLength, 1/6 maxByteLength,
+/// 2 resizable, 3 detached, 4 immutable, 7 growable.
+pub(super) fn buffer_field_getter(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    _: &[Value],
+    magic: u16,
+) -> R<Value> {
+    if magic == 4 {
+        let id = buffer_receiver(vm, this, false)?;
+        return Ok(b(buffer_is_immutable(vm, id)));
+    }
+    let shared = magic >= 5;
+    let (len, detached, resizable, growable, max) = buffer_info(vm, host, this, shared)?;
+    Ok(match magic {
+        0 => Value::from_number(if detached { 0.0 } else { len as f64 }),
+        1 => {
+            let max = if resizable { max } else { len as u32 };
+            Value::from_number(f64::from(if detached { 0 } else { max }))
+        }
+        2 => b(resizable),
+        3 => b(detached),
+        5 => Value::from_number(len as f64),
+        6 => {
+            let max = if growable { max } else { len as u32 };
+            Value::from_number(f64::from(max))
+        }
+        _ => b(growable),
     })
-});
-value_getter!(sab_byte_length, |vm, host, this| {
-    let (len, _, _, _, _) = buffer_info(vm, host, this, true)?;
-    Ok(Value::from_number(len as f64))
-});
-value_getter!(sab_max_byte_length, |vm, host, this| {
-    let (len, _, _, growable, max) = buffer_info(vm, host, this, true)?;
-    let max = if growable { max } else { len as u32 };
-    Ok(Value::from_number(f64::from(max)))
-});
-value_getter!(sab_growable, |vm, host, this| {
-    let (_, _, _, growable, _) = buffer_info(vm, host, this, true)?;
-    Ok(if growable { TRUE } else { FALSE })
-});
+}
 
 fn buffer_slice(
     vm: &mut Vm,
@@ -597,7 +599,7 @@ pub(super) fn ab_is_view(vm: &mut Vm, _: HostRef<'_>, _: Value, args: &[Value]) 
     let is_view = arg(args, 0)
         .as_object()
         .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::TypedArray);
-    Ok(if is_view { TRUE } else { FALSE })
+    Ok(b(is_view))
 }
 
 pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {

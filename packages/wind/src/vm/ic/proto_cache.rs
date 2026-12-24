@@ -702,7 +702,8 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         return Some(Found::Data(value));
     }
-    if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom) {
+    if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
+    {
         return Some(Found::Accessor(accessor));
     }
     let (owner, found) = resolve(vm, start, atom)?;

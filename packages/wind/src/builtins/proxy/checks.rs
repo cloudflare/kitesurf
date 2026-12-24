@@ -14,7 +14,8 @@ use super::super::reflect::{
 use super::array_like::{MAX_ITEMS, copy_elements};
 use super::{key_text, key_to_atom, quoted_value, same_value, type_error};
 use crate::atom::Atom;
-use crate::builtins::{Host, R, err, sval, to_num, with_roots};
+use crate::builtins::array::length_of;
+use crate::builtins::{Host, R, err, sval, with_roots};
 use crate::error::{ErrorKind, error_parts};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
@@ -244,6 +245,25 @@ pub(crate) fn from_property_descriptor(
     })
 }
 
+fn array_like_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
+    let length = length_of(vm, host, value)?;
+    if length > MAX_ITEMS as u64 {
+        return Err(err(ErrorKind::RangeError, "array-like is too large"));
+    }
+    Ok(length as u32)
+}
+
+fn require_key(vm: &Vm, item: Value) -> R<()> {
+    if item.is_string() || item.is_symbol() {
+        return Ok(());
+    }
+    let text = value_text(vm, item);
+    Err(error_parts(
+        ErrorKind::TypeError,
+        &[text.as_str(), " is not a valid property name"],
+    ))
+}
+
 pub(crate) fn create_list_from_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -253,30 +273,15 @@ pub(crate) fn create_list_from_array_like(
     if !value.is_object() {
         return Err(type_error("CreateListFromArrayLike called on non-object"));
     }
-    let is_key = |item: &Value| item.is_string() || item.is_symbol();
     if let Some(list) = copy_elements(vm, value) {
-        if keys_only && let Some(&item) = list.iter().find(|item| !is_key(item)) {
-            let text = value_text(vm, item);
-            return Err(error_parts(
-                ErrorKind::TypeError,
-                &[text.as_str(), " is not a valid property name"],
-            ));
+        if keys_only {
+            for &item in &list {
+                require_key(vm, item)?;
+            }
         }
         return Ok(list);
     }
-    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let length_atom = Atom::LENGTH;
-    let length_value = object_get(vm, host, value, length_atom, value)?;
-    let number = to_num(vm, host, length_value)?;
-    let length = if number.is_nan() {
-        0.0
-    } else {
-        number.max(0.0).trunc().min(MAX_SAFE)
-    };
-    if length > MAX_ITEMS as f64 {
-        return Err(err(ErrorKind::RangeError, "array-like is too large"));
-    }
-    let count = length as u32;
+    let count = array_like_length(vm, host, value)?;
     let mut list: Vec<Value> = Vec::with_capacity(count as usize);
     with_roots(vm, |vm| {
         vm.root_temp(value);
@@ -284,12 +289,8 @@ pub(crate) fn create_list_from_array_like(
             let key = sval(vm, &index.to_string());
             let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;
-            if keys_only && !is_key(&item) {
-                let text = value_text(vm, item);
-                return Err(error_parts(
-                    ErrorKind::TypeError,
-                    &[text.as_str(), " is not a valid property name"],
-                ));
+            if keys_only {
+                require_key(vm, item)?;
             }
             vm.root_temp(item);
             list.push(item);

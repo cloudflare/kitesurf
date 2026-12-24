@@ -22,6 +22,8 @@ pub(super) fn bootstrap_placeholder(
 }
 
 /// Installs the minimal core realm and returns the intrinsic prototype table.
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn install(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

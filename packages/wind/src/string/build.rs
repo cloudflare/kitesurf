@@ -53,8 +53,25 @@ impl TextBuilder {
 
     pub(crate) fn try_reserve(&mut self, more: usize) -> bool {
         match &mut self.units {
-            Units::Latin1(bytes) => bytes.try_reserve(more).is_ok(),
-            Units::Utf16(units) => units.try_reserve(more).is_ok(),
+            Units::Latin1(bytes) => {
+                if !bytes.spilled() {
+                    return bytes.try_reserve(more).is_ok();
+                }
+                let needed = bytes.len().saturating_add(more);
+                if needed <= bytes.capacity() {
+                    return true;
+                }
+                let target = needed.max(bytes.capacity().saturating_mul(2)).max(256);
+                bytes.try_reserve(target - bytes.len()).is_ok()
+            }
+            Units::Utf16(units) => {
+                let needed = units.len().saturating_add(more);
+                if needed <= units.capacity() {
+                    return true;
+                }
+                let target = needed.max(units.capacity().saturating_mul(2)).max(256);
+                units.try_reserve(target - units.len()).is_ok()
+            }
         }
     }
 
@@ -366,10 +383,9 @@ pub(super) const SHORT_JOIN_MAX: usize = 14;
 
 #[inline(always)]
 fn copy_short(buf: &mut [u8; SHORT_JOIN_MAX], pos: &mut usize, bytes: &[u8]) {
-    for &byte in bytes {
-        buf[*pos] = byte;
-        *pos += 1;
-    }
+    let end = *pos + bytes.len();
+    buf[*pos..end].copy_from_slice(bytes);
+    *pos = end;
 }
 
 fn write_ascii_i32(
@@ -437,6 +453,15 @@ fn concat_short_ascii(
         return Some(strings.intern_short_cached(&buf, total));
     }
     Some(strings.alloc_short_ascii(buf, total as u8))
+}
+
+#[cold]
+#[inline(never)]
+fn concat_long(arena: &mut StringArena, left: StringId, right: StringId) -> StringId {
+    let mut out = TextBuilder::default();
+    out.push_string(arena, left);
+    out.push_string(arena, right);
+    out.finish(arena)
 }
 
 impl StringArena {
@@ -525,10 +550,7 @@ impl StringArena {
         if let Some(id) = concat_short_ascii(self, left, right) {
             return Ok(id);
         }
-        let mut out = TextBuilder::default();
-        out.push_string(self, left);
-        out.push_string(self, right);
-        Ok(out.finish(self))
+        Ok(concat_long(self, left, right))
     }
 
     fn add_ascii_i32(&mut self, left: Value, right: Value) -> Option<StringId> {

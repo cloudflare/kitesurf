@@ -46,6 +46,7 @@ fn construct_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> 
     })
 }
 
+#[optimize(size)]
 pub(super) fn reflect_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

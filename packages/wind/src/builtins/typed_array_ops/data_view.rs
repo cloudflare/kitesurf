@@ -191,15 +191,13 @@ pub fn set_value(
 ) -> Res<()> {
     reject_clamped(kind)?;
     let (start, size) = data_view_span(buffer, view, offset, kind)?;
-    let raw = element_to_bits(kind, value)?;
     let owned = buffer
         .owned_mut()
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
     let bytes = owned
         .get_mut(start..start + size)
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    write_ordered(bytes, raw, little_endian);
-    Ok(())
+    set_value_bytes(kind, value, bytes, little_endian)
 }
 
 fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()> {

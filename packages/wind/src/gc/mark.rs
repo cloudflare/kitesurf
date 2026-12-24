@@ -205,6 +205,9 @@ fn hold_open_cells(heap: &Heap, work: &mut Work) {
 }
 
 pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
+    if work.values.capacity() == 0 {
+        work.values.reserve(256);
+    }
     loop {
         while let Some(value) = work.values.pop() {
             mark(heap, work, value);
@@ -290,7 +293,7 @@ fn scan_plain(heap: &Heap, work: &mut Work, index: usize, word0: u64, word3: u64
     let end_slot = first_slot + (((word3 >> 24) & 0xFF) as usize) / 2;
     let slots = heap.cells.get(first_slot..end_slot).unwrap_or(&[]);
     for &bits in slots.as_flattened() {
-        push_slot(&heap.strings, work, Value(bits));
+        push_slot(&heap.marks, &heap.strings, work, Value(bits));
     }
 }
 
@@ -309,12 +312,12 @@ fn scan_array(heap: &mut Heap, work: &mut Work, word0: u64, elements: u32) {
     match heap.elements.settle_raw(elements) {
         Some(ElementsKind::PackedValues(values)) => {
             for &value in values {
-                push_slot(&heap.strings, work, value);
+                push_slot(&heap.marks, &heap.strings, work, value);
             }
         }
         Some(ElementsKind::Sparse(map)) => {
             for &value in map.values() {
-                push_slot(&heap.strings, work, value);
+                push_slot(&heap.marks, &heap.strings, work, value);
             }
         }
         _ => {}
@@ -322,8 +325,13 @@ fn scan_array(heap: &mut Heap, work: &mut Work, word0: u64, elements: u32) {
 }
 
 #[inline(always)]
-fn push_slot(strings: &StringArena, work: &mut Work, value: Value) {
+fn push_slot(marks: &BitSet, strings: &StringArena, work: &mut Work, value: Value) {
     if !value.is_gc_managed() {
+        return;
+    }
+    if let Some(id) = value.as_object()
+        && marks.contains(id.raw())
+    {
         return;
     }
     if let Some(id) = value.as_string()

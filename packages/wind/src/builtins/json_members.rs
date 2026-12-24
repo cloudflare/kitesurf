@@ -367,19 +367,12 @@ fn push_key_byte(bytes: &mut Vec<u8>, byte: u8) {
     match byte {
         b'"' => bytes.extend_from_slice(b"\\\""),
         b'\\' => bytes.extend_from_slice(b"\\\\"),
-        0..=0x1F => push_control_bytes(bytes, byte),
+        0..=0x1F => {
+            let (escape, len) = control_escape(byte);
+            bytes.extend_from_slice(&escape[..len]);
+        }
         _ => bytes.push(byte),
     }
-}
-
-fn push_control_bytes(bytes: &mut Vec<u8>, byte: u8) {
-    if let Some(escape) = control_escape(byte) {
-        bytes.extend_from_slice(escape);
-        return;
-    }
-    bytes.extend_from_slice(b"\\u00");
-    bytes.push(super::HEX[usize::from(byte >> 4)]);
-    bytes.push(super::HEX[usize::from(byte & 0x0F)]);
 }
 
 // A typed array keeps its elements outside the object, and dictionary arrays can hold elements

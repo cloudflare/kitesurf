@@ -41,23 +41,84 @@ pub enum TypedArrayKind {
     BigUint64 = 11,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct KindMeta {
+    pub(crate) kind: TypedArrayKind,
+    size: u32,
+    bigint: bool,
+}
+
+/// Kind metadata indexed by the stable kind code stored in `TypedArrayData::kind`.
+pub(crate) const KIND_TABLE: [KindMeta; 12] = [
+    KindMeta {
+        kind: TypedArrayKind::Int8,
+        size: 1,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Uint8,
+        size: 1,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Uint8Clamped,
+        size: 1,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Int16,
+        size: 2,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Uint16,
+        size: 2,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Int32,
+        size: 4,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Uint32,
+        size: 4,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Float32,
+        size: 4,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Float64,
+        size: 8,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::Float16,
+        size: 2,
+        bigint: false,
+    },
+    KindMeta {
+        kind: TypedArrayKind::BigInt64,
+        size: 8,
+        bigint: true,
+    },
+    KindMeta {
+        kind: TypedArrayKind::BigUint64,
+        size: 8,
+        bigint: true,
+    },
+];
+
 impl TypedArrayKind {
     /// Converts a stored kind byte back into a kind.
     pub const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::Int8),
-            1 => Some(Self::Uint8),
-            2 => Some(Self::Uint8Clamped),
-            3 => Some(Self::Int16),
-            4 => Some(Self::Uint16),
-            5 => Some(Self::Int32),
-            6 => Some(Self::Uint32),
-            7 => Some(Self::Float32),
-            8 => Some(Self::Float64),
-            9 => Some(Self::Float16),
-            10 => Some(Self::BigInt64),
-            11 => Some(Self::BigUint64),
-            _ => None,
+        if (code as usize) < KIND_TABLE.len() {
+            Some(KIND_TABLE[code as usize].kind)
+        } else {
+            None
         }
     }
 
@@ -68,13 +129,12 @@ impl TypedArrayKind {
 
     /// Returns the element size in bytes.
     pub const fn elem_size(self) -> u32 {
-        const SIZES: [u32; 12] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 2, 8, 8];
-        SIZES[self as usize]
+        KIND_TABLE[self as usize].size
     }
 
     /// Returns `true` for BigInt64 and BigUint64 views.
     pub const fn is_bigint(self) -> bool {
-        matches!(self, Self::BigInt64 | Self::BigUint64)
+        KIND_TABLE[self as usize].bigint
     }
 }
 
@@ -440,35 +500,11 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
     match kind {
         TypedArrayKind::Int8 => sort_bytes(span, true),
         TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => sort_bytes(span, false),
-        TypedArrayKind::Int16 => sort_temp(
-            span,
-            length,
-            |b| u16::from_le_bytes([b[0], b[1]]) ^ 0x8000,
-            |b, v: u16| b.copy_from_slice(&(v ^ 0x8000).to_le_bytes()),
-            |v: &mut [u16]| v.sort_unstable(),
-        )?,
-        TypedArrayKind::Uint16 => sort_temp(
-            span,
-            length,
-            |b| u16::from_le_bytes([b[0], b[1]]),
-            |b, v: u16| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [u16]| v.sort_unstable(),
-        )?,
+        TypedArrayKind::Int16 => sort_integers(span, length, 2, true)?,
+        TypedArrayKind::Uint16 => sort_integers(span, length, 2, false)?,
         TypedArrayKind::Float16 => sort_float(span, 2, 0x7C00, 0x03FF, 0x8000)?,
-        TypedArrayKind::Int32 => sort_temp(
-            span,
-            length,
-            |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ 0x8000_0000,
-            |b, v: u32| b.copy_from_slice(&(v ^ 0x8000_0000).to_le_bytes()),
-            |v: &mut [u32]| v.sort_unstable(),
-        )?,
-        TypedArrayKind::Uint32 => sort_temp(
-            span,
-            length,
-            |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            |b, v: u32| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [u32]| v.sort_unstable(),
-        )?,
+        TypedArrayKind::Int32 => sort_integers(span, length, 4, true)?,
+        TypedArrayKind::Uint32 => sort_integers(span, length, 4, false)?,
         TypedArrayKind::Float32 => sort_float(span, 4, 0x7F80_0000, 0x007F_FFFF, 0x8000_0000)?,
         TypedArrayKind::Float64 => sort_float(
             span,
@@ -477,25 +513,8 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
             0x000F_FFFF_FFFF_FFFF,
             0x8000_0000_0000_0000,
         )?,
-        TypedArrayKind::BigInt64 => sort_temp(
-            span,
-            length,
-            |b| {
-                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                    ^ 0x8000_0000_0000_0000
-            },
-            |b, v: u64| {
-                b.copy_from_slice(&(v ^ 0x8000_0000_0000_0000).to_le_bytes());
-            },
-            |v: &mut [u64]| v.sort_unstable(),
-        )?,
-        TypedArrayKind::BigUint64 => sort_temp(
-            span,
-            length,
-            |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            |b, v: u64| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [u64]| v.sort_unstable(),
-        )?,
+        TypedArrayKind::BigInt64 => sort_integers(span, length, 8, true)?,
+        TypedArrayKind::BigUint64 => sort_integers(span, length, 8, false)?,
     }
     Ok(())
 }
@@ -526,24 +545,18 @@ fn sort_bytes(span: &mut [u8], signed: bool) {
     }
 }
 
-fn sort_temp<T: Copy>(
-    span: &mut [u8],
-    length: usize,
-    load: impl Fn(&[u8]) -> T,
-    store: impl Fn(&mut [u8], T),
-    sort: impl FnOnce(&mut [T]),
-) -> Res<()> {
-    let size = core::mem::size_of::<T>();
+fn sort_integers(span: &mut [u8], length: usize, size: usize, signed: bool) -> Res<()> {
+    let sign = if signed { 1u64 << (size * 8 - 1) } else { 0 };
     let mut values = Vec::new();
     values
         .try_reserve_exact(length)
         .map_err(|_| range_error("ArrayBuffer allocation failed"))?;
     for chunk in span.chunks_exact(size) {
-        values.push(load(chunk));
+        values.push(read_le(chunk) ^ sign);
     }
-    sort(&mut values);
+    values.sort_unstable();
     for (chunk, value) in span.chunks_exact_mut(size).zip(values.iter()) {
-        store(chunk, *value);
+        write_le(chunk, *value ^ sign);
     }
     Ok(())
 }

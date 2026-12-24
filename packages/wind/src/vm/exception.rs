@@ -167,8 +167,9 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
         });
     }
     super::call::store_pc(vm, instruction_pc + 1);
-    vm.pending_thrown_error = Some(error.clone());
-    vm.pending_throw = Some(make_error_value(vm, &error));
+    let value = make_error_value(vm, &error);
+    vm.pending_thrown_error = Some(error);
+    vm.pending_throw = Some(value);
     propagate(vm, instruction_pc)
 }
 

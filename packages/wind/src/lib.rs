@@ -26,6 +26,7 @@ pub(crate) mod nesting;
 pub mod parser;
 pub mod realm;
 pub mod shape;
+mod small_map;
 pub mod string;
 mod tuning;
 pub mod value;
@@ -168,6 +169,7 @@ pub fn eval_fresh_with_options(
     engine.eval_script(src)
 }
 
+pub(crate) use small_map::SmallMap;
 pub use atom::{Atom, AtomTable};
 pub use error::{ErrorKind, JsError, Span};
 pub use gc::{collect, GcStats, GrayGraphSnapshot, RootScope, RootStack};

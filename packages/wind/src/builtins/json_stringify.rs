@@ -507,32 +507,31 @@ pub(super) fn write_utf16_json(out: &mut TextBuilder, units: &[u16]) {
     out.push_byte(b'"');
 }
 
-pub(super) fn control_escape(byte: u8) -> Option<&'static [u8]> {
+pub(super) fn control_escape(byte: u8) -> ([u8; 6], usize) {
     match byte {
-        0x08 => Some(b"\\b"),
-        0x09 => Some(b"\\t"),
-        0x0A => Some(b"\\n"),
-        0x0C => Some(b"\\f"),
-        0x0D => Some(b"\\r"),
-        _ => None,
+        0x08 => (*b"\\b\0\0\0\0", 2),
+        0x09 => (*b"\\t\0\0\0\0", 2),
+        0x0A => (*b"\\n\0\0\0\0", 2),
+        0x0C => (*b"\\f\0\0\0\0", 2),
+        0x0D => (*b"\\r\0\0\0\0", 2),
+        _ => (
+            [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                super::HEX[usize::from(byte >> 4)],
+                super::HEX[usize::from(byte & 0x0F)],
+            ],
+            6,
+        ),
     }
 }
 
 #[optimize(size)]
 fn push_control_escape(out: &mut TextBuilder, byte: u8) {
-    if let Some(escape) = control_escape(byte) {
-        out.push_latin1(escape);
-        return;
-    }
-    let escape = [
-        b'\\',
-        b'u',
-        b'0',
-        b'0',
-        super::HEX[usize::from(byte >> 4)],
-        super::HEX[usize::from(byte & 0x0F)],
-    ];
-    out.push_latin1(&escape);
+    let (escape, len) = control_escape(byte);
+    out.push_latin1(&escape[..len]);
 }
 
 fn push_ascii_escape(out: &mut TextBuilder, byte: u8) {

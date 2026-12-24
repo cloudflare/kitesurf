@@ -50,6 +50,7 @@ fn collect_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) ->
     Ok(values)
 }
 
+#[cfg(feature = "local-math-cold")]
 const UNARY_KERNELS: [fn(f64) -> f64; 20] = [
     math_ops::acos,
     math_ops::acosh,
@@ -73,6 +74,21 @@ const UNARY_KERNELS: [fn(f64) -> f64; 20] = [
     math_ops::tanh,
 ];
 
+#[cfg(not(feature = "local-math-cold"))]
+#[rustfmt::skip]
+const UNARY_NAMES: [&str; 20] = [
+    "acos", "acosh", "asin", "asinh", "atan", "atanh", "cbrt", "cos",
+    "cosh", "exp", "expm1", "fround", "log", "log1p", "log10", "log2",
+    "sin", "sinh", "tan", "tanh",
+];
+
+#[cfg(not(feature = "local-math-cold"))]
+fn host_math(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str, args: &[Value]) -> R<Value> {
+    host.host_call_builtin(vm, "Math", name, Value::UNDEFINED, args)
+        .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Math method requires a host")))
+}
+
+#[optimize(size)]
 fn math_unary(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -80,12 +96,27 @@ fn math_unary(
     args: &[Value],
     magic: u16,
 ) -> R<Value> {
-    let value = to_number_arg(vm, host, arg(args, 0))?;
-    let kernel = UNARY_KERNELS
-        .get(usize::from(magic.saturating_sub(1)))
-        .copied()
-        .unwrap_or(math_ops::acos);
-    Ok(number_result(kernel(value)))
+    #[cfg(feature = "local-math-cold")]
+    {
+        let value = to_number_arg(vm, host, arg(args, 0))?;
+        let kernel = UNARY_KERNELS
+            .get(usize::from(magic.saturating_sub(1)))
+            .copied()
+            .unwrap_or(math_ops::acos);
+        Ok(number_result(kernel(value)))
+    }
+    #[cfg(not(feature = "local-math-cold"))]
+    {
+        if magic == 12 {
+            let value = to_number_arg(vm, host, arg(args, 0))?;
+            return Ok(number_result(math_ops::fround(value)));
+        }
+        let name = UNARY_NAMES
+            .get(usize::from(magic.saturating_sub(1)))
+            .copied()
+            .unwrap_or("acos");
+        host_math(vm, host, name, args)
+    }
 }
 
 fn math_f16round(
@@ -172,6 +203,7 @@ fn math_sqrt(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
     Ok(Value::from_number(math_ops::sqrt(number)))
 }
 
+#[cfg(feature = "local-math-cold")]
 fn math_atan2(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let y = to_number_arg(vm, host, arg(args, 0))?;
     let x = to_number_arg(vm, host, arg(args, 1))?;
@@ -188,6 +220,7 @@ fn math_clz32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     Ok(Value::from_i32(math_ops::clz32(bits) as i32))
 }
 
+#[optimize(size)]
 fn math_special(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -200,17 +233,29 @@ fn math_special(
         2 => math_sign(vm, host, _this, args),
         3 => math_sqrt(vm, host, _this, args),
         4 => math_f16round(vm, host, _this, args),
+        #[cfg(feature = "local-math-cold")]
         5 => math_atan2(vm, host, _this, args),
+        #[cfg(feature = "local-math-cold")]
         6 => math_pow(vm, host, _this, args),
         7 => math_imul(vm, host, _this, args),
         8 => math_clz32(vm, host, _this, args),
+        #[cfg(not(feature = "local-math-cold"))]
+        5 => host_math(vm, host, "atan2", args),
+        #[cfg(not(feature = "local-math-cold"))]
+        6 => host_math(vm, host, "pow", args),
         _ => Err(err(ErrorKind::InternalError, "invalid Math method tag")),
     }
 }
 
+#[cfg(feature = "local-math-cold")]
 fn math_hypot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let values = collect_numbers(vm, host, args)?;
     Ok(Value::from_number(math_ops::hypot(&values)))
+}
+
+#[cfg(not(feature = "local-math-cold"))]
+fn math_hypot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+    host_math(vm, host, "hypot", args)
 }
 
 fn math_imul(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
@@ -286,6 +331,7 @@ fn min_max<const MIN: bool>(
     }))
 }
 
+#[optimize(size)]
 fn math_min_max(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -300,14 +346,11 @@ fn math_min_max(
     }
 }
 
+#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn math_pow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let base_value = arg(args, 0);
-    let exponent_value = arg(args, 1);
-    if let (Some(base), Some(exponent)) = (base_value.as_f64(), exponent_value.as_f64()) {
-        return Ok(Value::from_number(math_ops::pow(base, exponent)));
-    }
-    let base = to_number_arg(vm, host, base_value)?;
-    let exponent = to_number_arg(vm, host, exponent_value)?;
+    let base = to_number_arg(vm, host, arg(args, 0))?;
+    let exponent = to_number_arg(vm, host, arg(args, 1))?;
     Ok(Value::from_number(math_ops::pow(base, exponent)))
 }
 

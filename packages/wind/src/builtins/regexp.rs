@@ -152,6 +152,7 @@ pub fn install_regexp_builtins(vm: &mut Vm) {
 }
 
 /// Installs RegExp builtins using the intrinsics carried by `vm`.
+#[inline(never)]
 #[optimize(size)]
 pub fn install_regexp_builtins_core(vm: &mut Vm) {
     let _ = with_roots(vm, install_into_vm);
@@ -428,6 +429,7 @@ fn regexp_flags_get(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp split called on non-object"))?;
     with_roots(vm, |vm| {
@@ -918,6 +920,7 @@ fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut Replace
 
 /// Implements `RegExp.prototype[Symbol.replace]`.
 #[rustfmt::skip]
+#[optimize(size)]
 pub fn regexp_replace(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp replace called on non-object"))?;
     with_roots(vm, |vm| {

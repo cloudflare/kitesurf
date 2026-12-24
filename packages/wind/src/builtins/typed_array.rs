@@ -4,17 +4,6 @@
 
 //! ArrayBuffer, SharedArrayBuffer, and TypedArray builtins.
 
-macro_rules! value_getter {
-    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
-        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
-            let $vm = v;
-            let $host = h;
-            let $this = t;
-            $body
-        }
-    };
-}
-
 pub mod view;
 
 mod buffer;
@@ -25,24 +14,25 @@ mod methods;
 use buffer::*;
 use methods::*;
 
-use super::array::install_species_getter;
-use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
-use super::object::define_data;
+use super::meta::{
+    MethodImpl, MethodSpec, define_method_native, install_builtin_ctor, install_getter_atom,
+    install_magic_getters, install_methods, install_prop_table, link_builtin_ctor,
+    lock_ctor_prototype, tag_ctor,
+};
+use super::object::{b, define_data};
 use super::symbol::{SYMBOL_ITERATOR, SYMBOL_TO_STRING_TAG};
 use super::typed_array_ops::TypedArrayKind as Kind;
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
-use crate::builtins::{FALSE, R, TRUE, arg, ctor, method, set_prop, sval, to_bool, to_text, with_roots};
+use crate::builtins::{R, arg, ctor, method, set_prop, sval, to_bool, to_text, with_roots};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 use view::{
-    TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom,
-    install_method_with_length, lock_ctor_prototype, re, ta_at, ta_buffer, ta_byte_length,
-    ta_byte_offset, ta_checked, ta_fill, ta_length, ta_reverse, ta_reversed, ta_slice, tag_ctor,
-    te,
+    TAG_AB, TAG_SAB, TAG_TA, dict_proto, install_data_view, re, ta_at, ta_buffer, ta_checked,
+    ta_fill, ta_field_getter, ta_reverse, ta_reversed, ta_slice, te,
 };
 
 type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
@@ -51,24 +41,20 @@ const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags:
 
 const DETACHED: &str = "detached ArrayBuffer";
 
-/// Constructor name and function for each kind, in installation order.
-const KIND_SPECS: [(&str, Kind, NativeFnPtr); 12] = [
-    ("Int8Array", Kind::Int8, int8_array_ctor),
-    ("Uint8Array", Kind::Uint8, uint8_array_ctor),
-    (
-        "Uint8ClampedArray",
-        Kind::Uint8Clamped,
-        uint8_clamped_array_ctor,
-    ),
-    ("Int16Array", Kind::Int16, int16_array_ctor),
-    ("Uint16Array", Kind::Uint16, uint16_array_ctor),
-    ("Int32Array", Kind::Int32, int32_array_ctor),
-    ("Uint32Array", Kind::Uint32, uint32_array_ctor),
-    ("Float16Array", Kind::Float16, float16_array_ctor),
-    ("Float32Array", Kind::Float32, float32_array_ctor),
-    ("Float64Array", Kind::Float64, float64_array_ctor),
-    ("BigInt64Array", Kind::BigInt64, big_int64_array_ctor),
-    ("BigUint64Array", Kind::BigUint64, big_uint64_array_ctor),
+/// Constructor name and kind for each typed array, in installation order.
+const KIND_SPECS: [(&str, Kind); 12] = [
+    ("Int8Array", Kind::Int8),
+    ("Uint8Array", Kind::Uint8),
+    ("Uint8ClampedArray", Kind::Uint8Clamped),
+    ("Int16Array", Kind::Int16),
+    ("Uint16Array", Kind::Uint16),
+    ("Int32Array", Kind::Int32),
+    ("Uint32Array", Kind::Uint32),
+    ("Float16Array", Kind::Float16),
+    ("Float32Array", Kind::Float32),
+    ("Float64Array", Kind::Float64),
+    ("BigInt64Array", Kind::BigInt64),
+    ("BigUint64Array", Kind::BigUint64),
 ];
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -228,8 +214,8 @@ fn run_predicate(
         let result = vm.call_value(callback, this_arg, &[value, key, this], host)?;
         match mode {
             CbMode::ForEach => {}
-            CbMode::Every if !to_bool(vm, result) => return Ok(FALSE),
-            CbMode::Some if to_bool(vm, result) => return Ok(TRUE),
+            CbMode::Every if !to_bool(vm, result) => return Ok(b(false)),
+            CbMode::Some if to_bool(vm, result) => return Ok(b(true)),
             CbMode::Find | CbMode::FindLast if to_bool(vm, result) => return Ok(value),
             CbMode::FindIndex | CbMode::FindLastIndex if to_bool(vm, result) => {
                 return Ok(Value::from_number(f64::from(index)));
@@ -238,8 +224,8 @@ fn run_predicate(
         }
     }
     match mode {
-        CbMode::Every => Ok(TRUE),
-        CbMode::Some => Ok(FALSE),
+        CbMode::Every => Ok(b(true)),
+        CbMode::Some => Ok(b(false)),
         CbMode::FindIndex | CbMode::FindLastIndex => Ok(Value::from_i32(-1)),
         _ => Ok(Value::UNDEFINED),
     }
@@ -387,6 +373,7 @@ ta_callbacks! {
     ta_reduce_right => ReduceRight;
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn tag_proto(vm: &mut Vm, proto: ObjectId, name: &str) {
     let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
@@ -394,15 +381,15 @@ fn tag_proto(vm: &mut Vm, proto: ObjectId, name: &str) {
     let _ = define_data(vm, proto, atom, tag, PropertyFlags::CONFIGURABLE);
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn install_ta_ctor(
     vm: &mut Vm,
     host: HostRef<'_>,
     name: &str,
     kind: Kind,
-    func: NativeFnPtr,
     ta_proto: ObjectId,
-    ta_ctor: ObjectId,
+    ta_base: ObjectId,
 ) -> (ObjectId, Option<ObjectId>) {
     let proto = dict_proto(vm, Some(ta_proto));
     let size = Value::from_i32(kind.elem_size() as i32);
@@ -413,10 +400,10 @@ fn install_ta_ctor(
         "BYTES_PER_ELEMENT",
         size,
     );
-    let ctor_value = ctor(vm, host, name, func, Some(proto));
+    let ctor_value = ctor(vm, host, name, ta_ctor, Some(proto));
     if let Some(ctor_object) = ctor_value.as_object() {
         let mut header = vm.heap.header(ctor_object);
-        header.proto = Some(ta_ctor);
+        header.proto = Some(ta_base);
         vm.heap.set_header(ctor_object, &header);
     }
     lock_ctor_prototype(vm, ctor_value, proto);
@@ -484,7 +471,23 @@ external_guards! {
     ta_entries_x, ta_entries, "entries";
 }
 
+const AB_GETTERS: &[(&str, u16)] = &[
+    ("byteLength", 0),
+    ("maxByteLength", 1),
+    ("resizable", 2),
+    ("detached", 3),
+];
+const SAB_GETTERS: &[(&str, u16)] = &[("byteLength", 5), ("maxByteLength", 6), ("growable", 7)];
+const TA_FIELD_GETTERS: &[(&str, u16)] = &[("byteLength", 1), ("byteOffset", 2)];
+const AB_METHODS: &[(&str, NativeFnPtr)] = &[
+    ("slice", ab_slice),
+    ("resize", ab_resize),
+    ("transfer", ab_transfer),
+];
+const SAB_METHODS: &[(&str, NativeFnPtr)] = &[("slice", sab_slice), ("grow", sab_grow)];
+
 /// Installs ArrayBuffer, SharedArrayBuffer, DataView, and all TypedArrays.
+#[inline(never)]
 #[optimize(size)]
 pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
@@ -494,18 +497,19 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let ab_proto = dict_proto(vm, object_proto);
     tag_proto(vm, ab_proto, "ArrayBuffer");
     let ab_value = Value::from_object(ab_proto);
-    define_getter(vm, ab_proto, "byteLength", ab_byte_length);
-    define_getter(vm, ab_proto, "maxByteLength", ab_max_byte_length);
-    define_getter(vm, ab_proto, "resizable", ab_resizable);
-    define_getter(vm, ab_proto, "detached", ab_detached);
+    install_magic_getters(vm, ab_proto, buffer_field_getter, AB_GETTERS);
     if vm.proposals {
-        define_getter(vm, ab_proto, "immutable", ab_immutable);
+        let _ = install_magic_getters(vm, ab_proto, buffer_field_getter, &[("immutable", 4)]);
     }
-    install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
-    method(vm, &mut host, ab_value, "resize", ab_resize);
-    method(vm, &mut host, ab_value, "transfer", ab_transfer);
+    install_prop_table(vm, &mut host, ab_value, AB_METHODS, &[]);
     if vm.proposals {
-        install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
+        method(
+            vm,
+            &mut host,
+            ab_value,
+            "sliceToImmutable",
+            ab_slice_to_immutable,
+        );
     }
     method(
         vm,
@@ -523,47 +527,45 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             ab_transfer_immutable,
         );
     }
-    let ab_ctor_value = ctor(vm, &mut host, "ArrayBuffer", ab_ctor, Some(ab_proto));
+    let ab_ctor_value = install_builtin_ctor(
+        vm,
+        &mut host,
+        "ArrayBuffer",
+        ab_ctor,
+        ab_proto,
+        Some(TAG_AB),
+        true,
+    );
     intrinsics.array_buffer_ctor = ab_ctor_value.as_object();
-    tag_ctor(vm, ab_ctor_value, TAG_AB);
-    set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
-    lock_ctor_prototype(vm, ab_ctor_value, ab_proto);
-    install_species_getter(vm, &mut host, ab_ctor_value);
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
     let sab_proto = dict_proto(vm, object_proto);
     tag_proto(vm, sab_proto, "SharedArrayBuffer");
     let sab_value = Value::from_object(sab_proto);
-    define_getter(vm, sab_proto, "byteLength", sab_byte_length);
-    define_getter(vm, sab_proto, "maxByteLength", sab_max_byte_length);
-    define_getter(vm, sab_proto, "growable", sab_growable);
-    method(vm, &mut host, sab_value, "slice", sab_slice);
-    method(vm, &mut host, sab_value, "grow", sab_grow);
-    let sab_ctor_value = ctor(
+    install_magic_getters(vm, sab_proto, buffer_field_getter, SAB_GETTERS);
+    install_prop_table(vm, &mut host, sab_value, SAB_METHODS, &[]);
+    let sab_ctor_value = install_builtin_ctor(
         vm,
         &mut host,
         "SharedArrayBuffer",
         sab_ctor,
-        Some(sab_proto),
+        sab_proto,
+        Some(TAG_SAB),
+        true,
     );
     intrinsics.shared_array_buffer_ctor = sab_ctor_value.as_object();
-    tag_ctor(vm, sab_ctor_value, TAG_SAB);
-    set_prop(vm, &mut host, sab_value, "constructor", sab_ctor_value);
-    lock_ctor_prototype(vm, sab_ctor_value, sab_proto);
-    install_species_getter(vm, &mut host, sab_ctor_value);
 
     let ta_proto = dict_proto(vm, object_proto);
     let ta_value = Value::from_object(ta_proto);
-    define_getter(vm, ta_proto, "buffer", ta_buffer);
-    define_getter(vm, ta_proto, "byteLength", ta_byte_length);
-    define_getter(vm, ta_proto, "byteOffset", ta_byte_offset);
-    let length_getter = define_getter(vm, ta_proto, "length", ta_length);
+    install_prop_table(vm, &mut host, ta_value, &[], &[("buffer", ta_buffer)]);
+    install_magic_getters(vm, ta_proto, ta_field_getter, TA_FIELD_GETTERS);
+    let length_getter = install_magic_getters(vm, ta_proto, ta_field_getter, &[("length", 0)]);
     install_getter_atom(
         vm,
         ta_proto,
         Atom::from_symbol(SYMBOL_TO_STRING_TAG),
         "get [Symbol.toStringTag]",
-        ta_to_string_tag,
+        MethodImpl::Direct(ta_to_string_tag),
     );
     install_methods(vm, &mut host, ta_value, TA_METHODS);
     let values_atom = vm.atoms.intern("values");
@@ -593,18 +595,21 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.exit_roots(base);
         return;
     };
-    let ta_ctor_value = Value::from_object(ta_ctor);
-    lock_ctor_prototype(vm, ta_ctor_value, ta_proto);
-    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
-    let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
-    install_species_getter(vm, &mut host, ta_ctor_value);
+    let ta_ctor_value = link_builtin_ctor(
+        vm,
+        &mut host,
+        ta_proto,
+        Value::from_object(ta_ctor),
+        None,
+        true,
+    );
     method(vm, &mut host, ta_ctor_value, "from", ta_from);
     method(vm, &mut host, ta_ctor_value, "of", ta_of);
 
     let mut protos = [None; 12];
     let mut ctors = [None; 12];
-    for (name, kind, func) in KIND_SPECS {
-        let (proto, ctor) = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto, ta_ctor);
+    for (name, kind) in KIND_SPECS {
+        let (proto, ctor) = install_ta_ctor(vm, &mut host, name, kind, ta_proto, ta_ctor);
         protos[kind.code() as usize] = Some(proto);
         ctors[kind.code() as usize] = ctor;
     }
