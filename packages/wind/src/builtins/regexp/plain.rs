@@ -476,16 +476,22 @@ fn build_simple_match_array(
         let len = range.end.saturating_sub(range.start) as u32;
         sv(vm.heap.strings.slice(input, start, len))
     };
-    let mut elements = Vec::with_capacity(1 + captures.len());
-    elements.push(slice(vm, range));
-    for capture in captures {
-        elements.push(
-            capture
-                .as_ref()
-                .map_or(V::UNDEFINED, |range| slice(vm, range)),
-        );
-    }
-    let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
+    let first = slice(vm, range);
+    let kind = if captures.is_empty() {
+        ElementsKind::InlineValue(first)
+    } else {
+        let mut elements = Vec::with_capacity(1 + captures.len());
+        elements.push(first);
+        for capture in captures {
+            elements.push(
+                capture
+                    .as_ref()
+                    .map_or(V::UNDEFINED, |range| slice(vm, range)),
+            );
+        }
+        ElementsKind::PackedValues(elements)
+    };
+    let elements_id = vm.heap.alloc_elements(kind);
     let start = id.raw() as usize;
     if let Some(cell) = vm.heap.cells.get_mut(start..start + 3) {
         cell[0][1] = u64::from(elements_id.raw());

@@ -787,13 +787,7 @@ impl<'a> Parser<'a> {
 }
 #[rustfmt::skip]
 fn pack_array(values: &[Value], all_i32: bool, all_number: bool) -> ElementsKind {
-    if all_i32 {
-        ElementsKind::PackedI32(values.iter().map(|v| v.as_i32_unchecked()).collect())
-    } else if all_number {
-        ElementsKind::PackedF64(values.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect())
-    } else {
-        ElementsKind::PackedValues(values.to_vec())
-    }
+    ElementsKind::pack_json_values(values, all_i32, all_number)
 }
 /// Parses JSON directly into `heap` without an intermediate syntax tree. The text can have lone
 /// surrogates, written as [`crate::names`] says.

@@ -316,6 +316,16 @@ fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
             }
             _ => None,
         },
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            match items {
+                [] => Some(ApplyArgs::Zero),
+                &[a] => Some(ApplyArgs::One(Value::from_i32(a))),
+                &[a, b] => Some(ApplyArgs::Two(Value::from_i32(a), Value::from_i32(b))),
+                _ => Some(ApplyArgs::More(elements, items.len())),
+            }
+        }
+        ElementsKind::InlineValue(value) => Some(ApplyArgs::One(*value)),
         ElementsKind::Sparse(_) => None,
     }
 }
@@ -357,6 +367,19 @@ fn copy_apply_more(vm: &mut Vm, elements: ElementsId, first: usize, count: usize
         ElementsKind::PackedValues(items) => {
             for (slot, &item) in slots.iter_mut().zip(items.iter()) {
                 *slot = item;
+            }
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            for (slot, &item) in slots
+                .iter_mut()
+                .zip(ElementsKind::inline_i32_slice(*len, data))
+            {
+                *slot = Value::from_i32(item);
+            }
+        }
+        ElementsKind::InlineValue(item) => {
+            if let Some(slot) = slots.first_mut() {
+                *slot = *item;
             }
         }
         ElementsKind::Empty | ElementsKind::Sparse(_) => {}

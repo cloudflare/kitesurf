@@ -162,6 +162,21 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
         ElementsKind::PackedValues(data) if !data.last()?.is_empty() => data.pop(),
+        ElementsKind::InlineI32 { len, data } => {
+            let count = usize::from(*len);
+            let value = *data.get(count.checked_sub(1)?)?;
+            if count == 1 {
+                *kind = ElementsKind::Empty;
+            } else {
+                *len = (count - 1) as u8;
+            }
+            Some(Value::from_i32(value))
+        }
+        ElementsKind::InlineValue(value) => {
+            let value = *value;
+            *kind = ElementsKind::Empty;
+            Some(value)
+        }
         _ => None,
     }
 }

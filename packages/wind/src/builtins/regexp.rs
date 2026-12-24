@@ -579,13 +579,21 @@ pub(super) fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &
             Ok((id, groups))
         })?
     };
-    let mut elements = Vec::with_capacity(1 + matched.captures.len());
-    elements.push(slice_value(vm, input, &matched.range));
-    for capture in &matched.captures {
-        let value = capture.as_ref().map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
-        elements.push(value);
-    }
-    let elements_id = vm.heap.alloc_elements(ElementsKind::PackedValues(elements));
+    let first = slice_value(vm, input, &matched.range);
+    let kind = if matched.captures.is_empty() {
+        ElementsKind::InlineValue(first)
+    } else {
+        let mut elements = Vec::with_capacity(1 + matched.captures.len());
+        elements.push(first);
+        for capture in &matched.captures {
+            let value = capture
+                .as_ref()
+                .map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
+            elements.push(value);
+        }
+        ElementsKind::PackedValues(elements)
+    };
+    let elements_id = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
     header.elements = Some(elements_id);
     vm.heap.set_header(id, &header);

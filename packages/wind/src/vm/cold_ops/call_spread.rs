@@ -306,6 +306,19 @@ fn copy_elements_to_regs(vm: &mut Vm, elements: Option<ElementsId>, dst: usize, 
                 *slot = item;
             }
         }
+        ElementsKind::InlineI32 { len, data } => {
+            for (slot, &item) in slots
+                .iter_mut()
+                .zip(ElementsKind::inline_i32_slice(*len, data))
+            {
+                *slot = Value::from_i32(item);
+            }
+        }
+        ElementsKind::InlineValue(item) => {
+            if let Some(slot) = slots.first_mut() {
+                *slot = *item;
+            }
+        }
         ElementsKind::Empty | ElementsKind::Sparse(_) => {}
     }
 }

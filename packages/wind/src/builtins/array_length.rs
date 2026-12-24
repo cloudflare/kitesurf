@@ -103,6 +103,16 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
                     ElementsKind::PackedF64(data) => data.truncate(final_len as usize),
                     ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
                     ElementsKind::Sparse(map) => map.shrink(final_len),
+                    ElementsKind::InlineI32 { .. } if final_len == 0 => {
+                        *kind = ElementsKind::Empty;
+                    }
+                    ElementsKind::InlineI32 { len, .. } => {
+                        *len = u32::from(*len).min(final_len) as u8;
+                    }
+                    ElementsKind::InlineValue(_) if final_len == 0 => {
+                        *kind = ElementsKind::Empty;
+                    }
+                    ElementsKind::InlineValue(_) => {}
                     ElementsKind::Empty => {}
                 }
             }

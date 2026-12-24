@@ -86,6 +86,10 @@ pub enum ElementsKind {
     PackedValues(Vec<Value>),
     /// Sparse index-to-value map.
     Sparse(Box<SparseElements>),
+    /// Up to three unboxed `i32` elements stored inline inside the 16-byte arena slot.
+    InlineI32 { len: u8, data: [i32; 3] },
+    /// One boxed non-hole value stored inline inside the 16-byte arena slot.
+    InlineValue(Value),
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -121,6 +125,7 @@ impl super::arena::BufferBytes for ElementsKind {
     fn entries(&self) -> usize {
         match self {
             Self::PackedValues(data) => data.len(),
+            Self::InlineValue(_) => 1,
             _ => 0,
         }
     }
@@ -128,7 +133,7 @@ impl super::arena::BufferBytes for ElementsKind {
     #[inline(always)]
     fn buffer_bytes(&self) -> usize {
         match self {
-            Self::Empty => 0,
+            Self::Empty | Self::InlineI32 { .. } | Self::InlineValue(_) => 0,
             Self::PackedI32(data) => data.capacity() * core::mem::size_of::<i32>(),
             Self::PackedF64(data) => data.capacity() * core::mem::size_of::<f64>(),
             Self::PackedValues(data) => data.capacity() * core::mem::size_of::<Value>(),
@@ -140,6 +145,43 @@ impl super::arena::BufferBytes for ElementsKind {
     }
 }
 impl ElementsKind {
+    /// Returns the valid prefix of `InlineI32`'s fixed 3-element array.
+    #[inline(always)]
+    pub(crate) fn inline_i32_slice(len: u8, data: &[i32; 3]) -> &[i32] {
+        &data[..usize::from(len).min(3)]
+    }
+
+    /// Converts inline storage into its backing `Vec` variant for cold mutable operations.
+    /// Leaves all other variants unchanged so callers handle only `Packed*` and `Sparse`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_vec(&mut self) {
+        match *self {
+            Self::InlineI32 { len, data } => {
+                *self = Self::PackedI32(Self::inline_i32_slice(len, &data).to_vec());
+            }
+            Self::InlineValue(value) => {
+                *self = Self::PackedValues(vec![value]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Out-of-line element read for inline and sparse variants, keeping `run_u32`'s
+    /// `Packed*` read path free of extra branches or register pressure.
+    #[inline(never)]
+    pub(crate) fn get_unusual(&self, index: u32) -> Option<Value> {
+        let value = match self {
+            Self::InlineI32 { len, data } => {
+                Value::from_i32(*Self::inline_i32_slice(*len, data).get(index as usize)?)
+            }
+            Self::InlineValue(value) if index == 0 => *value,
+            Self::Sparse(map) => *map.get(&index)?,
+            _ => return None,
+        };
+        if value.is_empty() { None } else { Some(value) }
+    }
+
     /// Returns the dense length or sparse entry count.
     #[inline(always)]
     pub fn len(&self) -> u32 {
@@ -149,6 +191,8 @@ impl ElementsKind {
             Self::PackedF64(data) => data.len() as u32,
             Self::PackedValues(data) => data.len() as u32,
             Self::Sparse(map) => map.length(),
+            Self::InlineI32 { len, .. } => u32::from(*len),
+            Self::InlineValue(_) => 1,
         }
     }
 
@@ -165,6 +209,14 @@ impl ElementsKind {
             Self::PackedValues(data) => out.extend_from_slice(data),
             Self::PackedI32(data) => out.extend(data.iter().map(|&item| Value::from_i32(item))),
             Self::PackedF64(data) => out.extend(data.iter().map(|&item| Value::from_f64(item))),
+            Self::InlineI32 { len, data } => {
+                out.extend(
+                    Self::inline_i32_slice(*len, data)
+                        .iter()
+                        .map(|&v| Value::from_i32(v)),
+                );
+            }
+            Self::InlineValue(v) => out.push(*v),
             Self::Empty | Self::Sparse(_) => {}
         }
     }
@@ -178,6 +230,10 @@ impl ElementsKind {
             Self::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
             Self::PackedValues(data) => data.get(index as usize).copied(),
             Self::Sparse(map) => map.get(&index).copied(),
+            Self::InlineI32 { len, data } => Self::inline_i32_slice(*len, data)
+                .get(index as usize)
+                .map(|&v| Value::from_i32(v)),
+            Self::InlineValue(v) => (index == 0).then_some(*v),
         }
     }
 
@@ -225,6 +281,33 @@ impl ElementsKind {
         }
         match self {
             Self::Empty => self.set_from_empty(index, value),
+            Self::InlineI32 { len, data } => {
+                if value.is_i32() && index < 3 && index <= u32::from(*len) {
+                    data[index as usize] = value.as_i32_unchecked();
+                    if index == u32::from(*len) {
+                        *len += 1;
+                    }
+                    return;
+                }
+                self.materialize_vec();
+                self.set_slow(index, value);
+            }
+            Self::InlineValue(slot) => {
+                if index == 0 && !value.is_empty() {
+                    *slot = value;
+                    return;
+                }
+                if index == 1 && slot.is_number() && value.is_number() {
+                    let first = slot.as_f64().unwrap_or(f64::NAN);
+                    let second = value.as_f64().unwrap_or(f64::NAN);
+                    *self = Self::PackedF64(vec![first, second]);
+                    return;
+                }
+                self.materialize_vec();
+                if let Self::PackedValues(data) = self {
+                    insert_value_at(data, index, value);
+                }
+            }
             Self::PackedI32(data) => {
                 if value.is_i32() && index as usize <= data.len() {
                     Self::set_i32(data, index, value.as_i32_unchecked());
@@ -281,6 +364,18 @@ impl ElementsKind {
         let mut map = Box::new(SparseElements::with_len(length));
         match self {
             Self::Empty => {}
+            Self::InlineI32 { len, data } => {
+                for (index, value) in Self::inline_i32_slice(len, &data).iter().enumerate() {
+                    if (index as u32) < length {
+                        map.entries.insert(index as u32, Value::from_i32(*value));
+                    }
+                }
+            }
+            Self::InlineValue(value) => {
+                if length > 0 && !value.is_empty() {
+                    map.entries.insert(0, value);
+                }
+            }
             Self::PackedI32(data) => {
                 for (index, value) in data.into_iter().enumerate() {
                     if (index as u32) < length {
@@ -329,8 +424,15 @@ impl ElementsKind {
     }
 
     fn set_from_empty(&mut self, index: u32, value: Value) {
-        if value.is_i32() && index == 0 {
-            *self = Self::PackedI32(vec![value.as_i32_unchecked()]);
+        if index == 0 && value.is_i32() {
+            *self = Self::InlineI32 {
+                len: 1,
+                data: [value.as_i32_unchecked(), 0, 0],
+            };
+            return;
+        }
+        if index == 0 && !value.is_empty() {
+            *self = Self::InlineValue(value);
             return;
         }
         let mut data = Vec::new();
@@ -355,9 +457,50 @@ impl ElementsKind {
                 *self = Self::PackedF64(converted);
                 true
             }
+            Self::InlineI32 { len, data } => {
+                *self = Self::PackedF64(convert_i32_to_f64(Self::inline_i32_slice(*len, data)));
+                true
+            }
             Self::PackedF64(_) => true,
             _ => false,
         }
+    }
+
+    /// Packs parsed JSON array values into inline or dense storage.
+    #[inline]
+    pub(crate) fn pack_json_values(values: &[Value], all_i32: bool, all_number: bool) -> Self {
+        if all_i32 && !values.is_empty() && values.len() <= 3 {
+            let mut data = [0; 3];
+            for (slot, value) in data.iter_mut().zip(values) {
+                *slot = value.as_i32_unchecked();
+            }
+            return Self::InlineI32 {
+                len: values.len() as u8,
+                data,
+            };
+        }
+        if all_i32 {
+            return Self::PackedI32(
+                values
+                    .iter()
+                    .map(|value| value.as_i32_unchecked())
+                    .collect(),
+            );
+        }
+        if all_number {
+            return Self::PackedF64(
+                values
+                    .iter()
+                    .map(|value| value.as_f64().unwrap_or(f64::NAN))
+                    .collect(),
+            );
+        }
+        if let [value] = values
+            && !value.is_empty()
+        {
+            return Self::InlineValue(*value);
+        }
+        Self::PackedValues(values.to_vec())
     }
 
     /// Promotes packed numeric storage to `PackedValues`.
@@ -371,6 +514,15 @@ impl ElementsKind {
             Self::PackedF64(data) => {
                 let converted = convert_f64_to_values(data);
                 *self = Self::PackedValues(converted);
+                true
+            }
+            Self::InlineI32 { len, data } => {
+                *self =
+                    Self::PackedValues(convert_i32_to_values(Self::inline_i32_slice(*len, data)));
+                true
+            }
+            Self::InlineValue(v) => {
+                *self = Self::PackedValues(vec![*v]);
                 true
             }
             Self::Empty => {
@@ -518,7 +670,7 @@ impl ElementsArena {
                     self.slots.note_write_at(id.raw(), position);
                 }
             }
-            ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+            _ => return None,
         }
         Some(())
     }
@@ -575,19 +727,40 @@ impl ElementsArena {
         match &mut *kind {
             ElementsKind::Sparse(_) => return Value::EMPTY,
             ElementsKind::Empty if value.is_i32() => {
-                let mut data = Vec::with_capacity(4);
-                data.push(value.as_i32_unchecked());
-                *kind = ElementsKind::PackedI32(data);
+                *kind = ElementsKind::InlineI32 {
+                    len: 1,
+                    data: [value.as_i32_unchecked(), 0, 0],
+                };
             }
-            ElementsKind::Empty if value.is_f64() => {
-                let mut data = Vec::with_capacity(4);
-                data.push(value.as_f64_unchecked());
-                *kind = ElementsKind::PackedF64(data);
+            ElementsKind::Empty if !value.is_empty() => {
+                *kind = ElementsKind::InlineValue(value);
             }
             ElementsKind::Empty => {
                 let mut data = Vec::with_capacity(4);
                 data.push(value);
                 *kind = ElementsKind::PackedValues(data);
+            }
+            ElementsKind::InlineI32 { len: n, data } if value.is_i32() && *n < 3 => {
+                data[usize::from(*n)] = value.as_i32_unchecked();
+                *n += 1;
+            }
+            ElementsKind::InlineI32 { len: n, data } if value.is_i32() => {
+                let mut converted = Vec::with_capacity(4);
+                converted.extend_from_slice(ElementsKind::inline_i32_slice(*n, data));
+                converted.push(value.as_i32_unchecked());
+                *kind = ElementsKind::PackedI32(converted);
+            }
+            ElementsKind::InlineValue(first) if first.is_number() && value.is_number() => {
+                let mut converted = Vec::with_capacity(4);
+                converted.push(first.as_f64().unwrap_or(f64::NAN));
+                converted.push(value.as_f64().unwrap_or(f64::NAN));
+                *kind = ElementsKind::PackedF64(converted);
+            }
+            ElementsKind::InlineValue(first) if !value.is_empty() => {
+                let mut converted = Vec::with_capacity(4);
+                converted.push(*first);
+                converted.push(value);
+                *kind = ElementsKind::PackedValues(converted);
             }
             other => other.set(len, value),
         }
@@ -793,13 +966,12 @@ impl super::Heap {
     #[inline(never)]
     pub(crate) fn attach_first_element(&mut self, id: crate::value::ObjectId, value: Value) {
         let kind = if value.is_i32() {
-            let mut data = Vec::with_capacity(4);
-            data.push(value.as_i32_unchecked());
-            ElementsKind::PackedI32(data)
-        } else if value.is_f64() {
-            let mut data = Vec::with_capacity(4);
-            data.push(value.as_f64_unchecked());
-            ElementsKind::PackedF64(data)
+            ElementsKind::InlineI32 {
+                len: 1,
+                data: [value.as_i32_unchecked(), 0, 0],
+            }
+        } else if !value.is_empty() {
+            ElementsKind::InlineValue(value)
         } else {
             let mut data = Vec::with_capacity(4);
             data.push(value);

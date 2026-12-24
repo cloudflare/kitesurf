@@ -96,8 +96,9 @@ impl Trace for ElementsKind {
     fn trace(&self, edges: &mut impl Edges) {
         match self {
             Self::PackedValues(values) => values.trace(edges),
+            Self::InlineValue(value) => edges.value(*value),
             Self::Sparse(map) => map.values().for_each(|&value| edges.value(value)),
-            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) => {}
+            Self::Empty | Self::PackedI32(_) | Self::PackedF64(_) | Self::InlineI32 { .. } => {}
         }
     }
 }

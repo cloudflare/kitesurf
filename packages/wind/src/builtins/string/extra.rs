@@ -361,7 +361,12 @@ fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>)
     if parts.is_empty() {
         return Value::from_object(id);
     }
-    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(parts));
+    let kind = if parts.len() == 1 {
+        ElementsKind::InlineValue(parts[0])
+    } else {
+        ElementsKind::PackedValues(parts)
+    };
+    let elements = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
     header.elements = Some(elements);
     vm.heap.set_header(id, &header);

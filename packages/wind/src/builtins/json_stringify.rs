@@ -342,6 +342,14 @@ impl Serializer<'_> {
                 Ok(())
             }
             ElementsKind::PackedValues(items) => self.write_value_array(items, ctx, depth),
+            ElementsKind::InlineI32 { len, data } => {
+                let items = ElementsKind::inline_i32_slice(*len, data);
+                self.write_i32_array(items, depth);
+                Ok(())
+            }
+            ElementsKind::InlineValue(value) => {
+                self.write_value_array(core::slice::from_ref(value), ctx, depth)
+            }
             ElementsKind::Sparse(_) => self.write_sparse_array(kind, ctx, depth),
         }
     }

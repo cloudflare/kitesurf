@@ -221,6 +221,28 @@ pub(crate) fn elements_from_owned(values: Vec<Value>) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }
+    if values.len() == 1 {
+        let value = values[0];
+        if value.is_i32() {
+            return ElementsKind::InlineI32 {
+                len: 1,
+                data: [value.as_i32_unchecked(), 0, 0],
+            };
+        }
+        if !value.is_empty() {
+            return ElementsKind::InlineValue(value);
+        }
+    }
+    if values.len() <= 3 && values.iter().all(|value| value.is_i32()) {
+        let mut data = [0; 3];
+        for (slot, value) in data.iter_mut().zip(values.iter()) {
+            *slot = value.as_i32_unchecked();
+        }
+        return ElementsKind::InlineI32 {
+            len: values.len() as u8,
+            data,
+        };
+    }
     if values.iter().all(|value| value.is_i32()) {
         let data = values
             .iter()

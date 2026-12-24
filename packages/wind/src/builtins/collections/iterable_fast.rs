@@ -127,6 +127,15 @@ pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<SmallVec<
         ElementsKind::PackedI32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
         ElementsKind::PackedF64(items) => items.iter().map(|&item| Value::from_f64(item)).collect(),
         ElementsKind::PackedValues(items) => SmallVec::from_slice(items),
+        ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
+            .iter()
+            .map(|&item| Value::from_i32(item))
+            .collect(),
+        ElementsKind::InlineValue(value) => {
+            let mut out = SmallVec::new();
+            out.push(*value);
+            out
+        }
         ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
     };
     let header = vm.heap.header(id);
@@ -294,6 +303,12 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
                 store(item, &mut table);
             }
         }
+        ElementsKind::InlineI32 { len, data } => {
+            for &item in ElementsKind::inline_i32_slice(*len, data) {
+                store(Value::from_i32(item), &mut table);
+            }
+        }
+        ElementsKind::InlineValue(value) => store(*value, &mut table),
         ElementsKind::Empty | ElementsKind::Sparse(_) => {}
     }
     drop(table);
@@ -344,7 +359,14 @@ fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
             let value = *items.get(1)?;
             (!key.is_empty() && !value.is_empty()).then_some((key, value))
         }
-        ElementsKind::Empty | ElementsKind::Sparse(_) => None,
+        ElementsKind::InlineI32 { len, data } if *len >= 2 => {
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            Some((Value::from_i32(items[0]), Value::from_i32(items[1])))
+        }
+        ElementsKind::Empty
+        | ElementsKind::InlineI32 { .. }
+        | ElementsKind::InlineValue(_)
+        | ElementsKind::Sparse(_) => None,
     }
 }
 

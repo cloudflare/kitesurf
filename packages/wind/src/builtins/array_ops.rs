@@ -55,6 +55,11 @@ pub fn sort_default_lex(elements: &mut ElementsKind, vm: &mut Vm) -> Result<bool
             sort_with_keys(data, &keys, vm)?;
             Ok(true)
         }
+        ElementsKind::InlineValue(_) => Ok(true),
+        ElementsKind::InlineI32 { .. } => {
+            elements.materialize_vec();
+            sort_default_lex(elements, vm)
+        }
         ElementsKind::Sparse(_) => Ok(false),
     }
 }
@@ -67,6 +72,10 @@ pub fn reverse_dense(elements: &mut ElementsKind) -> bool {
         ElementsKind::PackedI32(data) => reverse_slice(data),
         ElementsKind::PackedF64(data) => reverse_slice(data),
         ElementsKind::PackedValues(data) => reverse_slice(data),
+        ElementsKind::InlineValue(_) => true,
+        ElementsKind::InlineI32 { len, data } => {
+            reverse_slice(&mut data[..usize::from(*len).min(3)])
+        }
     }
 }
 
@@ -79,6 +88,7 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
     if begin >= finish {
         return !matches!(elements, ElementsKind::Sparse(_));
     }
+    elements.materialize_vec();
     match elements {
         ElementsKind::Empty => true,
         ElementsKind::Sparse(_) => false,
@@ -110,6 +120,7 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
             data[begin..finish].fill(value);
             true
         }
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -130,6 +141,13 @@ pub fn copy_within_dense(elements: &mut ElementsKind, from: u32, to: u32, count:
         ElementsKind::PackedI32(data) => copy_slice(data, source, target, length),
         ElementsKind::PackedF64(data) => copy_slice(data, source, target, length),
         ElementsKind::PackedValues(data) => copy_slice(data, source, target, length),
+        ElementsKind::InlineI32 { len, data } => copy_slice(
+            &mut data[..usize::from(*len).min(3)],
+            source,
+            target,
+            length,
+        ),
+        ElementsKind::InlineValue(_) => true,
     }
 }
 
@@ -145,6 +163,23 @@ pub fn slice_dense(elements: &ElementsKind, start: u32, end: u32) -> Option<Elem
         ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(data[lo..hi].to_vec())),
         ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(data[lo..hi].to_vec())),
         ElementsKind::PackedValues(data) => Some(ElementsKind::PackedValues(data[lo..hi].to_vec())),
+        ElementsKind::InlineI32 { len, data } => {
+            let sliced = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
+            if sliced.is_empty() {
+                return Some(ElementsKind::Empty);
+            }
+            let mut out = [0; 3];
+            out[..sliced.len()].copy_from_slice(sliced);
+            Some(ElementsKind::InlineI32 {
+                len: sliced.len() as u8,
+                data: out,
+            })
+        }
+        ElementsKind::InlineValue(v) => Some(if lo == hi {
+            ElementsKind::Empty
+        } else {
+            ElementsKind::InlineValue(*v)
+        }),
     }
 }
 
@@ -178,6 +213,21 @@ pub fn pop_dense(elements: &mut ElementsKind) -> Option<Value> {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
         ElementsKind::PackedValues(data) => data.pop().map(hole_to_undefined),
+        ElementsKind::InlineI32 { len, data } => {
+            let count = usize::from(*len);
+            let value = *data.get(count.checked_sub(1)?)?;
+            if count == 1 {
+                *elements = ElementsKind::Empty;
+            } else {
+                *len = (count - 1) as u8;
+            }
+            Some(Value::from_i32(value))
+        }
+        ElementsKind::InlineValue(v) => {
+            let value = *v;
+            *elements = ElementsKind::Empty;
+            Some(value)
+        }
     }
 }
 
@@ -188,6 +238,22 @@ pub fn shift_dense(elements: &mut ElementsKind) -> Option<Value> {
         ElementsKind::PackedI32(data) => take_first(data).map(Value::from_i32),
         ElementsKind::PackedF64(data) => take_first(data).map(Value::from_f64),
         ElementsKind::PackedValues(data) => take_first(data).map(hole_to_undefined),
+        ElementsKind::InlineI32 { len, data } => {
+            let n = usize::from(*len).min(3);
+            let first = Value::from_i32(*data.first()?);
+            if n <= 1 {
+                *elements = ElementsKind::Empty;
+            } else {
+                data.copy_within(1..n, 0);
+                *len = (n - 1) as u8;
+            }
+            Some(first)
+        }
+        ElementsKind::InlineValue(v) => {
+            let value = *v;
+            *elements = ElementsKind::Empty;
+            Some(value)
+        }
     }
 }
 
@@ -214,6 +280,7 @@ pub fn splice_dense(
     let end = begin.saturating_add(delete_count).min(len);
     let begin = begin as usize;
     let end = end as usize;
+    elements.materialize_vec();
     match elements {
         ElementsKind::Sparse(_) => None,
         ElementsKind::Empty => {
@@ -256,6 +323,7 @@ pub fn splice_dense(
             drop(data.splice(begin..end, items.iter().copied()));
             Some(deleted)
         }
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -574,6 +642,32 @@ pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
     if values.is_empty() {
         return ElementsKind::Empty;
     }
+    match values {
+        [a] if a.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 1,
+                data: [a.as_i32_unchecked(), 0, 0],
+            };
+        }
+        [a] if !a.is_empty() => return ElementsKind::InlineValue(*a),
+        [a, b] if a.is_i32() && b.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 2,
+                data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
+            };
+        }
+        [a, b, c] if a.is_i32() && b.is_i32() && c.is_i32() => {
+            return ElementsKind::InlineI32 {
+                len: 3,
+                data: [
+                    a.as_i32_unchecked(),
+                    b.as_i32_unchecked(),
+                    c.as_i32_unchecked(),
+                ],
+            };
+        }
+        _ => {}
+    }
     if values.iter().all(|value| value.is_i32()) {
         let data = values
             .iter()
@@ -645,6 +739,9 @@ mod tests {
     fn assert_i32(elements: &ElementsKind, expected: &[i32]) {
         match elements {
             ElementsKind::PackedI32(data) => assert_eq!(data, expected),
+            ElementsKind::InlineI32 { len, data } => {
+                assert_eq!(ElementsKind::inline_i32_slice(*len, data), expected)
+            }
             other => panic!("expected PackedI32, got {other:?}"),
         }
     }
@@ -659,6 +756,9 @@ mod tests {
     fn assert_values(elements: &ElementsKind, expected: &[Value]) {
         match elements {
             ElementsKind::PackedValues(data) => assert_eq!(data, expected),
+            ElementsKind::InlineValue(value) => {
+                assert_eq!(core::slice::from_ref(value), expected)
+            }
             other => panic!("expected PackedValues, got {other:?}"),
         }
     }

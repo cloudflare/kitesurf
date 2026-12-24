@@ -446,6 +446,12 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
         return false;
     }
     let len = length as usize;
+    if matches!(
+        kind,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_)
+    ) {
+        kind.materialize_vec();
+    }
     match kind {
         ElementsKind::PackedI32(data) => {
             if len <= data.len() {
@@ -472,6 +478,7 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
             false
         }
         ElementsKind::Empty => length > 0,
+        ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
@@ -553,6 +560,7 @@ pub(super) fn root_kind_values(vm: &mut Vm, kind: &ElementsKind) {
                 vm.root_temp(value);
             }
         }
+        ElementsKind::InlineValue(value) => vm.root_temp(*value),
         ElementsKind::Sparse(map) => {
             for &value in map.values() {
                 vm.root_temp(value);
