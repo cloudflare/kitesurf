@@ -80,8 +80,11 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     .all(|(name, func)| {
         let atom = vm.atoms.intern(name);
         let entry = dict_of(vm, proto).and_then(|dict| dict.get(atom));
-        entry.is_some_and(|entry| is_native(vm, entry.value, func))
+        entry.is_some_and(|entry| {
+            (name != "exec" || !entry.flags.is_accessor()) && is_native(vm, entry.value, func)
+        })
     });
+    let test_atom = vm.atoms.intern("test");
     let has_symbol = |proto: Oid, symbol: SymbolId, func: NFn| {
         let atom = Atom::from_symbol(symbol);
         dict_of(vm, proto)
@@ -91,6 +94,12 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     let mut bits = 0u8;
     if exec {
         bits |= RegExpProtocol::EXEC;
+    }
+    if dict_of(vm, proto)
+        .and_then(|dict| dict.get(test_atom))
+        .is_some_and(|entry| !entry.flags.is_accessor() && is_native(vm, entry.value, regexp_test))
+    {
+        bits |= RegExpProtocol::TEST;
     }
     let match_sym = has_symbol(proto, SYMBOL_MATCH, regexp_match);
     if match_sym {
@@ -212,12 +221,8 @@ pub(super) fn plain_rx(vm: &mut Vm, rx: V) -> Option<PlainRx> {
     if !verdict.has(RegExpProtocol::EXEC) {
         return None;
     }
-    let data = *vm.heap.regexps.get_raw(header.payload as u32)?;
-    let flags = if data.flags_bits & RegExpData::PARSED != 0 {
-        Flags(data.flags_bits as u16)
-    } else {
-        parse_regexp_flags_from_heap(&vm.heap, data.flags).ok()?
-    };
+    let data = header.regexp_data();
+    let flags = Flags(data.flags_bits);
     Some(PlainRx {
         id,
         data,

@@ -33,6 +33,7 @@ use super::frame::{
 use super::indexed_ops::Ran;
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 use native::Native;
+pub(super) use native::is_string_replace;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
 pub(crate) const ERR_MAX_STACK: &str = "Maximum call stack size exceeded";

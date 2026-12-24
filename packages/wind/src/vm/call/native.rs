@@ -32,6 +32,7 @@ mod tests;
 mod shortcut;
 use shortcut::Shortcut;
 pub(super) use shortcut::is_forward_words;
+pub(crate) use shortcut::is_string_replace;
 
 /// Where the realm keeps a built-in: on a global object, or on the prototype of a global
 /// constructor.

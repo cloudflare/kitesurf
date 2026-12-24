@@ -6,6 +6,8 @@
 //! Stored in the function header payload so replacing a method drops its shortcut automatically.
 
 use crate::heap::ObjectKind;
+use crate::value::Value;
+use crate::vm::Vm;
 
 use super::super::rounds::Method;
 
@@ -116,4 +118,16 @@ impl Shortcut {
 pub(in crate::vm::call) fn is_forward_words(payload: u64, word: u64) -> bool {
     (word >> 16) & 0xFF == ObjectKind::NativeFn as u64
         && (payload >> 32) as u32 == Shortcut::FORWARD.0
+}
+
+#[inline(always)]
+pub(crate) fn is_string_replace(vm: &Vm, callee: Value) -> bool {
+    let Some(id) = callee.as_object() else {
+        return false;
+    };
+    let Some(cell) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return false;
+    };
+    (cell[1] >> 16) & 0xFF == ObjectKind::NativeFn as u64
+        && (cell[0] >> 32) as u32 == Shortcut::REPLACE.0
 }
