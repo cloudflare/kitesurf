@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{Heap, ObjHeader, ObjectKind, RegExpData, SlabClass};
+use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::parser::RegExpFlags;
 use crate::shape::PropertyFlags;
 use crate::string::{Text, TextView};
@@ -23,6 +23,13 @@ use crate::vm::Vm;
 
 mod decode;
 mod legacy_case;
+mod parsed;
+
+pub(crate) use decode::{is_high_surrogate, is_low_surrogate};
+use parsed::{flag_bit, parse_flag_units};
+pub(crate) use parsed::sweep_stale as sweep_parsed_literals;
+#[cfg(test)]
+pub(crate) use parsed::clear as clear_parsed_literals;
 
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
@@ -443,11 +450,17 @@ pub(crate) fn regexp_shape(vm: &mut Vm) -> ShapeId {
 
 /// Creates a RegExp. The caller keeps the source and the flags alive until this returns, because
 /// nothing refers to them before the object exists.
-pub(crate) fn alloc_regexp(vm: &mut Vm, data: RegExpData, proto: Option<ObjectId>) -> ObjectId {
+pub(crate) fn alloc_regexp(
+    vm: &mut Vm,
+    source: StringId,
+    flags_bits: u16,
+    compiled: crate::heap::CompiledHandle,
+    proto: Option<ObjectId>,
+) -> ObjectId {
     let mut header = ObjHeader::new(ObjectKind::RegExp);
     header.shape = regexp_shape(vm);
     header.proto = proto;
-    header.payload = u64::from(vm.heap.regexps.alloc_raw(data));
+    header.set_regexp(source, flags_bits, compiled);
     let id = vm.rooted_alloc_object(SlabClass::Class1, header);
     vm.heap.set_inline_primitive(id, 0, Value::from_i32(0));
     id
@@ -608,33 +621,6 @@ fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError
     )
 }
 
-fn flag_bit(unit: u16) -> Option<u16> {
-    match unit {
-        0x64 => Some(RegExpFlags::HAS_INDICES),
-        0x67 => Some(RegExpFlags::GLOBAL),
-        0x69 => Some(RegExpFlags::IGNORE_CASE),
-        0x6D => Some(RegExpFlags::MULTILINE),
-        0x73 => Some(RegExpFlags::DOT_ALL),
-        0x75 => Some(RegExpFlags::UNICODE),
-        0x76 => Some(RegExpFlags::UNICODE_SETS),
-        0x79 => Some(RegExpFlags::STICKY),
-        _ => None,
-    }
-}
-
-fn parse_flag_units(units: impl IntoIterator<Item = u16>) -> Option<RegExpFlags> {
-    let mut bits = 0u16;
-    for unit in units {
-        let bit = flag_bit(unit)?;
-        if bits & bit != 0 {
-            return None;
-        }
-        bits |= bit;
-    }
-    let both = bits & RegExpFlags::UNICODE != 0 && bits & RegExpFlags::UNICODE_SETS != 0;
-    (!both).then_some(RegExpFlags(bits))
-}
-
 fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
     let both = flags.0 & RegExpFlags::UNICODE != 0 && flags.0 & RegExpFlags::UNICODE_SETS != 0;
     if flags.0 & !ALL_FLAGS != 0 || both {
@@ -671,10 +657,11 @@ thread_local! {
 const MAX_VALID_LITERALS: usize = 1024;
 const MAX_REMEMBERED_BYTES: usize = 4096;
 
+#[inline(never)]
 pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
-    let units = || pattern.encode_utf16().collect::<Vec<u16>>();
     if pattern.len() > MAX_REMEMBERED_BYTES {
-        return validate_regexp(&units(), flags);
+        let units: Vec<u16> = pattern.encode_utf16().collect();
+        return validate_regexp(&units, flags);
     }
     if VALID_LITERALS.with_borrow(|known| {
         known
@@ -683,7 +670,13 @@ pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), 
     }) {
         return Ok(());
     }
-    validate_regexp(&units(), flags)?;
+    let units: Vec<u16> = pattern.encode_utf16().collect();
+    #[cfg(test)]
+    VALIDATE_REGEXP_CALLS.with(|count| count.set(count.get() + 1));
+    let flags = validate_regexp_flags(flags)?;
+    let (codepoints, regress_flags) = decode_and_flags(&units, flags)?;
+    let mut ire = regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
+        .map_err(|err| invalid_pattern(&units, flags, &err.to_string()))?;
     VALID_LITERALS.with_borrow_mut(|known| {
         if let Some(seen) = known.get_mut(pattern) {
             if !seen.contains(&flags.0) {
@@ -698,6 +691,16 @@ pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), 
         seen.push(flags.0);
         known.insert(Box::from(pattern), seen);
     });
+    if parsed::cannot_have_leading_loop(pattern, flags) {
+        parsed::remember(
+            units,
+            flags,
+            Box::new(move || {
+                regress::backends::optimize(&mut ire);
+                regress::Regex::from(regress::backends::emit(&ire))
+            }),
+        );
+    }
     Ok(())
 }
 
@@ -742,9 +745,14 @@ fn compile_named(
     flags: RegExpFlags,
     named: Vec<(Box<str>, u32)>,
 ) -> Result<CompiledRegExp, JsError> {
-    let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
-    let regex = regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
-        .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?;
+    let regex = match parsed::take(pattern, flags) {
+        Some(finish) => finish(),
+        None => {
+            let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
+            regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
+                .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?
+        }
+    };
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     Ok(CompiledRegExp {
@@ -982,14 +990,6 @@ fn push_literal_code_point(cp: u32, out: &mut Vec<u16>) {
     let adjusted = cp - 0x1_0000;
     out.push(HIGH_SURROGATE_START + ((adjusted >> 10) as u16));
     out.push(LOW_SURROGATE_START + ((adjusted & 0x3FF) as u16));
-}
-
-pub(crate) fn is_high_surrogate(unit: u16) -> bool {
-    (HIGH_SURROGATE_START..=HIGH_SURROGATE_END).contains(&unit)
-}
-
-pub(crate) fn is_low_surrogate(unit: u16) -> bool {
-    (LOW_SURROGATE_START..=LOW_SURROGATE_END).contains(&unit)
 }
 
 #[cfg(test)]

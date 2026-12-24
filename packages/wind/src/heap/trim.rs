@@ -38,7 +38,7 @@ macro_rules! for_other_arenas {
     ($heap:ident, |$arena:ident| $body:expr) => {
         for_arenas!(@each $heap, $arena, $body; symbols, bigints, elements.slots,
             dicts, closures, upvalues, array_buffers, typed_arrays, maps, sets,
-            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, regexps, promises,
+            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, promises,
             native_slots, generators, arguments, stack_traces)
     };
 }
@@ -49,7 +49,7 @@ macro_rules! for_arenas {
     ($heap:ident, |$arena:ident| $body:expr) => {
         for_arenas!(@each $heap, $arena, $body; strings.dynamic, symbols, bigints, elements.slots,
             dicts, closures, upvalues, array_buffers, typed_arrays, maps, sets,
-            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, regexps, promises,
+            weak_maps, weak_sets, weak_refs, finalization_registries, proxies, promises,
             native_slots, generators, arguments, stack_traces)
     };
     (@each $heap:ident, $arena:ident, $body:expr; $($field:ident $(.$inner:ident)?),*) => {

@@ -27,6 +27,7 @@ use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
 const PATTERN_CACHE_CAPACITY: usize = 1024;
+const _: () = assert!(PATTERN_CACHE_CAPACITY <= u16::MAX as usize);
 /// Total UTF-16 code units held across all entries in the thread-local pattern cache,
 /// bounding retained regex memory while keeping real-world long patterns cached.
 const PATTERN_CACHE_MAX_UNITS: usize = 1 << 20;
@@ -392,6 +393,7 @@ impl PatternCache {
         Some(found)
     }
 
+    #[cfg(test)]
     fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
         self.hit(handle)
             .and_then(|slot| self.entries[slot].as_ref())
@@ -545,6 +547,7 @@ fn same_units(heap: &mut Heap, id: StringId, pattern: &PatternText) -> bool {
     }
 }
 
+#[cfg(test)]
 fn find_or_compile(
     vm: &mut Vm,
     source: StringId,
@@ -569,14 +572,47 @@ fn find_or_compile(
 
 /// Compiles a pattern that belongs to no object yet, caching by pattern and flags. Constructors
 /// use it to report syntax errors before they allocate anything.
+#[cfg(test)]
 pub fn compile(vm: &mut Vm, source: StringId, flags: RegExpFlags) -> R<Rc<CompiledPattern>> {
     Ok(find_or_compile(vm, source, flags)?.1)
 }
 
+pub(super) fn compile_handle(
+    vm: &mut Vm,
+    source: StringId,
+    flags: RegExpFlags,
+) -> R<CompiledHandle> {
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(handle) = cache.lookup_uncached(&mut vm.heap, source, flags) {
+            let _ = cache.hit(handle);
+            return Ok(handle);
+        }
+        let key = (vm.heap.strings.hash_of(source), flags.0);
+        let units = vm.heap.strings.code_units(source);
+        vm.charge_work(units.len() as u64)?;
+        let compiled = Rc::new(compile_variants(&units, flags)?);
+        let handle = cache.insert(key, &units, compiled);
+        cache.record_id(&vm.heap, source, flags, handle);
+        Ok(handle)
+    })
+}
+
+#[inline(never)]
+pub(super) fn lookup_handle_u64(vm: &mut Vm, source: StringId, flags: RegExpFlags) -> u64 {
+    PATTERN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let Some(handle) = cache.lookup_uncached(&mut vm.heap, source, flags) else {
+            return 0;
+        };
+        u64::from(handle.slot) | (u64::from(handle.stamp) << 32)
+    })
+}
+
 fn remember_handle(vm: &mut Vm, regexp: ObjectId, handle: CompiledHandle) {
-    let raw = vm.heap.header(regexp).payload as u32;
-    if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
-        data.compiled = handle;
+    if let Some(second) = vm.heap.cells.get_mut(regexp.raw() as usize + 1) {
+        second[0] = (second[0] & 0xFFFF_FFFF) | (u64::from(handle.stamp) << 32);
+        second[1] = (second[1] & 0x0000_FFFF_FFFF_FFFF) | (u64::from(handle.slot as u16) << 48);
     }
 }
 
@@ -758,15 +794,8 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
 /// Resolves an uncached or evicted pattern handle in `PATTERN_CACHE` and remembers it on
 /// `regexp`. Returns `0` when the pattern is not yet compiled in the cache.
 #[inline(never)]
-pub(super) fn resolve_handle(
-    vm: &mut Vm,
-    regexp: ObjectId,
-    regexp_idx: u32,
-    flags: RegExpFlags,
-) -> u64 {
-    let Some(&data) = vm.heap.regexps.get_raw(regexp_idx) else {
-        return 0;
-    };
+pub(super) fn resolve_handle(vm: &mut Vm, regexp: ObjectId, flags: RegExpFlags) -> u64 {
+    let data = vm.heap.header(regexp).regexp_data();
     let resolved = PATTERN_CACHE.with(|cell| {
         cell.borrow_mut()
             .resolve_cached(vm, &data, flags)

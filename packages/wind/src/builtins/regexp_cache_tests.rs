@@ -308,3 +308,38 @@ fn regexp_source_escaping_matches_es2025() {
         assert_eq!(heap_text(&heap, source), expected);
     }
 }
+
+#[test]
+fn parsed_literal_cache_reuses_ir_clears_and_skips_leading_loop() {
+    super::clear_parsed_literals();
+    reset_counters();
+    let mut atoms = AtomTable::new();
+    parse_script(
+        "let a = /^re_parsed_anchor$/; let b = /re_parsed_sticky/y; \
+         let c = /re_parsed_plain/; let d = /re_parsed_loop+x/;",
+        &mut atoms,
+        false,
+    )
+    .expect("parse");
+    assert_eq!(full_compiles(), 0);
+    assert!(super::parsed::take(&units("^re_parsed_anchor$"), flags(0)).is_some());
+    assert!(super::parsed::take(&units("re_parsed_sticky"), flags(RegExpFlags::STICKY)).is_some());
+    assert!(super::parsed::take(&units("re_parsed_plain"), flags(0)).is_some());
+    assert!(super::parsed::take(&units("re_parsed_loop+x"), flags(0)).is_none());
+    assert!(super::parsed::take(&units("^re_parsed_anchor$"), flags(0)).is_none());
+    let mut atoms = AtomTable::new();
+    parse_script("let e = /^re_parsed_clear$/;", &mut atoms, false).expect("parse");
+    super::clear_parsed_literals();
+    assert!(super::parsed::take(&units("^re_parsed_clear$"), flags(0)).is_none());
+    let mut atoms = AtomTable::new();
+    parse_script(
+        "let f = /^re_parsed_sweep_keep$/; let g = /^re_parsed_sweep_drop$/;",
+        &mut atoms,
+        false,
+    )
+    .expect("parse");
+    super::sweep_parsed_literals();
+    assert!(super::parsed::take(&units("^re_parsed_sweep_keep$"), flags(0)).is_some());
+    super::sweep_parsed_literals();
+    assert!(super::parsed::take(&units("^re_parsed_sweep_drop$"), flags(0)).is_none());
+}
