@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::atom::Atom;
 use crate::heap::ObjectKind;
 use crate::shape::PropertyFlags;
-use crate::value::{ElementsId, ObjectId, ShapeId, StringId};
+use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, StringId};
 
 use super::Vm;
 use super::call_cold::private_raw_atom;
@@ -122,6 +122,23 @@ impl SplitEntry {
 }
 
 #[derive(Clone, Copy)]
+struct ConstArrayEntry {
+    chunk: u32,
+    index: u32,
+    gc_count: u64,
+    cached: Option<(ObjectId, ElementsId)>,
+}
+
+impl ConstArrayEntry {
+    const EMPTY: Self = Self {
+        chunk: 0,
+        index: 0,
+        gc_count: u64::MAX,
+        cached: None,
+    };
+}
+
+#[derive(Clone, Copy)]
 struct ForInHint {
     shape: ShapeId,
     key: StringId,
@@ -216,6 +233,7 @@ struct Tables {
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
     split_cache: [SplitEntry; LISTS],
+    const_arrays: [ConstArrayEntry; LISTS],
     deletes: [DeleteEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
     empty_enum_proto: Option<(ObjectId, u32)>,
@@ -231,6 +249,7 @@ impl Tables {
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
             split_cache: [SplitEntry::EMPTY; LISTS],
+            const_arrays: [ConstArrayEntry::EMPTY; LISTS],
             deletes: [DeleteEntry::EMPTY; LISTS],
             plain_desc_proto: None,
             empty_enum_proto: None,
@@ -298,6 +317,11 @@ impl NameLists {
 
     fn split_slot(input: StringId, sep: StringId, lim: u32) -> usize {
         let mixed = (input.0 ^ sep.0.rotate_left(11) ^ lim).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    fn const_array_slot(chunk: u32, index: u32) -> usize {
+        let mixed = (chunk ^ index.rotate_left(16)).wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
     }
 
@@ -628,6 +652,58 @@ pub(crate) fn insert_split(
         input,
         sep,
         lim,
+        gc_count: vm.heap.gc_count(),
+        cached: Some((owner, elements)),
+    };
+}
+
+/// Returns a cached shared const-array owner when chunk, index, and `gc_count` match.
+/// Every collection bumps `gc_count`, so freed owners and evicted chunks never false-hit.
+#[inline]
+pub(crate) fn find_const_array(
+    vm: &Vm,
+    chunk: ChunkId,
+    index: u32,
+) -> Option<(ObjectId, ElementsId)> {
+    let raw = chunk.0.get();
+    let entry = vm.name_lists.tables()?.const_arrays[NameLists::const_array_slot(raw, index)];
+    let same = entry.chunk == raw && entry.index == index && entry.gc_count == vm.heap.gc_count();
+    entry.cached.filter(|_| same)
+}
+
+/// Records a const-array site on its first miss since the last collection.
+/// Returns `true` on the second miss so one-shot literals never allocate a hidden owner.
+pub(crate) fn mark_const_array_seen(vm: &mut Vm, chunk: ChunkId, index: u32) -> bool {
+    let raw = chunk.0.get();
+    let slot = NameLists::const_array_slot(raw, index);
+    let gc_count = vm.heap.gc_count();
+    let entry = &mut vm.name_lists.tables_mut().const_arrays[slot];
+    if entry.chunk == raw && entry.index == index && entry.gc_count == gc_count {
+        return true;
+    }
+    *entry = ConstArrayEntry {
+        chunk: raw,
+        index,
+        gc_count,
+        cached: None,
+    };
+    false
+}
+
+/// Remembers the hidden owner and shared elements of a const-array literal until next GC.
+/// Stamped with `gc_count` so any collection invalidates the entry before IDs can be reused.
+pub(crate) fn insert_const_array(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    index: u32,
+    owner: ObjectId,
+    elements: ElementsId,
+) {
+    let raw = chunk.0.get();
+    let slot = NameLists::const_array_slot(raw, index);
+    vm.name_lists.tables_mut().const_arrays[slot] = ConstArrayEntry {
+        chunk: raw,
+        index,
         gc_count: vm.heap.gc_count(),
         cached: Some((owner, elements)),
     };

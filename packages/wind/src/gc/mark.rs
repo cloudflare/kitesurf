@@ -22,14 +22,9 @@ use super::code::ReachedCode;
 
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
-const PLAIN_ARRAY_MASK: u64 = (0xFF << 16)
-    | (0xFF << 24)
-    | (FLAG_EXOTIC as u64)
-    | (FLAG_SHARED_ELEMENTS as u64)
-    | (FLAG_TRACE as u64);
-const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
-const PLAIN_PROMISE_MASK: u64 =
+const PLAIN_ARRAY_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
+const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 const PLAIN_CLOSURE: u64 = (ObjectKind::Closure as u64) << 16;
 
@@ -48,10 +43,9 @@ pub(crate) struct Work {
     /// How many of `weak_maps` have been read. Marking comes back to them after it has read some
     /// code, and there can be more of them then.
     pub(super) maps_read: usize,
-    last_proto: u32,
-    last_array_proto: u32,
-    last_promise_proto: u32,
-    last_closure_proto: u32,
+    // Last-marked prototype ids: [ordinary, array, promise, closure].
+    // Kept fixed at four words so `Work` matches base size and swap stays out of line.
+    last: [u32; 4],
     pub(crate) weak_maps: Vec<u32>,
     pub(crate) weak_sets: Vec<u32>,
     pub(crate) weak_refs: Vec<u32>,
@@ -123,10 +117,7 @@ impl Work {
             code: None,
             waiting: None,
             maps_read: 0,
-            last_proto: 0,
-            last_array_proto: 0,
-            last_promise_proto: 0,
-            last_closure_proto: 0,
+            last: [0; 4],
             weak_maps: Vec::new(),
             weak_sets: Vec::new(),
             weak_refs: Vec::new(),
@@ -146,10 +137,7 @@ impl Work {
             waiting.clear();
         }
         self.maps_read = 0;
-        self.last_proto = 0;
-        self.last_array_proto = 0;
-        self.last_promise_proto = 0;
-        self.last_closure_proto = 0;
+        self.last = [0; 4];
         self.weak_maps.clear();
         self.weak_sets.clear();
         self.weak_refs.clear();
@@ -205,10 +193,6 @@ impl Work {
                 self.value(value);
             }
         }
-    }
-
-    fn push_root(&mut self, value: Value) {
-        self.value(value);
     }
 
     fn note_weak(&mut self, id: ObjectId, header: &ObjHeader) {
@@ -299,7 +283,7 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
     }
     for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
         for &value in roots {
-            work.push_root(value);
+            work.value(value);
         }
     }
     hold_open_cells(heap, work);
@@ -626,6 +610,17 @@ fn scan_elements_slots(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn mark_shared_owner_slow(marks: &mut [u64], gray: &mut Vec<u32>, owner: u32) {
+    if let Some(word) = marks.get_mut((owner >> 6) as usize)
+        && *word & (1u64 << (owner & 63)) == 0
+    {
+        *word |= 1u64 << (owner & 63);
+        gray.push(owner);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_array_fast(
@@ -637,11 +632,8 @@ fn scan_array_fast(
     elem_slots: &[Option<ElementsKind>],
     work: &mut Work,
     next: &mut u32,
-    cached: &mut u32,
-    word0: u64,
     elements_id: u32,
 ) {
-    mark_proto_words(marks, &mut work.gray, next, cached, (word0 >> 32) as u32);
     if elements_id == 0 {
         return;
     }
@@ -703,15 +695,13 @@ fn scan_promise_fast(
     word3: u64,
     payload: u64,
 ) {
-    let mut cached = work.last_promise_proto;
     mark_proto_words(
         marks,
         &mut work.gray,
         next,
-        &mut cached,
+        &mut work.last[2],
         (word0 >> 32) as u32,
     );
-    work.last_promise_proto = cached;
     if (word3 >> 32) as u32 == PROMISE_INLINE_FULFILLED {
         push_slot_words(
             marks,
@@ -741,7 +731,7 @@ fn scan_closure_fast(
     word3: u64,
     payload: u32,
 ) {
-    let mut cached = work.last_closure_proto;
+    let mut cached = work.last[3];
     scan_plain_fast(
         cells,
         marks,
@@ -754,7 +744,7 @@ fn scan_closure_fast(
         word0,
         word3,
     );
-    work.last_closure_proto = cached;
+    work.last[3] = cached;
     if let Some(closure) = closures.settle(payload) {
         closure.trace(work);
     }
@@ -777,6 +767,7 @@ fn scan_marked_object(
     raw: u32,
     last_proto: &mut u32,
     last_array_proto: &mut u32,
+    last_shared_owner: &mut u32,
     has_waiting: &mut bool,
     newly_old: &mut i64,
     visited: &mut usize,
@@ -831,6 +822,16 @@ fn scan_marked_object(
     }
     if (word1 >> 32) == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_ARRAY {
         *visited += 1;
+        let proto = (word0 >> 32) as u32;
+        mark_proto_words(marks, &mut work.gray, next, last_array_proto, proto);
+        if word3 & u64::from(FLAG_SHARED_ELEMENTS) != 0 {
+            let owner = second[0] as u32;
+            if owner != 0 && owner != *last_shared_owner {
+                *last_shared_owner = owner;
+                mark_shared_owner_slow(marks, &mut work.gray, owner);
+            }
+            return None;
+        }
         scan_array_fast(
             marks,
             str_clean,
@@ -840,8 +841,6 @@ fn scan_marked_object(
             elem_slots,
             work,
             next,
-            last_array_proto,
-            word0,
             word1 as u32,
         );
         return None;
@@ -864,7 +863,7 @@ fn scan_marked_object(
         );
         return None;
     }
-    if word1 == 0 && (word3 & PLAIN_PROMISE_MASK) == PLAIN_PROMISE {
+    if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_PROMISE {
         let payload = second[0];
         *visited += 1;
         scan_promise_fast(
@@ -900,8 +899,9 @@ fn drain_fast(
 ) -> (i64, usize, Option<Pending>) {
     let mut newly_old = 0i64;
     let mut visited = 0usize;
-    let mut last_proto = work.last_proto;
-    let mut last_array_proto = work.last_array_proto;
+    let mut last_proto = work.last[0];
+    let mut last_array_proto = work.last[1];
+    let mut last_shared_owner = 0u32;
     let mut has_waiting = work.has_waiting();
     let mut next = 0u32;
     let mut pending = None;
@@ -939,6 +939,7 @@ fn drain_fast(
             raw,
             &mut last_proto,
             &mut last_array_proto,
+            &mut last_shared_owner,
             &mut has_waiting,
             &mut newly_old,
             &mut visited,
@@ -949,8 +950,8 @@ fn drain_fast(
             break;
         }
     }
-    work.last_proto = last_proto;
-    work.last_array_proto = last_array_proto;
+    work.last[0] = last_proto;
+    work.last[1] = last_array_proto;
     if next != 0 {
         work.gray.push(next);
     }

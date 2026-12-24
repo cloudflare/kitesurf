@@ -395,13 +395,53 @@ fn const_array_packs_i32_f64_and_primitive_values() {
     assert!(matches!(body.const_arrays()[0], ConstArray::Values(ref v) if v.len() == 16));
     assert_eq!(eval(source), "16,true,true,false,true,true,true,1.5");
 
-    let source = "var s = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]; s.length";
+    let source = "var s = [0,1,2]; s.length";
     let (chunks, _, id) = compile_source(source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
     assert!(body.const_arrays().is_empty());
     assert!(!has_ext_op(body, ExtOp::NewConstArray));
-    assert_eq!(eval(source), "15");
+    assert_eq!(eval(source), "3");
+}
+
+#[test]
+fn const_array_packs_four_elements_and_skips_three() {
+    let source = "var a = [1, 2, 3, 4]; [a.length, a[0], a[3]].join(\",\")";
+    let (chunks, _, id) = compile_source(source).expect("compile");
+    let body = root_body(&chunks, id);
+    verify_chunk(body).expect("verify");
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::I32(ref v)
+            if v.as_ref() == [1, 2, 3, 4]));
+    assert!(has_ext_op(body, ExtOp::NewConstArray));
+    assert_eq!(eval(source), "4,1,4");
+
+    let source = "var b = [1, 2.5, -0, 4]; \
+                  [b.length, b[1], Object.is(b[2], -0)].join(\",\")";
+    let (chunks, _, id) = compile_source(source).expect("compile");
+    let body = root_body(&chunks, id);
+    verify_chunk(body).expect("verify");
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::F64(ref v)
+            if v.len() == 4 && v[2].is_sign_negative()));
+    assert_eq!(eval(source), "4,2.5,true");
+
+    let source = "var c = [1, null, true, void 0]; \
+                  [c.length, c[1] === null, c[2], c[3] === undefined, 3 in c].join(\",\")";
+    let (chunks, _, id) = compile_source(source).expect("compile");
+    let body = root_body(&chunks, id);
+    verify_chunk(body).expect("verify");
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::Values(ref v) if v.len() == 4));
+    assert_eq!(eval(source), "4,true,true,true,true");
+
+    let source = "var s = [1, 2, 3]; s.length";
+    let (chunks, _, id) = compile_source(source).expect("compile");
+    let body = root_body(&chunks, id);
+    verify_chunk(body).expect("verify");
+    assert!(body.const_arrays().is_empty());
+    assert!(!has_ext_op(body, ExtOp::NewConstArray));
+    assert_eq!(eval(source), "3");
 }
 
 #[test]

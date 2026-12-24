@@ -14,7 +14,7 @@ use crate::compiler::bytecode::{
     REST_MATERIALIZE, decode_a, decode_bx,
 };
 use crate::heap::{CompiledHandle, FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
-use crate::value::{ShapeId, Value};
+use crate::value::{ChunkId, ShapeId, Value};
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
@@ -46,13 +46,19 @@ const fn set_of(ops: &[ExtOp]) -> u64 {
     set
 }
 
+const IN_LOOP_HI: u64 = (1 << (ExtOp::IterOpen as u32 - 64))
+    | (1 << (ExtOp::IterSkipClose as u32 - 64))
+    | (1 << (ExtOp::NewConstArray as u32 - 64));
+
 /// Whether `run` knows this instruction. The loop asks for every one behind `Ext`, and a set
 /// takes the same code there however many it has.
 #[inline(always)]
 pub(super) fn runs_in_loop(op: u8) -> bool {
-    (op < 64 && (IN_LOOP >> op) & 1 != 0)
-        || op == ExtOp::IterOpen as u8
-        || op == ExtOp::IterSkipClose as u8
+    if op < 64 {
+        (IN_LOOP >> op) & 1 != 0
+    } else {
+        op < 128 && (IN_LOOP_HI >> (op - 64)) & 1 != 0
+    }
 }
 
 /// Runs an instruction without the way through `exec_ext`, which does more than most of these.
@@ -74,6 +80,9 @@ pub(super) fn run(
             *slot = result;
         }
         return Some(STEP_TWO);
+    }
+    if op == ExtOp::NewConstArray as u8 {
+        return new_const_array_in_loop(vm, pin, base, word, payload);
     }
     if op == ExtOp::IterOpen as u8 {
         return iter::builtin::open_array_fast(vm, base, word, payload);
@@ -152,6 +161,56 @@ pub(super) fn run(
         *slot = result;
     }
     Some(STEP_TWO)
+}
+
+#[inline(always)]
+fn new_const_array_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<NonZeroI32> {
+    let chunk = vm.frames.last()?.chunk();
+    let result =
+        if let Some((owner, elements)) = super::name_lists::find_const_array(vm, chunk, payload) {
+            #[cfg(not(feature = "gc_zeal"))]
+            {
+                vm.heap
+                    .alloc_shared_class0(owner, elements, vm.intrinsics.array_proto)
+            }
+            #[cfg(feature = "gc_zeal")]
+            {
+                crate::builtins::shared::alloc_shared_array(vm, owner, elements)
+            }
+        } else {
+            new_const_array_miss(vm, pin, chunk, payload)?
+        };
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
+        *slot = result;
+    }
+    Some(STEP_TWO)
+}
+
+#[cold]
+#[inline(never)]
+fn new_const_array_miss(vm: &mut Vm, pin: Pin, chunk: ChunkId, payload: u32) -> Option<Value> {
+    let entry = pin.body().const_arrays().get(payload as usize)?;
+    if entry.len() > crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN || vm.fuel < 4 {
+        return None;
+    }
+    let kind = entry.to_elements_kind();
+    if !super::name_lists::mark_const_array_seen(vm, chunk, payload) {
+        return Some(iter::new_array(vm, kind));
+    }
+    let owner = crate::builtins::shared::alloc_shared_owner_empty(vm);
+    let elements = vm.heap.alloc_elements(kind);
+    let mut owner_header = vm.heap.header(owner);
+    owner_header.elements = Some(elements);
+    vm.heap.set_header(owner, &owner_header);
+    let result = crate::builtins::shared::alloc_shared_array(vm, owner, elements);
+    super::name_lists::insert_const_array(vm, chunk, payload, owner, elements);
+    Some(result)
 }
 
 #[inline(never)]
