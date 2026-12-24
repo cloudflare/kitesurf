@@ -587,7 +587,7 @@ impl LayoutEngine {
         };
         // The sweep lays out the whole page from its records, so it cannot reuse the cached
         // subtrees that an in-place `auto` change just kept.
-        let use_records = !self.record_layout_off && !(auto_in_place && self.records.is_none());
+        let use_records = !self.record_layout_off && !auto_in_place;
         if use_records {
             let viewport_size = PhysicalSize {
                 width: viewport.width,
@@ -598,15 +598,16 @@ impl LayoutEngine {
                 Ok(()) => {
                     drop(prev_fragments);
                     self.cache.clear();
-                    text.shaper.release_spare();
                     self.fragments.drop_undo_log();
-                    self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
-                    self.restore_scroll_offsets(doc, page_scroll);
-                    self.cache_hits = 0;
-                    self.cache_misses = 0;
                     self.has_laid_out = true;
                     self.last_viewport = viewport_key;
                     self.last_quirks = quirks;
+                    self.restore_scroll_offsets(doc, page_scroll);
+                    self.ensure_visible_inline_shaped(doc, text);
+                    text.shaper.release_spare();
+                    self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
+                    self.cache_hits = 0;
+                    self.cache_misses = 0;
                     self.record_fallback = None;
                     return &self.fragments;
                 }

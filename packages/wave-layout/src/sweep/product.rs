@@ -20,6 +20,7 @@ use super::record::{
     RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND,
 };
 use super::styles::Styles;
+use super::update::{self, Outcome};
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
 use super::Since;
@@ -90,7 +91,7 @@ impl LayoutEngine {
                 Records::default(),
             ),
         };
-        let since = if !can_keep {
+        let mut since = if !can_keep {
             Since::Unknown
         } else if clean {
             Since::Unchanged
@@ -115,41 +116,67 @@ impl LayoutEngine {
             Since::Marked(&marks)
         };
         width_store.reset_stats();
-        kept.start(last, generation);
         let box_ids = node_boxes(&self.boxes);
         let old = OldLayout {
             boxes: &self.boxes,
             box_ids: &box_ids,
         };
-        let mut islands = Islands::new(old);
-        let mut records = Records::default();
-        let mut state = State::default();
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut widths));
-        let (done, refusal) = {
-            let mut sweep = Sweep::new(
+        let mut records = Records::default();
+        let mut updated = false;
+        if let Since::Marked(marked) = since {
+            if update::apply(
+                &mut last,
                 doc,
                 &mut styles,
                 &mut finder,
-                &mut islands,
-                &mut records,
-                &mut state,
-                &mut width_store,
-            );
-            sweep.kept = Some(&mut kept);
-            if let Since::Marked(marked) = since {
-                sweep.marks = Some(marked);
+                marked,
+                None,
+                Some(old),
+            ) == Outcome::Covered
+            {
+                last.reuse = Default::default();
+                last.live_memo.clear();
+                records = last;
+                kept = Kept::default();
+                updated = true;
+            } else {
+                last = Records::default();
+                kept = Kept::default();
+                since = Since::Unknown;
             }
-            let done = sweep.run(f32::INFINITY);
-            (done, sweep.refusal)
-        };
+        } else {
+            kept.start(last, generation);
+        }
+        if !updated {
+            let mut islands = Islands::new(old);
+            let mut state = State::default();
+            let (done, refusal) = {
+                let mut sweep = Sweep::new(
+                    doc,
+                    &mut styles,
+                    &mut finder,
+                    &mut islands,
+                    &mut records,
+                    &mut state,
+                    &mut width_store,
+                );
+                sweep.kept = Some(&mut kept);
+                if let Since::Marked(marked) = since {
+                    sweep.marks = Some(marked);
+                }
+                let done = sweep.run(f32::INFINITY);
+                (done, sweep.refusal)
+            };
+            drop(islands);
+            if let Some(reason) = refusal {
+                return Err(reason.key());
+            }
+            if !done {
+                return Err("incomplete".to_string());
+            }
+        }
         let widths = finder.into_widths();
-        drop(islands);
-        if let Some(reason) = refusal {
-            return Err(reason.key());
-        }
-        if !done {
-            return Err("incomplete".to_string());
-        }
         let root = self
             .write_fragments(doc, text, &records, viewport)
             .map_err(str::to_string)?;
@@ -203,6 +230,14 @@ impl LayoutEngine {
     ) -> Result<FragmentId, &'static str> {
         let boxes = &self.boxes;
         let box_ids = node_boxes(boxes);
+        let mut rank = vec![0u32; boxes.len()];
+        let mut splits: FxHashMap<NodeId, BoxId> = FxHashMap::default();
+        for (index, id) in BoxWalk::new(boxes).enumerate() {
+            rank[id.index() as usize] = index as u32;
+            if let Some(node) = boxes.split_block_node(id) {
+                splits.entry(node).or_insert(id);
+            }
+        }
         let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
         let mut used = vec![false; boxes.len()];
         let mut skip_boxes = 0u32;
@@ -216,13 +251,9 @@ impl LayoutEngine {
                 skip_boxes = block.end.max(id + 1);
                 continue;
             }
-            let found = find_box(boxes, &box_ids, &box_of, &used, block).ok_or("box")?;
+            let found = find_box(boxes, &box_ids, &box_of, &used, &splits, block).ok_or("box")?;
             mark_used(&mut used, found);
             box_of[id as usize] = Some(found);
-        }
-        let mut rank = vec![0u32; boxes.len()];
-        for (index, id) in BoxWalk::new(boxes).enumerate() {
-            rank[id.index() as usize] = index as u32;
         }
         let mut paragraphs: Vec<Vec<u32>> = vec![Vec::new(); records.blocks.len() as usize];
         for (index, paragraph) in records.paragraphs.iter().enumerate() {
@@ -276,7 +307,7 @@ impl LayoutEngine {
                             )
                         }
                     };
-                    let leaf_box = split_leaf_box(boxes, leaf_box);
+                    let leaf_box = split_leaf_box(boxes, &splits, leaf_box);
                     let frag = ctx.layout(leaf_box, &space);
                     ctx.oof_candidates.clear();
                     if block.parent != NO_RECORD {
@@ -785,17 +816,13 @@ fn island_space(
     space
 }
 
-fn split_box(boxes: &BoxTree, node: NodeId) -> Option<BoxId> {
-    BoxWalk::new(boxes).find(|&id| boxes.split_block_node(id) == Some(node))
-}
-
-fn split_leaf_box(boxes: &BoxTree, id: BoxId) -> BoxId {
+fn split_leaf_box(boxes: &BoxTree, splits: &FxHashMap<NodeId, BoxId>, id: BoxId) -> BoxId {
     let node = boxes.get(id).and_then(|node| node.node_id);
     if boxes
         .get(id)
         .is_some_and(|node| node.kind == BoxKind::Inline)
     {
-        if let Some(found) = node.and_then(|node| split_box(boxes, node)) {
+        if let Some(found) = node.and_then(|node| splits.get(&node).copied()) {
             return found;
         }
     }
@@ -813,6 +840,7 @@ fn find_box(
     box_ids: &FxHashMap<NodeId, BoxId>,
     box_of: &[Option<BoxId>],
     used: &[bool],
+    splits: &FxHashMap<NodeId, BoxId>,
     block: &BlockRecord,
 ) -> Option<BoxId> {
     let parent = (block.parent != NO_RECORD)
@@ -847,7 +875,7 @@ fn find_box(
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
             .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
     }
-    if let Some(id) = split_box(boxes, block.node).filter(|&id| free(&id)) {
+    if let Some(id) = splits.get(&block.node).copied().filter(free) {
         return Some(id);
     }
     if let Some(&id) = box_ids.get(&block.node) {
