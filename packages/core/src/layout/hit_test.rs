@@ -19,7 +19,9 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::view::{Hit, Piece, Rounded};
 
 use crate::layout::geometry::physical_rect;
-use crate::layout::scroll::{flat_tree_parent, is_display_contents, page_scroll, root_element};
+use crate::layout::scroll::{
+    flat_tree_parent, has_local_name, is_display_contents, page_scroll, root_element,
+};
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, LayoutMode};
 
@@ -38,11 +40,9 @@ pub(crate) fn viewport_point(doc: &WaveDoc, x: f32, y: f32) -> PhysicalPoint {
 /// Whether a document point lies inside the viewport, which CSSOM-View defines
 /// as a client-space rectangle. A document point cancels the page scroll first.
 fn client_point_in_viewport(doc: &WaveDoc, x: f32, y: f32) -> bool {
-    let scroll = page_scroll(doc);
+    let point = viewport_point(doc, x, y);
     let viewport = doc.viewport();
-    let client_x = x - scroll.x;
-    let client_y = y - scroll.y;
-    client_x >= 0.0 && client_y >= 0.0 && client_x < viewport.width && client_y < viewport.height
+    point.x >= 0.0 && point.y >= 0.0 && point.x < viewport.width && point.y < viewport.height
 }
 
 fn top_hit(doc: &WaveDoc, x: f32, y: f32) -> Option<Hit> {
@@ -58,8 +58,7 @@ fn top_hit_node(doc: &WaveDoc, x: f32, y: f32) -> Option<NodeId> {
 }
 
 fn is_slot_element(doc: &Document, node: NodeId) -> bool {
-    doc.element(node)
-        .is_some_and(|element| &*element.local_name == "slot")
+    has_local_name(doc, node, "slot")
 }
 
 fn resolve_element(doc: &Document, mut id: NodeId, flat_tree_text: bool) -> Option<NodeId> {
@@ -398,23 +397,33 @@ fn corner_distance(radius: &ShapeRadius, center: (f32, f32), rect: PhysicalRect)
     }
 }
 
-fn circle_radius(
+fn shape_radius(
     radius: &ShapeRadius,
     reference: f32,
+    sides: &[f32],
     center: (f32, f32),
     rect: PhysicalRect,
 ) -> f32 {
     if let Some(value) = radius_length(radius, reference) {
         return value;
     }
+    match radius {
+        ShapeRadius::ClosestSide => sides.iter().copied().fold(f32::INFINITY, f32::min).max(0.0),
+        ShapeRadius::FarthestSide => sides.iter().copied().fold(0.0_f32, f32::max).max(0.0),
+        _ => corner_distance(radius, center, rect).max(0.0),
+    }
+}
+
+fn circle_radius(
+    radius: &ShapeRadius,
+    reference: f32,
+    center: (f32, f32),
+    rect: PhysicalRect,
+) -> f32 {
     let cx = center.0 - rect.x;
     let cy = center.1 - rect.y;
     let sides = [cx, rect.width - cx, cy, rect.height - cy];
-    match radius {
-        ShapeRadius::ClosestSide => sides.into_iter().fold(f32::INFINITY, f32::min).max(0.0),
-        ShapeRadius::FarthestSide => sides.into_iter().fold(0.0_f32, f32::max).max(0.0),
-        _ => corner_distance(radius, center, rect).max(0.0),
-    }
+    shape_radius(radius, reference, &sides, center, rect)
 }
 
 fn ellipse_radius(
@@ -424,21 +433,13 @@ fn ellipse_radius(
     rect: PhysicalRect,
     horizontal: bool,
 ) -> f32 {
-    if let Some(value) = radius_length(radius, reference) {
-        return value;
-    }
-    let cx = center.0 - rect.x;
-    let cy = center.1 - rect.y;
-    let (near, far) = if horizontal {
-        (cx, rect.width - cx)
+    let (cx, cy) = (center.0 - rect.x, center.1 - rect.y);
+    let sides = if horizontal {
+        [cx, rect.width - cx]
     } else {
-        (cy, rect.height - cy)
+        [cy, rect.height - cy]
     };
-    match radius {
-        ShapeRadius::ClosestSide => near.min(far).max(0.0),
-        ShapeRadius::FarthestSide => near.max(far).max(0.0),
-        _ => corner_distance(radius, center, rect).max(0.0),
-    }
+    shape_radius(radius, reference, &sides, center, rect)
 }
 
 fn shape_contains(shape: &BasicShape, rect: PhysicalRect, point: Point) -> Option<bool> {
@@ -633,6 +634,18 @@ pub(crate) fn caret_at(doc: &mut WaveDoc, x: f32, y: f32) -> Option<(NodeId, usi
 }
 
 impl DomHandle {
+    /// Run `read` with the document, treating missing layout, a borrowed document and a panic as
+    /// `None`.
+    fn with_layout_doc<T>(&self, read: impl FnOnce(&Self, &WaveDoc) -> T) -> Option<T> {
+        if self.layout_mode.get() == LayoutMode::Off {
+            return None;
+        }
+        self.ensure_layout();
+        let doc = self.doc.try_borrow().ok()?;
+        let read = panic::AssertUnwindSafe(|| read(self, &*doc));
+        panic::catch_unwind(read).ok()
+    }
+
     /// The element at a point in document coordinates. The shim adds the page
     /// scroll first, so a point below the fold is still an ordinary document
     /// point; the viewport bound belongs to
@@ -651,33 +664,25 @@ impl DomHandle {
         viewport_bound: bool,
         flat_tree_text: bool,
     ) -> i32 {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return -1;
-        }
-        self.ensure_layout();
-        let doc = match self.doc.try_borrow() {
-            Ok(doc) => doc,
-            Err(_) => return -1,
-        };
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let in_viewport = client_point_in_viewport(&doc, x, y);
+        self.with_layout_doc(|this, doc| {
+            let in_viewport = client_point_in_viewport(doc, x, y);
             if viewport_bound && !in_viewport {
                 return -1;
             }
             let fallback = if in_viewport {
-                self.canvas_fallback(&doc)
+                this.canvas_fallback(doc)
             } else {
                 -1
             };
-            let Some(node) = top_hit_node(&doc, x, y) else {
+            let Some(node) = top_hit_node(doc, x, y) else {
                 return fallback;
             };
             let Some(element) = resolve_element(&doc.dom, node, flat_tree_text) else {
                 return -1;
             };
-            self.external_node_id_i32(element)
-        }));
-        result.unwrap_or(-1)
+            this.external_node_id_i32(element)
+        })
+        .unwrap_or(-1)
     }
 
     /// The root element, the hit target for a point over the canvas exposed by
@@ -701,25 +706,17 @@ impl DomHandle {
     /// Flat-tree element stack at `(x, y)` for `DocumentOrShadowRoot.elementsFromPoint`.
     #[wasm_bindgen(js_name = "elementsFromPoint")]
     pub fn elements_from_point_in_viewport(&self, x: f32, y: f32) -> Vec<u32> {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return Vec::new();
-        }
-        self.ensure_layout();
-        let doc = match self.doc.try_borrow() {
-            Ok(doc) => doc,
-            Err(_) => return Vec::new(),
-        };
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            if !client_point_in_viewport(&doc, x, y) {
+        self.with_layout_doc(|this, doc| {
+            if !client_point_in_viewport(doc, x, y) {
                 return Vec::new();
             }
-            let point = viewport_point(&doc, x, y);
+            let point = viewport_point(doc, x, y);
             let mut out = Vec::new();
             for hit in doc.layout.view().hit_candidates(point) {
                 let Some(node) = hit.node else {
                     continue;
                 };
-                if clip_excludes_hit(&doc, node, x, y) {
+                if clip_excludes_hit(doc, node, x, y) {
                     continue;
                 }
                 let Some(element) = resolve_element(&doc.dom, node, true) else {
@@ -730,20 +727,20 @@ impl DomHandle {
                 {
                     continue;
                 }
-                let external = self.external_node_id_i32(element);
+                let external = this.external_node_id_i32(element);
                 if external >= 0 && !out.contains(&(external as u32)) {
                     out.push(external as u32);
                 }
             }
             if out.is_empty() {
-                let fallback = self.canvas_fallback(&doc);
+                let fallback = this.canvas_fallback(doc);
                 if fallback >= 0 {
                     out.push(fallback as u32);
                 }
             }
             out
-        }));
-        result.unwrap_or_default()
+        })
+        .unwrap_or_default()
     }
 
     /// Unbounded document-coordinate hit test for CDP pointer dispatch (which
@@ -777,25 +774,16 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "pseudoKindAtPoint")]
     pub fn pseudo_kind_at_point(&self, x: f32, y: f32) -> i32 {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return 0;
-        }
-        self.ensure_layout();
-        let doc = match self.doc.try_borrow() {
-            Ok(doc) => doc,
-            Err(_) => return 0,
-        };
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        self.with_layout_doc(|_, doc| {
             // Use the hit elementAtDocumentPoint uses: the raw top hit can be a clipped-out box,
             // which would report a pseudo-element that the event target search skipped.
-            let pseudo =
-                top_hit(&doc, x, y).and_then(|hit| doc.layout.view().hit_pseudo(hit.piece));
+            let pseudo = top_hit(doc, x, y).and_then(|hit| doc.layout.view().hit_pseudo(hit.piece));
             match pseudo {
                 Some(PseudoElement::Before) => 1,
                 Some(PseudoElement::After) => 2,
                 _ => 0,
             }
-        }));
-        result.unwrap_or(0)
+        })
+        .unwrap_or(0)
     }
 }

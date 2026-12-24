@@ -4,6 +4,7 @@
 
 //! Debug dumps of layout state, and test-only layout probes.
 
+use std::cell::Ref;
 use std::fmt::Write as _;
 
 use wasm_bindgen::prelude::*;
@@ -17,7 +18,29 @@ use wave_layout::sweep::{Since, SweepProbe};
 use wave_layout::{BoxId, LayoutEngine};
 
 use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
+use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
+
+fn external_children(handle: &DomHandle, doc: &Document, node: NodeId) -> Vec<u32> {
+    doc.children(node)
+        .iter()
+        .map(|id| handle.external_node_id(*id))
+        .collect()
+}
+
+impl DomHandle {
+    /// The document and internal node of a debug export, or its `no node` message.
+    fn debug_node(&self, node_id: u32) -> Result<(Ref<'_, WaveDoc>, NodeId), String> {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return Err(format!("no node #{}", node_id));
+        };
+        let doc = self.doc.borrow();
+        if doc.links(internal_id).is_none() {
+            return Err(format!("no node #{}", node_id));
+        }
+        Ok((doc, internal_id))
+    }
+}
 
 /// A sweep over one page, for the bench.
 #[wasm_bindgen]
@@ -203,14 +226,10 @@ fn line_item_bounds(tree: &FragmentTree, line: &LineBox) -> Option<(f32, f32)> {
 impl DomHandle {
     #[wasm_bindgen(js_name = "debugDumpNodeChildren")]
     pub fn debug_dump_node_children(&self, node_id: u32) -> String {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
+        let (doc, internal_id) = match self.debug_node(node_id) {
+            Ok(node) => node,
+            Err(message) => return message,
         };
-        let doc = self.doc.borrow();
-        let Some(links) = doc.links(internal_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let _ = links;
         let mut out = String::new();
         let _ = writeln!(out, "node #{} children:", node_id);
         let _ = writeln!(
@@ -225,11 +244,7 @@ impl DomHandle {
             doc.pe_by_index(internal_id, 0)
                 .map(|id| self.external_node_id(id))
         );
-        let children: Vec<u32> = doc
-            .children(internal_id)
-            .iter()
-            .map(|id| self.external_node_id(*id))
-            .collect();
+        let children = external_children(self, &doc, internal_id);
         let _ = writeln!(out, "  children: {:?}", children);
         let fragments: Vec<u32> = doc
             .layout
@@ -244,12 +259,9 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "debugDumpNodeLayout")]
     pub fn debug_dump_node_layout(&self, node_id: u32) -> String {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let doc = self.doc.borrow();
-        let Some(_) = doc.links(internal_id) else {
-            return format!("no node #{}", node_id);
+        let (doc, internal_id) = match self.debug_node(node_id) {
+            Ok(node) => node,
+            Err(message) => return message,
         };
         let tree = doc.layout.fragments();
         let Some(frag_id) = tree.fragments_for_node(internal_id).first().copied() else {
@@ -297,12 +309,9 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "debugDumpPseudoElements")]
     pub fn debug_dump_pseudo_elements(&self, node_id: u32) -> String {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let doc = self.doc.borrow();
-        let Some(_) = doc.links(internal_id) else {
-            return format!("no node #{}", node_id);
+        let (doc, internal_id) = match self.debug_node(node_id) {
+            Ok(node) => node,
+            Err(message) => return message,
         };
         let tree = doc.layout.fragments();
         let rect = tree
@@ -346,11 +355,7 @@ impl DomHandle {
                     );
                 }
             }
-            let children: Vec<u32> = doc
-                .children(id)
-                .iter()
-                .map(|child| self.external_node_id(*child))
-                .collect();
+            let children = external_children(self, &doc, id);
             let _ = writeln!(out, "    children: {:?}", children);
             if let Some(styles) = doc.primary_styles(id) {
                 let font = styles.get_font();
@@ -370,12 +375,9 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "debugDumpBorderColors")]
     pub fn debug_dump_border_colors(&self, node_id: u32) -> String {
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return format!("no node #{}", node_id);
-        };
-        let doc = self.doc.borrow();
-        let Some(_) = doc.links(internal_id) else {
-            return format!("no node #{}", node_id);
+        let (doc, internal_id) = match self.debug_node(node_id) {
+            Ok(node) => node,
+            Err(message) => return message,
         };
         let Some(primary) = doc.primary_styles(internal_id) else {
             return format!("node #{} has no primary_styles", node_id);
@@ -580,10 +582,11 @@ impl DomHandle {
                     continue;
                 }
                 let rect = fragment.border_rect;
-                let display = doc
-                    .primary_styles(nid)
-                    .map_or_else(|| "?".to_string(), |styles| node_display(&styles));
-                let text_align = doc.primary_styles(nid).map_or_else(
+                let styles = doc.primary_styles(nid);
+                let display = styles
+                    .as_deref()
+                    .map_or_else(|| "?".to_string(), node_display);
+                let text_align = styles.as_deref().map_or_else(
                     || "?".to_string(),
                     |styles| format!("{:?}", *styles.get_text_align()),
                 );

@@ -22,9 +22,20 @@ use wave_layout::FragmentId;
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 
-pub(crate) fn is_body_element(doc: &Document, node: NodeId) -> bool {
+pub(crate) fn has_local_name(doc: &Document, node: NodeId, name: &str) -> bool {
     doc.element(node)
-        .is_some_and(|element| &*element.local_name == "body")
+        .is_some_and(|element| &*element.local_name == name)
+}
+
+pub(crate) fn is_body_element(doc: &Document, node: NodeId) -> bool {
+    has_local_name(doc, node, "body")
+}
+
+pub(crate) fn is_inline_flow_display(doc: &Document, node: NodeId) -> bool {
+    doc.primary_styles(node).is_some_and(|styles| {
+        let display = *styles.get_display();
+        display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
+    })
 }
 
 pub(crate) fn root_element(doc: &Document) -> Option<NodeId> {
@@ -36,10 +47,7 @@ pub(crate) fn root_element(doc: &Document) -> Option<NodeId> {
         if fallback.is_none() {
             fallback = Some(child);
         }
-        if doc
-            .element(child)
-            .is_some_and(|element| &*element.local_name == "html")
-        {
+        if has_local_name(doc, child, "html") {
             return Some(child);
         }
     }
@@ -106,6 +114,35 @@ fn scroll_target(doc: &WaveDoc, node_id: NodeId) -> Option<(FragmentId, Physical
     Some((frag_id, scroll.get(frag_id), max_x, max_y))
 }
 
+fn clamp_axis(value: f64, max: f32) -> f64 {
+    value.clamp(0.0, f64::from(max.max(0.0)))
+}
+
+/// Set a scroll offset and report whether it moved and whether auto visibility changed.
+fn apply_scroll(doc: &mut WaveDoc, frag_id: FragmentId, x: f64, y: f64) -> (bool, bool) {
+    let current = doc.layout.scroll().get(frag_id);
+    let changed = (f64::from(current.x) - x).abs() > 0.0 || (f64::from(current.y) - y).abs() > 0.0;
+    doc.layout.scroll_mut().set(
+        frag_id,
+        PhysicalPoint {
+            x: x as f32,
+            y: y as f32,
+        },
+    );
+    if !changed {
+        return (false, false);
+    }
+    let auto_changed = doc.layout.recheck_auto_visibility();
+    doc.enqueue_visible_lazy_images();
+    doc.mark_damage(if auto_changed {
+        Damage::LAYOUT | Damage::PAINT
+    } else {
+        Damage::PAINT
+    });
+    doc.pending_redraw.store(true, Ordering::Relaxed);
+    (true, auto_changed)
+}
+
 pub(crate) fn page_scroll(doc: &WaveDoc) -> PhysicalPoint {
     let view = doc.layout.view();
     let Some(root) = view.root_piece() else {
@@ -119,25 +156,21 @@ pub(crate) fn node_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
     Some(FragmentId::from(piece))
 }
 
+fn overflow_axes(doc: &Document, node: NodeId) -> Option<(Overflow, Overflow)> {
+    let styles = doc.primary_styles(node)?;
+    Some((*styles.get_overflow_x(), *styles.get_overflow_y()))
+}
+
 pub(crate) fn overflow_clips(doc: &Document, node: NodeId) -> (bool, bool) {
-    doc.primary_styles(node).map_or((false, false), |styles| {
-        (
-            *styles.get_overflow_x() != Overflow::Visible,
-            *styles.get_overflow_y() != Overflow::Visible,
-        )
+    overflow_axes(doc, node).map_or((false, false), |(x, y)| {
+        (x != Overflow::Visible, y != Overflow::Visible)
     })
 }
 
 pub(crate) fn is_scroll_container(doc: &Document, node: NodeId) -> bool {
-    doc.primary_styles(node).is_some_and(|styles| {
-        [*styles.get_overflow_x(), *styles.get_overflow_y()]
-            .iter()
-            .any(|overflow| {
-                matches!(
-                    overflow,
-                    Overflow::Hidden | Overflow::Scroll | Overflow::Auto
-                )
-            })
+    overflow_axes(doc, node).is_some_and(|(x, y)| {
+        matches!(x, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+            || matches!(y, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
     })
 }
 
@@ -146,10 +179,8 @@ fn is_user_scrollable_overflow(overflow: Overflow) -> bool {
 }
 
 pub(crate) fn is_user_scroll_container(doc: &Document, node: NodeId) -> bool {
-    doc.primary_styles(node).is_some_and(|styles| {
-        is_user_scrollable_overflow(*styles.get_overflow_x())
-            || is_user_scrollable_overflow(*styles.get_overflow_y())
-    })
+    overflow_axes(doc, node)
+        .is_some_and(|(x, y)| is_user_scrollable_overflow(x) || is_user_scrollable_overflow(y))
 }
 
 fn scroll_flags(doc: &Document, node: NodeId) -> (bool, bool, bool, bool, bool, bool) {
@@ -160,31 +191,30 @@ fn scroll_flags(doc: &Document, node: NodeId) -> (bool, bool, bool, bool, bool, 
     let overflow_y = *styles.get_overflow_y();
     let overscroll_x = *styles.get_overscroll_behavior_x();
     let overscroll_y = *styles.get_overscroll_behavior_y();
+    let clips = |overflow| {
+        matches!(
+            overflow,
+            Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+        )
+    };
+    let stops = |overscroll| {
+        matches!(
+            overscroll,
+            OverscrollBehavior::Contain | OverscrollBehavior::None
+        )
+    };
     (
-        matches!(
-            overflow_x,
-            Overflow::Scroll | Overflow::Auto | Overflow::Hidden
-        ),
-        matches!(
-            overflow_y,
-            Overflow::Scroll | Overflow::Auto | Overflow::Hidden
-        ),
+        clips(overflow_x),
+        clips(overflow_y),
         is_user_scrollable_overflow(overflow_x),
         is_user_scrollable_overflow(overflow_y),
-        matches!(
-            overscroll_x,
-            OverscrollBehavior::Contain | OverscrollBehavior::None
-        ),
-        matches!(
-            overscroll_y,
-            OverscrollBehavior::Contain | OverscrollBehavior::None
-        ),
+        stops(overscroll_x),
+        stops(overscroll_y),
     )
 }
 
 fn is_single_line_input(doc: &Document, node: NodeId) -> bool {
-    doc.element(node)
-        .is_some_and(|element| &*element.local_name == "input")
+    has_local_name(doc, node, "input")
 }
 
 // The TypeScript shapes of ScrollInfo and ScrollOffset.
@@ -250,7 +280,7 @@ pub(crate) enum StickyResolve {
     RescanAndApply,
 }
 
-fn is_table_box(doc: &Document, node: NodeId) -> bool {
+pub(crate) fn is_table_box(doc: &Document, node: NodeId) -> bool {
     doc.primary_styles(node)
         .is_some_and(|styles| (*styles.get_display()).inside() == DisplayInside::Table)
 }
@@ -374,18 +404,12 @@ fn is_non_replaced_inline(
     node: NodeId,
     piece: Option<Piece>,
 ) -> bool {
-    let Some(styles) = doc.primary_styles(node) else {
-        return false;
-    };
-    let display = *styles.get_display();
-    if display.outside() != DisplayOutside::Inline || display.inside() != DisplayInside::Flow {
-        return false;
-    }
     // Replaced elements have a padding box even when no bitmap has arrived.
     // The layout box, not the resource attached to the DOM element, decides this.
-    piece
-        .and_then(|piece| view.box_kind(piece))
-        .is_none_or(|kind| kind != BoxKind::Replaced)
+    is_inline_flow_display(&doc.dom, node)
+        && piece
+            .and_then(|piece| view.box_kind(piece))
+            .is_none_or(|kind| kind != BoxKind::Replaced)
 }
 
 fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
@@ -447,6 +471,10 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         )
     };
     let single_line_input = is_single_line_input(&doc.dom, node);
+    let content_width =
+        (border_w - border.left - border.right - padding.left - padding.right).max(0.0);
+    let content_height =
+        (border_h - border.top - border.bottom - padding.top - padding.bottom).max(0.0);
     let (client_width, client_height, client_top, client_left) = if is_root {
         (viewport.width, viewport.height, 0.0, 0.0)
     } else if inline {
@@ -455,7 +483,7 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         (border_w, border_h, 0.0, 0.0)
     } else if single_line_input {
         (
-            (border_w - border.left - border.right - padding.left - padding.right).max(0.0),
+            content_width,
             (border_h - border.top - border.bottom).max(0.0),
             border.top,
             border.left + padding.left,
@@ -468,10 +496,6 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
             border.left,
         )
     };
-    let content_width =
-        (border_w - border.left - border.right - padding.left - padding.right).max(0.0);
-    let content_height =
-        (border_h - border.top - border.bottom - padding.top - padding.bottom).max(0.0);
     if single_line_input {
         overflows_x = scroll_width > 0.0;
     }
@@ -606,36 +630,18 @@ impl DomHandle {
         let node_id = self.resolve_node_id(node_id)?;
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let (frag_id, current, max_x, max_y) = scroll_target(&doc, node_id)?;
+            let (frag_id, _, max_x, max_y) = scroll_target(&doc, node_id)?;
             let clamped_x = if x.is_finite() {
-                x.clamp(0.0, f64::from(max_x.max(0.0)))
+                clamp_axis(x, max_x)
             } else {
                 0.0
             };
             let clamped_y = if y.is_finite() {
-                y.clamp(0.0, f64::from(max_y.max(0.0)))
+                clamp_axis(y, max_y)
             } else {
                 0.0
             };
-            let changed = (f64::from(current.x) - clamped_x).abs() > 0.0
-                || (f64::from(current.y) - clamped_y).abs() > 0.0;
-            doc.layout.scroll_mut().set(
-                frag_id,
-                PhysicalPoint {
-                    x: clamped_x as f32,
-                    y: clamped_y as f32,
-                },
-            );
-            let auto_changed = changed && doc.layout.recheck_auto_visibility();
-            if changed {
-                doc.enqueue_visible_lazy_images();
-                doc.mark_damage(if auto_changed {
-                    Damage::LAYOUT | Damage::PAINT
-                } else {
-                    Damage::PAINT
-                });
-                doc.pending_redraw.store(true, Ordering::Relaxed);
-            }
+            let (_, auto_changed) = apply_scroll(&mut *doc, frag_id, clamped_x, clamped_y);
             Some((
                 ScrollOffset {
                     x: clamped_x,
@@ -680,29 +686,9 @@ impl DomHandle {
             } else {
                 f64::from(current.y)
             };
-            let next_x = raw_x.clamp(0.0, f64::from(max_x.max(0.0)));
-            let next_y = raw_y.clamp(0.0, f64::from(max_y.max(0.0)));
-            let changed = (f64::from(current.x) - next_x).abs() > 0.0
-                || (f64::from(current.y) - next_y).abs() > 0.0;
-            if changed {
-                doc.layout.scroll_mut().set(
-                    frag_id,
-                    PhysicalPoint {
-                        x: next_x as f32,
-                        y: next_y as f32,
-                    },
-                );
-                let auto_changed = doc.layout.recheck_auto_visibility();
-                doc.enqueue_visible_lazy_images();
-                doc.mark_damage(if auto_changed {
-                    Damage::LAYOUT | Damage::PAINT
-                } else {
-                    Damage::PAINT
-                });
-                doc.pending_redraw.store(true, Ordering::Relaxed);
-                return Some((changed, auto_changed));
-            }
-            Some((changed, false))
+            let next_x = clamp_axis(raw_x, max_x);
+            let next_y = clamp_axis(raw_y, max_y);
+            Some(apply_scroll(&mut *doc, frag_id, next_x, next_y))
         }));
         let (changed, auto_changed) = res.unwrap_or(None).unwrap_or((false, false));
         drop(doc);

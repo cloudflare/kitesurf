@@ -7,18 +7,17 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::panic;
 
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
 
 use crate::layout::geometry::{
     bounding_rect_for_node, client_rects, ensure_node_inline_shaped, is_br_element,
-    rect_from_viewport, Rect,
+    rect_from_viewport, with_layout_doc, Rect,
 };
 use crate::layout::scroll::page_scroll;
 use crate::wave_doc::WaveDoc;
-use crate::{DomHandle, LayoutMode};
+use crate::DomHandle;
 
 /// One end of a range: a node, and an offset in its text or its children.
 /// Text offsets are in UTF-16 code units, as the DOM has them.
@@ -53,10 +52,6 @@ fn text_rects(doc: &mut WaveDoc, node: NodeId, offsets: Range<usize>) -> Vec<Rec
     let rects = doc.layout.text_rects(&doc.dom, &doc.text, node, offsets);
     let rects = rects.into_iter();
     rects.map(|rect| rect_from_viewport(rect, page)).collect()
-}
-
-fn first_child(doc: &Document, node: NodeId) -> Option<NodeId> {
-    doc.links(node)?.first_child()
 }
 
 fn next_after(doc: &Document, node: NodeId) -> Option<NodeId> {
@@ -111,7 +106,10 @@ pub(crate) fn range_rects(doc: &mut WaveDoc, start: Boundary, end: Boundary) -> 
             in_selected = true;
             selected_end = next_after(doc, node);
         }
-        current = first_child(doc, node).or_else(|| next_after(doc, node));
+        current = doc
+            .links(node)
+            .and_then(|links| links.first_child())
+            .or_else(|| next_after(doc, node));
     }
     rects
 }
@@ -152,13 +150,7 @@ impl DomHandle {
 
 impl DomHandle {
     fn read_rects(&self, read: impl FnOnce(&Self, &mut WaveDoc) -> Vec<Rect>) -> Option<Vec<f32>> {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return None;
-        }
-        self.ensure_layout();
-        let mut doc = self.doc.try_borrow_mut().ok()?;
-        let read = panic::AssertUnwindSafe(|| read(self, &mut doc));
-        let rects = panic::catch_unwind(read).ok()?;
+        let rects = with_layout_doc(self, read)?;
         let numbers = rects.iter().flat_map(|r| [r.x, r.y, r.width, r.height]);
         Some(numbers.collect())
     }

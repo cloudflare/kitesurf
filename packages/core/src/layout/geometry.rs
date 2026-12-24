@@ -15,7 +15,7 @@ use style::properties::generated::longhands::position::computed_value::T as Posi
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::CSSPixelLength;
 use style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
-use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::box_::DisplayOutside;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
@@ -26,8 +26,9 @@ use wave_layout::view::{Edges, LayoutView, Line, Piece, Rounded, ViewItem};
 use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
-    flat_tree_parent, generates_box, is_body_element, is_display_contents, is_scroll_container,
-    node_fragment, overflow_clips, page_scroll, root_element,
+    flat_tree_parent, generates_box, has_local_name, is_body_element, is_display_contents,
+    is_inline_flow_display, is_scroll_container, is_table_box, node_fragment, overflow_clips,
+    page_scroll, root_element,
 };
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
@@ -141,19 +142,39 @@ pub(super) fn rect_from_viewport(rect: PhysicalRect, page: PhysicalPoint) -> Rec
     Rect::resolved(rect.x + page.x, rect.y + page.y, rect.width, rect.height)
 }
 
-fn union_physical(mut rects: impl Iterator<Item = PhysicalRect>) -> Option<PhysicalRect> {
-    let mut bounds = rects.next()?;
-    for next in rects {
-        let x0 = bounds.x.min(next.x);
-        let y0 = bounds.y.min(next.y);
-        let x1 = (bounds.x + bounds.width).max(next.x + next.width);
-        let y1 = (bounds.y + bounds.height).max(next.y + next.height);
-        bounds = PhysicalRect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
-        };
+/// Run `read` on a mutable document after ensuring layout. `None` when layout is off, the
+/// document is borrowed, or `read` panics.
+pub(super) fn with_layout_doc<T>(
+    handle: &DomHandle,
+    read: impl FnOnce(&DomHandle, &mut WaveDoc) -> T,
+) -> Option<T> {
+    if handle.layout_mode.get() == LayoutMode::Off {
+        return None;
+    }
+    handle.ensure_layout();
+    let mut doc = handle.doc.try_borrow_mut().ok()?;
+    let read = panic::AssertUnwindSafe(|| read(handle, &mut *doc));
+    panic::catch_unwind(read).ok()
+}
+
+fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    PhysicalRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+fn union_physical(rects: &[PhysicalRect]) -> Option<PhysicalRect> {
+    let mut iter = rects.iter().copied();
+    let mut bounds = iter.next()?;
+    for next in iter {
+        bounds = union_rect(bounds, next);
     }
     Some(bounds)
 }
@@ -255,8 +276,7 @@ pub(crate) fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> Physical
 }
 
 pub(super) fn is_br_element(doc: &Document, node: NodeId) -> bool {
-    doc.element(node)
-        .is_some_and(|element| &*element.local_name == "br")
+    has_local_name(doc, node, "br")
 }
 
 /// The piece with the text of the box of `piece`. A sticky box keeps its lines in an unnamed
@@ -277,12 +297,17 @@ fn evicted_inline_fragments(doc: &Document, view: LayoutView<'_>, node: NodeId) 
     let mut current = Some(node);
     let mut seen = HashSet::new();
     while let Some(id) = current.filter(|&id| seen.insert(id)) {
-        let own = view.own_pieces(id).map(|piece| text_piece(view, piece));
-        let evicted: Vec<FragmentId> = own
-            .chain(view.inline_pieces(id))
-            .filter(|&piece| view.is_evicted_inline(piece))
-            .map(FragmentId::from)
-            .collect();
+        let mut evicted = Vec::new();
+        for piece in view.own_pieces(id).map(|piece| text_piece(view, piece)) {
+            if view.is_evicted_inline(piece) {
+                evicted.push(FragmentId::from(piece));
+            }
+        }
+        for piece in view.inline_pieces(id) {
+            if view.is_evicted_inline(piece) {
+                evicted.push(FragmentId::from(piece));
+            }
+        }
         if !evicted.is_empty() {
             return evicted;
         }
@@ -387,11 +412,11 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
             return rect_from_viewport(end, page);
         }
     }
-    let base = view.bounding_client_rect(node, scroll);
-    if let Some(rect) = base {
+    if let Some(rect) = view.bounding_client_rect(node, scroll) {
         return rect_from_viewport(rect, page);
     }
-    if let Some(union) = union_physical(view.inline_line_rects(node, scroll).into_iter()) {
+    let line_rects = view.inline_line_rects(node, scroll);
+    if let Some(union) = union_physical(&line_rects) {
         return rect_from_viewport(union, page);
     }
     if let Some(origin) = phantom_inline_origin(doc, node) {
@@ -401,15 +426,10 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
 }
 
 fn is_non_replaced_inline_element(doc: &Document, node: NodeId) -> bool {
-    let Some(styles) = doc.primary_styles(node) else {
-        return false;
-    };
-    let display = *styles.get_display();
-    if display.outside() != DisplayOutside::Inline || display.inside() != DisplayInside::Flow {
-        return false;
-    }
-    doc.element(node)
-        .is_some_and(|element| element.replaced().is_none())
+    is_inline_flow_display(doc, node)
+        && doc
+            .element(node)
+            .is_some_and(|element| element.replaced().is_none())
 }
 
 /// An empty inline in a phantom line box has a zero-size rect at the line origin.
@@ -457,6 +477,7 @@ fn inline_line_rect_local(
 ) -> Option<PhysicalRect> {
     let line_rect = line.rect();
     let mut bounds = None;
+    let mut add = |rect| bounds = Some(bounds.map_or(rect, |bounds| union_rect(bounds, rect)));
     // Inline decorations already carry the span's border box. Overlapping text
     // can belong to another element and its line height can exceed that box.
     let run_rect = |x, y, advance, vertical| {
@@ -476,25 +497,20 @@ fn inline_line_rect_local(
                 vertical,
                 ..
             } if nid == node => {
-                let rect = run_rect(x, y, width, vertical);
-                bounds = union_physical(bounds.into_iter().chain([rect]));
+                add(run_rect(x, y, width, vertical));
             }
             ViewItem::Decoration {
                 node: Some(nid),
                 rect: local,
                 ..
             } if nid == node => {
-                bounds = union_physical(bounds.into_iter().chain([local]));
+                add(local);
             }
             ViewItem::Atomic { piece, x, y } if view.node(piece) == Some(node) => {
                 let (width, height) = view
                     .border_box(piece)
                     .map_or((0.0, 0.0), |Rounded(rect)| (rect.width, rect.height));
-                bounds = union_physical(
-                    bounds
-                        .into_iter()
-                        .chain([physical_rect(x, y, width, height)]),
-                );
+                add(physical_rect(x, y, width, height));
             }
             _ => {}
         }
@@ -696,14 +712,12 @@ fn svg_descendant_rect_for_node(
                 return None;
             }
             let css = styles.as_deref().map(extract_box_style);
-            let css_width = css.as_ref().and_then(|style| match style.width {
+            let positive_px = |value: LengthPctAuto| match value {
                 LengthPctAuto::Px(px) if px.is_finite() && px > 0.0 => Some(px),
                 _ => None,
-            });
-            let css_height = css.as_ref().and_then(|style| match style.height {
-                LengthPctAuto::Px(px) if px.is_finite() && px > 0.0 => Some(px),
-                _ => None,
-            });
+            };
+            let css_width = css.as_ref().and_then(|style| positive_px(style.width));
+            let css_height = css.as_ref().and_then(|style| positive_px(style.height));
             let attr_length = |name: &str| {
                 attr_value(&doc.dom, node_id, name)
                     .and_then(|value| value.trim().parse::<f32>().ok())
@@ -961,19 +975,19 @@ fn clip_to_containing_blocks(
             continue;
         }
         let (clip_x, clip_y) = overflow_clips(&doc.dom, node);
-        let shape_clip = if has_clip_path(&doc.dom, node) {
-            Some(clip_path_edges(
-                doc,
-                node,
-                rect_edges(&bounding_rect_for_node(doc, node)),
-            )?)
-        } else {
-            None
+        let border_box =
+            has_clip_path(&doc.dom, node).then(|| rect_edges(&bounding_rect_for_node(doc, node)));
+        let shape_clip = match border_box {
+            Some(edges) => Some(clip_path_edges(doc, node, edges)?),
+            None => None,
         };
         if !clip_x && !clip_y && shape_clip.is_none() {
             continue;
         }
-        let border_box = rect_edges(&bounding_rect_for_node(doc, node));
+        let border_box = match border_box {
+            Some(edges) => edges,
+            None => rect_edges(&bounding_rect_for_node(doc, node)),
+        };
         let padding_box = padding_edges_for_node(doc, node, border_box);
         let grow = |[l, t, r, b]: [f32; 4]| {
             if !is_scroll_container(&doc.dom, node) {
@@ -1001,11 +1015,6 @@ fn clip_to_containing_blocks(
     root.is_none().then_some(rect)
 }
 
-fn is_table_root(doc: &Document, node: NodeId) -> bool {
-    doc.primary_styles(node)
-        .is_some_and(|styles| (*styles.get_display()).inside() == DisplayInside::Table)
-}
-
 fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)> {
     let view = doc.layout.view();
     let scroll = doc.layout.scroll();
@@ -1023,8 +1032,7 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
         .is_some_and(|links| links.kind == NodeKind::Text)
     {
         let page = page_scroll(doc);
-        let rects = view.text_node_rect(node, scroll);
-        let union = union_physical(rects.into_iter())?;
+        let union = view.text_node_rect(node, scroll)?;
         return Some((
             union.x + page.x,
             union.y + page.y,
@@ -1035,7 +1043,8 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
     if let Some(bounds) = view.split_inline_offset_box(node) {
         return Some((bounds.x, bounds.y, bounds.width, bounds.height));
     }
-    if let Some(union) = union_physical(untransformed_inline_rects(doc, node).into_iter()) {
+    let inline_rects = untransformed_inline_rects(doc, node);
+    if let Some(union) = union_physical(&inline_rects) {
         return Some((union.x, union.y, union.width, union.height));
     }
     // A block can split a positioned inline without leaving an inline fragment.
@@ -1074,27 +1083,6 @@ fn in_rendered_flat_tree(doc: &Document, node: NodeId) -> bool {
             {
                 return false;
             }
-        }
-        cur = flat_tree_parent(doc, id);
-    }
-    false
-}
-
-fn has_layout_box(doc: &Document, node: NodeId) -> bool {
-    let mut cur = Some(node);
-    for _ in 0..4096 {
-        let Some(id) = cur else {
-            return false;
-        };
-        if let Some(styles) = doc.primary_styles(id) {
-            let display = *styles.get_display();
-            if display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None
-            {
-                return false;
-            }
-        }
-        if id == doc.root() {
-            return true;
         }
         cur = flat_tree_parent(doc, id);
     }
@@ -1347,8 +1335,9 @@ impl DomHandle {
                 node_connected(&doc.dom, id).then_some(id)
             };
             let (root_margin, scroll_margin) = margins.split_at(VALUES_PER_OBSERVER / 2);
-            let root = u32::try_from(observer[0]).ok();
-            let root = root.and_then(|id| connected(doc, id));
+            let root = u32::try_from(observer[0])
+                .ok()
+                .and_then(|id| connected(doc, id));
             let count = usize::try_from(observer[1]).unwrap_or(0);
             for &target in targets.by_ref().take(count) {
                 let target = connected(doc, target);
@@ -1425,7 +1414,7 @@ fn intersection_geometry_for(
             ])
         }
         Some(id) => boxed(Some(id)).map(|(node, rect)| {
-            if is_table_root(&doc.dom, node) || overflow_clips(&doc.dom, node) == (false, false) {
+            if is_table_box(&doc.dom, node) || overflow_clips(&doc.dom, node) == (false, false) {
                 rect_edges(&rect)
             } else {
                 padding_edges_for_node(doc, node, rect_edges(&rect))
@@ -1505,17 +1494,12 @@ impl DomHandle {
     /// [`offset_metrics`](Self::offset_metrics) without the JS serialization, which host tests
     /// cannot build.
     pub(crate) fn offset_metrics_for(&self, node_id: u32) -> Option<OffsetMetrics> {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return None;
-        }
-        self.ensure_layout();
-        let internal_id = self.resolve_node_id(node_id)?;
-        let mut doc = self.doc.try_borrow_mut().ok()?;
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            ensure_node_inline_shaped(&mut doc, internal_id);
-            self.offset_metrics_inner(&doc, internal_id)
-        }));
-        result.unwrap_or(None)
+        with_layout_doc(self, |this, doc| {
+            let internal_id = this.resolve_node_id(node_id)?;
+            ensure_node_inline_shaped(doc, internal_id);
+            this.offset_metrics_inner(doc, internal_id)
+        })
+        .flatten()
     }
 
     fn offset_metrics_inner(&self, doc: &WaveDoc, node: NodeId) -> Option<OffsetMetrics> {
@@ -1536,59 +1520,43 @@ impl DomHandle {
         let boxless = doc.primary_styles(node).map_or(true, |styles| {
             (*styles.get_display()).outside() == DisplayOutside::None
         });
-        if boxless || !has_layout_box(&doc.dom, node) || !in_rendered_flat_tree(&doc.dom, node) {
+        if boxless || !generates_box(&doc.dom, node) || !in_rendered_flat_tree(&doc.dom, node) {
             return Some(zero());
         }
         let geometry = node_box_geometry(doc, node);
         let (width, height) = geometry.map_or((0.0, 0.0), |(_, _, w, h)| (w, h));
+        let metrics = |parent: f64, left: f32, top: f32| OffsetMetrics {
+            parent,
+            top: f64::from(top),
+            left: f64::from(left),
+            width: f64::from(width),
+            height: f64::from(height),
+        };
         let root = root_element(&doc.dom);
         if Some(node) == root || is_body_element(&doc.dom, node) {
-            return Some(OffsetMetrics {
-                parent: -1.0,
-                top: 0.0,
-                left: 0.0,
-                width: f64::from(width),
-                height: f64::from(height),
-            });
+            return Some(metrics(-1.0, 0.0, 0.0));
         }
         let Some(op_id) = offset_parent_of(&doc.dom, node, own_position) else {
             let (x, y) = geometry.map_or((0.0, 0.0), |(x, y, _, _)| (x, y));
-            return Some(OffsetMetrics {
-                parent: -1.0,
-                top: f64::from(y),
-                left: f64::from(x),
-                width: f64::from(width),
-                height: f64::from(height),
-            });
+            return Some(metrics(-1.0, x, y));
         };
         let Some(op_geometry) = node_box_geometry(doc, op_id) else {
             return Some(zero());
         };
         let (node_x, node_y) = geometry.map_or((0.0, 0.0), |(x, y, _, _)| (x, y));
         let (op_x, op_y) = (op_geometry.0, op_geometry.1);
+        let parent = f64::from(self.external_node_id(op_id));
         if is_body_element(&doc.dom, op_id) {
-            return Some(OffsetMetrics {
-                parent: f64::from(self.external_node_id(op_id)),
-                top: f64::from(node_y),
-                left: f64::from(node_x),
-                width: f64::from(width),
-                height: f64::from(height),
-            });
+            return Some(metrics(parent, node_x, node_y));
         }
         let (padding_x, padding_y) =
-            if is_table_root(&doc.dom, op_id) || is_non_replaced_inline_element(&doc.dom, op_id) {
+            if is_table_box(&doc.dom, op_id) || is_non_replaced_inline_element(&doc.dom, op_id) {
                 (op_x, op_y)
             } else {
                 let border = node_border(doc, op_id);
                 (op_x + border.left, op_y + border.top)
             };
-        Some(OffsetMetrics {
-            parent: f64::from(self.external_node_id(op_id)),
-            top: f64::from(node_y - padding_y),
-            left: f64::from(node_x - padding_x),
-            width: f64::from(width),
-            height: f64::from(height),
-        })
+        Some(metrics(parent, node_x - padding_x, node_y - padding_y))
     }
 }
 

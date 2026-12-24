@@ -5,16 +5,14 @@
 //! What a page asks about carets: the rect of one, the text on its line, and where it goes from
 //! there. A caret is a node and a UTF-16 offset, as the ends of a range are.
 
-use std::panic;
-
 use wasm_bindgen::prelude::*;
 use wave_layout::query::{Caret, LinePart, LineStep};
 
 use crate::layout::client_rects::range_rects;
-use crate::layout::geometry::{ensure_node_inline_shaped, rect_from_viewport, Rect};
+use crate::layout::geometry::{ensure_node_inline_shaped, rect_from_viewport, with_layout_doc, Rect};
 use crate::layout::scroll::page_scroll;
 use crate::wave_doc::WaveDoc;
-use crate::{DomHandle, LayoutMode};
+use crate::DomHandle;
 
 pub(crate) fn caret_rect(doc: &mut WaveDoc, (node, offset): Caret) -> Option<Rect> {
     let WaveDoc {
@@ -101,13 +99,10 @@ impl DomHandle {
         offset: u32,
         read: impl FnOnce(&Self, &mut WaveDoc, Caret) -> Option<T>,
     ) -> Option<T> {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return None;
-        }
-        self.ensure_layout();
-        let caret = (self.resolve_node_id(node_id)?, offset as usize);
-        let mut doc = self.doc.try_borrow_mut().ok()?;
-        let read = panic::AssertUnwindSafe(|| read(self, &mut doc, caret));
-        panic::catch_unwind(read).ok()?
+        with_layout_doc(self, |dom, doc| {
+            let caret = (dom.resolve_node_id(node_id)?, offset as usize);
+            read(dom, doc, caret)
+        })
+        .flatten()
     }
 }
