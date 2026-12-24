@@ -6,7 +6,10 @@
 //! collection, because they rely on dead host objects and weak references to be noticed.
 
 use super::Vm;
-use super::frame::{FRAME_IS_GENERATOR, MAX_CALL_DEPTH, PendingCompletion};
+use super::frame::{
+    CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
+    FRAME_IS_ROUND, MAX_CALL_DEPTH, PendingCompletion,
+};
 use crate::gc::GcStats;
 use crate::host::HostHooks;
 use crate::value::Value;
@@ -26,6 +29,18 @@ impl Roots<'_> {
 mod tests;
 
 impl Vm {
+    /// Marks active JS frames so returning drops stale register roots before reuse.
+    /// Skips frames whose `ret_dst` carries other data or that return via Rust paths.
+    pub(super) fn mark_frames_for_clear(&mut self) {
+        const SKIP: u16 =
+            FRAME_IS_GENERATOR | FRAME_IS_ASYNC | FRAME_IS_ROUND | FRAME_IS_ENTRY | FRAME_IS_INVOKE;
+        for frame in &mut self.frames {
+            if frame.flags() & SKIP == 0 {
+                frame.set_ret_dst(frame.ret_dst() | CLEAR_ON_RETURN);
+            }
+        }
+    }
+
     /// Notices a due collection where a function is called, as recursive code never jumps back.
     /// Like at a jump, everything that is still needed has to be in registers or roots.
     #[inline(always)]
@@ -60,6 +75,7 @@ impl Vm {
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
         self.drop_unused_registers();
+        self.mark_frames_for_clear();
         let mut roots = Vec::new();
         let mut sink = Roots { values: &mut roots };
         self.visit_data_roots(&mut |value| sink.add(value));

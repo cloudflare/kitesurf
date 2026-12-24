@@ -29,6 +29,7 @@ impl Vm {
         self.source_tables.drop_unused();
         crate::builtins::regexp_cache::sweep_parsed_literals();
         self.drop_unused_registers();
+        self.mark_frames_for_clear();
         if self.installing_builtins {
             let roots = self.collect_roots();
             if asked {

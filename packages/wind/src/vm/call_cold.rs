@@ -17,8 +17,9 @@ use super::call::{
     unwind_bound_chain,
 };
 use super::frame::{
-    CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_SAMPLED,
-    FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT, PendingCompletion,
+    CLEAR_ON_RETURN, CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
+    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT,
+    PendingCompletion,
 };
 use super::indexed_ops::Ran;
 use super::Vm;
@@ -136,25 +137,25 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     ReturnOutcome::Finished(Value::UNDEFINED)
 }
 fn finish_return(vm: &mut Vm, host: Hooks<'_>, i: usize, f: CallFrame, v: Value) -> ReturnOutcome {
-    if !f.is_entry() && !f.is_invoke() {
-        let caller = vm.frames[i.saturating_sub(1)];
-        if f.ret_dst() & METHOD_GET_DST != 0 {
-            let slot = caller.reg_base() as usize + usize::from(f.ret_dst() as u8);
+    let caller = (!f.is_entry() && !f.is_invoke()).then(|| vm.frames[i.saturating_sub(1)]);
+    pop_frame_cleanup(vm, f);
+    if let Some(caller) = caller {
+        let ret_dst = f.ret_dst() & !CLEAR_ON_RETURN;
+        if ret_dst & METHOD_GET_DST != 0 {
+            let slot = caller.reg_base() as usize + usize::from(ret_dst as u8);
             vm.regs[slot] = v;
-            pop_frame_cleanup(vm, f);
-            return match super::call::finish_method_call(vm, host, f.ret_dst() as u8) {
+            return match super::call::finish_method_call(vm, host, ret_dst as u8) {
                 Ran::Unhandled => ReturnOutcome::Finished(Value::UNDEFINED),
                 _ => ReturnOutcome::Resumed,
             };
         }
-        if f.ret_dst() != NO_RESULT {
-            vm.regs[caller.reg_base() as usize + usize::from(f.ret_dst())] = v;
+        if ret_dst != NO_RESULT {
+            vm.regs[caller.reg_base() as usize + usize::from(ret_dst)] = v;
         }
         if f.has_flag(FRAME_IS_SUPER) {
             vm.regs[caller.reg_base() as usize] = v;
         }
     }
-    pop_frame_cleanup(vm, f);
     if f.is_entry() {
         ReturnOutcome::Finished(v)
     } else if f.is_invoke() {
