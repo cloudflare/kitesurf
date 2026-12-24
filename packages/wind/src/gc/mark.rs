@@ -287,6 +287,7 @@ impl Edges for FilteredEdges<'_> {
     }
 }
 
+#[inline(never)]
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
     for id in heap.begin_collection(work) {
         heap.mark_clean(id);

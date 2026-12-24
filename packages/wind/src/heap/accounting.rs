@@ -84,7 +84,6 @@ impl super::Heap {
             + self.weak_refs.held_bytes()
             + self.finalization_registries.held_bytes()
             + self.proxies.held_bytes()
-            + self.regexps.held_bytes()
             + self.promises.held_bytes()
             + self.native_slots.held_bytes()
             + self.generators.held_bytes()
@@ -101,7 +100,7 @@ impl super::Heap {
     pub fn miscounted(&self) -> Vec<(&'static str, usize, usize)> {
         let mut counts = counts!(self: elements dicts closures upvalues array_buffers
             typed_arrays maps sets weak_maps weak_sets weak_refs finalization_registries proxies
-            regexps promises native_slots generators arguments stack_traces symbols bigints);
+            promises native_slots generators arguments stack_traces symbols bigints);
         let outside = self.recompute_buffer_bytes();
         counts.push(("buffers", self.buffers.bytes, outside));
         let external = &self.external;

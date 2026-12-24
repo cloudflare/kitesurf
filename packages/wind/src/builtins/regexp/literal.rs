@@ -297,6 +297,34 @@ pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template:
     }
 }
 
+#[inline(never)]
+pub(crate) fn replace_literal_direct(
+    vm: &mut Vm,
+    source: Sid,
+    flags_bits: u16,
+    input: Sid,
+    template: Sid,
+) -> V {
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
+        return V::EMPTY;
+    }
+    if flags_bits & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+        return V::EMPTY;
+    }
+    let global = flags_bits & Flags::GLOBAL != 0;
+    let Some(Ok(outcome)) = replace_literal_core(vm, source, input, template, global) else {
+        return V::EMPTY;
+    };
+    match outcome {
+        LiteralOutcome::Miss => sv(input),
+        LiteralOutcome::Hit { result, last } => {
+            legacy::record_match_only(vm, input, last.start, last.end);
+            sv(result)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +475,109 @@ mod tests {
                 .expect("statics"),
             "7:q"
         );
+    }
+    #[test]
+    fn replace_literal_direct_guards_and_evaluation_order() {
+        let source = r#"(() => {
+            const out = [];
+            out.push("a-b-c".replace(/-/g, "+"));
+            out.push("a-b-c".replace(/-/, "+"));
+            out.push("abc".replace(/-/g, "+"));
+            out.push("a-b-c".replace((/-/g), "+"));
+            /(q)(r)/.exec("qr");
+            const hit = "a-b-c".replace(/-/g, "+");
+            out.push(hit + ":" + [RegExp.lastMatch, RegExp.$1, RegExp.lastParen,
+                RegExp.leftContext, RegExp.rightContext, RegExp.input].join(","));
+            const miss = "abc".replace(/-/g, "+");
+            out.push(miss + ":" + RegExp.lastMatch);
+            const symSeen = [];
+            const origSym = RegExp.prototype[Symbol.replace];
+            RegExp.prototype[Symbol.replace] = function(s, r) {
+                symSeen.push(this);
+                return origSym.call(this, s, r);
+            };
+            "a-b-c".replace(/-/, "+");
+            "a-b-c".replace(/-/, "+");
+            RegExp.prototype[Symbol.replace] = origSym;
+            out.push(["sym", symSeen.length, symSeen[0] !== symSeen[1],
+                symSeen[0].lastIndex].join(":"));
+            const execSeen = [];
+            const origExec = RegExp.prototype.exec;
+            RegExp.prototype.exec = function(s) {
+                execSeen.push(this);
+                return origExec.call(this, s);
+            };
+            "a-b-c".replace(/-/, "+");
+            "a-b-c".replace(/-/, "+");
+            RegExp.prototype.exec = origExec;
+            out.push(["exec", execSeen.length, execSeen[0] !== execSeen[1]].join(":"));
+            const origReplace = String.prototype.replace;
+            const capPatch = function() {
+                String.prototype.replace = function() { return "patched"; };
+                return "+";
+            };
+            const cap = "a-b".replace(/-/g, capPatch());
+            String.prototype.replace = origReplace;
+            out.push("cap:" + cap);
+            const origSym2 = RegExp.prototype[Symbol.replace];
+            const latePatch = function() {
+                RegExp.prototype[Symbol.replace] = function() { return "symLate"; };
+                return "+";
+            };
+            const late = "a-b".replace(/-/g, latePatch());
+            RegExp.prototype[Symbol.replace] = origSym2;
+            out.push("late:" + late);
+            const log = [];
+            let nullErr = "";
+            try { null.replace(/-/g, (log.push("arg"), "+")); } catch (e) { nullErr = e.name; }
+            out.push("null:" + nullErr + ":" + log.length);
+            const objLog = [];
+            const obj = { get replace() { objLog.push("get"); return () => "+"; } };
+            const objRes = obj.replace(/-/g, (objLog.push("arg2"), "-"));
+            out.push(objRes + ":-:" + objLog.join(","));
+            const toStrLog = [];
+            const objRepl = { toString() { toStrLog.push("toStr"); return "+"; } };
+            const objReplRes = "a-b".replace(/-/g, objRepl);
+            out.push(objReplRes + ":" + toStrLog.join(","));
+            out.push("a-b".replace(/-/g, () => "!"));
+            out.push("a1b2".replace(/\d/g, "x"));
+            out.push("A-a".replace(/a/gi, "x"));
+            out.push(new String("a-b").replace(/-/g, "+"));
+            return out.join(" | ");
+        })()"#;
+        let expected = concat!(
+            "a+b+c | a+b-c | abc | a+b+c | a+b+c:-,,,a-b,c,a-b-c | abc:- | ",
+            "sym:2:true:0 | exec:2:true | cap:a+b | late:symLate | ",
+            "null:TypeError:0 | +:-:get,arg2 | a+b:toStr | a!b | axbx | x-x | a+b"
+        );
+        assert_eq!(
+            crate::eval_fresh(source).expect("replace_literal_direct"),
+            expected
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"function spin(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s += "a-b-c".replace(/-/g, "+").length;
+                    return s;
+                } spin(3);"#,
+            )
+            .expect("warm");
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            assert_eq!(engine.eval_script("spin(10)").expect("spin"), "50");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
+        engine
+            .eval_script(r#"var big = "a-".repeat(2000); /(q)/.exec("q");"#)
+            .expect("fuel setup");
+        engine.realm_mut().vm.reset_fuel(100);
+        let error = engine
+            .eval_script(r#"big.replace(/-/g, "+")"#)
+            .expect_err("fuel");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(engine.eval_script("RegExp.$1").expect("statics"), "q");
     }
 }

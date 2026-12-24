@@ -378,13 +378,10 @@ pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R
             (source, bits)
         }
     };
-    compiled_for(vm, source, bits)?;
-    let canonical = regexp_flags_to_string(bits);
-    let canonical_id = vm.heap.strings.intern_latin1(canonical.as_bytes());
-    let raw = vm.heap.header(id).payload as u32;
-    if let Some(mut data) = vm.heap.regexps.get_raw_mut(raw) {
-        *data = RegExpData::new(source, canonical_id, bits.0);
-    }
+    let compiled = compiled_for(vm, source, bits)?;
+    let mut header = vm.heap.header(id);
+    header.set_regexp(source, bits.0, compiled);
+    vm.heap.set_header(id, &header);
     set_last_index(vm, host, this, V0)?;
     Ok(this)
 }

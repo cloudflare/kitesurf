@@ -268,7 +268,7 @@ fn call_in_window(
     ))
 }
 
-fn dispatch_window(
+pub(in crate::vm) fn dispatch_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     base: usize,

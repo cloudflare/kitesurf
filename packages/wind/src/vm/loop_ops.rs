@@ -10,9 +10,10 @@ use core::num::NonZeroI32;
 use super::dispatch_cold::Pin;
 use super::{Vm, iter, ops, upvalue};
 use crate::compiler::bytecode::{
-    ExceptionHandler, ExtOp, REST_LENGTH_ONLY, REST_MATERIALIZE, decode_a, decode_bx,
+    ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
+    REST_MATERIALIZE, decode_a, decode_bx,
 };
-use crate::heap::{FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
+use crate::heap::{CompiledHandle, FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
 use crate::value::{ShapeId, Value};
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
@@ -262,38 +263,81 @@ fn copy_data_props_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) ->
     super::property::spread::copy_plain(vm, dest_id, src_id)
 }
 
+fn reg_at(vm: &Vm, index: usize) -> Value {
+    vm.regs.get(index).copied().unwrap_or(Value::UNDEFINED)
+}
+
+#[inline(never)]
 fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {
-    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
-        return false;
+    let bx = decode_bx(word);
+    let dst = bx as u8;
+    let mode = (bx >> 8) as u8;
+    let (source, flags_bits) = {
+        let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
+            return false;
+        };
+        let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+            return false;
+        };
+        let Some(source) = body
+            .consts
+            .get((payload & 0xFFFF) as usize)
+            .and_then(|value| value.as_string())
+        else {
+            return false;
+        };
+        (source, (payload >> 16) as u16)
     };
-    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
-        return false;
-    };
-    let Some(source) = body
-        .consts
-        .get((payload & 0xFFFF) as usize)
-        .and_then(|value| value.as_string())
-    else {
-        return false;
-    };
-    let Some(flag_id) = body
-        .consts
-        .get((payload >> 16) as usize)
-        .and_then(|value| value.as_string())
-    else {
-        return false;
-    };
-    let Ok(bits) = crate::builtins::regexp_cache::parse_regexp_flags_from_heap(&vm.heap, flag_id)
-    else {
-        return false;
-    };
-    let data = crate::heap::RegExpData::new(source, flag_id, bits.0);
-    let proto = vm.intrinsics.regexp_proto;
-    let id = crate::builtins::regexp_cache::alloc_regexp(vm, data, proto);
-    if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
-        *slot = Value::from_object(id);
+    let dst_index = base + usize::from(dst);
+    if mode == 0 {
+        let id = crate::builtins::regexp_cache::alloc_regexp(
+            vm,
+            source,
+            flags_bits,
+            CompiledHandle::default(),
+            vm.intrinsics.regexp_proto,
+        );
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = Value::from_object(id);
+        }
+        return true;
     }
-    true
+    if mode == REGEXP_REPLACE_LIT {
+        let callee = reg_at(vm, base + usize::from(dst));
+        let recv = reg_at(vm, base + usize::from(dst) + 1);
+        let repl = reg_at(vm, base + usize::from(dst) + 3);
+        let (Some(input), Some(template)) = (recv.as_string(), repl.as_string()) else {
+            return false;
+        };
+        if !super::call::is_string_replace(vm, callee) {
+            return false;
+        }
+        let result = crate::builtins::regexp::replace_literal_direct(
+            vm, source, flags_bits, input, template,
+        );
+        if result.is_empty() {
+            return false;
+        }
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = result;
+        }
+        return true;
+    }
+    if mode == REGEXP_TEST_LIT {
+        let arg = reg_at(vm, base + usize::from(dst) + 2);
+        let Some(input) = arg.as_string() else {
+            return false;
+        };
+        let result = crate::builtins::regexp::test_literal_direct(vm, source, flags_bits, input);
+        if result.is_empty() {
+            return false;
+        }
+        if let Some(slot) = vm.regs.get_mut(dst_index) {
+            *slot = result;
+        }
+        return true;
+    }
+    false
 }
 
 fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {

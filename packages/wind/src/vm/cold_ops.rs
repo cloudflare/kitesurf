@@ -21,6 +21,7 @@ use super::{
 };
 
 mod call_spread;
+pub(super) use call_spread::dispatch_window;
 pub(super) mod data_script;
 mod define;
 mod globals;
@@ -791,8 +792,15 @@ fn run_args(
         }
         ExtOp::NewRegExp => {
             let chunk = chunk_or_unhandled(vm)?;
-            let id = ops::new_regexp_object(vm, chunk, args.atom16(), args.atom_hi16())?;
-            Ok(put(vm, base, reg, Value::from_object(id)))
+            Ok(super::wide_ops::new_regexp_cold(
+                vm,
+                host,
+                chunk,
+                base,
+                args.arg0,
+                args.payload,
+                instr_pc,
+            )?)
         }
         ExtOp::LoadConstWide | ExtOp::NewRegExpRegs => {
             if op == ExtOp::LoadConstWide {

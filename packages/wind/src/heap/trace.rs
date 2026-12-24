@@ -14,14 +14,14 @@ use super::parts::clip;
 use super::{
     ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
     FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
-    UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    PromiseData, ProxyData, SetData, StackTraceData, SymbolData, TypedArrayData, UpvalueCell,
+    WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
 use crate::heap::promise::PROMISE_INLINE_FULFILLED;
 use crate::shape::DictObject;
 use crate::string::JsStringData;
-use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ObjectId, StringId, UpvalId, Value};
 
 /// Receives the references of a value one by one.
 /// Values that are not collected, such as numbers, can be among them.
@@ -219,13 +219,6 @@ impl Trace for ProxyData {
     }
 }
 
-impl Trace for RegExpData {
-    fn trace(&self, edges: &mut impl Edges) {
-        edges.value(Value::from_string(self.source));
-        edges.value(Value::from_string(self.flags));
-    }
-}
-
 impl Trace for PromiseData {
     fn trace(&self, edges: &mut impl Edges) {
         self.trace(edges);
@@ -301,7 +294,6 @@ macro_rules! with_payload_arena {
                 $body
             }
             ObjectKind::Proxy => { let $arena = $($borrow)+ $heap.proxies; $body }
-            ObjectKind::RegExp => { let $arena = $($borrow)+ $heap.regexps; $body }
             ObjectKind::Promise if $header.aux_u32 == 0 => {
                 let $arena = $($borrow)+ $heap.promises;
                 $body
@@ -420,12 +412,16 @@ impl Heap {
         if header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED {
             edges.value(Value::from_bits(header.payload));
         }
+        if header.kind == ObjectKind::RegExp {
+            edges.value(Value::from_string(StringId(header.payload as u32)));
+        }
     }
 
     /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
     #[inline(always)]
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
         let inline_kind = header.kind == ObjectKind::Ordinary
+            || header.kind == ObjectKind::RegExp
             || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED);
         inline_kind
             && header.elements.is_none()
@@ -538,7 +534,6 @@ impl Heap {
             weak_refs,
             finalization_registries,
             proxies,
-            regexps,
             promises,
             native_slots,
             generators,
@@ -587,7 +582,6 @@ impl Heap {
             revisit_large(sets, full, &mut edges);
             revisit(finalization_registries, full, &mut edges);
             revisit(proxies, full, &mut edges);
-            revisit(regexps, full, &mut edges);
             revisit(promises, full, &mut edges);
             revisit(native_slots, full, &mut edges);
             revisit(generators, full, &mut edges);
@@ -658,7 +652,6 @@ impl Heap {
         clean_parts(&self.sets, edges);
         clean(&self.finalization_registries, edges);
         clean(&self.proxies, edges);
-        clean(&self.regexps, edges);
         clean(&self.promises, edges);
         clean(&self.native_slots, edges);
         clean(&self.generators, edges);

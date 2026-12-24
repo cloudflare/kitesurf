@@ -31,6 +31,7 @@ use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, 
 mod tests;
 mod shortcut;
 use shortcut::Shortcut;
+pub(crate) use shortcut::is_string_replace;
 
 macro_rules! miss {
     ($value:expr) => {

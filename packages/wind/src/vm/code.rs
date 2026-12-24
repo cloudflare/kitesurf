@@ -27,6 +27,7 @@ impl Vm {
     pub(super) fn collect_all(&mut self, host: &mut dyn HostHooks<Vm>, asked: bool) -> GcStats {
         host.before_gc(self);
         self.source_tables.drop_unused();
+        crate::builtins::regexp_cache::sweep_parsed_literals();
         self.drop_unused_registers();
         if self.installing_builtins {
             let roots = self.collect_roots();

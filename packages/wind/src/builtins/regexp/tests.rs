@@ -746,3 +746,56 @@ fn pattern_id_cache_isolates_heaps_and_invalidates_after_gc() {
         "true"
     );
 }
+
+#[test]
+fn inline_regexp_gc_compile_write_barrier_and_ctor_handle() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(r#"var r = /abc/gi; r.extra = 42; var c = new RegExp("x" + "y", "m");"#)
+        .expect("setup");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"r.source + ":" + r.flags + ":" + r.extra + ":" + r.test("ABC") +
+                   ":" + c.source + ":" + c.flags + ":" + c.test("xy")"#,
+            )
+            .expect("promoted"),
+        "abc:gi:42:true:xy:m:true"
+    );
+    engine
+        .eval_script(r#"r.compile("n" + "e" + "w" + String(7), "s");"#)
+        .expect("compile");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .eval_script(r#"var fill = []; for (var i = 0; i < 200; i++) fill.push("y" + i);"#)
+        .expect("fill");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"r.source + ":" + r.flags + ":" + r.test("new7") + ":" + r.test("abc")"#,
+            )
+            .expect("recompiled"),
+        "new7:s:true:false"
+    );
+    engine
+        .eval_script(r#"var f = Object.freeze(Object.assign(/z/, { k: 1 }));"#)
+        .expect("freeze");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(r#"f.source + ":" + f.k + ":" + f.test("z")"#)
+            .expect("frozen"),
+        "z:1:true"
+    );
+}

@@ -17,7 +17,6 @@ fn match_shape_fast(vm: &mut Vm) -> ShapeId {
 
 pub(super) struct FastRxHead {
     pub(super) id: Oid,
-    pub(super) regexp_idx: u32,
     pub(super) raw_li: V,
     pub(super) source: Sid,
     pub(super) flags: Flags,
@@ -44,11 +43,6 @@ pub(super) fn fast_rx_head(vm: &Vm, rx: V) -> Option<FastRxHead> {
     {
         return None;
     }
-    let regexp_idx = payload as u32;
-    let data = vm.heap.regexps.get_raw(regexp_idx)?;
-    if data.flags_bits & RegExpData::PARSED == 0 {
-        return None;
-    }
     let proto_raw = (word0 >> 32) as u32;
     let intrinsic_proto = vm
         .intrinsics
@@ -56,11 +50,13 @@ pub(super) fn fast_rx_head(vm: &Vm, rx: V) -> Option<FastRxHead> {
         .is_some_and(|p| p.raw() == proto_raw);
     Some(FastRxHead {
         id,
-        regexp_idx,
         raw_li,
-        source: data.source,
-        flags: Flags(data.flags_bits as u16),
-        compiled: data.compiled,
+        source: Sid(payload as u32),
+        flags: Flags((word3 >> 32) as u16),
+        compiled: crate::heap::CompiledHandle {
+            slot: u32::from((word3 >> 48) as u16),
+            stamp: (payload >> 32) as u32,
+        },
         intrinsic_proto,
     })
 }
@@ -254,7 +250,6 @@ fn exec_shortcut_slow(
     vm: &mut Vm,
     id: Oid,
     input: Sid,
-    regexp_idx: u32,
     flags: Flags,
     raw_li: V,
     start: u32,
@@ -262,9 +257,7 @@ fn exec_shortcut_slow(
     is_test: bool,
     intrinsic_proto: bool,
 ) -> R<V> {
-    let Some(&data) = vm.heap.regexps.get_raw(regexp_idx) else {
-        return Ok(V::EMPTY);
-    };
+    let data = vm.heap.header(id).regexp_data();
     if start > vm.heap.strings.len(input) {
         if tracked {
             plain::store_inline_li(vm, id, raw_li, 0);
@@ -315,9 +308,8 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
     let Some(start) = decode_start(head.raw_li, tracked) else {
         return Ok(V::EMPTY);
     };
-    let (id, regexp_idx, raw_li, flags, compiled, intrinsic_proto) = (
+    let (id, raw_li, flags, compiled, intrinsic_proto) = (
         head.id,
-        head.regexp_idx,
         head.raw_li,
         head.flags,
         head.compiled,
@@ -328,7 +320,6 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
             vm,
             id,
             input,
-            regexp_idx,
             flags,
             raw_li,
             start,
@@ -356,7 +347,7 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
         engine::ASCII_HANDLE_MISS
     };
     let res = if res == engine::ASCII_HANDLE_MISS {
-        let handle = engine::resolve_handle(vm, id, regexp_idx, flags);
+        let handle = engine::resolve_handle(vm, id, flags);
         if handle == 0 {
             return Ok(V::EMPTY);
         }
@@ -407,6 +398,42 @@ pub(crate) fn exec_or_test_shortcut(vm: &mut Vm, rx: V, input_val: V, is_test: b
         legacy::record_match_only(vm, input, m_start, m_end);
     }
     Ok(build_match_array_0(vm, input, packed, single_raw))
+}
+
+#[inline(never)]
+pub(crate) fn test_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, input: Sid) -> V {
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::TEST) {
+        return V::EMPTY;
+    }
+    let handle = engine::lookup_handle_u64(vm, source, Flags(flags_bits));
+    if handle == 0 {
+        return V::EMPTY;
+    }
+    let Some(text) = vm.heap.strings.fast_ascii_str(input) else {
+        return V::EMPTY;
+    };
+    let mut budget = vm.regex_work_budget();
+    let res = engine::exec_ascii_cached(handle, text, 0, &mut budget);
+    if res == engine::ASCII_FALLBACK
+        || res == engine::ASCII_HANDLE_MISS
+        || res == engine::ASCII_EXHAUSTED
+    {
+        return V::EMPTY;
+    }
+    if vm.fuel != u64::MAX && (budget != 0 || vm.fuel == 0) && vm.charge_regex_work(budget).is_err()
+    {
+        return V::EMPTY;
+    }
+    if res == engine::ASCII_NO_MATCH {
+        return FALSE;
+    }
+    let packed = res & !engine::ASCII_HAS_CAPTURES;
+    if res & engine::ASCII_HAS_CAPTURES != 0 {
+        return finish_test_captures(vm, input, packed);
+    }
+    legacy::record_match_only(vm, input, packed as u32, (packed >> 32) as u32);
+    TRUE
 }
 
 #[cfg(test)]
@@ -656,5 +683,91 @@ mod tests {
         );
         assert_eq!(eval_fresh(source).expect("unbounded"), expected);
         assert_eq!(eval_finite(source), expected);
+    }
+    #[test]
+    fn test_literal_direct_guards_and_inert_args() {
+        let source = r#"(() => {
+            const out = [];
+            const s1 = "hello5";
+            const s2 = "hello";
+            out.push(/^[a-z]+\d$/.test(s1) + ":" + /^[a-z]+\d$/.test(s2));
+            out.push(/a/g.test("ba") + ":" + /a/y.test("ab") + ":" + /a/y.test("ba"));
+            /(a)(b)/.test("xaby");
+            out.push([RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen,
+                RegExp.leftContext, RegExp.rightContext, RegExp.input].join(","));
+            const miss = /zzz/.test("abc");
+            out.push("miss:" + RegExp.lastMatch + ":" + RegExp.$1);
+            const desc = Object.getOwnPropertyDescriptor(RegExp.prototype, "test");
+            const testSeen = [];
+            const origTest = RegExp.prototype.test;
+            RegExp.prototype.test = function(s) {
+                testSeen.push(this);
+                return origTest.call(this, s);
+            };
+            /^[a-z]+\d$/.test("hello5");
+            /^[a-z]+\d$/.test("hello6");
+            RegExp.prototype.test = origTest;
+            out.push(["test", testSeen.length, testSeen[0] !== testSeen[1],
+                testSeen[0].lastIndex].join(":"));
+            const execSeen = [];
+            const origExec = RegExp.prototype.exec;
+            RegExp.prototype.exec = function(s) {
+                execSeen.push(this);
+                return origExec.call(this, s);
+            };
+            /^[a-z]+\d$/.test("hello5");
+            /^[a-z]+\d$/.test("hello6");
+            RegExp.prototype.exec = origExec;
+            out.push(["exec", execSeen.length, execSeen[0] !== execSeen[1]].join(":"));
+            const orderLog = [];
+            Object.defineProperty(RegExp.prototype, "test", {
+                get() { orderLog.push("get"); return desc.value; },
+                configurable: true
+            });
+            const orderRes = /a/.test((orderLog.push("arg"), "a"));
+            Object.defineProperty(RegExp.prototype, "test", desc);
+            out.push("order:" + orderRes + ":" + orderLog.join(","));
+            Object.defineProperty(RegExp.prototype, "test", {
+                get() { throw new RangeError("boom"); },
+                configurable: true
+            });
+            let getterErr = "";
+            try { /^[a-z]+\d$/.test(s1); } catch (e) { getterErr = e.name + ":" + e.message; }
+            Object.defineProperty(RegExp.prototype, "test", desc);
+            out.push("getterErr:" + getterErr);
+            delete RegExp.prototype.test;
+            let delErr = "";
+            try { /^[a-z]+\d$/.test(s1); } catch (e) { delErr = e.name; }
+            Object.defineProperty(RegExp.prototype, "test", desc);
+            out.push("del:" + delErr);
+            const n = 123;
+            out.push([/123/.test(n), /\u00e9/.test("caf\u00e9"), /a/d.test("a"),
+                /(?<x>a)/.test("a")].join(":"));
+            const boxLog = [];
+            const box = { toString() { boxLog.push("box"); return "ab"; } };
+            out.push(/ab/.test(box) + ":" + boxLog.join(","));
+            return out.join(" | ");
+        })()"#;
+        let expected = concat!(
+            "true:false | true:true:false | ab,a,b,b,x,y,xaby | miss:ab:a | ",
+            "test:2:true:0 | exec:2:true | order:true:get,arg | ",
+            "getterErr:RangeError:boom | del:TypeError | true:true:true:true | true:box"
+        );
+        assert_eq!(eval_fresh(source).expect("test_literal_direct"), expected);
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"function spin(s) {
+                    let c = 0;
+                    for (let i = 0; i < 10; i++) if (/^[a-z]+\d$/.test(s)) c++;
+                    return c;
+                } spin("hello5");"#,
+            )
+            .expect("warm");
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            assert_eq!(engine.eval_script(r#"spin("hello5")"#).expect("spin"), "10");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
     }
 }

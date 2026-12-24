@@ -5,6 +5,10 @@
 //! Numeric tags identifying built-in functions that take a shortcut in `vm::call::native`.
 //! Stored in the function header payload so replacing a method drops its shortcut automatically.
 
+use crate::heap::ObjectKind;
+use crate::value::Value;
+use crate::vm::Vm;
+
 use super::super::rounds::Method;
 
 /// Names a built-in that calls treat in a special way. Its function object holds the number, so
@@ -96,4 +100,16 @@ impl Shortcut {
     pub(super) const fn round(method: Method) -> Self {
         Self(method.number())
     }
+}
+
+#[inline(always)]
+pub(crate) fn is_string_replace(vm: &Vm, callee: Value) -> bool {
+    let Some(id) = callee.as_object() else {
+        return false;
+    };
+    let Some(cell) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return false;
+    };
+    (cell[1] >> 16) & 0xFF == ObjectKind::NativeFn as u64
+        && (cell[0] >> 32) as u32 == Shortcut::REPLACE.0
 }

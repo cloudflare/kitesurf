@@ -322,29 +322,37 @@ pub struct CompiledHandle {
     pub stamp: u32,
 }
 
-/// `RegExp` source and flag strings.
+/// `RegExp` source, flags, and compiled handle, read from and written to `ObjHeader`.
+/// Only a view; the fields live inline in the header.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegExpData {
-    /// Source pattern string.
     pub source: StringId,
-    /// Canonical flag string.
-    pub flags: StringId,
-    /// Parsed flag bits. Without `PARSED` they are unknown, because the bootstrap constructor
-    /// stores its flags unchecked.
-    pub flags_bits: u32,
+    pub flags_bits: u16,
     pub compiled: CompiledHandle,
 }
 
-impl RegExpData {
-    pub const PARSED: u32 = 1 << 16;
-
-    pub fn new(source: StringId, flags: StringId, bits: u16) -> Self {
-        Self {
-            source,
-            flags,
-            flags_bits: u32::from(bits) | Self::PARSED,
-            compiled: CompiledHandle::default(),
+impl super::header::ObjHeader {
+    #[inline(always)]
+    pub(crate) fn regexp_data(&self) -> RegExpData {
+        RegExpData {
+            source: StringId(self.payload as u32),
+            flags_bits: self.aux_u32 as u16,
+            compiled: CompiledHandle {
+                slot: u32::from((self.aux_u32 >> 16) as u16),
+                stamp: (self.payload >> 32) as u32,
+            },
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_regexp(
+        &mut self,
+        source: StringId,
+        flags_bits: u16,
+        compiled: CompiledHandle,
+    ) {
+        self.payload = u64::from(source.0) | (u64::from(compiled.stamp) << 32);
+        self.aux_u32 = u32::from(flags_bits) | (u32::from(compiled.slot as u16) << 16);
     }
 }
 
@@ -370,6 +378,7 @@ impl RegExpProtocol {
     pub(crate) const MATCH: u8 = 1 << 2;
     pub(crate) const SEARCH: u8 = 1 << 3;
     pub(crate) const SPLIT: u8 = 1 << 4;
+    pub(crate) const TEST: u8 = 1 << 5;
 
     pub(crate) const fn from_bits(bits: u8) -> Self {
         Self(bits)
@@ -598,8 +607,6 @@ impl super::arena::BufferBytes for FinalizationRegistryData {
 }
 
 impl super::arena::BufferBytes for ProxyData {}
-
-impl super::arena::BufferBytes for RegExpData {}
 
 impl super::arena::BufferBytes for GeneratorData {
     fn buffer_bytes(&self) -> usize {
