@@ -5,29 +5,241 @@
 //! Sends Wasm tracing spans through the host callback with the engine trace parent.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use opentelemetry::trace::{
-    SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, TracerProvider as _,
-};
-use opentelemetry::{Context, ContextGuard, Value};
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanData, SpanProcessor};
-use tracing::{Metadata, Subscriber};
-use tracing_core::Interest;
-use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
+use serde_json::{json, Value as Json};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+use tracing_core::{Interest, LevelFilter};
 use wasm_bindgen::prelude::*;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-
-static ENGINE_PARENT: Mutex<String> = Mutex::new(String::new());
+static PARENT_SPAN: AtomicU64 = AtomicU64::new(0);
+static NEXT_SPAN: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static AMBIENT: RefCell<Option<ContextGuard>> = const { RefCell::new(None) };
-
     static EMIT_HOOK: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+
+    static SPANS: RefCell<Vec<SpanRec>> = const { RefCell::new(Vec::new()) };
+
+    static JS_SPANS: RefCell<Vec<Option<tracing::span::EnteredSpan>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+enum AttrValue {
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Str(String),
+}
+
+impl AttrValue {
+    fn to_json(&self) -> Json {
+        match self {
+            Self::Bool(value) => json!({ "boolValue": value }),
+            Self::Int(value) => json!({ "intValue": value.to_string() }),
+            Self::Double(value) => json!({ "doubleValue": value }),
+            Self::Str(value) => json!({ "stringValue": value }),
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if let Self::Str(value) = self {
+            return Some(value);
+        }
+        None
+    }
+}
+
+struct SpanRec {
+    id: u64,
+    refs: u32,
+    name: &'static str,
+    start: u128,
+    attrs: Vec<(&'static str, AttrValue)>,
+}
+
+struct FieldVisitor<'a> {
+    attrs: &'a mut Vec<(&'static str, AttrValue)>,
+}
+
+impl FieldVisitor<'_> {
+    fn set(&mut self, field: &Field, value: AttrValue) {
+        let key = field.name();
+        if let Some((_, existing)) = self.attrs.iter_mut().find(|(name, _)| *name == key) {
+            *existing = value;
+        } else {
+            self.attrs.push((key, value));
+        }
+    }
+}
+
+impl Visit for FieldVisitor<'_> {
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.set(field, AttrValue::Bool(value));
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.set(field, AttrValue::Double(value));
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.set(field, AttrValue::Int(value));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.set(field, AttrValue::Str(value.to_string()));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.set(field, AttrValue::Str(format!("{value:?}")));
+    }
+}
+
+fn syn_trace_id() -> u128 {
+    static ID: OnceLock<u128> = OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        let _ = getrandom::getrandom(&mut bytes);
+        bytes[0] |= 1;
+        u128::from_be_bytes(bytes)
+    })
+}
+
+fn next_span_id() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        let _ = getrandom::getrandom(&mut bytes);
+        u64::from_be_bytes(bytes)
+    });
+    seed.wrapping_add(NEXT_SPAN.fetch_add(1, Ordering::Relaxed)) | 1
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos()
+}
+
+fn emit(rec: SpanRec) {
+    let op = (rec.name == "dom.op")
+        .then(|| {
+            rec.attrs
+                .iter()
+                .find(|(key, _)| *key == "op")
+                .and_then(|(_, value)| value.as_str())
+        })
+        .flatten();
+    let attributes: Vec<Json> = rec
+        .attrs
+        .iter()
+        .filter(|(key, _)| !(op.is_some() && *key == "op"))
+        .map(|(key, value)| json!({ "key": key, "value": value.to_json() }))
+        .collect();
+    let parent = PARENT_SPAN.load(Ordering::Relaxed);
+    let json = json!({
+        "name": op.unwrap_or(rec.name),
+        "traceId": format!("{:032x}", syn_trace_id()),
+        "spanId": format!("{:016x}", rec.id),
+        "parentSpanId": (parent != 0).then(|| format!("{parent:016x}")),
+        "startTimeUnixNano": rec.start.to_string(),
+        "endTimeUnixNano": now_nanos().to_string(),
+        "attributes": attributes,
+    });
+    let line = json.to_string();
+    let hooked = EMIT_HOOK.with(|hook| {
+        if let Some(f) = hook.borrow().as_ref() {
+            f.call1(&JsValue::NULL, &JsValue::from_str(&line)).is_ok()
+        } else {
+            false
+        }
+    });
+    if !hooked {
+        console_log(&format!("[ks-otel-span] {line}"));
+    }
+}
+
+struct KsSubscriber;
+
+impl Subscriber for KsSubscriber {
+    fn register_callsite(&self, _meta: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, _meta: &Metadata<'_>) -> bool {
+        ENABLED.load(Ordering::Relaxed)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        None
+    }
+
+    fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+        let id = next_span_id();
+        let mut fields = Vec::new();
+        attrs.record(&mut FieldVisitor { attrs: &mut fields });
+        let rec = SpanRec {
+            id,
+            refs: 1,
+            name: attrs.metadata().name(),
+            start: now_nanos(),
+            attrs: fields,
+        };
+        SPANS.with(|spans| spans.borrow_mut().push(rec));
+        Id::from_u64(id)
+    }
+
+    fn record(&self, span: &Id, values: &Record<'_>) {
+        SPANS.with(|spans| {
+            let mut spans = spans.borrow_mut();
+            if let Some(rec) = spans.iter_mut().find(|rec| rec.id == span.into_u64()) {
+                values.record(&mut FieldVisitor {
+                    attrs: &mut rec.attrs,
+                });
+            }
+        });
+    }
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, _event: &Event<'_>) {}
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+
+    fn clone_span(&self, id: &Id) -> Id {
+        SPANS.with(|spans| {
+            let mut spans = spans.borrow_mut();
+            if let Some(rec) = spans.iter_mut().find(|rec| rec.id == id.into_u64()) {
+                rec.refs = rec.refs.saturating_add(1);
+            }
+        });
+        id.clone()
+    }
+
+    fn try_close(&self, id: Id) -> bool {
+        let rec = SPANS.with(|spans| {
+            let mut spans = spans.borrow_mut();
+            let pos = spans.iter().position(|rec| rec.id == id.into_u64())?;
+            if spans[pos].refs > 1 {
+                spans[pos].refs -= 1;
+                return None;
+            }
+            Some(spans.swap_remove(pos))
+        });
+        if let Some(rec) = rec {
+            emit(rec);
+            return true;
+        }
+        false
+    }
 }
 
 #[wasm_bindgen]
@@ -35,51 +247,13 @@ pub fn ks_set_emit_hook(f: Option<js_sys::Function>) {
     EMIT_HOOK.with(|h| *h.borrow_mut() = f);
 }
 
-fn syn_trace_id() -> TraceId {
-    static ID: OnceLock<TraceId> = OnceLock::new();
-    *ID.get_or_init(|| {
-        let mut b = [0u8; 16];
-        let _ = getrandom::getrandom(&mut b);
-        b[0] |= 1;
-        TraceId::from_bytes(b)
-    })
-}
-
-fn refresh_ambient() {
-    let hex = ENGINE_PARENT.lock().unwrap().clone();
-    AMBIENT.with(|g| {
-        *g.borrow_mut() = None;
-        let Ok(span_id) = SpanId::from_hex(&hex) else {
-            return;
-        };
-        if span_id == SpanId::INVALID {
-            return;
-        }
-        let sc = SpanContext::new(
-            syn_trace_id(),
-            span_id,
-            TraceFlags::SAMPLED,
-            true,
-            TraceState::default(),
-        );
-        let cx = Context::new().with_remote_span_context(sc);
-        *g.borrow_mut() = Some(cx.attach());
-    });
-}
-
 #[wasm_bindgen]
 pub fn set_ks_trace_parent(span_id_hex: &str) {
-    {
-        let mut g = ENGINE_PARENT.lock().unwrap();
-        g.clear();
-        g.push_str(span_id_hex);
-    }
-    refresh_ambient();
-}
-
-thread_local! {
-    static JS_SPANS: RefCell<Vec<Option<tracing::span::EnteredSpan>>> =
-        const { RefCell::new(Vec::new()) };
+    let id = match u64::from_str_radix(span_id_hex, 16) {
+        Ok(id) => id,
+        Err(_) => 0,
+    };
+    PARENT_SPAN.store(id, Ordering::Relaxed);
 }
 
 #[wasm_bindgen]
@@ -130,100 +304,6 @@ extern "C" {
     fn console_log(s: &str);
 }
 
-struct GateLayer;
-
-impl<S: Subscriber> Layer<S> for GateLayer {
-    fn register_callsite(&self, _meta: &'static Metadata<'static>) -> Interest {
-        Interest::sometimes()
-    }
-    fn enabled(&self, _meta: &Metadata<'_>, _ctx: LayerContext<'_, S>) -> bool {
-        ENABLED.load(Ordering::Relaxed)
-    }
-}
-
-fn otlp_value(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Bool(b) => serde_json::json!({ "boolValue": b }),
-        Value::I64(i) => serde_json::json!({ "intValue": i.to_string() }),
-        Value::F64(f) => serde_json::json!({ "doubleValue": f }),
-        Value::String(s) => serde_json::json!({ "stringValue": s.as_str() }),
-        other => serde_json::json!({ "stringValue": other.to_string() }),
-    }
-}
-
-fn nanos(t: SystemTime) -> u128 {
-    t.duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_nanos()
-}
-
-#[derive(Debug)]
-struct KsProcessor;
-
-impl SpanProcessor for KsProcessor {
-    fn on_start(&self, _span: &mut Span, _cx: &Context) {}
-
-    fn on_end(&self, span: SpanData) {
-        let op_name = span.attributes.iter().find_map(|kv| {
-            (span.name.as_ref() == "dom.op" && kv.key.as_str() == "op")
-                .then(|| kv.value.to_string())
-        });
-        let attributes: Vec<serde_json::Value> = span
-            .attributes
-            .iter()
-            .filter(|kv| !(op_name.is_some() && kv.key.as_str() == "op"))
-            .map(|kv| {
-                let (key, value) = (&kv.key, &kv.value);
-                serde_json::json!({ "key": key.as_str(), "value": otlp_value(value) })
-            })
-            .collect();
-        let parent =
-            (span.parent_span_id != SpanId::INVALID).then(|| span.parent_span_id.to_string());
-        let json = serde_json::json!({
-            "name": op_name.as_deref().unwrap_or(span.name.as_ref()),
-            "traceId": span.span_context.trace_id().to_string(),
-            "spanId": span.span_context.span_id().to_string(),
-            "parentSpanId": parent,
-            "startTimeUnixNano": nanos(span.start_time).to_string(),
-            "endTimeUnixNano": nanos(span.end_time).to_string(),
-            "attributes": attributes,
-        });
-        let line = json.to_string();
-        let hooked = EMIT_HOOK.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f.call1(&JsValue::NULL, &JsValue::from_str(&line)).is_ok()
-            } else {
-                false
-            }
-        });
-        if !hooked {
-            console_log(&format!("[ks-otel-span] {line}"));
-        }
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        Ok(())
-    }
-
-    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
-        Ok(())
-    }
-}
-
 pub fn init() {
-    let provider = SdkTracerProvider::builder()
-        .with_span_processor(KsProcessor)
-        .build();
-    let tracer = provider.tracer("kitesurf-wasm");
-    let layer = tracing_opentelemetry::layer()
-        .with_tracer(tracer)
-        .with_context_activation(false)
-        .with_threads(false)
-        .with_target(false);
-    let subscriber = tracing_subscriber::registry().with(GateLayer).with(layer);
-    let _ = tracing::subscriber::set_global_default(subscriber);
-    // The provider must outlive the layer's tracer; parking a clone in
-    // a static keeps shutdown (and exporter teardown) from ever firing.
-    static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
-    let _ = PROVIDER.set(provider);
+    let _ = tracing::subscriber::set_global_default(KsSubscriber);
 }
