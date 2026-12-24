@@ -119,7 +119,7 @@ struct CompiledLazy {
     atoms: AtomTable,
     heap: Heap,
     chunks: ChunkArena,
-    store: Box<LazyStore>,
+    store: LazyStore,
     compiled: HashMap<u32, (u32, u32, ChunkId)>,
 }
 
@@ -128,10 +128,10 @@ fn compile_lazy(source: &str, policy: LazyPolicy) -> CompiledLazy {
     let program = parse_script(source, &mut atoms, false).expect("lazy parse");
     let mut heap = Heap::new();
     let mut chunks = ChunkArena::new();
-    let mut store = Box::new(LazyStore {
+    let mut store = LazyStore {
         policy,
         ..LazyStore::default()
-    });
+    };
     let script = store.add_script(Arc::from(source));
     crate::compiler::compile_script_in_vm(
         &program,

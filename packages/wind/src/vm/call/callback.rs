@@ -276,49 +276,53 @@ pub(crate) fn with_callback<T>(
     this: Value,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, &Callback) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
-    vm.clear_pending_thrown();
-    let base = vm.enter_roots();
-    vm.root_temp(callee);
-    vm.root_temp(this);
-    let direct = Direct::new(vm, callee, this).filter(|_| vm.enter_stack_guard(1));
-    let entered = direct.is_some();
-    let callers = vm.frames.len();
-    let callback = Callback {
-        callee,
-        this,
-        direct,
-    };
-    let mut guard = LoopGuard {
-        run: VmRunGuard::new(vm, callers),
-        entered,
-    };
-    let result = body(guard.run.vm, host, &callback);
-    guard.run.armed = false;
-    drop(guard);
-    vm.exit_roots(base);
-    result
+    super::super::slot::with_slot(vm, |vm| {
+        vm.clear_pending_thrown();
+        let base = vm.enter_roots();
+        vm.root_temp(callee);
+        vm.root_temp(this);
+        let direct = Direct::new(vm, callee, this).filter(|_| vm.enter_stack_guard(1));
+        let entered = direct.is_some();
+        let callers = vm.frames.len();
+        let callback = Callback {
+            callee,
+            this,
+            direct,
+        };
+        let mut guard = LoopGuard {
+            run: VmRunGuard::new(vm, callers),
+            entered,
+        };
+        let result = body(guard.run.vm, host, &callback);
+        guard.run.armed = false;
+        drop(guard);
+        vm.exit_roots(base);
+        result
+    })
 }
 
 /// Holds one root frame, panic guard and stack-guard entry across a microtask drain.
-/// Plain reaction handlers then push frames directly without re-entering `call_value`.
+/// Parking `vm` in the static slot once avoids swapping on every promise reaction.
 pub(crate) fn with_microtask_drain<T>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, bool) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
-    vm.clear_pending_thrown();
-    let base = vm.enter_roots();
-    let guarded = vm.enter_stack_guard(1);
-    let callers = vm.frames.len();
-    let mut guard = LoopGuard {
-        run: VmRunGuard::new(vm, callers),
-        entered: guarded,
-    };
-    let result = body(guard.run.vm, host, guarded);
-    guard.run.armed = false;
-    drop(guard);
-    vm.exit_roots(base);
-    result
+    super::super::slot::with_slot(vm, |vm| {
+        vm.clear_pending_thrown();
+        let base = vm.enter_roots();
+        let guarded = vm.enter_stack_guard(1);
+        let callers = vm.frames.len();
+        let mut guard = LoopGuard {
+            run: VmRunGuard::new(vm, callers),
+            entered: guarded,
+        };
+        let result = body(guard.run.vm, host, guarded);
+        guard.run.armed = false;
+        drop(guard);
+        vm.exit_roots(base);
+        result
+    })
 }
 
 /// Calls a plain reaction handler in the loop when the stack guard and cache allow it.
@@ -368,7 +372,7 @@ fn run_reaction_frame(
 ) -> Result<Value, Value> {
     let roots = vm.heap.roots.len();
     loop {
-        let step = vm.run_u32(host);
+        let step = vm.run_bytecode(host);
         vm.heap.roots.truncate(roots);
         let RunStep::Return(value) = step else {
             continue;
@@ -420,7 +424,7 @@ pub(crate) enum InvokeReturn {
 
 /// Drops the frame of a function that Rust has called, unless its return needs more work.
 /// Active sort frames step their comparator machine in-loop and rewind directly to PC 0.
-#[inline]
+#[inline(always)]
 pub(crate) fn finish_invoked(vm: &mut Vm, value: Value) -> InvokeReturn {
     const OTHER: u16 = FRAME_IS_ENTRY
         | FRAME_IS_GENERATOR
@@ -598,7 +602,7 @@ fn run_sort_driver(
 
     let roots = guard.vm.heap.roots.len();
     loop {
-        let step = guard.vm.run_u32(host);
+        let step = guard.vm.run_bytecode(host);
         guard.vm.heap.roots.truncate(roots);
         let RunStep::Return(value) = step else {
             continue;
@@ -657,26 +661,28 @@ pub(crate) fn sort_in_loop(
     values: &mut Vec<Value>,
     comparator: Value,
 ) -> Result<bool, JsError> {
-    vm.clear_pending_thrown();
-    let Some(direct) =
-        Direct::new(vm, comparator, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
-    else {
-        return Ok(false);
-    };
-    if !vm.enter_stack_guard(1) {
-        return Ok(false);
-    }
-    let base_roots = vm.enter_roots();
-    vm.root_temp(comparator);
-    vm.root_temp(direct.this);
-    let callers = vm.frames.len();
-    let mut loop_guard = LoopGuard {
-        run: VmRunGuard::new(vm, callers),
-        entered: true,
-    };
-    let result = run_sort_driver(loop_guard.run.vm, host, &direct, values, callers);
-    loop_guard.run.armed = false;
-    drop(loop_guard);
-    vm.exit_roots(base_roots);
-    result.map(|()| true)
+    super::super::slot::with_slot(vm, |vm| {
+        vm.clear_pending_thrown();
+        let Some(direct) =
+            Direct::new(vm, comparator, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
+        else {
+            return Ok(false);
+        };
+        if !vm.enter_stack_guard(1) {
+            return Ok(false);
+        }
+        let base_roots = vm.enter_roots();
+        vm.root_temp(comparator);
+        vm.root_temp(direct.this);
+        let callers = vm.frames.len();
+        let mut loop_guard = LoopGuard {
+            run: VmRunGuard::new(vm, callers),
+            entered: true,
+        };
+        let result = run_sort_driver(loop_guard.run.vm, host, &direct, values, callers);
+        loop_guard.run.armed = false;
+        drop(loop_guard);
+        vm.exit_roots(base_roots);
+        result.map(|()| true)
+    })
 }

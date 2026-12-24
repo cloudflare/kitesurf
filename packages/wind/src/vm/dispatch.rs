@@ -194,8 +194,8 @@ macro_rules! ordered_arm {
 
 impl Vm {
     /// Runs bytecode from the top frame until return, exception, or tier-up.
-    #[inline(never)]
-    pub(crate) fn run_u32(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+    #[inline(always)]
+    fn run_u32_body(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
         let mut back_edges = BackEdges::new(self.tier_up.threshold);
         let mut rounds = back_edges.left;
         loop {
@@ -206,6 +206,22 @@ impl Vm {
                 crate::builtins::promise::report_deferred_rejection(self, host, promise);
             }
         }
+    }
+
+    /// Constant-address loop instance; only `slot::run_bytecode` and `slot::run_outer` call it.
+    /// Keeping every caller on `SLOT` lets LLVM fold `self` to `i32.const` and drop checks.
+    #[inline(never)]
+    pub(super) fn run_u32(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        self.run_u32_body(host)
+    }
+
+    /// Fallback loop used only when another realm holds the static slot during a host hook.
+    /// Marked cold and size-optimized so single-realm pages never compile it in V8.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(super) fn run_u32_slow(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        self.run_u32_body(host)
     }
 
     /// Runs the loop, following plain calls and returns. `None` means restart in the top frame.

@@ -85,6 +85,23 @@ impl ViewCache {
 const CACHED_LENGTH: usize = 128;
 
 impl StringArena {
+    /// Builds a zero-allocation placeholder string arena for the static VM swap slot.
+    /// Avoids allocating sentinel slots inside `dynamic` while the slot sits idle.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            dynamic: crate::heap::Arena::empty_placeholder(),
+            shared: Vec::new(),
+            view: ViewCache::default(),
+            literals: rustc_hash::FxHashMap::default(),
+            short_cache: super::short_cache::ShortCacheSlot::default(),
+            call_limit: 0,
+            buffers: Vec::new(),
+            buffer_free: Vec::new(),
+            last_indexed_rope: (StringId::EMPTY, 0),
+        }
+    }
+
     fn stored(&mut self, id: StringId) -> Stored<'_> {
         let (root, offset, len) = self.resolve_flat(id);
         let range = offset as usize..offset as usize + len as usize;

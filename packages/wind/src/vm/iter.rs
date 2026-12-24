@@ -779,7 +779,7 @@ fn run_generator_loop_inner(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> GenRun
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::NestedRun);
     loop {
-        match vm.run_u32(host) {
+        match vm.run_bytecode(host) {
             RunStep::TierUpYield => continue,
             RunStep::Return(value) => {
                 if let Some(error) = vm.pending_error.take() { vm.pending_throw = None; return GenRun::Error(error); }
